@@ -278,6 +278,82 @@ public enum MumboImageIODecoder {
     }
 }
 
+// MARK: - Eager Original Download State & Open Gate
+
+/// Per-attachment `.original` download lifecycle state exposed by `AttachmentPrefetchCache`.
+public enum MumboOriginalDownloadState: Equatable, Sendable {
+    case idle
+    case downloading
+    case ready(URL)
+    case failed(String)
+
+    public var isDownloading: Bool {
+        if case .downloading = self { return true }
+        return false
+    }
+
+    public var isReady: Bool {
+        if case .ready = self { return true }
+        return false
+    }
+
+    public var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+
+    public var readyFileURL: URL? {
+        if case let .ready(url) = self { return url }
+        return nil
+    }
+
+    public var failureMessage: String? {
+        if case let .failed(message) = self { return message }
+        return nil
+    }
+
+    public var canOpenQuickLook: Bool {
+        isReady
+    }
+}
+
+/// Snapshot emitted whenever an attachment's `.original` download state changes.
+public struct MumboOriginalDownloadStateChange: Equatable, Sendable {
+    public let attachmentID: String
+    public let state: MumboOriginalDownloadState
+
+    public init(attachmentID: String, state: MumboOriginalDownloadState) {
+        self.attachmentID = attachmentID
+        self.state = state
+    }
+}
+
+/// Pure, offline-testable policy governing click/tap and Spacebar Quick Look opening.
+public enum MumboQuickLookOpenGate: Equatable, Sendable {
+    case allowed(URL)
+    case blockedDownloading
+    case blockedNotReady
+    case retryRequired(String)
+
+    public var isAllowed: Bool {
+        if case .allowed = self { return true }
+        return false
+    }
+
+    public static func evaluate(state: MumboOriginalDownloadState) -> MumboQuickLookOpenGate {
+        switch state {
+        case let .ready(url):
+            return .allowed(url)
+        case .downloading:
+            return .blockedDownloading
+        case .idle:
+            return .blockedNotReady
+        case let .failed(reason):
+            return .retryRequired(reason)
+        }
+    }
+}
+
 // MARK: - Bounded Attachment Prefetch Cache (Memory + 0700/0600 Temp-Disk LRU)
 
 /// Metadata describing a cached attachment variant entry.
@@ -322,6 +398,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
     public static let defaultMaxMemoryItems = 128
     public static let defaultMaxDiskBytes = 128 * 1024 * 1024
     public static let defaultMaxDiskItems = 128
+    public static let defaultMaxConcurrentEagerDownloads = 4
 
     /// Process-shared prefetch cache with termination cleanup and stale-directory sweeping.
     public static let shared = AttachmentPrefetchCache(
@@ -370,19 +447,35 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         let epoch: UInt64
         let task: Task<OriginalLoadResult, Error>
         var foregroundWaiters: Int
+        var isEager: Bool
 
-        init(requestID: UUID, epoch: UInt64, task: Task<OriginalLoadResult, Error>, foregroundWaiters: Int) {
+        init(
+            requestID: UUID,
+            epoch: UInt64,
+            task: Task<OriginalLoadResult, Error>,
+            foregroundWaiters: Int,
+            isEager: Bool = false
+        ) {
             self.requestID = requestID
             self.epoch = epoch
             self.task = task
             self.foregroundWaiters = foregroundWaiters
+            self.isEager = isEager
         }
+    }
+
+    private struct EagerQueueItem {
+        let attachmentID: String
+        let metadata: MumboAttachment?
+        let loadData: (String, MumboAttachmentVariant) async throws -> Data
+        let epoch: UInt64
     }
 
     public let maxMemoryBytes: Int
     public let maxMemoryItems: Int
     public let maxDiskBytes: Int
     public let maxDiskItems: Int
+    public let maxConcurrentEagerDownloads: Int
 
     private let lock = NSLock()
     private let baseDirectory: URL
@@ -400,6 +493,12 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
     private var currentDiskBytes: Int = 0
 
     private var inFlightRequests: [RequestKey: InFlightRequest] = [:]
+    private var originalStates: [String: MumboOriginalDownloadState] = [:]
+    private var eagerQueue: [EagerQueueItem] = []
+    private var queuedEagerIDs: Set<String> = []
+    private var activeEagerIDs: Set<String> = []
+    private var activeEagerTasks: [String: Task<Void, Never>] = [:]
+    private var stateObservers: [UUID: (MumboOriginalDownloadStateChange) -> Void] = [:]
     private var terminationObserver: NSObjectProtocol?
 
     public init(
@@ -408,6 +507,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         maxMemoryItems: Int = AttachmentPrefetchCache.defaultMaxMemoryItems,
         maxDiskBytes: Int = AttachmentPrefetchCache.defaultMaxDiskBytes,
         maxDiskItems: Int = AttachmentPrefetchCache.defaultMaxDiskItems,
+        maxConcurrentEagerDownloads: Int = AttachmentPrefetchCache.defaultMaxConcurrentEagerDownloads,
         registerTerminationObserver: Bool = true,
         cleanupOnDeinit: Bool = true
     ) {
@@ -418,6 +518,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         self.maxMemoryItems = max(1, maxMemoryItems)
         self.maxDiskBytes = max(1, maxDiskBytes)
         self.maxDiskItems = max(1, maxDiskItems)
+        self.maxConcurrentEagerDownloads = max(1, maxConcurrentEagerDownloads)
         self.cleanupOnDeinit = cleanupOnDeinit
 
         sweepStaleDirectories()
@@ -485,6 +586,77 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return diskEntries.count
+    }
+
+    public var eagerActiveCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeEagerIDs.count
+    }
+
+    public var eagerQueuedCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return queuedEagerIDs.count
+    }
+
+    /// Returns the current `.original` download state for `attachmentID`, validating disk hits
+    /// against the active `0700` cache directory.
+    public func originalDownloadState(for attachmentID: String) -> MumboOriginalDownloadState {
+        var evictedChange: MumboOriginalDownloadStateChange?
+        let state: MumboOriginalDownloadState = {
+            lock.lock()
+            defer { lock.unlock() }
+            if let dir = directoryURL, let entry = diskEntries[attachmentID] {
+                if MumboPreviewFileExporter.isURLInsideDirectory(entry.fileURL, directory: dir),
+                   FileManager.default.fileExists(atPath: entry.fileURL.path) {
+                    if originalStates[attachmentID] != .ready(entry.fileURL) {
+                        originalStates[attachmentID] = .ready(entry.fileURL)
+                    }
+                    return .ready(entry.fileURL)
+                } else {
+                    removeDiskEntryLocked(for: attachmentID, deleteFile: false)
+                    if originalStates.removeValue(forKey: attachmentID) != nil {
+                        evictedChange = MumboOriginalDownloadStateChange(attachmentID: attachmentID, state: .idle)
+                    }
+                    return .idle
+                }
+            }
+            if let existing = originalStates[attachmentID] {
+                if case .ready = existing {
+                    originalStates.removeValue(forKey: attachmentID)
+                    evictedChange = MumboOriginalDownloadStateChange(attachmentID: attachmentID, state: .idle)
+                    return .idle
+                }
+                return existing
+            }
+            return .idle
+        }()
+        if let evictedChange {
+            notifyObservers([evictedChange])
+        }
+        return state
+    }
+
+    /// Subscribes to per-attachment `.original` download state transitions.
+    /// The observer is registered synchronously before this method returns so callers never miss
+    /// transitions triggered immediately after subscribing.
+    public func stateChanges() -> AsyncStream<MumboOriginalDownloadStateChange> {
+        let observerID = UUID()
+        return AsyncStream { continuation in
+            lock.lock()
+            stateObservers[observerID] = { change in
+                continuation.yield(change)
+            }
+            lock.unlock()
+
+            continuation.onTermination = { [weak self] _ in
+                guard let self else { return }
+                self.lock.lock()
+                self.stateObservers.removeValue(forKey: observerID)
+                self.lock.unlock()
+            }
+        }
     }
 
     public func diskEntryMetadata(for attachmentID: String) -> MumboAttachmentPrefetchEntry? {
@@ -725,17 +897,25 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         }
 
         let resolvedPixels = pixelSize ?? MumboImageIODecoder.pixelDimensions(from: data, mimeType: mimeType) ?? .zero
+        var changesToEmit: [MumboOriginalDownloadStateChange] = []
 
         lock.lock()
-        defer { lock.unlock() }
         guard epoch == expectedEpoch else {
+            lock.unlock()
             return nil
         }
-        let dir = try ensureDirectoryLocked()
-        let filename = Self.sanitizedCacheFilename(attachmentID: attachmentID, mimeType: mimeType)
-        let fileURL = dir.appendingPathComponent(filename, isDirectory: false).standardizedFileURL
-        guard MumboPreviewFileExporter.isURLInsideDirectory(fileURL, directory: dir) else {
-            throw MumboPreviewExportError.pathTraversalRejected
+        let dir: URL
+        let fileURL: URL
+        do {
+            dir = try ensureDirectoryLocked()
+            let filename = Self.sanitizedCacheFilename(attachmentID: attachmentID, mimeType: mimeType)
+            fileURL = dir.appendingPathComponent(filename, isDirectory: false).standardizedFileURL
+            guard MumboPreviewFileExporter.isURLInsideDirectory(fileURL, directory: dir) else {
+                throw MumboPreviewExportError.pathTraversalRejected
+            }
+        } catch {
+            lock.unlock()
+            throw error
         }
 
         let fm = FileManager.default
@@ -751,7 +931,8 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
             attributes: [.posixPermissions: NSNumber(value: 0o600)]
         )
         guard created else {
-            throw MumboPreviewExportError.fileWriteFailed(filename)
+            lock.unlock()
+            throw MumboPreviewExportError.fileWriteFailed(fileURL.lastPathComponent)
         }
         do {
             try fm.setAttributes(
@@ -760,6 +941,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
             )
         } catch {
             try? fm.removeItem(at: fileURL)
+            lock.unlock()
             throw error
         }
 
@@ -773,15 +955,188 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         )
         currentDiskBytes += data.count
         promoteDiskKeyLocked(attachmentID)
-        evictDiskIfNeededLocked()
-        return diskEntries[attachmentID]?.fileURL
+        let evictedIDs = evictDiskIfNeededLocked()
+        for evictedID in evictedIDs where evictedID != attachmentID {
+            if originalStates.removeValue(forKey: evictedID) != nil {
+                changesToEmit.append(MumboOriginalDownloadStateChange(attachmentID: evictedID, state: .idle))
+            }
+        }
+        let storedURL = diskEntries[attachmentID]?.fileURL
+        if let storedURL {
+            if originalStates[attachmentID] != .ready(storedURL) {
+                originalStates[attachmentID] = .ready(storedURL)
+                changesToEmit.append(MumboOriginalDownloadStateChange(attachmentID: attachmentID, state: .ready(storedURL)))
+            }
+        } else if originalStates.removeValue(forKey: attachmentID) != nil {
+            changesToEmit.append(MumboOriginalDownloadStateChange(attachmentID: attachmentID, state: .idle))
+        }
+        lock.unlock()
+
+        if !changesToEmit.isEmpty {
+            notifyObservers(changesToEmit)
+        }
+        return storedURL
     }
 
-    // MARK: - Visibility / Hover Prefetch & Coalesced Loading
+    // MARK: - Eager On-Receipt Pre-Download Queue & Coalesced Loading
+
+    /// Enqueues bounded, deduplicated background `.original` downloads for received/visible
+    /// attachments. Already-cached, in-flight, queued, and already-failed attachments are skipped
+    /// so SwiftUI re-renders never trigger duplicate downloads or infinite retry loops.
+    ///
+    /// Eager downloads are never canceled by `cancelPrefetch(attachmentID:)` (mouse unhover);
+    /// they are deterministically canceled only on `clearForChannelSwitch()`,
+    /// `clearForServerSwitch()`, `clearAll()`, or app termination.
+    public func enqueueEagerOriginalDownloads(
+        attachmentIDs: [String],
+        metadataByID: [String: MumboAttachment] = [:],
+        loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data
+    ) {
+        guard !attachmentIDs.isEmpty else { return }
+        var seen = Set<String>()
+        var changesToEmit: [MumboOriginalDownloadStateChange] = []
+
+        lock.lock()
+        let currentEpoch = epoch
+        for rawID in attachmentIDs {
+            let attID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !attID.isEmpty, seen.insert(attID).inserted else { continue }
+
+            // Already materialized on disk inside the active 0700 directory.
+            if let dir = directoryURL,
+               let entry = diskEntries[attID],
+               MumboPreviewFileExporter.isURLInsideDirectory(entry.fileURL, directory: dir),
+               FileManager.default.fileExists(atPath: entry.fileURL.path) {
+                if originalStates[attID] != .ready(entry.fileURL) {
+                    originalStates[attID] = .ready(entry.fileURL)
+                    changesToEmit.append(MumboOriginalDownloadStateChange(attachmentID: attID, state: .ready(entry.fileURL)))
+                }
+                continue
+            }
+
+            // Already active or queued as eager download.
+            if activeEagerIDs.contains(attID) || queuedEagerIDs.contains(attID) {
+                continue
+            }
+
+            // Do not auto-retry failed entries on passive timeline re-renders.
+            if case .failed = originalStates[attID] {
+                continue
+            }
+
+            // Join an already-running non-eager request and promote it to eager so unhover won't cancel it.
+            let key = RequestKey(attachmentID: attID, variant: .original)
+            if let existing = inFlightRequests[key], existing.epoch == currentEpoch {
+                existing.isEager = true
+                activeEagerIDs.insert(attID)
+                if originalStates[attID] != .downloading {
+                    originalStates[attID] = .downloading
+                    changesToEmit.append(MumboOriginalDownloadStateChange(attachmentID: attID, state: .downloading))
+                }
+                startEagerTrackerLocked(
+                    attachmentID: attID,
+                    epoch: currentEpoch,
+                    request: existing
+                )
+                continue
+            }
+
+            eagerQueue.append(
+                EagerQueueItem(
+                    attachmentID: attID,
+                    metadata: metadataByID[attID],
+                    loadData: loadData,
+                    epoch: currentEpoch
+                )
+            )
+            queuedEagerIDs.insert(attID)
+            if originalStates[attID] != .downloading {
+                originalStates[attID] = .downloading
+                changesToEmit.append(MumboOriginalDownloadStateChange(attachmentID: attID, state: .downloading))
+            }
+        }
+        pumpEagerQueueLocked()
+        lock.unlock()
+
+        if !changesToEmit.isEmpty {
+            notifyObservers(changesToEmit)
+        }
+    }
+
+    /// Explicitly retries a failed (or idle) `.original` download at the front of the bounded queue.
+    public func retryOriginalDownload(
+        attachmentID: String,
+        metadata: MumboAttachment? = nil,
+        loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data
+    ) {
+        let attID = attachmentID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !attID.isEmpty else { return }
+        var changesToEmit: [MumboOriginalDownloadStateChange] = []
+
+        lock.lock()
+        let currentEpoch = epoch
+        if let dir = directoryURL,
+           let entry = diskEntries[attID],
+           MumboPreviewFileExporter.isURLInsideDirectory(entry.fileURL, directory: dir),
+           FileManager.default.fileExists(atPath: entry.fileURL.path) {
+            if originalStates[attID] != .ready(entry.fileURL) {
+                originalStates[attID] = .ready(entry.fileURL)
+                changesToEmit.append(MumboOriginalDownloadStateChange(attachmentID: attID, state: .ready(entry.fileURL)))
+            }
+            lock.unlock()
+            if !changesToEmit.isEmpty { notifyObservers(changesToEmit) }
+            return
+        }
+
+        if activeEagerIDs.contains(attID) || queuedEagerIDs.contains(attID) {
+            lock.unlock()
+            return
+        }
+
+        let key = RequestKey(attachmentID: attID, variant: .original)
+        if let existing = inFlightRequests[key], existing.epoch == currentEpoch {
+            existing.isEager = true
+            activeEagerIDs.insert(attID)
+            if originalStates[attID] != .downloading {
+                originalStates[attID] = .downloading
+                changesToEmit.append(MumboOriginalDownloadStateChange(attachmentID: attID, state: .downloading))
+            }
+            startEagerTrackerLocked(
+                attachmentID: attID,
+                epoch: currentEpoch,
+                request: existing
+            )
+            lock.unlock()
+            if !changesToEmit.isEmpty { notifyObservers(changesToEmit) }
+            return
+        }
+
+        // Insert user-initiated retry at the front of the queue so it runs promptly.
+        eagerQueue.insert(
+            EagerQueueItem(
+                attachmentID: attID,
+                metadata: metadata,
+                loadData: loadData,
+                epoch: currentEpoch
+            ),
+            at: 0
+        )
+        queuedEagerIDs.insert(attID)
+        if originalStates[attID] != .downloading {
+            originalStates[attID] = .downloading
+            changesToEmit.append(MumboOriginalDownloadStateChange(attachmentID: attID, state: .downloading))
+        }
+        pumpEagerQueueLocked()
+        lock.unlock()
+
+        if !changesToEmit.isEmpty {
+            notifyObservers(changesToEmit)
+        }
+    }
 
     /// Starts (or joins) a coalesced background `.original` prefetch for `attachmentID`.
     /// Calling `cancelPrefetch(attachmentID:)` cancels the task only if no foreground caller
-    /// (such as an active Quick Look open) is awaiting the same request.
+    /// (such as an active Quick Look open) or eager download is relying on it.
     @discardableResult
     public func prefetchOriginal(
         attachmentID: String,
@@ -869,12 +1224,14 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
     }
 
     /// Cancels a hover/visibility-only prefetch task for `attachmentID` when no foreground waiter
-    /// is relying on it.
+    /// or eager on-receipt download is relying on it.
     public func cancelPrefetch(attachmentID: String) {
         let key = RequestKey(attachmentID: attachmentID, variant: .original)
         var taskToCancel: Task<OriginalLoadResult, Error>?
         lock.lock()
-        if let request = inFlightRequests[key], request.foregroundWaiters == 0 {
+        if let request = inFlightRequests[key],
+           request.foregroundWaiters == 0,
+           !request.isEager {
             inFlightRequests.removeValue(forKey: key)
             taskToCancel = request.task
         }
@@ -886,15 +1243,35 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         attachmentID: String,
         metadata: MumboAttachment?,
         isForeground: Bool,
+        isEager: Bool = false,
+        loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data
+    ) -> InFlightRequest {
+        lock.lock()
+        defer { lock.unlock() }
+        return startOrJoinOriginalRequestLocked(
+            attachmentID: attachmentID,
+            metadata: metadata,
+            isForeground: isForeground,
+            isEager: isEager,
+            loadData: loadData
+        )
+    }
+
+    private func startOrJoinOriginalRequestLocked(
+        attachmentID: String,
+        metadata: MumboAttachment?,
+        isForeground: Bool,
+        isEager: Bool,
         loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data
     ) -> InFlightRequest {
         let key = RequestKey(attachmentID: attachmentID, variant: .original)
-        lock.lock()
         if let existing = inFlightRequests[key], existing.epoch == epoch {
             if isForeground {
                 existing.foregroundWaiters += 1
             }
-            lock.unlock()
+            if isEager {
+                existing.isEager = true
+            }
             return existing
         }
 
@@ -947,11 +1324,144 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
             requestID: requestID,
             epoch: currentEpoch,
             task: task,
-            foregroundWaiters: isForeground ? 1 : 0
+            foregroundWaiters: isForeground ? 1 : 0,
+            isEager: isEager
         )
         inFlightRequests[key] = request
-        lock.unlock()
         return request
+    }
+
+    private func pumpEagerQueueLocked() {
+        while activeEagerIDs.count < maxConcurrentEagerDownloads, !eagerQueue.isEmpty {
+            let item = eagerQueue.removeFirst()
+            queuedEagerIDs.remove(item.attachmentID)
+            guard item.epoch == epoch else { continue }
+            guard !activeEagerIDs.contains(item.attachmentID) else { continue }
+
+            // Re-verify disk cache in case another caller populated it while queued.
+            if let dir = directoryURL,
+               let entry = diskEntries[item.attachmentID],
+               MumboPreviewFileExporter.isURLInsideDirectory(entry.fileURL, directory: dir),
+               FileManager.default.fileExists(atPath: entry.fileURL.path) {
+                originalStates[item.attachmentID] = .ready(entry.fileURL)
+                continue
+            }
+
+            activeEagerIDs.insert(item.attachmentID)
+            originalStates[item.attachmentID] = .downloading
+            let request = startOrJoinOriginalRequestLocked(
+                attachmentID: item.attachmentID,
+                metadata: item.metadata,
+                isForeground: false,
+                isEager: true,
+                loadData: item.loadData
+            )
+            startEagerTrackerLocked(
+                attachmentID: item.attachmentID,
+                epoch: item.epoch,
+                request: request
+            )
+        }
+    }
+
+    private func startEagerTrackerLocked(
+        attachmentID: String,
+        epoch expectedEpoch: UInt64,
+        request: InFlightRequest
+    ) {
+        let tracker = Task { [weak self] in
+            var resultState: MumboOriginalDownloadState?
+            do {
+                let outcome = try await request.task.value
+                switch outcome {
+                case let .cached(url):
+                    resultState = .ready(url)
+                case .uncached:
+                    resultState = .failed("Image exceeds local cache limit.")
+                case .cancelled:
+                    resultState = .idle
+                }
+            } catch is CancellationError {
+                resultState = .idle
+            } catch {
+                resultState = .failed(Self.sanitizedFailureMessage(for: error))
+            }
+
+            self?.completeEagerRequest(
+                attachmentID: attachmentID,
+                expectedEpoch: expectedEpoch,
+                resultState: resultState
+            )
+        }
+        activeEagerTasks[attachmentID] = tracker
+    }
+
+    private func completeEagerRequest(
+        attachmentID: String,
+        expectedEpoch: UInt64,
+        resultState: MumboOriginalDownloadState?
+    ) {
+        var changesToEmit: [MumboOriginalDownloadStateChange] = []
+        lock.lock()
+        activeEagerTasks.removeValue(forKey: attachmentID)
+        activeEagerIDs.remove(attachmentID)
+        if epoch == expectedEpoch, let resultState {
+            let shouldOverwrite: Bool
+            if case .ready = originalStates[attachmentID], case .idle = resultState {
+                shouldOverwrite = false
+            } else {
+                shouldOverwrite = true
+            }
+            if shouldOverwrite && originalStates[attachmentID] != resultState {
+                if resultState == .idle {
+                    originalStates.removeValue(forKey: attachmentID)
+                } else {
+                    originalStates[attachmentID] = resultState
+                }
+                changesToEmit.append(
+                    MumboOriginalDownloadStateChange(attachmentID: attachmentID, state: resultState)
+                )
+            }
+        }
+        pumpEagerQueueLocked()
+        lock.unlock()
+
+        if !changesToEmit.isEmpty {
+            notifyObservers(changesToEmit)
+        }
+    }
+
+    /// Maps download errors to concise, secret-free user-facing messages (never logs raw URLs or tokens).
+    static func sanitizedFailureMessage(for error: Error) -> String {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut:
+                return "Request timed out"
+            case .notConnectedToInternet, .networkConnectionLost:
+                return "Network connection lost"
+            case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                return "Unable to reach server"
+            default:
+                return "Download failed"
+            }
+        }
+        if error is MumboPreviewExportError {
+            return "Could not save image locally"
+        }
+        return "Download failed"
+    }
+
+    private func notifyObservers(_ changes: [MumboOriginalDownloadStateChange]) {
+        guard !changes.isEmpty else { return }
+        lock.lock()
+        let observers = Array(stateObservers.values)
+        lock.unlock()
+        guard !observers.isEmpty else { return }
+        for change in changes {
+            for observer in observers {
+                observer(change)
+            }
+        }
     }
 
     // MARK: - Deterministic Cleanup
@@ -966,13 +1476,22 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         clearAll()
     }
 
-    /// Deterministically cancels all in-flight tasks, advances the epoch so late responses never
-    /// recreate files, empties memory LRU, and deletes the `0700` temp-disk directory and files.
+    /// Deterministically cancels all in-flight tasks, clears the eager download queue, advances the
+    /// epoch so late responses never recreate files, empties memory LRU, and deletes the `0700`
+    /// temp-disk directory and files.
     public func clearAll() {
         lock.lock()
         epoch &+= 1
         let tasksToCancel = inFlightRequests.values.map(\.task)
         inFlightRequests.removeAll()
+        let trackerTasksToCancel = Array(activeEagerTasks.values)
+        activeEagerTasks.removeAll()
+        activeEagerIDs.removeAll()
+        eagerQueue.removeAll()
+        queuedEagerIDs.removeAll()
+
+        let clearedIDs = Set(originalStates.keys).union(diskEntries.keys)
+        originalStates.removeAll()
 
         memoryEntries.removeAll()
         memoryOrder.removeAll()
@@ -990,6 +1509,9 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         for task in tasksToCancel {
             task.cancel()
         }
+        for tracker in trackerTasksToCancel {
+            tracker.cancel()
+        }
 
         let fm = FileManager.default
         for url in fileURLs {
@@ -997,6 +1519,11 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         }
         if let dirToRemove {
             try? fm.removeItem(at: dirToRemove)
+        }
+
+        if !clearedIDs.isEmpty {
+            let changes = clearedIDs.map { MumboOriginalDownloadStateChange(attachmentID: $0, state: .idle) }
+            notifyObservers(changes)
         }
     }
 
@@ -1103,14 +1630,18 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         }
     }
 
-    private func evictDiskIfNeededLocked() {
+    @discardableResult
+    private func evictDiskIfNeededLocked() -> [String] {
+        var evictedIDs: [String] = []
         while (currentDiskBytes > maxDiskBytes || diskEntries.count > maxDiskItems),
               !diskOrder.isEmpty {
             let oldestID = diskOrder.removeFirst()
             if let removed = diskEntries.removeValue(forKey: oldestID) {
                 currentDiskBytes = max(0, currentDiskBytes - removed.byteCount)
                 try? FileManager.default.removeItem(at: removed.fileURL)
+                evictedIDs.append(oldestID)
             }
         }
+        return evictedIDs
     }
 }

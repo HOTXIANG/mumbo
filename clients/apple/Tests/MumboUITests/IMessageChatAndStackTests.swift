@@ -569,4 +569,35 @@ final class IMessageChatAndStackTests: XCTestCase {
             IMessageMotionTokens.reducedMotionFade
         )
     }
+
+    func testPhotoStackCyclingAndModeToggleRemainIndependentOfDownloadGate() {
+        var stack = IMessagePhotoStackState(count: 3, initialIndex: 0)
+        let dummyURL = URL(fileURLWithPath: "/tmp/synthetic-ready.png")
+
+        // While active image is downloading or failed, Quick Look open gate blocks opening,
+        // while stack cycling and mode toggling stay fully responsive.
+        XCTAssertFalse(MumboQuickLookOpenGate.evaluate(state: .idle).isAllowed)
+        XCTAssertFalse(MumboQuickLookOpenGate.evaluate(state: .downloading).isAllowed)
+        XCTAssertEqual(MumboQuickLookOpenGate.evaluate(state: .downloading), .blockedDownloading)
+        XCTAssertEqual(
+            MumboQuickLookOpenGate.evaluate(state: .failed("Request timed out")),
+            .retryRequired("Request timed out")
+        )
+        XCTAssertEqual(
+            MumboQuickLookOpenGate.evaluate(state: .ready(dummyURL)),
+            .allowed(dummyURL)
+        )
+
+        stack.stepForward()
+        XCTAssertEqual(stack.activeIndex, 1)
+        XCTAssertEqual(stack.badgeText, "2 / 3")
+
+        stack.toggleMode()
+        XCTAssertEqual(stack.mode, .grid)
+        stack.toggleMode()
+        XCTAssertEqual(stack.mode, .stack)
+
+        XCTAssertTrue(stack.applySwipe(translationWidth: -52))
+        XCTAssertEqual(stack.activeIndex, 2)
+    }
 }

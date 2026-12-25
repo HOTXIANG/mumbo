@@ -228,7 +228,7 @@ public struct MessagesView: View {
     @State private var openingAttachmentID: String?
     @StateObject private var previewExporterHolder = PreviewExporterHolder()
     #elseif os(macOS)
-    @StateObject private var macQuickLookController = MacQuickLookPanelController()
+    @StateObject private var macQuickLookController: MacQuickLookPanelController
     @State private var isMacQuickLookOpen: Bool = false
     #endif
     @State private var previewNotice: String?
@@ -318,6 +318,11 @@ public struct MessagesView: View {
         self.onUploadImage = onUploadImage
         self.onLoadAttachmentData = onLoadAttachmentData
         self.onCleanupGalleryPreviews = onCleanupGalleryPreviews
+        #if os(macOS)
+        self._macQuickLookController = StateObject(
+            wrappedValue: MacQuickLookPanelController(prefetchCache: prefetchCache)
+        )
+        #endif
     }
 
     private var visibleMessages: [MumboChatMessage] {
@@ -327,6 +332,34 @@ public struct MessagesView: View {
             }
             return !(socialPreferences[message.senderID]?.isIgnored ?? false)
         }
+    }
+
+    private var timelineAttachmentIDs: [String] {
+        var ids: [String] = []
+        var seen = Set<String>()
+        for message in visibleMessages.reversed() {
+            for attID in message.attachmentIDs where seen.insert(attID).inserted {
+                ids.append(attID)
+            }
+        }
+        return ids
+    }
+
+    private func triggerEagerOriginalPrefetch(for sourceMessages: [MumboChatMessage]) {
+        guard let prefetchCache, let onLoadAttachmentData else { return }
+        var ids: [String] = []
+        var seen = Set<String>()
+        for message in sourceMessages.reversed() {
+            for attID in message.attachmentIDs where seen.insert(attID).inserted {
+                ids.append(attID)
+            }
+        }
+        guard !ids.isEmpty else { return }
+        prefetchCache.enqueueEagerOriginalDownloads(
+            attachmentIDs: ids,
+            metadataByID: attachmentsByID,
+            loadData: onLoadAttachmentData
+        )
     }
 
     private var activeOpeningAttachmentID: String? {
@@ -562,7 +595,11 @@ public struct MessagesView: View {
                             knownMessageIDs = Set(visibleMessages.map(\.id))
                             hasSeededInitialMessages = true
                         }
+                        triggerEagerOriginalPrefetch(for: visibleMessages)
                         reportLatestReadIfVisible()
+                    }
+                    .onChange(of: timelineAttachmentIDs) { _, _ in
+                        triggerEagerOriginalPrefetch(for: visibleMessages)
                     }
                     .onChange(of: scenePhase) { _, newPhase in
                         if newPhase == .active {
@@ -679,6 +716,14 @@ public struct MessagesView: View {
             handlePasteProviders(providers)
         }
         .onAppear {
+            let cache = prefetchCache
+            macQuickLookController.prefetchCache = cache
+            macQuickLookController.isTargetOpenAllowed = { [weak cache] targetID in
+                guard let cache else { return true }
+                return MumboQuickLookOpenGate.evaluate(
+                    state: cache.originalDownloadState(for: targetID)
+                ).isAllowed
+            }
             macQuickLookController.onStateChanged = { open in
                 isMacQuickLookOpen = open
             }
@@ -693,6 +738,8 @@ public struct MessagesView: View {
             dismissQuickLookForChannelSwitch()
             uploadNotice = nil
             previewNotice = nil
+            let channelMessages = visibleMessages.filter { $0.channelID == newChannelID }
+            triggerEagerOriginalPrefetch(for: channelMessages)
         }
         #if os(iOS)
         .onChange(of: selectedPhotoItems) { _, newItems in
@@ -1643,6 +1690,23 @@ public struct MessagesView: View {
     }
 
     private func openAttachmentByID(_ attachmentID: String) {
+        if let prefetchCache {
+            switch MumboQuickLookOpenGate.evaluate(state: prefetchCache.originalDownloadState(for: attachmentID)) {
+            case .allowed:
+                break
+            case .blockedDownloading, .retryRequired:
+                return
+            case .blockedNotReady:
+                if let onLoadAttachmentData {
+                    prefetchCache.enqueueEagerOriginalDownloads(
+                        attachmentIDs: [attachmentID],
+                        metadataByID: attachmentsByID,
+                        loadData: onLoadAttachmentData
+                    )
+                }
+                return
+            }
+        }
         for message in visibleMessages {
             if let index = message.attachmentIDs.firstIndex(of: attachmentID) {
                 openAttachmentInNativeViewer(
@@ -1663,6 +1727,7 @@ public struct MessagesView: View {
         quickLookSession = nil
         cleanupIOSQuickLookSession()
         quickLookState.resetForChannelSwitch()
+        prefetchCache?.clearForChannelSwitch()
         #endif
         quickLookFrameStore.clearAll()
     }
@@ -1684,17 +1749,74 @@ public struct MessagesView: View {
               attachmentIDs.indices.contains(initialIndex) else {
             return
         }
+        let targetID = attachmentIDs[initialIndex]
+        if let prefetchCache {
+            switch MumboQuickLookOpenGate.evaluate(state: prefetchCache.originalDownloadState(for: targetID)) {
+            case .allowed:
+                break
+            case .blockedDownloading, .retryRequired:
+                return
+            case .blockedNotReady:
+                prefetchCache.enqueueEagerOriginalDownloads(
+                    attachmentIDs: attachmentIDs,
+                    metadataByID: attachmentsByID,
+                    loadData: onLoadAttachmentData
+                )
+                return
+            }
+        }
         previewNotice = nil
 
         #if os(macOS)
+        macQuickLookController.prefetchCache = prefetchCache
         macQuickLookController.present(
             attachmentIDs: attachmentIDs,
             initialIndex: initialIndex,
             metadataByID: attachmentsByID,
+            requireCachedOriginal: prefetchCache != nil,
             loadData: onLoadAttachmentData
         )
         #elseif os(iOS)
-        let targetID = attachmentIDs[initialIndex]
+        // Zero-wait local-disk fast path when eager `.original` cache already holds `targetID`.
+        if let prefetchCache, let cachedURL = prefetchCache.cachedOriginalFileURL(for: targetID) {
+            let metadataSnapshot = attachmentsByID
+            var items: [NativeQuickLookItem] = []
+            var resolvedIndex = 0
+            for (idx, attID) in attachmentIDs.enumerated() {
+                if idx == initialIndex {
+                    resolvedIndex = items.count
+                    items.append(
+                        NativeQuickLookItem(
+                            attachmentID: attID,
+                            fileURL: cachedURL,
+                            pixelSize: prefetchCache.cachedOriginalPixelSize(for: attID)
+                        )
+                    )
+                } else if let siblingURL = prefetchCache.cachedOriginalFileURL(for: attID) {
+                    items.append(
+                        NativeQuickLookItem(
+                            attachmentID: attID,
+                            fileURL: siblingURL,
+                            pixelSize: prefetchCache.cachedOriginalPixelSize(for: attID)
+                        )
+                    )
+                }
+            }
+            guard quickLookState.beginOpen(
+                attachmentIDs: items.map(\.attachmentID),
+                initialIndex: resolvedIndex
+            ) != nil else {
+                return
+            }
+            openingAttachmentID = nil
+            quickLookSession = NativeQuickLookSession(
+                items: items,
+                initialIndex: resolvedIndex
+            )
+            _ = metadataSnapshot
+            return
+        }
+
         openingAttachmentID = targetID
         let exporter = previewExporterHolder.beginNewSessionExporter()
         guard let generation = quickLookState.beginOpen(

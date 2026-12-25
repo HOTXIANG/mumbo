@@ -245,6 +245,7 @@ public struct IMessagePhotoStackView: View {
     @State private var isHovered: Bool = false
     @State private var decodedImages: [String: PlatformImage] = [:]
     @State private var upgradedOriginalIDs: Set<String> = []
+    @State private var originalStates: [String: MumboOriginalDownloadState] = [:]
     @State private var failedIDs: Set<String> = []
     @State private var loadingIDs: Set<String> = []
     @Environment(\.colorScheme) private var colorScheme
@@ -331,6 +332,14 @@ public struct IMessagePhotoStackView: View {
                     initialMode: stackState.mode
                 )
             }
+            startEagerOriginalDownloads()
+        }
+        .onAppear {
+            syncOriginalStatesFromCache()
+            startEagerOriginalDownloads()
+        }
+        .task(id: "\(attachmentIDs.joined(separator: ","))|\(Int(MumboRetinaDecodeTarget.normalizedScale(displayScale) * 10))") {
+            await observeOriginalDownloadStates()
         }
         .onDisappear {
             lockedDragDirection = .undecided
@@ -338,7 +347,6 @@ public struct IMessagePhotoStackView: View {
             onInteractionLockChange?(false)
             for attID in attachmentIDs {
                 onHoverChange?(attID, false)
-                prefetchCache?.cancelPrefetch(attachmentID: attID)
                 frameStore?.unregister(attachmentID: attID)
             }
         }
@@ -375,9 +383,11 @@ public struct IMessagePhotoStackView: View {
             )
         }()
         let isOpening = (openingAttachmentID == attachmentID)
+        let origState = originalState(for: attachmentID)
+        let isBlockedDownloading = isOpenBlockedByDownload(for: attachmentID)
 
         return Button {
-            openQuickLook(at: 0)
+            handleCardPrimaryAction(attachmentID: attachmentID, at: 0)
         } label: {
             ZStack {
                 if let image {
@@ -403,6 +413,17 @@ public struct IMessagePhotoStackView: View {
                 }
             }
             .frame(width: cardSize.width, height: cardSize.height)
+            .overlay(alignment: .bottomTrailing) {
+                if shouldShowOriginalBadge(for: attachmentID) && !isOpening {
+                    MumboOriginalDownloadBadge(
+                        state: origState,
+                        isCompact: false,
+                        onRetry: { retryOriginalDownload(attachmentID) }
+                    )
+                    .padding(8)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
+                }
+            }
             .clipShape(shape)
             .overlay(
                 shape.strokeBorder(
@@ -426,12 +447,11 @@ public struct IMessagePhotoStackView: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(isOpening)
+        .disabled(isOpening || isBlockedDownloading)
         #if os(macOS)
         .onHover { hovering in
             onHoverChange?(attachmentID, hovering)
             onInteractionLockChange?(hovering)
-            handleOriginalPrefetch(attachmentID: attachmentID, hovering: hovering)
         }
         #endif
         .onAppear {
@@ -442,14 +462,17 @@ public struct IMessagePhotoStackView: View {
         .task(id: "\(attachmentID)-\(Int(cardSize.width))x\(Int(cardSize.height))-\(Int(MumboRetinaDecodeTarget.normalizedScale(displayScale) * 10))") {
             await loadThumbnailIfNeeded(attachmentID, logicalSize: cardSize)
         }
-        .accessibilityLabel(singleImageAccessibilityLabel(metadata: metadata))
-        .accessibilityHint(quickLookAccessibilityHint)
+        .accessibilityLabel(singleImageAccessibilityLabel(metadata: metadata, state: origState))
+        .accessibilityHint(quickLookAccessibilityHint(for: attachmentID))
     }
 
     // MARK: - Multi-Image Photo Stack & Grid
 
     private var multiImageContainer: some View {
         let current = effectiveState
+        let activeID = attachmentIDs.indices.contains(current.activeIndex)
+            ? attachmentIDs[current.activeIndex]
+            : nil
         return VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 6) {
             Group {
                 if current.mode == .stack {
@@ -462,14 +485,20 @@ public struct IMessagePhotoStackView: View {
             }
         }
         .accessibilityElement(children: current.mode == .stack ? .ignore : .contain)
-        .accessibilityLabel(current.mode == .stack ? current.accessibilitySummary : "Photo grid, \(attachmentIDs.count) images")
-        .accessibilityHint(current.mode == .stack ? quickLookAccessibilityHint : "")
+        .accessibilityLabel(current.mode == .stack ? stackAccessibilitySummary(current: current, activeID: activeID) : "Photo grid, \(attachmentIDs.count) images")
+        .accessibilityHint(current.mode == .stack ? (activeID.map { quickLookAccessibilityHint(for: $0) } ?? "") : "")
         .accessibilityActions {
             if current.mode == .stack {
                 Button("Next photo") { cycleForward() }
                 Button("Previous photo") { cycleBackward() }
                 Button("Switch to grid view") { toggleLayoutMode() }
-                Button("Open in Quick Look") { openQuickLook(at: current.activeIndex) }
+                if let activeID {
+                    if case .failed = originalState(for: activeID), shouldUseEagerCacheGate {
+                        Button("Retry download") { retryOriginalDownload(activeID) }
+                    } else if !isOpenBlockedByDownload(for: activeID) {
+                        Button("Open in Quick Look") { openQuickLook(at: current.activeIndex) }
+                    }
+                }
             }
         }
     }
@@ -593,8 +622,6 @@ public struct IMessagePhotoStackView: View {
                         if isHovered {
                             onHoverChange?(activeID, false)
                             onHoverChange?(newActiveID, true)
-                            handleOriginalPrefetch(attachmentID: activeID, hovering: false)
-                            handleOriginalPrefetch(attachmentID: newActiveID, hovering: true)
                         }
                         triggerSelectionHaptic()
                     }
@@ -614,7 +641,6 @@ public struct IMessagePhotoStackView: View {
             if attachmentIDs.indices.contains(currentIndex) {
                 let currentID = attachmentIDs[currentIndex]
                 onHoverChange?(currentID, hovering)
-                handleOriginalPrefetch(attachmentID: currentID, hovering: hovering)
             }
         }
         #endif
@@ -629,7 +655,17 @@ public struct IMessagePhotoStackView: View {
             return .handled
         }
         .onKeyPress(.space) {
-            openQuickLook(at: effectiveState.activeIndex)
+            let idx = effectiveState.activeIndex
+            if attachmentIDs.indices.contains(idx) {
+                let attID = attachmentIDs[idx]
+                guard !isOpenBlockedByDownload(for: attID) else {
+                    return .handled
+                }
+                if case .failed = originalState(for: attID), shouldUseEagerCacheGate {
+                    return .handled
+                }
+            }
+            openQuickLook(at: idx)
             return .handled
         }
     }
@@ -645,10 +681,12 @@ public struct IMessagePhotoStackView: View {
             style: .continuous
         )
         let image = resolvedImage(for: attachmentID)
+        let origState = originalState(for: attachmentID)
+        let isBlockedTop = isTopCard && isOpenBlockedByDownload(for: attachmentID)
 
         return Button {
             if isTopCard {
-                openQuickLook(at: stackState.activeIndex)
+                handleCardPrimaryAction(attachmentID: attachmentID, at: stackState.activeIndex)
             } else {
                 cycleForward()
             }
@@ -676,6 +714,17 @@ public struct IMessagePhotoStackView: View {
                 }
             }
             .frame(width: size.width, height: size.height)
+            .overlay(alignment: .bottomTrailing) {
+                if isTopCard && shouldShowOriginalBadge(for: attachmentID) && !isOpening {
+                    MumboOriginalDownloadBadge(
+                        state: origState,
+                        isCompact: false,
+                        onRetry: { retryOriginalDownload(attachmentID) }
+                    )
+                    .padding(8)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
+                }
+            }
             .clipShape(shape)
             .overlay(
                 shape.strokeBorder(
@@ -700,7 +749,7 @@ public struct IMessagePhotoStackView: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(isOpening)
+        .disabled(isOpening || isBlockedTop)
     }
 
     private var twoColumnGrid: some View {
@@ -742,9 +791,11 @@ public struct IMessagePhotoStackView: View {
         )
         let image = resolvedImage(for: attachmentID)
         let isOpening = (openingAttachmentID == attachmentID)
+        let origState = originalState(for: attachmentID)
+        let isBlockedDownloading = isOpenBlockedByDownload(for: attachmentID)
 
         return Button {
-            openQuickLook(at: index)
+            handleCardPrimaryAction(attachmentID: attachmentID, at: index)
         } label: {
             ZStack {
                 shape
@@ -775,6 +826,17 @@ public struct IMessagePhotoStackView: View {
                 width: IMessagePhotoStackMetrics.gridTileWidth,
                 height: IMessagePhotoStackMetrics.gridTileHeight
             )
+            .overlay(alignment: .bottomTrailing) {
+                if shouldShowOriginalBadge(for: attachmentID) && !isOpening {
+                    MumboOriginalDownloadBadge(
+                        state: origState,
+                        isCompact: true,
+                        onRetry: { retryOriginalDownload(attachmentID) }
+                    )
+                    .padding(6)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
+                }
+            }
             .clipShape(shape)
             .overlay(
                 shape.strokeBorder(
@@ -799,16 +861,15 @@ public struct IMessagePhotoStackView: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(isOpening)
+        .disabled(isOpening || isBlockedDownloading)
         #if os(macOS)
         .onHover { hovering in
             onHoverChange?(attachmentID, hovering)
             onInteractionLockChange?(hovering)
-            handleOriginalPrefetch(attachmentID: attachmentID, hovering: hovering)
         }
         #endif
-        .accessibilityLabel("Photo \(index + 1) of \(attachmentIDs.count)")
-        .accessibilityHint(quickLookAccessibilityHint)
+        .accessibilityLabel(gridTileAccessibilityLabel(index: index, state: origState))
+        .accessibilityHint(quickLookAccessibilityHint(for: attachmentID))
     }
 
     // MARK: - Overlay Controls
@@ -935,17 +996,186 @@ public struct IMessagePhotoStackView: View {
         return CGSize(width: 224, height: 196)
     }
 
-    private func handleOriginalPrefetch(attachmentID: String, hovering: Bool) {
-        guard let prefetchCache, let loadData else { return }
-        if hovering {
-            prefetchCache.prefetchOriginal(
-                attachmentID: attachmentID,
-                metadata: attachmentsByID[attachmentID],
-                loadData: loadData
-            )
-        } else {
-            prefetchCache.cancelPrefetch(attachmentID: attachmentID)
+    private var shouldUseEagerCacheGate: Bool {
+        prefetchCache != nil && loadData != nil
+    }
+
+    private func originalState(for attachmentID: String) -> MumboOriginalDownloadState {
+        guard let prefetchCache else { return .idle }
+        if let tracked = originalStates[attachmentID] {
+            if case .idle = tracked {
+                let live = prefetchCache.originalDownloadState(for: attachmentID)
+                if live != .idle { return live }
+            }
+            return tracked
         }
+        return prefetchCache.originalDownloadState(for: attachmentID)
+    }
+
+    private func isOpenBlockedByDownload(for attachmentID: String) -> Bool {
+        guard shouldUseEagerCacheGate else { return false }
+        switch originalState(for: attachmentID) {
+        case .idle, .downloading:
+            return true
+        case .ready, .failed:
+            return false
+        }
+    }
+
+    private func shouldShowOriginalBadge(for attachmentID: String) -> Bool {
+        guard shouldUseEagerCacheGate else { return false }
+        return !originalState(for: attachmentID).isReady
+    }
+
+    private func handleCardPrimaryAction(attachmentID: String, at index: Int) {
+        guard shouldUseEagerCacheGate else {
+            openQuickLook(at: index)
+            return
+        }
+        switch MumboQuickLookOpenGate.evaluate(state: originalState(for: attachmentID)) {
+        case .allowed:
+            openQuickLook(at: index)
+        case .retryRequired:
+            retryOriginalDownload(attachmentID)
+        case .blockedDownloading, .blockedNotReady:
+            break
+        }
+    }
+
+    private func syncOriginalStatesFromCache() {
+        guard let prefetchCache else { return }
+        var updated = originalStates
+        for attID in attachmentIDs {
+            updated[attID] = prefetchCache.originalDownloadState(for: attID)
+        }
+        originalStates = updated
+    }
+
+    private func startEagerOriginalDownloads() {
+        guard let prefetchCache, let loadData, !attachmentIDs.isEmpty else { return }
+        prefetchCache.enqueueEagerOriginalDownloads(
+            attachmentIDs: attachmentIDs,
+            metadataByID: attachmentsByID,
+            loadData: loadData
+        )
+        syncOriginalStatesFromCache()
+    }
+
+    private func retryOriginalDownload(_ attachmentID: String) {
+        guard let prefetchCache, let loadData else { return }
+        withAnimation(reduceMotion ? IMessageMotionTokens.reducedMotionFade : .easeOut(duration: 0.16)) {
+            originalStates[attachmentID] = .downloading
+        }
+        prefetchCache.retryOriginalDownload(
+            attachmentID: attachmentID,
+            metadata: attachmentsByID[attachmentID],
+            loadData: loadData
+        )
+    }
+
+    private func observeOriginalDownloadStates() async {
+        guard let prefetchCache else { return }
+        let watchedIDs = Set(attachmentIDs)
+        guard !watchedIDs.isEmpty else { return }
+
+        let stream = prefetchCache.stateChanges()
+        startEagerOriginalDownloads()
+
+        // Upgrade any already-cached `.original` cards immediately.
+        for attID in attachmentIDs {
+            let state = prefetchCache.originalDownloadState(for: attID)
+            originalStates[attID] = state
+            if case let .ready(fileURL) = state {
+                await upgradeToReadyOriginal(attID, fileURL: fileURL)
+            }
+        }
+
+        for await change in stream {
+            guard !Task.isCancelled else { return }
+            guard watchedIDs.contains(change.attachmentID) else { continue }
+            withAnimation(reduceMotion ? IMessageMotionTokens.reducedMotionFade : .easeOut(duration: 0.16)) {
+                originalStates[change.attachmentID] = change.state
+            }
+            if case let .ready(fileURL) = change.state {
+                await upgradeToReadyOriginal(change.attachmentID, fileURL: fileURL)
+            } else if case .idle = change.state {
+                upgradedOriginalIDs.remove(change.attachmentID)
+            }
+        }
+    }
+
+    private func logicalSizeForCurrentPresentation(attachmentID: String) -> CGSize {
+        if attachmentIDs.count == 1 {
+            let metadata = attachmentsByID[attachmentID]
+            let sourceSize = MumboImageAspectSizer.resolvedSourceSize(
+                metadata: metadata,
+                decodedImage: resolvedImage(for: attachmentID)
+            )
+            if let sourceSize {
+                return MumboImageAspectSizer.cardSize(
+                    width: sourceSize.width,
+                    height: sourceSize.height,
+                    maxWidth: MumboImageAspectSizer.defaultMaxWidth,
+                    maxHeight: MumboImageAspectSizer.defaultMaxHeight,
+                    minTapDimension: MumboImageAspectSizer.minTapDimension
+                )
+            }
+            return MumboImageAspectSizer.fittedSize(
+                width: 0,
+                height: 0,
+                maxWidth: MumboImageAspectSizer.defaultMaxWidth,
+                maxHeight: MumboImageAspectSizer.defaultMaxHeight
+            )
+        }
+        if effectiveState.mode == .grid {
+            return CGSize(
+                width: IMessagePhotoStackMetrics.gridTileWidth,
+                height: IMessagePhotoStackMetrics.gridTileHeight
+            )
+        }
+        return resolvedStackCardSize()
+    }
+
+    private func upgradeToReadyOriginal(_ attachmentID: String, fileURL: URL) async {
+        let logicalSize = logicalSizeForCurrentPresentation(attachmentID: attachmentID)
+        let scale = MumboRetinaDecodeTarget.normalizedScale(displayScale)
+        let maxPixel = MumboRetinaDecodeTarget.maxPixelDimension(
+            logicalSize: logicalSize,
+            displayScale: scale
+        )
+        let mimeType = attachmentsByID[attachmentID]?.mimeType
+
+        if let cached = prefetchCache?.cachedImage(
+            attachmentID: attachmentID,
+            variant: .original,
+            maxPixelSize: maxPixel
+        ) {
+            decodedImages[attachmentID] = cached
+            upgradedOriginalIDs.insert(attachmentID)
+            failedIDs.remove(attachmentID)
+            frameStore?.updateImage(attachmentID: attachmentID, image: cached)
+            return
+        }
+
+        let decoded = await Task.detached(priority: .utility) {
+            MumboImageIODecoder.decodeThumbnail(
+                at: fileURL,
+                maxPixelSize: maxPixel,
+                displayScale: scale,
+                mimeType: mimeType
+            )
+        }.value
+        guard !Task.isCancelled, let decoded else { return }
+        decodedImages[attachmentID] = decoded
+        upgradedOriginalIDs.insert(attachmentID)
+        failedIDs.remove(attachmentID)
+        frameStore?.updateImage(attachmentID: attachmentID, image: decoded)
+        prefetchCache?.storeImage(
+            decoded,
+            attachmentID: attachmentID,
+            variant: .original,
+            maxPixelSize: maxPixel
+        )
     }
 
     private func loadThumbnailIfNeeded(_ attachmentID: String, logicalSize: CGSize) async {
@@ -964,7 +1194,18 @@ public struct IMessagePhotoStackView: View {
             decodedImages[attachmentID] = cachedOriginal
             upgradedOriginalIDs.insert(attachmentID)
             frameStore?.updateImage(attachmentID: attachmentID, image: cachedOriginal)
+            if let origURL = prefetchCache?.cachedOriginalFileURL(for: attachmentID) {
+                originalStates[attachmentID] = .ready(origURL)
+            }
             return
+        }
+
+        if let cachedOrigURL = prefetchCache?.cachedOriginalFileURL(for: attachmentID) {
+            originalStates[attachmentID] = .ready(cachedOrigURL)
+            await upgradeToReadyOriginal(attachmentID, fileURL: cachedOrigURL)
+            if decodedImages[attachmentID] != nil {
+                return
+            }
         }
 
         if resolvedImage(for: attachmentID) != nil && (prefetchCache == nil || upgradedOriginalIDs.contains(attachmentID)) {
@@ -979,24 +1220,29 @@ public struct IMessagePhotoStackView: View {
         failedIDs.remove(attachmentID)
         defer { loadingIDs.remove(attachmentID) }
 
+        // Ensure eager background `.original` download is started immediately on receipt/appear.
+        if let prefetchCache {
+            prefetchCache.enqueueEagerOriginalDownloads(
+                attachmentIDs: [attachmentID],
+                metadataByID: attachmentsByID,
+                loadData: loadData
+            )
+            originalStates[attachmentID] = prefetchCache.originalDownloadState(for: attachmentID)
+        }
+
         if let cachedThumb = prefetchCache?.cachedImage(
             attachmentID: attachmentID,
             variant: .thumb,
             maxPixelSize: maxPixel
         ) {
-            decodedImages[attachmentID] = cachedThumb
-            frameStore?.updateImage(attachmentID: attachmentID, image: cachedThumb)
-            let thumbPixels = MumboImageAspectSizer.pixelSize(of: cachedThumb) ?? .zero
-            if !MumboRetinaDecodeTarget.shouldUpgradeToOriginal(
-                thumbPixelSize: thumbPixels,
-                logicalSize: logicalSize,
-                displayScale: scale
-            ) {
-                return
+            if !upgradedOriginalIDs.contains(attachmentID) {
+                decodedImages[attachmentID] = cachedThumb
+                frameStore?.updateImage(attachmentID: attachmentID, image: cachedThumb)
             }
         } else {
             do {
                 let data = try await loadData(attachmentID, .thumb)
+                guard !Task.isCancelled else { return }
                 let decoded = MumboImageIODecoder.decodeThumbnail(
                     from: data,
                     maxPixelSize: maxPixel,
@@ -1004,25 +1250,17 @@ public struct IMessagePhotoStackView: View {
                     mimeType: metadata?.mimeType
                 ) ?? MumboImageCompressor.decodePlatformImage(from: data)
                 if let decoded {
-                    decodedImages[attachmentID] = decoded
-                    frameStore?.updateImage(attachmentID: attachmentID, image: decoded)
+                    // Never downgrade an already-decoded `.original` preview with `.thumb`.
+                    if !upgradedOriginalIDs.contains(attachmentID) {
+                        decodedImages[attachmentID] = decoded
+                        frameStore?.updateImage(attachmentID: attachmentID, image: decoded)
+                    }
                     prefetchCache?.storeImage(
                         decoded,
                         attachmentID: attachmentID,
                         variant: .thumb,
                         maxPixelSize: maxPixel
                     )
-                    let thumbPixels = MumboImageIODecoder.pixelDimensions(
-                        from: data,
-                        mimeType: metadata?.mimeType
-                    ) ?? MumboImageAspectSizer.pixelSize(of: decoded) ?? .zero
-                    if !MumboRetinaDecodeTarget.shouldUpgradeToOriginal(
-                        thumbPixelSize: thumbPixels,
-                        logicalSize: logicalSize,
-                        displayScale: scale
-                    ) {
-                        return
-                    }
                 } else {
                     failedIDs.insert(attachmentID)
                     return
@@ -1035,56 +1273,12 @@ public struct IMessagePhotoStackView: View {
             }
         }
 
-        // Upgrade .thumb -> .original via AttachmentPrefetchCache when physical pixels fall short.
-        guard let prefetchCache, !upgradedOriginalIDs.contains(attachmentID) else { return }
-        if let crisp = prefetchCache.cachedTransitionImage(
-            for: attachmentID,
-            maxPixelSize: maxPixel,
-            displayScale: scale
-        ) {
-            decodedImages[attachmentID] = crisp
-            upgradedOriginalIDs.insert(attachmentID)
-            frameStore?.updateImage(attachmentID: attachmentID, image: crisp)
-            return
-        }
-        do {
-            let result = try await prefetchCache.loadOriginalResult(
-                attachmentID: attachmentID,
-                metadata: metadata,
-                loadData: loadData
-            )
-            let crisp: PlatformImage?
-            switch result {
-            case let .cached(fileURL):
-                crisp = MumboImageIODecoder.decodeThumbnail(
-                    at: fileURL,
-                    maxPixelSize: maxPixel,
-                    displayScale: scale,
-                    mimeType: metadata?.mimeType
-                )
-            case let .uncached(data):
-                crisp = MumboImageIODecoder.decodeThumbnail(
-                    from: data,
-                    maxPixelSize: maxPixel,
-                    displayScale: scale,
-                    mimeType: metadata?.mimeType
-                )
-            case .cancelled:
-                crisp = nil
-            }
-            if let crisp {
-                decodedImages[attachmentID] = crisp
-                upgradedOriginalIDs.insert(attachmentID)
-                frameStore?.updateImage(attachmentID: attachmentID, image: crisp)
-                prefetchCache.storeImage(
-                    crisp,
-                    attachmentID: attachmentID,
-                    variant: .original,
-                    maxPixelSize: maxPixel
-                )
-            }
-        } catch {
-            // Keep decoded thumbnail on transient original upgrade failure.
+        // Legacy non-cache fallback when prefetchCache is nil.
+        guard let prefetchCache else { return }
+        if !upgradedOriginalIDs.contains(attachmentID),
+           let origURL = prefetchCache.cachedOriginalFileURL(for: attachmentID) {
+            originalStates[attachmentID] = .ready(origURL)
+            await upgradeToReadyOriginal(attachmentID, fileURL: origURL)
         }
     }
 
@@ -1104,14 +1298,71 @@ public struct IMessagePhotoStackView: View {
         }
     }
 
-    private func singleImageAccessibilityLabel(metadata: MumboAttachment?) -> String {
+    private func singleImageAccessibilityLabel(
+        metadata: MumboAttachment?,
+        state: MumboOriginalDownloadState
+    ) -> String {
+        let base: String
         if let metadata, metadata.width > 0, metadata.height > 0 {
-            return "Image attachment, \(metadata.width) by \(metadata.height)"
+            base = "Image attachment, \(metadata.width) by \(metadata.height)"
+        } else {
+            base = "Image attachment"
         }
-        return "Image attachment"
+        guard shouldUseEagerCacheGate else { return base }
+        switch state {
+        case .idle, .downloading:
+            return "\(base), \(String(localized: "Downloading full-resolution image"))"
+        case .failed:
+            return "\(base), \(String(localized: "Full-resolution download failed"))"
+        case .ready:
+            return base
+        }
     }
 
-    private var quickLookAccessibilityHint: String {
+    private func stackAccessibilitySummary(
+        current: IMessagePhotoStackState,
+        activeID: String?
+    ) -> String {
+        guard shouldUseEagerCacheGate, let activeID else {
+            return current.accessibilitySummary
+        }
+        switch originalState(for: activeID) {
+        case .idle, .downloading:
+            return "\(current.accessibilitySummary), \(String(localized: "Downloading full-resolution image"))"
+        case .failed:
+            return "\(current.accessibilitySummary), \(String(localized: "Full-resolution download failed"))"
+        case .ready:
+            return current.accessibilitySummary
+        }
+    }
+
+    private func gridTileAccessibilityLabel(
+        index: Int,
+        state: MumboOriginalDownloadState
+    ) -> String {
+        let base = "Photo \(index + 1) of \(attachmentIDs.count)"
+        guard shouldUseEagerCacheGate else { return base }
+        switch state {
+        case .idle, .downloading:
+            return "\(base), \(String(localized: "Downloading full-resolution image"))"
+        case .failed:
+            return "\(base), \(String(localized: "Full-resolution download failed"))"
+        case .ready:
+            return base
+        }
+    }
+
+    private func quickLookAccessibilityHint(for attachmentID: String) -> String {
+        if shouldUseEagerCacheGate {
+            switch originalState(for: attachmentID) {
+            case .idle, .downloading:
+                return String(localized: "Downloading full-resolution image")
+            case .failed:
+                return String(localized: "Activate to retry downloading full-resolution image")
+            case .ready:
+                break
+            }
+        }
         #if os(macOS)
         return "Click or press Space to open in Quick Look"
         #else

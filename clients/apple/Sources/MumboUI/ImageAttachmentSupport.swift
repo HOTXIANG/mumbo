@@ -1091,6 +1091,69 @@ public struct RestrictedMessageBodyView: View {
     }
 }
 
+// MARK: - Shared Apple-Native Original Download / Retry Badge
+
+/// Shared Apple-native frosted glass pill indicating eager `.original` download progress
+/// or a tappable Retry affordance when downloading the full-resolution image fails.
+struct MumboOriginalDownloadBadge: View {
+    let state: MumboOriginalDownloadState
+    var isCompact: Bool = false
+    let onRetry: (() -> Void)?
+
+    var body: some View {
+        switch state {
+        case .idle, .downloading:
+            HStack(spacing: isCompact ? 4 : 5) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(.white)
+                Text("Downloading…")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, isCompact ? 7 : 8)
+            .padding(.vertical, isCompact ? 3.5 : 4)
+            .background(.ultraThinMaterial, in: Capsule())
+            .background(Color.black.opacity(0.46), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
+            )
+            .shadow(color: .black.opacity(0.24), radius: 4, y: 1)
+            .accessibilityHidden(true)
+
+        case let .failed(reason):
+            Button {
+                onRetry?()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text("Retry")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, isCompact ? 7 : 9)
+                .padding(.vertical, isCompact ? 3.5 : 4)
+                .background(.ultraThinMaterial, in: Capsule())
+                .background(Color.red.opacity(0.72), in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(Color.white.opacity(0.30), lineWidth: 0.75)
+                )
+                .shadow(color: .black.opacity(0.28), radius: 4, y: 1)
+            }
+            .buttonStyle(.plain)
+            .help(reason)
+            .accessibilityLabel("Retry download")
+
+        case .ready:
+            EmptyView()
+        }
+    }
+}
+
 // MARK: - Attachment Thumbnail Card (Aspect-Ratio Preserving)
 
 public struct ImageAttachmentCardView: View {
@@ -1107,8 +1170,10 @@ public struct ImageAttachmentCardView: View {
     public let onTap: () -> Void
 
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var image: PlatformImage?
     @State private var didFail: Bool = false
+    @State private var originalState: MumboOriginalDownloadState = .idle
 
     public init(
         attachmentID: String,
@@ -1171,11 +1236,55 @@ public struct ImageAttachmentCardView: View {
         )
     }
 
+    private var effectiveOriginalState: MumboOriginalDownloadState {
+        guard let prefetchCache else { return .idle }
+        if case .idle = originalState {
+            let live = prefetchCache.originalDownloadState(for: attachmentID)
+            if live != .idle {
+                return live
+            }
+        }
+        return originalState
+    }
+
+    private var isOpenBlockedByDownload: Bool {
+        guard prefetchCache != nil else { return false }
+        switch effectiveOriginalState {
+        case .idle, .downloading:
+            return true
+        case .ready, .failed:
+            return false
+        }
+    }
+
+    private var isOriginalFailed: Bool {
+        if case .failed = effectiveOriginalState { return true }
+        return false
+    }
+
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let cardSize = resolvedCardSize
+        let currentOriginalState = effectiveOriginalState
 
-        Button(action: onTap) {
+        Button {
+            if let prefetchCache {
+                switch currentOriginalState {
+                case .ready:
+                    onTap()
+                case .failed:
+                    prefetchCache.retryOriginalDownload(
+                        attachmentID: attachmentID,
+                        metadata: metadata,
+                        loadData: loadData
+                    )
+                case .idle, .downloading:
+                    break
+                }
+            } else {
+                onTap()
+            }
+        } label: {
             ZStack {
                 shape
                     .fill(.ultraThinMaterial)
@@ -1211,6 +1320,23 @@ public struct ImageAttachmentCardView: View {
                 }
             }
             .frame(width: cardSize.width, height: cardSize.height)
+            .overlay(alignment: .bottomTrailing) {
+                if prefetchCache != nil && !isOpening && !currentOriginalState.isReady {
+                    MumboOriginalDownloadBadge(
+                        state: currentOriginalState,
+                        isCompact: false,
+                        onRetry: {
+                            prefetchCache?.retryOriginalDownload(
+                                attachmentID: attachmentID,
+                                metadata: metadata,
+                                loadData: loadData
+                            )
+                        }
+                    )
+                    .padding(8)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
+                }
+            }
             .clipShape(shape)
             .overlay(
                 shape
@@ -1228,19 +1354,10 @@ public struct ImageAttachmentCardView: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(isOpening)
+        .disabled(isOpening || isOpenBlockedByDownload)
         #if os(macOS)
         .onHover { isHovering in
             onHoverChange?(isHovering)
-            if isHovering {
-                prefetchCache?.prefetchOriginal(
-                    attachmentID: attachmentID,
-                    metadata: metadata,
-                    loadData: loadData
-                )
-            } else {
-                prefetchCache?.cancelPrefetch(attachmentID: attachmentID)
-            }
         }
         #endif
         .onAppear {
@@ -1250,24 +1367,47 @@ public struct ImageAttachmentCardView: View {
         }
         .onDisappear {
             onHoverChange?(false)
-            prefetchCache?.cancelPrefetch(attachmentID: attachmentID)
             frameStore?.unregister(attachmentID: attachmentID)
         }
         .accessibilityLabel(accessibilityLabelText)
         .accessibilityHint(accessibilityHintText)
         .task(id: "\(attachmentID)|\(MumboRetinaDecodeTarget.normalizedScale(displayScale))") {
-            await loadThumbnail()
+            await loadThumbnailAndStartEagerOriginal()
+        }
+        .task(id: "state|\(attachmentID)|\(MumboRetinaDecodeTarget.normalizedScale(displayScale))") {
+            await observeOriginalDownloadState()
         }
     }
 
     private var accessibilityLabelText: String {
+        let base: String
         if let metadata, metadata.width > 0, metadata.height > 0 {
-            return "Image attachment, \(metadata.width) by \(metadata.height)"
+            base = "Image attachment, \(metadata.width) by \(metadata.height)"
+        } else {
+            base = "Image attachment"
         }
-        return "Image attachment"
+        guard prefetchCache != nil else { return base }
+        switch effectiveOriginalState {
+        case .idle, .downloading:
+            return "\(base), \(String(localized: "Downloading full-resolution image"))"
+        case .failed:
+            return "\(base), \(String(localized: "Full-resolution download failed"))"
+        case .ready:
+            return base
+        }
     }
 
     private var accessibilityHintText: String {
+        if prefetchCache != nil {
+            switch effectiveOriginalState {
+            case .idle, .downloading:
+                return String(localized: "Downloading full-resolution image")
+            case .failed:
+                return String(localized: "Activate to retry downloading full-resolution image")
+            case .ready:
+                break
+            }
+        }
         #if os(macOS)
         return "Click or press Space to open in Quick Look"
         #else
@@ -1275,7 +1415,67 @@ public struct ImageAttachmentCardView: View {
         #endif
     }
 
-    private func loadThumbnail() async {
+    private func observeOriginalDownloadState() async {
+        guard let prefetchCache else { return }
+        let stream = prefetchCache.stateChanges()
+        let initial = prefetchCache.originalDownloadState(for: attachmentID)
+        originalState = initial
+        if case let .ready(url) = initial {
+            await decodeReadyOriginal(at: url)
+        }
+        for await change in stream {
+            guard !Task.isCancelled else { return }
+            guard change.attachmentID == attachmentID else { continue }
+            withAnimation(reduceMotion ? IMessageMotionTokens.reducedMotionFade : .easeOut(duration: 0.16)) {
+                originalState = change.state
+            }
+            if case let .ready(url) = change.state {
+                await decodeReadyOriginal(at: url)
+            }
+        }
+    }
+
+    private func decodeReadyOriginal(at fileURL: URL) async {
+        let effectiveScale = MumboRetinaDecodeTarget.normalizedScale(displayScale)
+        let mimeType = metadata?.mimeType
+        let origPixels = prefetchCache?.cachedOriginalPixelSize(for: attachmentID)
+            ?? MumboImageIODecoder.pixelDimensions(at: fileURL, mimeType: mimeType)
+        let targetLogical = origPixels.map { resolvedLogicalSize(for: $0) } ?? resolvedCardSize
+        let maxPixel = MumboRetinaDecodeTarget.maxPixelDimension(
+            logicalSize: targetLogical,
+            displayScale: effectiveScale
+        )
+        if let cached = prefetchCache?.cachedImage(
+            attachmentID: attachmentID,
+            variant: .original,
+            maxPixelSize: maxPixel
+        ) {
+            image = cached
+            didFail = false
+            frameStore?.updateImage(attachmentID: attachmentID, image: cached)
+            return
+        }
+        let decoded = await Task.detached(priority: .utility) {
+            MumboImageIODecoder.decodeThumbnail(
+                at: fileURL,
+                maxPixelSize: maxPixel,
+                displayScale: effectiveScale,
+                mimeType: mimeType
+            )
+        }.value
+        guard !Task.isCancelled, let decoded else { return }
+        prefetchCache?.storeImage(
+            decoded,
+            attachmentID: attachmentID,
+            variant: .original,
+            maxPixelSize: maxPixel
+        )
+        image = decoded
+        didFail = false
+        frameStore?.updateImage(attachmentID: attachmentID, image: decoded)
+    }
+
+    private func loadThumbnailAndStartEagerOriginal() async {
         didFail = false
 
         let effectiveScale = MumboRetinaDecodeTarget.normalizedScale(displayScale)
@@ -1287,6 +1487,13 @@ public struct ImageAttachmentCardView: View {
         )
 
         // 1. Prefer an already-cached crisp Retina `.original` decode or disk file.
+        if let cachedOrigURL = prefetchCache?.cachedOriginalFileURL(for: attachmentID) {
+            originalState = .ready(cachedOrigURL)
+            await decodeReadyOriginal(at: cachedOrigURL)
+            if image != nil {
+                return
+            }
+        }
         if let cachedOriginalImage = prefetchCache?.cachedImage(
             attachmentID: attachmentID,
             variant: .original,
@@ -1294,36 +1501,22 @@ public struct ImageAttachmentCardView: View {
         ) {
             image = cachedOriginalImage
             frameStore?.updateImage(attachmentID: attachmentID, image: cachedOriginalImage)
-            return
         }
-        if let cachedOrigURL = prefetchCache?.cachedOriginalFileURL(for: attachmentID) {
-            let origPixels = prefetchCache?.cachedOriginalPixelSize(for: attachmentID)
-                ?? MumboImageIODecoder.pixelDimensions(at: cachedOrigURL, mimeType: mimeType)
-            let origLogicalSize = resolvedLogicalSize(for: origPixels)
-            let origMaxPixel = MumboRetinaDecodeTarget.maxPixelDimension(
-                logicalSize: origLogicalSize,
-                displayScale: effectiveScale
+
+        // 2. Immediately begin eager background `.original` download (not deferred to hover/click).
+        if let prefetchCache {
+            var metaMap: [String: MumboAttachment] = [:]
+            if let metadata { metaMap[attachmentID] = metadata }
+            prefetchCache.enqueueEagerOriginalDownloads(
+                attachmentIDs: [attachmentID],
+                metadataByID: metaMap,
+                loadData: loadData
             )
-            if let decodedOriginal = MumboImageIODecoder.decodeThumbnail(
-                at: cachedOrigURL,
-                maxPixelSize: origMaxPixel,
-                displayScale: effectiveScale,
-                mimeType: mimeType
-            ) {
-                prefetchCache?.storeImage(
-                    decodedOriginal,
-                    attachmentID: attachmentID,
-                    variant: .original,
-                    maxPixelSize: origMaxPixel
-                )
-                image = decodedOriginal
-                frameStore?.updateImage(attachmentID: attachmentID, image: decodedOriginal)
-                return
-            }
+            originalState = prefetchCache.originalDownloadState(for: attachmentID)
         }
 
         do {
-            // 2. Fetch `.thumb`, measure its physical dimensions, and decode point-for-point.
+            // 3. Fetch `.thumb` immediately for instant aspect-ratio layout while `.original` downloads.
             let thumbData = try await loadData(attachmentID, .thumb)
             guard !Task.isCancelled else { return }
 
@@ -1342,8 +1535,11 @@ public struct ImageAttachmentCardView: View {
             ) ?? MumboImageCompressor.decodePlatformImage(from: thumbData)
 
             if let decodedThumb {
-                image = decodedThumb
-                frameStore?.updateImage(attachmentID: attachmentID, image: decodedThumb)
+                // Never overwrite an already-decoded `.original` with a softer thumbnail.
+                if !effectiveOriginalState.isReady || image == nil {
+                    image = decodedThumb
+                    frameStore?.updateImage(attachmentID: attachmentID, image: decodedThumb)
+                }
                 prefetchCache?.storeImage(
                     decodedThumb,
                     attachmentID: attachmentID,
@@ -1352,37 +1548,27 @@ public struct ImageAttachmentCardView: View {
                 )
             }
 
-            // 3. Automatically upgrade to `.original` when `.thumb` is softer than `logicalSize × displayScale`
-            //    and the known original metadata indicates higher resolution is actually available.
-            let thumbAlreadyMatchesOriginal = thumbPixels.map { tp in
-                guard let metadata, metadata.width > 0, metadata.height > 0 else {
-                    return false
-                }
-                let thumbMin = min(tp.width, tp.height)
-                let thumbMax = max(tp.width, tp.height)
-                let metaMin = min(CGFloat(metadata.width), CGFloat(metadata.height))
-                let metaMax = max(CGFloat(metadata.width), CGFloat(metadata.height))
-                return thumbMin >= metaMin && thumbMax >= metaMax
-            } ?? false
+            if prefetchCache == nil {
+                // Legacy non-cache fallback: upgrade `.thumb` -> `.original` only when softer than Retina budget.
+                let needsUpgrade = thumbPixels.map {
+                    MumboRetinaDecodeTarget.shouldUpgradeToOriginal(
+                        thumbPixelSize: $0,
+                        logicalSize: logicalSize,
+                        displayScale: effectiveScale
+                    )
+                } ?? (decodedThumb == nil)
 
-            let needsUpgrade = thumbPixels.map {
-                !thumbAlreadyMatchesOriginal && MumboRetinaDecodeTarget.shouldUpgradeToOriginal(
-                    thumbPixelSize: $0,
-                    logicalSize: logicalSize,
-                    displayScale: effectiveScale
-                )
-            } ?? (decodedThumb == nil)
-
-            if needsUpgrade {
-                let upgraded = await loadUpgradedOriginalImage(
-                    effectiveScale: effectiveScale,
-                    fallbackLogicalSize: logicalSize,
-                    mimeType: mimeType
-                )
-                guard !Task.isCancelled else { return }
-                if let upgraded {
-                    image = upgraded
-                    frameStore?.updateImage(attachmentID: attachmentID, image: upgraded)
+                if needsUpgrade {
+                    let upgraded = await loadUpgradedOriginalImage(
+                        effectiveScale: effectiveScale,
+                        fallbackLogicalSize: logicalSize,
+                        mimeType: mimeType
+                    )
+                    guard !Task.isCancelled else { return }
+                    if let upgraded {
+                        image = upgraded
+                        frameStore?.updateImage(attachmentID: attachmentID, image: upgraded)
+                    }
                 }
             }
 
