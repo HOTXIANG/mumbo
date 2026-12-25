@@ -220,6 +220,11 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var mediaPlaneState: MediaPlaneState = .disconnected
     @Published public private(set) var liveParticipants: [MumboParticipant] = []
     @Published public private(set) var localAudioLevel: Float = 0.0
+    @Published public private(set) var localInputMonitorLevel: Float = 0.0
+    @Published public private(set) var isLocalInputCaptureActive: Bool = false
+    public var localInputMonitorDBFS: Float {
+        MumboAudioDSPHelpers.normalizedToDBFS(localInputMonitorLevel)
+    }
     @Published public private(set) var inputDevices: [MumboAudioDevice] = []
     @Published public private(set) var outputDevices: [MumboAudioDevice] = []
     @Published public private(set) var selectedInputDeviceID: String?
@@ -1790,6 +1795,8 @@ public final class MumboSessionStore: ObservableObject {
         activeChannelID = nil
         liveParticipants = []
         localAudioLevel = 0.0
+        localInputMonitorLevel = 0.0
+        isLocalInputCaptureActive = false
         isServerMuted = false
         isServerDeafened = false
         connectionState = .disconnected
@@ -4732,6 +4739,14 @@ public final class MumboSessionStore: ObservableObject {
         let nextLocalAudioLevel = suppressLocalLevel ? Float(0.0) : voiceTransport.localAudioLevel
         if localAudioLevel != nextLocalAudioLevel {
             localAudioLevel = nextLocalAudioLevel
+        }
+        let nextLocalInputMonitorLevel = voiceTransport.localInputMonitorLevel
+        if localInputMonitorLevel != nextLocalInputMonitorLevel {
+            localInputMonitorLevel = nextLocalInputMonitorLevel
+        }
+        let nextCaptureActive = isLocalMonitorOnly || voiceTransport.isLocalInputCaptureActive
+        if isLocalInputCaptureActive != nextCaptureActive {
+            isLocalInputCaptureActive = nextCaptureActive
         }
         let nextLoopbackLevel = (isLoopbackActive && !isDeafened) ? voiceTransport.loopbackAudioLevel : Float(0.0)
         if loopbackAudioLevel != nextLoopbackLevel {

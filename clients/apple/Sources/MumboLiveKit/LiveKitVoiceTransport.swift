@@ -137,6 +137,22 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var isServerMuted: Bool = false
     public private(set) var isServerDeafened: Bool = false
     public private(set) var localAudioLevel: Float = 0.0
+    public private(set) var localInputMonitorLevel: Float = 0.0
+    public var localInputMonitorDBFS: Float {
+        MumboAudioDSPHelpers.normalizedToDBFS(localInputMonitorLevel)
+    }
+    public var isLocalInputCaptureActive: Bool {
+        guard let room, case .connected = connectionState else {
+            return audioSessionCoordinator.currentMode == .localMonitor
+        }
+        return room.localParticipant.isMicrophoneEnabled()
+            && !isIdleHardwareMuted
+            && !isDeafened
+            && !isServerMuted
+            && !isServerDeafened
+            && loopbackMode != .server
+            && ((inStreamAudioGatingEnabled && !hardwareMutePolicy.muteHardwareOnExplicitMute) || !isMuted)
+    }
     public private(set) var participants: [MumboParticipant] = []
     public private(set) var inputDevices: [MumboAudioDevice] = []
     public private(set) var outputDevices: [MumboAudioDevice] = []
@@ -313,6 +329,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var e2eeEpochRotationTask: Task<Void, Never>?
     private var meteringTask: Task<Void, Never>?
     private var localLevelSmoother = MumboAudioLevelSmoother(ballistics: .local)
+    private var localInputMonitorSmoother = MumboAudioLevelSmoother(ballistics: .local)
     private var remoteLevelSmoothers: [String: MumboAudioLevelSmoother] = [:]
     private var lastMeterPollUptimeNs: UInt64 = 0
     private var remoteMixSilenceSeconds: TimeInterval = 0.0
@@ -781,6 +798,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         self.remoteVideoTracks = []
         self.participants = []
         self.localAudioLevel = 0.0
+        self.localInputMonitorLevel = 0.0
+        self.localInputMonitorSmoother.reset()
         self.lastDisconnectReason = nil
         self.mediaPlaneState = .connecting
         self.connectionState = .connecting(roomName: joinToken.roomName)
@@ -1071,6 +1090,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             self.remoteVideoTracks = []
             self.participants = []
             self.localAudioLevel = 0.0
+            self.localInputMonitorLevel = 0.0
+            self.localInputMonitorSmoother.reset()
             self.activeChannelID = ""
             self.activeRoomName = ""
             self.activeServerURL = ""
@@ -1142,6 +1163,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         activeServerURL = ""
         participants = []
         localAudioLevel = 0.0
+        localInputMonitorLevel = 0.0
+        localInputMonitorSmoother.reset()
         isServerMuted = false
         isServerDeafened = false
         participantVolumes.removeAll()
@@ -4411,6 +4434,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     private func resetMeteringState() {
         localLevelSmoother.reset()
+        localInputMonitorSmoother.reset()
         remoteLevelSmoothers.removeAll()
         lastMeterPollUptimeNs = 0
         remoteMixSilenceSeconds = 0.0
@@ -4452,10 +4476,19 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         case .idleAmbient:
             stopLocalMonitorMeteringLoop()
             localLevelSmoother.reset()
+            localInputMonitorSmoother.reset()
             if room == nil {
                 stopObservingAudioDevices()
+                var changed = false
                 if localAudioLevel != 0.0 {
                     localAudioLevel = 0.0
+                    changed = true
+                }
+                if localInputMonitorLevel != 0.0 {
+                    localInputMonitorLevel = 0.0
+                    changed = true
+                }
+                if changed {
                     onStateChange?()
                 }
             }
@@ -4510,8 +4543,22 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             externalSpeaking: false,
             gateOpen: false
         )
-        if result.levelChanged || abs(localAudioLevel - result.level) >= 0.005 {
-            localAudioLevel = result.level
+        let monitorResult = localInputMonitorSmoother.update(
+            rawLevel: rawLocal,
+            deltaTimeSeconds: deltaTime,
+            isHardMuted: false,
+            externalSpeaking: false,
+            gateOpen: false
+        )
+        let localChanged = result.levelChanged || abs(localAudioLevel - result.level) >= 0.005
+        let monitorChanged = monitorResult.levelChanged || abs(localInputMonitorLevel - monitorResult.level) >= 0.005
+        if localChanged || monitorChanged {
+            if localChanged {
+                localAudioLevel = result.level
+            }
+            if monitorChanged {
+                localInputMonitorLevel = monitorResult.level
+            }
             onStateChange?()
         }
     }
@@ -4548,9 +4595,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
         lastMeterPollUptimeNs = nowNs
 
-        let localHardMuted = isLocalInputSuppressed
+        let localHardMuted = isLocalInputSuppressed || isChannelUplinkPaused
         let bridge = LiveKitAudioRackBridge.shared
         let inputSnap = bridge.inputLevelSnapshot()
+        let monitorSnap = bridge.inputMonitorLevelSnapshot()
         let useProcessorInput = !bridge.isSafeModeEnabled && inputSnap.hasProcessedFrames
         let rawLocal: Float
         if localHardMuted {
@@ -4561,11 +4609,31 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             rawLocal = MumboAudioDSPHelpers.amplitudeToNormalizedDBFS(room.localParticipant.audioLevel)
         }
 
+        // Pre-mute local input monitor stays live while capture callbacks flow, even when muted;
+        // honestly decays to 0.0 when hardware capture is intentionally stopped.
+        let rawMonitor: Float
+        if !isLocalInputCaptureActive {
+            rawMonitor = 0.0
+        } else if useProcessorInput {
+            rawMonitor = MumboAudioDSPHelpers.displayMeterLevel(rms: monitorSnap.rms, peak: monitorSnap.peak)
+        } else if !localHardMuted {
+            rawMonitor = MumboAudioDSPHelpers.amplitudeToNormalizedDBFS(room.localParticipant.audioLevel)
+        } else {
+            rawMonitor = 0.0
+        }
+
         // Preserve pre-VAD live input meter level for calibration UIs; gate talkingState strictly post-VAD.
         let localResult = localLevelSmoother.update(
             rawLevel: rawLocal,
             deltaTimeSeconds: deltaTime,
             isHardMuted: localHardMuted,
+            externalSpeaking: false,
+            gateOpen: false
+        )
+        let monitorResult = localInputMonitorSmoother.update(
+            rawLevel: rawMonitor,
+            deltaTimeSeconds: deltaTime,
+            isHardMuted: false,
             externalSpeaking: false,
             gateOpen: false
         )
@@ -4579,6 +4647,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         var talkingChanged = false
         if localResult.levelChanged || (localHardMuted && localAudioLevel != 0.0) {
             localAudioLevel = localHardMuted ? 0.0 : localResult.level
+            changed = true
+        }
+        if monitorResult.levelChanged || (rawMonitor == 0.0 && monitorResult.level == 0.0 && localInputMonitorLevel != 0.0) {
+            localInputMonitorLevel = monitorResult.level
             changed = true
         }
 
@@ -4968,6 +5040,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         videoQoSSnapshotsByTrackID.removeAll()
         participants = []
         localAudioLevel = 0.0
+        localInputMonitorLevel = 0.0
+        localInputMonitorSmoother.reset()
         activeChannelID = ""
         activeRoomName = ""
         activeServerURL = ""

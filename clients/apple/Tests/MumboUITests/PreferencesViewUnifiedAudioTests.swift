@@ -47,4 +47,47 @@ final class PreferencesViewUnifiedAudioTests: XCTestCase {
         XCTAssertTrue(wrapper.preferences === prefs)
         XCTAssertTrue(wrapper.store.preferences === prefs)
     }
+
+    func testMicrophoneMeterStatusLabelStates() {
+        XCTAssertEqual(
+            PreferencesView.microphoneMeterStatusLabel(
+                isLocalMonitorMode: true,
+                isSuppressed: false,
+                isInputCaptureActive: true
+            ),
+            "Local monitor (no uplink)"
+        )
+        XCTAssertEqual(
+            PreferencesView.microphoneMeterStatusLabel(
+                isLocalMonitorMode: true,
+                isSuppressed: true,
+                isInputCaptureActive: false
+            ),
+            "Local monitor (no uplink)"
+        )
+        XCTAssertEqual(
+            PreferencesView.microphoneMeterStatusLabel(
+                isLocalMonitorMode: false,
+                isSuppressed: true,
+                isInputCaptureActive: true
+            ),
+            "Muted · Local monitor (not sent)"
+        )
+        XCTAssertEqual(
+            PreferencesView.microphoneMeterStatusLabel(
+                isLocalMonitorMode: false,
+                isSuppressed: true,
+                isInputCaptureActive: false
+            ),
+            "Muted · Hardware mic stopped"
+        )
+        XCTAssertEqual(
+            PreferencesView.microphoneMeterStatusLabel(
+                isLocalMonitorMode: false,
+                isSuppressed: false,
+                isInputCaptureActive: true
+            ),
+            "Live input"
+        )
+    }
 }

@@ -295,6 +295,9 @@ public protocol VoiceTransport: AnyObject {
     var isServerMuted: Bool { get }
     var isServerDeafened: Bool { get }
     var localAudioLevel: Float { get }
+    var localInputMonitorLevel: Float { get }
+    var localInputMonitorDBFS: Float { get }
+    var isLocalInputCaptureActive: Bool { get }
     var participants: [MumboParticipant] { get }
     var inputDevices: [MumboAudioDevice] { get }
     var outputDevices: [MumboAudioDevice] { get }
@@ -443,6 +446,9 @@ public extension VoiceTransport {
 
     var isServerMuted: Bool { false }
     var isServerDeafened: Bool { false }
+    var localInputMonitorLevel: Float { localAudioLevel }
+    var localInputMonitorDBFS: Float { MumboAudioDSPHelpers.normalizedToDBFS(localInputMonitorLevel) }
+    var isLocalInputCaptureActive: Bool { !isMuted && !isDeafened && !isServerMuted && !isServerDeafened }
 
     func setPushToTalkActive(_ active: Bool) async {
         try? await setMuted(!active)
@@ -574,6 +580,12 @@ public final class MockVoiceTransport: VoiceTransport {
         didSet { onStateChange?() }
     }
     public var localAudioLevel: Float = 0.0 {
+        didSet { onStateChange?() }
+    }
+    public var localInputMonitorLevel: Float = 0.0 {
+        didSet { onStateChange?() }
+    }
+    public var isLocalInputCaptureActive: Bool = true {
         didSet { onStateChange?() }
     }
     public var participants: [MumboParticipant] = [] {
@@ -905,6 +917,7 @@ public final class MockVoiceTransport: VoiceTransport {
         activePolicyCeilingBps = nil
         baseChannelAudioProcessingConfig = .preset(.voice)
         localAudioLevel = 0.0
+        localInputMonitorLevel = 0.0
         configuredChannelMediaACL = .audioOnly
         simulatedSFUMediaACL = nil
         isScreenShareEnabled = false
@@ -1256,6 +1269,7 @@ public final class MockVoiceTransport: VoiceTransport {
         activePolicyCeilingBps = nil
         baseChannelAudioProcessingConfig = .preset(.voice)
         localAudioLevel = 0.0
+        localInputMonitorLevel = 0.0
         lastDisconnectReason = reason
         mediaPlaneState = .disconnected
         if reason == .userInitiated {

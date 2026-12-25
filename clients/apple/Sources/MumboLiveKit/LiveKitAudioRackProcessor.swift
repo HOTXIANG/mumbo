@@ -185,6 +185,8 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
     private let channelCountAtomic: UnsafeMutablePointer<Int32>
     private let meterRMSBits: UnsafeMutablePointer<Int32>
     private let meterPeakBits: UnsafeMutablePointer<Int32>
+    private let monitorRMSBits: UnsafeMutablePointer<Int32>
+    private let monitorPeakBits: UnsafeMutablePointer<Int32>
     private let meterFrameCount: UnsafeMutablePointer<Int32>
     private let meterGateOpenFlag: UnsafeMutablePointer<Int32>
     private let meterHasProcessedFlag: UnsafeMutablePointer<Int32>
@@ -250,6 +252,10 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         meterRMSBits.initialize(to: 0)
         meterPeakBits = .allocate(capacity: 1)
         meterPeakBits.initialize(to: 0)
+        monitorRMSBits = .allocate(capacity: 1)
+        monitorRMSBits.initialize(to: 0)
+        monitorPeakBits = .allocate(capacity: 1)
+        monitorPeakBits.initialize(to: 0)
         meterFrameCount = .allocate(capacity: 1)
         meterFrameCount.initialize(to: 0)
         meterGateOpenFlag = .allocate(capacity: 1)
@@ -285,6 +291,10 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         meterRMSBits.deallocate()
         meterPeakBits.deinitialize(count: 1)
         meterPeakBits.deallocate()
+        monitorRMSBits.deinitialize(count: 1)
+        monitorRMSBits.deallocate()
+        monitorPeakBits.deinitialize(count: 1)
+        monitorPeakBits.deallocate()
         meterFrameCount.deinitialize(count: 1)
         meterFrameCount.deallocate()
         meterGateOpenFlag.deinitialize(count: 1)
@@ -316,10 +326,25 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         )
     }
 
+    /// Reads the latest pre-mute local input monitor PCM level telemetry lock-free off the audio thread.
+    /// Strictly for local UI metering; never transmitted over LiveKit or control plane.
+    public func inputMonitorLevelSnapshot() -> MumboAudioLevelSnapshot {
+        MumboAudioLevelSnapshot(
+            rms: MumboLockFreeAtomics.loadFloat(monitorRMSBits),
+            peak: MumboLockFreeAtomics.loadFloat(monitorPeakBits),
+            frameCount: Int(MumboLockFreeAtomics.loadInt32(meterFrameCount)),
+            sampleRateHz: Int(max(8_000, MumboLockFreeAtomics.loadInt32(sampleRateAtomic))),
+            isGateOpen: MumboLockFreeAtomics.loadBool(meterGateOpenFlag),
+            hasProcessedFrames: MumboLockFreeAtomics.loadBool(meterHasProcessedFlag)
+        )
+    }
+
     /// Clears cached meter values on teardown/disconnect so stale levels never bleed across sessions.
     public func resetMeter() {
         MumboLockFreeAtomics.storeFloat(0.0, to: meterRMSBits)
         MumboLockFreeAtomics.storeFloat(0.0, to: meterPeakBits)
+        MumboLockFreeAtomics.storeFloat(0.0, to: monitorRMSBits)
+        MumboLockFreeAtomics.storeFloat(0.0, to: monitorPeakBits)
         MumboLockFreeAtomics.storeInt32(0, to: meterFrameCount)
         MumboLockFreeAtomics.storeBool(false, to: meterGateOpenFlag)
         MumboLockFreeAtomics.storeBool(false, to: meterHasProcessedFlag)
@@ -494,6 +519,8 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
             }
             MumboLockFreeAtomics.storeFloat(max(0.0, min(1.0, gateSnap.rawInputRMS)), to: meterRMSBits)
             MumboLockFreeAtomics.storeFloat(max(0.0, min(1.0, gateSnap.rawInputPeak)), to: meterPeakBits)
+            MumboLockFreeAtomics.storeFloat(max(0.0, min(1.0, gateSnap.preMuteInputRMS)), to: monitorRMSBits)
+            MumboLockFreeAtomics.storeFloat(max(0.0, min(1.0, gateSnap.preMuteInputPeak)), to: monitorPeakBits)
             MumboLockFreeAtomics.storeInt32(clampedFrames, to: meterFrameCount)
             MumboLockFreeAtomics.storeBool(gateSnap.isGateOpen, to: meterGateOpenFlag)
             if !MumboLockFreeAtomics.loadBool(meterHasProcessedFlag) {
@@ -930,6 +957,11 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     /// Real-time lock-free input PCM telemetry from the capture post-processing delegate.
     public func inputLevelSnapshot() -> MumboAudioLevelSnapshot {
         inputProcessor.meterSnapshot()
+    }
+
+    /// Real-time lock-free pre-mute local input monitor PCM telemetry (strictly local UI metering).
+    public func inputMonitorLevelSnapshot() -> MumboAudioLevelSnapshot {
+        inputProcessor.inputMonitorLevelSnapshot()
     }
 
     /// Real-time lock-free output PCM telemetry from the render pre-processing delegate.
