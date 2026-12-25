@@ -372,6 +372,7 @@ public struct BanListSheet: View {
                             )
                         }
                     }
+                    .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft, hasContent: !filteredBans.isEmpty)
                 }
             }
             #if os(macOS)
@@ -840,6 +841,7 @@ public struct RegisteredUsersSheet: View {
                             )
                         }
                     }
+                    .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft, hasContent: !store.registeredUsers.isEmpty)
                 }
             }
             #if os(macOS)

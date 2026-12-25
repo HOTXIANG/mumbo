@@ -1859,6 +1859,7 @@ public struct MoveParticipantChannelPickerSheet: View {
                     .accessibilityLabel("Move \(participant.displayName) to \(channel.name)")
                 }
             }
+            .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft, hasContent: !flattenedNodes.isEmpty)
             .searchable(text: $query, prompt: "Filter channels or users")
             .navigationTitle("Move to Channel")
             #if os(iOS)

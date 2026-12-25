@@ -509,6 +509,7 @@ public struct MessagesView: View {
                                 }
                         }
                     }
+                    .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft, hasContent: !timeline.isEmpty)
                     .onPreferenceChange(PhotoStackFramesPreferenceKey.self) { frames in
                         photoStackFrames = frames
                     }
@@ -1315,6 +1316,7 @@ public struct MessagesView: View {
                     .padding(.top, 6)
                     .padding(.trailing, 6)
                 }
+                .mumboScrollEdgeEffect(edges: [.leading, .trailing], style: .soft, hasContent: !attachmentQueue.items.isEmpty)
             }
 
             HStack(alignment: .bottom, spacing: 8) {

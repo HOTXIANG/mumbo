@@ -228,6 +228,78 @@ public struct MumboLogoView: View {
 
 // MARK: - NeoMumble Liquid Glass / Material Modifiers (Cross-SDK Safe)
 
+public enum MumboScrollEdgeStyle: String, CaseIterable, Equatable, Sendable {
+    case soft
+    case hard
+    case automatic
+    case hidden
+}
+
+/// Applies native Liquid Glass scroll edge effects on iOS 26+ / macOS 26+ when compiled
+/// with Swift 6.2+, falling back cleanly to unmodified native scroll containers on earlier
+/// SDKs/OSes with zero fake blur overlays.
+public struct MumboScrollEdgeEffectModifier: ViewModifier {
+    public var edges: Edge.Set
+    public var style: MumboScrollEdgeStyle
+    public var hasContent: Bool
+
+    public init(
+        edges: Edge.Set = [.top, .bottom],
+        style: MumboScrollEdgeStyle = .soft,
+        hasContent: Bool = true
+    ) {
+        self.edges = edges
+        self.style = style
+        self.hasContent = hasContent
+    }
+
+    public var isHidden: Bool {
+        style == .hidden || !hasContent
+    }
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, macOS 26.0, *)
+    var nativeScrollEdgeStyle: ScrollEdgeEffectStyle? {
+        switch style {
+        case .soft: return .soft
+        case .hard: return .hard
+        case .automatic: return .automatic
+        case .hidden: return nil
+        }
+    }
+    #endif
+
+    public func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content
+                .scrollEdgeEffectStyle(nativeScrollEdgeStyle, for: edges)
+                .scrollEdgeEffectHidden(isHidden, for: edges)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+public extension View {
+    func mumboScrollEdgeEffect(
+        edges: Edge.Set = [.top, .bottom],
+        style: MumboScrollEdgeStyle = .soft,
+        hasContent: Bool = true
+    ) -> some View {
+        modifier(
+            MumboScrollEdgeEffectModifier(
+                edges: edges,
+                style: style,
+                hasContent: hasContent
+            )
+        )
+    }
+}
+
 public struct ChannelTopScrollEdgeModifier: ViewModifier {
     public var alwaysTransparent: Bool
     public var hasContent: Bool
@@ -237,22 +309,16 @@ public struct ChannelTopScrollEdgeModifier: ViewModifier {
         self.hasContent = hasContent
     }
 
+    public var delegatedModifier: MumboScrollEdgeEffectModifier {
+        MumboScrollEdgeEffectModifier(
+            edges: .top,
+            style: alwaysTransparent ? .hidden : (hasContent ? .soft : .automatic),
+            hasContent: alwaysTransparent ? false : hasContent
+        )
+    }
+
     public func body(content: Content) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, macOS 26.0, *) {
-            if alwaysTransparent {
-                content.scrollEdgeEffectHidden(true, for: .top)
-            } else {
-                content
-                    .scrollEdgeEffectStyle(hasContent ? .soft : .automatic, for: .top)
-                    .scrollEdgeEffectHidden(!hasContent, for: .top)
-            }
-        } else {
-            content
-        }
-        #else
-        content
-        #endif
+        content.modifier(delegatedModifier)
     }
 }
 

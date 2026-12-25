@@ -46,6 +46,7 @@ public struct WelcomeView: View {
             .frame(maxWidth: 680)
             .frame(maxWidth: .infinity)
         }
+        .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
         .background(Color.secondarySystemBackground)
         .sheet(isPresented: $showingFavouriteServers) {
             FavouriteServerListView(store: store)

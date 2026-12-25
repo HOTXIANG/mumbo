@@ -169,6 +169,7 @@ public struct ChannelInfoSheet: View {
                 }
                 .padding(20)
             }
+            .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
             #if os(macOS)
             .frame(minWidth: 440, minHeight: 360)
             #endif
