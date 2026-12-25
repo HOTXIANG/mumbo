@@ -39,11 +39,12 @@ public enum ClipboardPasteDecision
 
 /// <summary>
 /// Geometry and motion tokens replicating Apple's <c>IMessageBubbleMetrics</c>
-/// (<c>docs/ui-reference/imessage-chat/README.md</c>).
+/// (<c>docs/ui-reference/imessage-chat-v2/README.md</c>).
 /// </summary>
 public static class IMessageBubbleMetrics
 {
     public const double OuterCornerRadius = 18.0;
+    /// <summary>Retained for source compatibility only; v2 applies uniform <see cref="OuterCornerRadius"/> on all four corners.</summary>
     public const double GroupedCornerRadius = 5.0;
     public const double TailWidth = 7.0;
     public const double TailHeight = 11.0;
@@ -185,31 +186,19 @@ public static class BubbleGroupingHelper
     }
 
     /// <summary>
-    /// Resolves exact iMessage corner radii for a bubble position, direction, and RTL layout flag.
-    /// Matches the Apple matrix: outer = 18, grouped inner sender-edge = 5.
+    /// Resolves uniform iMessage v2 corner radii on all four corners for every group position,
+    /// matching <c>docs/ui-reference/imessage-chat-v2/README.md</c> (<c>[18, 18, 18, 18]</c>).
     /// </summary>
     public static BubbleCornerRadii ResolveCornerRadii(
         BubbleGroupPosition position,
         bool isOutgoing,
         bool isRightToLeft = false)
     {
+        _ = position;
+        _ = isOutgoing;
+        _ = isRightToLeft;
         double outer = IMessageBubbleMetrics.OuterCornerRadius;
-        double grouped = IMessageBubbleMetrics.GroupedCornerRadius;
-
-        // Logical trailing side (right in LTR, left in RTL) holds the tight corners for outgoing bubbles.
-        bool onRightEdge = isRightToLeft ? !isOutgoing : isOutgoing;
-
-        return (position, onRightEdge) switch
-        {
-            (BubbleGroupPosition.Single, _) => new BubbleCornerRadii(outer, outer, outer, outer),
-            (BubbleGroupPosition.First, true) => new BubbleCornerRadii(outer, outer, grouped, outer),
-            (BubbleGroupPosition.Middle, true) => new BubbleCornerRadii(outer, grouped, grouped, outer),
-            (BubbleGroupPosition.Last, true) => new BubbleCornerRadii(outer, grouped, outer, outer),
-            (BubbleGroupPosition.First, false) => new BubbleCornerRadii(outer, outer, outer, grouped),
-            (BubbleGroupPosition.Middle, false) => new BubbleCornerRadii(grouped, outer, outer, grouped),
-            (BubbleGroupPosition.Last, false) => new BubbleCornerRadii(grouped, outer, outer, outer),
-            _ => new BubbleCornerRadii(outer, outer, outer, outer),
-        };
+        return new BubbleCornerRadii(outer, outer, outer, outer);
     }
 
     /// <summary>
@@ -551,4 +540,167 @@ public static class QuickLookKeyboardGuard
         bool isInsideInteractiveControl,
         bool hasActiveTextSelection) =>
         !isInsideTextInput && !isInsideInteractiveControl && !hasActiveTextSelection;
+}
+
+/// <summary>Pure formatting helpers for sidebar/scroll unread badges matching Apple v2 (<c>99+</c> cap).</summary>
+public static class UnreadBadgeFormatter
+{
+    public const int MaxDisplayCount = 99;
+
+    public static string FormatBadgeText(int count)
+    {
+        if (count <= 0)
+        {
+            return string.Empty;
+        }
+
+        return count > MaxDisplayCount
+            ? "99+"
+            : count.ToString(CultureInfo.InvariantCulture);
+    }
+
+    public static string FormatAccessibilityLabel(int count)
+    {
+        if (count <= 0)
+        {
+            return string.Empty;
+        }
+
+        return count == 1
+            ? "1 unread message"
+            : string.Create(CultureInfo.InvariantCulture, $"{count} unread messages");
+    }
+}
+
+/// <summary>Pure formatting helpers for outgoing read-receipt delivery captions.</summary>
+public static class ReadReceiptCaptionFormatter
+{
+    public static string FormatChannelCaption(int readerCount) =>
+        readerCount > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"Read by {readerCount}")
+            : "Delivered";
+
+    public static string FormatDirectCaption(bool isReadByPeer) =>
+        isReadByPeer ? "Read" : "Delivered";
+
+    public static string FormatCaption(bool isDirect, bool isReadByPeer, int channelReaderCount) =>
+        isDirect
+            ? FormatDirectCaption(isReadByPeer)
+            : FormatChannelCaption(channelReaderCount);
+}
+
+/// <summary>Pure layout helpers for the iMessage v2 composer bar (<c>docs/ui-reference/imessage-chat-v2/</c>).</summary>
+public static class ComposerLayoutHelper
+{
+    public const double PlusButtonSize = 34.0;
+    public const double EmbeddedSendButtonSize = 28.0;
+    public const double FieldCornerRadius = 20.0;
+    public const double TrailingInsetWhenHidden = 14.0;
+    public const double TrailingInsetWhenVisible = 4.0;
+
+    /// <summary>
+    /// Returns <see langword="true"/> only when trimmed text is non-empty or at least one attachment is pending.
+    /// </summary>
+    public static bool ShouldShowInlineSendButton(string? text, int pendingAttachmentCount) =>
+        !string.IsNullOrWhiteSpace(text) || pendingAttachmentCount > 0;
+
+    /// <summary>Returns the right inner padding of the composer capsule matching Apple v2 tokens.</summary>
+    public static double GetFieldTrailingPadding(bool showSendButton) =>
+        showSendButton ? TrailingInsetWhenVisible : TrailingInsetWhenHidden;
+}
+
+/// <summary>Locked gesture axis for Photo Stack drag arbitration.</summary>
+public enum PhotoStackDragAxis
+{
+    Undecided = 0,
+    Horizontal = 1,
+    Vertical = 2,
+}
+
+/// <summary>
+/// Pure gesture arbitration helpers preventing Photo Stack drags from triggering
+/// timeline left-swipe timestamp peeks (<c>docs/ui-reference/imessage-chat-v2/README.md</c> Section 3).
+/// </summary>
+public static class PhotoStackGestureArbiter
+{
+    public const double MinLockDistance = 6.0;
+    public const double HorizontalDominanceRatio = 0.9;
+    public const double TimelineSwipeCommitMaxOffset = 56.0;
+
+    /// <summary>
+    /// Locks drag direction once <c>max(|dx|, |dy|) &gt;= minDistance</c>.
+    /// Matches Apple: <c>|dx| &gt;= |dy| * 0.9</c> locks horizontal.
+    /// </summary>
+    public static PhotoStackDragAxis LockAxis(
+        double dx,
+        double dy,
+        double minDistance = MinLockDistance)
+    {
+        if (!double.IsFinite(dx) || !double.IsFinite(dy))
+        {
+            return PhotoStackDragAxis.Undecided;
+        }
+
+        double absX = Math.Abs(dx);
+        double absY = Math.Abs(dy);
+        if (Math.Max(absX, absY) < minDistance)
+        {
+            return PhotoStackDragAxis.Undecided;
+        }
+
+        return absX >= absY * HorizontalDominanceRatio
+            ? PhotoStackDragAxis.Horizontal
+            : PhotoStackDragAxis.Vertical;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when timeline left-swipe timestamp reveal must be suppressed.
+    /// Requires all three conditions to be false to allow timeline swipe.
+    /// </summary>
+    public static bool ShouldSuppressTimelineSwipe(
+        bool isPointerInsidePhotoStack,
+        bool isDraggingPhotoStack,
+        bool isStartLocationInsidePhotoStack) =>
+        isPointerInsidePhotoStack || isDraggingPhotoStack || isStartLocationInsidePhotoStack;
+
+    /// <summary>Clamps a left-swipe timestamp peek translation to <c>[-maxOffset, 0]</c>.</summary>
+    public static double ClampTimestampPeekOffset(
+        double deltaX,
+        double maxOffset = TimelineSwipeCommitMaxOffset)
+    {
+        if (!double.IsFinite(deltaX) || maxOffset <= 0.0)
+        {
+            return 0.0;
+        }
+
+        return Math.Clamp(deltaX, -maxOffset, 0.0);
+    }
+}
+
+/// <summary>WCAG 2.1 contrast helpers for verifying badge foreground/background legibility.</summary>
+public static class WcagContrastHelper
+{
+    public const double MinimumNormalTextRatio = 4.5;
+
+    public static double ComputeRelativeLuminance(byte r, byte g, byte b)
+    {
+        static double Linearize(byte channel)
+        {
+            double s = channel / 255.0;
+            return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+        }
+
+        return (0.2126 * Linearize(r)) + (0.7152 * Linearize(g)) + (0.0722 * Linearize(b));
+    }
+
+    public static double ComputeContrastRatio(
+        (byte R, byte G, byte B) foreground,
+        (byte R, byte G, byte B) background)
+    {
+        double l1 = ComputeRelativeLuminance(foreground.R, foreground.G, foreground.B);
+        double l2 = ComputeRelativeLuminance(background.R, background.G, background.B);
+        double lighter = Math.Max(l1, l2);
+        double darker = Math.Min(l1, l2);
+        return (lighter + 0.05) / (darker + 0.05);
+    }
 }

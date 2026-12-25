@@ -59,6 +59,10 @@ public sealed partial class ChannelTreePane : UserControl
     private static readonly SolidColorBrush BrushPillBg = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
     private static readonly SolidColorBrush BrushAvatarBg = BrushFromArgb(0xFF, 0x32, 0x34, 0x3A);
     private static readonly SolidColorBrush BrushSubtleBorder = BrushFromArgb(0x26, 0xFF, 0xFF, 0xFF);
+    // Unread badge colors: Light uses #005EC4 (6.18:1 WCAG contrast vs #FFFFFF >= 4.5:1).
+    private static readonly SolidColorBrush BrushUnreadLightBg = BrushFromArgb(0xFF, 0x00, 0x5E, 0xC4);
+    private static readonly SolidColorBrush BrushUnreadDarkBg = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush BrushWhite = new(Colors.White);
     private static readonly SolidColorBrush BrushTransparent = new(Colors.Transparent);
 
     private static readonly IReadOnlyList<ParticipantState> EmptyParticipants = [];
@@ -71,6 +75,9 @@ public sealed partial class ChannelTreePane : UserControl
         new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
     private IReadOnlyDictionary<string, int> _liveStreamCountsByChannel =
         new Dictionary<string, int>(StringComparer.Ordinal);
+    private IReadOnlyDictionary<string, int> _unreadCountsByChannel =
+        new Dictionary<string, int>(StringComparer.Ordinal);
+    private Func<string, bool>? _canDeleteChannel;
     private string _searchQuery = string.Empty;
     private string _lastStructuralSignature = string.Empty;
     private bool _isUpdatingSearchBox;
@@ -95,6 +102,9 @@ public sealed partial class ChannelTreePane : UserControl
 
     /// <summary>Raised when the user picks Create Subchannel from a channel's context menu.</summary>
     public event EventHandler<Channel>? ChannelCreateRequested;
+
+    /// <summary>Raised when the user picks Delete Channel from a channel's context menu.</summary>
+    public event EventHandler<Channel>? ChannelDeleteRequested;
 
     /// <summary>Raised when the user picks Audio Settings from a participant's context menu.</summary>
     public event EventHandler<ParticipantState>? ParticipantAudioSettingsRequested;
@@ -163,7 +173,9 @@ public sealed partial class ChannelTreePane : UserControl
         string? switchingChannelId = null,
         ChannelSwitchPhase? switchPhase = null,
         bool animationsEnabled = true,
-        IReadOnlyDictionary<string, int>? liveStreamCounts = null)
+        IReadOnlyDictionary<string, int>? liveStreamCounts = null,
+        IReadOnlyDictionary<string, int>? unreadCountsByChannel = null,
+        Func<string, bool>? canDeleteChannel = null)
     {
         ArgumentNullException.ThrowIfNull(channelTree);
 
@@ -172,6 +184,9 @@ public sealed partial class ChannelTreePane : UserControl
             ?? new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
         _liveStreamCountsByChannel = liveStreamCounts
             ?? new Dictionary<string, int>(StringComparer.Ordinal);
+        _unreadCountsByChannel = unreadCountsByChannel
+            ?? new Dictionary<string, int>(StringComparer.Ordinal);
+        _canDeleteChannel = canDeleteChannel;
         ActiveChannelId = activeChannelId;
         SelectedChannelId = selectedChannelId;
         SwitchingChannelId = switchingChannelId;
@@ -323,10 +338,12 @@ public sealed partial class ChannelTreePane : UserControl
         Channel ch = node.Channel;
         bool collapsed = _collapsedChannelIds.Contains(ch.Id);
         int liveCount = GetLiveStreamCount(ch.Id);
+        int unreadCount = GetUnreadCount(ch.Id);
         sb.Append("C:").Append(depth).Append(':').Append(ch.Id).Append(':')
             .Append(ch.Name).Append(':').Append(ch.Description).Append(':')
             .Append(ch.MaxUsers).Append(':')
             .Append(liveCount).Append(':')
+            .Append(unreadCount).Append(':')
             .Append(ch.E2eeEnabled ? '1' : '0')
             .Append(ch.AllowScreenShare ? '1' : '0')
             .Append(ch.AllowVideo ? '1' : '0')
@@ -724,6 +741,38 @@ public sealed partial class ChannelTreePane : UserControl
             badges.Children.Add(videoIcon);
         }
 
+        int unreadCount = GetUnreadCount(channel.Id);
+        if (unreadCount > 0)
+        {
+            string badgeText = UnreadBadgeFormatter.FormatBadgeText(unreadCount);
+            SolidColorBrush badgeBg = ActualTheme == ElementTheme.Light
+                ? BrushUnreadLightBg
+                : BrushUnreadDarkBg;
+            var unreadBadge = new Border
+            {
+                Padding = new Thickness(6, 1, 6, 1),
+                MinWidth = 18,
+                MinHeight = 18,
+                CornerRadius = new CornerRadius(9),
+                Background = badgeBg,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = badgeText,
+                    FontSize = 10,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = BrushWhite,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    TextAlignment = TextAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+            string a11yUnread = UnreadBadgeFormatter.FormatAccessibilityLabel(unreadCount);
+            AutomationProperties.SetName(unreadBadge, a11yUnread);
+            ToolTipService.SetToolTip(unreadBadge, a11yUnread);
+            badges.Children.Add(unreadBadge);
+        }
+
         string pillLabel = WorkspaceFormatting.FormatUserCountPill(participantCount, channel.MaxUsers);
         if (!string.IsNullOrEmpty(pillLabel))
         {
@@ -774,6 +823,9 @@ public sealed partial class ChannelTreePane : UserControl
 
     private int GetLiveStreamCount(string channelId) =>
         _liveStreamCountsByChannel.TryGetValue(channelId, out int count) && count > 0 ? count : 0;
+
+    private int GetUnreadCount(string channelId) =>
+        _unreadCountsByChannel.TryGetValue(channelId, out int count) && count > 0 ? count : 0;
 
     private MenuFlyout BuildChannelContextFlyout(Channel channel, bool isActive, int liveCount)
     {
@@ -835,6 +887,19 @@ public sealed partial class ChannelTreePane : UserControl
         };
         copyIdItem.Click += (_, _) => CopyTextToClipboard(channel.Id);
         flyout.Items.Add(copyIdItem);
+
+        flyout.Items.Add(new MenuFlyoutSeparator());
+
+        bool canDelete = _canDeleteChannel?.Invoke(channel.Id) ?? (channel.ParentId is not null);
+        var deleteItem = new MenuFlyoutItem
+        {
+            Text = "Delete Channel",
+            Icon = new FontIcon { Glyph = "\uE74D", Foreground = BrushRed },
+            Foreground = BrushRed,
+            IsEnabled = canDelete,
+        };
+        deleteItem.Click += (_, _) => ChannelDeleteRequested?.Invoke(this, channel);
+        flyout.Items.Add(deleteItem);
 
         return flyout;
     }

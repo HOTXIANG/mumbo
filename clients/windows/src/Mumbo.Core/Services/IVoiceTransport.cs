@@ -126,6 +126,18 @@ public interface IVoiceTransport
 
     float LocalMicPreviewLevel => 0f;
 
+    /// <summary>
+    /// Pre-mute normalized local input monitor level in [0.0, 1.0].
+    /// Live while muted or deafened; strictly 0.0 when disconnected.
+    /// </summary>
+    float LocalInputMonitorLevel => 0f;
+
+    /// <summary>
+    /// Pre-mute calibrated local input monitor level in dBFS ([-60.0, 0.0]).
+    /// Strictly -60.0 when silent or disconnected.
+    /// </summary>
+    float LocalInputMonitorDbfs => Interop.MumboVoiceNative.MinMonitorDbfs;
+
     Task StartLocalMicPreviewAsync(CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
 
@@ -248,6 +260,12 @@ public sealed class MockVoiceTransport : IVoiceTransport
 
     public float LocalMicPreviewLevel => IsLocalMicPreviewActive ? _localMicPreviewLevel : 0f;
 
+    public float LocalInputMonitorLevel => ConnectionState == VoiceConnectionState.Disconnected ? 0f : _localInputMonitorLevel;
+
+    public float LocalInputMonitorDbfs => ConnectionState == VoiceConnectionState.Disconnected
+        ? Interop.MumboVoiceNative.MinMonitorDbfs
+        : _localInputMonitorDbfs;
+
     public bool IsPostVadGateOpen { get; private set; }
 
     public bool IsPttActive { get; private set; }
@@ -257,6 +275,8 @@ public sealed class MockVoiceTransport : IVoiceTransport
     private float _loopbackAudioLevel;
     private int _localMicPreviewLeaseCount;
     private float _localMicPreviewLevel;
+    private float _localInputMonitorLevel;
+    private float _localInputMonitorDbfs = Interop.MumboVoiceNative.MinMonitorDbfs;
     private ulong _nextSwitchGeneration;
     private ulong _activeSwitchGeneration;
     private string? _activeServerUrl;
@@ -484,6 +504,8 @@ public sealed class MockVoiceTransport : IVoiceTransport
         LoopbackTelemetry = null;
         _localMicPreviewLeaseCount = 0;
         _localMicPreviewLevel = 0f;
+        _localInputMonitorLevel = 0f;
+        _localInputMonitorDbfs = Interop.MumboVoiceNative.MinMonitorDbfs;
         _subscribedVideoTrackSids.Clear();
         _screenAudioVolumes.Clear();
         _videoTracks.Clear();
@@ -630,6 +652,17 @@ public sealed class MockVoiceTransport : IVoiceTransport
     public void SetSimulatedLocalMicPreviewLevel(float level)
     {
         _localMicPreviewLevel = float.IsFinite(level) ? Math.Clamp(level, 0f, 1f) : 0f;
+        RaiseStateChanged();
+    }
+
+    /// <summary>Updates the simulated pre-mute local input monitor level and dBFS for offline testing.</summary>
+    public void SetSimulatedLocalInputMonitorLevel(float level, float? dbfs = null)
+    {
+        _localInputMonitorLevel = float.IsFinite(level) ? Math.Clamp(level, 0f, 1f) : 0f;
+        float computedDbfs = dbfs ?? (Interop.MumboVoiceNative.MinMonitorDbfs + (_localInputMonitorLevel * -Interop.MumboVoiceNative.MinMonitorDbfs));
+        _localInputMonitorDbfs = float.IsFinite(computedDbfs)
+            ? Math.Clamp(computedDbfs, Interop.MumboVoiceNative.MinMonitorDbfs, 0f)
+            : Interop.MumboVoiceNative.MinMonitorDbfs;
         RaiseStateChanged();
     }
 

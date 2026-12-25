@@ -38,7 +38,10 @@ public sealed class MumboAttachmentCache
 
     private readonly object _sync = new();
     private readonly Dictionary<CacheKey, CacheNode> _entries = new();
+    private readonly Dictionary<CacheKey, (int Width, int Height)> _dimensions = new();
+    private readonly Dictionary<CacheKey, Task<byte[]?>> _inflightPrefetches = new();
     private readonly LinkedList<CacheKey> _lruOrder = new();
+    private CancellationTokenSource _scopeCts = new();
     private long _totalBytes;
 
     public MumboAttachmentCache(
@@ -205,11 +208,148 @@ public sealed class MumboAttachmentCache
 
     public void Clear()
     {
+        CancellationTokenSource previousCts;
         lock (_sync)
         {
             _entries.Clear();
+            _dimensions.Clear();
+            _inflightPrefetches.Clear();
             _lruOrder.Clear();
             _totalBytes = 0;
+            previousCts = _scopeCts;
+            _scopeCts = new CancellationTokenSource();
+        }
+
+        try
+        {
+            previousCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        previousCts.Dispose();
+    }
+
+    /// <summary>Records decoded pixel dimensions for an attachment variant so Quick Look opens with zero resize jump.</summary>
+    public void SetDimensions(
+        string attachmentId,
+        AttachmentVariant variant,
+        int width,
+        int height,
+        string serverUrl = "",
+        string identity = "")
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId) || width <= 0 || height <= 0)
+        {
+            return;
+        }
+
+        var key = BuildKey(serverUrl, identity, attachmentId, variant);
+        lock (_sync)
+        {
+            _dimensions[key] = (width, height);
+        }
+    }
+
+    /// <summary>Retrieves previously recorded pixel dimensions for an attachment variant, if available.</summary>
+    public bool TryGetDimensions(
+        string attachmentId,
+        AttachmentVariant variant,
+        out int width,
+        out int height,
+        string serverUrl = "",
+        string identity = "")
+    {
+        width = 0;
+        height = 0;
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            return false;
+        }
+
+        var key = BuildKey(serverUrl, identity, attachmentId, variant);
+        lock (_sync)
+        {
+            if (_dimensions.TryGetValue(key, out (int Width, int Height) dims))
+            {
+                width = dims.Width;
+                height = dims.Height;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Deduplicates concurrent prefetch requests for <see cref="AttachmentVariant.Original"/>
+    /// and cancels cleanly on <see cref="Clear"/> (disconnect / server or identity switch).
+    /// </summary>
+    public Task<byte[]?> PrefetchOriginalAsync(
+        string attachmentId,
+        Func<CancellationToken, Task<byte[]>> loader,
+        string serverUrl = "",
+        string identity = "",
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(loader);
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            return Task.FromResult<byte[]?>(null);
+        }
+
+        if (TryGet(attachmentId, AttachmentVariant.Original, out CachedAttachmentEntry? cached, serverUrl, identity))
+        {
+            return Task.FromResult<byte[]?>(cached.Data);
+        }
+
+        var key = BuildKey(serverUrl, identity, attachmentId, AttachmentVariant.Original);
+        lock (_sync)
+        {
+            if (_inflightPrefetches.TryGetValue(key, out Task<byte[]?>? existing))
+            {
+                return existing;
+            }
+
+            CancellationToken scopeToken = _scopeCts.Token;
+            Task<byte[]?> task = RunPrefetchAsync(key, loader, scopeToken, cancellationToken);
+            _inflightPrefetches[key] = task;
+            return task;
+        }
+    }
+
+    private async Task<byte[]?> RunPrefetchAsync(
+        CacheKey key,
+        Func<CancellationToken, Task<byte[]>> loader,
+        CancellationToken scopeToken,
+        CancellationToken callerToken)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(scopeToken, callerToken);
+        try
+        {
+            byte[] data = await loader(linked.Token).ConfigureAwait(false);
+            if (linked.IsCancellationRequested || data.Length == 0)
+            {
+                return null;
+            }
+
+            return data;
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                _inflightPrefetches.Remove(key);
+            }
         }
     }
 

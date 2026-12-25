@@ -152,6 +152,28 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private CancellationTokenSource? _eventStreamCts;
     private Task? _eventStreamTask;
     private string? _lastEventId;
+    private string? _activeEventStreamToken;
+    private ulong _sessionScopeGeneration;
+    private ulong _eventSequenceApplied;
+    private TimeSpan _readCursorDebounceDelay = TimeSpan.FromMilliseconds(350);
+    private readonly Dictionary<string, List<ReadCursor>> _channelReadCursorsByChannel = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _channelUnreadCountsByChannel = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ReadCursor> _channelSelfCursorsByChannel = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DirectReadCursor> _directSelfCursorsByPeer = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PeerReadReceipt> _directPeerReceiptsByPeer = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _directUnreadCountsByPeer = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<ChatMessage>> _directMessagesByPeer = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CancellationTokenSource> _channelCursorDebounceCts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CancellationTokenSource> _directCursorDebounceCts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _lastSentChannelCursorByChannel = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _lastSentDirectCursorByPeer = new(StringComparer.Ordinal);
+    private readonly record struct SessionScopeSnapshot(
+        ulong ScopeGeneration,
+        string ServerKey,
+        string Identity,
+        string? JoinToken,
+        MumboApiClient? Client,
+        ulong EventSequence);
     private LoopbackMode _loopbackMode = LoopbackMode.Off;
     private double _loopbackGain = LoopbackDefaults.DefaultGain;
     private bool _isLoopbackUplinkPaused;
@@ -173,6 +195,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private bool _lastReportedLocalMicPreviewActive;
     private float _lastReportedLocalMicPreviewLevel;
     private float _lastReportedLocalAudioLevel;
+    private float _lastReportedLocalInputMonitorLevel;
+    private float _lastReportedLocalInputMonitorDbfs = MumboVoiceNative.MinMonitorDbfs;
     private IReadOnlyList<ParticipantState> _lastParticipantsSnapshot = [];
     private LoopbackMode _lastReportedLoopbackMode = LoopbackMode.Off;
     private double _lastReportedLoopbackGain = LoopbackDefaults.DefaultGain;
@@ -623,6 +647,53 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     Volatile.Read(ref _localCaptureFallbackLevel));
             return Math.Max(participantLevel, Volatile.Read(ref _localAudioLevel));
         }
+    }
+
+    /// <summary>
+    /// Pre-mute normalized local input monitor level in [0.0, 1.0].
+    /// Stays live while muted or deafened; strictly 0.0 when disconnected.
+    /// </summary>
+    public float LocalInputMonitorLevel =>
+        VoiceState == VoiceConnectionState.Disconnected ? 0f : _transport.LocalInputMonitorLevel;
+
+    /// <summary>
+    /// Pre-mute calibrated local input monitor level in dBFS ([-60.0, 0.0]).
+    /// Strictly -60.0 when disconnected or silent.
+    /// </summary>
+    public float LocalInputMonitorDbfs =>
+        VoiceState == VoiceConnectionState.Disconnected
+            ? MumboVoiceNative.MinMonitorDbfs
+            : _transport.LocalInputMonitorDbfs;
+
+    /// <summary>Monotonic session scope generation bumped on connect, disconnect, server switch, or identity switch.</summary>
+    public ulong SessionScopeGeneration
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _sessionScopeGeneration;
+            }
+        }
+    }
+
+    /// <summary>Monotonic counter incremented whenever an SSE state mutation event is applied.</summary>
+    public ulong EventSequenceApplied
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _eventSequenceApplied;
+            }
+        }
+    }
+
+    /// <summary>Configures the read-cursor PUT debounce delay (default 350ms; lowered only in offline tests).</summary>
+    internal TimeSpan ReadCursorDebounceDelay
+    {
+        get => _readCursorDebounceDelay;
+        set => _readCursorDebounceDelay = value < TimeSpan.Zero ? TimeSpan.Zero : value;
     }
 
     public IReadOnlyList<ParticipantState> Participants => _transport.Participants;
@@ -2495,8 +2566,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         string trimmedChannelId = channelId.Trim();
-        MumboApiClient? client;
-        string? bearerToken;
+        SessionScopeSnapshot scope;
         string? cursor = null;
         long expectedEpoch;
         long expectedChannelGeneration;
@@ -2525,15 +2595,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 _chatHistoryCursorByChannel.TryGetValue(trimmedChannelId, out cursor);
             }
 
-            client = _apiClient;
-            bearerToken = !string.IsNullOrEmpty(_activeJoinToken)
+            string? channelToken = !string.IsNullOrEmpty(_activeJoinToken)
                 && string.Equals(_activeJoinTokenChannelId, trimmedChannelId, StringComparison.Ordinal)
                 ? _activeJoinToken
                 : null;
+            scope = CaptureSessionScopeUnderLock(channelToken);
             expectedEpoch = _chatSessionEpoch;
             _chatHistoryGenerationByChannel.TryGetValue(trimmedChannelId, out expectedChannelGeneration);
             _isLoadingChatHistoryByChannel.Add(trimmedChannelId);
         }
+
+        MumboApiClient client = scope.Client!;
+        string? bearerToken = scope.JoinToken;
 
         try
         {
@@ -2545,6 +2618,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             bool anyChanged = false;
+            bool readStateChanged = false;
             bool accepted;
             lock (_stateSync)
             {
@@ -2552,7 +2626,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 if (_disposed
                     || _chatSessionEpoch != expectedEpoch
                     || currentChannelGeneration != expectedChannelGeneration
-                    || !ReferenceEquals(_apiClient, client))
+                    || !IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: false))
                 {
                     accepted = false;
                 }
@@ -2591,12 +2665,36 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     }
 
                     _chatHistoryHasMoreByChannel[trimmedChannelId] = response.HasMore;
+
+                    if (response.ReadCursor is { } readCursor)
+                    {
+                        if (MergeChannelReadCursorsUnderLock(trimmedChannelId, [readCursor]))
+                        {
+                            readStateChanged = true;
+                        }
+
+                        if (ApplySelfChannelCursorUnreadUnderLock(trimmedChannelId, readCursor, scope.EventSequence))
+                        {
+                            readStateChanged = true;
+                        }
+                    }
+
+                    if (response.ReadCursors is { Count: > 0 } readCursors
+                        && MergeChannelReadCursorsUnderLock(trimmedChannelId, readCursors))
+                    {
+                        readStateChanged = true;
+                    }
                 }
             }
 
             if (accepted && anyChanged)
             {
                 DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            if (accepted && readStateChanged)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ReadReceipts"));
             }
 
             return accepted;
@@ -2834,8 +2932,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         IReadOnlyList<string>? payloadAttachments = validatedIds.Count > 0 ? validatedIds : null;
-        MumboApiClient? client;
-        string? token;
+        SessionScopeSnapshot scope;
         bool tokenChannelMismatch;
         long expectedEpoch;
         long expectedChannelGeneration;
@@ -2848,7 +2945,6 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return false;
             }
 
-            client = _apiClient;
             expectedEpoch = _chatSessionEpoch;
             _chatHistoryGenerationByChannel.TryGetValue(trimmedChannelId, out expectedChannelGeneration);
             identity = _activeBookmark?.Identity ?? "local";
@@ -2859,9 +2955,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             bool hasToken = !string.IsNullOrEmpty(_activeJoinToken);
             bool tokenMatchesChannel = hasToken
                 && string.Equals(_activeJoinTokenChannelId, trimmedChannelId, StringComparison.Ordinal);
-            token = tokenMatchesChannel ? _activeJoinToken : null;
+            string? channelToken = tokenMatchesChannel ? _activeJoinToken : null;
+            scope = CaptureSessionScopeUnderLock(channelToken);
             tokenChannelMismatch = hasToken && !tokenMatchesChannel;
         }
+
+        MumboApiClient? client = scope.Client;
+        string? token = scope.JoinToken;
 
         if (tokenChannelMismatch)
         {
@@ -2932,7 +3032,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 lock (_stateSync)
                 {
                     sessionStillCurrent = IsChatSessionCurrentUnderLock(
-                        trimmedChannelId, expectedEpoch, expectedChannelGeneration, client);
+                        trimmedChannelId, expectedEpoch, expectedChannelGeneration, client)
+                        && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
                     if (sessionStillCurrent)
                     {
                         upserted = UpsertChatMessageUnderLock(persisted);
@@ -3190,6 +3291,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             await StopEventStreamAsync().ConfigureAwait(false);
 
             ResetChatHistoryTracking();
+            ClearReadReceiptAndDirectState(bumpScopeGeneration: true);
             _apiClient = client;
             _lastEventId = null;
             ActiveBookmark = bookmark;
@@ -3254,25 +3356,51 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _chatHistoryGenerationByChannel.Clear();
         }
 
+        ClearReadReceiptAndDirectState(bumpScopeGeneration: true);
         ApplyServerParticipants([]);
         ApplyChannels([]);
         OnPropertyChanged("ChatMessages");
+        OnPropertyChanged("ReadReceipts");
         PushToast("Disconnected", "Disconnected from server.", ToastSeverity.Info);
     }
 
     public async Task RefreshChannelsAsync(CancellationToken cancellationToken = default)
     {
-        MumboApiClient client = RequireClient();
+        SessionScopeSnapshot scope;
+        lock (_stateSync)
+        {
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        MumboApiClient client = scope.Client ?? RequireClient();
         try
         {
-            IReadOnlyList<Channel> channels = await client.ListChannelsAsync(cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<Channel> channels = await client.ListChannelsAsync(scope.JoinToken, cancellationToken)
+                .ConfigureAwait(false);
             IReadOnlyList<PresenceParticipant>? presence = await TryListPresenceAsync(client, cancellationToken)
                 .ConfigureAwait(false);
+            bool stillCurrent;
+            lock (_stateSync)
+            {
+                stillCurrent = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: false);
+                if (stillCurrent)
+                {
+                    ApplyChannelUnreadCountsUnderLock(channels, scope.EventSequence);
+                }
+            }
+
+            if (!stillCurrent)
+            {
+                return;
+            }
+
             ApplyChannels(channels);
             if (presence is not null)
             {
                 ApplyServerParticipants(presence);
             }
+
+            OnPropertyChanged("ReadReceipts");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -4051,6 +4179,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _attachmentMetadataById.Clear();
             _activeJoinToken = null;
             _activeJoinTokenChannelId = null;
+            _sessionScopeGeneration++;
+            _channelReadCursorsByChannel.Clear();
+            _channelUnreadCountsByChannel.Clear();
+            _channelSelfCursorsByChannel.Clear();
+            _directSelfCursorsByPeer.Clear();
+            _directPeerReceiptsByPeer.Clear();
+            _directUnreadCountsByPeer.Clear();
+            _directMessagesByPeer.Clear();
+            _lastSentChannelCursorByChannel.Clear();
+            _lastSentDirectCursorByPeer.Clear();
+            CancelAndClearDebounceCtsLocked(_channelCursorDebounceCts);
+            CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
             _participantAudioPreferences.Clear();
             _ephemeralWhipSession?.Wipe();
             _ephemeralWhipSession = null;
@@ -4088,6 +4228,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private void StartEventStream(MumboApiClient client)
     {
+        string? token;
+        lock (_stateSync)
+        {
+            token = _activeJoinToken;
+            _activeEventStreamToken = token;
+        }
+
         var cts = new CancellationTokenSource();
         CancellationTokenSource? previous = Interlocked.Exchange(ref _eventStreamCts, cts);
         if (previous is not null)
@@ -4098,6 +4245,33 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         SynchronizationContext? uiContext = SynchronizationContext.Current;
         _eventStreamTask = Task.Run(() => RunEventStreamLoopAsync(client, uiContext, cts.Token));
+    }
+
+    private void RestartEventStreamIfTokenChanged()
+    {
+        MumboApiClient? client;
+        bool shouldRestart;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null)
+            {
+                _activeEventStreamToken = null;
+                return;
+            }
+
+            if (string.Equals(_activeEventStreamToken, _activeJoinToken, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            client = _apiClient;
+            shouldRestart = true;
+        }
+
+        if (shouldRestart && client is not null)
+        {
+            StartEventStream(client);
+        }
     }
 
     private async Task StopEventStreamAsync()
@@ -4149,11 +4323,20 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     needsFallbackRefresh = false;
                 }
 
-                await foreach (ServerEvent ev in client.StreamEventsAsync(_lastEventId, cancellationToken)
+                string? bearerToken;
+                lock (_stateSync)
+                {
+                    bearerToken = _activeJoinToken;
+                }
+
+                await foreach (ServerEvent ev in client.StreamEventsAsync(_lastEventId, bearerToken, cancellationToken)
                     .ConfigureAwait(false))
                 {
                     attempt = 0;
-                    if (ev.Id is { } eventId)
+                    // Never overwrite _lastEventId when an SSE frame omits id: (e.g., ephemeral DM frames).
+                    bool isDirectCursor = string.Equals(ev.Type, "read_cursor_updated", StringComparison.Ordinal)
+                        && string.Equals(ev.ReadCursor?.Scope, "direct", StringComparison.Ordinal);
+                    if (ev.HasWireEventId && ev.Id is { } eventId && eventId > 0 && !isDirectCursor)
                     {
                         _lastEventId = eventId.ToString(System.Globalization.CultureInfo.InvariantCulture);
                     }
@@ -4208,9 +4391,36 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     {
         try
         {
-            IReadOnlyList<Channel> channels = await client.ListChannelsAsync(cancellationToken).ConfigureAwait(false);
+            SessionScopeSnapshot scope;
+            lock (_stateSync)
+            {
+                if (_disposed || !ReferenceEquals(_apiClient, client))
+                {
+                    return;
+                }
+
+                scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+            }
+
+            IReadOnlyList<Channel> channels = await client.ListChannelsAsync(scope.JoinToken, cancellationToken)
+                .ConfigureAwait(false);
             IReadOnlyList<PresenceParticipant>? presence = await TryListPresenceAsync(client, cancellationToken)
                 .ConfigureAwait(false);
+            bool stillCurrent;
+            lock (_stateSync)
+            {
+                stillCurrent = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: false);
+                if (stillCurrent)
+                {
+                    ApplyChannelUnreadCountsUnderLock(channels, scope.EventSequence);
+                }
+            }
+
+            if (!stillCurrent)
+            {
+                return;
+            }
+
             DispatchStateUpdate(uiContext, () =>
             {
                 if (!ReferenceEquals(_apiClient, client))
@@ -4223,6 +4433,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 {
                     ApplyServerParticipants(presence);
                 }
+
+                OnPropertyChanged("ReadReceipts");
             });
 
             bool shouldLoadHistory;
@@ -4282,6 +4494,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             case "channel_updated":
                 if (ev.Channel is { } channel)
                 {
+                    lock (_stateSync) { _eventSequenceApplied++; }
                     DispatchStateUpdate(uiContext, () => UpsertChannel(channel));
                 }
 
@@ -4290,6 +4503,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             case "channel_deleted":
                 if (!string.IsNullOrWhiteSpace(ev.ChannelId))
                 {
+                    lock (_stateSync) { _eventSequenceApplied++; }
                     string deletedId = ev.ChannelId;
                     DispatchStateUpdate(uiContext, () => RemoveChannel(deletedId));
                     if (ActiveChannelId == deletedId || SwitchingChannelId == deletedId)
@@ -4308,6 +4522,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             case "presence_updated":
                 if (ev.Participants is { } participants)
                 {
+                    lock (_stateSync) { _eventSequenceApplied++; }
                     DispatchStateUpdate(uiContext, () => ApplyServerParticipants(participants));
                 }
 
@@ -4323,14 +4538,33 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     {
                         ChatMessage incoming = MapMessageDtoToChatMessage(msgDto, targetChannelId);
                         long expectedEpoch = ReadChatSessionEpoch();
+                        ulong expectedScopeGen = SessionScopeGeneration;
                         DispatchStateUpdate(uiContext, () =>
                         {
                             bool changed = false;
+                            bool unreadChanged = false;
                             lock (_stateSync)
                             {
-                                if (!_disposed && _chatSessionEpoch == expectedEpoch)
+                                if (!_disposed
+                                    && _chatSessionEpoch == expectedEpoch
+                                    && _sessionScopeGeneration == expectedScopeGen)
                                 {
+                                    _eventSequenceApplied++;
                                     changed = UpsertChatMessageUnderLock(incoming);
+                                    if (changed)
+                                    {
+                                        string? localId = _activeBookmark?.Identity;
+                                        bool isSelf = !string.IsNullOrWhiteSpace(localId)
+                                            && string.Equals(incoming.SenderIdentity, localId, StringComparison.Ordinal);
+                                        bool isViewingChannel = string.Equals(_selectedChannelId, targetChannelId, StringComparison.Ordinal)
+                                            && string.Equals(_transport.ActiveChannelId, targetChannelId, StringComparison.Ordinal);
+                                        if (!isSelf && !isViewingChannel)
+                                        {
+                                            int currentUnread = _channelUnreadCountsByChannel.GetValueOrDefault(targetChannelId, 0);
+                                            _channelUnreadCountsByChannel[targetChannelId] = currentUnread + 1;
+                                            unreadChanged = true;
+                                        }
+                                    }
                                 }
                             }
 
@@ -4338,11 +4572,42 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                             {
                                 OnPropertyChanged("ChatMessages");
                             }
+
+                            if (unreadChanged)
+                            {
+                                OnPropertyChanged("ReadReceipts");
+                            }
                         });
                     }
                 }
 
                 break;
+
+            case "read_cursor_updated":
+            {
+                long expectedEpoch = ReadChatSessionEpoch();
+                ulong expectedScopeGen = SessionScopeGeneration;
+                DispatchStateUpdate(uiContext, () =>
+                {
+                    bool changed = false;
+                    lock (_stateSync)
+                    {
+                        if (!_disposed
+                            && _chatSessionEpoch == expectedEpoch
+                            && _sessionScopeGeneration == expectedScopeGen)
+                        {
+                            _eventSequenceApplied++;
+                            changed = ApplyReadCursorUpdatedEventUnderLock(ev);
+                        }
+                    }
+
+                    if (changed)
+                    {
+                        OnPropertyChanged("ReadReceipts");
+                    }
+                });
+                break;
+            }
 
             case "live_stream_started":
             case "live_stream_updated":
@@ -4857,12 +5122,15 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             {
                 _activeJoinToken = null;
                 _activeJoinTokenChannelId = null;
-                return;
             }
-
-            _activeJoinToken = token.Trim();
-            _activeJoinTokenChannelId = channelId;
+            else
+            {
+                _activeJoinToken = token.Trim();
+                _activeJoinTokenChannelId = channelId;
+            }
         }
+
+        RestartEventStreamIfTokenChanged();
     }
 
     private string? GetActiveJoinTokenChannelId()
@@ -4881,9 +5149,16 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _activeJoinToken = null;
             _activeJoinTokenChannelId = null;
             _attachmentMetadataById.Clear();
+            _directSelfCursorsByPeer.Clear();
+            _directPeerReceiptsByPeer.Clear();
+            _directUnreadCountsByPeer.Clear();
+            _directMessagesByPeer.Clear();
+            _lastSentDirectCursorByPeer.Clear();
+            CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
         }
 
         _attachmentCache.Clear();
+        RestartEventStreamIfTokenChanged();
     }
 
     private async Task SyncTransmitModeSafeAsync(TransmitMode mode)
@@ -5127,26 +5402,35 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     {
         try
         {
-            if (IsDisposed() || !ReferenceEquals(_apiClient, client))
-            {
-                return;
-            }
-
-            IReadOnlyList<Channel> channels = await client.ListChannelsAsync(CancellationToken.None)
-                .ConfigureAwait(false);
-            IReadOnlyList<PresenceParticipant>? presence = await TryListPresenceAsync(client, CancellationToken.None)
-                .ConfigureAwait(false);
-            if (IsDisposed() || !ReferenceEquals(_apiClient, client))
-            {
-                return;
-            }
-
+            SessionScopeSnapshot scope;
             lock (_stateSync)
             {
-                if (_switchGeneration != expectedGeneration && _channelSwitchStatus.IsInFlight)
+                if (_disposed || !ReferenceEquals(_apiClient, client))
                 {
                     return;
                 }
+
+                scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+            }
+
+            IReadOnlyList<Channel> channels = await client.ListChannelsAsync(scope.JoinToken, CancellationToken.None)
+                .ConfigureAwait(false);
+            IReadOnlyList<PresenceParticipant>? presence = await TryListPresenceAsync(client, CancellationToken.None)
+                .ConfigureAwait(false);
+            bool accepted;
+            lock (_stateSync)
+            {
+                accepted = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: false)
+                    && !(_switchGeneration != expectedGeneration && _channelSwitchStatus.IsInFlight);
+                if (accepted)
+                {
+                    ApplyChannelUnreadCountsUnderLock(channels, scope.EventSequence);
+                }
+            }
+
+            if (!accepted)
+            {
+                return;
             }
 
             ApplyChannels(channels);
@@ -5154,6 +5438,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             {
                 ApplyServerParticipants(presence);
             }
+
+            OnPropertyChanged("ReadReceipts");
         }
         catch
         {
@@ -5220,6 +5506,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         bool localMicPreviewActive = _transport.IsLocalMicPreviewActive;
         float localMicPreviewLevel = _transport.LocalMicPreviewLevel;
         float localAudioLevel = LocalAudioLevel;
+        float localInputMonitorLevel = LocalInputMonitorLevel;
+        float localInputMonitorDbfs = LocalInputMonitorDbfs;
         IReadOnlyList<ParticipantState> participants = _transport.Participants;
 
         if (_lastVoiceState != voiceState)
@@ -5287,6 +5575,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         {
             Volatile.Write(ref _lastReportedLocalAudioLevel, localAudioLevel);
             OnPropertyChanged(nameof(LocalAudioLevel));
+        }
+
+        if (!AudioLevelsEqual(Volatile.Read(ref _lastReportedLocalInputMonitorLevel), localInputMonitorLevel))
+        {
+            Volatile.Write(ref _lastReportedLocalInputMonitorLevel, localInputMonitorLevel);
+            OnPropertyChanged(nameof(LocalInputMonitorLevel));
+        }
+
+        if (Math.Abs(Volatile.Read(ref _lastReportedLocalInputMonitorDbfs) - localInputMonitorDbfs) > 0.05f)
+        {
+            Volatile.Write(ref _lastReportedLocalInputMonitorDbfs, localInputMonitorDbfs);
+            OnPropertyChanged(nameof(LocalInputMonitorDbfs));
         }
 
         if (!ParticipantListsEqual(_lastParticipantsSnapshot, participants))
@@ -6038,4 +6338,976 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private void OnPropertyChanged([CallerMemberName] string? propertyName = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+
+    // =========================================================================
+    // Read Receipts, Unread Badges, Direct-Message Privacy Isolation & Prefetch
+    // =========================================================================
+
+    private SessionScopeSnapshot CaptureSessionScopeUnderLock(string? joinTokenOverride)
+    {
+        string serverKey = _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+        string identity = _activeBookmark?.Identity ?? string.Empty;
+        return new SessionScopeSnapshot(
+            ScopeGeneration: _sessionScopeGeneration,
+            ServerKey: serverKey,
+            Identity: identity,
+            JoinToken: joinTokenOverride,
+            Client: _apiClient,
+            EventSequence: _eventSequenceApplied);
+    }
+
+    private bool IsSessionScopeCurrentUnderLock(SessionScopeSnapshot expected, bool requireTokenMatch)
+    {
+        if (_disposed || _sessionScopeGeneration != expected.ScopeGeneration)
+        {
+            return false;
+        }
+
+        if (!ReferenceEquals(_apiClient, expected.Client))
+        {
+            return false;
+        }
+
+        string currentServer = _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+        if (!string.Equals(currentServer, expected.ServerKey, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string currentIdentity = _activeBookmark?.Identity ?? string.Empty;
+        if (!string.Equals(currentIdentity, expected.Identity, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (requireTokenMatch
+            && !string.Equals(_activeJoinToken, expected.JoinToken, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private void ClearReadReceiptAndDirectState(bool bumpScopeGeneration)
+    {
+        lock (_stateSync)
+        {
+            if (bumpScopeGeneration)
+            {
+                _sessionScopeGeneration++;
+            }
+
+            _channelReadCursorsByChannel.Clear();
+            _channelUnreadCountsByChannel.Clear();
+            _channelSelfCursorsByChannel.Clear();
+            _directSelfCursorsByPeer.Clear();
+            _directPeerReceiptsByPeer.Clear();
+            _directUnreadCountsByPeer.Clear();
+            _directMessagesByPeer.Clear();
+            _lastSentChannelCursorByChannel.Clear();
+            _lastSentDirectCursorByPeer.Clear();
+            CancelAndClearDebounceCtsLocked(_channelCursorDebounceCts);
+            CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
+        }
+    }
+
+    private static void CancelAndClearDebounceCtsLocked(Dictionary<string, CancellationTokenSource> map)
+    {
+        foreach (CancellationTokenSource cts in map.Values)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            cts.Dispose();
+        }
+
+        map.Clear();
+    }
+
+    private void ApplyChannelUnreadCountsUnderLock(IReadOnlyList<Channel> channels, ulong capturedEventSeq)
+    {
+        // Guard against stale HTTP responses racing ahead of newer SSE mutations.
+        if (_eventSequenceApplied != capturedEventSeq)
+        {
+            return;
+        }
+
+        foreach (Channel ch in channels)
+        {
+            if (ch.UnreadCount is int count && count >= 0)
+            {
+                _channelUnreadCountsByChannel[ch.Id] = count;
+            }
+        }
+    }
+
+    private bool ApplySelfChannelCursorUnreadUnderLock(string channelId, ReadCursor cursor, ulong capturedEventSeq)
+    {
+        if (_eventSequenceApplied != capturedEventSeq)
+        {
+            return false;
+        }
+
+        if (_channelSelfCursorsByChannel.TryGetValue(channelId, out ReadCursor? existing))
+        {
+            bool advances = ReadReceiptPolicy.ShouldAdvance(
+                existing.LastReadMessageId,
+                existing.LastReadSeq,
+                cursor.LastReadMessageId,
+                cursor.LastReadSeq);
+            bool sameCursor = string.Equals(existing.LastReadMessageId, cursor.LastReadMessageId, StringComparison.Ordinal);
+            if (!advances && !sameCursor)
+            {
+                return false;
+            }
+        }
+
+        _channelSelfCursorsByChannel[channelId] = cursor;
+        int clamped = Math.Max(0, cursor.UnreadCount);
+        if (_channelUnreadCountsByChannel.TryGetValue(channelId, out int prev) && prev == clamped)
+        {
+            return false;
+        }
+
+        _channelUnreadCountsByChannel[channelId] = clamped;
+        return true;
+    }
+
+    private bool MergeChannelReadCursorsUnderLock(string channelId, IEnumerable<ReadCursor> incoming)
+    {
+        if (!_channelReadCursorsByChannel.TryGetValue(channelId, out List<ReadCursor>? existingList))
+        {
+            existingList = [];
+            _channelReadCursorsByChannel[channelId] = existingList;
+        }
+
+        var map = new Dictionary<string, ReadCursor>(StringComparer.Ordinal);
+        foreach (ReadCursor cur in existingList)
+        {
+            if (!string.IsNullOrWhiteSpace(cur.Identity))
+            {
+                map[cur.Identity] = cur;
+            }
+        }
+
+        bool changed = false;
+        foreach (ReadCursor candidate in incoming)
+        {
+            string reader = candidate.Identity?.Trim() ?? string.Empty;
+            if (reader.Length == 0 || string.IsNullOrWhiteSpace(candidate.LastReadMessageId))
+            {
+                continue;
+            }
+
+            if (map.TryGetValue(reader, out ReadCursor? current))
+            {
+                if (!ReadReceiptPolicy.ShouldAdvance(
+                        current.LastReadMessageId,
+                        current.LastReadSeq,
+                        candidate.LastReadMessageId,
+                        candidate.LastReadSeq))
+                {
+                    continue;
+                }
+            }
+
+            map[reader] = candidate;
+            changed = true;
+        }
+
+        if (changed)
+        {
+            _channelReadCursorsByChannel[channelId] = map.Values
+                .OrderBy(c => c.Identity, StringComparer.Ordinal)
+                .ToList();
+        }
+
+        return changed;
+    }
+
+    private bool ApplyReadCursorUpdatedEventUnderLock(ServerEvent ev)
+    {
+        ReadCursorUpdatedPayload? payload = ev.ReadCursor;
+        if (payload is null || string.IsNullOrWhiteSpace(payload.LastReadMessageId))
+        {
+            return false;
+        }
+
+        if (string.Equals(payload.Scope, "channel", StringComparison.Ordinal))
+        {
+            string channelId = !string.IsNullOrWhiteSpace(payload.ChannelId)
+                ? payload.ChannelId.Trim()
+                : (ev.ChannelId?.Trim() ?? string.Empty);
+            string reader = payload.Identity?.Trim() ?? string.Empty;
+            if (channelId.Length == 0 || reader.Length == 0)
+            {
+                return false;
+            }
+
+            int existingUnread = _channelUnreadCountsByChannel.GetValueOrDefault(channelId, 0);
+            var cursor = new ReadCursor(
+                Identity: reader,
+                ChannelId: channelId,
+                LastReadMessageId: payload.LastReadMessageId.Trim(),
+                UnreadCount: existingUnread,
+                UpdatedAt: payload.UpdatedAt,
+                LastReadSeq: payload.LastReadSeq);
+            return MergeChannelReadCursorsUnderLock(channelId, [cursor]);
+        }
+
+        if (string.Equals(payload.Scope, "direct", StringComparison.Ordinal))
+        {
+            // Fail closed: reject any DM read-cursor event unless localIdentity is a participant.
+            string? localIdentity = _activeBookmark?.Identity;
+            if (!ReadReceiptPolicy.IsAuthorizedDirectEvent(payload, localIdentity))
+            {
+                return false;
+            }
+
+            string local = localIdentity!.Trim();
+            string reader = payload.Identity.Trim();
+            string peerField = payload.PeerIdentity!.Trim();
+            if (string.Equals(reader, local, StringComparison.Ordinal))
+            {
+                DirectReadCursor? existingSelf = _directSelfCursorsByPeer.GetValueOrDefault(peerField);
+                if (existingSelf is not null
+                    && !ReadReceiptPolicy.ShouldAdvance(
+                        existingSelf.LastReadMessageId,
+                        existingSelf.LastReadSeq,
+                        payload.LastReadMessageId,
+                        payload.LastReadSeq))
+                {
+                    return false;
+                }
+
+                _directSelfCursorsByPeer[peerField] = new DirectReadCursor(
+                    Identity: local,
+                    PeerIdentity: peerField,
+                    LastReadMessageId: payload.LastReadMessageId.Trim(),
+                    UnreadCount: existingSelf?.UnreadCount ?? 0,
+                    LastReadSeq: payload.LastReadSeq,
+                    UpdatedAt: payload.UpdatedAt);
+                return true;
+            }
+
+            PeerReadReceipt? existingPeer = _directPeerReceiptsByPeer.GetValueOrDefault(reader);
+            if (existingPeer is not null
+                && !ReadReceiptPolicy.ShouldAdvance(
+                    existingPeer.LastReadMessageId,
+                    existingPeer.LastReadSeq,
+                    payload.LastReadMessageId,
+                    payload.LastReadSeq))
+            {
+                return false;
+            }
+
+            _directPeerReceiptsByPeer[reader] = new PeerReadReceipt(
+                Identity: reader,
+                LastReadMessageId: payload.LastReadMessageId.Trim(),
+                LastReadSeq: payload.LastReadSeq,
+                UpdatedAt: payload.UpdatedAt);
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool ApplyDirectCursorUpdateUnderLock(
+        string peerIdentity,
+        DirectReadCursor? selfCursor,
+        PeerReadReceipt? peerCursor,
+        ulong capturedEventSeq)
+    {
+        bool changed = false;
+        if (selfCursor is not null)
+        {
+            DirectReadCursor? existing = _directSelfCursorsByPeer.GetValueOrDefault(peerIdentity);
+            bool advances = existing is null
+                || ReadReceiptPolicy.ShouldAdvance(
+                    existing.LastReadMessageId,
+                    existing.LastReadSeq,
+                    selfCursor.LastReadMessageId,
+                    selfCursor.LastReadSeq);
+            bool same = existing is not null
+                && string.Equals(existing.LastReadMessageId, selfCursor.LastReadMessageId, StringComparison.Ordinal);
+
+            if (advances)
+            {
+                _directSelfCursorsByPeer[peerIdentity] = selfCursor;
+                changed = true;
+            }
+
+            if ((advances || same) && _eventSequenceApplied == capturedEventSeq)
+            {
+                int clamped = Math.Max(0, selfCursor.UnreadCount);
+                if (!_directUnreadCountsByPeer.TryGetValue(peerIdentity, out int prev) || prev != clamped)
+                {
+                    _directUnreadCountsByPeer[peerIdentity] = clamped;
+                    changed = true;
+                }
+            }
+        }
+
+        if (peerCursor is not null)
+        {
+            PeerReadReceipt? existingPeer = _directPeerReceiptsByPeer.GetValueOrDefault(peerIdentity);
+            if (existingPeer is null
+                || ReadReceiptPolicy.ShouldAdvance(
+                    existingPeer.LastReadMessageId,
+                    existingPeer.LastReadSeq,
+                    peerCursor.LastReadMessageId,
+                    peerCursor.LastReadSeq))
+            {
+                _directPeerReceiptsByPeer[peerIdentity] = peerCursor;
+                changed = true;
+            }
+        }
+
+        return changed;
+    }
+
+    /// <summary>Returns the current unread count badge value for a channel.</summary>
+    public int GetChannelUnreadCount(string channelId)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            return 0;
+        }
+
+        lock (_stateSync)
+        {
+            return _channelUnreadCountsByChannel.GetValueOrDefault(channelId.Trim(), 0);
+        }
+    }
+
+    /// <summary>Returns a snapshot copy of all channel unread counts for sidebar badge rendering.</summary>
+    public IReadOnlyDictionary<string, int> GetChannelUnreadCountsSnapshot()
+    {
+        lock (_stateSync)
+        {
+            return new Dictionary<string, int>(_channelUnreadCountsByChannel, StringComparer.Ordinal);
+        }
+    }
+
+    /// <summary>Returns the caller's own unread count for a DM conversation (never peer unread count).</summary>
+    public int GetDirectUnreadCount(string peerIdentity)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            return 0;
+        }
+
+        lock (_stateSync)
+        {
+            return _directUnreadCountsByPeer.GetValueOrDefault(peerIdentity.Trim(), 0);
+        }
+    }
+
+    /// <summary>Returns persisted read cursors for a channel.</summary>
+    public IReadOnlyList<ReadCursor> GetChannelReadCursors(string channelId)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            return [];
+        }
+
+        lock (_stateSync)
+        {
+            return _channelReadCursorsByChannel.TryGetValue(channelId.Trim(), out List<ReadCursor>? list)
+                ? list.ToArray()
+                : [];
+        }
+    }
+
+    /// <summary>Counts distinct non-self readers whose cursor covers the given channel message.</summary>
+    public int GetChannelReadReceiptCount(string channelId, string messageId, long? messageSeq = null)
+    {
+        if (string.IsNullOrWhiteSpace(channelId) || string.IsNullOrWhiteSpace(messageId))
+        {
+            return 0;
+        }
+
+        ulong? seq = messageSeq is > 0 ? (ulong)messageSeq.Value : null;
+        lock (_stateSync)
+        {
+            if (!_channelReadCursorsByChannel.TryGetValue(channelId.Trim(), out List<ReadCursor>? list))
+            {
+                return 0;
+            }
+
+            return ReadReceiptPolicy.ChannelReaderCount(list, messageId, seq, _activeBookmark?.Identity);
+        }
+    }
+
+    /// <summary>Returns the peer's DM read receipt (never includes peer <c>unread_count</c>).</summary>
+    public PeerReadReceipt? GetDirectPeerReceipt(string peerIdentity)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            return null;
+        }
+
+        lock (_stateSync)
+        {
+            return _directPeerReceiptsByPeer.GetValueOrDefault(peerIdentity.Trim());
+        }
+    }
+
+    /// <summary>Returns whether the DM peer's read receipt covers the specified outgoing DM message.</summary>
+    public bool IsDirectMessageReadByPeer(string peerIdentity, string messageId, long? messageSeq = null)
+    {
+        PeerReadReceipt? receipt = GetDirectPeerReceipt(peerIdentity);
+        ulong? seq = messageSeq is > 0 ? (ulong)messageSeq.Value : null;
+        return ReadReceiptPolicy.IsMessageReadByPeer(receipt, messageId, seq);
+    }
+
+    /// <summary>Refreshes all participants' read cursors for a channel with scope-generation guard.</summary>
+    public async Task<bool> RefreshChannelReadCursorsAsync(
+        string channelId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            return false;
+        }
+
+        string trimmedId = channelId.Trim();
+        SessionScopeSnapshot scope;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return false;
+            }
+
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        try
+        {
+            ChannelReadCursorsResponse response = await scope.Client!.GetChannelReadCursorsAsync(
+                trimmedId, scope.JoinToken!, cancellationToken).ConfigureAwait(false);
+            bool changed = false;
+            bool accepted;
+            lock (_stateSync)
+            {
+                accepted = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (accepted)
+                {
+                    changed = MergeChannelReadCursorsUnderLock(trimmedId, response.ReadCursors);
+                }
+            }
+
+            if (accepted && changed)
+            {
+                OnPropertyChanged("ReadReceipts");
+            }
+
+            return accepted;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Loads DM history and optional <c>self_cursor</c>/<c>peer_cursor</c> with strict scope guard.</summary>
+    public async Task<bool> LoadDirectMessagesAsync(
+        string peerIdentity,
+        string? before = null,
+        int limit = 50,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            return false;
+        }
+
+        string trimmedPeer = peerIdentity.Trim();
+        SessionScopeSnapshot scope;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return false;
+            }
+
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        try
+        {
+            DirectMessageListResponse response = await scope.Client!.ListDirectMessagesAsync(
+                trimmedPeer, scope.JoinToken!, before, limit, cancellationToken).ConfigureAwait(false);
+            bool accepted;
+            bool readChanged = false;
+            lock (_stateSync)
+            {
+                accepted = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (accepted)
+                {
+                    if (!_directMessagesByPeer.TryGetValue(trimmedPeer, out List<ChatMessage>? list))
+                    {
+                        list = [];
+                        _directMessagesByPeer[trimmedPeer] = list;
+                    }
+
+                    foreach (MessageDto dto in response.Messages.Reverse())
+                    {
+                        ChatMessage mapped = MapMessageDtoToChatMessage(dto, trimmedPeer);
+                        if (!list.Any(m => string.Equals(m.Id, mapped.Id, StringComparison.Ordinal)))
+                        {
+                            list.Add(mapped);
+                        }
+                    }
+
+                    readChanged = ApplyDirectCursorUpdateUnderLock(
+                        trimmedPeer,
+                        response.SelfCursor,
+                        response.PeerCursor,
+                        scope.EventSequence);
+                }
+            }
+
+            if (accepted && readChanged)
+            {
+                OnPropertyChanged("ReadReceipts");
+            }
+
+            return accepted;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Refreshes DM read cursor &amp; peer receipt with strict scope guard and zero logging.</summary>
+    public async Task<bool> RefreshDirectReadCursorAsync(
+        string peerIdentity,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            return false;
+        }
+
+        string trimmedPeer = peerIdentity.Trim();
+        SessionScopeSnapshot scope;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return false;
+            }
+
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        try
+        {
+            DirectReadCursorResponse response = await scope.Client!.GetDirectReadCursorAsync(
+                trimmedPeer, scope.JoinToken!, cancellationToken).ConfigureAwait(false);
+            bool accepted;
+            bool changed = false;
+            lock (_stateSync)
+            {
+                accepted = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (accepted)
+                {
+                    changed = ApplyDirectCursorUpdateUnderLock(
+                        trimmedPeer,
+                        response.SelfCursor,
+                        response.PeerCursor,
+                        scope.EventSequence);
+                }
+            }
+
+            if (accepted && changed)
+            {
+                OnPropertyChanged("ReadReceipts");
+            }
+
+            return accepted;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Schedules a debounced (350ms) monotonic channel read-cursor PUT.</summary>
+    public void MarkChannelMessageRead(string channelId, string messageId, long? messageSeq = null)
+    {
+        if (string.IsNullOrWhiteSpace(channelId) || string.IsNullOrWhiteSpace(messageId))
+        {
+            return;
+        }
+
+        string trimmedChannel = channelId.Trim();
+        string trimmedMsg = messageId.Trim();
+        ulong? seq = messageSeq is > 0 ? (ulong)messageSeq.Value : null;
+        SessionScopeSnapshot scope;
+        CancellationTokenSource cts;
+        TimeSpan delay;
+
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return;
+            }
+
+            if (_lastSentChannelCursorByChannel.TryGetValue(trimmedChannel, out string? lastSent)
+                && string.Equals(lastSent, trimmedMsg, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (_channelSelfCursorsByChannel.TryGetValue(trimmedChannel, out ReadCursor? existing)
+                && !ReadReceiptPolicy.ShouldAdvance(existing.LastReadMessageId, existing.LastReadSeq, trimmedMsg, seq))
+            {
+                return;
+            }
+
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+            delay = _readCursorDebounceDelay;
+
+            if (_channelCursorDebounceCts.TryGetValue(trimmedChannel, out CancellationTokenSource? prevCts))
+            {
+                prevCts.Cancel();
+                prevCts.Dispose();
+            }
+
+            cts = new CancellationTokenSource();
+            _channelCursorDebounceCts[trimmedChannel] = cts;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(delay, cts.Token).ConfigureAwait(false);
+                }
+
+                await FlushChannelReadCursorAsync(trimmedChannel, trimmedMsg, seq, scope, cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                lock (_stateSync)
+                {
+                    if (_channelCursorDebounceCts.TryGetValue(trimmedChannel, out CancellationTokenSource? cur)
+                        && ReferenceEquals(cur, cts))
+                    {
+                        _channelCursorDebounceCts.Remove(trimmedChannel);
+                    }
+                }
+
+                cts.Dispose();
+            }
+        });
+    }
+
+    private async Task FlushChannelReadCursorAsync(
+        string channelId,
+        string messageId,
+        ulong? seq,
+        SessionScopeSnapshot scope,
+        CancellationToken cancellationToken)
+    {
+        lock (_stateSync)
+        {
+            if (!IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+            {
+                return;
+            }
+
+            if (_lastSentChannelCursorByChannel.TryGetValue(channelId, out string? lastSent)
+                && string.Equals(lastSent, messageId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (_channelSelfCursorsByChannel.TryGetValue(channelId, out ReadCursor? existing)
+                && !ReadReceiptPolicy.ShouldAdvance(existing.LastReadMessageId, existing.LastReadSeq, messageId, seq))
+            {
+                return;
+            }
+        }
+
+        try
+        {
+            ReadCursor updated = await scope.Client!.PutChannelReadCursorAsync(
+                channelId,
+                new SetReadCursorRequest(messageId),
+                scope.JoinToken!,
+                cancellationToken).ConfigureAwait(false);
+            bool accepted;
+            bool changed = false;
+            lock (_stateSync)
+            {
+                accepted = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (accepted)
+                {
+                    _lastSentChannelCursorByChannel[channelId] = updated.LastReadMessageId;
+                    changed = MergeChannelReadCursorsUnderLock(channelId, [updated]);
+                    if (ApplySelfChannelCursorUnreadUnderLock(channelId, updated, scope.EventSequence))
+                    {
+                        changed = true;
+                    }
+                }
+            }
+
+            if (accepted && changed)
+            {
+                OnPropertyChanged("ReadReceipts");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    /// <summary>Schedules a debounced (350ms) monotonic DM read-cursor PUT with zero logging.</summary>
+    public void MarkDirectMessageRead(string peerIdentity, string messageId, long? messageSeq = null)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity) || string.IsNullOrWhiteSpace(messageId))
+        {
+            return;
+        }
+
+        string trimmedPeer = peerIdentity.Trim();
+        string trimmedMsg = messageId.Trim();
+        ulong? seq = messageSeq is > 0 ? (ulong)messageSeq.Value : null;
+        SessionScopeSnapshot scope;
+        CancellationTokenSource cts;
+        TimeSpan delay;
+
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return;
+            }
+
+            if (_lastSentDirectCursorByPeer.TryGetValue(trimmedPeer, out string? lastSent)
+                && string.Equals(lastSent, trimmedMsg, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (_directSelfCursorsByPeer.TryGetValue(trimmedPeer, out DirectReadCursor? existing)
+                && !ReadReceiptPolicy.ShouldAdvance(existing.LastReadMessageId, existing.LastReadSeq, trimmedMsg, seq))
+            {
+                return;
+            }
+
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+            delay = _readCursorDebounceDelay;
+
+            if (_directCursorDebounceCts.TryGetValue(trimmedPeer, out CancellationTokenSource? prevCts))
+            {
+                prevCts.Cancel();
+                prevCts.Dispose();
+            }
+
+            cts = new CancellationTokenSource();
+            _directCursorDebounceCts[trimmedPeer] = cts;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(delay, cts.Token).ConfigureAwait(false);
+                }
+
+                await FlushDirectReadCursorAsync(trimmedPeer, trimmedMsg, seq, scope, cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                lock (_stateSync)
+                {
+                    if (_directCursorDebounceCts.TryGetValue(trimmedPeer, out CancellationTokenSource? cur)
+                        && ReferenceEquals(cur, cts))
+                    {
+                        _directCursorDebounceCts.Remove(trimmedPeer);
+                    }
+                }
+
+                cts.Dispose();
+            }
+        });
+    }
+
+    private async Task FlushDirectReadCursorAsync(
+        string peerIdentity,
+        string messageId,
+        ulong? seq,
+        SessionScopeSnapshot scope,
+        CancellationToken cancellationToken)
+    {
+        lock (_stateSync)
+        {
+            if (!IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+            {
+                return;
+            }
+
+            if (_lastSentDirectCursorByPeer.TryGetValue(peerIdentity, out string? lastSent)
+                && string.Equals(lastSent, messageId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (_directSelfCursorsByPeer.TryGetValue(peerIdentity, out DirectReadCursor? existing)
+                && !ReadReceiptPolicy.ShouldAdvance(existing.LastReadMessageId, existing.LastReadSeq, messageId, seq))
+            {
+                return;
+            }
+        }
+
+        try
+        {
+            DirectReadCursorResponse response = await scope.Client!.PutDirectReadCursorAsync(
+                peerIdentity,
+                new SetReadCursorRequest(messageId),
+                scope.JoinToken!,
+                cancellationToken).ConfigureAwait(false);
+            bool accepted;
+            bool changed = false;
+            lock (_stateSync)
+            {
+                accepted = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (accepted)
+                {
+                    _lastSentDirectCursorByPeer[peerIdentity] = response.SelfCursor.LastReadMessageId;
+                    changed = ApplyDirectCursorUpdateUnderLock(
+                        peerIdentity,
+                        response.SelfCursor,
+                        response.PeerCursor,
+                        scope.EventSequence);
+                }
+            }
+
+            if (accepted && changed)
+            {
+                OnPropertyChanged("ReadReceipts");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    /// <summary>Prefetches and caches the original attachment bytes for zero-flash Quick Look opening.</summary>
+    public Task<byte[]?> PrefetchAttachmentOriginalAsync(
+        string attachmentId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            return Task.FromResult<byte[]?>(null);
+        }
+
+        string serverKey;
+        string identity;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return Task.FromResult<byte[]?>(null);
+            }
+
+            serverKey = _apiClient.BaseUri.AbsoluteUri;
+            identity = _activeBookmark?.Identity ?? string.Empty;
+        }
+
+        return _attachmentCache.PrefetchOriginalAsync(
+            attachmentId,
+            ct => LoadAttachmentBytesAsync(attachmentId, AttachmentVariant.Original, ct),
+            serverUrl: serverKey,
+            identity: identity,
+            cancellationToken: cancellationToken);
+    }
+
+    /// <summary>Resolves cached original attachment bytes synchronously if already prefetched.</summary>
+    public bool TryGetCachedAttachmentOriginal(string attachmentId, out byte[]? data)
+    {
+        data = null;
+        string serverKey;
+        string identity;
+        lock (_stateSync)
+        {
+            serverKey = _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+            identity = _activeBookmark?.Identity ?? string.Empty;
+        }
+
+        if (_attachmentCache.TryGet(attachmentId, AttachmentVariant.Original, out CachedAttachmentEntry? entry, serverKey, identity))
+        {
+            data = entry.Data;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Resolves known pixel dimensions for an attachment before opening Quick Look.</summary>
+    public (int Width, int Height)? ResolveAttachmentDimensions(string attachmentId)
+    {
+        AttachmentResponse? meta = GetAttachmentMetadata(attachmentId);
+        if (meta is { Width: > 0, Height: > 0 })
+        {
+            return (meta.Width, meta.Height);
+        }
+
+        string serverKey;
+        string identity;
+        lock (_stateSync)
+        {
+            serverKey = _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+            identity = _activeBookmark?.Identity ?? string.Empty;
+        }
+
+        if (_attachmentCache.TryGetDimensions(attachmentId, AttachmentVariant.Original, out int w, out int h, serverKey, identity))
+        {
+            return (w, h);
+        }
+
+        return null;
+    }
 }

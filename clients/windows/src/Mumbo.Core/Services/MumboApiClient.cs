@@ -65,11 +65,32 @@ public sealed class MumboApiClient
         return await ReadJsonOrThrowAsync<ServerInfo>(response, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<Channel>> ListChannelsAsync(CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<Channel>> ListChannelsAsync(CancellationToken cancellationToken = default) =>
+        ListChannelsAsync(bearerToken: null, cancellationToken);
+
+    /// <summary>
+    /// Lists channels with an optional <c>Authorization: Bearer &lt;join JWT&gt;</c> header.
+    /// Never sends <c>?identity=</c> or <c>X-Mumbo-Identity</c>.
+    /// </summary>
+    public async Task<IReadOnlyList<Channel>> ListChannelsAsync(
+        string? bearerToken,
+        CancellationToken cancellationToken = default)
     {
-        using HttpResponseMessage response = await _httpClient.GetAsync(
-            BuildUri("api/v1/channels"), cancellationToken).ConfigureAwait(false);
-        ChannelsResponse payload = await ReadJsonOrThrowAsync<ChannelsResponse>(response, cancellationToken)
+        Uri targetUri = BuildUri("api/v1/channels");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        string? rawToken = null;
+        if (!string.IsNullOrWhiteSpace(bearerToken))
+        {
+            rawToken = ExtractBearerToken(bearerToken);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        ChannelsResponse payload = await ReadJsonOrThrowAsync<ChannelsResponse>(response, cancellationToken, rawToken)
             .ConfigureAwait(false);
         return payload.Channels;
     }
@@ -86,17 +107,37 @@ public sealed class MumboApiClient
 
     /// <summary>
     /// Subscribes to the real-time Server-Sent Events stream at <c>GET /api/v1/events</c>.
-    /// Yields <see cref="ServerEvent"/> instances for channel mutations, presence updates, and <c>lag</c> notifications.
+    /// Sends optional <c>Authorization: Bearer &lt;join JWT&gt;</c> via HTTP header ONLY (never query string).
+    /// </summary>
+    public IAsyncEnumerable<ServerEvent> StreamEventsAsync(
+        string? lastEventId = null,
+        CancellationToken cancellationToken = default) =>
+        StreamEventsAsync(lastEventId, bearerToken: null, cancellationToken);
+
+    /// <summary>
+    /// Subscribes to the real-time Server-Sent Events stream at <c>GET /api/v1/events</c>.
+    /// Sends optional <c>Authorization: Bearer &lt;join JWT&gt;</c> via HTTP header ONLY (never query string).
     /// </summary>
     public async IAsyncEnumerable<ServerEvent> StreamEventsAsync(
-        string? lastEventId = null,
+        string? lastEventId,
+        string? bearerToken,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, BuildUri("api/v1/events"));
+        Uri targetUri = BuildUri("api/v1/events");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
         if (!string.IsNullOrWhiteSpace(lastEventId))
         {
             request.Headers.TryAddWithoutValidation("Last-Event-ID", lastEventId.Trim());
+        }
+
+        string? rawToken = null;
+        if (!string.IsNullOrWhiteSpace(bearerToken))
+        {
+            rawToken = ExtractBearerToken(bearerToken);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
         }
 
         using HttpResponseMessage response = await _httpClient.SendAsync(
@@ -105,7 +146,7 @@ public sealed class MumboApiClient
             cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            throw await BuildApiExceptionAsync(response, cancellationToken).ConfigureAwait(false);
+            throw await BuildApiExceptionAsync(response, cancellationToken, rawToken).ConfigureAwait(false);
         }
 
         await using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
@@ -205,13 +246,18 @@ public sealed class MumboApiClient
             return false;
         }
 
+        bool hasWireEventId = !string.IsNullOrWhiteSpace(eventId);
         ulong? resolvedId = decoded.Id;
-        if (resolvedId is null && ulong.TryParse(eventId, out ulong parsedId))
+        if (hasWireEventId && resolvedId is null && ulong.TryParse(eventId, out ulong parsedId))
         {
             resolvedId = parsedId;
         }
+        else if (!hasWireEventId && resolvedId == 0)
+        {
+            resolvedId = null;
+        }
 
-        result = decoded with { Id = resolvedId, Type = resolvedType };
+        result = decoded with { Id = resolvedId, Type = resolvedType, HasWireEventId = hasWireEventId };
         return true;
     }
 
@@ -545,6 +591,193 @@ public sealed class MumboApiClient
         MessageListResponse payload = await ReadJsonOrThrowAsync<MessageListResponse>(
             response, cancellationToken, rawToken).ConfigureAwait(false);
         return payload.Messages is null ? payload with { Messages = [] } : payload;
+    }
+
+    /// <summary>Fetches caller's read cursor and unread count for a channel (<c>GET /api/v1/channels/{id}/read-cursor</c>).</summary>
+    public async Task<ReadCursor> GetChannelReadCursorAsync(
+        string channelId,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedId = Uri.EscapeDataString(channelId.Trim());
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}/read-cursor");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<ReadCursor>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Persists caller's channel read cursor monotonically (<c>PUT /api/v1/channels/{id}/read-cursor</c>).</summary>
+    public async Task<ReadCursor> PutChannelReadCursorAsync(
+        string channelId,
+        SetReadCursorRequest request,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrWhiteSpace(request.LastReadMessageId))
+        {
+            throw new ArgumentException("last_read_message_id must not be empty.", nameof(request));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedId = Uri.EscapeDataString(channelId.Trim());
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}/read-cursor");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Put, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<ReadCursor>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Lists all participants' persisted read cursors for a channel (<c>GET /api/v1/channels/{id}/read-cursors</c>).</summary>
+    public async Task<ChannelReadCursorsResponse> GetChannelReadCursorsAsync(
+        string channelId,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedId = Uri.EscapeDataString(channelId.Trim());
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}/read-cursors");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        ChannelReadCursorsResponse payload = await ReadJsonOrThrowAsync<ChannelReadCursorsResponse>(
+            response, cancellationToken, rawToken).ConfigureAwait(false);
+        return payload.ReadCursors is null ? payload with { ReadCursors = [] } : payload;
+    }
+
+    /// <summary>Lists direct message history with optional <c>self_cursor</c> and <c>peer_cursor</c> (<c>GET /api/v1/direct-messages/{identity}</c>).</summary>
+    public async Task<DirectMessageListResponse> ListDirectMessagesAsync(
+        string peerIdentity,
+        string bearerToken,
+        string? before = null,
+        int limit = 50,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            throw new ArgumentException("Peer identity must not be empty.", nameof(peerIdentity));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        int boundedLimit = Math.Clamp(limit, 1, 100);
+        string encodedPeer = Uri.EscapeDataString(peerIdentity.Trim());
+        string query = string.IsNullOrWhiteSpace(before)
+            ? $"limit={boundedLimit}"
+            : $"before={Uri.EscapeDataString(before.Trim())}&limit={boundedLimit}";
+        Uri targetUri = BuildUri($"api/v1/direct-messages/{encodedPeer}?{query}");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        DirectMessageListResponse payload = await ReadJsonOrThrowAsync<DirectMessageListResponse>(
+            response, cancellationToken, rawToken).ConfigureAwait(false);
+        return payload.Messages is null ? payload with { Messages = [] } : payload;
+    }
+
+    /// <summary>Fetches caller's DM read cursor and peer receipt (<c>GET /api/v1/direct-messages/{identity}/read-cursor</c>).</summary>
+    public async Task<DirectReadCursorResponse> GetDirectReadCursorAsync(
+        string peerIdentity,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            throw new ArgumentException("Peer identity must not be empty.", nameof(peerIdentity));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedPeer = Uri.EscapeDataString(peerIdentity.Trim());
+        Uri targetUri = BuildUri($"api/v1/direct-messages/{encodedPeer}/read-cursor");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<DirectReadCursorResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Persists caller's DM read cursor monotonically (<c>PUT /api/v1/direct-messages/{identity}/read-cursor</c>).</summary>
+    public async Task<DirectReadCursorResponse> PutDirectReadCursorAsync(
+        string peerIdentity,
+        SetReadCursorRequest request,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            throw new ArgumentException("Peer identity must not be empty.", nameof(peerIdentity));
+        }
+
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrWhiteSpace(request.LastReadMessageId))
+        {
+            throw new ArgumentException("last_read_message_id must not be empty.", nameof(request));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedPeer = Uri.EscapeDataString(peerIdentity.Trim());
+        Uri targetUri = BuildUri($"api/v1/direct-messages/{encodedPeer}/read-cursor");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Put, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<DirectReadCursorResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>Lists sanitized live streams for a channel via <c>GET /api/v1/channels/{id}/live</c>.</summary>

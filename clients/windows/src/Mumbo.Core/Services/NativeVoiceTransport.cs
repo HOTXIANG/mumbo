@@ -65,6 +65,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private IReadOnlyList<ParticipantState> _nativeParticipants = [];
     private string? _lastSnapshotJson;
     private float _localAudioLevel;
+    private float _localInputMonitorLevel;
+    private float _localInputMonitorDbfs = MumboVoiceNative.MinMonitorDbfs;
     private CancellationTokenSource? _pollCts;
     private Task? _pollTask;
     private nint _handle;
@@ -546,6 +548,40 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             lock (_sync)
             {
                 return _localAudioLevel;
+            }
+        }
+    }
+
+    public float LocalInputMonitorLevel
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.LocalInputMonitorLevel;
+            }
+
+            lock (_sync)
+            {
+                return _connectionState == VoiceConnectionState.Disconnected ? 0f : _localInputMonitorLevel;
+            }
+        }
+    }
+
+    public float LocalInputMonitorDbfs
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.LocalInputMonitorDbfs;
+            }
+
+            lock (_sync)
+            {
+                return _connectionState == VoiceConnectionState.Disconnected
+                    ? MumboVoiceNative.MinMonitorDbfs
+                    : _localInputMonitorDbfs;
             }
         }
     }
@@ -1988,6 +2024,13 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 || !transmitting
                 ? 0f
                 : rawLocalAudioLevel;
+            float rawMonitorLevel = ReadOptionalFloat(root, "local_input_monitor_level");
+            float localInputMonitorLevel = connectionState == VoiceConnectionState.Disconnected
+                ? 0f
+                : SanitizeAudioLevel(rawMonitorLevel);
+            float localInputMonitorDbfs = connectionState == VoiceConnectionState.Disconnected
+                ? MumboVoiceNative.MinMonitorDbfs
+                : ReadOptionalMonitorDbfs(root, "local_input_monitor_dbfs", localInputMonitorLevel);
             LoopbackMode loopbackMode = LoopbackDefaults.ParseWireName(ReadOptionalString(root, "loopback_mode"));
             string? audioProfileWire = ReadOptionalString(root, "audio_profile");
             double loopbackGain = root.TryGetProperty("loopback_gain", out JsonElement lbGainEl)
@@ -2101,7 +2144,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 PttActive: pttActive,
                 LocalMicPreviewActive: localMicPreviewActive,
                 LocalMicPreviewLevel: localMicPreviewLevel,
-                AudioProfileWire: audioProfileWire);
+                AudioProfileWire: audioProfileWire,
+                LocalInputMonitorLevel: localInputMonitorLevel,
+                LocalInputMonitorDbfs: localInputMonitorDbfs);
             return true;
         }
     }
@@ -2229,6 +2274,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             _isPttActive = false;
             _isPostVadGateOpen = false;
             _localAudioLevel = 0f;
+            _localInputMonitorLevel = 0f;
+            _localInputMonitorDbfs = MumboVoiceNative.MinMonitorDbfs;
             _localMicPreviewActive = snapshot.LocalMicPreviewActive;
             _localMicPreviewLevel = snapshot.LocalMicPreviewLevel;
             _nativeParticipants = [];
@@ -2271,6 +2318,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             || _localMicPreviewActive != snapshot.LocalMicPreviewActive
             || !AudioLevelsEqual(_localMicPreviewLevel, snapshot.LocalMicPreviewLevel)
             || !AudioLevelsEqual(_localAudioLevel, snapshot.LocalAudioLevel)
+            || !AudioLevelsEqual(_localInputMonitorLevel, snapshot.LocalInputMonitorLevel)
+            || Math.Abs(_localInputMonitorDbfs - snapshot.LocalInputMonitorDbfs) > 0.05f
             || _loopbackMode != snapshot.LoopbackMode
             || Math.Abs(_loopbackGain - snapshot.LoopbackGain) > 0.001
             || _loopbackUplinkPaused != snapshot.LoopbackUplinkPaused
@@ -2291,6 +2340,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             _localMicPreviewActive = snapshot.LocalMicPreviewActive;
             _localMicPreviewLevel = snapshot.LocalMicPreviewLevel;
             _localAudioLevel = snapshot.LocalAudioLevel;
+            _localInputMonitorLevel = snapshot.LocalInputMonitorLevel;
+            _localInputMonitorDbfs = snapshot.LocalInputMonitorDbfs;
             _loopbackMode = snapshot.LoopbackMode;
             _loopbackGain = snapshot.LoopbackGain;
             _loopbackUplinkPaused = snapshot.LoopbackUplinkPaused;
@@ -2930,5 +2981,21 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         bool PttActive = false,
         bool LocalMicPreviewActive = false,
         float LocalMicPreviewLevel = 0f,
-        string? AudioProfileWire = null);
+        string? AudioProfileWire = null,
+        float LocalInputMonitorLevel = 0f,
+        float LocalInputMonitorDbfs = MumboVoiceNative.MinMonitorDbfs);
+
+    private static float ReadOptionalMonitorDbfs(JsonElement root, string propertyName, float fallbackNormalizedLevel)
+    {
+        if (root.TryGetProperty(propertyName, out JsonElement el)
+            && el.ValueKind == JsonValueKind.Number
+            && el.TryGetSingle(out float parsed)
+            && float.IsFinite(parsed))
+        {
+            return Math.Clamp(parsed, MumboVoiceNative.MinMonitorDbfs, 0f);
+        }
+
+        float clampedLevel = SanitizeAudioLevel(fallbackNormalizedLevel);
+        return MumboVoiceNative.MinMonitorDbfs + (clampedLevel * -MumboVoiceNative.MinMonitorDbfs);
+    }
 }

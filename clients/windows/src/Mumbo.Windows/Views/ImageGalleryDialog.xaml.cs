@@ -22,10 +22,13 @@ public sealed partial class ImageGalleryDialog : ContentDialog
     private readonly IReadOnlyList<string> _attachmentIds;
     private readonly Func<string, AttachmentResponse?> _metadataProvider;
     private readonly Func<string, AttachmentVariant, CancellationToken, Task<byte[]>> _loadDataAsync;
+    private readonly Func<string, byte[]?>? _preloadedBytesProvider;
+    private readonly Func<string, (int Width, int Height)?>? _dimensionsProvider;
     private readonly global::Windows.Foundation.Rect? _originBounds;
     private readonly Action? _onCleanup;
     private readonly Dictionary<string, BitmapImage> _loadedImages = new(StringComparer.Ordinal);
     private readonly HashSet<string> _failedIds = new(StringComparer.Ordinal);
+    private readonly List<byte[]> _ephemeralBuffers = new();
 
     private CancellationTokenSource? _loadCts;
     private int _currentIndex;
@@ -39,7 +42,9 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         Func<string, AttachmentResponse?> metadataProvider,
         Func<string, AttachmentVariant, CancellationToken, Task<byte[]>> loadDataAsync,
         Action? onCleanup = null,
-        global::Windows.Foundation.Rect? originBounds = null)
+        global::Windows.Foundation.Rect? originBounds = null,
+        Func<string, byte[]?>? preloadedBytesProvider = null,
+        Func<string, (int Width, int Height)?>? dimensionsProvider = null)
     {
         ArgumentNullException.ThrowIfNull(attachmentIds);
         ArgumentNullException.ThrowIfNull(metadataProvider);
@@ -49,10 +54,13 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         _currentIndex = PhotoStackMath.ClampIndex(initialIndex, _attachmentIds.Count);
         _metadataProvider = metadataProvider;
         _loadDataAsync = loadDataAsync;
+        _preloadedBytesProvider = preloadedBytesProvider;
+        _dimensionsProvider = dimensionsProvider;
         _onCleanup = onCleanup;
         _originBounds = originBounds;
 
         InitializeComponent();
+        ApplyStableDimensionsForCurrentImage();
         UpdateChrome();
     }
 
@@ -77,11 +85,19 @@ public sealed partial class ImageGalleryDialog : ContentDialog
     {
         _animationsEnabled = ReadOsAnimationsEnabled();
         GalleryRootGrid.Focus(FocusState.Programmatic);
-        PlayOpenTransition();
+        ApplyStableDimensionsForCurrentImage();
         UpdateChrome();
+
+        // Single-phase open: preload & decode current original before starting the open transition
+        // so Quick Look displays immediately with zero two-stage flicker and zero resize jump.
         if (CurrentAttachmentId is string id)
         {
             await LoadCurrentImageAsync(id);
+        }
+
+        if (!_cleanedUp && !_isClosing)
+        {
+            PlayOpenTransition();
         }
     }
 
@@ -271,6 +287,29 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         }
     }
 
+    private void ApplyStableDimensionsForCurrentImage()
+    {
+        if (CurrentAttachmentId is not string id)
+        {
+            return;
+        }
+
+        (int Width, int Height)? dims = _dimensionsProvider?.Invoke(id);
+        if (dims is null && _metadataProvider(id) is { Width: > 0, Height: > 0 } meta)
+        {
+            dims = (meta.Width, meta.Height);
+        }
+
+        if (dims is { Width: > 0, Height: > 0 } resolved)
+        {
+            const double maxStageW = 1080.0;
+            const double maxStageH = 720.0;
+            double scale = Math.Min(1.0, Math.Min(maxStageW / resolved.Width, maxStageH / resolved.Height));
+            GalleryImage.MaxWidth = Math.Max(320.0, Math.Round(resolved.Width * scale));
+            GalleryImage.MaxHeight = Math.Max(220.0, Math.Round(resolved.Height * scale));
+        }
+    }
+
     private async Task LoadCurrentImageAsync(string attachmentId)
     {
         if (_loadedImages.TryGetValue(attachmentId, out BitmapImage? cached))
@@ -286,6 +325,34 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         _failedIds.Remove(attachmentId);
         GalleryImage.Source = null;
         ErrorPanel.Visibility = Visibility.Collapsed;
+
+        byte[]? preloaded = _preloadedBytesProvider?.Invoke(attachmentId);
+        if (preloaded is { Length: > 0 })
+        {
+            try
+            {
+                BitmapImage preBitmap = await WindowsImageCompressor.DecodeBitmapImageAsync(preloaded, cts.Token);
+                if (!cts.IsCancellationRequested && !_cleanedUp)
+                {
+                    _loadedImages[attachmentId] = preBitmap;
+                    if (string.Equals(CurrentAttachmentId, attachmentId, StringComparison.Ordinal))
+                    {
+                        ShowImage(preBitmap);
+                    }
+                }
+
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception)
+            {
+                // Fall through to fresh fetch if preloaded buffer failed to decode.
+            }
+        }
+
         LoadingRing.IsActive = true;
         LoadingRing.Visibility = Visibility.Visible;
 
@@ -297,6 +364,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
                 return;
             }
 
+            _ephemeralBuffers.Add(bytes);
             BitmapImage bitmap = await WindowsImageCompressor.DecodeBitmapImageAsync(bytes, cts.Token);
             if (cts.IsCancellationRequested || _cleanedUp)
             {
@@ -448,6 +516,12 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         GalleryImage.Source = null;
         _loadedImages.Clear();
         _failedIds.Clear();
+        foreach (byte[] buf in _ephemeralBuffers)
+        {
+            Array.Clear(buf, 0, buf.Length);
+        }
+
+        _ephemeralBuffers.Clear();
         _onCleanup?.Invoke();
     }
 }

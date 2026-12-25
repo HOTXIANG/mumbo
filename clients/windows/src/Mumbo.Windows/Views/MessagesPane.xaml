@@ -18,7 +18,7 @@
                     <SolidColorBrush x:Key="PanePrimaryTextBrush" Color="#FF1C1C1E" />
                     <SolidColorBrush x:Key="PaneSecondaryTextBrush" Color="#993C3C43" />
                     <SolidColorBrush x:Key="PaneTertiaryTextBrush" Color="#663C3C43" />
-                    <SolidColorBrush x:Key="PaneAccentBlueBrush" Color="#FF0570F5" />
+                    <SolidColorBrush x:Key="PaneAccentBlueBrush" Color="#FF005EC4" />
                     <SolidColorBrush x:Key="PaneUnreadPillBgBrush" Color="#E6FFFFFF" />
                     <SolidColorBrush x:Key="PaneUnreadPillBorderBrush" Color="#1A000000" />
                     <SolidColorBrush x:Key="PaneUnreadPillFgBrush" Color="#FF1C1C1E" />
@@ -84,7 +84,6 @@
           DragLeave="PaneRootGrid_DragLeave"
           Drop="PaneRootGrid_Drop">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -98,42 +97,13 @@
                         TabIndex="9999"
                         UseSystemFocusVisuals="False" />
 
-        <!-- Row 0: Channel Header Bar (no RTT indicators; #474 invariant preserved) -->
-        <Border x:Name="ChannelHeaderBorder"
-                Grid.Row="0"
-                Padding="16,10"
-                Background="{ThemeResource PaneHeaderBgBrush}"
-                BorderBrush="{ThemeResource PaneSubtleBorderBrush}"
-                BorderThickness="0,0,0,1"
-                PointerPressed="BlankArea_PointerPressed">
-            <StackPanel Spacing="2" VerticalAlignment="Center">
-                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                    <TextBlock Text="#"
-                               FontSize="16"
-                               FontWeight="SemiBold"
-                               Foreground="{ThemeResource PaneSecondaryTextBrush}"
-                               VerticalAlignment="Center" />
-                    <TextBlock x:Name="ChannelNameText"
-                               Text="No channel selected"
-                               FontSize="15"
-                               FontWeight="SemiBold"
-                               Foreground="{ThemeResource PanePrimaryTextBrush}"
-                               TextTrimming="CharacterEllipsis"
-                               VerticalAlignment="Center" />
-                </StackPanel>
-                <TextBlock x:Name="ChannelTopicText"
-                           FontSize="12"
-                           Foreground="{ThemeResource PaneSecondaryTextBrush}"
-                           TextTrimming="CharacterEllipsis"
-                           MaxLines="1"
-                           Visibility="Collapsed" />
-            </StackPanel>
-        </Border>
-
-        <!-- Row 1: Scrollable Chat Feed with Floating Liquid Glass Composer Overlay -->
-        <Grid Grid.Row="1">
+        <!-- Row 0: Full-height Scrollable Chat Feed with Floating Liquid Glass Composer Overlay (ChannelHeaderBorder removed per iMessage v2; #474 minimal titlebar preserved) -->
+        <Grid Grid.Row="0">
             <ScrollViewer x:Name="MessagesScrollViewer"
                           Background="Transparent"
+                          ManipulationMode="TranslateX,System"
+                          ManipulationDelta="MessagesScrollViewer_ManipulationDelta"
+                          ManipulationCompleted="MessagesScrollViewer_ManipulationCompleted"
                           VerticalScrollBarVisibility="Auto"
                           HorizontalScrollBarVisibility="Disabled"
                           PointerPressed="BlankArea_PointerPressed"
@@ -318,32 +288,87 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
-                        <!-- Circular 34x34 Glass Attach Button -->
-                        <Button x:Name="AttachImageButton"
-                                Grid.Column="0"
-                                Width="34"
-                                Height="34"
-                                Padding="0"
-                                CornerRadius="17"
-                                VerticalAlignment="Bottom"
-                                Background="{ThemeResource PaneComposerButtonBgBrush}"
-                                BorderBrush="{ThemeResource PaneComposerBorderBrush}"
-                                BorderThickness="1"
-                                IsEnabled="False"
-                                AutomationProperties.Name="Attach image"
-                                ToolTipService.ToolTip="Attach image (Ctrl+V to paste)"
-                                Click="AttachImageButton_Click">
-                            <FontIcon Glyph="&#xEB9F;"
-                                      FontSize="15"
-                                      Foreground="{ThemeResource PaneAttachIconBrush}"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center" />
-                        </Button>
+                        <!-- Circular 34x34 Left '+' Consolidated Menu Button (iMessage v2) -->
+                        <Grid Grid.Column="0"
+                              VerticalAlignment="Bottom"
+                              Width="34"
+                              Height="34">
+                            <Button x:Name="ComposerPlusButton"
+                                    Width="34"
+                                    Height="34"
+                                    Padding="0"
+                                    CornerRadius="17"
+                                    Background="{ThemeResource PaneComposerButtonBgBrush}"
+                                    BorderBrush="{ThemeResource PaneComposerBorderBrush}"
+                                    BorderThickness="1"
+                                    AutomationProperties.Name="More actions"
+                                    ToolTipService.ToolTip="More actions">
+                                <Button.Flyout>
+                                    <MenuFlyout x:Name="ComposerPlusFlyout">
+                                        <MenuFlyoutItem x:Name="PlusGoLiveMenuItem"
+                                                        Text="Go Live…"
+                                                        Click="PlusGoLiveMenuItem_Click">
+                                            <MenuFlyoutItem.Icon>
+                                                <FontIcon x:Name="PlusGoLiveIcon" Glyph="&#xE93E;" />
+                                            </MenuFlyoutItem.Icon>
+                                        </MenuFlyoutItem>
+                                        <MenuFlyoutSeparator />
+                                        <MenuFlyoutItem x:Name="PlusSendImageMenuItem"
+                                                        Text="Send Image"
+                                                        Click="AttachImageButton_Click">
+                                            <MenuFlyoutItem.Icon>
+                                                <FontIcon Glyph="&#xEB9F;" />
+                                            </MenuFlyoutItem.Icon>
+                                        </MenuFlyoutItem>
+                                        <MenuFlyoutItem x:Name="PlusSendFileMenuItem"
+                                                        Text="Send File"
+                                                        Click="PlusSendFileMenuItem_Click">
+                                            <MenuFlyoutItem.Icon>
+                                                <FontIcon Glyph="&#xE723;" />
+                                            </MenuFlyoutItem.Icon>
+                                        </MenuFlyoutItem>
+                                        <MenuFlyoutSeparator />
+                                        <MenuFlyoutItem x:Name="PlusStreamsMenuItem"
+                                                        Text="Streams"
+                                                        Click="PlusStreamsMenuItem_Click">
+                                            <MenuFlyoutItem.Icon>
+                                                <FontIcon Glyph="&#xE7F4;" />
+                                            </MenuFlyoutItem.Icon>
+                                        </MenuFlyoutItem>
+                                    </MenuFlyout>
+                                </Button.Flyout>
+                                <FontIcon Glyph="&#xE710;"
+                                          FontSize="15"
+                                          Foreground="{ThemeResource PaneAttachIconBrush}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center" />
+                            </Button>
 
-                        <!-- Rounded Glass Capsule Text Field -->
+                            <Border x:Name="PlusStreamsBadge"
+                                    Visibility="Collapsed"
+                                    CornerRadius="8"
+                                    Padding="4,0"
+                                    MinWidth="16"
+                                    Height="16"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Top"
+                                    Margin="0,-4,-4,0"
+                                    IsHitTestVisible="False"
+                                    Background="{ThemeResource PaneAccentBlueBrush}">
+                                <TextBlock x:Name="PlusStreamsBadgeText"
+                                           Text="0"
+                                           FontSize="9"
+                                           FontWeight="Bold"
+                                           Foreground="White"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center"
+                                           TextAlignment="Center" />
+                            </Border>
+                        </Grid>
+
+                        <!-- Rounded Glass Capsule Text Field with Embedded Conditional 28x28 Send Button -->
                         <Border x:Name="ComposerFieldBorder"
                                 Grid.Column="1"
                                 CornerRadius="20"
@@ -352,57 +377,74 @@
                                 Background="{ThemeResource PaneComposerFieldBgBrush}"
                                 BorderBrush="{ThemeResource PaneComposerBorderBrush}"
                                 BorderThickness="1">
-                            <TextBox x:Name="ComposerTextBox"
-                                     AcceptsReturn="True"
-                                     TextWrapping="Wrap"
-                                     MaxHeight="120"
-                                     MinHeight="30"
-                                     FontSize="13"
-                                     Padding="0,5,0,5"
-                                     BorderThickness="0"
-                                     Background="Transparent"
-                                     Foreground="{ThemeResource PanePrimaryTextBrush}"
-                                     PlaceholderForeground="{ThemeResource PaneTertiaryTextBrush}"
-                                     PlaceholderText="Join a channel to send messages..."
-                                     IsEnabled="False"
-                                     VerticalAlignment="Center"
-                                     TextChanged="ComposerTextBox_TextChanged"
-                                     PreviewKeyDown="ComposerTextBox_PreviewKeyDown">
-                                <TextBox.Resources>
-                                    <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
-                                    <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
-                                    <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
-                                    <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="Transparent" />
-                                    <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
-                                    <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
-                                    <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
-                                    <SolidColorBrush x:Key="TextControlBorderBrushDisabled" Color="Transparent" />
-                                </TextBox.Resources>
-                            </TextBox>
-                        </Border>
+                            <Grid ColumnSpacing="6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
 
-                        <!-- Circular 34x34 Send Button (vibrant blue gradient when enabled, muted glass when disabled) -->
-                        <Button x:Name="SendButton"
-                                Grid.Column="2"
-                                Width="34"
-                                Height="34"
-                                Padding="0"
-                                CornerRadius="17"
-                                VerticalAlignment="Bottom"
-                                Background="{ThemeResource PaneComposerButtonBgBrush}"
-                                BorderBrush="{ThemeResource PaneComposerBorderBrush}"
-                                BorderThickness="1"
-                                IsEnabled="False"
-                                AutomationProperties.Name="Send message"
-                                ToolTipService.ToolTip="Send message (Enter)"
-                                Click="SendButton_Click">
-                            <FontIcon x:Name="SendButtonIcon"
-                                      Glyph="&#xE74A;"
-                                      FontSize="14"
-                                      Foreground="{ThemeResource PaneTertiaryTextBrush}"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center" />
-                        </Button>
+                                <TextBox x:Name="ComposerTextBox"
+                                         Grid.Column="0"
+                                         AcceptsReturn="True"
+                                         TextWrapping="Wrap"
+                                         MaxHeight="120"
+                                         MinHeight="30"
+                                         FontSize="13"
+                                         Padding="0,5,0,5"
+                                         BorderThickness="0"
+                                         Background="Transparent"
+                                         Foreground="{ThemeResource PanePrimaryTextBrush}"
+                                         PlaceholderForeground="{ThemeResource PaneTertiaryTextBrush}"
+                                         PlaceholderText="Join a channel to send messages..."
+                                         IsEnabled="False"
+                                         VerticalAlignment="Center"
+                                         TextChanged="ComposerTextBox_TextChanged"
+                                         PreviewKeyDown="ComposerTextBox_PreviewKeyDown">
+                                    <TextBox.Resources>
+                                        <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
+                                        <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                                        <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                                        <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="Transparent" />
+                                        <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
+                                        <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
+                                        <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
+                                        <SolidColorBrush x:Key="TextControlBorderBrushDisabled" Color="Transparent" />
+                                    </TextBox.Resources>
+                                </TextBox>
+
+                                <!-- Embedded 28x28 Send Button (visible only when trimmed text non-empty or pending attachments exist) -->
+                                <Button x:Name="SendButton"
+                                        Grid.Column="1"
+                                        Width="28"
+                                        Height="28"
+                                        MinWidth="28"
+                                        MinHeight="28"
+                                        Padding="0"
+                                        CornerRadius="14"
+                                        VerticalAlignment="Bottom"
+                                        Margin="0,0,0,3"
+                                        Background="{ThemeResource PaneAccentBlueBrush}"
+                                        BorderBrush="{ThemeResource PaneComposerBorderBrush}"
+                                        BorderThickness="0"
+                                        Visibility="Collapsed"
+                                        Opacity="0"
+                                        RenderTransformOrigin="0.5,0.5"
+                                        IsEnabled="False"
+                                        AutomationProperties.Name="Send message"
+                                        ToolTipService.ToolTip="Send message (Enter)"
+                                        Click="SendButton_Click">
+                                    <Button.RenderTransform>
+                                        <ScaleTransform x:Name="SendButtonScaleTransform" ScaleX="0.72" ScaleY="0.72" />
+                                    </Button.RenderTransform>
+                                    <FontIcon x:Name="SendButtonIcon"
+                                              Glyph="&#xE74A;"
+                                              FontSize="12"
+                                              Foreground="White"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center" />
+                                </Button>
+                            </Grid>
+                        </Border>
                     </Grid>
                 </StackPanel>
             </Border>
@@ -411,7 +453,6 @@
         <!-- Drag-and-Drop Visual Overlay -->
         <Border x:Name="DropOverlay"
                 Grid.Row="0"
-                Grid.RowSpan="2"
                 Margin="12"
                 CornerRadius="16"
                 Background="{ThemeResource PaneDropOverlayBgBrush}"
