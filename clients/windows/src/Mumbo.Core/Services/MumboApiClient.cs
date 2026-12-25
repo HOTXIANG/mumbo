@@ -542,8 +542,9 @@ public sealed class MumboApiClient
 
         using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
             .ConfigureAwait(false);
-        return await ReadJsonOrThrowAsync<MessageListResponse>(response, cancellationToken, rawToken)
-            .ConfigureAwait(false);
+        MessageListResponse payload = await ReadJsonOrThrowAsync<MessageListResponse>(
+            response, cancellationToken, rawToken).ConfigureAwait(false);
+        return payload.Messages is null ? payload with { Messages = [] } : payload;
     }
 
     /// <summary>Lists sanitized live streams for a channel via <c>GET /api/v1/channels/{id}/live</c>.</summary>

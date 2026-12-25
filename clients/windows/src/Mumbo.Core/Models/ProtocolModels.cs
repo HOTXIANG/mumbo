@@ -72,7 +72,8 @@ public sealed record ServerEvent(
     [property: JsonPropertyName("participants")] IReadOnlyList<PresenceParticipant>? Participants = null,
     [property: JsonPropertyName("reason")] string? Reason = null,
     [property: JsonPropertyName("dropped")] ulong? Dropped = null,
-    [property: JsonPropertyName("live_stream")] LiveStream? LiveStream = null);
+    [property: JsonPropertyName("live_stream")] LiveStream? LiveStream = null,
+    [property: JsonPropertyName("message")] MessageDto? Message = null);
 /// <summary>Request payload for POST /api/v1/channels.</summary>
 public sealed record CreateChannelRequest(
     [property: JsonPropertyName("parent_id")] string ParentId,
@@ -190,7 +191,9 @@ public sealed record ChatMessage(
     string Body,
     DateTimeOffset SentAt,
     bool IsSystem = false,
-    IReadOnlyList<string>? AttachmentIds = null);
+    IReadOnlyList<string>? AttachmentIds = null,
+    string? ClientMsgId = null,
+    long? Seq = null);
 
 /// <summary>Image attachment download variant matching <c>protocol/openapi.yaml</c>.</summary>
 public enum AttachmentVariant
