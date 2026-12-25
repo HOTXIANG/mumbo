@@ -19,6 +19,7 @@ public enum VoiceprintEnrollmentPhase: Equatable, Sendable {
 public final class VoiceprintEnrollmentController: ObservableObject {
     public static let minValidSpeechSeconds: Double = MumboVoiceprintProfile.minEnrolledDurationSeconds
     public static let maxValidSpeechSeconds: Double = MumboVoiceprintProfile.maxEnrolledDurationSeconds
+    public static let durationEpsilon: Double = 1e-6
     public static let defaultSpeechLevelThreshold: Float = 0.08
     public static let defaultMaxAmbientNoiseFloor: Float = 0.28
 
@@ -47,7 +48,7 @@ public final class VoiceprintEnrollmentController: ObservableObject {
     }
 
     public var canCompleteEarly: Bool {
-        accumulatedSpeechSeconds >= Self.minValidSpeechSeconds
+        accumulatedSpeechSeconds + Self.durationEpsilon >= Self.minValidSpeechSeconds
     }
 
     public var hasBufferedSamples: Bool {
@@ -88,7 +89,12 @@ public final class VoiceprintEnrollmentController: ObservableObject {
         snrWarningMessage = nil
         if safeLevel >= speechLevelThreshold {
             isSpeechActive = true
-            accumulatedSpeechSeconds = min(Self.maxValidSpeechSeconds, accumulatedSpeechSeconds + safeDelta)
+            let nextAccumulated = accumulatedSpeechSeconds + safeDelta
+            if nextAccumulated + Self.durationEpsilon >= Self.maxValidSpeechSeconds {
+                accumulatedSpeechSeconds = Self.maxValidSpeechSeconds
+            } else {
+                accumulatedSpeechSeconds = nextAccumulated
+            }
             if !pcmChunk.isEmpty {
                 // Cap in-memory buffer to prevent unbounded growth (max ~16,384 feature floats).
                 if temporarySamples.count < 16_384 {
@@ -101,7 +107,7 @@ public final class VoiceprintEnrollmentController: ObservableObject {
             isSpeechActive = false
         }
 
-        return accumulatedSpeechSeconds >= Self.maxValidSpeechSeconds
+        return accumulatedSpeechSeconds + Self.durationEpsilon >= Self.maxValidSpeechSeconds
     }
 
     /// Computes local embedding from transient RAM buffer, persists to `voiceprintStore`,
@@ -111,7 +117,7 @@ public final class VoiceprintEnrollmentController: ObservableObject {
         using voiceprintStore: any MumboVoiceprintStore,
         profileID: String = MumboVoiceprintProfile.defaultProfileID
     ) -> MumboVoiceprintProfile? {
-        guard accumulatedSpeechSeconds >= Self.minValidSpeechSeconds else {
+        guard accumulatedSpeechSeconds + Self.durationEpsilon >= Self.minValidSpeechSeconds else {
             phase = .failed("Please speak clearly for at least \(Int(Self.minValidSpeechSeconds)) seconds before finishing.")
             clearTemporaryBuffer()
             return nil
