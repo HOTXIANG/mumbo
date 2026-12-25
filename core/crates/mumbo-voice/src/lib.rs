@@ -3633,6 +3633,7 @@ impl VoiceTransport for MockVoiceTransport {
     }
 }
 
+pub mod bvc_tse;
 pub mod bvc_voiceprint;
 pub mod bvc_voiceprint_store;
 pub mod capture_pipeline;
