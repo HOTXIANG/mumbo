@@ -65,7 +65,10 @@ use crate::state::{
     SessionError, SessionSnapshot, ToastMessage, ToastSeverity, TrayVoiceStatus, VadDetectionMode,
     MAX_VAD_HOLD_MS, SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
 };
-use crate::voice::{default_voice_transport, LoopbackMode, ReconnectPolicy, TransmitMode};
+use crate::voice::{
+    default_voice_transport, sanitize_switch_error, ChannelSwitchPhase, LoopbackMode,
+    ReconnectPolicy, TransmitMode,
+};
 use crate::voice_ai_view::VoiceAiSettingsSection;
 
 /// NeoMumble translucent glass CSS tokens derived from
@@ -485,6 +488,123 @@ const NEOMUMBLE_CSS: &str = r#"
     min-height: 7px;
     background-color: rgba(142, 142, 147, 0.65);
 }
+
+/* Channel Switch Transition UI (Apple benchmark: docs/ui-reference/channel-switch-transition/) */
+@keyframes mumbo-switch-shimmer {
+    0% { opacity: 0.72; }
+    50% { opacity: 1.0; }
+    100% { opacity: 0.72; }
+}
+.mumbo-switch-progress {
+    min-height: 3px;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    border: none;
+}
+.mumbo-switch-progress trough {
+    min-height: 3px;
+    border-radius: 999px;
+    border: none;
+    box-shadow: none;
+}
+.mumbo-dark .mumbo-switch-progress trough {
+    background-color: rgba(255, 255, 255, 0.16);
+}
+.mumbo-light .mumbo-switch-progress trough {
+    background-color: rgba(0, 0, 0, 0.10);
+}
+.mumbo-switch-progress progress {
+    min-height: 3px;
+    border-radius: 999px;
+    background-color: #0a84ff;
+    background-image: linear-gradient(90deg, #0a84ff 0%, #5ac8fa 55%, #0a84ff 100%);
+    border: none;
+    box-shadow: none;
+    animation: mumbo-switch-shimmer 1.1s linear infinite;
+}
+.mumbo-switch-progress.mumbo-switch-progress-failed progress {
+    background-color: #ff9500;
+    background-image: none;
+    animation: none;
+}
+.mumbo-reduced-motion .mumbo-switch-progress progress {
+    background-image: none;
+    animation: none;
+    transition: none;
+}
+.mumbo-switch-pill {
+    border-radius: 12px;
+    padding: 5px 10px;
+}
+.mumbo-dark .mumbo-switch-pill {
+    background-color: rgba(44, 44, 46, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+}
+.mumbo-light .mumbo-switch-pill {
+    background-color: rgba(255, 255, 255, 0.84);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
+}
+.mumbo-switch-pill.mumbo-switch-pill-failed {
+    border-color: rgba(255, 149, 0, 0.35);
+}
+.mumbo-switch-pill-name {
+    font-size: 12px;
+    font-weight: 600;
+}
+.mumbo-switch-pill-phase {
+    font-size: 12px;
+    opacity: 0.72;
+}
+.mumbo-switch-pill-pct {
+    font-size: 11px;
+    opacity: 0.72;
+    font-variant-numeric: tabular-nums;
+}
+.mumbo-switch-pill-error {
+    font-size: 12px;
+    font-weight: 500;
+}
+.mumbo-switch-pill-warn-icon {
+    color: #ff9500;
+}
+.mumbo-switch-retry-btn {
+    min-height: 22px;
+    padding: 0 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+}
+.mumbo-switch-dismiss-btn {
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+    border-radius: 999px;
+}
+.mumbo-channel-switching {
+    color: #0a84ff;
+    font-weight: 600;
+}
+.mumbo-dark .mumbo-channel-row-switching {
+    background-color: rgba(10, 132, 255, 0.16);
+    border: 1px solid rgba(10, 132, 255, 0.42);
+}
+.mumbo-light .mumbo-channel-row-switching {
+    background-color: rgba(10, 132, 255, 0.12);
+    border: 1px solid rgba(10, 132, 255, 0.30);
+}
+.mumbo-switch-dot {
+    min-width: 8px;
+    min-height: 8px;
+    border-radius: 999px;
+    background-color: #0a84ff;
+}
+.mumbo-reduced-motion .mumbo-channel-row-switching,
+.mumbo-reduced-motion .mumbo-switch-pill {
+    transition: none;
+    animation: none;
+}
 "#;
 
 const SNI_INTERFACE_XML: &str = r#"
@@ -813,6 +933,16 @@ struct Widgets {
     loopback_banner_prefs: gtk::Button,
     loopback_banner_stop: gtk::Button,
     mixer_toggle_button: gtk::ToggleButton,
+    switch_progress_bar: gtk::ProgressBar,
+    switch_status_pill: gtk::Box,
+    switch_status_spinner: gtk::Spinner,
+    switch_status_dot: gtk::Box,
+    switch_status_icon: gtk::Image,
+    switch_status_label: gtk::Label,
+    switch_status_phase_label: gtk::Label,
+    switch_status_pct_label: gtk::Label,
+    switch_retry_button: gtk::Button,
+    switch_dismiss_button: gtk::Button,
 }
 
 type SseStopSlot = Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>;
@@ -1117,6 +1247,77 @@ pub fn build_main_window(app: &adw::Application) {
     channel_badges_box.set_halign(gtk::Align::Start);
     channel_badges_box.set_visible(false);
 
+    // Channel switch transition hairline progress bar + status capsule
+    // replicating docs/ui-reference/channel-switch-transition/README.md.
+    let switch_progress_bar = gtk::ProgressBar::new();
+    switch_progress_bar.add_css_class("mumbo-switch-progress");
+    switch_progress_bar.set_hexpand(true);
+    switch_progress_bar.set_valign(gtk::Align::Start);
+    switch_progress_bar.set_fraction(0.0);
+    switch_progress_bar.set_visible(false);
+    switch_progress_bar
+        .update_property(&[gtk::accessible::Property::Label("Channel switch progress")]);
+
+    let switch_status_spinner = gtk::Spinner::new();
+    switch_status_spinner.set_size_request(13, 13);
+    switch_status_spinner.set_valign(gtk::Align::Center);
+    switch_status_spinner.set_visible(false);
+
+    let switch_status_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    switch_status_dot.add_css_class("mumbo-switch-dot");
+    switch_status_dot.set_size_request(8, 8);
+    switch_status_dot.set_valign(gtk::Align::Center);
+    switch_status_dot.set_visible(false);
+
+    let switch_status_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+    switch_status_icon.set_pixel_size(13);
+    switch_status_icon.add_css_class("mumbo-switch-pill-warn-icon");
+    switch_status_icon.set_valign(gtk::Align::Center);
+    switch_status_icon.set_visible(false);
+
+    let switch_status_label = gtk::Label::new(None);
+    switch_status_label.add_css_class("mumbo-switch-pill-name");
+    switch_status_label.set_xalign(0.0);
+    switch_status_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+
+    let switch_status_phase_label = gtk::Label::new(None);
+    switch_status_phase_label.add_css_class("mumbo-switch-pill-phase");
+    switch_status_phase_label.set_xalign(0.0);
+
+    let switch_status_pct_label = gtk::Label::new(None);
+    switch_status_pct_label.add_css_class("mumbo-switch-pill-pct");
+    switch_status_pct_label.set_xalign(0.0);
+
+    let switch_retry_button = gtk::Button::with_label("Retry");
+    switch_retry_button.add_css_class("mumbo-switch-retry-btn");
+    switch_retry_button.set_tooltip_text(Some("Retry switching channel"));
+    switch_retry_button
+        .update_property(&[gtk::accessible::Property::Label("Retry switching channel")]);
+    switch_retry_button.set_visible(false);
+
+    let switch_dismiss_button = gtk::Button::from_icon_name("window-close-symbolic");
+    switch_dismiss_button.add_css_class("flat");
+    switch_dismiss_button.add_css_class("mumbo-switch-dismiss-btn");
+    switch_dismiss_button.set_tooltip_text(Some("Dismiss channel switch error"));
+    switch_dismiss_button.update_property(&[gtk::accessible::Property::Label(
+        "Dismiss channel switch error",
+    )]);
+    switch_dismiss_button.set_visible(false);
+
+    let switch_status_pill = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    switch_status_pill.add_css_class("mumbo-switch-pill");
+    switch_status_pill.set_halign(gtk::Align::Start);
+    switch_status_pill.set_valign(gtk::Align::Center);
+    switch_status_pill.append(&switch_status_spinner);
+    switch_status_pill.append(&switch_status_dot);
+    switch_status_pill.append(&switch_status_icon);
+    switch_status_pill.append(&switch_status_label);
+    switch_status_pill.append(&switch_status_phase_label);
+    switch_status_pill.append(&switch_status_pct_label);
+    switch_status_pill.append(&switch_retry_button);
+    switch_status_pill.append(&switch_dismiss_button);
+    switch_status_pill.set_visible(false);
+
     let join_button = gtk::Button::with_label("Join Voice");
     join_button.add_css_class("suggested-action");
     let delete_button = gtk::Button::from_icon_name("user-trash-symbolic");
@@ -1126,6 +1327,7 @@ pub fn build_main_window(app: &adw::Application) {
     let channel_info_col = gtk::Box::new(gtk::Orientation::Vertical, 2);
     channel_info_col.set_hexpand(true);
     channel_info_col.append(&channel_name_label);
+    channel_info_col.append(&switch_status_pill);
     channel_info_col.append(&channel_meta_label);
     channel_info_col.append(&channel_badges_box);
 
@@ -1211,6 +1413,7 @@ pub fn build_main_window(app: &adw::Application) {
 
     let content_toolbar = adw::ToolbarView::new();
     content_toolbar.add_top_bar(&content_header);
+    content_toolbar.add_top_bar(&switch_progress_bar);
     content_toolbar.add_top_bar(&loopback_banner);
     content_toolbar.set_content(Some(&content_stack));
 
@@ -1285,6 +1488,16 @@ pub fn build_main_window(app: &adw::Application) {
         loopback_banner_prefs,
         loopback_banner_stop,
         mixer_toggle_button,
+        switch_progress_bar,
+        switch_status_pill,
+        switch_status_spinner,
+        switch_status_dot,
+        switch_status_icon,
+        switch_status_label,
+        switch_status_phase_label,
+        switch_status_pct_label,
+        switch_retry_button,
+        switch_dismiss_button,
     };
 
     let ctx = Rc::new(UiContext {
@@ -1326,6 +1539,15 @@ pub fn build_main_window(app: &adw::Application) {
             sync_appearance_class(&mw_win, mode);
         }
     });
+
+    // React to GTK reduced-motion preference (`gtk-enable-animations`).
+    if let Some(settings) = gtk::Settings::default() {
+        let ctx_anim = Rc::clone(&ctx);
+        settings.connect_gtk_enable_animations_notify(move |_| {
+            let snap = ctx_anim.latest_snapshot.borrow().clone();
+            apply_snapshot(&ctx_anim, snap);
+        });
+    }
 
     // Register native StatusNotifierItem tray (gracefully skipped when headless).
     let ctx_tray = Rc::clone(&ctx);
@@ -1461,6 +1683,8 @@ pub fn build_main_window(app: &adw::Application) {
                     || next.local_mic_preview_active != prev.local_mic_preview_active
                     || next.mic_preview_error != prev.mic_preview_error
                     || next.loopback != prev.loopback
+                    || next.switch_status != prev.switch_status
+                    || next.is_refreshing != prev.is_refreshing
                     || level_changed
                 {
                     Some(next)
@@ -1564,6 +1788,105 @@ fn install_css_provider() {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
     }
+}
+
+fn animations_enabled() -> bool {
+    gtk::Settings::default()
+        .map(|s| s.is_gtk_enable_animations())
+        .unwrap_or(true)
+}
+
+fn sync_reduced_motion_class<W: WidgetExt>(window: &W, animations_on: bool) {
+    if animations_on {
+        window.remove_css_class("mumbo-reduced-motion");
+    } else {
+        window.add_css_class("mumbo-reduced-motion");
+    }
+}
+
+fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
+    let optimistic = match ctx.session.lock() {
+        Ok(mut guard) => {
+            if guard.api_client().is_none() || guard.active_bookmark().is_none() {
+                return;
+            }
+            let gen = guard.begin_channel_switch(&channel_id);
+            let epoch = guard.connection_epoch();
+            let snapshot = guard.snapshot();
+            (gen, epoch, snapshot)
+        }
+        Err(_) => return,
+    };
+    let (gen, epoch, snapshot) = optimistic;
+    // 0ms optimistic UI feedback before HTTP join token fetch begins.
+    apply_snapshot(ctx, snapshot);
+
+    spawn_background_task(ctx, move |session, tx| {
+        let (client, bookmark) = match session.lock() {
+            Ok(g) => {
+                if g.connection_epoch() != epoch || !g.is_switch_generation_current(gen) {
+                    return;
+                }
+                match (g.api_client(), g.active_bookmark().cloned()) {
+                    (Some(c), Some(b)) => (c, b),
+                    _ => return,
+                }
+            }
+            Err(_) => return,
+        };
+        let display_name = if bookmark.display_name.trim().is_empty() {
+            bookmark.identity.clone()
+        } else {
+            bookmark.display_name.clone()
+        };
+        let token_res = client.request_join_token(
+            &channel_id,
+            &JoinTokenRequest {
+                identity: bookmark.identity,
+                display_name,
+                metadata: String::new(),
+                password: None,
+                passphrase: None,
+            },
+        );
+        let update = match session.lock() {
+            Ok(mut guard) => {
+                if guard.connection_epoch() != epoch || !guard.is_switch_generation_current(gen) {
+                    return;
+                }
+                let toast = match token_res {
+                    Ok(token) => {
+                        match guard.apply_join_token_for_generation(gen, &channel_id, &token) {
+                            Ok(true) => guard.take_latest_toast(),
+                            Ok(false) => return,
+                            Err(err) => Some(ToastMessage {
+                                title: "Switch failed".to_string(),
+                                message: sanitize_switch_error(&err.to_string()),
+                                severity: ToastSeverity::Error,
+                            }),
+                        }
+                    }
+                    Err(err) => {
+                        let redacted = sanitize_switch_error(&err.to_string());
+                        if !guard.fail_channel_switch(gen, &redacted) {
+                            return;
+                        }
+                        Some(ToastMessage {
+                            title: "Switch failed".to_string(),
+                            message: redacted,
+                            severity: ToastSeverity::Error,
+                        })
+                    }
+                };
+                UiUpdate {
+                    snapshot: guard.snapshot(),
+                    toast,
+                }
+            }
+            Err(_) => return,
+        };
+        let _ = tx.send(update);
+    });
 }
 
 fn sync_appearance_class<W: WidgetExt>(window: &W, mode: AppearanceMode) {
@@ -1782,15 +2105,23 @@ fn wire_signals(
         spawn_session_task(&ctx_c, |state| state.disconnect());
     });
 
-    // Refresh button.
+    // Refresh button (non-blocking — never resets or blocks an active switch).
     let ctx_c = Rc::clone(ctx);
     let pop_ref = more_popover.clone();
     ctx.widgets.refresh_button.connect_clicked(move |_| {
         pop_ref.popdown();
         spawn_background_task(&ctx_c, move |session, tx| {
             let (client, epoch) = match session.lock() {
-                Ok(g) => match g.api_client() {
-                    Some(c) => (c, g.connection_epoch()),
+                Ok(mut g) => match g.api_client() {
+                    Some(c) => {
+                        let ep = g.connection_epoch();
+                        g.set_refreshing(true);
+                        let _ = tx.send(UiUpdate {
+                            snapshot: g.snapshot(),
+                            toast: None,
+                        });
+                        (c, ep)
+                    }
                     None => {
                         drop(g);
                         send_result(&session, &tx, Err(SessionError::NotConnected));
@@ -1816,6 +2147,11 @@ fn wire_signals(
                 }
                 Ok(())
             })();
+            if let Ok(mut guard) = session.lock() {
+                if guard.connection_epoch() == epoch {
+                    guard.set_refreshing(false);
+                }
+            }
             send_result(&session, &tx, result);
         });
     });
@@ -1832,50 +2168,36 @@ fn wire_signals(
         }
     });
 
-    // Join voice button.
+    // Join voice button (latest-wins warm switch with 0ms optimistic UI).
     let ctx_c = Rc::clone(ctx);
     ctx.widgets.join_button.connect_clicked(move |_| {
         let selected = ctx_c.latest_snapshot.borrow().selected_channel_id.clone();
         if let Some(channel_id) = selected {
-            spawn_background_task(&ctx_c, move |session, tx| {
-                let (client, bookmark, epoch) = match session.lock() {
-                    Ok(g) => match (g.api_client(), g.active_bookmark().cloned()) {
-                        (Some(c), Some(b)) => (c, b, g.connection_epoch()),
-                        _ => {
-                            drop(g);
-                            send_result(&session, &tx, Err(SessionError::NotConnected));
-                            return;
-                        }
-                    },
-                    Err(_) => return,
-                };
-                let display_name = if bookmark.display_name.trim().is_empty() {
-                    bookmark.identity.clone()
-                } else {
-                    bookmark.display_name.clone()
-                };
-                let result = (|| -> Result<(), SessionError> {
-                    let token = client.request_join_token(
-                        &channel_id,
-                        &JoinTokenRequest {
-                            identity: bookmark.identity,
-                            display_name,
-                            metadata: String::new(),
-                            password: None,
-                            passphrase: None,
-                        },
-                    )?;
-                    let mut guard = match session.lock() {
-                        Ok(g) => g,
-                        Err(_) => return Ok(()),
-                    };
-                    if guard.connection_epoch() != epoch {
-                        return Ok(());
-                    }
-                    guard.apply_join_token(&channel_id, &token)
-                })();
-                send_result(&session, &tx, result);
-            });
+            initiate_channel_switch(&ctx_c, channel_id);
+        }
+    });
+
+    // Switch failure pill Retry & Dismiss buttons.
+    let ctx_retry = Rc::clone(ctx);
+    ctx.widgets.switch_retry_button.connect_clicked(move |_| {
+        let target = ctx_retry
+            .latest_snapshot
+            .borrow()
+            .switch_status
+            .target_channel_id
+            .clone();
+        if let Some(channel_id) = target {
+            initiate_channel_switch(&ctx_retry, channel_id);
+        }
+    });
+
+    let ctx_dismiss = Rc::clone(ctx);
+    ctx.widgets.switch_dismiss_button.connect_clicked(move |_| {
+        if let Ok(mut state) = ctx_dismiss.session.lock() {
+            state.cancel_channel_switch(0);
+            let snapshot = state.snapshot();
+            drop(state);
+            apply_snapshot(&ctx_dismiss, snapshot);
         }
     });
 
@@ -3476,7 +3798,7 @@ fn send_result(
                 Ok(()) => guard.take_latest_toast(),
                 Err(err) => Some(ToastMessage {
                     title: "Error".to_string(),
-                    message: err.to_string(),
+                    message: sanitize_switch_error(&err.to_string()),
                     severity: ToastSeverity::Error,
                 }),
             };
@@ -3502,7 +3824,9 @@ fn apply_update(ctx: &Rc<UiContext>, update: UiUpdate) {
 
 fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     *ctx.latest_snapshot.borrow_mut() = snapshot.clone();
+    let anim_on = animations_enabled();
     sync_appearance_class(&ctx.widgets.window, snapshot.audio_settings.appearance);
+    sync_reduced_motion_class(&ctx.widgets.window, anim_on);
 
     if let Some(tray) = ctx.tray.borrow().as_ref() {
         tray.update(&snapshot, ctx.widgets.window.is_visible());
@@ -3629,6 +3953,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.widgets.content_title.set_subtitle("Welcome");
         ctx.widgets.leave_button.set_visible(false);
         ctx.widgets.leave_button.set_sensitive(false);
+        sync_switch_transition_widgets(ctx, &snapshot, anim_on);
         rebuild_favourites(ctx, &snapshot);
         return;
     }
@@ -3636,7 +3961,8 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     ctx.widgets.sidebar_stack.set_visible_child_name("channels");
     ctx.widgets.content_stack.set_visible_child_name("detail");
 
-    rebuild_channel_tree(ctx, &snapshot);
+    sync_switch_transition_widgets(ctx, &snapshot, anim_on);
+    rebuild_channel_tree(ctx, &snapshot, anim_on);
 
     let in_voice = matches!(snapshot.voice_state, VoiceConnectionState::Connected { .. });
     ctx.widgets.leave_button.set_visible(in_voice);
@@ -3685,7 +4011,11 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.widgets
             .channel_badges_box
             .set_visible(!badges.is_empty());
-        ctx.widgets.join_button.set_sensitive(true);
+        let switching_this_channel = snapshot.switch_status.phase.is_in_flight()
+            && snapshot.switch_status.target_channel_id.as_deref() == Some(channel.id.as_str());
+        ctx.widgets
+            .join_button
+            .set_sensitive(!switching_this_channel);
         ctx.widgets.delete_button.set_sensitive(!is_root);
     } else {
         ctx.widgets.content_title.set_title("Channel");
@@ -3825,7 +4155,124 @@ fn build_bookmark_row(
     row
 }
 
-fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+fn sync_switch_transition_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on: bool) {
+    let status = &snapshot.switch_status;
+    let w = &ctx.widgets;
+    if !snapshot.is_connected {
+        w.switch_progress_bar.set_visible(false);
+        w.switch_status_pill.set_visible(false);
+        w.switch_status_spinner.stop();
+        return;
+    }
+
+    let pct = (status.progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let target_name = snapshot.switch_target_display_name().unwrap_or("Channel");
+
+    match status.phase {
+        ChannelSwitchPhase::Idle | ChannelSwitchPhase::Ready => {
+            w.switch_progress_bar
+                .remove_css_class("mumbo-switch-progress-failed");
+            w.switch_progress_bar.set_fraction(0.0);
+            w.switch_progress_bar.set_visible(false);
+            w.switch_status_pill
+                .remove_css_class("mumbo-switch-pill-failed");
+            w.switch_status_spinner.stop();
+            w.switch_status_spinner.set_visible(false);
+            w.switch_status_dot.set_visible(false);
+            w.switch_status_icon.set_visible(false);
+            w.switch_retry_button.set_visible(false);
+            w.switch_dismiss_button.set_visible(false);
+            w.switch_status_pill.set_visible(false);
+        }
+        ChannelSwitchPhase::RequestingToken
+        | ChannelSwitchPhase::ConnectingMedia
+        | ChannelSwitchPhase::Finalizing => {
+            let phase_text = match status.phase {
+                ChannelSwitchPhase::RequestingToken => "Preparing…",
+                ChannelSwitchPhase::ConnectingMedia => "Connecting…",
+                ChannelSwitchPhase::Finalizing => "Finalizing…",
+                _ => "Switching…",
+            };
+            w.switch_progress_bar
+                .remove_css_class("mumbo-switch-progress-failed");
+            w.switch_progress_bar
+                .set_fraction(f64::from(status.progress.clamp(0.0, 1.0)));
+            w.switch_progress_bar.set_visible(true);
+            w.switch_progress_bar.update_property(&[
+                gtk::accessible::Property::Label("Channel switch progress"),
+                gtk::accessible::Property::Description(&format!("{pct} percent")),
+            ]);
+
+            w.switch_status_pill
+                .remove_css_class("mumbo-switch-pill-failed");
+            w.switch_status_icon.set_visible(false);
+            w.switch_retry_button.set_visible(false);
+            w.switch_dismiss_button.set_visible(false);
+
+            if anim_on {
+                w.switch_status_dot.set_visible(false);
+                w.switch_status_spinner.set_visible(true);
+                w.switch_status_spinner.start();
+            } else {
+                w.switch_status_spinner.stop();
+                w.switch_status_spinner.set_visible(false);
+                w.switch_status_dot.set_visible(true);
+            }
+
+            w.switch_status_label
+                .remove_css_class("mumbo-switch-pill-error");
+            w.switch_status_label
+                .add_css_class("mumbo-switch-pill-name");
+            w.switch_status_label.set_text(target_name);
+            w.switch_status_phase_label.set_text(phase_text);
+            w.switch_status_phase_label.set_visible(true);
+            w.switch_status_pct_label.set_text(&format!("{pct}%"));
+            w.switch_status_pct_label.set_visible(true);
+
+            let a11y = format!("{phase_text} to {target_name} ({pct}%)");
+            w.switch_status_pill
+                .update_property(&[gtk::accessible::Property::Label(&a11y)]);
+            w.switch_status_pill.set_visible(true);
+        }
+        ChannelSwitchPhase::Failed => {
+            let reason = status
+                .error
+                .as_deref()
+                .map(sanitize_switch_error)
+                .unwrap_or_else(|| "Channel switch failed. Please retry.".to_string());
+            w.switch_progress_bar
+                .add_css_class("mumbo-switch-progress-failed");
+            w.switch_progress_bar
+                .set_fraction(f64::from(status.progress.clamp(0.15, 1.0)));
+            w.switch_progress_bar.set_visible(true);
+
+            w.switch_status_pill
+                .add_css_class("mumbo-switch-pill-failed");
+            w.switch_status_spinner.stop();
+            w.switch_status_spinner.set_visible(false);
+            w.switch_status_dot.set_visible(false);
+            w.switch_status_icon.set_visible(true);
+
+            w.switch_status_label
+                .remove_css_class("mumbo-switch-pill-name");
+            w.switch_status_label
+                .add_css_class("mumbo-switch-pill-error");
+            w.switch_status_label.set_text(&reason);
+            w.switch_status_phase_label.set_visible(false);
+            w.switch_status_pct_label.set_visible(false);
+            w.switch_retry_button
+                .set_visible(status.target_channel_id.is_some());
+            w.switch_dismiss_button.set_visible(true);
+
+            let a11y = format!("Channel switch to {target_name} failed: {reason}");
+            w.switch_status_pill
+                .update_property(&[gtk::accessible::Property::Label(&a11y)]);
+            w.switch_status_pill.set_visible(true);
+        }
+    }
+}
+
+fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on: bool) {
     while let Some(child) = ctx.widgets.channel_tree_box.first_child() {
         ctx.widgets.channel_tree_box.remove(&child);
     }
@@ -3841,12 +4288,16 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         let ch = &entry.channel;
         let is_active = snapshot.active_channel_id.as_deref() == Some(ch.id.as_str());
         let is_selected = snapshot.selected_channel_id.as_deref() == Some(ch.id.as_str());
+        let is_switching = snapshot.switch_status.phase.is_in_flight()
+            && snapshot.switch_status.target_channel_id.as_deref() == Some(ch.id.as_str());
         let indent = (entry.depth.min(8) as i32) * 12;
 
         let row_btn = gtk::Button::new();
         row_btn.add_css_class("flat");
         row_btn.add_css_class("mumbo-channel-row");
-        if is_active || is_selected {
+        if is_switching {
+            row_btn.add_css_class("mumbo-channel-row-switching");
+        } else if is_active || is_selected {
             row_btn.add_css_class("mumbo-channel-row-active");
         }
         row_btn.set_margin_start(6 + indent);
@@ -3857,7 +4308,9 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         } else {
             "view-list-bullet-symbolic"
         });
-        if is_active {
+        if is_switching {
+            icon.add_css_class("mumbo-channel-switching");
+        } else if is_active {
             icon.add_css_class("mumbo-channel-active");
         }
         row_box.append(&icon);
@@ -3866,10 +4319,37 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         name_lbl.set_xalign(0.0);
         name_lbl.set_hexpand(true);
         name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        if is_active {
+        if is_switching {
+            name_lbl.add_css_class("mumbo-channel-switching");
+        } else if is_active {
             name_lbl.add_css_class("mumbo-channel-active");
         }
         row_box.append(&name_lbl);
+
+        if is_switching {
+            let pct = (snapshot.switch_status.progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+            if anim_on {
+                let spinner = gtk::Spinner::new();
+                spinner.set_size_request(13, 13);
+                spinner.set_valign(gtk::Align::Center);
+                spinner.update_property(&[
+                    gtk::accessible::Property::Label("Switching channel"),
+                    gtk::accessible::Property::Description(&format!("{pct} percent")),
+                ]);
+                spinner.start();
+                row_box.append(&spinner);
+            } else {
+                let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                dot.add_css_class("mumbo-switch-dot");
+                dot.set_size_request(8, 8);
+                dot.set_valign(gtk::Align::Center);
+                dot.update_property(&[
+                    gtk::accessible::Property::Label("Switching channel"),
+                    gtk::accessible::Property::Description(&format!("{pct} percent")),
+                ]);
+                row_box.append(&dot);
+            }
+        }
 
         for badge in snapshot.channel_badges(&ch.id) {
             let short = if badge.label.starts_with("E2EE") {

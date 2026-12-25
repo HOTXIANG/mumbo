@@ -217,6 +217,9 @@ mod tests {
                 is_deafened: false,
                 is_local: true,
             }],
+            switch_status: crate::voice::ChannelSwitchStatus::default(),
+            switch_target_channel_name: None,
+            is_refreshing: false,
         };
 
         let mcp_snap = snapshot_from_session(&session_snap, "mumbo-voice-livekit");
