@@ -1001,6 +1001,7 @@ test("Regression: loopback subRoom auto-subscribes, direct server switch wipes W
 
 test("Regression: late createWhipIngress sends cleanup DELETE only to origin server API client on direct server switch", async () => {
   const { factory, transport } = makeRoomEnv();
+  const allRequests: Array<{ method: string; url: string; auth: string | null }> = [];
   const deleteRequests: Array<{ url: string; auth: string | null }> = [];
   let resolveCreate!: (res: Response) => void;
   const createPromise = new Promise<Response>((resolve) => {
@@ -1011,8 +1012,10 @@ test("Regression: late createWhipIngress sends cleanup DELETE only to origin ser
     const url = String(input);
     const method = init?.method ?? "GET";
     const headers = new Headers(init?.headers);
+    const auth = headers.get("authorization");
+    allRequests.push({ method, url, auth });
     if (method === "DELETE" && url.includes("/live/whip/")) {
-      deleteRequests.push({ url, auth: headers.get("authorization") });
+      deleteRequests.push({ url, auth });
       return new Response(
         JSON.stringify({ ingress_id: "IN_late", channel_id: "studio-a", room_name: "mumbo-studio-a", deleted: true }),
         { status: 200 },
@@ -1083,6 +1086,8 @@ test("Regression: late createWhipIngress sends cleanup DELETE only to origin ser
 
     // Switch directly to second.demo.local while POST /live/whip is still in flight.
     await ctrl.connectToServer("https://second.demo.local");
+    assert.equal(ctrl.getState().joinedChannelId, null);
+    assert.equal(ctrl.getState().joinedRoomName, null);
 
     // Now resolve the stale POST /live/whip response from first.demo.local.
     resolveCreate(
@@ -1110,14 +1115,187 @@ test("Regression: late createWhipIngress sends cleanup DELETE only to origin ser
     assert.equal(result.ok, false);
     assert.equal(ctrl.getState().ephemeralWhipSession, null);
 
-    // Flush microtask for fire-and-forget DELETE.
+    // Flush microtasks for fire-and-forget DELETE and refreshChannelLive.
     await Promise.resolve();
     await Promise.resolve();
 
     assert.equal(deleteRequests.length, 1);
     assert.equal(deleteRequests[0].url, "https://first.demo.local/api/v1/channels/studio-a/live/whip/IN_late");
     assert.equal(deleteRequests[0].auth, "Bearer origin-jwt-secret");
-    assert.equal(deleteRequests.some((r) => r.url.includes("second.demo.local")), false);
+    // NO request of any method (GET/POST/DELETE) to second.demo.local may carry the origin JWT.
+    const leaked = allRequests.filter(
+      (r) => r.url.includes("second.demo.local") && (r.auth?.includes("origin-jwt-secret") ?? false),
+    );
+    assert.deepEqual(leaked, []);
+    const secondLiveGets = allRequests.filter(
+      (r) => r.method === "GET" && r.url === "https://second.demo.local/api/v1/channels/studio-a/live",
+    );
+    assert.equal(secondLiveGets.length, 1);
+    assert.equal(secondLiveGets[0].auth, null);
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test("Regression: direct server switch mid-stopWhipIngress and mid-resetWhipIngress never leaks origin JWT", async () => {
+  const { factory, transport } = makeRoomEnv();
+  const allRequests: Array<{ method: string; url: string; auth: string | null }> = [];
+  let resolveDelete!: (res: Response) => void;
+  let deletePromise: Promise<Response> | null = null;
+  let createCount = 0;
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const headers = new Headers(init?.headers);
+    const auth = headers.get("authorization");
+    allRequests.push({ method, url, auth });
+    if (url.endsWith("/healthz")) return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+    if (url.endsWith("/api/v1/server")) {
+      return new Response(
+        JSON.stringify({
+          name: url.includes("second.demo.local") ? "Second" : "First",
+          version: "1",
+          protocol_version: "1",
+          livekit_url: "wss://lk.demo.local",
+          root_channel_id: "studio-a",
+          channel_count: 1,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return new Response(JSON.stringify({ channels: [makeChannel({ id: "studio-a", name: "Studio A" })] }), { status: 200 });
+    }
+    if (url.endsWith("/api/v1/presence")) {
+      return new Response(JSON.stringify({ participants: [] }), { status: 200 });
+    }
+    if (url.includes("/token")) {
+      return new Response(
+        JSON.stringify({
+          url: "wss://lk.demo.local",
+          token: "origin-jwt-secret",
+          channel_id: "studio-a",
+          room_name: "mumbo-studio-a",
+          identity: "alice",
+          display_name: "Alice",
+          expires_at: "2026-12-25T12:00:00Z",
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/live")) {
+      return new Response(
+        JSON.stringify({
+          channel_id: "studio-a",
+          room_name: "mumbo-studio-a",
+          e2ee_enabled: false,
+          whip_available: true,
+          max_concurrent_streams: 2,
+          active_count: 0,
+          streams: [],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/live/whip") && method === "POST") {
+      createCount += 1;
+      return new Response(
+        JSON.stringify({
+          ingress_id: `IN_s_${createCount}`,
+          channel_id: "studio-a",
+          room_name: "mumbo-studio-a",
+          participant_identity: "whip-alice",
+          owner_identity: "alice",
+          title: "OBS",
+          preset: "bypass",
+          enable_transcoding: false,
+          whip_url: "https://whip.first.local/w",
+          stream_key: "origin-whip-key",
+          has_stream_key: true,
+          status: "pending",
+          created_at: "2026-12-25T10:00:00Z",
+          idle_expires_at: "2026-12-25T10:15:00Z",
+        }),
+        { status: 201 },
+      );
+    }
+    if (url.includes("/live/whip/") && method === "DELETE") {
+      if (deletePromise) return deletePromise;
+      return new Response(
+        JSON.stringify({ ingress_id: "IN_s_1", channel_id: "studio-a", room_name: "mumbo-studio-a", deleted: true }),
+        { status: 200 },
+      );
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  const ctrl = new MumboWebClientController({ transport, roomFactory: factory, fetchImpl });
+  try {
+    // (a) Direct switch mid-stopWhipIngress.
+    await ctrl.connectToServer("https://first.demo.local");
+    await ctrl.joinChannel("studio-a");
+    ctrl.openGoLiveModal("whip");
+    await ctrl.createWhipIngress("OBS", "bypass");
+    deletePromise = new Promise<Response>((resolve) => {
+      resolveDelete = resolve;
+    });
+    const stopInflight = ctrl.stopWhipIngress("IN_s_1");
+    await ctrl.connectToServer("https://second.demo.local");
+    resolveDelete(
+      new Response(
+        JSON.stringify({ ingress_id: "IN_s_1", channel_id: "studio-a", room_name: "mumbo-studio-a", deleted: true }),
+        { status: 200 },
+      ),
+    );
+    await stopInflight;
+    await Promise.resolve();
+    const leakedAfterStop = allRequests.filter(
+      (r) => r.url.includes("second.demo.local") && (r.auth?.includes("origin-jwt-secret") ?? false),
+    );
+    assert.deepEqual(leakedAfterStop, []);
+    // Post-await refreshChannelLive from stopWhipIngress must NOT hit second.demo.local again.
+    const secondLiveGetsAfterStop = allRequests.filter(
+      (r) => r.method === "GET" && r.url === "https://second.demo.local/api/v1/channels/studio-a/live",
+    );
+    assert.equal(secondLiveGetsAfterStop.length, 1);
+
+    // (b) Direct switch mid-resetWhipIngress must NOT POST createWhipIngress to second.demo.local.
+    allRequests.length = 0;
+    deletePromise = null;
+    await ctrl.connectToServer("https://first.demo.local");
+    await ctrl.joinChannel("studio-a");
+    ctrl.openGoLiveModal("whip");
+    await ctrl.createWhipIngress("OBS", "bypass");
+    const countBeforeReset = createCount;
+    deletePromise = new Promise<Response>((resolve) => {
+      resolveDelete = resolve;
+    });
+    const resetInflight = ctrl.resetWhipIngress("OBS", "bypass");
+    await ctrl.connectToServer("https://second.demo.local");
+    resolveDelete(
+      new Response(
+        JSON.stringify({ ingress_id: `IN_s_${countBeforeReset}`, channel_id: "studio-a", room_name: "mumbo-studio-a", deleted: true }),
+        { status: 200 },
+      ),
+    );
+    const resetResult = await resetInflight;
+    assert.equal(resetResult.ok, false);
+    assert.equal(createCount, countBeforeReset);
+    const leakedAfterReset = allRequests.filter(
+      (r) => r.url.includes("second.demo.local") && (r.auth?.includes("origin-jwt-secret") ?? false),
+    );
+    assert.deepEqual(leakedAfterReset, []);
+    assert.equal(
+      allRequests.some((r) => r.method === "POST" && r.url.includes("second.demo.local") && r.url.includes("/live/whip")),
+      false,
+    );
+    assert.equal(
+      allRequests.some(
+        (r) => r.method === "DELETE" && r.url.includes("first.demo.local") && r.auth === "Bearer origin-jwt-secret",
+      ),
+      true,
+    );
   } finally {
     ctrl.dispose();
   }

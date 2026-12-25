@@ -598,13 +598,23 @@ export class MumboWebClientController {
     const gen = ++this.serverConnectGen;
     this.stopEventStream();
     this.wipeEphemeralWhipSession();
+    this.clearAttachmentSessionState(true);
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
+    if (this.state.joinedChannelId !== null) {
+      try {
+        await this.session.disconnect();
+      } catch {
+        // Ignore teardown errors when switching servers.
+      }
+    }
     if (gen !== this.serverConnectGen || this.disposed) return false;
     this.api = new MumboAPIClient(serverUrl, this.fetchImpl);
     this.patch({
       serverUrl,
       serverConnecting: true,
       serverError: null,
+      joinedChannelId: null,
+      joinedRoomName: null,
     });
 
     try {
@@ -1756,7 +1766,8 @@ export class MumboWebClientController {
 
   async refreshChannelLive(channelId?: string): Promise<void> {
     const targetId = channelId ?? this.state.selectedChannelId ?? this.state.joinedChannelId;
-    if (!this.api || !targetId) return;
+    const api = this.api;
+    if (!api || !targetId) return;
     const gen = ++this.liveRefreshGen;
     const serverGen = this.serverConnectGen;
     try {
@@ -1764,7 +1775,7 @@ export class MumboWebClientController {
         this.state.joinedChannelId === targetId && this.activeJoinToken
           ? this.activeJoinToken
           : undefined;
-      const res = await this.api.listChannelLiveStreams(targetId, token);
+      const res = await api.listChannelLiveStreams(targetId, token);
       if (this.disposed || gen !== this.liveRefreshGen || serverGen !== this.serverConnectGen) {
         return;
       }
@@ -2050,13 +2061,17 @@ export class MumboWebClientController {
       this.state.joinedChannelId ??
       this.state.selectedChannelId;
     const token = this.activeJoinToken;
+    const api = this.api;
+    const serverGen = this.serverConnectGen;
     this.wipeEphemeralWhipSession();
-    if (!this.api || !channelId || !token) {
+    if (!api || !channelId || !token) {
       return { ok: false, error: formatLiveStreamError("unauthorized") };
     }
     try {
-      await this.api.deleteWhipIngress(channelId, token, ingressId);
-      void this.refreshChannelLive(channelId);
+      await api.deleteWhipIngress(channelId, token, ingressId);
+      if (!this.disposed && serverGen === this.serverConnectGen) {
+        void this.refreshChannelLive(channelId);
+      }
       return { ok: true };
     } catch (err) {
       const code = err instanceof MumboAPIError ? err.code : undefined;
@@ -2073,8 +2088,21 @@ export class MumboWebClientController {
     password?: string,
   ): Promise<{ ok: boolean; error?: string; code?: string }> {
     const prev = this.state.ephemeralWhipSession;
+    const serverGen = this.serverConnectGen;
+    const channelId = this.state.joinedChannelId;
     if (prev) {
       await this.stopWhipIngress(prev.ingressId);
+    }
+    if (
+      this.disposed ||
+      serverGen !== this.serverConnectGen ||
+      this.state.joinedChannelId !== channelId ||
+      !this.state.goLiveModalOpen
+    ) {
+      return {
+        ok: false,
+        error: "WHIP session reset cancelled because the modal closed or channel/server changed.",
+      };
     }
     return this.createWhipIngress(title, preset, password);
   }
