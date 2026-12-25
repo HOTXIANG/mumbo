@@ -3640,6 +3640,7 @@ pub mod dsp;
 pub mod ffi;
 pub mod lufs_agc;
 pub mod neural_aes;
+pub mod neural_ns;
 
 pub use dsp::*;
 

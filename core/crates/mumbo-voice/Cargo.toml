@@ -22,6 +22,20 @@ bvc-l2b-onnx = []
 # Strictly outside `default = []` so default CI builds stay offline and free
 # of C++ ONNX Runtime dependencies.
 neural-aes-onnx = []
+# Optional on-device neural noise suppression feature gates (ADR 0006, Issue #432).
+# Kept strictly outside `default = []` so default CI stays offline, zero-weight,
+# and free of C++ ONNX Runtime / HDF5 / heavy inference crates.
+#
+# License & dependency isolation notes:
+# - `neural-ns`: isolates future pure-Rust `DeepFilterNet3` (`libDF` + `tract`,
+#   dual-licensed MIT OR Apache-2.0, compatible with workspace Apache-2.0).
+#   When wiring upstream crates, enforce `default-features = false`
+#   (inference-only; no dataset/HDF5/C bindings).
+# - `neural-ns-rnnoise`: isolates pure-Rust `RNNoise` fallback (`nnnoiseless`,
+#   BSD-3-Clause, compatible with Apache-2.0; retain copyright notice in
+#   third-party attribution when enabled) independently from `DeepFilterNet3`.
+neural-ns = []
+neural-ns-rnnoise = []
 
 [dependencies]
 mumbo-core = { path = "../mumbo-core", default-features = false }
