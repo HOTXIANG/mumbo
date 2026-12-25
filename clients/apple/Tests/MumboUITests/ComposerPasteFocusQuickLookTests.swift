@@ -969,5 +969,62 @@ final class ComposerPasteFocusQuickLookTests: XCTestCase {
         )
         XCTAssertTrue(scrollView.translatesAutoresizingMaskIntoConstraints)
     }
+
+    @MainActor
+    func testDismantleNSViewClearsDelegateAndInvalidatesStaleDismissFocus() {
+        var text = ""
+        var focused = true
+        var dismissCount = 0
+
+        let input = PasteInterceptingTextInput(
+            text: Binding(get: { text }, set: { text = $0 }),
+            placeholder: "Message",
+            isEnabled: true,
+            isFocused: Binding(get: { focused }, set: { focused = $0 }),
+            remainingCapacity: { 4 },
+            onSubmit: {},
+            onPasteImages: { _, _ in },
+            onPasteImageURLs: { _, _ in },
+            onDismissFocus: { dismissCount += 1 }
+        )
+
+        let coordinator = input.makeCoordinator()
+        let scrollView = ComposerScrollView(frame: NSRect(x: 0, y: 0, width: 320, height: 18))
+        let textView = PasteInterceptingNSTextView(frame: NSRect(x: 0, y: 0, width: 320, height: 18))
+        textView.delegate = coordinator
+        coordinator.textView = textView
+        coordinator.scrollView = scrollView
+        coordinator.bindCallbacks(on: textView, parent: input)
+        scrollView.documentView = textView
+
+        // Rapid dismiss followed by immediate refocus in the same tick must ignore the stale dismiss.
+        textView.onDismissFocus?()
+        textView.onFocusChange?(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(dismissCount, 0)
+        XCTAssertTrue(focused)
+
+        // Queue a dismiss, then dismantle before the main queue drains.
+        let generationBeforeDismantle = coordinator.focusRequestGeneration
+        textView.onDismissFocus?()
+        PasteInterceptingTextInput.dismantleNSView(scrollView, coordinator: coordinator)
+
+        XCTAssertNil(textView.delegate)
+        XCTAssertNil(textView.onDismissFocus)
+        XCTAssertNil(textView.onFocusChange)
+        XCTAssertNil(textView.onPasteImages)
+        XCTAssertNil(textView.onPasteImageURLs)
+        XCTAssertNil(textView.onSubmit)
+        XCTAssertNil(textView.capacityProvider)
+        XCTAssertNil(textView.isQuickLookOpenProvider)
+        XCTAssertNil(coordinator.textView)
+        XCTAssertNil(coordinator.scrollView)
+        XCTAssertFalse(coordinator.isScrollerUpdateScheduled)
+        XCTAssertGreaterThan(coordinator.focusRequestGeneration, generationBeforeDismantle + 1)
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(dismissCount, 0)
+        XCTAssertTrue(focused)
+    }
     #endif
 }

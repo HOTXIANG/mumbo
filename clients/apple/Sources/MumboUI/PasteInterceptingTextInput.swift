@@ -505,8 +505,14 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
                 context.coordinator.scheduleFocusUpdate(shouldFocus: false, forceResignOnly: true)
             }
             if isFocused {
+                let generation = context.coordinator.focusRequestGeneration
                 DispatchQueue.main.async { [weak coordinator = context.coordinator] in
-                    if let coordinator, coordinator.parent.isFocused {
+                    guard let coordinator,
+                          !coordinator.parent.isEnabled,
+                          coordinator.focusRequestGeneration == generation else {
+                        return
+                    }
+                    if coordinator.parent.isFocused {
                         coordinator.parent.isFocused = false
                     }
                 }
@@ -520,6 +526,10 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
             composerScrollView.syncDocumentViewWidthIfNeeded()
         }
         context.coordinator.scheduleVerticalScrollerUpdateIfNeeded()
+    }
+
+    public static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        coordinator.teardown(scrollView: nsView)
     }
 
     public func sizeThatFits(
@@ -644,8 +654,8 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
         weak var scrollView: NSScrollView?
         var isUpdatingFromSwiftUI = false
         var lastRequestedFocus = false
-        private var focusRequestGeneration = 0
-        private var isScrollerUpdateScheduled = false
+        private(set) var focusRequestGeneration = 0
+        private(set) var isScrollerUpdateScheduled = false
 
         init(parent: PasteInterceptingTextInput) {
             self.parent = parent
@@ -669,9 +679,10 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
             textView.onDismissFocus = { [weak self] in
                 guard let self else { return }
                 self.lastRequestedFocus = false
-                self.focusRequestGeneration += 1
+                self.focusRequestGeneration &+= 1
+                let generation = self.focusRequestGeneration
                 DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.focusRequestGeneration == generation else { return }
                     self.parent.isFocused = false
                     self.parent.onDismissFocus()
                 }
@@ -679,7 +690,7 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
             textView.onFocusChange = { [weak self] focused in
                 guard let self else { return }
                 self.lastRequestedFocus = focused
-                self.focusRequestGeneration += 1
+                self.focusRequestGeneration &+= 1
                 let generation = self.focusRequestGeneration
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.focusRequestGeneration == generation else { return }
@@ -691,7 +702,7 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
         }
 
         func scheduleFocusUpdate(shouldFocus: Bool, forceResignOnly: Bool) {
-            focusRequestGeneration += 1
+            focusRequestGeneration &+= 1
             let generation = focusRequestGeneration
             DispatchQueue.main.async { [weak self] in
                 guard let self,
@@ -708,6 +719,24 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
                     window.makeFirstResponder(textView)
                 }
             }
+        }
+
+        func teardown(scrollView: NSScrollView?) {
+            focusRequestGeneration &+= 1
+            isScrollerUpdateScheduled = false
+            let targetTextView = textView ?? (scrollView?.documentView as? PasteInterceptingNSTextView)
+            if let targetTextView {
+                targetTextView.delegate = nil
+                targetTextView.capacityProvider = nil
+                targetTextView.isQuickLookOpenProvider = nil
+                targetTextView.onPasteImages = nil
+                targetTextView.onPasteImageURLs = nil
+                targetTextView.onSubmit = nil
+                targetTextView.onDismissFocus = nil
+                targetTextView.onFocusChange = nil
+            }
+            textView = nil
+            self.scrollView = nil
         }
 
         func scheduleVerticalScrollerUpdateIfNeeded() {
