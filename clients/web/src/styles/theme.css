@@ -77,6 +77,7 @@
   --status-orange: var(--accent-orange-light);
   --status-red: var(--accent-red-light);
   --hangup-icon-color: #ff3b30;
+  --talking-name-color: #1e7e34;
 
   /* Chat bubbles & Liquid Glass (docs/ui-reference/imessage-chat/) */
   --bubble-self-bg: linear-gradient(180deg, #148aff 0%, #0570f5 100%);
@@ -160,6 +161,7 @@
     --status-orange: var(--accent-orange);
     --status-red: var(--accent-red);
     --hangup-icon-color: #ff453a;
+    --talking-name-color: var(--accent-green);
 
     --bubble-self-bg: linear-gradient(180deg, #148aff 0%, #0570f5 100%);
     --bubble-self-tail-color: #0570f5;
@@ -240,6 +242,7 @@
   --status-orange: var(--accent-orange);
   --status-red: var(--accent-red);
   --hangup-icon-color: #ff453a;
+  --talking-name-color: var(--accent-green);
 
   --bubble-self-bg: linear-gradient(180deg, #148aff 0%, #0570f5 100%);
   --bubble-self-tail-color: #0570f5;
@@ -1181,7 +1184,7 @@ textarea:focus-visible {
 }
 
 .participant-name.talking {
-  color: var(--status-green);
+  color: var(--talking-name-color);
 }
 
 .participant-name {
@@ -1903,7 +1906,7 @@ textarea:focus-visible {
 }
 
 .move-picker-row:disabled {
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   cursor: not-allowed;
 }
 
@@ -1937,7 +1940,7 @@ textarea:focus-visible {
 
 .move-picker-row-sub {
   font-size: 11px;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
 }
 
 .move-picker-lock {
@@ -1950,7 +1953,7 @@ textarea:focus-visible {
   padding: 18px 12px;
   text-align: center;
   font-size: 12px;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
 }
 
 .move-password-desc {

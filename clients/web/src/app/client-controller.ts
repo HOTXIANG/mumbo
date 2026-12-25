@@ -576,11 +576,14 @@ export class MumboWebClientController {
     const changed = identity !== this.state.identity;
     if (changed) {
       this.sessionScopeGeneration += 1;
+      this.adminBearerToken = null;
       this.clearReadReceiptAndSyncState(true);
       this.clearAttachmentSessionState(true);
       if (this.activeEventStreamToken !== null) {
         this.stopEventStream();
       }
+      this.patch({ identity, serverError: null, canModerateParticipants: false });
+      return;
     }
     this.patch({ identity, serverError: null });
   }
