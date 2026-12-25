@@ -66,7 +66,9 @@ public sealed partial class VadOnboardingDialog : ContentDialog
         new(global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x45, 0x3A));
 
     private readonly DispatcherQueue? _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
-    private bool _isUpdatingControls;
+    private bool _isInitialized;
+    private bool _isClosed;
+    private bool _isUpdatingControls = true;
     private float _currentLevel;
     private bool _isSpeakingState;
     private volatile bool _useExternalMeterFeed;
@@ -88,6 +90,7 @@ public sealed partial class VadOnboardingDialog : ContentDialog
         VadDetectionMode initialMode = VadDetectionMode.Amplitude)
     {
         InitializeComponent();
+        _isInitialized = true;
 
         (float normalizedLower, float normalizedUpper) =
             VadMeterZones.NormalizeThresholds(initialLowerThreshold, initialUpperThreshold);
@@ -166,6 +169,11 @@ public sealed partial class VadOnboardingDialog : ContentDialog
 
     private void ApplyAudioLevel(float level, bool? isSpeakingOverride)
     {
+        if (!_isInitialized || _isClosed)
+        {
+            return;
+        }
+
         _currentLevel = float.IsFinite(level) ? Math.Clamp(level, 0f, 1f) : 0f;
         RenderMeter();
         UpdateSpeakingPill(isSpeakingOverride);
@@ -173,6 +181,11 @@ public sealed partial class VadOnboardingDialog : ContentDialog
 
     private void SyncControlsFromState()
     {
+        if (!_isInitialized)
+        {
+            return;
+        }
+
         _isUpdatingControls = true;
         try
         {
@@ -195,6 +208,11 @@ public sealed partial class VadOnboardingDialog : ContentDialog
 
     private void UpdateDetectionModeVisuals()
     {
+        if (!_isInitialized)
+        {
+            return;
+        }
+
         bool isAmplitude = DetectionMode == VadDetectionMode.Amplitude;
 
         AmplitudeModeButton.Background = isAmplitude ? _activeSegmentBackground : _inactiveSegmentBackground;
@@ -210,6 +228,11 @@ public sealed partial class VadOnboardingDialog : ContentDialog
 
     private void RenderMeter()
     {
+        if (!_isInitialized || _isClosed)
+        {
+            return;
+        }
+
         double availableWidth = MeterCanvas.ActualWidth;
         if (!double.IsFinite(availableWidth) || availableWidth <= 0)
         {
@@ -257,6 +280,11 @@ public sealed partial class VadOnboardingDialog : ContentDialog
 
     private void UpdateSpeakingPill(bool? isSpeakingOverride)
     {
+        if (!_isInitialized || _isClosed)
+        {
+            return;
+        }
+
         if (isSpeakingOverride.HasValue)
         {
             _isSpeakingState = isSpeakingOverride.Value;
@@ -298,7 +326,7 @@ public sealed partial class VadOnboardingDialog : ContentDialog
 
     private void AmplitudeModeButton_Click(object sender, RoutedEventArgs e)
     {
-        if (DetectionMode == VadDetectionMode.Amplitude)
+        if (!_isInitialized || DetectionMode == VadDetectionMode.Amplitude)
         {
             return;
         }
@@ -310,7 +338,7 @@ public sealed partial class VadOnboardingDialog : ContentDialog
 
     private void SnrModeButton_Click(object sender, RoutedEventArgs e)
     {
-        if (DetectionMode == VadDetectionMode.SignalToNoise)
+        if (!_isInitialized || DetectionMode == VadDetectionMode.SignalToNoise)
         {
             return;
         }
@@ -322,7 +350,7 @@ public sealed partial class VadOnboardingDialog : ContentDialog
 
     private void LowerThresholdSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (_isUpdatingControls)
+        if (!_isInitialized || _isUpdatingControls)
         {
             return;
         }
@@ -343,7 +371,7 @@ public sealed partial class VadOnboardingDialog : ContentDialog
 
     private void UpperThresholdSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (_isUpdatingControls)
+        if (!_isInitialized || _isUpdatingControls)
         {
             return;
         }
@@ -364,7 +392,7 @@ public sealed partial class VadOnboardingDialog : ContentDialog
 
     private void SilenceHoldSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (_isUpdatingControls)
+        if (!_isInitialized || _isUpdatingControls)
         {
             return;
         }
@@ -376,6 +404,11 @@ public sealed partial class VadOnboardingDialog : ContentDialog
 
     private void MeterContainer_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        if (!_isInitialized || _isClosed)
+        {
+            return;
+        }
+
         RenderMeter();
     }
 
@@ -386,6 +419,7 @@ public sealed partial class VadOnboardingDialog : ContentDialog
 
     private void VadOnboardingDialog_Closed(ContentDialog sender, ContentDialogClosedEventArgs args)
     {
+        _isClosed = true;
         UnbindStore();
     }
 
