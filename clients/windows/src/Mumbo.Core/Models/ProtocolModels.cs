@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -69,7 +71,8 @@ public sealed record ServerEvent(
     [property: JsonPropertyName("channel")] Channel? Channel = null,
     [property: JsonPropertyName("participants")] IReadOnlyList<PresenceParticipant>? Participants = null,
     [property: JsonPropertyName("reason")] string? Reason = null,
-    [property: JsonPropertyName("dropped")] ulong? Dropped = null);
+    [property: JsonPropertyName("dropped")] ulong? Dropped = null,
+    [property: JsonPropertyName("live_stream")] LiveStream? LiveStream = null);
 /// <summary>Request payload for POST /api/v1/channels.</summary>
 public sealed record CreateChannelRequest(
     [property: JsonPropertyName("parent_id")] string ParentId,
@@ -1314,3 +1317,495 @@ public sealed record LoopbackTelemetry(
     [property: JsonPropertyName("bitrate_kbps")] uint? BitrateKbps = null,
     [property: JsonPropertyName("audio_codec")] string? AudioCodec = null,
     [property: JsonPropertyName("audio_profile")] string? AudioProfile = null);
+
+// ---------------------------------------------------------------------------
+// LiveStage, Direct Screen Share & WHIP Ingress Models (#489)
+// ---------------------------------------------------------------------------
+
+/// <summary>Constants aligned with <c>core/crates/mumbo-voice/src/video_stage.rs</c> and <c>protocol/openapi.yaml</c>.</summary>
+public static class LiveStageConstants
+{
+    public const int MaxConcurrentStreams = 2;
+    public const uint MaxVideoWidth = 1920;
+    public const uint MaxVideoHeight = 1080;
+    public const float DefaultScreenAudioVolume = 1.0f;
+    public const float ScreenAudioMuteThreshold = 0.001f;
+    public const string HardMuteAndSoftwareGainPendingBackend = "hard_mute_and_software_gain_pending";
+
+    public const string SourceScreenShare = "screen_share";
+    public const string SourceWhip = "whip";
+
+    public const string PresetBypass = "bypass";
+    public const string Preset720p30 = "720p30";
+    public const string Preset1080p60 = "1080p60";
+
+    public const int MaxWhipTitleRunes = 128;
+
+    /// <summary>Clamps screen-share audio volume to <c>[0.0, 1.0]</c>; NaN/Infinity falls back to <c>1.0</c>.</summary>
+    public static float ClampScreenAudioVolume(float raw) =>
+        float.IsFinite(raw) ? Math.Clamp(raw, 0f, 1f) : DefaultScreenAudioVolume;
+
+    /// <summary>Returns <see langword="true"/> when <paramref name="volume"/> triggers hard mute in <c>mumbo-voice</c>.</summary>
+    public static bool IsScreenAudioHardMuted(float volume) =>
+        ClampScreenAudioVolume(volume) <= ScreenAudioMuteThreshold;
+
+    /// <summary>Formats the compact LIVE badge text (<c>"LIVE"</c> or <c>"LIVE N"</c> when &gt; 1).</summary>
+    public static string FormatLiveBadgeText(int count) =>
+        count > 1
+            ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"LIVE {count}")
+            : "LIVE";
+
+    /// <summary>Formats the VoiceOver / UIA accessibility label for a channel's live badge.</summary>
+    public static string FormatLiveAccessibilityLabel(int count) =>
+        count == 1
+            ? "1 live stream active"
+            : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{Math.Max(0, count)} live streams active");
+
+    /// <summary>Validates that a WHIP stream title does not exceed <see cref="MaxWhipTitleRunes"/> Unicode scalar values.</summary>
+    public static bool IsValidWhipTitle(string? title) =>
+        string.IsNullOrEmpty(title) || title.EnumerateRunes().Count() <= MaxWhipTitleRunes;
+
+    /// <summary>Returns whether <paramref name="preset"/> is one of the accepted WHIP presets.</summary>
+    public static bool IsValidWhipPreset(string? preset) =>
+        string.Equals(preset, PresetBypass, StringComparison.Ordinal)
+        || string.Equals(preset, Preset720p30, StringComparison.Ordinal)
+        || string.Equals(preset, Preset1080p60, StringComparison.Ordinal);
+
+    /// <summary>Returns whether <paramref name="preset"/> is one of the accepted local screen-share presets.</summary>
+    public static bool IsValidScreenSharePreset(string? preset) =>
+        string.Equals(preset, Preset720p30, StringComparison.Ordinal)
+        || string.Equals(preset, Preset1080p60, StringComparison.Ordinal);
+}
+
+/// <summary>
+/// Sanitized live stream entry matching <c>ChannelLiveStream</c> in <c>protocol/openapi.yaml</c>.
+/// Strictly omits <c>stream_key</c> and <c>whip_url</c>.
+/// </summary>
+public sealed record LiveStream(
+    [property: JsonPropertyName("stream_id")] string StreamId,
+    [property: JsonPropertyName("channel_id")] string ChannelId,
+    [property: JsonPropertyName("room_name")] string RoomName,
+    [property: JsonPropertyName("source")] string Source,
+    [property: JsonPropertyName("participant_identity")] string ParticipantIdentity,
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("has_audio")] bool HasAudio,
+    [property: JsonPropertyName("has_video")] bool HasVideo,
+    [property: JsonPropertyName("ingress_id")] string? IngressId = null,
+    [property: JsonPropertyName("owner_identity")] string? OwnerIdentity = null,
+    [property: JsonPropertyName("title")] string? Title = null,
+    [property: JsonPropertyName("preset")] string? Preset = null,
+    [property: JsonPropertyName("enable_transcoding")] bool? EnableTranscoding = null,
+    [property: JsonPropertyName("has_stream_key")] bool? HasStreamKey = null,
+    [property: JsonPropertyName("track_sid")] string? TrackSid = null,
+    [property: JsonPropertyName("started_at")] string? StartedAt = null,
+    [property: JsonPropertyName("updated_at")] string? UpdatedAt = null)
+{
+    [JsonIgnore]
+    public bool IsWhip => string.Equals(Source, LiveStageConstants.SourceWhip, StringComparison.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public bool IsScreenShare => string.Equals(Source, LiveStageConstants.SourceScreenShare, StringComparison.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public bool IsActive =>
+        string.Equals(Status, "live", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Status, "buffering", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Status, "pending", StringComparison.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public string SourceBadgeLabel => IsWhip ? "WHIP" : "SCREEN";
+
+    [JsonIgnore]
+    public string DisplayTitle =>
+        !string.IsNullOrWhiteSpace(Title)
+            ? Title.Trim()
+            : (!string.IsNullOrWhiteSpace(ParticipantIdentity) ? ParticipantIdentity.Trim() : StreamId);
+
+    /// <summary>Stable key used to match a stream against subscribed tracks.</summary>
+    [JsonIgnore]
+    public string EffectiveKey => !string.IsNullOrWhiteSpace(TrackSid) ? TrackSid.Trim() : StreamId;
+}
+
+/// <summary>
+/// Sanitized response payload from <c>GET /api/v1/channels/{id}/live</c>.
+/// Strictly omits <c>stream_key</c> and <c>whip_url</c>.
+/// </summary>
+public sealed record ChannelLiveResponse(
+    [property: JsonPropertyName("channel_id")] string ChannelId,
+    [property: JsonPropertyName("room_name")] string RoomName,
+    [property: JsonPropertyName("e2ee_enabled")] bool E2eeEnabled,
+    [property: JsonPropertyName("whip_available")] bool WhipAvailable,
+    [property: JsonPropertyName("max_concurrent_streams")] int MaxConcurrentStreams,
+    [property: JsonPropertyName("active_count")] int ActiveCount,
+    [property: JsonPropertyName("streams")] IReadOnlyList<LiveStream> Streams);
+
+/// <summary>Request payload for <c>POST /api/v1/channels/{id}/live/whip</c>.</summary>
+public sealed record CreateWhipIngressRequest(
+    [property: JsonPropertyName("title"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Title = null,
+    [property: JsonPropertyName("preset"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Preset = null,
+    [property: JsonPropertyName("password"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Password = null)
+{
+    public override string ToString() =>
+        $"CreateWhipIngressRequest(Title={Title ?? "(none)"}, Preset={Preset ?? "bypass"}, Password={(string.IsNullOrEmpty(Password) ? "(none)" : "[REDACTED]")})";
+}
+
+/// <summary>
+/// One-time response payload from <c>POST /api/v1/channels/{id}/live/whip</c>.
+/// <see cref="ToString"/> strictly redacts <c>whip_url</c> and <c>stream_key</c>.
+/// </summary>
+public sealed record CreateWhipIngressResponse(
+    [property: JsonPropertyName("ingress_id")] string IngressId,
+    [property: JsonPropertyName("channel_id")] string ChannelId,
+    [property: JsonPropertyName("room_name")] string RoomName,
+    [property: JsonPropertyName("participant_identity")] string ParticipantIdentity,
+    [property: JsonPropertyName("owner_identity")] string OwnerIdentity,
+    [property: JsonPropertyName("title")] string Title,
+    [property: JsonPropertyName("preset")] string Preset,
+    [property: JsonPropertyName("enable_transcoding")] bool EnableTranscoding,
+    [property: JsonPropertyName("whip_url")] string WhipUrl,
+    [property: JsonPropertyName("stream_key")] string StreamKey,
+    [property: JsonPropertyName("has_stream_key")] bool HasStreamKey,
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("created_at")] string CreatedAt,
+    [property: JsonPropertyName("idle_expires_at")] string? IdleExpiresAt = null)
+{
+    public override string ToString() =>
+        $"CreateWhipIngressResponse(IngressId={IngressId}, ChannelId={ChannelId}, Preset={Preset}, Status={Status}, HasStreamKey={HasStreamKey}, WhipUrl=[REDACTED], StreamKey=[REDACTED])";
+}
+
+/// <summary>Response payload from <c>DELETE /api/v1/channels/{id}/live/whip/{ingressID}</c>.</summary>
+public sealed record DeleteWhipIngressResponse(
+    [property: JsonPropertyName("ingress_id")] string IngressId,
+    [property: JsonPropertyName("channel_id")] string ChannelId,
+    [property: JsonPropertyName("room_name")] string RoomName,
+    [property: JsonPropertyName("deleted")] bool Deleted);
+
+/// <summary>
+/// In-memory-only holder for a one-time WHIP ingress endpoint and <c>stream_key</c>.
+/// Secrets are stored as UTF-8 byte buffers and explicitly zeroized via <see cref="Wipe"/>
+/// on stop, reset, dialog close, channel switch, leave, disconnect, server switch, or dispose.
+/// Never serialized, logged, toasted, or persisted to disk.
+/// </summary>
+public sealed class EphemeralWhipSession : IDisposable
+{
+    private readonly object _sync = new();
+    private byte[]? _streamKeyBytes;
+    private byte[]? _whipUrlBytes;
+    private bool _wiped;
+
+    public EphemeralWhipSession(CreateWhipIngressResponse response)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+        IngressId = response.IngressId;
+        ChannelId = response.ChannelId;
+        RoomName = response.RoomName;
+        ParticipantIdentity = response.ParticipantIdentity;
+        OwnerIdentity = response.OwnerIdentity;
+        Title = response.Title;
+        Preset = response.Preset;
+        EnableTranscoding = response.EnableTranscoding;
+        HasStreamKey = response.HasStreamKey && !string.IsNullOrEmpty(response.StreamKey);
+        Status = response.Status;
+        CreatedAt = response.CreatedAt;
+        IdleExpiresAt = response.IdleExpiresAt;
+
+        if (!string.IsNullOrEmpty(response.StreamKey))
+        {
+            _streamKeyBytes = Encoding.UTF8.GetBytes(response.StreamKey);
+        }
+
+        if (!string.IsNullOrEmpty(response.WhipUrl))
+        {
+            _whipUrlBytes = Encoding.UTF8.GetBytes(response.WhipUrl);
+        }
+    }
+
+    public string IngressId { get; }
+
+    public string ChannelId { get; }
+
+    public string RoomName { get; }
+
+    public string ParticipantIdentity { get; }
+
+    public string OwnerIdentity { get; }
+
+    public string Title { get; }
+
+    public string Preset { get; }
+
+    public bool EnableTranscoding { get; }
+
+    public bool HasStreamKey { get; private set; }
+
+    public string Status { get; }
+
+    public string CreatedAt { get; }
+
+    public string? IdleExpiresAt { get; }
+
+    public bool IsWiped
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _wiped;
+            }
+        }
+    }
+
+    public bool HasSecretBytes
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return !_wiped
+                    && ((_streamKeyBytes is { Length: > 0 }) || (_whipUrlBytes is { Length: > 0 }));
+            }
+        }
+    }
+
+    /// <summary>Returns a fixed-length masked placeholder without revealing secret length or characters.</summary>
+    public string MaskedStreamKey => HasStreamKey && !IsWiped
+        ? "••••••••••••••••••••••••"
+        : string.Empty;
+
+    /// <summary>Reveals the one-time stream key strictly on user interaction, or <c>""</c> once wiped.</summary>
+    public string RevealStreamKey()
+    {
+        lock (_sync)
+        {
+            if (_wiped || _streamKeyBytes is not { Length: > 0 })
+            {
+                return string.Empty;
+            }
+
+            return Encoding.UTF8.GetString(_streamKeyBytes);
+        }
+    }
+
+    /// <summary>Returns the ephemeral WHIP endpoint URL, or <c>""</c> once wiped.</summary>
+    public string GetWhipUrl()
+    {
+        lock (_sync)
+        {
+            if (_wiped || _whipUrlBytes is not { Length: > 0 })
+            {
+                return string.Empty;
+            }
+
+            return Encoding.UTF8.GetString(_whipUrlBytes);
+        }
+    }
+
+    /// <summary>Cryptographically zeroizes both <c>stream_key</c> and <c>whip_url</c> buffers immediately.</summary>
+    public void Wipe()
+    {
+        lock (_sync)
+        {
+            if (_streamKeyBytes is not null)
+            {
+                CryptographicOperations.ZeroMemory(_streamKeyBytes);
+                _streamKeyBytes = null;
+            }
+
+            if (_whipUrlBytes is not null)
+            {
+                CryptographicOperations.ZeroMemory(_whipUrlBytes);
+                _whipUrlBytes = null;
+            }
+
+            HasStreamKey = false;
+            _wiped = true;
+        }
+    }
+
+    public void Dispose() => Wipe();
+
+    public override string ToString() =>
+        $"EphemeralWhipSession(IngressId={IngressId}, ChannelId={ChannelId}, Preset={Preset}, Status={Status}, Wiped={IsWiped}, StreamKey=[REDACTED], WhipUrl=[REDACTED])";
+}
+
+/// <summary>Optional JSON configuration passed to <c>mumbo_voice_set_screen_share_enabled</c>.</summary>
+public sealed record ScreenSharePresetOptions(
+    [property: JsonPropertyName("preset")] string Preset = LiveStageConstants.Preset720p30,
+    [property: JsonPropertyName("include_cursor")] bool IncludeCursor = true,
+    [property: JsonPropertyName("source_id")] ulong? SourceId = null);
+
+/// <summary>Frame metadata returned by <c>mumbo_voice_poll_video_frame_rgba</c>.</summary>
+public readonly record struct VideoFrameMetadata(
+    uint Width,
+    uint Height,
+    uint Stride,
+    long TimestampUs)
+{
+    public ulong RequiredByteCount => (ulong)Height * Stride;
+}
+
+/// <summary>Normalized outcome of polling a decoded RGBA8888 video frame.</summary>
+public enum VideoFramePollStatus
+{
+    Ok = 0,
+    NoFrame = 1,
+    BufferTooSmall = -9,
+    Error = -1,
+}
+
+/// <summary>Local screen-share publishing state matching Rust <c>LocalScreenShareState</c>.</summary>
+public sealed record LocalScreenShareSnapshot(
+    [property: JsonPropertyName("enabled")] bool Enabled = false,
+    [property: JsonPropertyName("preset")] string Preset = LiveStageConstants.Preset720p30,
+    [property: JsonPropertyName("width")] uint Width = 1280,
+    [property: JsonPropertyName("height")] uint Height = 720,
+    [property: JsonPropertyName("fps")] uint Fps = 30,
+    [property: JsonPropertyName("max_bitrate_bps")] ulong MaxBitrateBps = 2_500_000,
+    [property: JsonPropertyName("track_sid")] string? TrackSid = null,
+    [property: JsonPropertyName("last_error")] string? LastError = null)
+{
+    public static LocalScreenShareSnapshot Default { get; } = new();
+}
+
+/// <summary>Remote video track metadata matching Rust <c>LiveVideoTrackInfo</c>.</summary>
+public sealed record LiveVideoTrackSnapshot(
+    [property: JsonPropertyName("track_sid")] string TrackSid,
+    [property: JsonPropertyName("participant_identity")] string ParticipantIdentity,
+    [property: JsonPropertyName("participant_name")] string ParticipantName,
+    [property: JsonPropertyName("source")] string Source,
+    [property: JsonPropertyName("origin")] string Origin,
+    [property: JsonPropertyName("subscribed")] bool Subscribed,
+    [property: JsonPropertyName("muted")] bool Muted,
+    [property: JsonPropertyName("width")] uint Width,
+    [property: JsonPropertyName("height")] uint Height,
+    [property: JsonPropertyName("simulcasted")] bool Simulcasted,
+    [property: JsonPropertyName("has_frame")] bool HasFrame,
+    [property: JsonPropertyName("last_timestamp_us")] long LastTimestampUs,
+    [property: JsonPropertyName("dropped_frames")] ulong DroppedFrames,
+    [property: JsonPropertyName("paired_audio_track_sid")] string? PairedAudioTrackSid = null,
+    [property: JsonPropertyName("screen_audio_volume")] float ScreenAudioVolume = LiveStageConstants.DefaultScreenAudioVolume);
+
+/// <summary>Screen/WHIP audio track metadata matching Rust <c>ScreenAudioTrackInfo</c>.</summary>
+public sealed record LiveScreenAudioTrackSnapshot(
+    [property: JsonPropertyName("track_sid")] string TrackSid,
+    [property: JsonPropertyName("participant_identity")] string ParticipantIdentity,
+    [property: JsonPropertyName("source")] string Source,
+    [property: JsonPropertyName("volume")] float Volume,
+    [property: JsonPropertyName("muted")] bool Muted,
+    [property: JsonPropertyName("effective_enabled")] bool EffectiveEnabled,
+    [property: JsonPropertyName("volume_backend")] string VolumeBackend);
+
+/// <summary>
+/// Strictly redacted snapshot returned by <c>mumbo_voice_live_tracks_json</c>.
+/// Matches Rust <c>LiveTracksSnapshot</c> verbatim.
+/// </summary>
+public sealed record LiveTracksSnapshot(
+    [property: JsonPropertyName("max_concurrent_streams")] int MaxConcurrentStreams,
+    [property: JsonPropertyName("subscribed_video_count")] int SubscribedVideoCount,
+    [property: JsonPropertyName("default_screen_audio_volume")] float DefaultScreenAudioVolume,
+    [property: JsonPropertyName("local_screen_share")] LocalScreenShareSnapshot LocalScreenShare,
+    [property: JsonPropertyName("video_tracks")] IReadOnlyList<LiveVideoTrackSnapshot> VideoTracks,
+    [property: JsonPropertyName("screen_audio_tracks")] IReadOnlyList<LiveScreenAudioTrackSnapshot> ScreenAudioTracks)
+{
+    private static readonly JsonSerializerOptions SnapshotJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
+
+    public static LiveTracksSnapshot Empty { get; } = new(
+        MaxConcurrentStreams: LiveStageConstants.MaxConcurrentStreams,
+        SubscribedVideoCount: 0,
+        DefaultScreenAudioVolume: LiveStageConstants.DefaultScreenAudioVolume,
+        LocalScreenShare: LocalScreenShareSnapshot.Default,
+        VideoTracks: [],
+        ScreenAudioTracks: []);
+
+    public static bool TryParseJson(string? json, out LiveTracksSnapshot? snapshot)
+    {
+        snapshot = null;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
+        try
+        {
+            LiveTracksSnapshot? parsed = JsonSerializer.Deserialize<LiveTracksSnapshot>(json, SnapshotJsonOptions);
+            if (parsed is null)
+            {
+                return false;
+            }
+
+            snapshot = parsed with
+            {
+                MaxConcurrentStreams = parsed.MaxConcurrentStreams > 0
+                    ? parsed.MaxConcurrentStreams
+                    : LiveStageConstants.MaxConcurrentStreams,
+                DefaultScreenAudioVolume = LiveStageConstants.ClampScreenAudioVolume(parsed.DefaultScreenAudioVolume),
+                LocalScreenShare = parsed.LocalScreenShare ?? LocalScreenShareSnapshot.Default,
+                VideoTracks = parsed.VideoTracks ?? [],
+                ScreenAudioTracks = parsed.ScreenAudioTracks ?? [],
+            };
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+}
+
+/// <summary>Pixel format conversion utilities strictly used at the WinUI presentation boundary.</summary>
+public static class VideoFrameSwizzle
+{
+    /// <summary>
+    /// Converts tightly packed or strided RGBA8888 (<c>[R, G, B, A]</c>) pixel data produced by
+    /// <c>mumbo_voice_poll_video_frame_rgba</c> into tightly packed BGRA8 (<c>[B, G, R, A]</c>)
+    /// required by WinUI 3 <c>WriteableBitmap</c>.
+    /// </summary>
+    public static int RgbaToBgra(
+        ReadOnlySpan<byte> rgbaSource,
+        Span<byte> bgraDestination,
+        int width,
+        int height,
+        int sourceStride)
+    {
+        if (width <= 0 || height <= 0)
+        {
+            return 0;
+        }
+
+        int rowBytes = checked(width * 4);
+        if (sourceStride < rowBytes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sourceStride), "Source stride must be at least width * 4.");
+        }
+
+        int requiredSrc = checked((height - 1) * sourceStride + rowBytes);
+        int requiredDst = checked(height * rowBytes);
+        if (rgbaSource.Length < requiredSrc)
+        {
+            throw new ArgumentException("Source buffer is smaller than the frame dimensions and stride.", nameof(rgbaSource));
+        }
+
+        if (bgraDestination.Length < requiredDst)
+        {
+            throw new ArgumentException("Destination buffer is smaller than width * height * 4.", nameof(bgraDestination));
+        }
+
+        for (int y = 0; y < height; y++)
+        {
+            int srcRow = y * sourceStride;
+            int dstRow = y * rowBytes;
+            for (int x = 0; x < rowBytes; x += 4)
+            {
+                bgraDestination[dstRow + x] = rgbaSource[srcRow + x + 2];     // B
+                bgraDestination[dstRow + x + 1] = rgbaSource[srcRow + x + 1]; // G
+                bgraDestination[dstRow + x + 2] = rgbaSource[srcRow + x];     // R
+                bgraDestination[dstRow + x + 3] = rgbaSource[srcRow + x + 3]; // A
+            }
+        }
+
+        return requiredDst;
+    }
+}

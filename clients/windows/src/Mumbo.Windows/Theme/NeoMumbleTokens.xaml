@@ -104,6 +104,7 @@
             <Color x:Key="NeoSemanticYellowColor">#FFFFCC00</Color>
             <Color x:Key="NeoSemanticOrangeColor">#FFFF9500</Color>
             <Color x:Key="NeoSemanticRedColor">#FFFF3B30</Color>
+            <Color x:Key="NeoLiveRedColor">#FFEB3845</Color>
             <Color x:Key="NeoSemanticBlueColor">#FF007AFF</Color>
             <Color x:Key="NeoSemanticIndigoColor">#FF5856D6</Color>
             <Color x:Key="NeoSemanticCyanColor">#FF32ADE6</Color>
@@ -113,6 +114,7 @@
             <SolidColorBrush x:Key="NeoSemanticYellowBrush" Color="{StaticResource NeoSemanticYellowColor}" />
             <SolidColorBrush x:Key="NeoSemanticOrangeBrush" Color="{StaticResource NeoSemanticOrangeColor}" />
             <SolidColorBrush x:Key="NeoSemanticRedBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoLiveRedBrush" Color="{StaticResource NeoLiveRedColor}" />
             <SolidColorBrush x:Key="NeoSemanticBlueBrush" Color="{StaticResource NeoSemanticBlueColor}" />
             <SolidColorBrush x:Key="NeoSemanticIndigoBrush" Color="{StaticResource NeoSemanticIndigoColor}" />
             <SolidColorBrush x:Key="NeoSemanticCyanBrush" Color="{StaticResource NeoSemanticCyanColor}" />
@@ -248,6 +250,7 @@
             <Color x:Key="NeoSemanticYellowColor">#FFFFD60A</Color>
             <Color x:Key="NeoSemanticOrangeColor">#FFFF9F0A</Color>
             <Color x:Key="NeoSemanticRedColor">#FFFF453A</Color>
+            <Color x:Key="NeoLiveRedColor">#FFEB3845</Color>
             <Color x:Key="NeoSemanticBlueColor">#FF0A84FF</Color>
             <Color x:Key="NeoSemanticIndigoColor">#FF5E5CE6</Color>
             <Color x:Key="NeoSemanticCyanColor">#FF64D2FF</Color>
@@ -257,6 +260,7 @@
             <SolidColorBrush x:Key="NeoSemanticYellowBrush" Color="{StaticResource NeoSemanticYellowColor}" />
             <SolidColorBrush x:Key="NeoSemanticOrangeBrush" Color="{StaticResource NeoSemanticOrangeColor}" />
             <SolidColorBrush x:Key="NeoSemanticRedBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoLiveRedBrush" Color="{StaticResource NeoLiveRedColor}" />
             <SolidColorBrush x:Key="NeoSemanticBlueBrush" Color="{StaticResource NeoSemanticBlueColor}" />
             <SolidColorBrush x:Key="NeoSemanticIndigoBrush" Color="{StaticResource NeoSemanticIndigoColor}" />
             <SolidColorBrush x:Key="NeoSemanticCyanBrush" Color="{StaticResource NeoSemanticCyanColor}" />
@@ -384,6 +388,7 @@
             <Color x:Key="NeoSemanticYellowColor">#FFFFD60A</Color>
             <Color x:Key="NeoSemanticOrangeColor">#FFFF9F0A</Color>
             <Color x:Key="NeoSemanticRedColor">#FFFF453A</Color>
+            <Color x:Key="NeoLiveRedColor">#FFEB3845</Color>
             <Color x:Key="NeoSemanticBlueColor">#FF0A84FF</Color>
             <Color x:Key="NeoSemanticIndigoColor">#FF5E5CE6</Color>
             <Color x:Key="NeoSemanticCyanColor">#FF64D2FF</Color>
@@ -393,6 +398,7 @@
             <SolidColorBrush x:Key="NeoSemanticYellowBrush" Color="{StaticResource NeoSemanticYellowColor}" />
             <SolidColorBrush x:Key="NeoSemanticOrangeBrush" Color="{StaticResource NeoSemanticOrangeColor}" />
             <SolidColorBrush x:Key="NeoSemanticRedBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoLiveRedBrush" Color="{StaticResource NeoLiveRedColor}" />
             <SolidColorBrush x:Key="NeoSemanticBlueBrush" Color="{StaticResource NeoSemanticBlueColor}" />
             <SolidColorBrush x:Key="NeoSemanticIndigoBrush" Color="{StaticResource NeoSemanticIndigoColor}" />
             <SolidColorBrush x:Key="NeoSemanticCyanBrush" Color="{StaticResource NeoSemanticCyanColor}" />

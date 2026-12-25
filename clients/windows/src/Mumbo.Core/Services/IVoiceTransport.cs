@@ -133,6 +133,50 @@ public interface IVoiceTransport
         Task.CompletedTask;
 
     void SetTransmitMode(TransmitMode mode) { }
+
+    /// <summary>Returns the latest redacted <see cref="LiveTracksSnapshot"/> from the transport, or <see langword="null"/> if unavailable.</summary>
+    LiveTracksSnapshot? GetLiveTracksSnapshot() => null;
+
+    /// <summary>
+    /// Explicitly subscribes or unsubscribes a remote video track (on-demand LiveStage viewing).
+    /// Returns <c>0</c> on success, <c>-8</c> (<c>MUMBO_VOICE_ERR_LIMIT</c>) when exceeding max concurrent streams,
+    /// or another negative error code on failure.
+    /// </summary>
+    Task<int> SetVideoTrackSubscribedAsync(
+        string trackSid,
+        bool subscribed,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(0);
+
+    /// <summary>
+    /// Polls the latest decoded RGBA8888 frame for a subscribed remote video track into <paramref name="destination"/>.
+    /// On <see cref="VideoFramePollStatus.BufferTooSmall"/>, <paramref name="metadata"/> carries required dimensions and stride.
+    /// </summary>
+    VideoFramePollStatus TryPollVideoFrameRgba(
+        string trackSid,
+        Span<byte> destination,
+        out VideoFrameMetadata metadata)
+    {
+        metadata = default;
+        return VideoFramePollStatus.NoFrame;
+    }
+
+    /// <summary>
+    /// Sets independent playback volume in <c>[0.0, 1.0]</c> for a screen_share_audio / WHIP audio track
+    /// (pass <see langword="null"/> or empty <paramref name="trackSid"/> to update the default volume).
+    /// </summary>
+    Task<int> SetScreenAudioVolumeAsync(
+        string? trackSid,
+        float volume,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(0);
+
+    /// <summary>Enables or disables local screen-share video publishing (track 1).</summary>
+    Task<int> SetScreenShareEnabledAsync(
+        bool enabled,
+        ScreenSharePresetOptions? options = null,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(0);
 }
 
 /// <summary>
@@ -142,6 +186,11 @@ public interface IVoiceTransport
 public sealed class MockVoiceTransport : IVoiceTransport
 {
     private readonly List<ParticipantState> _participants = [];
+    private readonly HashSet<string> _subscribedVideoTrackSids = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, float> _screenAudioVolumes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, LiveVideoTrackSnapshot> _videoTracks = new(StringComparer.Ordinal);
+    private float _defaultScreenAudioVolume = LiveStageConstants.DefaultScreenAudioVolume;
+    private LocalScreenShareSnapshot _localScreenShare = LocalScreenShareSnapshot.Default;
     private List<AudioDeviceInfo> _inputDevices =
     [
         new AudioDeviceInfo(
@@ -435,6 +484,10 @@ public sealed class MockVoiceTransport : IVoiceTransport
         LoopbackTelemetry = null;
         _localMicPreviewLeaseCount = 0;
         _localMicPreviewLevel = 0f;
+        _subscribedVideoTrackSids.Clear();
+        _screenAudioVolumes.Clear();
+        _videoTracks.Clear();
+        _localScreenShare = LocalScreenShareSnapshot.Default;
         _participants.Clear();
 
         if (hadActiveSwitch)
@@ -626,6 +679,107 @@ public sealed class MockVoiceTransport : IVoiceTransport
                 };
             }
         }
+    }
+
+    public LiveTracksSnapshot? GetLiveTracksSnapshot() =>
+        new(
+            MaxConcurrentStreams: LiveStageConstants.MaxConcurrentStreams,
+            SubscribedVideoCount: _subscribedVideoTrackSids.Count,
+            DefaultScreenAudioVolume: _defaultScreenAudioVolume,
+            LocalScreenShare: _localScreenShare,
+            VideoTracks: _videoTracks.Values
+                .Select(t => t with { Subscribed = _subscribedVideoTrackSids.Contains(t.TrackSid) })
+                .ToList(),
+            ScreenAudioTracks: _screenAudioVolumes
+                .Select(kv => new LiveScreenAudioTrackSnapshot(
+                    TrackSid: kv.Key,
+                    ParticipantIdentity: string.Empty,
+                    Source: "screen_share_audio",
+                    Volume: kv.Value,
+                    Muted: LiveStageConstants.IsScreenAudioHardMuted(kv.Value),
+                    EffectiveEnabled: !IsDeafened && !LiveStageConstants.IsScreenAudioHardMuted(kv.Value),
+                    VolumeBackend: LiveStageConstants.HardMuteAndSoftwareGainPendingBackend))
+                .ToList());
+
+    public Task<int> SetVideoTrackSubscribedAsync(
+        string trackSid,
+        bool subscribed,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(trackSid))
+        {
+            return Task.FromResult(Interop.MumboVoiceNative.ErrInvalidArg);
+        }
+
+        string trimmed = trackSid.Trim();
+        if (subscribed)
+        {
+            if (!_subscribedVideoTrackSids.Contains(trimmed)
+                && _subscribedVideoTrackSids.Count >= LiveStageConstants.MaxConcurrentStreams)
+            {
+                return Task.FromResult(Interop.MumboVoiceNative.ErrLimit);
+            }
+
+            _subscribedVideoTrackSids.Add(trimmed);
+        }
+        else
+        {
+            _subscribedVideoTrackSids.Remove(trimmed);
+        }
+
+        RaiseStateChanged();
+        return Task.FromResult(Interop.MumboVoiceNative.StatusOk);
+    }
+
+    public Task<int> SetScreenAudioVolumeAsync(
+        string? trackSid,
+        float volume,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        float clamped = LiveStageConstants.ClampScreenAudioVolume(volume);
+        if (string.IsNullOrWhiteSpace(trackSid))
+        {
+            _defaultScreenAudioVolume = clamped;
+            foreach (string key in _screenAudioVolumes.Keys.ToList())
+            {
+                _screenAudioVolumes[key] = clamped;
+            }
+        }
+        else
+        {
+            _screenAudioVolumes[trackSid.Trim()] = clamped;
+        }
+
+        RaiseStateChanged();
+        return Task.FromResult(Interop.MumboVoiceNative.StatusOk);
+    }
+
+    public Task<int> SetScreenShareEnabledAsync(
+        bool enabled,
+        ScreenSharePresetOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string preset = options?.Preset ?? _localScreenShare.Preset;
+        if (!LiveStageConstants.IsValidScreenSharePreset(preset))
+        {
+            return Task.FromResult(Interop.MumboVoiceNative.ErrInvalidArg);
+        }
+
+        bool is1080 = string.Equals(preset, LiveStageConstants.Preset1080p60, StringComparison.Ordinal);
+        _localScreenShare = new LocalScreenShareSnapshot(
+            Enabled: enabled,
+            Preset: preset,
+            Width: is1080 ? 1920u : 1280u,
+            Height: is1080 ? 1080u : 720u,
+            Fps: is1080 ? 60u : 30u,
+            MaxBitrateBps: is1080 ? 6_000_000UL : 2_500_000UL,
+            TrackSid: enabled ? "TR_MOCK_SCREEN" : null,
+            LastError: null);
+        RaiseStateChanged();
+        return Task.FromResult(Interop.MumboVoiceNative.StatusOk);
     }
 
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);

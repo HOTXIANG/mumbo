@@ -56,6 +56,7 @@ public sealed partial class MainWindow : Window
 
     private bool _isCompactLayout;
     private bool _compactShowingMessages;
+    private bool _isLiveStageFullscreen;
     private bool _isDialogOpen;
     private bool _isHotKeyPttActive;
     private bool _isEnforcingMinSize;
@@ -207,6 +208,11 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ChannelCreateRequested += ChannelTreePane_ChannelCreateRequested;
         ChannelTreePane.ParticipantAudioSettingsRequested += ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested += ChannelTreePane_ParticipantMuteToggleRequested;
+        ChannelTreePane.GoLiveRequested += ChannelTreePane_GoLiveRequested;
+        ChannelTreePane.WatchLiveRequested += ChannelTreePane_WatchLiveRequested;
+
+        LiveStageView.BindSession(_session);
+        LiveStageView.FullscreenToggleRequested += LiveStageView_FullscreenToggleRequested;
 
         MessagesPane.WindowHandleProvider = () => WindowNative.GetWindowHandle(this);
         MessagesPane.UploadAttachmentAsync = (bytes, mime, fileName, ct) =>
@@ -239,6 +245,11 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ChannelCreateRequested -= ChannelTreePane_ChannelCreateRequested;
         ChannelTreePane.ParticipantAudioSettingsRequested -= ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested -= ChannelTreePane_ParticipantMuteToggleRequested;
+        ChannelTreePane.GoLiveRequested -= ChannelTreePane_GoLiveRequested;
+        ChannelTreePane.WatchLiveRequested -= ChannelTreePane_WatchLiveRequested;
+
+        LiveStageView.FullscreenToggleRequested -= LiveStageView_FullscreenToggleRequested;
+        LiveStageView.Shutdown();
 
         MessagesPane.MessageWithAttachmentsSubmitted -= MessagesPane_MessageWithAttachmentsSubmitted;
         MessagesPane.AttachmentGalleryRequested -= MessagesPane_AttachmentGalleryRequested;
@@ -569,6 +580,7 @@ public sealed partial class MainWindow : Window
 
         BottomVoiceStrip.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
         SidebarToggleButton.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
+        MoreGoLiveMenuItem.IsEnabled = connected && _session.VoiceState == VoiceConnectionState.Connected;
         MoreAudioMixerMenuItem.IsEnabled = true;
         MorePreferencesMenuItem.IsEnabled = true;
         MoreStatsMenuItem.IsEnabled = connected;
@@ -598,8 +610,10 @@ public sealed partial class MainWindow : Window
                 _session.SelectedChannelId,
                 _session.SwitchingChannelId,
                 _session.SwitchPhase,
-                GetAnimationsEnabled());
+                GetAnimationsEnabled(),
+                BuildLiveStreamCountsMap());
 
+            LiveStageView.RefreshFromSession(_session.ActiveChannelId ?? _session.SelectedChannelId);
             UpdateMessagesPane();
             UpdateBottomVoiceStrip();
             UpdateFloatingPttState();
@@ -618,6 +632,19 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (_isLiveStageFullscreen)
+        {
+            ChannelTreePane.Visibility = Visibility.Collapsed;
+            SplitDivider.Visibility = Visibility.Collapsed;
+            DetailPaneGrid.Visibility = Visibility.Visible;
+            MessagesPane.Visibility = Visibility.Collapsed;
+            SidebarColumn.MinWidth = 0;
+            SidebarColumn.Width = new GridLength(0, GridUnitType.Pixel);
+            DividerColumn.Width = new GridLength(0, GridUnitType.Pixel);
+            MessagesColumn.Width = new GridLength(1, GridUnitType.Star);
+            return;
+        }
+
         if (_isCompactLayout)
         {
             SplitDivider.Visibility = Visibility.Collapsed;
@@ -626,6 +653,7 @@ public sealed partial class MainWindow : Window
             if (_compactShowingMessages)
             {
                 ChannelTreePane.Visibility = Visibility.Collapsed;
+                DetailPaneGrid.Visibility = Visibility.Visible;
                 MessagesPane.Visibility = Visibility.Visible;
                 SidebarColumn.MinWidth = 0;
                 SidebarColumn.Width = new GridLength(0, GridUnitType.Pixel);
@@ -636,6 +664,7 @@ public sealed partial class MainWindow : Window
             else
             {
                 ChannelTreePane.Visibility = Visibility.Visible;
+                DetailPaneGrid.Visibility = Visibility.Collapsed;
                 MessagesPane.Visibility = Visibility.Collapsed;
                 SidebarColumn.MinWidth = MinSidebarWidth;
                 SidebarColumn.Width = new GridLength(1, GridUnitType.Star);
@@ -650,6 +679,7 @@ public sealed partial class MainWindow : Window
         bool collapsed = _session.IsSidebarCollapsed;
         ChannelTreePane.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
         SplitDivider.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
+        DetailPaneGrid.Visibility = Visibility.Visible;
         MessagesPane.Visibility = Visibility.Visible;
         SidebarColumn.MinWidth = collapsed ? 0 : MinSidebarWidth;
         SidebarColumn.Width = new GridLength(collapsed ? 0 : 300, GridUnitType.Pixel);
@@ -1340,6 +1370,117 @@ public sealed partial class MainWindow : Window
                 UpdateFloatingPttState();
             }
         }
+    }
+
+    private async void GoLiveButton_Click(object sender, RoutedEventArgs e) =>
+        await OpenGoLiveDialogAsync();
+
+    private async void ChannelTreePane_GoLiveRequested(object? sender, Channel channel) =>
+        await OpenGoLiveDialogAsync();
+
+    private async void ChannelTreePane_WatchLiveRequested(object? sender, Channel channel)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _session.SelectedChannelId = channel.Id;
+        if (_isCompactLayout)
+        {
+            _compactShowingMessages = true;
+            ApplyWorkspaceSplitLayout();
+        }
+
+        try
+        {
+            ChannelLiveResponse live = await _session.RefreshChannelLiveStreamsAsync(channel.Id);
+            if (live.Streams.FirstOrDefault(s => s.HasVideo && s.IsActive) is { } first)
+            {
+                await _session.WatchStreamAsync(first.EffectiveKey);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Watch live failed", ex.Message);
+            }
+        }
+
+        LiveStageView.RefreshFromSession(channel.Id);
+    }
+
+    private void LiveStageView_FullscreenToggleRequested(object? sender, bool enterFullscreen)
+    {
+        _isLiveStageFullscreen = enterFullscreen;
+        LiveStageView.SetFullscreenState(enterFullscreen);
+        try
+        {
+            AppWindow.SetPresenter(enterFullscreen
+                ? AppWindowPresenterKind.FullScreen
+                : AppWindowPresenterKind.Default);
+        }
+        catch
+        {
+            // Fall back to in-window expanded stage on hosts where fullscreen presenter fails.
+        }
+
+        ApplyWorkspaceSplitLayout();
+    }
+
+    private async Task OpenGoLiveDialogAsync()
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        if (_session.VoiceState != VoiceConnectionState.Connected || _session.ActiveChannel is null)
+        {
+            ToastBanner.Show(ToastKind.Info, "Join a channel first", "Join a voice channel before going live.");
+            return;
+        }
+
+        try
+        {
+            _ = await _session.RefreshChannelLiveStreamsAsync(_session.ActiveChannel.Id);
+        }
+        catch
+        {
+            // Keep dialog usable with cached state if /live refresh fails transiently.
+        }
+
+        try
+        {
+            var dialog = new GoLiveDialog(_session);
+            await ShowDialogSafeAsync(dialog);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Go Live dialog error", ex.Message);
+            }
+        }
+        finally
+        {
+            _session.CloseGoLiveDialog();
+        }
+    }
+
+    private Dictionary<string, int> BuildLiveStreamCountsMap()
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach ((string channelId, IReadOnlyList<LiveStream> streams) in _session.LiveStreamsByChannel)
+        {
+            if (streams.Count > 0)
+            {
+                counts[channelId] = streams.Count;
+            }
+        }
+
+        return counts;
     }
 
     private void MixerButton_Click(object sender, RoutedEventArgs e) =>

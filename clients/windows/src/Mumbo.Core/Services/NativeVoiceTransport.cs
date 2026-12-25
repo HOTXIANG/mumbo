@@ -40,7 +40,21 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private readonly Func<nint, ulong, string, int> _switchConnectNative;
     private readonly Func<nint, ulong, int> _switchCancelNative;
     private readonly Func<nint, string?> _switchStatusJsonNative;
+    private readonly Func<nint, string?> _liveTracksJsonNative;
+    private readonly Func<nint, string, bool, int> _setVideoTrackSubscribedNative;
+    private readonly PollVideoFrameRgbaDelegate _pollVideoFrameRgbaNative;
+    private readonly Func<nint, string?, float, int> _setScreenAudioVolumeNative;
+    private readonly Func<nint, bool, string?, int> _setScreenShareEnabledNative;
     private readonly Func<string?>? _stateJsonProvider;
+
+    internal delegate int PollVideoFrameRgbaDelegate(
+        nint handle,
+        string trackSid,
+        Span<byte> destination,
+        out uint width,
+        out uint height,
+        out uint stride,
+        out long timestampUs);
     private readonly Func<JoinTokenResponse, int>? _connectHandler;
     private readonly Func<int>? _disconnectHandler;
     private readonly Func<bool, int>? _setMutedHandler;
@@ -56,6 +70,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private nint _handle;
     private bool _disposed;
     private bool _warmSwitchSupported;
+    private bool _liveStageSupported;
     private ulong _activeSwitchGeneration;
     private ulong _localNextSwitchGeneration;
     private string? _activeServerUrl;
@@ -103,7 +118,13 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _switchConnectNative = MumboVoiceNative.SwitchConnect;
         _switchCancelNative = MumboVoiceNative.SwitchCancel;
         _switchStatusJsonNative = MumboVoiceNative.GetSwitchStatusJson;
+        _liveTracksJsonNative = MumboVoiceNative.GetLiveTracksJson;
+        _setVideoTrackSubscribedNative = MumboVoiceNative.SetVideoTrackSubscribed;
+        _pollVideoFrameRgbaNative = MumboVoiceNative.PollVideoFrameRgba;
+        _setScreenAudioVolumeNative = MumboVoiceNative.SetScreenAudioVolume;
+        _setScreenShareEnabledNative = MumboVoiceNative.SetScreenShareEnabled;
         _warmSwitchSupported = true;
+        _liveStageSupported = true;
         _pollInterval = DefaultPollInterval;
     }
 
@@ -124,7 +145,12 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<nint, string, string, string?, ulong>? switchBeginNative = null,
         Func<nint, ulong, string, int>? switchConnectNative = null,
         Func<nint, ulong, int>? switchCancelNative = null,
-        Func<nint, string?>? switchStatusJsonNative = null)
+        Func<nint, string?>? switchStatusJsonNative = null,
+        Func<nint, string?>? liveTracksJsonNative = null,
+        Func<nint, string, bool, int>? setVideoTrackSubscribedNative = null,
+        PollVideoFrameRgbaDelegate? pollVideoFrameRgbaNative = null,
+        Func<nint, string?, float, int>? setScreenAudioVolumeNative = null,
+        Func<nint, bool, string?, int>? setScreenShareEnabledNative = null)
     {
         _handle = handle;
         _connectNative = connectNative ?? throw new ArgumentNullException(nameof(connectNative));
@@ -143,6 +169,20 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _switchConnectNative = switchConnectNative ?? ((_, _, _) => -1);
         _switchCancelNative = switchCancelNative ?? ((_, _) => 0);
         _switchStatusJsonNative = switchStatusJsonNative ?? (_ => null);
+        _liveStageSupported = liveTracksJsonNative is not null
+            || setVideoTrackSubscribedNative is not null
+            || pollVideoFrameRgbaNative is not null
+            || setScreenAudioVolumeNative is not null
+            || setScreenShareEnabledNative is not null;
+        _liveTracksJsonNative = liveTracksJsonNative ?? (_ => null);
+        _setVideoTrackSubscribedNative = setVideoTrackSubscribedNative ?? ((_, _, _) => MumboVoiceNative.StatusOk);
+        _pollVideoFrameRgbaNative = pollVideoFrameRgbaNative ?? ((nint _, string _, Span<byte> _, out uint w, out uint h, out uint s, out long ts) =>
+        {
+            w = 0; h = 0; s = 0; ts = 0;
+            return MumboVoiceNative.StatusNoFrame;
+        });
+        _setScreenAudioVolumeNative = setScreenAudioVolumeNative ?? ((_, _, _) => MumboVoiceNative.StatusOk);
+        _setScreenShareEnabledNative = setScreenShareEnabledNative ?? ((_, _, _) => MumboVoiceNative.StatusOk);
         _stateJsonProvider = stateJsonProvider ?? (() => null);
         _pollInterval = DefaultPollInterval;
     }
@@ -165,6 +205,15 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _switchConnectNative = (_, _, _) => -1;
         _switchCancelNative = (_, _) => 0;
         _switchStatusJsonNative = _ => null;
+        _liveTracksJsonNative = _ => null;
+        _setVideoTrackSubscribedNative = (_, _, _) => MumboVoiceNative.StatusOk;
+        _pollVideoFrameRgbaNative = (nint _, string _, Span<byte> _, out uint w, out uint h, out uint s, out long ts) =>
+        {
+            w = 0; h = 0; s = 0; ts = 0;
+            return MumboVoiceNative.StatusNoFrame;
+        };
+        _setScreenAudioVolumeNative = (_, _, _) => MumboVoiceNative.StatusOk;
+        _setScreenShareEnabledNative = (_, _, _) => MumboVoiceNative.StatusOk;
         _pollInterval = DefaultPollInterval;
         _fallback.StateChanged += OnFallbackStateChanged;
         _fallback.SwitchStatusChanged += OnFallbackSwitchStatusChanged;
@@ -202,6 +251,15 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _switchConnectNative = (_, _, _) => -1;
         _switchCancelNative = (_, _) => 0;
         _switchStatusJsonNative = _ => null;
+        _liveTracksJsonNative = _ => null;
+        _setVideoTrackSubscribedNative = (_, _, _) => MumboVoiceNative.StatusOk;
+        _pollVideoFrameRgbaNative = (nint _, string _, Span<byte> _, out uint w, out uint h, out uint s, out long ts) =>
+        {
+            w = 0; h = 0; s = 0; ts = 0;
+            return MumboVoiceNative.StatusNoFrame;
+        };
+        _setScreenAudioVolumeNative = (_, _, _) => MumboVoiceNative.StatusOk;
+        _setScreenShareEnabledNative = (_, _, _) => MumboVoiceNative.StatusOk;
         _stateJsonProvider = stateJsonProvider ?? throw new ArgumentNullException(nameof(stateJsonProvider));
         TimeSpan resolvedInterval = pollInterval ?? DefaultPollInterval;
         if (resolvedInterval <= TimeSpan.Zero)
@@ -2628,6 +2686,223 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             },
         };
         return JsonSerializer.Serialize(payload);
+    }
+
+    public LiveTracksSnapshot? GetLiveTracksSnapshot()
+    {
+        if (_fallback is not null)
+        {
+            return _fallback.GetLiveTracksSnapshot();
+        }
+
+        lock (_sync)
+        {
+            if (_disposed || !_liveStageSupported || _handle == nint.Zero)
+            {
+                return LiveTracksSnapshot.Empty;
+            }
+
+            try
+            {
+                string? json = _liveTracksJsonNative(_handle);
+                return LiveTracksSnapshot.TryParseJson(json, out LiveTracksSnapshot? parsed) && parsed is not null
+                    ? parsed
+                    : LiveTracksSnapshot.Empty;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                _liveStageSupported = false;
+                return LiveTracksSnapshot.Empty;
+            }
+            catch (DllNotFoundException)
+            {
+                _liveStageSupported = false;
+                return LiveTracksSnapshot.Empty;
+            }
+        }
+    }
+
+    public async Task<int> SetVideoTrackSubscribedAsync(
+        string trackSid,
+        bool subscribed,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_fallback is not null)
+        {
+            return await _fallback.SetVideoTrackSubscribedAsync(trackSid, subscribed, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (string.IsNullOrWhiteSpace(trackSid))
+        {
+            return MumboVoiceNative.ErrInvalidArg;
+        }
+
+        return await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                if (_disposed || !_liveStageSupported || _handle == nint.Zero)
+                {
+                    return MumboVoiceNative.ErrTransport;
+                }
+
+                try
+                {
+                    return _setVideoTrackSubscribedNative(_handle, trackSid.Trim(), subscribed);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    _liveStageSupported = false;
+                    return MumboVoiceNative.ErrTransport;
+                }
+                catch (DllNotFoundException)
+                {
+                    _liveStageSupported = false;
+                    return MumboVoiceNative.ErrTransport;
+                }
+            }
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public VideoFramePollStatus TryPollVideoFrameRgba(
+        string trackSid,
+        Span<byte> destination,
+        out VideoFrameMetadata metadata)
+    {
+        metadata = default;
+        if (_fallback is not null)
+        {
+            return _fallback.TryPollVideoFrameRgba(trackSid, destination, out metadata);
+        }
+
+        if (string.IsNullOrWhiteSpace(trackSid))
+        {
+            return VideoFramePollStatus.Error;
+        }
+
+        lock (_sync)
+        {
+            if (_disposed || !_liveStageSupported || _handle == nint.Zero)
+            {
+                return VideoFramePollStatus.NoFrame;
+            }
+
+            try
+            {
+                int status = _pollVideoFrameRgbaNative(
+                    _handle,
+                    trackSid.Trim(),
+                    destination,
+                    out uint width,
+                    out uint height,
+                    out uint stride,
+                    out long timestampUs);
+                metadata = new VideoFrameMetadata(width, height, stride, timestampUs);
+                return status switch
+                {
+                    MumboVoiceNative.StatusOk => VideoFramePollStatus.Ok,
+                    MumboVoiceNative.StatusNoFrame => VideoFramePollStatus.NoFrame,
+                    MumboVoiceNative.ErrBufferTooSmall => VideoFramePollStatus.BufferTooSmall,
+                    _ => VideoFramePollStatus.Error,
+                };
+            }
+            catch (EntryPointNotFoundException)
+            {
+                _liveStageSupported = false;
+                return VideoFramePollStatus.NoFrame;
+            }
+            catch (DllNotFoundException)
+            {
+                _liveStageSupported = false;
+                return VideoFramePollStatus.NoFrame;
+            }
+        }
+    }
+
+    public async Task<int> SetScreenAudioVolumeAsync(
+        string? trackSid,
+        float volume,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_fallback is not null)
+        {
+            return await _fallback.SetScreenAudioVolumeAsync(trackSid, volume, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        float clamped = LiveStageConstants.ClampScreenAudioVolume(volume);
+        string? normalizedSid = string.IsNullOrWhiteSpace(trackSid) ? null : trackSid.Trim();
+        return await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                if (_disposed || !_liveStageSupported || _handle == nint.Zero)
+                {
+                    return MumboVoiceNative.ErrTransport;
+                }
+
+                try
+                {
+                    return _setScreenAudioVolumeNative(_handle, normalizedSid, clamped);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    _liveStageSupported = false;
+                    return MumboVoiceNative.ErrTransport;
+                }
+                catch (DllNotFoundException)
+                {
+                    _liveStageSupported = false;
+                    return MumboVoiceNative.ErrTransport;
+                }
+            }
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<int> SetScreenShareEnabledAsync(
+        bool enabled,
+        ScreenSharePresetOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_fallback is not null)
+        {
+            return await _fallback.SetScreenShareEnabledAsync(enabled, options, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        string? presetJson = options is null ? null : JsonSerializer.Serialize(options);
+        return await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                if (_disposed || !_liveStageSupported || _handle == nint.Zero)
+                {
+                    return MumboVoiceNative.ErrTransport;
+                }
+
+                try
+                {
+                    return _setScreenShareEnabledNative(_handle, enabled, presetJson);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    _liveStageSupported = false;
+                    return MumboVoiceNative.ErrTransport;
+                }
+                catch (DllNotFoundException)
+                {
+                    _liveStageSupported = false;
+                    return MumboVoiceNative.ErrTransport;
+                }
+            }
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);

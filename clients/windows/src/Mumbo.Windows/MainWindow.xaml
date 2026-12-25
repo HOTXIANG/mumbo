@@ -168,6 +168,15 @@
                             <FontIcon Glyph="&#xE712;" FontSize="14" />
                             <Button.Flyout>
                                 <MenuFlyout Placement="BottomEdgeAlignedRight">
+                                    <MenuFlyoutItem x:Name="MoreGoLiveMenuItem"
+                                                    Text="Go Live…"
+                                                    IsEnabled="False"
+                                                    Click="GoLiveButton_Click">
+                                        <MenuFlyoutItem.Icon>
+                                            <FontIcon Glyph="&#xE93E;" Foreground="{ThemeResource NeoLiveRedBrush}" />
+                                        </MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
+                                    <MenuFlyoutSeparator />
                                     <MenuFlyoutItem x:Name="MoreAudioMixerMenuItem"
                                                     Text="Audio Mixer"
                                                     Click="MixerButton_Click">
@@ -411,8 +420,19 @@
                             Width="1"
                             Background="{ThemeResource NeoSubtleBorderBrush}" />
 
-                    <views:MessagesPane x:Name="MessagesPane"
-                                        Grid.Column="2" />
+                    <Grid x:Name="DetailPaneGrid"
+                          Grid.Column="2">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+
+                        <views:LiveStageView x:Name="LiveStageView"
+                                             Grid.Row="0" />
+
+                        <views:MessagesPane x:Name="MessagesPane"
+                                            Grid.Row="1" />
+                    </Grid>
                 </Grid>
             </Grid>
 

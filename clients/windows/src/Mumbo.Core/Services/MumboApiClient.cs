@@ -546,6 +546,120 @@ public sealed class MumboApiClient
             .ConfigureAwait(false);
     }
 
+    /// <summary>Lists sanitized live streams for a channel via <c>GET /api/v1/channels/{id}/live</c>.</summary>
+    public async Task<ChannelLiveResponse> GetChannelLiveStreamsAsync(
+        string channelId,
+        string? bearerToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        string encodedId = Uri.EscapeDataString(channelId.Trim());
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}/live");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        string? rawToken = null;
+        if (!string.IsNullOrWhiteSpace(bearerToken))
+        {
+            rawToken = ExtractBearerToken(bearerToken);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<ChannelLiveResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Creates a self-service WHIP live stream ingress endpoint via <c>POST /api/v1/channels/{id}/live/whip</c>.
+    /// Requires a Bearer join JWT matching the channel room. The returned <c>stream_key</c> is a one-time secret
+    /// and is never logged or echoed in errors.
+    /// </summary>
+    public async Task<CreateWhipIngressResponse> CreateWhipIngressAsync(
+        string channelId,
+        string bearerToken,
+        CreateWhipIngressRequest? request = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        CreateWhipIngressRequest payload = request ?? new CreateWhipIngressRequest();
+        if (!LiveStageConstants.IsValidWhipTitle(payload.Title))
+        {
+            throw new ArgumentException(
+                $"WHIP stream title must not exceed {LiveStageConstants.MaxWhipTitleRunes} characters.",
+                nameof(request));
+        }
+
+        if (payload.Preset is not null && !LiveStageConstants.IsValidWhipPreset(payload.Preset))
+        {
+            throw new MumboApiException(
+                HttpStatusCode.BadRequest,
+                "invalid_live_preset",
+                "Preset must be one of bypass, 720p30, or 1080p60.");
+        }
+
+        string encodedId = Uri.EscapeDataString(channelId.Trim());
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}/live/whip");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(payload, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<CreateWhipIngressResponse>(
+            response, cancellationToken, rawToken, payload.Password)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes a channel-scoped WHIP ingress endpoint via <c>DELETE /api/v1/channels/{id}/live/whip/{ingressID}</c>.</summary>
+    public async Task<DeleteWhipIngressResponse> DeleteWhipIngressAsync(
+        string channelId,
+        string bearerToken,
+        string ingressId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        if (string.IsNullOrWhiteSpace(ingressId))
+        {
+            throw new ArgumentException("Ingress ID must not be empty.", nameof(ingressId));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedChannelId = Uri.EscapeDataString(channelId.Trim());
+        string encodedIngressId = Uri.EscapeDataString(ingressId.Trim());
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedChannelId}/live/whip/{encodedIngressId}");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Delete, targetUri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<DeleteWhipIngressResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
     private void EnsureSameOrigin(Uri targetUri)
     {
         if (Uri.Compare(
@@ -649,14 +763,20 @@ public sealed class MumboApiClient
         return output.ToArray();
     }
 
-    private static string RedactToken(string text, string? secretToken)
+    private static string RedactToken(string text, string? secretToken, string? extraSecret = null)
     {
-        if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(secretToken))
+        string result = text;
+        if (!string.IsNullOrEmpty(result) && !string.IsNullOrEmpty(secretToken))
         {
-            return text;
+            result = result.Replace(secretToken, "[REDACTED]", StringComparison.Ordinal);
         }
 
-        return text.Replace(secretToken, "[REDACTED]", StringComparison.Ordinal);
+        if (!string.IsNullOrEmpty(result) && !string.IsNullOrEmpty(extraSecret))
+        {
+            result = result.Replace(extraSecret, "[REDACTED]", StringComparison.Ordinal);
+        }
+
+        return result;
     }
 
     private Uri BuildUri(string relativePath) => new(_baseUri, relativePath);
@@ -670,11 +790,12 @@ public sealed class MumboApiClient
     private static async Task<T> ReadJsonOrThrowAsync<T>(
         HttpResponseMessage response,
         CancellationToken cancellationToken,
-        string? redactedToken = null)
+        string? redactedToken = null,
+        string? extraSecret = null)
     {
         if (!response.IsSuccessStatusCode)
         {
-            throw await BuildApiExceptionAsync(response, cancellationToken, redactedToken).ConfigureAwait(false);
+            throw await BuildApiExceptionAsync(response, cancellationToken, redactedToken, extraSecret).ConfigureAwait(false);
         }
 
         T? value = await response.Content.ReadFromJsonAsync<T>(JsonOptions, cancellationToken)
@@ -686,7 +807,8 @@ public sealed class MumboApiClient
     private static async Task<MumboApiException> BuildApiExceptionAsync(
         HttpResponseMessage response,
         CancellationToken cancellationToken,
-        string? redactedToken = null)
+        string? redactedToken = null,
+        string? extraSecret = null)
     {
         string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -697,7 +819,7 @@ public sealed class MumboApiClient
                 return new MumboApiException(
                     response.StatusCode,
                     envelope.Error.Code,
-                    RedactToken(envelope.Error.Message, redactedToken));
+                    RedactToken(envelope.Error.Message, redactedToken, extraSecret));
             }
         }
         catch (JsonException)
@@ -706,6 +828,6 @@ public sealed class MumboApiClient
         }
 
         string fallback = string.IsNullOrWhiteSpace(body) ? response.ReasonPhrase ?? "Request failed" : body;
-        return new MumboApiException(response.StatusCode, "http_error", RedactToken(fallback, redactedToken));
+        return new MumboApiException(response.StatusCode, "http_error", RedactToken(fallback, redactedToken, extraSecret));
     }
 }
