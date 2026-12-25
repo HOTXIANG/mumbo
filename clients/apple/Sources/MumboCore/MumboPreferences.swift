@@ -441,6 +441,7 @@ public final class MumboPreferencesStore: ObservableObject {
         static let sidetoneVolumePercent = "mumbo.prefs.sidetoneVolumePercent"
         static let hasCompletedVADOnboarding = "mumbo.prefs.hasCompletedVADOnboarding"
         static let voiceProcessingEnabled = "mumbo.prefs.voiceProcessingEnabled"
+        static let autoGainControlEnabled = "mumbo.prefs.autoGainControlEnabled"
         static let audioBitrateBps = "mumbo.prefs.audioBitrateBps"
         static let hiResAudioEnabled = "mumbo.prefs.hiResAudioEnabled"
         static let pluginHostBufferFrames = "mumbo.prefs.pluginHostBufferFrames"
@@ -627,6 +628,12 @@ public final class MumboPreferencesStore: ObservableObject {
 
     @Published public var voiceProcessingEnabled: Bool {
         didSet { userDefaults.set(voiceProcessingEnabled, forKey: Keys.voiceProcessingEnabled) }
+    }
+
+    /// Enables Mumbo's post-VAD automatic gain control (default `true` for voice;
+    /// automatically bypassed in Music Hi-Fi / Hi-Res Audio mode). WebRTC pre-VAD capture AGC is always off.
+    @Published public var autoGainControlEnabled: Bool {
+        didSet { userDefaults.set(autoGainControlEnabled, forKey: Keys.autoGainControlEnabled) }
     }
 
     /// Persisted target Opus bitrate in bps (`12_000...510_000`, default `128_000`).
@@ -888,6 +895,7 @@ public final class MumboPreferencesStore: ObservableObject {
         self.hasCompletedVADOnboarding = userDefaults.object(forKey: Keys.hasCompletedVADOnboarding) as? Bool ?? false
 
         self.voiceProcessingEnabled = userDefaults.object(forKey: Keys.voiceProcessingEnabled) as? Bool ?? true
+        self.autoGainControlEnabled = userDefaults.object(forKey: Keys.autoGainControlEnabled) as? Bool ?? true
         let savedBitrate = userDefaults.object(forKey: Keys.audioBitrateBps) as? Int
             ?? Self.defaultAudioBitrateBps
         self.audioBitrateBps = AudioProfilePreset.clampBitrateBps(savedBitrate)

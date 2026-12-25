@@ -70,6 +70,10 @@ let package = Package(
         .testTarget(
             name: "MumboUITests",
             dependencies: ["MumboUI"]
+        ),
+        .testTarget(
+            name: "MumboLiveKitTests",
+            dependencies: ["MumboCore", "MumboLiveKit"]
         )
     ]
 )

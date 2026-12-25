@@ -2,23 +2,44 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  AUDIO_PREFS_STORAGE_KEY,
+  DEFAULT_AUDIO_PREFERENCES,
+  DEFAULT_VAD_LOWER_THRESHOLD,
+  DEFAULT_VAD_UPPER_THRESHOLD,
+  INITIAL_WEB_APP_STATE,
   SPLIT_ACTIVATE_WIDTH_PX,
   SPLIT_DEACTIVATE_WIDTH_PX,
+  SYSTEM_DEFAULT_DEVICE_ID,
+  VAD_THRESHOLD_SCALE_VERSION,
+  amplitudeToNormalizedDbfs,
   applyPublicEvent,
+  audioDevicePickerSelection,
   buildFilteredChannelTree,
   buildParticipantMapByChannel,
+  canSendComposerDraft,
   classifyLatencyTone,
+  collectChannelGalleryAttachmentIds,
   computeSplitViewEnabled,
+  dbfsToNormalized,
+  displayMeterLevelDbfs,
   formatAudioProfileBadge,
   formatQoSRows,
+  formattedDbfs,
   getInitials,
+  getUploadedAttachmentIds,
   groupChatMessages,
+  hasInFlightPendingAttachments,
   isChannelFull,
+  loadAudioPreferences,
+  normalizedToDbfs,
+  resolveSelectedDeviceId,
   sanitizeIdentity,
+  saveAudioPreferences,
   snapVolumeGain,
+  systemDefaultDeviceLabel,
   tokenizeSafeMessageLinks,
 } from "../src/app/state.ts";
-import type { ChatMessageEntry } from "../src/app/state.ts";
+import type { AudioDeviceOption, ChatMessageEntry, PendingAttachmentState, StorageLike } from "../src/app/state.ts";
 import type { Channel, PresenceParticipant } from "../src/index.ts";
 
 const SAMPLE_CHANNELS: Channel[] = [
@@ -278,4 +299,172 @@ test("tokenizeSafeMessageLinks, QoS formatting, badges, and identity helpers", (
   assert.equal(getInitials("Alice Wonder"), "AW");
   assert.equal(getInitials("Bob"), "BO");
   assert.equal(getInitials(""), "?");
+});
+
+test("logarithmic dBFS conversions, default thresholds, and legacy linear threshold migration", () => {
+  assert.equal(dbfsToNormalized(0), 1.0);
+  assert.equal(dbfsToNormalized(-60), 0.0);
+  assert.equal(dbfsToNormalized(-45), 0.25);
+  assert.equal(dbfsToNormalized(-30), 0.5);
+  assert.equal(dbfsToNormalized(Number.NaN), 0.0);
+
+  assert.equal(normalizedToDbfs(1.0), 0);
+  assert.equal(normalizedToDbfs(0.5), -30);
+  assert.equal(normalizedToDbfs(0.25), -45);
+  assert.equal(normalizedToDbfs(0.0), -60);
+  assert.equal(normalizedToDbfs(Number.POSITIVE_INFINITY), -60);
+
+  assert.equal(amplitudeToNormalizedDbfs(1.0), 1.0);
+  assert.equal(amplitudeToNormalizedDbfs(0.0), 0.0);
+  assert.equal(amplitudeToNormalizedDbfs(-0.5), 0.0);
+  assert.equal(amplitudeToNormalizedDbfs(Number.NaN), 0.0);
+  assert.ok(Math.abs(amplitudeToNormalizedDbfs(0.1) - (40 / 60)) < 1e-6);
+  assert.equal(displayMeterLevelDbfs(0, 0), 0);
+  assert.equal(displayMeterLevelDbfs(0.5, 1.0), 1.0);
+
+  assert.equal(formattedDbfs(1.0), "0 dBFS");
+  assert.equal(formattedDbfs(0.5), "-30 dBFS");
+  assert.equal(formattedDbfs(0.25), "-45 dBFS");
+  assert.equal(formattedDbfs(0.0), "-60 dBFS");
+  assert.equal(formattedDbfs(0.0, { showInfinityAtFloor: true }), "-∞ dBFS");
+
+  assert.equal(DEFAULT_AUDIO_PREFERENCES.vadLowerThreshold, DEFAULT_VAD_LOWER_THRESHOLD);
+  assert.equal(DEFAULT_AUDIO_PREFERENCES.vadUpperThreshold, DEFAULT_VAD_UPPER_THRESHOLD);
+  assert.equal(DEFAULT_AUDIO_PREFERENCES.vadLowerThreshold, 0.25);
+  assert.equal(DEFAULT_AUDIO_PREFERENCES.vadUpperThreshold, 0.5);
+  assert.equal(DEFAULT_AUDIO_PREFERENCES.audioBitrateBps, 128_000);
+  assert.equal(DEFAULT_AUDIO_PREFERENCES.hiResAudioEnabled, false);
+  assert.equal(DEFAULT_AUDIO_PREFERENCES.autoGainControlEnabled, true);
+
+  // Legacy unversioned linear thresholds migrate cleanly to log-dBFS defaults.
+  const store = new Map<string, string>();
+  const storage: StorageLike = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => {
+      store.set(k, v);
+    },
+  };
+  storage.setItem(
+    AUDIO_PREFS_STORAGE_KEY,
+    JSON.stringify({
+      vadLowerThreshold: 0.08,
+      vadUpperThreshold: 0.25,
+      audioBitrateBps: 192_000,
+    }),
+  );
+  const migrated = loadAudioPreferences(storage);
+  assert.equal(migrated.vadThresholdScaleVersion, VAD_THRESHOLD_SCALE_VERSION);
+  assert.equal(migrated.vadLowerThreshold, 0.25);
+  assert.equal(migrated.vadUpperThreshold, 0.5);
+  assert.equal(migrated.audioBitrateBps, 192_000);
+
+  // Subsequent versioned loads preserve custom log-dBFS thresholds.
+  saveAudioPreferences(
+    { ...migrated, vadLowerThreshold: 0.3, vadUpperThreshold: 0.6, hiResAudioEnabled: true },
+    storage,
+  );
+  const reloaded = loadAudioPreferences(storage);
+  assert.equal(reloaded.vadLowerThreshold, 0.3);
+  assert.equal(reloaded.vadUpperThreshold, 0.6);
+  assert.equal(reloaded.hiResAudioEnabled, true);
+});
+
+test("System Default device picker helpers never return blank and fall back cleanly", () => {
+  const devices: AudioDeviceOption[] = [
+    { deviceId: "mic-a", label: "Built-in Mic", kind: "audioinput", isDefault: true },
+    { deviceId: "mic-b", label: "USB Mic", kind: "audioinput" },
+  ];
+
+  assert.equal(systemDefaultDeviceLabel([]), "System Default");
+  assert.equal(systemDefaultDeviceLabel(devices), "System Default (Built-in Mic)");
+  assert.equal(
+    systemDefaultDeviceLabel([
+      { deviceId: "default", label: "Default", kind: "audioinput", isDefault: true },
+    ]),
+    "System Default",
+  );
+
+  assert.equal(audioDevicePickerSelection(null, devices), SYSTEM_DEFAULT_DEVICE_ID);
+  assert.equal(audioDevicePickerSelection("", devices), SYSTEM_DEFAULT_DEVICE_ID);
+  assert.equal(audioDevicePickerSelection("mic-b", devices), "mic-b");
+  assert.equal(audioDevicePickerSelection("unplugged-mic", devices), SYSTEM_DEFAULT_DEVICE_ID);
+  assert.equal(audioDevicePickerSelection("mic-b", []), SYSTEM_DEFAULT_DEVICE_ID);
+
+  assert.equal(resolveSelectedDeviceId(SYSTEM_DEFAULT_DEVICE_ID, devices), null);
+  assert.equal(resolveSelectedDeviceId("mic-b", devices), "mic-b");
+  assert.equal(resolveSelectedDeviceId("unplugged-mic", devices), null);
+});
+
+test("chat state supports attachmentIds, pendingAttachmentsByChannel, and composer gating", () => {
+  assert.deepEqual(INITIAL_WEB_APP_STATE.attachmentsById, {});
+  assert.deepEqual(INITIAL_WEB_APP_STATE.pendingAttachmentsByChannel, {});
+
+  const attA = "att_0123456789abcdef0123456789abcdef";
+  const attB = "att_fedcba9876543210fedcba9876543210";
+
+  const uploaded: PendingAttachmentState = {
+    localId: "p-1",
+    channelId: "lobby",
+    filename: "shot.jpg",
+    mimeType: "image/jpeg",
+    previewUrl: "blob:p1",
+    status: "uploaded",
+    progress: 1,
+    attachment: {
+      id: attA,
+      mime_type: "image/jpeg",
+      width: 1200,
+      height: 800,
+      size_bytes: 51200,
+      url: `/api/v1/attachments/${attA}`,
+      thumb_url: `/api/v1/attachments/${attA}?variant=thumb`,
+      created_at: "2026-12-25T00:00:00Z",
+    },
+  };
+  const uploading: PendingAttachmentState = {
+    localId: "p-2",
+    channelId: "lobby",
+    filename: "next.png",
+    mimeType: "image/png",
+    previewUrl: "blob:p2",
+    status: "uploading",
+    progress: 0.5,
+  };
+
+  assert.deepEqual(getUploadedAttachmentIds([uploaded, uploading]), [attA]);
+  assert.equal(hasInFlightPendingAttachments([uploaded]), false);
+  assert.equal(hasInFlightPendingAttachments([uploaded, uploading]), true);
+  // Image-only send allowed once uploaded, blocked while in flight.
+  assert.equal(canSendComposerDraft("", [uploaded]), true);
+  assert.equal(canSendComposerDraft("hello", [uploaded, uploading]), false);
+  assert.equal(canSendComposerDraft("   ", []), false);
+
+  const entries: ChatMessageEntry[] = [
+    {
+      id: "m1",
+      channelId: "lobby",
+      kind: "chat",
+      senderId: "alice",
+      senderName: "Alice",
+      body: "",
+      attachmentIds: [attA],
+      sentAtIso: "2026-12-25T10:00:00Z",
+      status: "sent",
+    },
+    {
+      id: "m2",
+      channelId: "lobby",
+      kind: "chat",
+      senderId: "alice",
+      senderName: "Alice",
+      body: "follow-up",
+      attachmentIds: [attA, attB, "bad-id"],
+      sentAtIso: "2026-12-25T10:00:10Z",
+      status: "sent",
+    },
+  ];
+  const groups = groupChatMessages(entries, "alice");
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0].items[0].entry.attachmentIds, [attA]);
+  assert.deepEqual(collectChannelGalleryAttachmentIds(entries), [attA, attB]);
 });

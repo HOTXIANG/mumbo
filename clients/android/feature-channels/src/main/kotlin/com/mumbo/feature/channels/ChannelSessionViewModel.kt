@@ -3,13 +3,20 @@ package com.mumbo.feature.channels
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.mumbo.core.network.AttachmentCache
+import com.mumbo.core.network.AttachmentDownloadResult
+import com.mumbo.core.network.AttachmentUploadLimits
+import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.CreateChannelRequest
+import com.mumbo.core.network.CreateMessageRequest
 import com.mumbo.core.network.CreateTokenRequest
 import com.mumbo.core.network.MumboApiClient
+import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.MumboControlPlaneClient
 import com.mumbo.core.network.PublicEvent
 import com.mumbo.core.network.ServerBookmark
+import com.mumbo.core.network.isValidAttachmentId
 import com.mumbo.core.voice.E2EEConfig
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceTransport
@@ -33,12 +40,34 @@ class ChannelSessionViewModel(
         MumboApiClient(baseUrl = bookmark.baseUrl)
     },
     initialBookmarks: List<ServerBookmark> = listOf(ServerBookmark.LOCAL_DEV_DEFAULT),
+    private val attachmentCache: AttachmentCache = AttachmentCache(),
+    private val imageCompressor: suspend (
+        rawBytes: ByteArray,
+        displayName: String,
+        mimeType: String?,
+    ) -> CompressedImageResult = { rawBytes, displayName, mimeType ->
+        AndroidImageCompressor.compress(
+            rawBytes = rawBytes,
+            filename = displayName,
+            mimeTypeHint = mimeType,
+        )
+    },
 ) : ViewModel() {
+
+    private data class PendingUploadSource(
+        val rawBytes: ByteArray,
+        val displayName: String,
+        val mimeType: String?,
+    )
 
     private val _uiState = MutableStateFlow(ChannelSessionUiState(bookmarks = initialBookmarks))
     val uiState: StateFlow<ChannelSessionUiState> = _uiState.asStateFlow()
 
     private var apiClient: MumboControlPlaneClient? = null
+    // Strictly private in-memory bearer token; never expose in UI state, logs, or cache keys.
+    private var activeJoinToken: String? = null
+    private val pendingUploadSources = mutableMapOf<String, PendingUploadSource>()
+    private val attachmentUploadJobs = mutableMapOf<String, Job>()
     private var sseJob: Job? = null
     private var pollingJob: Job? = null
     private var lastEventId: String? = null
@@ -48,16 +77,20 @@ class ChannelSessionViewModel(
         viewModelScope.launch {
             voiceTransport.state.collect { snapshot ->
                 _uiState.update { current ->
-                    val nextActiveChannelId = when (snapshot.connectionState) {
+                    val disconnectedFromActive = when (snapshot.connectionState) {
                         is VoiceConnectionState.Disconnected,
                         is VoiceConnectionState.Failed,
-                        -> if (current.connectionState is VoiceConnectionState.Connected) {
-                            null
-                        } else {
-                            current.activeChannelId
-                        }
+                        -> current.connectionState is VoiceConnectionState.Connected
 
-                        else -> current.activeChannelId
+                        else -> false
+                    }
+                    if (disconnectedFromActive) {
+                        clearSensitiveAttachmentState()
+                    }
+                    val nextActiveChannelId = if (disconnectedFromActive) {
+                        null
+                    } else {
+                        current.activeChannelId
                     }
                     current.copy(
                         connectionState = snapshot.connectionState,
@@ -179,6 +212,8 @@ class ChannelSessionViewModel(
     fun disconnectFromServer() {
         stopEventSync()
         releasePtt()
+        cancelAllAttachmentUploads()
+        clearSensitiveAttachmentState()
         viewModelScope.launch {
             voiceTransport.disconnect()
             apiClient = null
@@ -193,6 +228,8 @@ class ChannelSessionViewModel(
                     searchQuery = "",
                     mediaQoS = null,
                     chatMessagesByChannel = emptyMap(),
+                    pendingAttachments = emptyList(),
+                    attachmentMetadataById = emptyMap(),
                     activeTab = ChannelTab.CHANNELS,
                     isPttPressed = false,
                     isScreenSharing = false,
@@ -244,6 +281,9 @@ class ChannelSessionViewModel(
         val bookmark = _uiState.value.activeBookmark ?: return
 
         viewModelScope.launch {
+            // Clear prior room's token, uploads, & cached attachments before switching channels.
+            cancelAllAttachmentUploads()
+            clearSensitiveAttachmentState()
             _uiState.update {
                 it.copy(
                     selectedChannelId = channel.id,
@@ -261,6 +301,7 @@ class ChannelSessionViewModel(
                     ),
                 )
                 voiceTransport.connect(joinToken)
+                activeJoinToken = joinToken.token
                 if (_uiState.value.transmitMode == TransmitMode.PTT && !_uiState.value.isPttPressed) {
                     voiceTransport.setMuted(true)
                 }
@@ -279,6 +320,7 @@ class ChannelSessionViewModel(
                 }
                 showFeedback(FeedbackType.Success, "Joined ${channel.name}.")
             }.onFailure { err ->
+                clearSensitiveAttachmentState()
                 _uiState.update {
                     it.copy(
                         isLoading = false,
@@ -296,6 +338,8 @@ class ChannelSessionViewModel(
     fun leaveChannel() {
         val prevChannel = _uiState.value.activeChannel
         releasePtt()
+        cancelAllAttachmentUploads()
+        clearSensitiveAttachmentState()
         viewModelScope.launch {
             voiceTransport.disconnect()
             _uiState.update { current ->
@@ -312,6 +356,7 @@ class ChannelSessionViewModel(
                     activeChannelId = null,
                     isPttPressed = false,
                     mediaQoS = null,
+                    pendingAttachments = emptyList(),
                     chatMessagesByChannel = nextMsgs,
                 )
             }
@@ -431,15 +476,146 @@ class ChannelSessionViewModel(
         _uiState.update { it.copy(activeTab = tab) }
     }
 
+    fun addPendingImage(
+        rawBytes: ByteArray,
+        displayName: String,
+        mimeType: String? = null,
+    ) {
+        if (rawBytes.isEmpty()) {
+            showFeedback(FeedbackType.Error, "Selected image is empty.")
+            return
+        }
+        val currentPending = _uiState.value.pendingAttachments
+        if (currentPending.size >= AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE) {
+            showFeedback(
+                FeedbackType.Error,
+                "Maximum ${AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE} images per message.",
+            )
+            return
+        }
+        val localId = UUID.randomUUID().toString()
+        val safeName = displayName.trim().ifEmpty { "image.jpg" }
+        pendingUploadSources[localId] = PendingUploadSource(
+            rawBytes = rawBytes,
+            displayName = safeName,
+            mimeType = mimeType,
+        )
+        _uiState.update { current ->
+            current.copy(
+                pendingAttachments = current.pendingAttachments + PendingAttachment(
+                    localId = localId,
+                    displayName = safeName,
+                    status = PendingAttachmentStatus.Compressing,
+                ),
+            )
+        }
+        startPendingAttachmentUpload(localId)
+    }
+
+    fun removePendingAttachment(localId: String) {
+        attachmentUploadJobs.remove(localId)?.cancel()
+        pendingUploadSources.remove(localId)
+        _uiState.update { current ->
+            current.copy(
+                pendingAttachments = current.pendingAttachments.filterNot { it.localId == localId },
+            )
+        }
+    }
+
+    fun retryPendingAttachment(localId: String) {
+        val existing = _uiState.value.pendingAttachments.firstOrNull { it.localId == localId } ?: return
+        if (existing.status == PendingAttachmentStatus.Ready ||
+            existing.status == PendingAttachmentStatus.Compressing ||
+            existing.status == PendingAttachmentStatus.Uploading
+        ) {
+            return
+        }
+        if (!pendingUploadSources.containsKey(localId)) {
+            showFeedback(FeedbackType.Error, "Original image data is no longer available to retry.")
+            return
+        }
+        updatePendingAttachment(localId) {
+            it.copy(
+                status = PendingAttachmentStatus.Compressing,
+                errorMessage = null,
+            )
+        }
+        startPendingAttachmentUpload(localId)
+    }
+
+    fun reportAttachmentError(message: String) {
+        showFeedback(FeedbackType.Error, message.ifBlank { "Unable to load selected image." })
+    }
+
+    suspend fun loadAttachmentBytes(
+        attachmentId: String,
+        variant: AttachmentVariant = AttachmentVariant.THUMB,
+    ): ByteArray {
+        require(isValidAttachmentId(attachmentId)) { "Invalid attachment ID" }
+        val cached = attachmentCache.get(attachmentId, variant)
+        val client = apiClient
+        val token = activeJoinToken
+        if (client == null || token.isNullOrBlank()) {
+            return cached?.bytes
+                ?: throw IllegalStateException("Join a voice channel to view image attachments.")
+        }
+        return try {
+            when (
+                val result = client.downloadAttachment(
+                    joinToken = token,
+                    attachmentId = attachmentId,
+                    variant = variant,
+                    ifNoneMatch = cached?.eTag,
+                )
+            ) {
+                is AttachmentDownloadResult.NotModified -> {
+                    cached?.bytes
+                        ?: throw IllegalStateException("Cached attachment missing after 304 response.")
+                }
+
+                is AttachmentDownloadResult.Data -> {
+                    attachmentCache.put(
+                        attachmentId = attachmentId,
+                        variant = variant,
+                        bytes = result.bytes,
+                        mimeType = result.mimeType,
+                        eTag = result.eTag,
+                    )
+                    result.bytes
+                }
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (netErr: MumboApiException.NetworkError) {
+            cached?.bytes ?: throw netErr
+        }
+    }
+
     fun sendChatMessage(rawBody: String) {
         val body = rawBody.trim()
-        if (body.isEmpty()) return
         val state = _uiState.value
+        val hasInFlight = state.pendingAttachments.any {
+            it.status == PendingAttachmentStatus.Compressing ||
+                it.status == PendingAttachmentStatus.Uploading
+        }
+        if (hasInFlight) {
+            showFeedback(FeedbackType.Info, "Wait for image uploads to finish before sending.")
+            return
+        }
+        val readyAttachments = state.pendingAttachments.filter {
+            it.status == PendingAttachmentStatus.Ready && !it.attachmentId.isNullOrBlank()
+        }
+        val attachmentIds = readyAttachments
+            .mapNotNull { it.attachmentId }
+            .take(AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE)
+        if (body.isEmpty() && attachmentIds.isEmpty()) return
+
         val channelId = state.currentChatChannelId ?: return
         val senderId = state.activeBookmark?.identity ?: "local"
         val senderName = state.activeBookmark?.displayName ?: "You"
+        val clientMsgId = UUID.randomUUID().toString()
         val message = ChannelChatMessage(
-            id = UUID.randomUUID().toString(),
+            id = clientMsgId,
             channelId = channelId,
             senderId = senderId,
             senderName = senderName,
@@ -447,12 +623,49 @@ class ChannelSessionViewModel(
             timestampLabel = formatTimestamp(),
             isLocal = true,
             isSystem = false,
+            attachmentIds = attachmentIds,
         )
+        val sentLocalIds = readyAttachments.map { it.localId }.toSet()
+        sentLocalIds.forEach { pendingUploadSources.remove(it) }
         _uiState.update { current ->
             val updated = current.chatMessagesByChannel[channelId].orEmpty() + message
             current.copy(
                 chatMessagesByChannel = current.chatMessagesByChannel + (channelId to updated),
+                pendingAttachments = current.pendingAttachments.filterNot { it.localId in sentLocalIds },
             )
+        }
+
+        val client = apiClient
+        val token = activeJoinToken
+        if (client != null && !token.isNullOrBlank()) {
+            viewModelScope.launch {
+                runCatching {
+                    client.sendChannelMessage(
+                        joinToken = token,
+                        channelId = channelId,
+                        request = CreateMessageRequest(
+                            clientMsgId = clientMsgId,
+                            senderIdentity = senderId,
+                            senderDisplayName = senderName,
+                            body = body,
+                            format = "plain",
+                            attachmentIds = attachmentIds,
+                        ),
+                    )
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (err is UnsupportedOperationException) return@onFailure
+                    if (err is MumboApiException.HttpError &&
+                        (err.statusCode == 404 || err.statusCode == 405)
+                    ) {
+                        return@onFailure
+                    }
+                    showFeedback(
+                        FeedbackType.Error,
+                        redactToken(err.message ?: "Failed to sync message to server."),
+                    )
+                }
+            }
         }
     }
 
@@ -559,7 +772,103 @@ class ChannelSessionViewModel(
 
     override fun onCleared() {
         stopEventSync()
+        cancelAllAttachmentUploads()
+        clearSensitiveAttachmentState()
         super.onCleared()
+    }
+
+    private fun startPendingAttachmentUpload(localId: String) {
+        val source = pendingUploadSources[localId] ?: return
+        attachmentUploadJobs.remove(localId)?.cancel()
+        val job = viewModelScope.launch {
+            try {
+                val compressed = imageCompressor(source.rawBytes, source.displayName, source.mimeType)
+                updatePendingAttachment(localId) {
+                    it.copy(
+                        displayName = compressed.filename,
+                        status = PendingAttachmentStatus.Uploading,
+                        previewBytes = compressed.previewBytes,
+                        errorMessage = null,
+                    )
+                }
+                val client = apiClient
+                val token = activeJoinToken
+                if (client == null || token.isNullOrBlank()) {
+                    updatePendingAttachment(localId) {
+                        it.copy(
+                            status = PendingAttachmentStatus.Failed,
+                            errorMessage = "Join a voice channel before uploading images.",
+                        )
+                    }
+                    return@launch
+                }
+                val uploaded = client.uploadAttachment(
+                    joinToken = token,
+                    bytes = compressed.bytes,
+                    filename = compressed.filename,
+                    mimeType = compressed.mimeType,
+                    channelId = _uiState.value.currentChatChannelId,
+                )
+                pendingUploadSources.remove(localId)
+                _uiState.update { current ->
+                    current.copy(
+                        pendingAttachments = current.pendingAttachments.map { item ->
+                            if (item.localId == localId) {
+                                item.copy(
+                                    status = PendingAttachmentStatus.Ready,
+                                    attachmentId = uploaded.id,
+                                    errorMessage = null,
+                                )
+                            } else {
+                                item
+                            }
+                        },
+                        attachmentMetadataById = current.attachmentMetadataById + (uploaded.id to uploaded),
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                updatePendingAttachment(localId) {
+                    it.copy(
+                        status = PendingAttachmentStatus.Failed,
+                        errorMessage = redactToken(err.message ?: "Image upload failed."),
+                    )
+                }
+            } finally {
+                attachmentUploadJobs.remove(localId)
+            }
+        }
+        attachmentUploadJobs[localId] = job
+    }
+
+    private fun updatePendingAttachment(
+        localId: String,
+        transform: (PendingAttachment) -> PendingAttachment,
+    ) {
+        _uiState.update { current ->
+            current.copy(
+                pendingAttachments = current.pendingAttachments.map { item ->
+                    if (item.localId == localId) transform(item) else item
+                },
+            )
+        }
+    }
+
+    private fun cancelAllAttachmentUploads() {
+        attachmentUploadJobs.values.forEach { it.cancel() }
+        attachmentUploadJobs.clear()
+        pendingUploadSources.clear()
+    }
+
+    private fun clearSensitiveAttachmentState() {
+        activeJoinToken = null
+        attachmentCache.clear()
+    }
+
+    private fun redactToken(raw: String): String {
+        val token = activeJoinToken
+        return if (!token.isNullOrBlank()) raw.replace(token, "<redacted>") else raw
     }
 
     private fun startEventSync(client: MumboControlPlaneClient) {

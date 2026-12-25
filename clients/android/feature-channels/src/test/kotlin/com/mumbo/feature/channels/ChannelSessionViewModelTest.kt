@@ -4,11 +4,18 @@ import com.mumbo.core.mcp.MediaConnectionQuality
 import com.mumbo.core.mcp.MediaICEState
 import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.mcp.MediaTransportType
+import com.mumbo.core.network.AttachmentCache
+import com.mumbo.core.network.AttachmentDownloadResult
+import com.mumbo.core.network.AttachmentResponse
+import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.CreateChannelRequest
+import com.mumbo.core.network.CreateMessageRequest
 import com.mumbo.core.network.CreateTokenRequest
 import com.mumbo.core.network.HealthResponse
 import com.mumbo.core.network.JoinTokenResponse
+import com.mumbo.core.network.MessageDto
+import com.mumbo.core.network.MessageMutationResponse
 import com.mumbo.core.network.MumboControlPlaneClient
 import com.mumbo.core.network.PresenceParticipant
 import com.mumbo.core.network.PublicEvent
@@ -363,9 +370,80 @@ class ChannelSessionViewModelTest {
         assertFalse(freshVm.uiState.value.isPttPressed)
     }
 
+    @Test
+    fun `pending attachment lifecycle supports upload retry remove and empty-body send`() = runTest {
+        val cache = AttachmentCache()
+        val vm = ChannelSessionViewModel(
+            voiceTransport = fakeVoice,
+            apiClientFactory = { fakeApi },
+            attachmentCache = cache,
+            imageCompressor = { bytes, name, _ ->
+                CompressedImageResult(
+                    bytes = bytes,
+                    mimeType = "image/jpeg",
+                    filename = name,
+                    width = 100,
+                    height = 80,
+                    previewBytes = bytes,
+                )
+            },
+        )
+        vm.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        vm.joinChannel(vm.uiState.value.channels.first { it.id == "general" })
+        advanceUntilIdle()
+
+        // First upload fails, retry succeeds
+        fakeApi.failNextUpload = true
+        vm.addPendingImage(byteArrayOf(1, 2, 3), "photo.png", "image/png")
+        advanceUntilIdle()
+        val failedItem = vm.uiState.value.pendingAttachments.single()
+        assertEquals(PendingAttachmentStatus.Failed, failedItem.status)
+
+        vm.retryPendingAttachment(failedItem.localId)
+        advanceUntilIdle()
+        val readyItem = vm.uiState.value.pendingAttachments.single()
+        assertEquals(PendingAttachmentStatus.Ready, readyItem.status)
+        val uploadedId = readyItem.attachmentId!!
+
+        // Add and remove second pending item
+        vm.addPendingImage(byteArrayOf(4, 5, 6), "remove.png", "image/png")
+        advanceUntilIdle()
+        assertEquals(2, vm.uiState.value.pendingAttachments.size)
+        val secondId = vm.uiState.value.pendingAttachments.last().localId
+        vm.removePendingAttachment(secondId)
+        assertEquals(1, vm.uiState.value.pendingAttachments.size)
+
+        // Send with empty text body succeeds when a ready attachment exists
+        vm.sendChatMessage("   ")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.pendingAttachments.isEmpty())
+        val sentLocal = vm.uiState.value.currentChatMessages.last()
+        assertEquals("", sentLocal.body)
+        assertEquals(listOf(uploadedId), sentLocal.attachmentIds)
+        assertEquals(listOf(uploadedId), fakeApi.lastSentMessage?.attachmentIds)
+
+        // Download caches with ETag and handles 304 Not Modified
+        val firstBytes = vm.loadAttachmentBytes(uploadedId, AttachmentVariant.THUMB)
+        assertEquals(4, firstBytes.size)
+        assertEquals(1, cache.entryCount)
+        val secondBytes = vm.loadAttachmentBytes(uploadedId, AttachmentVariant.THUMB)
+        assertEquals(4, secondBytes.size)
+        assertEquals("\"etag-1\"", fakeApi.lastIfNoneMatch)
+
+        // Leaving channel clears token and attachment cache
+        vm.leaveChannel()
+        advanceUntilIdle()
+        assertEquals(0, cache.entryCount)
+    }
+
     private class FakeMumboApiClient : MumboControlPlaneClient {
         val sseEvents = MutableSharedFlow<PublicEvent>(extraBufferCapacity = 16)
         var failSseWith: Throwable? = null
+        var failNextUpload: Boolean = false
+        var lastSentMessage: CreateMessageRequest? = null
+        var lastIfNoneMatch: String? = null
+        private val testAttachmentId = "att_0123456789abcdef0123456789abcdef"
         private val channels = mutableListOf(
             Channel(
                 id = "root",
@@ -452,6 +530,71 @@ class ChannelSessionViewModelTest {
                 return flow { throw err }
             }
             return sseEvents
+        }
+
+        override suspend fun uploadAttachment(
+            joinToken: String,
+            bytes: ByteArray,
+            filename: String,
+            mimeType: String,
+            channelId: String?,
+            recipientIdentity: String?,
+        ): AttachmentResponse {
+            if (failNextUpload) {
+                failNextUpload = false
+                throw RuntimeException("simulated upload failure")
+            }
+            return AttachmentResponse(
+                id = testAttachmentId,
+                mimeType = mimeType,
+                width = 100,
+                height = 80,
+                sizeBytes = bytes.size.toLong(),
+                url = "/api/v1/attachments/$testAttachmentId?variant=original",
+                thumbUrl = "/api/v1/attachments/$testAttachmentId?variant=thumb",
+                createdAt = "2026-12-25T00:00:00Z",
+            )
+        }
+
+        override suspend fun downloadAttachment(
+            joinToken: String,
+            attachmentId: String,
+            variant: AttachmentVariant,
+            ifNoneMatch: String?,
+        ): AttachmentDownloadResult {
+            lastIfNoneMatch = ifNoneMatch
+            return if (ifNoneMatch == "\"etag-1\"") {
+                AttachmentDownloadResult.NotModified
+            } else {
+                AttachmentDownloadResult.Data(
+                    bytes = byteArrayOf(1, 2, 3, 4),
+                    mimeType = "image/jpeg",
+                    eTag = "\"etag-1\"",
+                )
+            }
+        }
+
+        override suspend fun sendChannelMessage(
+            joinToken: String,
+            channelId: String,
+            request: CreateMessageRequest,
+        ): MessageMutationResponse {
+            lastSentMessage = request
+            return MessageMutationResponse(
+                message = MessageDto(
+                    id = "msg-1",
+                    seq = 1L,
+                    clientMsgId = request.clientMsgId,
+                    channelId = channelId,
+                    senderIdentity = request.senderIdentity ?: "mumbo-android",
+                    senderDisplayName = request.senderDisplayName ?: "Android User",
+                    body = request.body,
+                    format = request.format,
+                    attachmentIds = request.attachmentIds,
+                    createdAt = "2026-12-25T00:00:00Z",
+                ),
+                deduplicated = false,
+            )
         }
     }
 }

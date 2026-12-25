@@ -348,6 +348,17 @@ pub trait VoiceTransport: Send {
         0.0
     }
 
+    /// Updates user-selectable audio quality options (`target_bitrate_bps`,
+    /// `hi_res_audio`, and speech-only post-VAD `auto_gain_control`).
+    fn set_audio_quality(
+        &mut self,
+        _target_bitrate_bps: Option<u64>,
+        _hi_res_audio: bool,
+        _auto_gain_control: bool,
+    ) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
     /// Updates transmit mode and post-VAD gate state used by
     /// [`mumbo_voice::resolve_local_speaking`].
     fn set_local_speaking_context(
@@ -362,7 +373,6 @@ pub trait VoiceTransport: Send {
 
 /// Offline in-memory [`VoiceTransport`] used for unit tests and UI previews
 /// until the LiveKit Rust SDK (`livekit = "0.7"`) adapter is wired.
-#[derive(Default)]
 pub struct MockVoiceTransport {
     connection_state: VoiceConnectionState,
     active_channel_id: Option<String>,
@@ -374,15 +384,56 @@ pub struct MockVoiceTransport {
     ptt_active: bool,
     processor_active: Option<bool>,
     gate_open: Option<bool>,
+    target_bitrate_bps: Option<u64>,
+    hi_res_audio: bool,
+    auto_gain_control: bool,
     participants: Vec<ParticipantState>,
     loopback: mumbo_voice::LoopbackController,
     mic_preview: LocalMicPreviewController,
+}
+
+impl Default for MockVoiceTransport {
+    fn default() -> Self {
+        Self {
+            connection_state: VoiceConnectionState::default(),
+            active_channel_id: None,
+            active_room_name: None,
+            is_muted: false,
+            is_deafened: false,
+            is_transmitting: false,
+            transmit_mode: TransmitMode::default(),
+            ptt_active: false,
+            processor_active: None,
+            gate_open: None,
+            target_bitrate_bps: Some(mumbo_voice::DEFAULT_VOICE_BITRATE_BPS),
+            hi_res_audio: false,
+            auto_gain_control: true,
+            participants: Vec::new(),
+            loopback: mumbo_voice::LoopbackController::default(),
+            mic_preview: LocalMicPreviewController::default(),
+        }
+    }
 }
 
 impl MockVoiceTransport {
     /// Creates a disconnected mock voice transport.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the last configured target Opus bitrate (bps).
+    pub fn target_bitrate_bps(&self) -> Option<u64> {
+        self.target_bitrate_bps
+    }
+
+    /// Returns whether Hi-Res audio mode is enabled.
+    pub fn hi_res_audio(&self) -> bool {
+        self.hi_res_audio
+    }
+
+    /// Returns whether post-VAD auto gain control is enabled.
+    pub fn auto_gain_control(&self) -> bool {
+        self.auto_gain_control
     }
 
     /// Injects a normalized local mic preview level for unit tests.
@@ -600,6 +651,18 @@ impl VoiceTransport for MockVoiceTransport {
         self.mic_preview.level()
     }
 
+    fn set_audio_quality(
+        &mut self,
+        target_bitrate_bps: Option<u64>,
+        hi_res_audio: bool,
+        auto_gain_control: bool,
+    ) -> Result<(), VoiceError> {
+        self.target_bitrate_bps = target_bitrate_bps.map(mumbo_voice::clamp_bitrate_bps);
+        self.hi_res_audio = hi_res_audio;
+        self.auto_gain_control = auto_gain_control;
+        Ok(())
+    }
+
     fn set_local_speaking_context(
         &mut self,
         transmit_mode: TransmitMode,
@@ -667,6 +730,9 @@ pub struct DesktopVoiceAdapter {
     is_muted: bool,
     is_deafened: bool,
     is_transmitting: bool,
+    target_bitrate_bps: Option<u64>,
+    hi_res_audio: bool,
+    auto_gain_control: bool,
     participants: Vec<ParticipantState>,
 }
 
@@ -710,6 +776,9 @@ impl DesktopVoiceAdapter {
             is_muted: false,
             is_deafened: false,
             is_transmitting: false,
+            target_bitrate_bps: Some(mumbo_voice::DEFAULT_VOICE_BITRATE_BPS),
+            hi_res_audio: false,
+            auto_gain_control: true,
             participants: Vec::new(),
         }
     }
@@ -730,6 +799,9 @@ impl DesktopVoiceAdapter {
             is_muted: false,
             is_deafened: false,
             is_transmitting: false,
+            target_bitrate_bps: Some(mumbo_voice::DEFAULT_VOICE_BITRATE_BPS),
+            hi_res_audio: false,
+            auto_gain_control: true,
             participants: Vec::new(),
         }
     }
@@ -864,10 +936,13 @@ impl VoiceTransport for DesktopVoiceAdapter {
         let options = mumbo_voice::VoiceMediaOptions {
             muted: self.is_muted,
             deafened: self.is_deafened,
+            auto_gain_control: self.auto_gain_control,
             e2ee_enabled: token.e2ee_enabled,
             e2ee_mode: token.e2ee_mode.clone(),
             allow_screen_share: token.allow_screen_share,
             allow_video: token.allow_video,
+            target_bitrate_bps: self.target_bitrate_bps,
+            hi_res_audio: self.hi_res_audio,
             ..mumbo_voice::VoiceMediaOptions::default()
         };
 
@@ -1058,6 +1133,22 @@ impl VoiceTransport for DesktopVoiceAdapter {
     fn local_mic_preview_level(&self) -> f32 {
         use mumbo_voice::VoiceTransport as _;
         self.inner.local_mic_preview_level()
+    }
+
+    fn set_audio_quality(
+        &mut self,
+        target_bitrate_bps: Option<u64>,
+        hi_res_audio: bool,
+        auto_gain_control: bool,
+    ) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        let clamped = target_bitrate_bps.map(mumbo_voice::clamp_bitrate_bps);
+        self.target_bitrate_bps = clamped;
+        self.hi_res_audio = hi_res_audio;
+        self.auto_gain_control = auto_gain_control;
+        self.inner
+            .set_audio_quality(clamped, hi_res_audio, auto_gain_control)
+            .map_err(|err| VoiceError::Transport(err.to_string()))
     }
 }
 
@@ -1554,5 +1645,27 @@ mod tests {
         transport.connect(&sample_token()).expect("connect");
         assert!(!transport.is_local_mic_preview_active());
         assert_eq!(transport.local_mic_preview_level(), 0.0);
+    }
+
+    #[test]
+    fn mock_transport_forwards_and_clamps_audio_quality() {
+        let mut transport = MockVoiceTransport::new();
+        assert_eq!(transport.target_bitrate_bps(), Some(128_000));
+        assert!(!transport.hi_res_audio());
+        assert!(transport.auto_gain_control());
+
+        transport
+            .set_audio_quality(Some(999_999), true, false)
+            .expect("clamp high");
+        assert_eq!(transport.target_bitrate_bps(), Some(510_000));
+        assert!(transport.hi_res_audio());
+        assert!(!transport.auto_gain_control());
+
+        transport
+            .set_audio_quality(Some(1_000), false, true)
+            .expect("clamp low");
+        assert_eq!(transport.target_bitrate_bps(), Some(12_000));
+        assert!(!transport.hi_res_audio());
+        assert!(transport.auto_gain_control());
     }
 }

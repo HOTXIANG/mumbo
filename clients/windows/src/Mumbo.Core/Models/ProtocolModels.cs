@@ -184,7 +184,161 @@ public sealed record ChatMessage(
     string SenderDisplayName,
     string Body,
     DateTimeOffset SentAt,
-    bool IsSystem = false);
+    bool IsSystem = false,
+    IReadOnlyList<string>? AttachmentIds = null);
+
+/// <summary>Image attachment download variant matching <c>protocol/openapi.yaml</c>.</summary>
+public enum AttachmentVariant
+{
+    Original = 0,
+    Thumb = 1,
+}
+
+/// <summary>Upload limits, MIME allowlist, and ID validation helpers matching <c>protocol/openapi.yaml</c>.</summary>
+public static class AttachmentUploadLimits
+{
+    public const int MaxUploadBytes = 10 * 1024 * 1024; // 10 MiB
+    public const int MaxImageDimension = 2048;
+    public const double DefaultJpegQuality = 0.82;
+    public const int MaxAttachmentsPerMessage = 10;
+    public const int MaxMessageBodyBytes = 4096;
+
+    public static IReadOnlySet<string> AllowedMimeTypes { get; } =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "image/jpeg",
+            "image/png",
+            "image/gif",
+            "image/webp",
+        };
+
+    public static string ToWireName(this AttachmentVariant variant) => variant switch
+    {
+        AttachmentVariant.Thumb => "thumb",
+        _ => "original",
+    };
+
+    /// <summary>Extracts the bare media type (lowercase, trimmed, stripping any parameters).</summary>
+    public static string NormalizeMimeType(string? mimeType)
+    {
+        if (string.IsNullOrWhiteSpace(mimeType))
+        {
+            return string.Empty;
+        }
+
+        int semi = mimeType.IndexOf(';');
+        string bare = semi >= 0 ? mimeType[..semi] : mimeType;
+        return bare.Trim().ToLowerInvariant();
+    }
+
+    public static bool IsAllowedMimeType(string? mimeType)
+    {
+        string normalized = NormalizeMimeType(mimeType);
+        return normalized.Length > 0 && AllowedMimeTypes.Contains(normalized);
+    }
+
+    /// <summary>Strictly validates an attachment ID matches <c>^att_[0-9a-f]{32}$</c> (no trailing newline).</summary>
+    public static bool IsValidAttachmentId(string? id)
+    {
+        if (id is null || id.Length != 36 || !id.StartsWith("att_", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        for (int i = 4; i < 36; i++)
+        {
+            char c = id[i];
+            bool isLowerHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!isLowerHex)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Formats byte sizes consistently with the Apple gallery footer.</summary>
+    public static string FormatFileSize(long sizeBytes)
+    {
+        long safe = Math.Max(0, sizeBytes);
+        if (safe < 1024)
+        {
+            return $"{safe} B";
+        }
+
+        if (safe < 1024 * 1024)
+        {
+            return $"{safe / 1024.0:F1} KB";
+        }
+
+        return $"{safe / (1024.0 * 1024.0):F1} MB";
+    }
+}
+
+/// <summary>Response payload from POST /api/v1/attachments.</summary>
+public sealed record AttachmentResponse(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("mime_type")] string MimeType,
+    [property: JsonPropertyName("width")] int Width,
+    [property: JsonPropertyName("height")] int Height,
+    [property: JsonPropertyName("size_bytes")] long SizeBytes,
+    [property: JsonPropertyName("url")] string Url,
+    [property: JsonPropertyName("thumb_url")] string ThumbUrl,
+    [property: JsonPropertyName("created_at")] string CreatedAt,
+    [property: JsonPropertyName("expires_at")] string? ExpiresAt = null);
+
+/// <summary>Result returned from GET /api/v1/attachments/{id}.</summary>
+public sealed record AttachmentDownloadResult(
+    bool IsNotModified,
+    byte[]? Data = null,
+    string? MimeType = null,
+    string? ETag = null)
+{
+    public static AttachmentDownloadResult NotModified(string? eTag = null) =>
+        new(IsNotModified: true, Data: null, MimeType: null, ETag: eTag);
+
+    public static AttachmentDownloadResult FromData(byte[] data, string mimeType, string? eTag = null) =>
+        new(IsNotModified: false, Data: data, MimeType: mimeType, ETag: eTag);
+}
+
+/// <summary>Request payload for POST /api/v1/channels/{id}/messages.</summary>
+public sealed record CreateMessageRequest(
+    [property: JsonPropertyName("client_msg_id")] string ClientMsgId,
+    [property: JsonPropertyName("body")] string Body = "",
+    [property: JsonPropertyName("format")] string Format = "plain",
+    [property: JsonPropertyName("sender_identity"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SenderIdentity = null,
+    [property: JsonPropertyName("sender_display_name"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SenderDisplayName = null,
+    [property: JsonPropertyName("reply_to_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ReplyToId = null,
+    [property: JsonPropertyName("attachment_ids"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? AttachmentIds = null);
+
+/// <summary>Persisted message DTO matching <c>protocol/openapi.yaml</c>.</summary>
+public sealed record MessageDto(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("seq")] long Seq,
+    [property: JsonPropertyName("client_msg_id")] string ClientMsgId,
+    [property: JsonPropertyName("scope")] string Scope,
+    [property: JsonPropertyName("sender_identity")] string SenderIdentity,
+    [property: JsonPropertyName("body")] string Body,
+    [property: JsonPropertyName("format")] string Format,
+    [property: JsonPropertyName("created_at")] string CreatedAt,
+    [property: JsonPropertyName("channel_id")] string? ChannelId = null,
+    [property: JsonPropertyName("sender_display_name")] string? SenderDisplayName = null,
+    [property: JsonPropertyName("recipient_identity")] string? RecipientIdentity = null,
+    [property: JsonPropertyName("reply_to_id")] string? ReplyToId = null,
+    [property: JsonPropertyName("tree_root_id")] string? TreeRootId = null,
+    [property: JsonPropertyName("attachment_ids")] IReadOnlyList<string>? AttachmentIds = null);
+
+/// <summary>Response payload from POST /api/v1/channels/{id}/messages.</summary>
+public sealed record MessageMutationResponse(
+    [property: JsonPropertyName("message")] MessageDto Message,
+    [property: JsonPropertyName("deduplicated")] bool Deduplicated);
+
+/// <summary>Response payload from GET /api/v1/channels/{id}/messages.</summary>
+public sealed record MessageListResponse(
+    [property: JsonPropertyName("messages")] IReadOnlyList<MessageDto> Messages,
+    [property: JsonPropertyName("has_more")] bool HasMore,
+    [property: JsonPropertyName("next_cursor")] string? NextCursor = null);
 
 /// <summary>RTT latency quality buckets matching NeoMumble design tokens.</summary>
 public enum LatencyTier
@@ -208,8 +362,8 @@ public sealed record VadMeterZones(
     double GreenFillWidth,
     int Percentage)
 {
-    public const float DefaultLowerThreshold = 0.08f;
-    public const float DefaultUpperThreshold = 0.25f;
+    public const float DefaultLowerThreshold = 0.25f;
+    public const float DefaultUpperThreshold = 0.50f;
     public const float MinThresholdGap = 0.05f;
 
     public static VadMeterZones Compute(double level, double lower, double upper, double totalWidth)
@@ -427,7 +581,127 @@ public sealed record AudioDeviceInfo(
     [property: JsonPropertyName("name")] string Name,
     [property: JsonPropertyName("kind")] string Kind,
     [property: JsonPropertyName("index")] int Index = 0,
-    [property: JsonPropertyName("is_default")] bool IsDefault = false);
+    [property: JsonPropertyName("is_default")] bool IsDefault = false)
+{
+    /// <summary>
+    /// Stable picker sentinel representing the OS system default audio route.
+    /// Mirrors <c>MumboAudioDevice.systemDefaultID</c> on Apple.
+    /// </summary>
+    public const string SystemDefaultId = "__mumbo_system_default__";
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="id"/> represents the System Default sentinel
+    /// (<see langword="null"/>, empty/whitespace, or <see cref="SystemDefaultId"/>).
+    /// </summary>
+    public static bool IsSystemDefaultSelection(string? id) =>
+        string.IsNullOrWhiteSpace(id) || string.Equals(id.Trim(), SystemDefaultId, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Returns the concrete picker identifier matching either a present device ID or <see cref="SystemDefaultId"/>,
+    /// ensuring device ComboBoxes never render blank when devices are missing or unplugged.
+    /// </summary>
+    public static string PickerSelection(string? selectedId, IReadOnlyList<AudioDeviceInfo> devices)
+    {
+        if (IsSystemDefaultSelection(selectedId))
+        {
+            return SystemDefaultId;
+        }
+
+        string trimmed = selectedId!.Trim();
+        return devices.Any(d => string.Equals(d.Id, trimmed, StringComparison.Ordinal))
+            ? trimmed
+            : SystemDefaultId;
+    }
+
+    /// <summary>
+    /// Normalizes a stored/transport device ID against <paramref name="devices"/>,
+    /// returning <see langword="null"/> (follow System Default) when unset, sentinel, or unplugged.
+    /// </summary>
+    public static string? ResolveSelectedDeviceId(string? selectedId, IReadOnlyList<AudioDeviceInfo> devices)
+    {
+        string picked = PickerSelection(selectedId, devices);
+        return string.Equals(picked, SystemDefaultId, StringComparison.Ordinal) ? null : picked;
+    }
+
+    /// <summary>Resolves the effective hardware device currently in use for the given selection.</summary>
+    public static AudioDeviceInfo? ResolveEffectiveDevice(string? selectedId, IReadOnlyList<AudioDeviceInfo> devices)
+    {
+        string? resolvedId = ResolveSelectedDeviceId(selectedId, devices);
+        if (resolvedId is not null)
+        {
+            AudioDeviceInfo? match = devices.FirstOrDefault(d => string.Equals(d.Id, resolvedId, StringComparison.Ordinal));
+            if (match is not null)
+            {
+                return match;
+            }
+        }
+
+        return devices.FirstOrDefault(d => d.IsDefault) ?? (devices.Count > 0 ? devices[0] : null);
+    }
+
+    /// <summary>
+    /// Display label for the top "System Default" picker option, including the active OS default
+    /// device name when a concrete hardware name is available.
+    /// </summary>
+    public static string SystemDefaultDisplayLabel(IReadOnlyList<AudioDeviceInfo> devices)
+    {
+        AudioDeviceInfo? defaultDevice = devices.FirstOrDefault(d => d.IsDefault);
+        if (defaultDevice is null)
+        {
+            return "System Default";
+        }
+
+        string trimmed = defaultDevice.Name.Trim();
+        string lowered = trimmed.ToLowerInvariant();
+        if (string.IsNullOrEmpty(trimmed) || lowered == "default" || lowered == "system default")
+        {
+            return "System Default";
+        }
+
+        return $"System Default ({trimmed})";
+    }
+}
+
+/// <summary>
+/// Shared Opus bitrate tiers and audio quality defaults aligned with the Apple benchmark
+/// and <c>core/crates/mumbo-voice</c> (<c>128_000</c> bps default, <c>12–510 kbps</c> range).
+/// </summary>
+public static class AudioQualityDefaults
+{
+    public const uint MinOpusBitrateBps = 12_000;
+    public const uint DefaultBitrateBps = 128_000;
+    public const uint MaxOpusBitrateBps = 510_000;
+
+    public static IReadOnlyList<uint> SupportedBitrateTiersBps { get; } =
+    [
+        32_000,
+        64_000,
+        96_000,
+        128_000,
+        192_000,
+        256_000,
+        320_000,
+        510_000,
+    ];
+
+    public static uint ClampBitrateBps(uint rawBps) =>
+        Math.Clamp(rawBps, MinOpusBitrateBps, MaxOpusBitrateBps);
+
+    public static IReadOnlyList<uint> SelectableBitrateTiersBps(uint currentBitrateBps)
+    {
+        var tiers = new SortedSet<uint>(SupportedBitrateTiersBps)
+        {
+            ClampBitrateBps(currentBitrateBps == 0 ? DefaultBitrateBps : currentBitrateBps),
+        };
+        return tiers.ToArray();
+    }
+
+    public static string FormatBitrateTierLabel(uint bps)
+    {
+        uint kbps = (uint)Math.Round(bps / 1_000.0);
+        return bps == DefaultBitrateBps ? $"{kbps} kbps (Default)" : $"{kbps} kbps";
+    }
+}
 
 /// <summary>Enumerated audio input/output devices and active selections from <c>mumbo-voice</c>.</summary>
 public sealed record AudioDeviceList(

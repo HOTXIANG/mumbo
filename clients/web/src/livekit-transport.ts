@@ -33,6 +33,338 @@ import type {
   WebVoiceTransport,
 } from "./session.ts";
 
+export interface LiveKitAudioPublishDefaults {
+  dtx: boolean;
+  red: boolean;
+  forceStereo: boolean;
+  audioPreset: {
+    maxBitrate: number;
+  };
+  stereo: boolean;
+  sampleRateHz: number;
+  inBandFEC: boolean;
+  voiceProcessingBypassed: boolean;
+  postVadAgcEnabled: boolean;
+  [key: string]: unknown;
+}
+
+export interface AudioQualitySettings {
+  targetBitrateBps: number;
+  hiResAudioEnabled: boolean;
+  autoGainControlEnabled: boolean;
+  voiceProcessingEnabled?: boolean;
+  policyCeilingBps?: number;
+}
+
+/**
+ * Opus audio quality constants matching Apple `AudioProfilePreset`.
+ */
+export const DEFAULT_SAMPLE_RATE_HZ = 48_000;
+export const DEFAULT_VOICE_BITRATE_BPS = 128_000;
+export const MIN_OPUS_BITRATE_BPS = 12_000;
+export const MAX_OPUS_BITRATE_BPS = 510_000;
+export const SUPPORTED_BITRATE_TIERS_BPS: readonly number[] = Object.freeze([
+  32_000,
+  64_000,
+  96_000,
+  128_000,
+  192_000,
+  256_000,
+  320_000,
+  510_000,
+]);
+
+export const DEFAULT_AUDIO_QUALITY_SETTINGS: Readonly<AudioQualitySettings> = Object.freeze({
+  targetBitrateBps: DEFAULT_VOICE_BITRATE_BPS,
+  hiResAudioEnabled: false,
+  autoGainControlEnabled: true,
+  voiceProcessingEnabled: true,
+});
+
+/**
+ * Clamps a target Opus bitrate to the RFC 6716 range `[12_000, 510_000]` bps.
+ */
+export function clampBitrateBps(raw: number): number {
+  if (!Number.isFinite(raw)) return DEFAULT_VOICE_BITRATE_BPS;
+  return Math.max(MIN_OPUS_BITRATE_BPS, Math.min(MAX_OPUS_BITRATE_BPS, Math.round(raw)));
+}
+
+/**
+ * Formats an Opus bitrate tier for UI display (e.g. `"128 kbps (Default)"`).
+ */
+export function formatBitrateTierLabel(bps: number): string {
+  const kbps = Math.round(clampBitrateBps(bps) / 1000);
+  if (clampBitrateBps(bps) === DEFAULT_VOICE_BITRATE_BPS) {
+    return `${kbps} kbps (Default)`;
+  }
+  return `${kbps} kbps`;
+}
+
+/**
+ * Returns whether Mumbo's post-VAD AGC stage should run.
+ * Always bypassed in Hi-Res Audio mode to preserve dynamic range.
+ */
+export function effectivePostVADAGCEnabled(
+  settings: Partial<Pick<AudioQualitySettings, "hiResAudioEnabled" | "autoGainControlEnabled">>,
+): boolean {
+  if (settings.hiResAudioEnabled === true) return false;
+  return settings.autoGainControlEnabled ?? DEFAULT_AUDIO_QUALITY_SETTINGS.autoGainControlEnabled;
+}
+
+/**
+ * Builds LiveKit `audioCaptureDefaults` with pre-VAD WebRTC capture AGC
+ * unconditionally disabled (`autoGainControl: false`).
+ */
+export function buildAudioCaptureDefaults(
+  settings: Partial<AudioQualitySettings> = {},
+  deviceId?: string | null,
+): Record<string, unknown> {
+  const hiRes = settings.hiResAudioEnabled === true;
+  const voiceProcessing = settings.voiceProcessingEnabled ?? true;
+  const defaults: Record<string, unknown> = {
+    autoGainControl: false,
+    echoCancellation: hiRes ? false : voiceProcessing,
+    noiseSuppression: hiRes ? false : voiceProcessing,
+    sampleRate: DEFAULT_SAMPLE_RATE_HZ,
+    channelCount: hiRes ? 2 : 1,
+  };
+  if (typeof deviceId === "string" && deviceId.trim().length > 0) {
+    defaults.deviceId = { exact: deviceId.trim() };
+  }
+  return defaults;
+}
+
+/**
+ * Builds LiveKit publish options matching Apple's `LiveKitAudioProfileMapper`.
+ * Hi-Res Audio disables DTX, enables RED + in-band FEC + stereo at 48 kHz, and
+ * bypasses voice AEC/NS/AGC.
+ */
+export function buildAudioPublishDefaults(
+  settings: Partial<AudioQualitySettings> = {},
+): LiveKitAudioPublishDefaults {
+  const hiRes = settings.hiResAudioEnabled === true;
+  const voiceProcessing = settings.voiceProcessingEnabled ?? true;
+  const clampedTarget = clampBitrateBps(
+    settings.targetBitrateBps ?? DEFAULT_VOICE_BITRATE_BPS,
+  );
+  const maxBitrateBps =
+    settings.policyCeilingBps !== undefined
+      ? Math.min(clampedTarget, clampBitrateBps(settings.policyCeilingBps))
+      : clampedTarget;
+
+  return {
+    dtx: !hiRes,
+    red: true,
+    forceStereo: hiRes,
+    audioPreset: { maxBitrate: maxBitrateBps },
+    stereo: hiRes,
+    sampleRateHz: DEFAULT_SAMPLE_RATE_HZ,
+    inBandFEC: true,
+    voiceProcessingBypassed: hiRes || !voiceProcessing,
+    postVadAgcEnabled: effectivePostVADAGCEnabled(settings),
+  };
+}
+
+/**
+ * Configuration and state for Mumbo's speech-only post-VAD AGC stage.
+ * Mirrors Apple's `MumboPostVADAGCConfig` / `MumboInStreamAudioGate`.
+ */
+export interface PostVADAGCConfig {
+  targetRMS: number;
+  minGain: number;
+  maxGain: number;
+  envelopeTimeSeconds: number;
+  attackTimeSeconds: number;
+  releaseTimeSeconds: number;
+  minSpeechRMS: number;
+}
+
+export const DEFAULT_POST_VAD_AGC_CONFIG: Readonly<PostVADAGCConfig> = Object.freeze({
+  targetRMS: 0.18,
+  minGain: 0.25,
+  maxGain: 4.0,
+  envelopeTimeSeconds: 0.12,
+  attackTimeSeconds: 0.08,
+  releaseTimeSeconds: 0.35,
+  minSpeechRMS: 1e-6,
+});
+
+export interface PostVADAGCState {
+  initialized: boolean;
+  envelopeRMS: number;
+  currentGain: number;
+}
+
+export function createPostVADAGCState(): PostVADAGCState {
+  return {
+    initialized: false,
+    envelopeRMS: 0,
+    currentGain: 1.0,
+  };
+}
+
+/**
+ * Soft-knee limiter keeping output bounded to `[-1, 1]` without hard clipping.
+ */
+export function softLimitSample(sample: number): number {
+  if (!Number.isFinite(sample)) return 0;
+  const abs = Math.abs(sample);
+  const threshold = 0.85;
+  if (abs <= threshold) return sample;
+  const knee = 1.0 - threshold;
+  return Math.sign(sample) * (threshold + knee * Math.tanh((abs - threshold) / knee));
+}
+
+export interface PostVADAGCFrameInput {
+  samples: Float32Array | readonly number[];
+  sampleRateHz?: number;
+  gateOpen: boolean;
+  enabled: boolean;
+  state: PostVADAGCState;
+  config?: Partial<PostVADAGCConfig>;
+}
+
+export interface PostVADAGCFrameResult {
+  output: Float32Array;
+  state: PostVADAGCState;
+  appliedGain: number;
+  active: boolean;
+  inputRMS: number;
+  outputRMS: number;
+}
+
+/**
+ * Pure speech-only post-VAD AGC processor:
+ * - Updates RMS envelope and gain ONLY while `gateOpen === true` and frame energy
+ *   exceeds `minSpeechRMS`.
+ * - Completely freezes `envelopeRMS` and `currentGain` during closed-gate silence.
+ * - Bounds gain strictly to `[minGain, maxGain]` (default `[0.25, 4.0]`).
+ * - Applies soft-knee limiting and non-finite sanitization to every output sample.
+ */
+export function processPostVADAGCFrame(input: PostVADAGCFrameInput): PostVADAGCFrameResult {
+  const cfg: PostVADAGCConfig = {
+    ...DEFAULT_POST_VAD_AGC_CONFIG,
+    ...input.config,
+  };
+  const safeMinGain = Number.isFinite(cfg.minGain) ? Math.min(Math.max(0.05, cfg.minGain), 1.0) : 0.25;
+  const safeMaxGain = Number.isFinite(cfg.maxGain)
+    ? Math.min(Math.max(safeMinGain, cfg.maxGain), 8.0)
+    : 4.0;
+  const safeTargetRMS = Number.isFinite(cfg.targetRMS)
+    ? Math.min(Math.max(0.01, cfg.targetRMS), 0.85)
+    : 0.18;
+  const safeEnvTime = Number.isFinite(cfg.envelopeTimeSeconds)
+    ? Math.min(Math.max(0.01, cfg.envelopeTimeSeconds), 2.0)
+    : 0.12;
+  const safeAttack = Number.isFinite(cfg.attackTimeSeconds)
+    ? Math.min(Math.max(0.005, cfg.attackTimeSeconds), 2.0)
+    : 0.08;
+  const safeRelease = Number.isFinite(cfg.releaseTimeSeconds)
+    ? Math.min(Math.max(0.01, cfg.releaseTimeSeconds), 5.0)
+    : 0.35;
+  const safeRate =
+    input.sampleRateHz !== undefined && Number.isFinite(input.sampleRateHz) && input.sampleRateHz > 0
+      ? input.sampleRateHz
+      : DEFAULT_SAMPLE_RATE_HZ;
+
+  const length = input.samples.length;
+  const output = new Float32Array(length);
+
+  if (!input.enabled) {
+    let sumSq = 0;
+    for (let i = 0; i < length; i += 1) {
+      const raw = input.samples[i] ?? 0;
+      const sample = input.gateOpen && Number.isFinite(raw) ? raw : 0;
+      output[i] = sample;
+      sumSq += sample * sample;
+    }
+    const rms = length > 0 ? Math.sqrt(sumSq / length) : 0;
+    return {
+      output,
+      state: createPostVADAGCState(),
+      appliedGain: 1.0,
+      active: false,
+      inputRMS: rms,
+      outputRMS: rms,
+    };
+  }
+
+  let nextInitialized = input.state.initialized;
+  let nextEnvelopeRMS = Number.isFinite(input.state.envelopeRMS) ? input.state.envelopeRMS : 0;
+  let nextGain = Number.isFinite(input.state.currentGain)
+    ? clamp(input.state.currentGain, safeMinGain, safeMaxGain)
+    : 1.0;
+
+  if (!input.gateOpen) {
+    // Closed gate: zero output and keep AGC envelope/gain completely frozen.
+    return {
+      output,
+      state: {
+        initialized: nextInitialized,
+        envelopeRMS: nextEnvelopeRMS,
+        currentGain: nextGain,
+      },
+      appliedGain: nextGain,
+      active: false,
+      inputRMS: 0,
+      outputRMS: 0,
+    };
+  }
+
+  let inSumSq = 0;
+  for (let i = 0; i < length; i += 1) {
+    const raw = input.samples[i] ?? 0;
+    const safe = Number.isFinite(raw) ? raw : 0;
+    inSumSq += safe * safe;
+  }
+  const inputRMS = length > 0 ? Math.sqrt(inSumSq / length) : 0;
+
+  // Speech-only envelope averaging: silent / sub-floor frames never pump gain.
+  if (length > 0 && Number.isFinite(inputRMS) && inputRMS > cfg.minSpeechRMS) {
+    const dt = length / safeRate;
+    if (!nextInitialized) {
+      nextEnvelopeRMS = inputRMS;
+      nextInitialized = true;
+    } else {
+      const envAlpha = dt / (safeEnvTime + dt);
+      const updatedEnv = nextEnvelopeRMS + envAlpha * (inputRMS - nextEnvelopeRMS);
+      nextEnvelopeRMS = Number.isFinite(updatedEnv) && updatedEnv > 0 ? updatedEnv : inputRMS;
+    }
+    const desiredRaw = safeTargetRMS / nextEnvelopeRMS;
+    const desiredGain = Number.isFinite(desiredRaw)
+      ? clamp(desiredRaw, safeMinGain, safeMaxGain)
+      : 1.0;
+    const tau = desiredGain < nextGain ? safeAttack : safeRelease;
+    const gainAlpha = dt / (tau + dt);
+    const updatedGain = nextGain + gainAlpha * (desiredGain - nextGain);
+    nextGain = Number.isFinite(updatedGain)
+      ? clamp(updatedGain, safeMinGain, safeMaxGain)
+      : 1.0;
+  }
+
+  let outSumSq = 0;
+  for (let i = 0; i < length; i += 1) {
+    const raw = input.samples[i] ?? 0;
+    const limited = Number.isFinite(raw) ? softLimitSample(raw * nextGain) : 0;
+    output[i] = limited;
+    outSumSq += limited * limited;
+  }
+  const outputRMS = length > 0 ? Math.sqrt(outSumSq / length) : 0;
+
+  return {
+    output,
+    state: {
+      initialized: nextInitialized,
+      envelopeRMS: nextEnvelopeRMS,
+      currentGain: nextGain,
+    },
+    appliedGain: nextGain,
+    active: true,
+    inputRMS,
+    outputRMS,
+  };
+}
+
 /**
  * Recommended LiveKit JS SDK `RoomOptions` for Mumbo voice sessions.
  */
@@ -46,18 +378,26 @@ export interface LiveKitRoomOptions {
     worker: unknown;
   };
   audioCaptureDefaults?: Record<string, unknown>;
+  audioPublishDefaults?: Record<string, unknown>;
 }
 
 export const DEFAULT_LIVEKIT_ROOM_OPTIONS: Readonly<
   Pick<
     LiveKitRoomOptions,
-    "singlePeerConnection" | "adaptiveStream" | "dynacast" | "webAudioMix"
+    "singlePeerConnection" | "adaptiveStream" | "dynacast" | "webAudioMix" | "audioCaptureDefaults"
   >
 > = Object.freeze({
   singlePeerConnection: true,
   adaptiveStream: true,
   dynacast: true,
   webAudioMix: true,
+  audioCaptureDefaults: Object.freeze({
+    autoGainControl: false,
+    echoCancellation: true,
+    noiseSuppression: true,
+    sampleRate: DEFAULT_SAMPLE_RATE_HZ,
+    channelCount: 1,
+  }),
 });
 
 /**
@@ -150,7 +490,11 @@ export interface LiveKitParticipantLike {
 }
 
 export interface LiveKitLocalParticipantLike extends LiveKitParticipantLike {
-  setMicrophoneEnabled?(enabled: boolean): Promise<unknown>;
+  setMicrophoneEnabled?(
+    enabled: boolean,
+    captureOptions?: Record<string, unknown>,
+    publishOptions?: Record<string, unknown>,
+  ): Promise<unknown>;
   sendText?(text: string, options: { topic: string; destinationIdentities?: string[] }): Promise<unknown>;
   sendFile?(file: unknown, options: { topic: string; destinationIdentities?: string[] }): Promise<unknown>;
 }
@@ -388,7 +732,8 @@ export function validateE2EEConfig(config: E2EEConfig): ValidatedE2EEMetadata {
 
 /**
  * Builds `LiveKitRoomOptions` with Mumbo's required defaults
- * (`singlePeerConnection`, `adaptiveStream`, `dynacast`, `webAudioMix`).
+ * (`singlePeerConnection`, `adaptiveStream`, `dynacast`, `webAudioMix`)
+ * and unconditionally disables pre-VAD WebRTC capture AGC (`autoGainControl: false`).
  */
 export function buildLiveKitRoomOptions(
   overrides: Partial<LiveKitRoomOptions> = {},
@@ -399,12 +744,18 @@ export function buildLiveKitRoomOptions(
     adaptiveStream: overrides.adaptiveStream ?? DEFAULT_LIVEKIT_ROOM_OPTIONS.adaptiveStream,
     dynacast: overrides.dynacast ?? DEFAULT_LIVEKIT_ROOM_OPTIONS.dynacast,
     webAudioMix: overrides.webAudioMix ?? DEFAULT_LIVEKIT_ROOM_OPTIONS.webAudioMix,
+    audioCaptureDefaults: {
+      ...DEFAULT_LIVEKIT_ROOM_OPTIONS.audioCaptureDefaults,
+      ...(overrides.audioCaptureDefaults ?? {}),
+      // Pre-VAD WebRTC capture AGC must stay unconditionally disabled.
+      autoGainControl: false,
+    },
   };
   if (overrides.encryption) {
     options.encryption = overrides.encryption;
   }
-  if (overrides.audioCaptureDefaults) {
-    options.audioCaptureDefaults = overrides.audioCaptureDefaults;
+  if (overrides.audioPublishDefaults) {
+    options.audioPublishDefaults = { ...overrides.audioPublishDefaults };
   }
   return options;
 }
@@ -818,6 +1169,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   private isServerDeafened = false;
   private isProcessorActive = true;
   private isGateOpen = false;
+  private audioQuality: AudioQualitySettings = { ...DEFAULT_AUDIO_QUALITY_SETTINGS };
+  private selectedInputDeviceId: string | null = null;
   private qosTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: LiveKitWebVoiceTransportOptions) {
@@ -943,6 +1296,71 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     };
   }
 
+  getAudioQuality(): AudioQualitySettings {
+    return { ...this.audioQuality };
+  }
+
+  getAudioCaptureDefaults(): Record<string, unknown> {
+    return buildAudioCaptureDefaults(this.audioQuality, this.selectedInputDeviceId);
+  }
+
+  getAudioPublishDefaults(): LiveKitAudioPublishDefaults {
+    return buildAudioPublishDefaults(this.audioQuality);
+  }
+
+  /**
+   * Updates target bitrate, Hi-Res Audio mode, voice processing, and post-VAD AGC
+   * preferences dynamically. If currently connected and unmuted with changed publish
+   * options, republishes the local microphone track with the updated settings.
+   */
+  async setAudioQuality(
+    partial: Partial<AudioQualitySettings>,
+  ): Promise<AudioQualitySettings> {
+    const prevPublish = this.getAudioPublishDefaults();
+    this.audioQuality = {
+      ...this.audioQuality,
+      ...partial,
+      targetBitrateBps: clampBitrateBps(
+        partial.targetBitrateBps ?? this.audioQuality.targetBitrateBps,
+      ),
+      hiResAudioEnabled:
+        partial.hiResAudioEnabled ?? this.audioQuality.hiResAudioEnabled,
+      autoGainControlEnabled:
+        partial.autoGainControlEnabled ?? this.audioQuality.autoGainControlEnabled,
+      voiceProcessingEnabled:
+        partial.voiceProcessingEnabled ?? this.audioQuality.voiceProcessingEnabled ?? true,
+    };
+    const nextPublish = this.getAudioPublishDefaults();
+    const needsRepublish =
+      prevPublish.audioPreset.maxBitrate !== nextPublish.audioPreset.maxBitrate ||
+      prevPublish.dtx !== nextPublish.dtx ||
+      prevPublish.red !== nextPublish.red ||
+      prevPublish.stereo !== nextPublish.stereo ||
+      prevPublish.inBandFEC !== nextPublish.inBandFEC;
+
+    if (
+      needsRepublish &&
+      this.snapshot.connection_state.status === "connected" &&
+      !this.snapshot.is_muted &&
+      !this.snapshot.is_deafened &&
+      typeof this.room?.localParticipant?.setMicrophoneEnabled === "function"
+    ) {
+      await this.room.localParticipant.setMicrophoneEnabled(false);
+      await this.room.localParticipant.setMicrophoneEnabled(
+        true,
+        this.getAudioCaptureDefaults(),
+        nextPublish,
+      );
+    }
+
+    return this.getAudioQuality();
+  }
+
+  setInputDeviceId(deviceId: string | null): void {
+    this.selectedInputDeviceId =
+      typeof deviceId === "string" && deviceId.trim().length > 0 ? deviceId.trim() : null;
+  }
+
   async connect(params: WebVoiceJoinParams): Promise<void> {
     if (this.room) {
       await this.disconnect();
@@ -955,7 +1373,18 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     this.isGateOpen = false;
     this.isRecording = false;
 
-    const roomOptions = buildLiveKitRoomOptions(this.baseRoomOptions);
+    const roomOptions = buildLiveKitRoomOptions({
+      ...this.baseRoomOptions,
+      audioCaptureDefaults: {
+        ...this.getAudioCaptureDefaults(),
+        ...(this.baseRoomOptions.audioCaptureDefaults ?? {}),
+        autoGainControl: false,
+      },
+      audioPublishDefaults: {
+        ...this.getAudioPublishDefaults(),
+        ...(this.baseRoomOptions.audioPublishDefaults ?? {}),
+      },
+    });
 
     if (this.e2eeConfig && this.e2eeConfig.mode !== "none") {
       this.e2eeMeta = validateE2EEConfig(this.e2eeConfig);

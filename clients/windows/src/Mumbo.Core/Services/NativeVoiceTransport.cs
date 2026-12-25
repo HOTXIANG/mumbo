@@ -31,6 +31,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private readonly Func<nint, string?> _listAudioDevicesNative;
     private readonly Func<nint, string?, int> _setInputDeviceNative;
     private readonly Func<nint, string?, int> _setOutputDeviceNative;
+    private readonly Func<nint, uint, bool, bool, int> _setAudioQualityNative;
     private readonly Func<nint, int> _startLocalMicPreviewNative;
     private readonly Func<nint, int> _stopLocalMicPreviewNative;
     private readonly Func<nint, bool> _isLocalMicPreviewActiveNative;
@@ -56,6 +57,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private string? _localIdentity;
     private string? _selectedInputDeviceId;
     private string? _selectedOutputDeviceId;
+    private uint _audioBitrateBps = AudioQualityDefaults.DefaultBitrateBps;
+    private bool _hiResAudioEnabled;
+    private bool _autoGainControlEnabled = true;
     private bool _isMuted;
     private bool _isDeafened;
     private bool _isTransmitting;
@@ -79,6 +83,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _listAudioDevicesNative = MumboVoiceNative.ListAudioDevicesJson;
         _setInputDeviceNative = MumboVoiceNative.SetInputDevice;
         _setOutputDeviceNative = MumboVoiceNative.SetOutputDevice;
+        _setAudioQualityNative = MumboVoiceNative.SetAudioQuality;
         _startLocalMicPreviewNative = MumboVoiceNative.StartLocalMicPreview;
         _stopLocalMicPreviewNative = MumboVoiceNative.StopLocalMicPreview;
         _isLocalMicPreviewActiveNative = MumboVoiceNative.IsLocalMicPreviewActive;
@@ -98,7 +103,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<nint, int>? startLocalMicPreviewNative = null,
         Func<nint, int>? stopLocalMicPreviewNative = null,
         Func<nint, bool>? isLocalMicPreviewActiveNative = null,
-        Func<nint, float>? localMicPreviewLevelNative = null)
+        Func<nint, float>? localMicPreviewLevelNative = null,
+        Func<nint, uint, bool, bool, int>? setAudioQualityNative = null)
     {
         _handle = handle;
         _connectNative = connectNative ?? throw new ArgumentNullException(nameof(connectNative));
@@ -107,6 +113,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _listAudioDevicesNative = listAudioDevicesNative ?? (_ => null);
         _setInputDeviceNative = setInputDeviceNative ?? ((_, _) => 0);
         _setOutputDeviceNative = setOutputDeviceNative ?? ((_, _) => 0);
+        _setAudioQualityNative = setAudioQualityNative ?? ((_, _, _, _) => 0);
         _startLocalMicPreviewNative = startLocalMicPreviewNative ?? (_ => 0);
         _stopLocalMicPreviewNative = stopLocalMicPreviewNative ?? (_ => 0);
         _isLocalMicPreviewActiveNative = isLocalMicPreviewActiveNative ?? (_ => false);
@@ -124,6 +131,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _listAudioDevicesNative = _ => null;
         _setInputDeviceNative = (_, _) => 0;
         _setOutputDeviceNative = (_, _) => 0;
+        _setAudioQualityNative = (_, _, _, _) => 0;
         _startLocalMicPreviewNative = _ => 0;
         _stopLocalMicPreviewNative = _ => 0;
         _isLocalMicPreviewActiveNative = _ => false;
@@ -146,7 +154,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<nint, int>? startLocalMicPreviewNative = null,
         Func<nint, int>? stopLocalMicPreviewNative = null,
         Func<nint, bool>? isLocalMicPreviewActiveNative = null,
-        Func<nint, float>? localMicPreviewLevelNative = null)
+        Func<nint, float>? localMicPreviewLevelNative = null,
+        Func<nint, uint, bool, bool, int>? setAudioQualityNative = null)
     {
         _connectNative = MumboVoiceNative.Connect;
         _disconnectNative = MumboVoiceNative.Disconnect;
@@ -154,6 +163,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _listAudioDevicesNative = listAudioDevicesNative ?? (_ => null);
         _setInputDeviceNative = setInputDeviceNative ?? ((_, _) => 0);
         _setOutputDeviceNative = setOutputDeviceNative ?? ((_, _) => 0);
+        _setAudioQualityNative = setAudioQualityNative ?? ((_, _, _, _) => 0);
         _startLocalMicPreviewNative = startLocalMicPreviewNative ?? (_ => 0);
         _stopLocalMicPreviewNative = stopLocalMicPreviewNative ?? (_ => 0);
         _isLocalMicPreviewActiveNative = isLocalMicPreviewActiveNative ?? (_ => false);
@@ -476,6 +486,54 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             lock (_sync)
             {
                 return _selectedOutputDeviceId;
+            }
+        }
+    }
+
+    public uint AudioBitrateBps
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.AudioBitrateBps;
+            }
+
+            lock (_sync)
+            {
+                return _audioBitrateBps;
+            }
+        }
+    }
+
+    public bool HiResAudioEnabled
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.HiResAudioEnabled;
+            }
+
+            lock (_sync)
+            {
+                return _hiResAudioEnabled;
+            }
+        }
+    }
+
+    public bool AutoGainControlEnabled
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.AutoGainControlEnabled;
+            }
+
+            lock (_sync)
+            {
+                return _autoGainControlEnabled;
             }
         }
     }
@@ -1121,7 +1179,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             return;
         }
 
-        string? normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
+        string? normalized = AudioDeviceInfo.IsSystemDefaultSelection(deviceId) ? null : deviceId!.Trim();
         await Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1158,7 +1216,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             return;
         }
 
-        string? normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
+        string? normalized = AudioDeviceInfo.IsSystemDefaultSelection(deviceId) ? null : deviceId!.Trim();
         await Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1176,6 +1234,58 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 }
 
                 _selectedOutputDeviceId = normalized;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        RaiseStateChanged();
+    }
+
+    public async Task SetAudioQualityAsync(
+        uint targetBitrateBps,
+        bool hiResAudio,
+        bool postVadAgcEnabled,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            await _fallback.SetAudioQualityAsync(
+                targetBitrateBps,
+                hiResAudio,
+                postVadAgcEnabled,
+                cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        uint nativeBitrate = targetBitrateBps == 0
+            ? 0u
+            : AudioQualityDefaults.ClampBitrateBps(targetBitrateBps);
+        uint storedBitrate = nativeBitrate == 0
+            ? AudioQualityDefaults.DefaultBitrateBps
+            : nativeBitrate;
+        bool effectivePostVadAgc = !hiResAudio && postVadAgcEnabled;
+
+        await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                ThrowIfDisposed();
+                int code = _setAudioQualityNative(_handle, nativeBitrate, hiResAudio, effectivePostVadAgc);
+                if (code != 0)
+                {
+                    string? detail = ExtractNativeLastErrorLocked();
+                    string message = string.IsNullOrWhiteSpace(detail)
+                        ? $"mumbo_voice_set_audio_quality failed with code {code}."
+                        : $"mumbo_voice_set_audio_quality failed (code {code}): {detail}";
+                    throw new InvalidOperationException(message);
+                }
+
+                _audioBitrateBps = storedBitrate;
+                _hiResAudioEnabled = hiResAudio;
+                _autoGainControlEnabled = postVadAgcEnabled;
             }
         }, cancellationToken).ConfigureAwait(false);
 

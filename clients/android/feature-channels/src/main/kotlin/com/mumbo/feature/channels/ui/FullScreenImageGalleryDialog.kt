@@ -1,0 +1,535 @@
+package com.mumbo.feature.channels.ui
+
+import android.graphics.BitmapFactory
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BrokenImage
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.mumbo.core.network.AttachmentResponse
+import com.mumbo.core.network.AttachmentVariant
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private data class DecodedGalleryImage(
+    val bitmap: ImageBitmap,
+    val width: Int,
+    val height: Int,
+    val sizeBytes: Long,
+)
+
+/**
+ * Full-screen immersive black image gallery replicating Apple's `FullScreenImageGalleryView`
+ * (`docs/ui-reference/neomumble/README.md` §9, `macos-image-gallery-{light,dark}.png`):
+ * - `HorizontalPager` across ordered `attachmentIds`
+ * - `N / M` capsule pill and `32.dp × 32.dp` close button
+ * - Pinch-to-zoom (`1f..4f`), pan when zoomed, double-tap toggle (`1f`/`2f`)
+ * - Vertical drag-to-dismiss (`> 120.dp`) with backdrop fade `max(0.35f, 1f - |Δy|/360)`
+ * - Bottom metadata bar (`<width> × <height> · <size>`)
+ * - Retry button on load failure and cleanup on dismiss
+ */
+@Composable
+fun FullScreenImageGalleryDialog(
+    attachmentIds: List<String>,
+    initialIndex: Int,
+    metadataById: Map<String, AttachmentResponse> = emptyMap(),
+    loadAttachmentBytes: suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray,
+    onDismiss: () -> Unit,
+    onCleanup: () -> Unit = {},
+) {
+    if (attachmentIds.isEmpty()) {
+        LaunchedEffect(Unit) { onDismiss() }
+        return
+    }
+
+    val safeInitialIndex = initialIndex.coerceIn(0, attachmentIds.lastIndex)
+    val pagerState = rememberPagerState(
+        initialPage = safeInitialIndex,
+        pageCount = { attachmentIds.size },
+    )
+    val coroutineScope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val dismissThresholdPx = with(density) { 120.dp.toPx() }
+    val fadeDistancePx = with(density) { 360.dp.toPx() }
+
+    val loadedImages = remember { mutableStateMapOf<String, DecodedGalleryImage>() }
+    val failedIds = remember { mutableStateMapOf<String, Boolean>() }
+    val retryTokens = remember { mutableStateMapOf<String, Int>() }
+
+    var scale by remember { mutableFloatStateOf(1f) }
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var dismissDragY by remember { mutableFloatStateOf(0f) }
+
+    val animatedScale by animateFloatAsState(
+        targetValue = scale,
+        animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow),
+        label = "galleryScale",
+    )
+    val animatedDismissY by animateFloatAsState(
+        targetValue = dismissDragY,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium),
+        label = "galleryDismissY",
+    )
+
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val currentOnCleanup by rememberUpdatedState(onCleanup)
+    val currentLoadBytes by rememberUpdatedState(loadAttachmentBytes)
+
+    val closeGallery: () -> Unit = {
+        currentOnCleanup()
+        currentOnDismiss()
+    }
+
+    // Reset transform when changing pages.
+    LaunchedEffect(pagerState.currentPage) {
+        scale = 1f
+        panOffset = Offset.Zero
+        dismissDragY = 0f
+    }
+
+    // Ensure decoded images map is released when dialog leaves composition.
+    DisposableEffect(Unit) {
+        onDispose {
+            loadedImages.clear()
+            failedIds.clear()
+            currentOnCleanup()
+        }
+    }
+
+    val backdropAlpha = (1f - abs(animatedDismissY) / fadeDistancePx.coerceAtLeast(1f))
+        .coerceIn(0.35f, 1f)
+    val currentId = attachmentIds.getOrNull(pagerState.currentPage)
+    val currentMeta = currentId?.let { metadataById[it] }
+    val currentDecoded = currentId?.let { loadedImages[it] }
+
+    Dialog(
+        onDismissRequest = closeGallery,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = backdropAlpha))
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                // Top bar: N / M pill + 32.dp close button
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.White.copy(alpha = 0.14f),
+                    ) {
+                        Text(
+                            text = "${pagerState.currentPage + 1} / ${attachmentIds.size}",
+                            color = Color.White.copy(alpha = 0.90f),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontFeatureSettings = "tnum",
+                            ),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .background(Color.White.copy(alpha = 0.16f), CircleShape)
+                            .clickable(onClick = closeGallery)
+                            .semantics { contentDescription = "Close gallery" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close gallery",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
+                // Stage
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .offset { IntOffset(0, animatedDismissY.roundToInt()) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val maxWidthPx = with(density) { maxWidth.toPx() }
+                    val maxHeightPx = with(density) { maxHeight.toPx() }
+
+                    HorizontalPager(
+                        state = pagerState,
+                        userScrollEnabled = scale <= 1.05f,
+                        modifier = Modifier.fillMaxSize(),
+                    ) { page ->
+                        val id = attachmentIds[page]
+                        val decoded = loadedImages[id]
+                        val failed = failedIds[id] == true
+                        val retryCount = retryTokens[id] ?: 0
+                        val isCurrentPage = page == pagerState.currentPage
+
+                        LaunchedEffect(id, retryCount) {
+                            if (loadedImages.containsKey(id)) return@LaunchedEffect
+                            failedIds.remove(id)
+                            try {
+                                val bytes = currentLoadBytes(id, AttachmentVariant.ORIGINAL)
+                                val image = withContext(Dispatchers.Default) {
+                                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                        ?: return@withContext null
+                                    DecodedGalleryImage(
+                                        bitmap = bitmap.asImageBitmap(),
+                                        width = bitmap.width,
+                                        height = bitmap.height,
+                                        sizeBytes = bytes.size.toLong(),
+                                    )
+                                }
+                                if (image != null) {
+                                    loadedImages[id] = image
+                                } else {
+                                    failedIds[id] = true
+                                }
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (_: Throwable) {
+                                failedIds[id] = true
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            when {
+                                decoded != null -> {
+                                    val pageScale = if (isCurrentPage) animatedScale else 1f
+                                    val pageOffset = if (isCurrentPage) panOffset else Offset.Zero
+                                    Image(
+                                        bitmap = decoded.bitmap,
+                                        contentDescription = "Full-resolution image attachment",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .graphicsLayer {
+                                                scaleX = pageScale
+                                                scaleY = pageScale
+                                                translationX = pageOffset.x
+                                                translationY = pageOffset.y
+                                            }
+                                            .pointerInput(id, isCurrentPage) {
+                                                if (!isCurrentPage) return@pointerInput
+                                                detectTapGestures(
+                                                    onDoubleTap = {
+                                                        if (scale > 1.05f) {
+                                                            scale = 1f
+                                                            panOffset = Offset.Zero
+                                                        } else {
+                                                            scale = 2f
+                                                        }
+                                                    },
+                                                )
+                                            }
+                                            .pointerInput(id, isCurrentPage, maxWidthPx, maxHeightPx) {
+                                                if (!isCurrentPage) return@pointerInput
+                                                val touchSlop = viewConfiguration.touchSlop
+                                                awaitEachGesture {
+                                                    awaitFirstDown(requireUnconsumed = false)
+                                                    var verticalDismissMode = false
+                                                    var totalDx = 0f
+                                                    var totalDy = 0f
+
+                                                    do {
+                                                        val event = awaitPointerEvent()
+                                                        val pressedCount = event.changes.count { it.pressed }
+                                                        if (pressedCount == 0) break
+
+                                                        if (pressedCount >= 2) {
+                                                            val zoomChange = event.calculateZoom()
+                                                            val panChange = event.calculatePan()
+                                                            val nextScale = (scale * zoomChange).coerceIn(1f, 4f)
+                                                            scale = nextScale
+                                                            if (nextScale > 1.05f) {
+                                                                val maxX = ((maxWidthPx * (nextScale - 1f)) / 2f).coerceAtLeast(0f)
+                                                                val maxY = ((maxHeightPx * (nextScale - 1f)) / 2f).coerceAtLeast(0f)
+                                                                panOffset = Offset(
+                                                                    x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                                                    y = (panOffset.y + panChange.y).coerceIn(-maxY, maxY),
+                                                                )
+                                                            } else {
+                                                                panOffset = Offset.Zero
+                                                            }
+                                                            dismissDragY = 0f
+                                                            event.changes.forEach { it.consume() }
+                                                        } else if (scale > 1.05f) {
+                                                            val panChange = event.calculatePan()
+                                                            val maxX = ((maxWidthPx * (scale - 1f)) / 2f).coerceAtLeast(0f)
+                                                            val maxY = ((maxHeightPx * (scale - 1f)) / 2f).coerceAtLeast(0f)
+                                                            panOffset = Offset(
+                                                                x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                                                y = (panOffset.y + panChange.y).coerceIn(-maxY, maxY),
+                                                            )
+                                                            event.changes.forEach { it.consume() }
+                                                        } else {
+                                                            val change = event.changes.firstOrNull { it.pressed } ?: break
+                                                            val delta = change.position - change.previousPosition
+                                                            totalDx += delta.x
+                                                            totalDy += delta.y
+                                                            if (!verticalDismissMode &&
+                                                                totalDy > touchSlop &&
+                                                                abs(totalDy) > abs(totalDx) * 1.2f
+                                                            ) {
+                                                                verticalDismissMode = true
+                                                            }
+                                                            if (verticalDismissMode) {
+                                                                dismissDragY = (dismissDragY + delta.y).coerceAtLeast(0f)
+                                                                change.consume()
+                                                            }
+                                                        }
+                                                    } while (true)
+
+                                                    if (scale <= 1.01f) {
+                                                        scale = 1f
+                                                        panOffset = Offset.Zero
+                                                    }
+                                                    if (verticalDismissMode && dismissDragY > dismissThresholdPx) {
+                                                        closeGallery()
+                                                    } else {
+                                                        dismissDragY = 0f
+                                                    }
+                                                }
+                                            },
+                                    )
+                                }
+
+                                failed -> {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.BrokenImage,
+                                            contentDescription = null,
+                                            tint = Color.White.copy(alpha = 0.7f),
+                                            modifier = Modifier.size(44.dp),
+                                        )
+                                        Text(
+                                            text = "Unable to load full-resolution image",
+                                            color = Color.White.copy(alpha = 0.8f),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                        )
+                                        Button(
+                                            onClick = {
+                                                retryTokens[id] = (retryTokens[id] ?: 0) + 1
+                                            },
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = Color(0xFF0A84FF),
+                                                contentColor = Color.White,
+                                            ),
+                                        ) {
+                                            Text("Retry")
+                                        }
+                                    }
+                                }
+
+                                else -> {
+                                    CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 3.dp,
+                                        modifier = Modifier.size(36.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Optional prev/next circle buttons (`40.dp × 40.dp`, matching `macos-image-gallery-*.png`)
+                    if (attachmentIds.size > 1) {
+                        val canPrev = pagerState.currentPage > 0
+                        val canNext = pagerState.currentPage < attachmentIds.lastIndex
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .alpha(if (canPrev) 0.9f else 0.25f)
+                                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                                    .clickable(enabled = canPrev) {
+                                        coroutineScope.launch {
+                                            pagerState.animateScrollToPage(pagerState.currentPage - 1)
+                                        }
+                                    }
+                                    .semantics { contentDescription = "Previous image" },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ChevronLeft,
+                                    contentDescription = "Previous image",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(24.dp),
+                                )
+                            }
+
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .alpha(if (canNext) 0.9f else 0.25f)
+                                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                                    .clickable(enabled = canNext) {
+                                        coroutineScope.launch {
+                                            pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                                        }
+                                    }
+                                    .semantics { contentDescription = "Next image" },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = "Next image",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(24.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Bottom metadata bar: <width> × <height> · <size>
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val width = currentMeta?.width ?: currentDecoded?.width
+                    val height = currentMeta?.height ?: currentDecoded?.height
+                    val sizeBytes = currentMeta?.sizeBytes ?: currentDecoded?.sizeBytes
+                    if (width != null && height != null && sizeBytes != null) {
+                        Text(
+                            text = "$width × $height",
+                            color = Color.White.copy(alpha = 0.8f),
+                            fontSize = 12.sp,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFeatureSettings = "tnum",
+                            ),
+                        )
+                        Text(
+                            text = "·",
+                            color = Color.White.copy(alpha = 0.4f),
+                            fontSize = 12.sp,
+                        )
+                        Text(
+                            text = formatAttachmentByteCount(sizeBytes),
+                            color = Color.White.copy(alpha = 0.8f),
+                            fontSize = 12.sp,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFeatureSettings = "tnum",
+                            ),
+                        )
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    Text(
+                        text = "Double-tap to zoom",
+                        color = Color.White.copy(alpha = 0.55f),
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+        }
+    }
+}
+
+internal fun formatAttachmentByteCount(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(Locale.US, "%.0f KB", kb)
+    val mb = kb / 1024.0
+    return String.format(Locale.US, "%.1f MB", mb)
+}

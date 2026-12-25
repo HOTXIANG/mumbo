@@ -32,6 +32,46 @@ public sealed class AudioMeterTests
     }
 
     [Fact]
+    public void StandardizedLogDbfsScale_MapsMinusSixtyToZeroAndFormatsLabels()
+    {
+        Assert.Equal(-60.0f, AudioMeterModel.MeterFloorDbfs, precision: 4);
+        Assert.Equal(0.0f, AudioMeterModel.MeterCeilingDbfs, precision: 4);
+
+        Assert.Equal(-60.0f, AudioMeterModel.NormalizedToDbfs(0f), precision: 4);
+        Assert.Equal(-45.0f, AudioMeterModel.NormalizedToDbfs(0.25f), precision: 4);
+        Assert.Equal(-30.0f, AudioMeterModel.NormalizedToDbfs(0.50f), precision: 4);
+        Assert.Equal(0.0f, AudioMeterModel.NormalizedToDbfs(1f), precision: 4);
+        Assert.Equal(-60.0f, AudioMeterModel.NormalizedToDbfs(float.NaN), precision: 4);
+
+        Assert.Equal(0f, AudioMeterModel.DbfsToNormalized(-60f), precision: 4);
+        Assert.Equal(0.25f, AudioMeterModel.DbfsToNormalized(-45f), precision: 4);
+        Assert.Equal(0.50f, AudioMeterModel.DbfsToNormalized(-30f), precision: 4);
+        Assert.Equal(1f, AudioMeterModel.DbfsToNormalized(0f), precision: 4);
+        Assert.Equal(1f, AudioMeterModel.DbfsToNormalized(6f), precision: 4);
+        Assert.Equal(0f, AudioMeterModel.DbfsToNormalized(-90f), precision: 4);
+        Assert.Equal(0f, AudioMeterModel.DbfsToNormalized(float.NaN), precision: 4);
+
+        Assert.Equal(0f, AudioMeterModel.AmplitudeToNormalizedDbfs(0f), precision: 4);
+        Assert.Equal(0f, AudioMeterModel.AmplitudeToNormalizedDbfs(-0.5f), precision: 4);
+        Assert.Equal(0f, AudioMeterModel.AmplitudeToNormalizedDbfs(float.NaN), precision: 4);
+        Assert.Equal(0f, AudioMeterModel.AmplitudeToNormalizedDbfs(0.001f), precision: 3); // -60 dBFS
+        Assert.InRange(AudioMeterModel.AmplitudeToNormalizedDbfs(0.1f), 0.66f, 0.67f); // -20 dBFS -> 40/60
+        Assert.Equal(1f, AudioMeterModel.AmplitudeToNormalizedDbfs(1f), precision: 4);
+
+        Assert.Equal("-60 dBFS", AudioMeterModel.FormatDbfs(0f));
+        Assert.Equal("-\u221E dBFS", AudioMeterModel.FormatDbfs(0f, showInfinityAtFloor: true));
+        Assert.Equal("-45 dBFS", AudioMeterModel.FormatDbfs(0.25f));
+        Assert.Equal("-30 dBFS", AudioMeterModel.FormatDbfs(0.50f));
+        Assert.Equal("0 dBFS", AudioMeterModel.FormatDbfs(1f));
+
+        Assert.Equal(0.25f, VadMeterZones.DefaultLowerThreshold, precision: 4);
+        Assert.Equal(0.50f, VadMeterZones.DefaultUpperThreshold, precision: 4);
+
+        Assert.Equal(1f, AudioMeterModel.DisplayMeterLevel(0.1f, 1.0f), precision: 4);
+        Assert.Equal(0f, AudioMeterModel.DisplayMeterLevel(0f, float.NaN), precision: 4);
+    }
+
+    [Fact]
     public void ComputeRmsAndPeak_HandlesEmptySilenceSignalAndNonFiniteSamples()
     {
         Assert.Equal(0f, AudioMeterModel.ComputeRms(ReadOnlySpan<float>.Empty));

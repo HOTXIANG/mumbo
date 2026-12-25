@@ -61,7 +61,11 @@ final class AudioProfileTests: XCTestCase {
         XCTAssertEqual(music.noiseCancellationMode, .none)
 
         XCTAssertTrue(AudioProcessingConfig.preset(.musicHiFi).isDAWSafe)
+        XCTAssertFalse(AudioProcessingConfig.preset(.musicHiFi).effectivePostVADAGC)
         XCTAssertFalse(AudioProcessingConfig.preset(.voice).isDAWSafe)
+        XCTAssertTrue(AudioProcessingConfig.preset(.voice).effectivePostVADAGC)
+        XCTAssertTrue(AudioProcessingConfig.preset(.lowBandwidth).effectivePostVADAGC)
+        XCTAssertFalse(AudioProcessingConfig(profile: .musicHiFi, autoGainControl: true).effectivePostVADAGC)
     }
 
     func testBackwardCompatibleJSONDecoding() throws {

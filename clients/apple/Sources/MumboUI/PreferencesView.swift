@@ -760,6 +760,12 @@ public struct PreferencesView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+
+                Toggle("Auto Gain Control", isOn: $preferences.autoGainControlEnabled)
+                    .disabled(isPostVADAGCBypassed)
+                Text(autoGainControlDescription)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             Section(l10n("Audio Loopback Test")) {
@@ -807,6 +813,17 @@ public struct PreferencesView: View {
             isAudioTabVisible = false
             store.releaseAudioLease(.inputSettings)
         }
+    }
+
+    private var isPostVADAGCBypassed: Bool {
+        preferences.hiResAudioEnabled || store.voiceTransport.audioProcessingConfig.profile == .musicHiFi
+    }
+
+    private var autoGainControlDescription: String {
+        if isPostVADAGCBypassed {
+            return "Automatically bypassed in Music Hi-Fi / Hi-Res Audio mode to preserve dynamic range."
+        }
+        return "Applies speech-only gain leveling after the VAD gate so continuous speech never decays below threshold or pumps during silence."
     }
 
     private var microphoneMeterStatusLabel: String {

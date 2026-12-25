@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -193,13 +195,88 @@ type ObjectBackend interface {
 
 // S3Config holds optional S3-compatible bucket configuration.
 type S3Config struct {
-	Bucket   string
-	Endpoint string
-	Region   string
-	Prefix   string
+	Bucket          string
+	Endpoint        string
+	Region          string
+	Prefix          string
+	AccessKeyID     string
+	SecretAccessKey string
+	PathStyle       bool
 }
 
 // Enabled reports whether an S3 bucket is configured.
 func (c S3Config) Enabled() bool {
 	return strings.TrimSpace(c.Bucket) != ""
+}
+
+// Validate checks S3Config when an S3 bucket is configured.
+// Error messages never echo credentials or embedded endpoint userinfo.
+func (c S3Config) Validate() error {
+	if !c.Enabled() {
+		return nil
+	}
+	if hasControlChars(c.Bucket) {
+		return errors.New("invalid MUMBO_ATTACHMENT_S3_BUCKET: must not contain control characters")
+	}
+	bucket := strings.TrimSpace(c.Bucket)
+	if strings.ContainsAny(bucket, `/\?# `) || strings.Contains(bucket, "..") {
+		return errors.New("invalid MUMBO_ATTACHMENT_S3_BUCKET: must not contain slashes, spaces, or control characters")
+	}
+	if hasControlChars(c.Region) {
+		return errors.New("invalid MUMBO_ATTACHMENT_S3_REGION: must not contain control characters")
+	}
+	if hasControlChars(c.Prefix) {
+		return errors.New("invalid MUMBO_ATTACHMENT_S3_PREFIX: must not contain control characters")
+	}
+	if hasControlChars(c.AccessKeyID) {
+		return errors.New("invalid MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID: must not contain control characters")
+	}
+	accessKeyID := strings.TrimSpace(c.AccessKeyID)
+	if accessKeyID == "" {
+		return errors.New("MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID must be set when MUMBO_ATTACHMENT_S3_BUCKET is configured")
+	}
+	if hasControlChars(c.SecretAccessKey) {
+		return errors.New("invalid MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY: must not contain control characters")
+	}
+	secretAccessKey := strings.TrimSpace(c.SecretAccessKey)
+	if secretAccessKey == "" {
+		return errors.New("MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY must be set when MUMBO_ATTACHMENT_S3_BUCKET is configured")
+	}
+	if hasControlChars(c.Endpoint) {
+		return errors.New("invalid MUMBO_ATTACHMENT_S3_ENDPOINT: must not contain control characters")
+	}
+	endpoint := strings.TrimSpace(c.Endpoint)
+	if endpoint != "" {
+		candidate := endpoint
+		if !strings.Contains(candidate, "://") {
+			candidate = "https://" + candidate
+		}
+		u, err := url.Parse(candidate)
+		if err != nil {
+			return errors.New("invalid MUMBO_ATTACHMENT_S3_ENDPOINT: malformed URL")
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return fmt.Errorf("invalid MUMBO_ATTACHMENT_S3_ENDPOINT: unsupported scheme %q (must be http or https)", u.Scheme)
+		}
+		if u.User != nil {
+			return errors.New("invalid MUMBO_ATTACHMENT_S3_ENDPOINT: embedded credentials are not allowed")
+		}
+		if strings.TrimSpace(u.Hostname()) == "" {
+			return errors.New("invalid MUMBO_ATTACHMENT_S3_ENDPOINT: host must not be empty")
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("invalid MUMBO_ATTACHMENT_S3_ENDPOINT: query parameters and fragments are not allowed")
+		}
+	}
+	return nil
+}
+
+func hasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }

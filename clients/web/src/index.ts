@@ -3,6 +3,22 @@
  * Mirrors protocol/openapi.yaml 1:1. Zero runtime dependencies.
  */
 
+import {
+  isAllowedAttachmentMimeType,
+  isValidAttachmentId,
+  normalizeMimeType,
+  redactSecretsFromError,
+  sanitizeUploadFilename,
+  validateAttachmentIds,
+} from "./attachments.ts";
+import type {
+  Attachment,
+  AttachmentDownloadResult,
+  AttachmentVariant,
+  MessageMutationResponse,
+  SendChannelMessageRequest,
+} from "./attachments.ts";
+
 export interface HealthResponse {
   status: string;
 }
@@ -332,6 +348,166 @@ export class MumboAPIClient {
     }
   }
 
+  async uploadAttachment(options: {
+    file: Blob;
+    filename?: string;
+    channelId?: string;
+    recipientIdentity?: string;
+    token: string;
+    signal?: AbortSignal;
+  }): Promise<Attachment> {
+    const token = options.token.trim();
+    if (!token) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    if (options.file.type && !isAllowedAttachmentMimeType(options.file.type)) {
+      throw new MumboAPIError(
+        415,
+        "unsupported_media_type",
+        "Unsupported image type. Use PNG, JPEG, WebP, or GIF.",
+      );
+    }
+    const formData = new FormData();
+    const safeName = sanitizeUploadFilename(options.filename ?? "image.jpg");
+    formData.append("file", options.file, safeName);
+    if (options.channelId && options.channelId.trim()) {
+      formData.append("channel_id", options.channelId.trim());
+    }
+    if (options.recipientIdentity && options.recipientIdentity.trim()) {
+      formData.append("recipient_identity", options.recipientIdentity.trim());
+    }
+
+    const res = await this.fetchImpl(`${this.baseUrl}/api/v1/attachments`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: formData,
+      signal: options.signal,
+    });
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [token]);
+    }
+    return (await res.json()) as Attachment;
+  }
+
+  async downloadAttachment(
+    attachmentId: string,
+    options: {
+      token: string;
+      variant?: AttachmentVariant;
+      ifNoneMatch?: string | null;
+      signal?: AbortSignal;
+    },
+  ): Promise<AttachmentDownloadResult> {
+    if (!isValidAttachmentId(attachmentId)) {
+      throw new MumboAPIError(400, "invalid_attachment_id", "Invalid attachment ID format.");
+    }
+    const token = options.token.trim();
+    if (!token) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const variant: AttachmentVariant = options.variant === "thumb" ? "thumb" : "original";
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+    };
+    if (options.ifNoneMatch && options.ifNoneMatch.trim().length > 0) {
+      headers["If-None-Match"] = options.ifNoneMatch.trim();
+    }
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/attachments/${encodeURIComponent(attachmentId)}?variant=${variant}`,
+      {
+        method: "GET",
+        headers,
+        cache: "no-store",
+        signal: options.signal,
+      },
+    );
+
+    if (res.status === 304) {
+      return {
+        status: "not_modified",
+        attachmentId,
+        variant,
+        eTag: res.headers.get("etag") ?? options.ifNoneMatch ?? null,
+      };
+    }
+
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [token]);
+    }
+
+    const data = await res.arrayBuffer();
+    const mimeType =
+      normalizeMimeType(res.headers.get("content-type") ?? "") || "application/octet-stream";
+    const blob = typeof Blob !== "undefined" ? new Blob([data], { type: mimeType }) : undefined;
+    return {
+      status: "ok",
+      attachmentId,
+      variant,
+      data,
+      blob,
+      mimeType,
+      eTag: res.headers.get("etag"),
+    };
+  }
+
+  async sendChannelMessage(
+    channelId: string,
+    body: SendChannelMessageRequest,
+    token: string,
+  ): Promise<MessageMutationResponse> {
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const sanitizedIds = body.attachment_ids
+      ? validateAttachmentIds(body.attachment_ids)
+      : undefined;
+    const payload: SendChannelMessageRequest = {
+      ...body,
+      ...(sanitizedIds && sanitizedIds.length > 0 ? { attachment_ids: sanitizedIds } : {}),
+    };
+    if (!sanitizedIds || sanitizedIds.length === 0) {
+      delete payload.attachment_ids;
+    }
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(channelId)}/messages`,
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as MessageMutationResponse;
+  }
+
+  private async parseAPIError(
+    res: Response,
+    secrets: readonly (string | null | undefined)[] = [],
+  ): Promise<MumboAPIError> {
+    let code = "http_error";
+    let message = `HTTP ${res.status}`;
+    try {
+      const parsed = (await res.json()) as Partial<APIErrorEnvelope>;
+      if (parsed.error?.code) code = redactSecretsFromError(parsed.error.code, secrets);
+      if (parsed.error?.message) message = redactSecretsFromError(parsed.error.message, secrets);
+    } catch {
+      // Fallback to HTTP status message when response body is not JSON.
+    }
+    return new MumboAPIError(res.status, code, message);
+  }
+
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
     const headers: Record<string, string> = { Accept: "application/json" };
     const init: RequestInit = { method, headers };
@@ -453,6 +629,7 @@ export interface MumboTextMessagePayload {
   /** Informational only; receivers MUST replace with local active channel ID. */
   channel_id?: string;
   body: string;
+  attachment_ids?: string[];
   operation: MumboTextOperation;
   generated: boolean;
   sent_at: string;
@@ -532,20 +709,37 @@ export type {
 } from "./events.ts";
 
 export {
+  DEFAULT_AUDIO_QUALITY_SETTINGS,
   DEFAULT_LIVEKIT_ROOM_OPTIONS,
+  DEFAULT_POST_VAD_AGC_CONFIG,
+  DEFAULT_SAMPLE_RATE_HZ,
+  DEFAULT_VOICE_BITRATE_BPS,
   LiveKitWebVoiceTransport,
+  MAX_OPUS_BITRATE_BPS,
+  MIN_OPUS_BITRATE_BPS,
   RemoteTrackAudioMixer,
+  SUPPORTED_BITRATE_TIERS_BPS,
   aggregateRtcStatsReports,
+  buildAudioCaptureDefaults,
+  buildAudioPublishDefaults,
   buildLiveKitRoomOptions,
+  clampBitrateBps,
+  createPostVADAGCState,
+  effectivePostVADAGCEnabled,
+  formatBitrateTierLabel,
   isDuplicateIdentityReason,
   mapLiveKitConnectionQuality,
+  processPostVADAGCFrame,
   resolveLocalSpeakingState,
+  softLimitSample,
   validateE2EEConfig,
 } from "./livekit-transport.ts";
 export type {
+  AudioQualitySettings,
   E2EEConfig,
   E2EEKeyDerivation,
   ExternalE2EEKeyProviderLike,
+  LiveKitAudioPublishDefaults,
   LiveKitByteStreamReaderLike,
   LiveKitEventHandler,
   LiveKitExtendedSnapshot,
@@ -560,6 +754,10 @@ export type {
   LiveKitTrackLike,
   LiveKitWebVoiceTransportOptions,
   LocalSpeakingStateInput,
+  PostVADAGCConfig,
+  PostVADAGCFrameInput,
+  PostVADAGCFrameResult,
+  PostVADAGCState,
   RTCStatsReportLike,
   ValidatedE2EEMetadata,
   WebAudioContextLike,
@@ -593,6 +791,54 @@ export type {
   LoopbackStateSnapshot,
   LoopbackTelemetry,
 } from "./loopback.ts";
+
+export {
+  ATTACHMENT_ID_PATTERN,
+  ATTACHMENT_UPLOAD_LIMITS,
+  BoundedAttachmentObjectUrlCache,
+  DEFAULT_ATTACHMENT_CACHE_MAX_BYTES,
+  DEFAULT_ATTACHMENT_CACHE_MAX_ENTRIES,
+  GALLERY_MAX_ZOOM,
+  GALLERY_MIN_ZOOM,
+  GALLERY_ZOOM_STEP,
+  buildAttachmentCacheKey,
+  buildJpegQualitySchedule,
+  clampGalleryZoom,
+  compressImageBlob,
+  computeScaledDimensions,
+  detectAnimatedGif,
+  extensionForAttachmentMime,
+  formatAttachmentBytes,
+  formatAttachmentDimensions,
+  generateClientMessageUuid,
+  isAllowedAttachmentMimeType,
+  isValidAttachmentId,
+  normalizeCacheServerUrl,
+  normalizeMimeType,
+  redactSecretsFromError,
+  replaceFilenameExtension,
+  sanitizeUploadFilename,
+  selectCompressionPlan,
+  stepGalleryIndex,
+  validateAttachmentIds,
+} from "./attachments.ts";
+export type {
+  AllowedAttachmentMimeType,
+  Attachment,
+  AttachmentCacheScope,
+  AttachmentDownloadResult,
+  AttachmentUploadLimits,
+  AttachmentVariant,
+  BoundedAttachmentObjectUrlCacheOptions,
+  CachedAttachmentObjectUrlEntry,
+  ChannelMessageDTO,
+  CompressedImageResult,
+  CompressionPlan,
+  ImageCompressionBitmapLike,
+  ImageCompressionDeps,
+  MessageMutationResponse,
+  SendChannelMessageRequest,
+} from "./attachments.ts";
 
 /**
  * Lazily mounts the Vite + Preact web client UI into `container` without

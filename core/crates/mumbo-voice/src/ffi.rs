@@ -83,6 +83,9 @@ struct FfiStateSnapshot {
     audio_profile: AudioProfile,
     auto_reconnect: bool,
     force_relay: bool,
+    target_bitrate_bps: u64,
+    hi_res_audio: bool,
+    auto_gain_control: bool,
     e2ee: E2eeKeyStatus,
     room_name: Option<String>,
     channel_id: Option<String>,
@@ -215,6 +218,10 @@ impl VoiceSession {
             audio_profile: options.audio_profile,
             auto_reconnect: options.auto_reconnect,
             force_relay: options.force_relay,
+            target_bitrate_bps: crate::AudioPublishParams::from_media_options(&options)
+                .max_bitrate_bps,
+            hi_res_audio: options.hi_res_audio,
+            auto_gain_control: options.auto_gain_control,
             e2ee,
             room_name: self.active_room.clone(),
             channel_id: self.active_channel_id.clone(),
@@ -338,6 +345,9 @@ pub unsafe extern "C" fn mumbo_voice_connect(
                 deafened: current.deafened,
                 auto_reconnect: current.auto_reconnect,
                 force_relay: current.force_relay,
+                target_bitrate_bps: current.target_bitrate_bps,
+                hi_res_audio: current.hi_res_audio,
+                auto_gain_control: current.auto_gain_control,
                 ..VoiceMediaOptions::default()
             }
         });
@@ -545,6 +555,51 @@ pub unsafe extern "C" fn mumbo_voice_set_connection_options(
         match session
             .transport
             .set_connection_options(auto_reconnect, force_relay)
+        {
+            Ok(()) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Updates user-selectable audio quality settings (`target_bitrate_bps` in bps,
+/// `hi_res_audio`, and speech-only post-VAD `post_vad_agc_enabled`).
+/// Passing `0` for `target_bitrate_bps` resets to the channel preset default (`128_000` for voice).
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_audio_quality(
+    handle: *mut MumboVoiceHandle,
+    target_bitrate_bps: u32,
+    hi_res_audio: bool,
+    post_vad_agc_enabled: bool,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        let target = if target_bitrate_bps == 0 {
+            None
+        } else {
+            Some(crate::clamp_bitrate_bps(u64::from(target_bitrate_bps)))
+        };
+        match session
+            .transport
+            .set_audio_quality(target, hi_res_audio, post_vad_agc_enabled)
         {
             Ok(()) => {
                 session.last_error = None;
@@ -2651,6 +2706,74 @@ mod tests {
             );
             assert!(!mumbo_voice_is_local_mic_preview_active(handle));
             assert_eq!(mumbo_voice_local_mic_preview_level(handle), 0.0);
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_set_audio_quality_roundtrip_and_connect_carryover() {
+        let handle = mumbo_voice_create();
+        assert!(!handle.is_null());
+        unsafe {
+            assert_eq!(
+                mumbo_voice_set_audio_quality(ptr::null_mut(), 256_000, true, false),
+                MUMBO_VOICE_ERR_NULL
+            );
+
+            let initial = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(initial["target_bitrate_bps"], 128_000);
+            assert_eq!(initial["hi_res_audio"], false);
+            assert_eq!(initial["auto_gain_control"], true);
+
+            assert_eq!(
+                mumbo_voice_set_audio_quality(handle, 320_000, true, false),
+                MUMBO_VOICE_OK
+            );
+            let updated = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(updated["target_bitrate_bps"], 320_000);
+            assert_eq!(updated["hi_res_audio"], true);
+            assert_eq!(updated["auto_gain_control"], false);
+
+            // Connecting without explicit `options` preserves audio quality preferences.
+            let join_json = CString::new(
+                serde_json::json!({
+                    "url": "ws://127.0.0.1:7880",
+                    "token": "join-tok",
+                    "channel_id": "general",
+                    "room_name": "mumbo-general",
+                    "identity": "alice",
+                    "display_name": "Alice"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, join_json.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let connected = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(connected["target_bitrate_bps"], 320_000);
+            assert_eq!(connected["hi_res_audio"], true);
+            assert_eq!(connected["auto_gain_control"], false);
+
+            // Clamps out-of-range bitrate and resets on 0.
+            assert_eq!(
+                mumbo_voice_set_audio_quality(handle, 999_999, false, true),
+                MUMBO_VOICE_OK
+            );
+            assert_eq!(
+                read_and_free(mumbo_voice_state_json(handle))["target_bitrate_bps"],
+                510_000
+            );
+            assert_eq!(
+                mumbo_voice_set_audio_quality(handle, 0, false, true),
+                MUMBO_VOICE_OK
+            );
+            assert_eq!(
+                read_and_free(mumbo_voice_state_json(handle))["target_bitrate_bps"],
+                128_000
+            );
 
             mumbo_voice_destroy(handle);
         }

@@ -5,7 +5,8 @@
  * clients (Windows WinUI 3 via P/Invoke and other C ABI callers).
  *
  * Ownership rules:
- * - mumbo_core_version() returns a static NUL-terminated UTF-8 string; DO NOT free it.
+ * - mumbo_core_version() and mumbo_core_sniff_image_mime() return static
+ *   NUL-terminated UTF-8 strings (or NULL); DO NOT free them.
  * - All other non-null char* return values (mumbo_core_build_channel_tree_json,
  *   mumbo_core_flatten_channel_tree_json, mumbo_core_filter_channel_tree_json,
  *   mumbo_core_validate_channel_switch_json, mumbo_core_parse_deep_link_json,
@@ -23,6 +24,8 @@
 #ifndef MUMBO_CORE_H
 #define MUMBO_CORE_H
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -171,6 +174,25 @@ char *mumbo_core_validate_channel_switch_json(
  * Free non-null results with mumbo_core_free_string().
  */
 char *mumbo_core_parse_deep_link_json(const char *raw_url_utf8);
+
+/**
+ * Validates whether id_utf8 matches the canonical attachment ID format
+ * (^att_[0-9a-f]{32}$, lowercase hex only).
+ *
+ * Returns false on NULL pointers, invalid UTF-8, malformed IDs, or internal panic.
+ */
+bool mumbo_core_validate_attachment_id(const char *id_utf8);
+
+/**
+ * Sniffs the image MIME type from raw magic bytes and returns a static
+ * NUL-terminated UTF-8 string ("image/png", "image/jpeg", "image/webp",
+ * or "image/gif").
+ *
+ * Returns NULL for NULL pointers, empty/truncated/unrecognized buffers,
+ * lengths exceeding PTRDIFF_MAX/isize::MAX, SVG/HTML/executables, or internal
+ * panic. The caller must NOT free the returned pointer.
+ */
+const char *mumbo_core_sniff_image_mime(const uint8_t *data, size_t len);
 
 /**
  * Destroys a handle previously returned by mumbo_core_mcp_create().

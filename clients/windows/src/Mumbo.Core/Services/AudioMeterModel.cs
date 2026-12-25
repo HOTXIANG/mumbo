@@ -52,6 +52,15 @@ public sealed class AudioMeterModel
     /// <summary>Default linear peak decay rate in normalized units per second.</summary>
     public const float DefaultPeakDecayPerSecond = 0.65f;
 
+    /// <summary>Minimum decibel floor for standardized logarithmic dBFS meter and VAD scaling (<c>-60.0 dBFS</c> -&gt; <c>0.0</c>).</summary>
+    public const float MeterFloorDbfs = -60.0f;
+
+    /// <summary>Maximum decibel ceiling for standardized logarithmic dBFS meter and VAD scaling (<c>0.0 dBFS</c> -&gt; <c>1.0</c>).</summary>
+    public const float MeterCeilingDbfs = 0.0f;
+
+    /// <summary>Minimum linear amplitude clamped before <c>log10</c> so silence and denormals stay finite (<c>-120 dBFS</c>).</summary>
+    public const float MinimumLogAmplitude = 1e-6f;
+
     /// <summary>Sub-audible threshold below which decaying levels snap cleanly to zero.</summary>
     public const float SilenceFloor = 0.0005f;
 
@@ -225,6 +234,78 @@ public sealed class AudioMeterModel
     /// <summary>Clamps any raw level to [0, 1], mapping NaN and infinities safely to 0.</summary>
     public static float ClampLevel(float rawLevel) =>
         float.IsFinite(rawLevel) ? Math.Clamp(rawLevel, 0f, 1f) : 0f;
+
+    /// <summary>
+    /// Converts a normalized <c>[0.0, 1.0]</c> meter or VAD level to decibels relative to full scale
+    /// (<c>[-60.0, 0.0] dBFS</c>). Non-finite inputs sanitize safely to <see cref="MeterFloorDbfs"/>.
+    /// </summary>
+    public static float NormalizedToDbfs(float normalized)
+    {
+        if (!float.IsFinite(normalized))
+        {
+            return MeterFloorDbfs;
+        }
+
+        float clamped = Math.Clamp(normalized, 0f, 1f);
+        return MeterFloorDbfs + clamped * (MeterCeilingDbfs - MeterFloorDbfs);
+    }
+
+    /// <summary>
+    /// Converts a decibel value in <c>[-60.0, 0.0] dBFS</c> to the normalized meter/VAD scale <c>[0.0, 1.0]</c>.
+    /// Non-finite inputs sanitize safely to <c>0.0</c>.
+    /// </summary>
+    public static float DbfsToNormalized(float dbfs)
+    {
+        if (!float.IsFinite(dbfs))
+        {
+            return 0f;
+        }
+
+        return Math.Clamp((dbfs - MeterFloorDbfs) / (MeterCeilingDbfs - MeterFloorDbfs), 0f, 1f);
+    }
+
+    /// <summary>
+    /// Converts a linear amplitude (<c>[0.0, 1.0]</c>) onto the normalized logarithmic dBFS scale
+    /// (<c>[0.0, 1.0]</c>) covering <c>[-60.0 dBFS, 0.0 dBFS]</c>.
+    /// Zero, negative, and non-finite inputs sanitize safely to <c>0.0</c>.
+    /// </summary>
+    public static float AmplitudeToNormalizedDbfs(float amplitude)
+    {
+        if (!float.IsFinite(amplitude) || amplitude <= 0f)
+        {
+            return 0f;
+        }
+
+        float clamped = Math.Clamp(amplitude, MinimumLogAmplitude, 1f);
+        float dbfs = 20.0f * MathF.Log10(clamped);
+        return DbfsToNormalized(dbfs);
+    }
+
+    /// <summary>
+    /// Formats a normalized <c>[0.0, 1.0]</c> meter or VAD threshold level as a human-readable dBFS label.
+    /// </summary>
+    public static string FormatDbfs(float normalized, bool showInfinityAtFloor = false)
+    {
+        float clamped = ClampLevel(normalized);
+        if (showInfinityAtFloor && clamped <= 0f)
+        {
+            return "-\u221E dBFS";
+        }
+
+        int db = (int)MathF.Round(NormalizedToDbfs(clamped));
+        return $"{(db == 0 ? 0 : db)} dBFS";
+    }
+
+    /// <summary>
+    /// Combines sanitized RMS and peak linear amplitudes into a responsive logarithmic dBFS
+    /// display meter value in <c>[0.0, 1.0]</c> mapped over <c>[-60.0 dBFS, 0.0 dBFS]</c>.
+    /// </summary>
+    public static float DisplayMeterLevel(float rms, float peak)
+    {
+        float safeRms = ClampLevel(rms);
+        float safePeak = ClampLevel(peak);
+        return AmplitudeToNormalizedDbfs(Math.Max(safeRms, safePeak));
+    }
 
     /// <summary>
     /// Converts a peak decibel value (default floor -96 dB, matching NeoMumble's <c>(peak + 96) / 96</c>)

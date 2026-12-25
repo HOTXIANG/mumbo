@@ -10,6 +10,8 @@ namespace Mumbo.Windows.Controls;
 /// WinUI 3 replication of NeoMumble's <c>AudioBarView.swift</c> VU meter with
 /// 3-zone red/yellow/green VAD bands, continuous VU gradient mode, peak-hold tick mark,
 /// and optional lower/upper threshold marker lines.
+/// Level and threshold values use the shared normalized logarithmic dBFS scale
+/// (<c>[-60.0 dBFS, 0.0 dBFS]</c> -&gt; <c>[0.0, 1.0]</c>).
 /// </summary>
 public sealed partial class AudioBarControl : UserControl
 {

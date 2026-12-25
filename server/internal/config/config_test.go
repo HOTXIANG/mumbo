@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -789,5 +790,110 @@ func TestLoadFromEnvHybridAuth(t *testing.T) {
 	t.Setenv("MUMBO_AUTH_REFRESH_TOKEN_TTL", "1h")
 	if _, err := LoadFromEnv(); err == nil {
 		t.Fatal("expected error when refresh TTL < access TTL")
+	}
+}
+
+func TestLoadFromEnvAttachmentS3(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_DATA_PATH", "")
+	t.Setenv("MUMBO_ATTACHMENT_DIR", "")
+	t.Setenv("MUMBO_ATTACHMENT_S3_BUCKET", "")
+	t.Setenv("MUMBO_ATTACHMENT_S3_ENDPOINT", "")
+	t.Setenv("MUMBO_ATTACHMENT_S3_REGION", "")
+	t.Setenv("MUMBO_ATTACHMENT_S3_PREFIX", "")
+	t.Setenv("MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID", "")
+	t.Setenv("MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY", "")
+	t.Setenv("MUMBO_ATTACHMENT_S3_PATH_STYLE", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.EffectiveAttachmentBackend() != "memory" {
+		t.Fatalf("expected memory backend, got %q", cfg.EffectiveAttachmentBackend())
+	}
+	if cfg.AttachmentS3PathStyle {
+		t.Fatal("expected AttachmentS3PathStyle default false")
+	}
+	for _, key := range []string{
+		"MUMBO_ATTACHMENT_S3_BUCKET",
+		"MUMBO_ATTACHMENT_S3_ENDPOINT",
+		"MUMBO_ATTACHMENT_S3_REGION",
+		"MUMBO_ATTACHMENT_S3_PREFIX",
+		"MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID",
+		"MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY",
+		"MUMBO_ATTACHMENT_S3_PATH_STYLE",
+	} {
+		if cfg.FieldSource(key) != "default" {
+			t.Fatalf("expected default source for %s, got %q", key, cfg.FieldSource(key))
+		}
+	}
+
+	// Local disk backend detection.
+	t.Setenv("MUMBO_DATA_PATH", "./data/channels.json")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv local_disk: %v", err)
+	}
+	if cfg.EffectiveAttachmentBackend() != "local_disk" {
+		t.Fatalf("expected local_disk backend, got %q", cfg.EffectiveAttachmentBackend())
+	}
+
+	// Bucket without access key / secret fails closed.
+	t.Setenv("MUMBO_ATTACHMENT_S3_BUCKET", "mumbo-media")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error when bucket is set without S3 credentials")
+	}
+
+	t.Setenv("MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID", "AKIA-TEST")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error when bucket is set without secret access key")
+	}
+
+	// Invalid bool rejected.
+	t.Setenv("MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY", "super-secret-s3")
+	t.Setenv("MUMBO_ATTACHMENT_S3_PATH_STYLE", "not-a-bool")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for invalid MUMBO_ATTACHMENT_S3_PATH_STYLE")
+	}
+
+	// Embedded endpoint credentials rejected without echoing secret.
+	t.Setenv("MUMBO_ATTACHMENT_S3_PATH_STYLE", "true")
+	t.Setenv("MUMBO_ATTACHMENT_S3_ENDPOINT", "https://u:endpoint-secret-pw@s3.example.com")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for S3 endpoint with embedded credentials")
+	} else if strings.Contains(err.Error(), "endpoint-secret-pw") || strings.Contains(err.Error(), "super-secret-s3") {
+		t.Fatalf("config validation error leaked secret: %v", err)
+	}
+
+	// Valid override records env sources accurately.
+	t.Setenv("MUMBO_ATTACHMENT_S3_ENDPOINT", "http://127.0.0.1:9000")
+	t.Setenv("MUMBO_ATTACHMENT_S3_REGION", "us-west-2")
+	t.Setenv("MUMBO_ATTACHMENT_S3_PREFIX", "mumbo/attachments")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv valid S3: %v", err)
+	}
+	if cfg.EffectiveAttachmentBackend() != "s3" {
+		t.Fatalf("expected s3 backend, got %q", cfg.EffectiveAttachmentBackend())
+	}
+	s3Cfg := cfg.AttachmentS3Config()
+	if !s3Cfg.Enabled() || s3Cfg.Bucket != "mumbo-media" || s3Cfg.Region != "us-west-2" || s3Cfg.Prefix != "mumbo/attachments" || !s3Cfg.PathStyle {
+		t.Fatalf("unexpected AttachmentS3Config: %+v", s3Cfg)
+	}
+	for _, key := range []string{
+		"MUMBO_ATTACHMENT_S3_BUCKET",
+		"MUMBO_ATTACHMENT_S3_ENDPOINT",
+		"MUMBO_ATTACHMENT_S3_REGION",
+		"MUMBO_ATTACHMENT_S3_PREFIX",
+		"MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID",
+		"MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY",
+		"MUMBO_ATTACHMENT_S3_PATH_STYLE",
+	} {
+		if cfg.FieldSource(key) != "env" {
+			t.Fatalf("expected env source for %s, got %q", key, cfg.FieldSource(key))
+		}
 	}
 }

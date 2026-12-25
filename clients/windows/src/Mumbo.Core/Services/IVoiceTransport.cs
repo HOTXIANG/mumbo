@@ -46,6 +46,19 @@ public interface IVoiceTransport
     Task SetOutputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
 
+    uint AudioBitrateBps => AudioQualityDefaults.DefaultBitrateBps;
+
+    bool HiResAudioEnabled => false;
+
+    bool AutoGainControlEnabled => true;
+
+    Task SetAudioQualityAsync(
+        uint targetBitrateBps,
+        bool hiResAudio,
+        bool postVadAgcEnabled,
+        CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+
     LoopbackMode LoopbackMode => LoopbackMode.Off;
 
     double LoopbackGain => LoopbackDefaults.DefaultGain;
@@ -123,6 +136,12 @@ public sealed class MockVoiceTransport : IVoiceTransport
 
     public string? SelectedOutputDeviceId { get; private set; }
 
+    public uint AudioBitrateBps { get; private set; } = AudioQualityDefaults.DefaultBitrateBps;
+
+    public bool HiResAudioEnabled { get; private set; }
+
+    public bool AutoGainControlEnabled { get; private set; } = true;
+
     public LoopbackMode LoopbackMode { get; private set; } = LoopbackMode.Off;
 
     public double LoopbackGain { get; private set; } = LoopbackDefaults.DefaultGain;
@@ -172,7 +191,7 @@ public sealed class MockVoiceTransport : IVoiceTransport
     public Task SetInputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string? normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
+        string? normalized = AudioDeviceInfo.IsSystemDefaultSelection(deviceId) ? null : deviceId!.Trim();
         if (normalized is not null && !_inputDevices.Any(d => string.Equals(d.Id, normalized, StringComparison.Ordinal)))
         {
             throw new InvalidOperationException($"Input device not found: {normalized}");
@@ -186,13 +205,29 @@ public sealed class MockVoiceTransport : IVoiceTransport
     public Task SetOutputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string? normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
+        string? normalized = AudioDeviceInfo.IsSystemDefaultSelection(deviceId) ? null : deviceId!.Trim();
         if (normalized is not null && !_outputDevices.Any(d => string.Equals(d.Id, normalized, StringComparison.Ordinal)))
         {
             throw new InvalidOperationException($"Output device not found: {normalized}");
         }
 
         SelectedOutputDeviceId = normalized;
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    public Task SetAudioQualityAsync(
+        uint targetBitrateBps,
+        bool hiResAudio,
+        bool postVadAgcEnabled,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        AudioBitrateBps = targetBitrateBps == 0
+            ? AudioQualityDefaults.DefaultBitrateBps
+            : AudioQualityDefaults.ClampBitrateBps(targetBitrateBps);
+        HiResAudioEnabled = hiResAudio;
+        AutoGainControlEnabled = postVadAgcEnabled;
         RaiseStateChanged();
         return Task.CompletedTask;
     }

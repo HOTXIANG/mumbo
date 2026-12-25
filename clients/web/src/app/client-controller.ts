@@ -5,14 +5,27 @@
  */
 
 import {
+  ATTACHMENT_UPLOAD_LIMITS,
+  BoundedAttachmentObjectUrlCache,
   MumboAPIClient,
   MumboEventStreamClient,
   MumboWebClientMCPBridge,
   MUMBO_REALTIME_TOPICS,
   MUMBO_STREAM_LIMITS,
+  buildAttachmentCacheKey,
+  clampBitrateBps,
+  compressImageBlob,
+  generateClientMessageUuid,
+  isAllowedAttachmentMimeType,
+  isValidAttachmentId,
+  redactSecretsFromError,
   resolveLocalSpeakingState,
+  sanitizeUploadFilename,
+  validateAttachmentIds,
 } from "../index.ts";
 import type {
+  AttachmentDownloadResult,
+  AttachmentVariant,
   Channel,
   LiveKitExtendedSnapshot,
   LiveKitRoomFactory,
@@ -45,14 +58,23 @@ import {
   applyPublicEvent,
   clampSilenceHoldMs,
   clampVadThresholds,
+  getUploadedAttachmentIds,
+  hasInFlightPendingAttachments,
+  isSystemDefaultDeviceId,
+  loadAudioPreferences,
+  resolveSelectedDeviceId,
   sanitizeIdentity,
+  saveAudioPreferences,
   snapVolumeGain,
 } from "./state.ts";
 import type {
+  AudioPreferencesState,
   ChatMessageEntry,
   MixerTrackId,
   MixerTrackState,
+  PendingAttachmentState,
   PreferencesTab,
+  StorageLike,
   ThemePreference,
   ToastNotice,
   ToastTone,
@@ -73,6 +95,11 @@ export interface MumboWebClientControllerOptions {
   initialHref?: string;
   localMicPreview?: LocalMicPreviewController;
   localMicPreviewDeps?: LocalMicPreviewDeps;
+  storage?: StorageLike | null;
+  createObjectUrl?: (blob: Blob) => string;
+  revokeObjectUrl?: (url: string) => void;
+  attachmentCacheMaxBytes?: number;
+  attachmentCacheMaxEntries?: number;
 }
 
 export class MumboWebClientController {
@@ -83,15 +110,28 @@ export class MumboWebClientController {
   private readonly localLoopback: WebAudioLocalLoopbackEngine;
   private readonly serverLoopback: DualRoomServerLoopbackEngine | null;
   private readonly localMicPreview: LocalMicPreviewController;
+  private readonly storage: StorageLike | null | undefined;
   private readonly listeners = new Set<(state: WebAppViewState) => void>();
   private readonly toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingChatTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly unregisterStreamHandlers: Array<() => void> = [];
+  private readonly createObjectUrl: (blob: Blob) => string;
+  private readonly revokeObjectUrl: (url: string) => void;
+  private readonly attachmentCache: BoundedAttachmentObjectUrlCache;
+  private readonly pendingUploadBlobs = new Map<
+    string,
+    { blob: Blob; filename: string; channelId: string }
+  >();
+  private readonly canceledPendingIds = new Set<string>();
+  private readonly inflightAttachmentLoads = new Map<string, Promise<string | null>>();
 
   private api: MumboAPIClient | null = null;
+  private activeJoinToken: string | null = null;
   private eventStream: MumboEventStreamClient | null = null;
   private state: WebAppViewState = {
     ...INITIAL_WEB_APP_STATE,
+    attachmentsById: {},
+    pendingAttachmentsByChannel: {},
     audioPrefs: { ...INITIAL_WEB_APP_STATE.audioPrefs },
     localMicPreview: { ...INITIAL_WEB_APP_STATE.localMicPreview, inputDevices: [], outputDevices: [] },
     mixerTracks: DEFAULT_MIXER_TRACKS.map((t) => ({ ...t })),
@@ -102,6 +142,7 @@ export class MumboWebClientController {
   private loopbackGen = 0;
   private nextToastId = 1;
   private nextMsgSeq = 1;
+  private nextAttachmentSeq = 1;
   private unsubSession?: () => void;
   private unsubExtended?: () => void;
   private unsubMicPreview?: () => void;
@@ -111,10 +152,51 @@ export class MumboWebClientController {
     this.transport = options.transport;
     this.session = new MumboWebSessionController(this.transport);
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+    this.createObjectUrl =
+      options.createObjectUrl ??
+      ((blob: Blob) => {
+        if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+          return URL.createObjectURL(blob);
+        }
+        return "";
+      });
+    this.revokeObjectUrl =
+      options.revokeObjectUrl ??
+      ((url: string) => {
+        if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(url);
+        }
+      });
+    this.attachmentCache = new BoundedAttachmentObjectUrlCache({
+      maxBytes: options.attachmentCacheMaxBytes,
+      maxEntries: options.attachmentCacheMaxEntries,
+      revokeObjectUrl: this.revokeObjectUrl,
+    });
     this.mcpBridge = new MumboWebClientMCPBridge({ platform: "web" });
     this.localLoopback = new WebAudioLocalLoopbackEngine();
+    this.storage = options.storage;
+    const initialAudioPrefs = loadAudioPreferences(this.storage);
+    this.state = {
+      ...this.state,
+      audioPrefs: initialAudioPrefs,
+    };
     this.localMicPreview =
       options.localMicPreview ?? new LocalMicPreviewController(options.localMicPreviewDeps);
+    this.localMicPreview.setInputGain(initialAudioPrefs.inputGain);
+    this.localMicPreview.setVadThresholds({
+      lower: initialAudioPrefs.vadLowerThreshold,
+      upper: initialAudioPrefs.vadUpperThreshold,
+      holdMs: initialAudioPrefs.vadSilenceHoldMs,
+    });
+    if (initialAudioPrefs.inputDeviceId) {
+      void this.localMicPreview.setInputDeviceId(initialAudioPrefs.inputDeviceId);
+    }
+    this.transport.setInputDeviceId?.(initialAudioPrefs.inputDeviceId);
+    void this.transport.setAudioQuality?.({
+      targetBitrateBps: initialAudioPrefs.audioBitrateBps,
+      hiResAudioEnabled: initialAudioPrefs.hiResAudioEnabled,
+      autoGainControlEnabled: initialAudioPrefs.autoGainControlEnabled,
+    });
     this.serverLoopback = options.roomFactory
       ? new DualRoomServerLoopbackEngine(options.roomFactory, (telemetry) => {
           if (this.state.loopback.mode === "server") {
@@ -156,7 +238,31 @@ export class MumboWebClientController {
       this.handleExtendedSnapshot(ext);
     });
     this.unsubMicPreview = this.localMicPreview.subscribe((preview) => {
-      this.patch({ localMicPreview: preview });
+      let nextAudioPrefs = this.state.audioPrefs;
+      let prefsChanged = false;
+      if (
+        preview.inputDevices.length > 0 &&
+        nextAudioPrefs.inputDeviceId !== null &&
+        resolveSelectedDeviceId(nextAudioPrefs.inputDeviceId, preview.inputDevices) === null
+      ) {
+        nextAudioPrefs = { ...nextAudioPrefs, inputDeviceId: null };
+        prefsChanged = true;
+        this.transport.setInputDeviceId?.(null);
+      }
+      if (
+        preview.outputDevices.length > 0 &&
+        nextAudioPrefs.outputDeviceId !== null &&
+        resolveSelectedDeviceId(nextAudioPrefs.outputDeviceId, preview.outputDevices) === null
+      ) {
+        nextAudioPrefs = { ...nextAudioPrefs, outputDeviceId: null };
+        prefsChanged = true;
+      }
+      if (prefsChanged) {
+        saveAudioPreferences(nextAudioPrefs, this.storage);
+        this.patch({ localMicPreview: preview, audioPrefs: nextAudioPrefs });
+      } else {
+        this.patch({ localMicPreview: preview });
+      }
     });
   }
 
@@ -240,53 +346,80 @@ export class MumboWebClientController {
     this.patch({ mixerTracks: DEFAULT_MIXER_TRACKS.map((t) => ({ ...t })) });
   }
 
+  private updateAudioPrefs(partial: Partial<AudioPreferencesState>): AudioPreferencesState {
+    const next: AudioPreferencesState = {
+      ...this.state.audioPrefs,
+      ...partial,
+      vadThresholdScaleVersion: this.state.audioPrefs.vadThresholdScaleVersion,
+    };
+    saveAudioPreferences(next, this.storage);
+    this.patch({ audioPrefs: next });
+    return next;
+  }
+
   async setInputDeviceId(deviceId: string | null): Promise<void> {
-    const normalized = deviceId && deviceId.trim().length > 0 ? deviceId.trim() : null;
-    this.patch({
-      audioPrefs: { ...this.state.audioPrefs, inputDeviceId: normalized },
-    });
+    const normalized = isSystemDefaultDeviceId(deviceId) ? null : deviceId!.trim();
+    this.updateAudioPrefs({ inputDeviceId: normalized });
+    this.transport.setInputDeviceId?.(normalized);
     await this.localMicPreview.setInputDeviceId(normalized);
   }
 
   setOutputDeviceId(deviceId: string | null): void {
-    const normalized = deviceId && deviceId.trim().length > 0 ? deviceId.trim() : null;
-    this.patch({
-      audioPrefs: { ...this.state.audioPrefs, outputDeviceId: normalized },
-    });
+    const normalized = isSystemDefaultDeviceId(deviceId) ? null : deviceId!.trim();
+    this.updateAudioPrefs({ outputDeviceId: normalized });
   }
 
   setInputGain(rawGain: number): void {
     const inputGain = snapVolumeGain(rawGain);
     this.localMicPreview.setInputGain(inputGain);
-    this.patch({
-      audioPrefs: { ...this.state.audioPrefs, inputGain },
-    });
+    this.updateAudioPrefs({ inputGain });
   }
 
   setVadThresholds(rawLower: number, rawUpper: number): void {
     const { lower, upper } = clampVadThresholds(rawLower, rawUpper);
     this.localMicPreview.setVadThresholds({ lower, upper });
-    this.patch({
-      audioPrefs: {
-        ...this.state.audioPrefs,
-        vadLowerThreshold: lower,
-        vadUpperThreshold: upper,
-      },
+    this.updateAudioPrefs({
+      vadLowerThreshold: lower,
+      vadUpperThreshold: upper,
     });
   }
 
   setVadSilenceHoldMs(rawMs: number): void {
     const vadSilenceHoldMs = clampSilenceHoldMs(rawMs);
     this.localMicPreview.setVadThresholds({ holdMs: vadSilenceHoldMs });
-    this.patch({
-      audioPrefs: { ...this.state.audioPrefs, vadSilenceHoldMs },
-    });
+    this.updateAudioPrefs({ vadSilenceHoldMs });
   }
 
   setOutputVolume(rawVolume: number): void {
     const outputVolume = snapVolumeGain(rawVolume);
-    this.patch({
-      audioPrefs: { ...this.state.audioPrefs, outputVolume },
+    this.updateAudioPrefs({ outputVolume });
+  }
+
+  setAudioBitrateBps(rawBps: number): void {
+    const audioBitrateBps = clampBitrateBps(rawBps);
+    const next = this.updateAudioPrefs({ audioBitrateBps });
+    void this.transport.setAudioQuality?.({
+      targetBitrateBps: next.audioBitrateBps,
+      hiResAudioEnabled: next.hiResAudioEnabled,
+      autoGainControlEnabled: next.autoGainControlEnabled,
+    });
+  }
+
+  setHiResAudioEnabled(enabled: boolean): void {
+    const next = this.updateAudioPrefs({ hiResAudioEnabled: Boolean(enabled) });
+    void this.transport.setAudioQuality?.({
+      targetBitrateBps: next.audioBitrateBps,
+      hiResAudioEnabled: next.hiResAudioEnabled,
+      autoGainControlEnabled: next.autoGainControlEnabled,
+    });
+  }
+
+  setAutoGainControlEnabled(enabled: boolean): void {
+    const next = this.updateAudioPrefs({ autoGainControlEnabled: Boolean(enabled) });
+    void this.transport.setAudioQuality?.({
+      targetBitrateBps: next.audioBitrateBps,
+      hiResAudioEnabled: next.hiResAudioEnabled,
+      autoGainControlEnabled: next.autoGainControlEnabled,
     });
   }
 
@@ -514,6 +647,7 @@ export class MumboWebClientController {
       identity,
     });
 
+    let pendingToken: string | null = null;
     try {
       await this.stopLoopback();
       await this.localMicPreview.suspendForVoiceCall();
@@ -521,7 +655,9 @@ export class MumboWebClientController {
         identity,
         display_name: displayName,
       });
+      pendingToken = join.token;
       this.clearStreamHandlers();
+      this.clearAttachmentSessionState(false);
       await this.session.connect({
         url: join.url,
         token: join.token,
@@ -530,6 +666,8 @@ export class MumboWebClientController {
         identity: join.identity,
         display_name: join.display_name,
       });
+      // Keep the active join JWT strictly in memory for authenticated attachment requests.
+      this.activeJoinToken = join.token;
       this.registerChatStreamHandlers(join.channel_id);
       this.patch({
         joinedChannelId: join.channel_id,
@@ -541,8 +679,13 @@ export class MumboWebClientController {
       this.pushToast("success", `Joined ${channelName}`);
       return true;
     } catch (err) {
+      const tokenToRedact = pendingToken ?? this.activeJoinToken;
+      this.activeJoinToken = null;
       await this.localMicPreview.resumeFromVoiceCall();
-      const message = err instanceof Error ? err.message : "Unable to join channel";
+      const message = redactSecretsFromError(
+        err instanceof Error ? err.message : "Unable to join channel",
+        [tokenToRedact],
+      );
       this.pushToast("error", "Join failed", message);
       return false;
     }
@@ -552,6 +695,7 @@ export class MumboWebClientController {
     await this.stopLoopback();
     const prevChannelId = this.state.joinedChannelId;
     this.clearStreamHandlers();
+    this.clearAttachmentSessionState(false);
     try {
       await this.session.disconnect();
     } catch {
@@ -583,6 +727,7 @@ export class MumboWebClientController {
     this.serverConnectGen += 1;
     this.stopEventStream();
     this.clearStreamHandlers();
+    this.clearAttachmentSessionState(true);
     if (this.state.connectionState.status !== "disconnected") {
       try {
         await this.session.disconnect();
@@ -845,17 +990,389 @@ export class MumboWebClientController {
     this.setParticipantAudio(participantId, { gain: 1, muted: false });
   }
 
-  async sendChatMessage(rawBody: string, retryMessageId?: string): Promise<void> {
+  async uploadImageAttachment(
+    channelId: string,
+    fileOrBlob: Blob,
+    filename?: string,
+  ): Promise<PendingAttachmentState | null> {
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token || this.state.joinedChannelId !== channelId) {
+      this.pushToast("error", "Join channel to attach images", "Image uploads require an active voice session.");
+      return null;
+    }
+    if (!isAllowedAttachmentMimeType(fileOrBlob.type)) {
+      this.pushToast("error", "Unsupported image", "Only PNG, JPEG, WebP, and GIF images are allowed.");
+      return null;
+    }
+    const existing = this.state.pendingAttachmentsByChannel[channelId] ?? [];
+    if (existing.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage) {
+      this.pushToast(
+        "error",
+        "Attachment limit reached",
+        `You can attach up to ${ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage} images per message.`,
+      );
+      return null;
+    }
+
+    const localId = `pending-${Date.now()}-${this.nextAttachmentSeq++}`;
+    const safeName = sanitizeUploadFilename(filename ?? "image.jpg");
+    const previewUrl = this.safeCreateObjectUrl(fileOrBlob);
+    const initial: PendingAttachmentState = {
+      localId,
+      channelId,
+      filename: safeName,
+      mimeType: fileOrBlob.type,
+      previewUrl,
+      status: "compressing",
+      progress: 0.15,
+    };
+    this.pendingUploadBlobs.set(localId, { blob: fileOrBlob, filename: safeName, channelId });
+    this.appendPendingAttachment(channelId, initial);
+
+    try {
+      const compressed = await compressImageBlob(fileOrBlob, safeName, ATTACHMENT_UPLOAD_LIMITS);
+      if (this.canceledPendingIds.has(localId) || this.disposed) {
+        this.canceledPendingIds.delete(localId);
+        return null;
+      }
+      this.pendingUploadBlobs.set(localId, {
+        blob: compressed.blob,
+        filename: compressed.filename,
+        channelId,
+      });
+      this.updatePendingAttachment(channelId, localId, {
+        filename: compressed.filename,
+        mimeType: compressed.mimeType,
+        status: "uploading",
+        progress: 0.55,
+      });
+
+      const currentToken = this.activeJoinToken;
+      if (!currentToken || !this.api) {
+        throw new Error("Voice session ended before upload completed.");
+      }
+
+      const attachment = await this.api.uploadAttachment({
+        file: compressed.blob,
+        filename: compressed.filename,
+        channelId,
+        token: currentToken,
+      });
+      if (this.canceledPendingIds.has(localId) || this.disposed) {
+        this.canceledPendingIds.delete(localId);
+        return null;
+      }
+
+      this.pendingUploadBlobs.delete(localId);
+      const updated = this.updatePendingAttachment(channelId, localId, {
+        status: "uploaded",
+        progress: 1,
+        attachment,
+        errorMessage: undefined,
+      });
+      this.patch({
+        attachmentsById: {
+          ...this.state.attachmentsById,
+          [attachment.id]: attachment,
+        },
+      });
+      return updated;
+    } catch (err) {
+      if (this.canceledPendingIds.has(localId) || this.disposed) {
+        this.canceledPendingIds.delete(localId);
+        return null;
+      }
+      const message = redactSecretsFromError(
+        err instanceof Error ? err.message : "Failed to upload image",
+        [this.activeJoinToken],
+      );
+      const failed = this.updatePendingAttachment(channelId, localId, {
+        status: "failed",
+        progress: 0,
+        errorMessage: message,
+      });
+      this.pushToast("error", "Upload failed", message);
+      return failed;
+    }
+  }
+
+  async retryPendingAttachment(
+    channelId: string,
+    localId: string,
+  ): Promise<PendingAttachmentState | null> {
+    const stored = this.pendingUploadBlobs.get(localId);
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!stored || stored.channelId !== channelId || !api || !token) {
+      return null;
+    }
+    this.canceledPendingIds.delete(localId);
+    this.updatePendingAttachment(channelId, localId, {
+      status: "uploading",
+      progress: 0.45,
+      errorMessage: undefined,
+    });
+
+    try {
+      let uploadBlob = stored.blob;
+      let uploadName = stored.filename;
+      if (uploadBlob.size > ATTACHMENT_UPLOAD_LIMITS.maxUploadBytes) {
+        const compressed = await compressImageBlob(uploadBlob, uploadName, ATTACHMENT_UPLOAD_LIMITS);
+        uploadBlob = compressed.blob;
+        uploadName = compressed.filename;
+        this.pendingUploadBlobs.set(localId, { blob: uploadBlob, filename: uploadName, channelId });
+      }
+      if (this.canceledPendingIds.has(localId) || this.disposed) {
+        this.canceledPendingIds.delete(localId);
+        return null;
+      }
+
+      const attachment = await api.uploadAttachment({
+        file: uploadBlob,
+        filename: uploadName,
+        channelId,
+        token,
+      });
+      if (this.canceledPendingIds.has(localId) || this.disposed) {
+        this.canceledPendingIds.delete(localId);
+        return null;
+      }
+
+      this.pendingUploadBlobs.delete(localId);
+      const updated = this.updatePendingAttachment(channelId, localId, {
+        status: "uploaded",
+        progress: 1,
+        attachment,
+        errorMessage: undefined,
+      });
+      this.patch({
+        attachmentsById: {
+          ...this.state.attachmentsById,
+          [attachment.id]: attachment,
+        },
+      });
+      return updated;
+    } catch (err) {
+      if (this.canceledPendingIds.has(localId) || this.disposed) {
+        this.canceledPendingIds.delete(localId);
+        return null;
+      }
+      const message = redactSecretsFromError(
+        err instanceof Error ? err.message : "Failed to upload image",
+        [this.activeJoinToken],
+      );
+      return this.updatePendingAttachment(channelId, localId, {
+        status: "failed",
+        progress: 0,
+        errorMessage: message,
+      });
+    }
+  }
+
+  cancelPendingAttachment(channelId: string, localId: string): void {
+    this.canceledPendingIds.add(localId);
+    this.removePendingAttachment(channelId, localId);
+  }
+
+  removePendingAttachment(channelId: string, localId: string): void {
+    this.canceledPendingIds.add(localId);
+    this.pendingUploadBlobs.delete(localId);
+    const list = this.state.pendingAttachmentsByChannel[channelId];
+    if (!list) return;
+    const target = list.find((item) => item.localId === localId);
+    if (target?.previewUrl) {
+      this.safeRevokeObjectUrl(target.previewUrl);
+    }
+    const nextList = list.filter((item) => item.localId !== localId);
+    const nextMap = { ...this.state.pendingAttachmentsByChannel };
+    if (nextList.length > 0) {
+      nextMap[channelId] = nextList;
+    } else {
+      delete nextMap[channelId];
+    }
+    this.patch({ pendingAttachmentsByChannel: nextMap });
+  }
+
+  async loadAttachmentPreviewUrl(
+    attachmentId: string,
+    variant: AttachmentVariant = "thumb",
+    options?: { forceRevalidate?: boolean },
+  ): Promise<string | null> {
+    if (!isValidAttachmentId(attachmentId)) return null;
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) return null;
+
+    const scope = {
+      serverUrl: this.state.serverUrl,
+      identity: this.state.identity,
+      attachmentId,
+      variant,
+    };
+    const cached = this.attachmentCache.get(scope);
+    if (cached && !options?.forceRevalidate) {
+      return cached.objectUrl;
+    }
+
+    const cacheKey = buildAttachmentCacheKey(scope);
+    const existingFlight = this.inflightAttachmentLoads.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const promise = (async (): Promise<string | null> => {
+      try {
+        const result = await api.downloadAttachment(attachmentId, {
+          token,
+          variant,
+          ifNoneMatch: cached?.eTag ?? null,
+        });
+        // Ensure session did not change or disconnect while fetch was in flight.
+        if (
+          this.disposed ||
+          this.activeJoinToken !== token ||
+          this.state.serverUrl !== scope.serverUrl ||
+          this.state.identity !== scope.identity
+        ) {
+          return null;
+        }
+        if (result.status === "not_modified") {
+          const refreshed = this.attachmentCache.touchETag(scope, result.eTag);
+          if (refreshed) {
+            return refreshed.objectUrl;
+          }
+          // Entry was evicted/revoked while the conditional GET was in flight; re-fetch fresh bytes.
+          const fallback = await api.downloadAttachment(attachmentId, {
+            token,
+            variant,
+          });
+          if (
+            this.disposed ||
+            this.activeJoinToken !== token ||
+            this.state.serverUrl !== scope.serverUrl ||
+            this.state.identity !== scope.identity ||
+            fallback.status !== "ok"
+          ) {
+            return null;
+          }
+          return this.storeDownloadedAttachment(scope, attachmentId, token, fallback);
+        }
+        if (result.status !== "ok") {
+          return null;
+        }
+        return this.storeDownloadedAttachment(scope, attachmentId, token, result);
+      } catch {
+        return null;
+      } finally {
+        this.inflightAttachmentLoads.delete(cacheKey);
+      }
+    })();
+
+    this.inflightAttachmentLoads.set(cacheKey, promise);
+    return promise;
+  }
+
+  private storeDownloadedAttachment(
+    scope: { serverUrl: string; identity: string; attachmentId: string; variant: AttachmentVariant },
+    attachmentId: string,
+    token: string,
+    result: Extract<AttachmentDownloadResult, { status: "ok" }>,
+  ): string | null {
+    const blob = result.blob ?? new Blob([result.data], { type: result.mimeType });
+    const objectUrl = this.safeCreateObjectUrl(blob);
+    if (!objectUrl) {
+      return null;
+    }
+    if (
+      this.disposed ||
+      this.activeJoinToken !== token ||
+      this.state.serverUrl !== scope.serverUrl ||
+      this.state.identity !== scope.identity
+    ) {
+      this.safeRevokeObjectUrl(objectUrl);
+      return null;
+    }
+    this.attachmentCache.set(scope, {
+      objectUrl,
+      byteLength: result.data.byteLength,
+      mimeType: result.mimeType,
+      eTag: result.eTag,
+      metadata: this.state.attachmentsById[attachmentId],
+    });
+    return objectUrl;
+  }
+
+  async downloadAttachmentFile(
+    attachmentId: string,
+  ): Promise<{ blob: Blob; filename: string; mimeType: string } | null> {
+    if (!isValidAttachmentId(attachmentId)) return null;
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) return null;
+
+    try {
+      const result = await api.downloadAttachment(attachmentId, {
+        token,
+        variant: "original",
+      });
+      if (result.status !== "ok") return null;
+      const blob = result.blob ?? new Blob([result.data], { type: result.mimeType });
+      const ext =
+        result.mimeType === "image/png"
+          ? "png"
+          : result.mimeType === "image/webp"
+            ? "webp"
+            : result.mimeType === "image/gif"
+              ? "gif"
+              : "jpg";
+      return {
+        blob,
+        filename: sanitizeUploadFilename(`${attachmentId}.${ext}`, ext),
+        mimeType: result.mimeType,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  getAttachmentCacheStats(): ReturnType<BoundedAttachmentObjectUrlCache["getStats"]> {
+    return this.attachmentCache.getStats();
+  }
+
+  async sendChatMessage(
+    rawBody: string,
+    retryMessageId?: string,
+    explicitAttachmentIds?: string[],
+  ): Promise<void> {
     const body = rawBody.trim();
     const channelId = this.state.joinedChannelId ?? this.state.selectedChannelId;
-    if (!body || !channelId) return;
+    if (!channelId) return;
 
     if (this.state.connectionState.status !== "connected" || this.state.joinedChannelId !== channelId) {
       this.pushToast("error", "Join channel to chat", "Room chat streams require an active voice session.");
       return;
     }
 
-    const msgId = retryMessageId ?? `msg-${Date.now()}-${this.nextMsgSeq++}`;
+    const pendingForChannel = this.state.pendingAttachmentsByChannel[channelId] ?? [];
+    if (!explicitAttachmentIds && !retryMessageId && hasInFlightPendingAttachments(pendingForChannel)) {
+      this.pushToast("info", "Uploads in progress", "Wait for image uploads to finish before sending.");
+      return;
+    }
+
+    const attachmentIds =
+      explicitAttachmentIds !== undefined
+        ? validateAttachmentIds(explicitAttachmentIds)
+        : retryMessageId
+          ? validateAttachmentIds(
+              this.state.messagesByChannel[channelId]?.find((m) => m.id === retryMessageId)
+                ?.attachmentIds,
+            )
+          : getUploadedAttachmentIds(pendingForChannel);
+
+    if (!body && attachmentIds.length === 0) return;
+
+    const msgId = retryMessageId ?? generateClientMessageUuid();
     const sentAtIso = new Date().toISOString();
     const senderId = this.state.identity || "local-user";
     const senderName = this.state.displayName || senderId;
@@ -867,6 +1384,7 @@ export class MumboWebClientController {
       senderId,
       senderName,
       body,
+      attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
       sentAtIso,
       status: "pending",
     };
@@ -886,18 +1404,45 @@ export class MumboWebClientController {
       sender_name: senderName,
       channel_id: channelId,
       body,
+      ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
       operation: "create",
       generated: false,
       sent_at: sentAtIso,
     };
 
     try {
+      // Bind uploaded attachments via HTTP persistence API so the server orphan cleaner
+      // does not expire them. Failures fall back gracefully to LiveKit stream delivery.
+      if (this.api && this.activeJoinToken && (attachmentIds.length > 0 || body.length > 0)) {
+        try {
+          await this.api.sendChannelMessage(
+            channelId,
+            {
+              client_msg_id: msgId,
+              sender_display_name: senderName,
+              body,
+              ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
+            },
+            this.activeJoinToken,
+          );
+        } catch {
+          // Keep LiveKit text stream delivery active for real-time peers.
+        }
+      }
+
       await this.transport.sendChatMessage(payload);
       this.clearPendingChatTimer(msgId);
       this.updateMessageStatus(channelId, msgId, "sent");
+
+      if (!explicitAttachmentIds && !retryMessageId && attachmentIds.length > 0) {
+        this.clearUploadedPendingAttachments(channelId, attachmentIds);
+      }
     } catch (err) {
       this.clearPendingChatTimer(msgId);
-      const message = err instanceof Error ? err.message : "Not sent";
+      const message = redactSecretsFromError(
+        err instanceof Error ? err.message : "Not sent",
+        [this.activeJoinToken],
+      );
       this.updateMessageStatus(channelId, msgId, "failed", message);
     }
   }
@@ -931,6 +1476,7 @@ export class MumboWebClientController {
     void this.stopLoopback();
     this.stopEventStream();
     this.clearStreamHandlers();
+    this.clearAttachmentSessionState(true);
     this.unsubSession?.();
     this.unsubExtended?.();
     this.unsubMicPreview?.();
@@ -1114,6 +1660,7 @@ export class MumboWebClientController {
         let body = raw;
         let id = reader.info?.id || `rx-${Date.now()}-${this.nextMsgSeq++}`;
         let sentAtIso = new Date().toISOString();
+        let attachmentIds: string[] = [];
         try {
           const parsed = JSON.parse(raw) as Partial<MumboTextMessagePayload>;
           if (typeof parsed.body === "string") {
@@ -1125,9 +1672,13 @@ export class MumboWebClientController {
           if (typeof parsed.sent_at === "string" && parsed.sent_at.length > 0) {
             sentAtIso = parsed.sent_at;
           }
+          if (Array.isArray(parsed.attachment_ids)) {
+            attachmentIds = validateAttachmentIds(parsed.attachment_ids);
+          }
         } catch {
           // Treat plain text payloads cleanly.
         }
+        if (!body && attachmentIds.length === 0) return;
         // Always attribute sender using SFU-verified participantInfo.identity.
         const verifiedSenderId = participantInfo.identity || "unknown";
         const participant = this.findParticipant(verifiedSenderId);
@@ -1140,11 +1691,13 @@ export class MumboWebClientController {
           senderId: verifiedSenderId,
           senderName,
           body,
+          attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
           sentAtIso,
           status: "sent",
         });
         if (verifiedSenderId !== this.state.identity && this.state.selectedChannelId !== channelId) {
-          this.pushToast("info", senderName, body, TOAST_CHAT_DURATION_MS);
+          const toastBody = body || `${attachmentIds.length} image attachment${attachmentIds.length > 1 ? "s" : ""}`;
+          this.pushToast("info", senderName, toastBody, TOAST_CHAT_DURATION_MS);
         }
       } catch {
         // Ignore malformed incoming stream frames.
@@ -1236,6 +1789,102 @@ export class MumboWebClientController {
       clearTimeout(timer);
       this.pendingChatTimers.delete(msgId);
     }
+  }
+
+  private safeCreateObjectUrl(blob: Blob): string {
+    try {
+      return this.createObjectUrl(blob);
+    } catch {
+      return "";
+    }
+  }
+
+  private safeRevokeObjectUrl(url: string): void {
+    if (!url) return;
+    try {
+      this.revokeObjectUrl(url);
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+
+  private appendPendingAttachment(channelId: string, item: PendingAttachmentState): void {
+    const existing = this.state.pendingAttachmentsByChannel[channelId] ?? [];
+    this.patch({
+      pendingAttachmentsByChannel: {
+        ...this.state.pendingAttachmentsByChannel,
+        [channelId]: [...existing, item],
+      },
+    });
+  }
+
+  private updatePendingAttachment(
+    channelId: string,
+    localId: string,
+    partial: Partial<PendingAttachmentState>,
+  ): PendingAttachmentState | null {
+    const existing = this.state.pendingAttachmentsByChannel[channelId];
+    if (!existing) return null;
+    let updatedItem: PendingAttachmentState | null = null;
+    const nextList = existing.map((item) => {
+      if (item.localId !== localId) return item;
+      updatedItem = { ...item, ...partial };
+      return updatedItem;
+    });
+    if (!updatedItem) return null;
+    this.patch({
+      pendingAttachmentsByChannel: {
+        ...this.state.pendingAttachmentsByChannel,
+        [channelId]: nextList,
+      },
+    });
+    return updatedItem;
+  }
+
+  private clearUploadedPendingAttachments(channelId: string, sentIds: readonly string[]): void {
+    const existing = this.state.pendingAttachmentsByChannel[channelId];
+    if (!existing) return;
+    const sentSet = new Set(sentIds);
+    const keep: PendingAttachmentState[] = [];
+    for (const item of existing) {
+      if (item.status === "uploaded" && item.attachment && sentSet.has(item.attachment.id)) {
+        if (item.previewUrl) {
+          this.safeRevokeObjectUrl(item.previewUrl);
+        }
+        this.pendingUploadBlobs.delete(item.localId);
+        continue;
+      }
+      keep.push(item);
+    }
+    const nextMap = { ...this.state.pendingAttachmentsByChannel };
+    if (keep.length > 0) {
+      nextMap[channelId] = keep;
+    } else {
+      delete nextMap[channelId];
+    }
+    this.patch({ pendingAttachmentsByChannel: nextMap });
+  }
+
+  private clearAttachmentSessionState(clearMetadata: boolean): void {
+    this.activeJoinToken = null;
+    this.inflightAttachmentLoads.clear();
+    this.attachmentCache.clearAll();
+    for (const list of Object.values(this.state.pendingAttachmentsByChannel)) {
+      for (const item of list) {
+        this.canceledPendingIds.add(item.localId);
+        if (item.previewUrl) {
+          this.safeRevokeObjectUrl(item.previewUrl);
+        }
+      }
+    }
+    this.pendingUploadBlobs.clear();
+    const partial: Partial<WebAppViewState> = {
+      pendingAttachmentsByChannel: {},
+    };
+    if (clearMetadata) {
+      partial.attachmentsById = {};
+    }
+    this.patch(partial);
   }
 
   private syncMcpChannels(channels: readonly Channel[]): void {

@@ -873,6 +873,12 @@ public final class MumboSessionStore: ObservableObject {
             }
             .store(in: &preferencesCancellables)
 
+        preferences.$autoGainControlEnabled
+            .sink { [weak self] enabled in
+                self?.voiceTransport.setPostVADAGCEnabled(enabled)
+            }
+            .store(in: &preferencesCancellables)
+
         preferences.$inputChannelMapping
             .sink { [weak self] mapping in
                 guard let self else { return }
@@ -944,6 +950,7 @@ public final class MumboSessionStore: ObservableObject {
         ttsAnnouncer.updateConfiguration(preferences.ttsConfiguration)
         voiceTransport.setVADConfiguration(preferences.vadConfiguration)
         voiceTransport.setInputMicGain(preferences.inputMicGain)
+        voiceTransport.setPostVADAGCEnabled(preferences.autoGainControlEnabled)
         voiceTransport.setInputChannelMapping(preferences.inputChannelMapping)
         voiceTransport.setAudioQualityPreferences(preferences.audioQualityPreferences)
         if transmitMode != preferences.transmitMode {
@@ -1979,6 +1986,7 @@ public final class MumboSessionStore: ObservableObject {
             voiceTransport.setTransmitMode(transmitMode)
             voiceTransport.setVADConfiguration(preferences.vadConfiguration)
             voiceTransport.setInputMicGain(preferences.inputMicGain)
+            voiceTransport.setPostVADAGCEnabled(preferences.autoGainControlEnabled)
             if transmitMode == .ptt {
                 isMuted = true
             }

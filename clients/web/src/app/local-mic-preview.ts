@@ -11,7 +11,14 @@
  */
 
 import type { AudioDeviceOption, LocalMicPreviewState } from "./state.ts";
-import { INITIAL_LOCAL_MIC_PREVIEW_STATE, clampSilenceHoldMs, clampVadThresholds } from "./state.ts";
+import {
+  DEFAULT_VAD_LOWER_THRESHOLD,
+  DEFAULT_VAD_UPPER_THRESHOLD,
+  INITIAL_LOCAL_MIC_PREVIEW_STATE,
+  clampSilenceHoldMs,
+  clampVadThresholds,
+  displayMeterLevelDbfs,
+} from "./state.ts";
 
 export interface MicPreviewTrackLike {
   stop(): void;
@@ -81,8 +88,8 @@ export function computeRmsAndPeak(
   }
   const rms = Math.min(1, Math.sqrt(sumSq / samples.length));
   const clampedPeak = Math.min(1, peak);
-  // Display level blends RMS energy with transient peak responsiveness.
-  const level = Math.min(1, Math.max(rms * 2.2, clampedPeak * 0.85));
+  // Display level uses normalized logarithmic dBFS [-60, 0] -> [0, 1].
+  const level = displayMeterLevelDbfs(rms, clampedPeak);
   return {
     rms: Math.round(rms * 1000) / 1000,
     peak: Math.round(clampedPeak * 1000) / 1000,
@@ -185,8 +192,8 @@ export class LocalMicPreviewController {
   };
   private inputDeviceId: string | null = null;
   private inputGain = 1.0;
-  private vadLowerThreshold = 0.08;
-  private vadUpperThreshold = 0.25;
+  private vadLowerThreshold = DEFAULT_VAD_LOWER_THRESHOLD;
+  private vadUpperThreshold = DEFAULT_VAD_UPPER_THRESHOLD;
   private vadSilenceHoldMs = 120;
   private suspended = false;
   private disposed = false;
@@ -330,12 +337,14 @@ export class LocalMicPreviewController {
             deviceId: dev.deviceId,
             label: dev.label || `Microphone ${inIdx++}`,
             kind: "audioinput",
+            isDefault: dev.deviceId === "default",
           });
         } else if (dev.kind === "audiooutput") {
           outputDevices.push({
             deviceId: dev.deviceId,
             label: dev.label || `Speaker ${outIdx++}`,
             kind: "audiooutput",
+            isDefault: dev.deviceId === "default",
           });
         }
       }

@@ -2,22 +2,70 @@ using System.Globalization;
 using Microsoft.UI.Input;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Models;
+using Mumbo.Windows.Services;
+using WinRT.Interop;
 
 namespace Mumbo.Windows.Views;
+
+/// <summary>Submitted chat message payload with optional uploaded attachment IDs.</summary>
+public sealed record MessageSubmitRequest(
+    string Body,
+    IReadOnlyList<string> AttachmentIds);
+
+/// <summary>Gallery presentation request triggered when clicking an inline attachment thumbnail.</summary>
+public sealed record AttachmentGalleryRequest(
+    IReadOnlyList<string> AttachmentIds,
+    int InitialIndex);
 
 /// <summary>
 /// NeoMumble-aligned per-channel messages pane with channel header, unread/jump-to-latest pill,
 /// grouped glass chat bubbles (local right-aligned tinted, remote left-aligned neutral, centered
-/// system capsules), empty state, and multiline glass composer (Enter sends, Shift+Enter newline).
+/// system capsules), inline attachment previews, empty state, pending image strip, and multiline
+/// glass composer (Enter sends, Shift+Enter newline, Ctrl+V paste, drag-and-drop).
 /// </summary>
 public sealed partial class MessagesPane : UserControl
 {
     private const double AutoScrollThresholdPx = 24.0;
     private const double MaxBubbleWidth = 520.0;
+    private const double AttachmentCardWidth = 220.0;
+    private const double AttachmentCardHeight = 150.0;
+    private const double PendingThumbSize = 56.0;
+    private const long MaxRawFileBytes = 32L * 1024L * 1024L;
+
+    private static readonly HashSet<string> AllowedImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+    };
+
+    private enum PendingAttachmentState
+    {
+        Compressing,
+        Uploading,
+        Ready,
+        Failed,
+    }
+
+    private sealed class PendingAttachmentItem
+    {
+        public string LocalId { get; } = Guid.NewGuid().ToString("N");
+        public required byte[] RawBytes { get; init; }
+        public required string FileName { get; init; }
+        public PendingAttachmentState State { get; set; } = PendingAttachmentState.Compressing;
+        public AttachmentResponse? Uploaded { get; set; }
+        public BitmapImage? Thumbnail { get; set; }
+        public string? ErrorMessage { get; set; }
+        public CancellationTokenSource? Cts { get; set; }
+    }
 
     private readonly SolidColorBrush _localBubbleBg;
     private readonly SolidColorBrush _localBubbleBorder;
@@ -32,8 +80,15 @@ public sealed partial class MessagesPane : UserControl
     private readonly SolidColorBrush _mutedTextBrush;
     private readonly SolidColorBrush _tertiaryTextBrush;
     private readonly SolidColorBrush _localSenderBrush;
+    private readonly SolidColorBrush _attachmentPlaceholderBg;
+    private readonly SolidColorBrush _attachmentBorderBrush;
+    private readonly SolidColorBrush _failedOverlayBg;
+    private readonly SolidColorBrush _removeBadgeBg;
+    private readonly SolidColorBrush _uploadingOverlayBg;
 
     private readonly List<ChatMessage> _messages = new();
+    private readonly List<PendingAttachmentItem> _pendingAttachments = new();
+    private CancellationTokenSource _thumbnailLoadCts = new();
     private string _channelName = string.Empty;
     private string? _localIdentity;
     private string? _placeholderOverride;
@@ -47,9 +102,34 @@ public sealed partial class MessagesPane : UserControl
     private string? _lastGroupTimestampLabel;
 
     /// <summary>
-    /// Raised when the user submits a non-empty message via Enter or the Send button.
+    /// Raised when the user submits a non-empty text message (legacy text-only event).
     /// </summary>
     public event EventHandler<string>? MessageSubmitted;
+
+    /// <summary>
+    /// Raised when the user submits a message with text and/or uploaded image attachments.
+    /// </summary>
+    public event EventHandler<MessageSubmitRequest>? MessageWithAttachmentsSubmitted;
+
+    /// <summary>
+    /// Raised when the user clicks an inline image attachment thumbnail to open the gallery.
+    /// </summary>
+    public event EventHandler<AttachmentGalleryRequest>? AttachmentGalleryRequested;
+
+    /// <summary>
+    /// Provides the host window HWND required to initialize <c>FileOpenPicker</c>.
+    /// </summary>
+    public Func<nint>? WindowHandleProvider { get; set; }
+
+    /// <summary>
+    /// Callback invoked to upload a compressed image payload to the Mumbo control plane.
+    /// </summary>
+    public Func<byte[], string, string, CancellationToken, Task<AttachmentResponse>>? UploadAttachmentAsync { get; set; }
+
+    /// <summary>
+    /// Callback invoked to fetch cached or authenticated thumbnail bytes for an attachment ID.
+    /// </summary>
+    public Func<string, AttachmentVariant, CancellationToken, Task<byte[]>>? LoadAttachmentBytesAsync { get; set; }
 
     /// <summary>
     /// Gets or sets the local participant identity used to align and tint outgoing bubbles.
@@ -77,6 +157,11 @@ public sealed partial class MessagesPane : UserControl
         _mutedTextBrush = BrushFromArgb(0xFF, 0xA1, 0xA1, 0xAA);
         _tertiaryTextBrush = BrushFromArgb(0x99, 0x8E, 0x8E, 0x93);
         _localSenderBrush = BrushFromArgb(0xFF, 0x64, 0xD2, 0xFF);
+        _attachmentPlaceholderBg = BrushFromArgb(0x33, 0x8E, 0x8E, 0x93);
+        _attachmentBorderBrush = BrushFromArgb(0x1A, 0xFF, 0xFF, 0xFF);
+        _failedOverlayBg = BrushFromArgb(0xB8, 0xFF, 0x45, 0x3A);
+        _removeBadgeBg = BrushFromArgb(0xCC, 0x00, 0x00, 0x00);
+        _uploadingOverlayBg = BrushFromArgb(0x80, 0x00, 0x00, 0x00);
 
         UpdateEmptyStateVisuals();
         UpdateComposerState();
@@ -179,8 +264,49 @@ public sealed partial class MessagesPane : UserControl
         UpdateSendButtonEnabled();
     }
 
+    /// <summary>
+    /// Cancels in-flight uploads and clears the pending-attachment thumbnail strip.
+    /// </summary>
+    public void ClearPendingAttachments()
+    {
+        foreach (PendingAttachmentItem item in _pendingAttachments)
+        {
+            CancelPendingItem(item);
+            item.Thumbnail = null;
+        }
+
+        _pendingAttachments.Clear();
+        RebuildPendingAttachmentsStrip();
+        UpdateSendButtonEnabled();
+    }
+
+    /// <summary>
+    /// Cancels any active thumbnail downloads and pending uploads during window teardown.
+    /// </summary>
+    public void CancelPendingLoads()
+    {
+        ResetThumbnailLoadCts();
+        ClearPendingAttachments();
+    }
+
+    private void ResetThumbnailLoadCts()
+    {
+        CancellationTokenSource oldCts = _thumbnailLoadCts;
+        _thumbnailLoadCts = new CancellationTokenSource();
+        try
+        {
+            oldCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        oldCts.Dispose();
+    }
+
     private void RebuildMessageList()
     {
+        ResetThumbnailLoadCts();
         MessagesListPanel.Children.Clear();
         _lastRenderedMessage = null;
         _lastGroupStack = null;
@@ -222,7 +348,7 @@ public sealed partial class MessagesPane : UserControl
                 _lastGroupStack.Children.Remove(_lastGroupTimestampText);
             }
 
-            _lastGroupStack.Children.Add(CreateBubbleBorder(message.Body, isLocal));
+            _lastGroupStack.Children.Add(CreateBubbleBorder(message, isLocal));
             TextBlock newTimestamp = CreateTimestampText(timestampLabel, isLocal);
             _lastGroupStack.Children.Add(newTimestamp);
 
@@ -239,7 +365,7 @@ public sealed partial class MessagesPane : UserControl
         };
 
         groupStack.Children.Add(CreateSenderHeader(message, isLocal));
-        groupStack.Children.Add(CreateBubbleBorder(message.Body, isLocal));
+        groupStack.Children.Add(CreateBubbleBorder(message, isLocal));
 
         TextBlock timestampText = CreateTimestampText(timestampLabel, isLocal);
         groupStack.Children.Add(timestampText);
@@ -365,26 +491,196 @@ public sealed partial class MessagesPane : UserControl
         };
     }
 
-    private Border CreateBubbleBorder(string body, bool isLocal)
+    private Border CreateBubbleBorder(ChatMessage message, bool isLocal)
     {
-        return new Border
+        bool hasText = !string.IsNullOrEmpty(message.Body);
+        IReadOnlyList<string>? attachmentIds = message.AttachmentIds;
+        bool hasAttachments = attachmentIds is { Count: > 0 };
+
+        UIElement child;
+        if (!hasAttachments)
         {
-            HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-            MaxWidth = MaxBubbleWidth,
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(12, 8, 12, 8),
-            Background = isLocal ? _localBubbleBg : _remoteBubbleBg,
-            BorderBrush = isLocal ? _localBubbleBorder : _remoteBubbleBorder,
-            BorderThickness = new Thickness(1),
-            Child = new TextBlock
+            child = new TextBlock
             {
-                Text = body,
+                Text = message.Body,
                 FontSize = 13,
                 Foreground = isLocal ? _whiteBrush : _primaryTextBrush,
                 TextWrapping = TextWrapping.Wrap,
                 IsTextSelectionEnabled = true,
+            };
+        }
+        else
+        {
+            var stack = new StackPanel { Spacing = 6 };
+            if (hasText)
+            {
+                stack.Children.Add(new TextBlock
+                {
+                    Text = message.Body,
+                    FontSize = 13,
+                    Foreground = isLocal ? _whiteBrush : _primaryTextBrush,
+                    TextWrapping = TextWrapping.Wrap,
+                    IsTextSelectionEnabled = true,
+                });
+            }
+
+            IReadOnlyList<string> orderedIds = attachmentIds!;
+            for (int i = 0; i < orderedIds.Count; i++)
+            {
+                stack.Children.Add(CreateAttachmentCard(orderedIds, i));
+            }
+
+            child = stack;
+        }
+
+        return new Border
+        {
+            HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+            MaxWidth = MaxBubbleWidth,
+            CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(12, 8, 12, 8),
+            Background = isLocal ? _localBubbleBg : _remoteBubbleBg,
+            BorderBrush = isLocal ? _localBubbleBorder : _remoteBubbleBorder,
+            BorderThickness = new Thickness(1),
+            Child = child,
+        };
+    }
+
+    private Button CreateAttachmentCard(IReadOnlyList<string> orderedIds, int index)
+    {
+        string attachmentId = orderedIds[index];
+        var image = new Image
+        {
+            Width = AttachmentCardWidth,
+            Height = AttachmentCardHeight,
+            Stretch = Stretch.UniformToFill,
+            Visibility = Visibility.Collapsed,
+        };
+
+        var loadingRing = new ProgressRing
+        {
+            Width = 22,
+            Height = 22,
+            IsActive = true,
+            Foreground = _whiteBrush,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var failurePanel = new StackPanel
+        {
+            Spacing = 6,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+            Children =
+            {
+                new FontIcon
+                {
+                    Glyph = "\uEB9F",
+                    FontSize = 20,
+                    Foreground = _mutedTextBrush,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                },
+                new TextBlock
+                {
+                    Text = "Failed to load",
+                    FontSize = 11,
+                    Foreground = _mutedTextBrush,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                },
             },
         };
+
+        var cardGrid = new Grid
+        {
+            Width = AttachmentCardWidth,
+            Height = AttachmentCardHeight,
+        };
+        cardGrid.Children.Add(image);
+        cardGrid.Children.Add(loadingRing);
+        cardGrid.Children.Add(failurePanel);
+
+        var cardBorder = new Border
+        {
+            Width = AttachmentCardWidth,
+            Height = AttachmentCardHeight,
+            CornerRadius = new CornerRadius(12),
+            Background = _attachmentPlaceholderBg,
+            BorderBrush = _attachmentBorderBrush,
+            BorderThickness = new Thickness(1),
+            Child = cardGrid,
+        };
+
+        var button = new Button
+        {
+            Padding = new Thickness(0),
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(global::Windows.UI.Color.FromArgb(0, 0, 0, 0)),
+            CornerRadius = new CornerRadius(12),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Content = cardBorder,
+        };
+        AutomationProperties.SetName(button, "Image attachment");
+        ToolTipService.SetToolTip(button, "Open image gallery");
+        button.Click += (_, _) =>
+        {
+            AttachmentGalleryRequested?.Invoke(this, new AttachmentGalleryRequest(orderedIds, index));
+        };
+
+        _ = LoadAttachmentThumbnailAsync(attachmentId, image, loadingRing, failurePanel, _thumbnailLoadCts.Token);
+        return button;
+    }
+
+    private async Task LoadAttachmentThumbnailAsync(
+        string attachmentId,
+        Image targetImage,
+        ProgressRing loadingRing,
+        StackPanel failurePanel,
+        CancellationToken cancellationToken)
+    {
+        Func<string, AttachmentVariant, CancellationToken, Task<byte[]>>? loader = LoadAttachmentBytesAsync;
+        if (loader is null || !AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            loadingRing.IsActive = false;
+            loadingRing.Visibility = Visibility.Collapsed;
+            failurePanel.Visibility = Visibility.Visible;
+            return;
+        }
+
+        try
+        {
+            byte[] bytes = await loader(attachmentId, AttachmentVariant.Thumb, cancellationToken);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            BitmapImage bitmap = await WindowsImageCompressor.DecodeBitmapImageAsync(bytes, cancellationToken);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            targetImage.Source = bitmap;
+            targetImage.Visibility = Visibility.Visible;
+            loadingRing.IsActive = false;
+            loadingRing.Visibility = Visibility.Collapsed;
+            failurePanel.Visibility = Visibility.Collapsed;
+        }
+        catch (OperationCanceledException)
+        {
+            // View switched or refreshed before load completed.
+        }
+        catch (Exception)
+        {
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                loadingRing.IsActive = false;
+                loadingRing.Visibility = Visibility.Collapsed;
+                failurePanel.Visibility = Visibility.Visible;
+            }
+        }
     }
 
     private TextBlock CreateTimestampText(string timestampLabel, bool isLocal)
@@ -436,6 +732,7 @@ public sealed partial class MessagesPane : UserControl
     private void UpdateComposerState()
     {
         ComposerTextBox.IsEnabled = _isConnected;
+        AttachImageButton.IsEnabled = _isConnected && _pendingAttachments.Count < AttachmentUploadLimits.MaxAttachmentsPerMessage;
 
         if (!string.IsNullOrWhiteSpace(_placeholderOverride))
         {
@@ -459,7 +756,11 @@ public sealed partial class MessagesPane : UserControl
 
     private void UpdateSendButtonEnabled()
     {
-        SendButton.IsEnabled = _isConnected && !string.IsNullOrWhiteSpace(ComposerTextBox.Text);
+        bool hasText = !string.IsNullOrWhiteSpace(ComposerTextBox.Text);
+        bool hasReadyAttachments = _pendingAttachments.Any(p => p.State == PendingAttachmentState.Ready && p.Uploaded is not null);
+        bool hasInFlight = _pendingAttachments.Any(p => p.State is PendingAttachmentState.Compressing or PendingAttachmentState.Uploading);
+        SendButton.IsEnabled = _isConnected && !hasInFlight && (hasText || hasReadyAttachments);
+        AttachImageButton.IsEnabled = _isConnected && _pendingAttachments.Count < AttachmentUploadLimits.MaxAttachmentsPerMessage;
     }
 
     private void UpdateJumpToLatestVisual()
@@ -517,14 +818,483 @@ public sealed partial class MessagesPane : UserControl
             return;
         }
 
-        string trimmed = ComposerTextBox.Text.Trim();
-        if (string.IsNullOrEmpty(trimmed))
+        bool hasInFlight = _pendingAttachments.Any(p => p.State is PendingAttachmentState.Compressing or PendingAttachmentState.Uploading);
+        if (hasInFlight)
         {
             return;
         }
 
-        MessageSubmitted?.Invoke(this, trimmed);
-        ClearComposer();
+        string trimmed = ComposerTextBox.Text.Trim();
+        List<string> readyIds = _pendingAttachments
+            .Where(p => p.State == PendingAttachmentState.Ready && p.Uploaded is not null)
+            .Select(p => p.Uploaded!.Id)
+            .ToList();
+
+        if (string.IsNullOrEmpty(trimmed) && readyIds.Count == 0)
+        {
+            return;
+        }
+
+        if (MessageWithAttachmentsSubmitted is not null)
+        {
+            MessageWithAttachmentsSubmitted.Invoke(this, new MessageSubmitRequest(trimmed, readyIds));
+        }
+        else if (!string.IsNullOrEmpty(trimmed))
+        {
+            MessageSubmitted?.Invoke(this, trimmed);
+            ClearComposer();
+        }
+    }
+
+    private async void AttachImageButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_isConnected || _pendingAttachments.Count >= AttachmentUploadLimits.MaxAttachmentsPerMessage)
+        {
+            return;
+        }
+
+        nint hwnd = WindowHandleProvider?.Invoke() ?? 0;
+        if (hwnd == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var picker = new global::Windows.Storage.Pickers.FileOpenPicker
+            {
+                ViewMode = global::Windows.Storage.Pickers.PickerViewMode.Thumbnail,
+                SuggestedStartLocation = global::Windows.Storage.Pickers.PickerLocationId.PicturesLibrary,
+            };
+            picker.FileTypeFilter.Add(".png");
+            picker.FileTypeFilter.Add(".jpg");
+            picker.FileTypeFilter.Add(".jpeg");
+            picker.FileTypeFilter.Add(".gif");
+            picker.FileTypeFilter.Add(".webp");
+            InitializeWithWindow.Initialize(picker, hwnd);
+
+            IReadOnlyList<global::Windows.Storage.StorageFile>? files = await picker.PickMultipleFilesAsync();
+            if (files is { Count: > 0 })
+            {
+                await EnqueueStorageFilesAsync(files);
+            }
+        }
+        catch (Exception)
+        {
+            // Picker cancellation or restricted environment; ignore gracefully.
+        }
+    }
+
+    private void PaneRootGrid_DragOver(object sender, DragEventArgs e)
+    {
+        if (!_isConnected || !e.DataView.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems))
+        {
+            e.AcceptedOperation = global::Windows.ApplicationModel.DataTransfer.DataPackageOperation.None;
+            DropOverlay.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        e.AcceptedOperation = global::Windows.ApplicationModel.DataTransfer.DataPackageOperation.Copy;
+        if (e.DragUIOverride is not null)
+        {
+            e.DragUIOverride.Caption = "Drop images to attach";
+            e.DragUIOverride.IsCaptionVisible = true;
+            e.DragUIOverride.IsGlyphVisible = true;
+        }
+
+        DropOverlay.Visibility = Visibility.Visible;
+    }
+
+    private void PaneRootGrid_DragLeave(object sender, DragEventArgs e)
+    {
+        DropOverlay.Visibility = Visibility.Collapsed;
+    }
+
+    private async void PaneRootGrid_Drop(object sender, DragEventArgs e)
+    {
+        DropOverlay.Visibility = Visibility.Collapsed;
+        if (!_isConnected || !e.DataView.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems))
+        {
+            return;
+        }
+
+        DragOperationDeferral deferral = e.GetDeferral();
+        try
+        {
+            IReadOnlyList<global::Windows.Storage.IStorageItem> items = await e.DataView.GetStorageItemsAsync();
+            var files = items.OfType<global::Windows.Storage.StorageFile>().ToList();
+            if (files.Count > 0)
+            {
+                await EnqueueStorageFilesAsync(files);
+            }
+        }
+        catch (Exception)
+        {
+            // Ignore unreadable drop items.
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    private async Task<bool> TryHandleClipboardPasteAsync(global::Windows.ApplicationModel.DataTransfer.DataPackageView content)
+    {
+        try
+        {
+            if (content.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.Bitmap))
+            {
+                global::Windows.Storage.Streams.RandomAccessStreamReference bitmapRef = await content.GetBitmapAsync();
+                using global::Windows.Storage.Streams.IRandomAccessStreamWithContentType stream = await bitmapRef.OpenReadAsync();
+                byte[] bytes = await ReadStreamBoundedAsync(stream, MaxRawFileBytes);
+                if (bytes.Length > 0)
+                {
+                    EnqueuePendingImage(bytes, $"paste-{DateTimeOffset.Now:yyyyMMdd-HHmmss}.png");
+                    return true;
+                }
+            }
+            else if (content.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems))
+            {
+                IReadOnlyList<global::Windows.Storage.IStorageItem> items = await content.GetStorageItemsAsync();
+                var files = items.OfType<global::Windows.Storage.StorageFile>().ToList();
+                if (files.Count > 0)
+                {
+                    await EnqueueStorageFilesAsync(files);
+                    return true;
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Clipboard access can fail in restricted/headless sessions; ignore gracefully.
+        }
+
+        return false;
+    }
+
+    private async Task EnqueueStorageFilesAsync(IReadOnlyList<global::Windows.Storage.StorageFile> files)
+    {
+        int remaining = AttachmentUploadLimits.MaxAttachmentsPerMessage - _pendingAttachments.Count;
+        if (remaining <= 0)
+        {
+            return;
+        }
+
+        foreach (global::Windows.Storage.StorageFile file in files)
+        {
+            if (remaining <= 0)
+            {
+                break;
+            }
+
+            string ext = Path.GetExtension(file.Name);
+            if (!AllowedImageExtensions.Contains(ext))
+            {
+                continue;
+            }
+
+            try
+            {
+                using global::Windows.Storage.Streams.IRandomAccessStreamWithContentType stream = await file.OpenReadAsync();
+                byte[] bytes = await ReadStreamBoundedAsync(stream, MaxRawFileBytes);
+                if (bytes.Length > 0)
+                {
+                    EnqueuePendingImage(bytes, file.Name);
+                    remaining--;
+                }
+            }
+            catch (Exception)
+            {
+                // Skip unreadable or oversized files.
+            }
+        }
+    }
+
+    private static async Task<byte[]> ReadStreamBoundedAsync(
+        global::Windows.Storage.Streams.IRandomAccessStream stream,
+        long maxBytes)
+    {
+        stream.Seek(0);
+        using Stream netStream = stream.AsStreamForRead();
+        using var output = new MemoryStream();
+        byte[] buffer = new byte[16 * 1024];
+        long total = 0;
+
+        while (true)
+        {
+            int read = await netStream.ReadAsync(buffer);
+            if (read == 0)
+            {
+                break;
+            }
+
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new InvalidDataException("Image file exceeds local processing size limit.");
+            }
+
+            output.Write(buffer, 0, read);
+        }
+
+        return output.ToArray();
+    }
+
+    private void EnqueuePendingImage(byte[] rawBytes, string fileName)
+    {
+        if (_pendingAttachments.Count >= AttachmentUploadLimits.MaxAttachmentsPerMessage)
+        {
+            return;
+        }
+
+        var item = new PendingAttachmentItem
+        {
+            RawBytes = rawBytes,
+            FileName = string.IsNullOrWhiteSpace(fileName) ? "image.jpg" : fileName,
+            State = PendingAttachmentState.Compressing,
+        };
+
+        _pendingAttachments.Add(item);
+        RebuildPendingAttachmentsStrip();
+        UpdateSendButtonEnabled();
+        _ = ProcessPendingAttachmentAsync(item);
+    }
+
+    private async Task ProcessPendingAttachmentAsync(PendingAttachmentItem item)
+    {
+        CancelPendingItem(item);
+        var cts = new CancellationTokenSource();
+        item.Cts = cts;
+        item.ErrorMessage = null;
+        item.Uploaded = null;
+        item.State = PendingAttachmentState.Compressing;
+        RebuildPendingAttachmentsStrip();
+        UpdateSendButtonEnabled();
+
+        try
+        {
+            CompressedImageResult compressed = await WindowsImageCompressor.CompressOffUiThreadAsync(
+                item.RawBytes,
+                item.FileName,
+                cancellationToken: cts.Token);
+            if (cts.IsCancellationRequested || !_pendingAttachments.Contains(item))
+            {
+                return;
+            }
+
+            try
+            {
+                item.Thumbnail = await WindowsImageCompressor.DecodeBitmapImageAsync(compressed.Data, cts.Token);
+            }
+            catch (Exception)
+            {
+                // Preview decode failure shouldn't block upload if image already compressed cleanly.
+            }
+
+            Func<byte[], string, string, CancellationToken, Task<AttachmentResponse>>? uploader = UploadAttachmentAsync;
+            if (uploader is null)
+            {
+                throw new InvalidOperationException("Attachment uploader is not configured.");
+            }
+
+            item.State = PendingAttachmentState.Uploading;
+            RebuildPendingAttachmentsStrip();
+            UpdateSendButtonEnabled();
+
+            AttachmentResponse uploaded = await uploader(
+                compressed.Data,
+                compressed.MimeType,
+                compressed.FileName,
+                cts.Token);
+            if (cts.IsCancellationRequested || !_pendingAttachments.Contains(item))
+            {
+                return;
+            }
+
+            item.Uploaded = uploaded;
+            item.State = PendingAttachmentState.Ready;
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            if (!_pendingAttachments.Contains(item))
+            {
+                return;
+            }
+
+            item.State = PendingAttachmentState.Failed;
+            item.ErrorMessage = ex.Message;
+        }
+        finally
+        {
+            if (ReferenceEquals(item.Cts, cts))
+            {
+                item.Cts = null;
+            }
+
+            cts.Dispose();
+        }
+
+        RebuildPendingAttachmentsStrip();
+        UpdateSendButtonEnabled();
+    }
+
+    private void RebuildPendingAttachmentsStrip()
+    {
+        PendingAttachmentsPanel.Children.Clear();
+        if (_pendingAttachments.Count == 0)
+        {
+            PendingAttachmentsStrip.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        PendingAttachmentsStrip.Visibility = Visibility.Visible;
+        foreach (PendingAttachmentItem item in _pendingAttachments)
+        {
+            PendingAttachmentsPanel.Children.Add(CreatePendingThumbnailTile(item));
+        }
+    }
+
+    private Grid CreatePendingThumbnailTile(PendingAttachmentItem item)
+    {
+        var tileGrid = new Grid
+        {
+            Width = PendingThumbSize,
+            Height = PendingThumbSize,
+        };
+
+        var thumbBorder = new Border
+        {
+            Width = PendingThumbSize,
+            Height = PendingThumbSize,
+            CornerRadius = new CornerRadius(8),
+            Background = _attachmentPlaceholderBg,
+            BorderBrush = _attachmentBorderBrush,
+            BorderThickness = new Thickness(1),
+        };
+
+        var innerGrid = new Grid();
+        if (item.Thumbnail is not null)
+        {
+            innerGrid.Children.Add(new Image
+            {
+                Source = item.Thumbnail,
+                Stretch = Stretch.UniformToFill,
+            });
+        }
+        else
+        {
+            innerGrid.Children.Add(new FontIcon
+            {
+                Glyph = "\uEB9F",
+                FontSize = 18,
+                Foreground = _mutedTextBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        }
+
+        if (item.State is PendingAttachmentState.Compressing or PendingAttachmentState.Uploading)
+        {
+            innerGrid.Children.Add(new Border
+            {
+                Background = _uploadingOverlayBg,
+                Child = new ProgressRing
+                {
+                    Width = 20,
+                    Height = 20,
+                    IsActive = true,
+                    Foreground = _whiteBrush,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            });
+        }
+        else if (item.State == PendingAttachmentState.Failed)
+        {
+            var retryButton = new Button
+            {
+                Padding = new Thickness(0),
+                BorderThickness = new Thickness(0),
+                Background = _failedOverlayBg,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                Content = new FontIcon
+                {
+                    Glyph = "\uE72C",
+                    FontSize = 16,
+                    Foreground = _whiteBrush,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+            ToolTipService.SetToolTip(
+                retryButton,
+                string.IsNullOrWhiteSpace(item.ErrorMessage)
+                    ? "Upload failed — click to retry"
+                    : $"{item.ErrorMessage} — click to retry");
+            AutomationProperties.SetName(retryButton, "Retry attachment upload");
+            retryButton.Click += (_, _) => _ = ProcessPendingAttachmentAsync(item);
+            innerGrid.Children.Add(retryButton);
+        }
+
+        thumbBorder.Child = innerGrid;
+        tileGrid.Children.Add(thumbBorder);
+
+        var removeButton = new Button
+        {
+            Width = 18,
+            Height = 18,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(9),
+            Background = _removeBadgeBg,
+            BorderThickness = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 2, 2, 0),
+            Content = new FontIcon
+            {
+                Glyph = "\uE711",
+                FontSize = 9,
+                Foreground = _whiteBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+        AutomationProperties.SetName(removeButton, "Remove attachment");
+        ToolTipService.SetToolTip(removeButton, "Remove image");
+        removeButton.Click += (_, _) => RemovePendingAttachment(item);
+        tileGrid.Children.Add(removeButton);
+
+        return tileGrid;
+    }
+
+    private void RemovePendingAttachment(PendingAttachmentItem item)
+    {
+        CancelPendingItem(item);
+        item.Thumbnail = null;
+        _pendingAttachments.Remove(item);
+        RebuildPendingAttachmentsStrip();
+        UpdateSendButtonEnabled();
+    }
+
+    private static void CancelPendingItem(PendingAttachmentItem item)
+    {
+        CancellationTokenSource? cts = item.Cts;
+        item.Cts = null;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
     }
 
     private void MessagesScrollViewer_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
@@ -552,6 +1322,36 @@ public sealed partial class MessagesPane : UserControl
 
     private void ComposerTextBox_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (e.Key == global::Windows.System.VirtualKey.V)
+        {
+            global::Windows.UI.Core.CoreVirtualKeyStates ctrlState =
+                InputKeyboardSource.GetKeyStateForCurrentThread(global::Windows.System.VirtualKey.Control);
+            bool isCtrlDown =
+                (ctrlState & global::Windows.UI.Core.CoreVirtualKeyStates.Down) ==
+                global::Windows.UI.Core.CoreVirtualKeyStates.Down;
+            if (isCtrlDown && _isConnected)
+            {
+                try
+                {
+                    global::Windows.ApplicationModel.DataTransfer.DataPackageView content =
+                        global::Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
+                    bool hasBitmap = content.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.Bitmap);
+                    bool hasFiles = content.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems)
+                        && !content.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.Text);
+                    if (hasBitmap || hasFiles)
+                    {
+                        e.Handled = true;
+                        _ = TryHandleClipboardPasteAsync(content);
+                        return;
+                    }
+                }
+                catch (Exception)
+                {
+                    // Ignore clipboard errors in restricted sessions.
+                }
+            }
+        }
+
         if (e.Key != global::Windows.System.VirtualKey.Enter)
         {
             return;

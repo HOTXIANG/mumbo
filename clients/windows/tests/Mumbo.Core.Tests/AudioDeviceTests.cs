@@ -355,6 +355,138 @@ public sealed class AudioDeviceTests
         Assert.Contains("Output device busy", session.AudioDeviceStatusMessage!);
     }
 
+    [Fact]
+    public void AudioDeviceInfo_SystemDefaultSentinelHelpers_NeverProduceBlankSelection()
+    {
+        IReadOnlyList<AudioDeviceInfo> devices =
+        [
+            new AudioDeviceInfo("mic-1", "Studio Mic", "input", 0, IsDefault: true),
+            new AudioDeviceInfo("mic-2", "USB Mic", "input", 1, IsDefault: false),
+        ];
+
+        Assert.True(AudioDeviceInfo.IsSystemDefaultSelection(null));
+        Assert.True(AudioDeviceInfo.IsSystemDefaultSelection(""));
+        Assert.True(AudioDeviceInfo.IsSystemDefaultSelection(AudioDeviceInfo.SystemDefaultId));
+        Assert.False(AudioDeviceInfo.IsSystemDefaultSelection("mic-1"));
+
+        Assert.Equal(AudioDeviceInfo.SystemDefaultId, AudioDeviceInfo.PickerSelection(null, devices));
+        Assert.Equal(AudioDeviceInfo.SystemDefaultId, AudioDeviceInfo.PickerSelection("unplugged-mic", devices));
+        Assert.Equal("mic-2", AudioDeviceInfo.PickerSelection("mic-2", devices));
+
+        Assert.Null(AudioDeviceInfo.ResolveSelectedDeviceId(AudioDeviceInfo.SystemDefaultId, devices));
+        Assert.Null(AudioDeviceInfo.ResolveSelectedDeviceId("unplugged-mic", devices));
+        Assert.Equal("mic-2", AudioDeviceInfo.ResolveSelectedDeviceId("mic-2", devices));
+
+        Assert.Equal("mic-1", AudioDeviceInfo.ResolveEffectiveDevice(null, devices)?.Id);
+        Assert.Equal("mic-2", AudioDeviceInfo.ResolveEffectiveDevice("mic-2", devices)?.Id);
+        Assert.Equal("System Default (Studio Mic)", AudioDeviceInfo.SystemDefaultDisplayLabel(devices));
+        Assert.Equal("System Default", AudioDeviceInfo.SystemDefaultDisplayLabel([]));
+    }
+
+    [Fact]
+    public async Task AudioQuality_NativeTransportAndSessionStore_SyncsBitrateHiResAndPostVadAgc()
+    {
+        nint fakeHandle = new(88888);
+        var calls = new List<(uint Bitrate, bool HiRes, bool PostVadAgc)>();
+        bool failQuality = false;
+
+        using var transport = new NativeVoiceTransport(
+            fakeHandle,
+            connectNative: (_, _) => 0,
+            disconnectNative: _ => 0,
+            destroyNative: _ => { },
+            stateJsonProvider: () => """{"state":"Disconnected","last_error":"quality unsupported"}""",
+            setAudioQualityNative: (_, bps, hiRes, agc) =>
+            {
+                calls.Add((bps, hiRes, agc));
+                return failQuality ? -5 : 0;
+            });
+
+        using var session = new MumboSessionStore(transport, new StubBookmarkStore());
+
+        Assert.Equal(AudioQualityDefaults.DefaultBitrateBps, session.AudioBitrateBps);
+        Assert.Equal(128_000u, session.AudioBitrateBps);
+        Assert.False(session.HiResAudioEnabled);
+        Assert.True(session.AutoGainControlEnabled);
+        Assert.True(session.IsEffectivePostVadAgcEnabled);
+        Assert.Equal("128 kbps (Default)", AudioQualityDefaults.FormatBitrateTierLabel(128_000));
+        Assert.Equal("256 kbps", AudioQualityDefaults.FormatBitrateTierLabel(256_000));
+        Assert.Contains(32_000u, AudioQualityDefaults.SupportedBitrateTiersBps);
+        Assert.Contains(510_000u, AudioQualityDefaults.SupportedBitrateTiersBps);
+
+        await session.SetAudioBitrateBpsAsync(256_000);
+        Assert.Equal(256_000u, session.AudioBitrateBps);
+        Assert.Equal((256_000u, false, true), calls[^1]);
+
+        // Enabling Hi-Res bypasses post-VAD AGC in native call while preserving user preference.
+        await session.SetHiResAudioEnabledAsync(true);
+        Assert.True(session.HiResAudioEnabled);
+        Assert.True(session.AutoGainControlEnabled);
+        Assert.False(session.IsEffectivePostVadAgcEnabled);
+        Assert.Equal((256_000u, true, false), calls[^1]);
+
+        // Disabling Hi-Res re-enables post-VAD AGC automatically.
+        await session.SetHiResAudioEnabledAsync(false);
+        Assert.False(session.HiResAudioEnabled);
+        Assert.True(session.IsEffectivePostVadAgcEnabled);
+        Assert.Equal((256_000u, false, true), calls[^1]);
+
+        // Passing 0 resets to 128 kbps default.
+        await session.SetAudioQualityAsync(0, false, false);
+        Assert.Equal(128_000u, session.AudioBitrateBps);
+        Assert.False(session.AutoGainControlEnabled);
+        Assert.Equal((128_000u, false, false), calls[^1]);
+
+        // Native 0 reset semantics directly on NativeVoiceTransport.
+        await transport.SetAudioQualityAsync(0, false, true);
+        Assert.Equal(128_000u, transport.AudioBitrateBps);
+        Assert.Equal((0u, false, true), calls[^1]);
+
+        // Clamping out-of-range bitrates to [12_000, 510_000].
+        await transport.SetAudioQualityAsync(999_000, false, true);
+        Assert.Equal(510_000u, transport.AudioBitrateBps);
+        Assert.Equal((510_000u, false, true), calls[^1]);
+
+        // Native error surfaces last_error detail.
+        failQuality = true;
+        InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => transport.SetAudioQualityAsync(64_000, false, true));
+        Assert.Contains("quality unsupported", ex.Message);
+    }
+
+    [Fact]
+    public async Task SessionStore_UnpluggedPinnedDevice_FallsBackToSystemDefaultOnRefresh()
+    {
+        var devices = new AudioDeviceList(
+            Inputs:
+            [
+                new AudioDeviceInfo("mic-1", "Built-in Mic", "input", 0, IsDefault: true),
+                new AudioDeviceInfo("mic-usb", "USB Mic", "input", 1, IsDefault: false),
+            ],
+            Outputs:
+            [
+                new AudioDeviceInfo("spk-1", "Built-in Speakers", "output", 0, IsDefault: true),
+            ]);
+
+        var transport = new RecordingVoiceTransport(listHandler: () => devices);
+        using var session = new MumboSessionStore(transport, new StubBookmarkStore());
+
+        await session.RefreshAudioDevicesAsync();
+        await session.SetInputDeviceAsync("mic-usb");
+        Assert.Equal("mic-usb", session.SelectedInputDeviceId);
+
+        // Simulate unplugging USB Mic.
+        devices = new AudioDeviceList(
+            Inputs: [new AudioDeviceInfo("mic-1", "Built-in Mic", "input", 0, IsDefault: true)],
+            Outputs: devices.Outputs);
+        await session.RefreshAudioDevicesAsync();
+        Assert.Null(session.SelectedInputDeviceId);
+
+        // Selecting explicit System Default sentinel stores null.
+        await session.SetInputDeviceAsync(AudioDeviceInfo.SystemDefaultId);
+        Assert.Null(session.SelectedInputDeviceId);
+    }
+
     private static Task RunOnDedicatedThreadAsync(Action action)
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
