@@ -7,13 +7,15 @@
 ## 核心特性
 
 - **工作区精准隔离**：默认仅展示属于 Mumbo（`HOTXIANG/mumbo` 与 `../mumbo-wt/`）的 Antigravity Agent / Swarm / Subagent 会话，过滤掉无关仓库会话（可传 `--all-projects` 切换查看全部）。
-- **里程碑与 ROADMAP 聚合**：合并 GitHub Milestones（`M0`–`M5`）与 `docs/ROADMAP.md` 验收标准及实际 Issue 开关状态。
-- **9 大模块矩阵 (`area:*`)**：实时统计 `server`、`apple`、`android`、`windows`、`linux`、`web`、`livekit`、`protocol`、`ci` 的完成度、进行中、可认领、等待依赖、待补规范与 Open PR 数。
-- **Tracking Epic 解析**：自动识别跟踪总览单（如 `#18`、`#48`、`#78`），同时解析 `- [ ]` 复选框清单与 Markdown 表格中的子单引用。
+- **里程碑与 ROADMAP 聚合**：合并 GitHub Milestones（`M0`–`M5`）与 `docs/ROADMAP.md` 验收标准及实际 Issue 开关状态，并展示总体 Issue 完成度。
+- **10 大模块矩阵 (`area:*` + `admin/`)**：实时统计 `server`、`admin`、`apple`、`android`、`windows`（`mumbo-core/voice`）、`linux`（`mumbo-core/voice`）、`web`、`livekit`、`protocol`、`ci` 的完成度、进行中、可认领、等待依赖、待补规范与 Open PR 数。
+- **Tracking Epic 解析（含已完成）**：自动识别进行中与已完成的跟踪总览单（如 `#18`、`#48`、`#78`、`#234`），同时解析 `- [ ]` 复选框清单与 Markdown 表格中的子单引用。
+- **Rolling Preview 发版与 24h 吞吐分析**：追踪 `preview` Release 资产（macOS / Windows / Linux / Server / SHA256SUMS）、发版工作流状态、落后 `main` 的提交数，以及 24h 完整（最高 250 条）合入 PR 的贡献者、Scope 与 12h 趋势分布。
+- **Apple-First UI 参考库与 QA 门禁**：自动扫描 `docs/ui-reference/` 各套参考包的 Light/Dark 截图与规范文档数量，并提供 `make test-real-user-gate` / `make test-mcp-agent` / `make test-all` 等验证命令快捷复制。
 - **依赖 DAG 与任务生命周期**：解析 `Depends on #<id>`，将未认领任务清晰划分为可直接认领（`claimable`）、等待前置依赖（`waiting_dep`）、待补规范（`needs_spec`）、待架构决策（`open_decision`）和已阻塞（`blocked`）。
-- **PR Governance 与 Auto-Merge 态势**：追踪 `CI Gate`、`PR Governance`、`Repo Hygiene & YAML Validation`、`autoMergeRequest`、`do-not-merge` 与 `mergeStateStatus`。
-- **多工具链与本地栈健康**：监控 `go` / `swift` / `cargo` / `gradle` / `node` 进程排队、CPU/磁盘，只读探测本机 loopback 服务（`mumbo-server :8080`、LiveKit `:7880`、Redis `:6379`、Admin `:8090`、MCP 调试桥 `:8081`–`:8083`）及相邻 `../livekit` Fork 干净状态。
-- **卡死自检与孤儿 Worktree 清理**：复用 `scripts/validate_governance.py` 的 `is_owner_label` 与 `evaluate_stall_status` 判断我方认领单是否 `STALLED`，并发现关联 Issue 已关闭或 PR 已合入的待清理 `mumbo-wt` worktree。
+- **PR Governance 与 Auto-Merge 态势**：追踪 `CI Gate`、`admin` 等模块检查、`PR Governance`、`Repo Hygiene & YAML Validation`、`autoMergeRequest`、`do-not-merge` 与 `mergeStateStatus`。
+- **多工具链与本地栈健康**：监控 `go` / `swift` / `cargo` / `dotnet` / `gradle` / `node` / `qa` / `release` 进程排队、CPU/磁盘，只读探测本机 loopback 服务（`mumbo-server :8080`、LiveKit `:7880`、Redis `:6379`、Admin `:8090`、MCP 调试桥 `:8081`–`:8083`）及相邻 `../livekit` Fork 干净状态。
+- **多众包站优化、卡死自检与孤儿 Worktree 清理**：过滤陈旧仅含 `monitor` 的空闲 Swarm，支持读取可选的众包站台账 JSON；复用 `scripts/validate_governance.py` 判断我方认领单是否 `STALLED`，并发现已合入/已关单待清理的 `mumbo-wt` worktree。
 - **Markdown 简报导出**：`GET /api/report.md` 一键复制或下载开发进度简报。
 
 ## 启动方式

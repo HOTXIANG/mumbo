@@ -44,15 +44,20 @@ _FALLBACK_SYSTEM_LABELS = {
 
 MUMBO_MODULES: list[dict[str, str]] = [
     {"key": "server", "label": "area:server", "name": "Control Plane", "stack": "Go + HTTP/SSE/MCP"},
+    {"key": "admin", "label": "area:admin", "name": "Admin Ops Panel", "stack": "Vite + Preact + embed.FS"},
     {"key": "apple", "label": "area:apple", "name": "Apple Client", "stack": "SwiftUI + LiveKit Swift"},
     {"key": "android", "label": "area:android", "name": "Android Client", "stack": "Kotlin + Compose"},
-    {"key": "windows", "label": "area:windows", "name": "Windows Client", "stack": "WinUI 3 + Rust FFI"},
-    {"key": "linux", "label": "area:linux", "name": "Linux Client", "stack": "GTK4 + Rust FFI"},
+    {"key": "windows", "label": "area:windows", "name": "Windows Client", "stack": "WinUI 3 + mumbo-core/voice"},
+    {"key": "linux", "label": "area:linux", "name": "Linux Client", "stack": "GTK4 + mumbo-core/voice"},
     {"key": "web", "label": "area:web", "name": "Web Client", "stack": "TypeScript + LiveKit JS"},
     {"key": "livekit", "label": "area:livekit", "name": "LiveKit SFU", "stack": "Clean Fork + WebRTC"},
     {"key": "protocol", "label": "area:protocol", "name": "Protocol / MCP", "stack": "OpenAPI 3.1 + MCP"},
     {"key": "ci", "label": "area:ci", "name": "CI & Tooling", "stack": "Actions + Governance"},
 ]
+
+ADMIN_MATCH_RE = re.compile(r"(?i)\b(?:admin|adminui|ops\s+panel|operations\s+panel)\b")
+CONV_SCOPE_RE = re.compile(r"^[a-z]+\(([^)]+)\)!?:")
+RELEASE_WF_RE = re.compile(r"(?i)(?:rolling\s+preview|release)")
 
 ISSUE_REF_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d{1,5})\b")
 BRANCH_ISSUE_RE = re.compile(
@@ -67,7 +72,7 @@ DEPENDS_RE = re.compile(r"(?i)depends\s+on\s+#(\d{1,5})\b")
 CHECKBOX_RE = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+(.*)$")
 MILESTONE_HEADING_RE = re.compile(r"^##\s+(M\d+)\s*[:：]\s*(.+?)\s*$")
 EPIC_TITLE_RE = re.compile(
-    r"(?i)(tracking\s+epic|roadmap|decomposition|dependency\s+index|overview|总览|路线图)"
+    r"(?i)(tracking\s+epic|roadmap|decomposition|dependency\s+index|(?:project|tracking)\s+overview|总览|路线图)"
 )
 REPO_URL_RE = re.compile(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$")
 
@@ -307,7 +312,16 @@ def summarize_ci(rollup: list[dict[str, Any]] | None) -> dict[str, Any]:
 
         if low == "ci gate":
             ci_gate_state = outcome
-        elif low in ("server", "apple", "desktop", "android", "web", "pr governance", "repo hygiene & yaml validation"):
+        elif low in (
+            "server",
+            "admin",
+            "apple",
+            "desktop",
+            "android",
+            "web",
+            "pr governance",
+            "repo hygiene & yaml validation",
+        ):
             module_checks.append({"name": name, "state": outcome, "url": url})
 
     if failure > 0:
@@ -730,6 +744,175 @@ def build_milestones(
     return milestones, avg_pct
 
 
+def _classify_asset_platform(name: str) -> str:
+    low = (name or "").lower()
+    if "sha256" in low or "checksum" in low:
+        return "Checksums"
+    if "darwin" in low or "macos" in low or low.endswith(".dmg"):
+        return "macOS"
+    if "windows" in low or "win-" in low or low.endswith(".exe") or low.endswith(".msix"):
+        return "Windows"
+    if "linux" in low or low.endswith(".appimage"):
+        return "Linux"
+    if "android" in low or low.endswith(".apk"):
+        return "Android"
+    if "server" in low:
+        return "Server"
+    return "Other"
+
+
+def build_release_status(
+    raw_releases: list[dict[str, Any]] | None,
+    raw_preview: dict[str, Any] | None,
+    raw_gh_runs: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    latest_release = None
+    if raw_releases:
+        r0 = raw_releases[0]
+        latest_release = {
+            "tag": str(r0.get("tagName") or ""),
+            "name": str(r0.get("name") or r0.get("tagName") or ""),
+            "is_prerelease": bool(r0.get("isPrerelease")),
+            "published_at": str(r0.get("publishedAt") or ""),
+            "url": str(r0.get("url") or ""),
+        }
+
+    preview_obj: dict[str, Any] = {
+        "exists": False,
+        "tag": "preview",
+        "name": "",
+        "url": "",
+        "published_at": "",
+        "latest_asset_at": "",
+        "asset_count": 0,
+        "platforms_present": [],
+        "assets": [],
+    }
+    if isinstance(raw_preview, dict) and raw_preview.get("tagName"):
+        assets_out: list[dict[str, Any]] = []
+        platforms: list[str] = []
+        latest_ts = 0.0
+        latest_iso = ""
+        for a in raw_preview.get("assets") or []:
+            if not isinstance(a, dict):
+                continue
+            aname = str(a.get("name") or "")
+            upd = str(a.get("updatedAt") or a.get("createdAt") or "")
+            upd_ts = _parse_iso(upd)
+            if upd_ts > latest_ts:
+                latest_ts = upd_ts
+                latest_iso = upd
+            size_b = int(a.get("size") or 0)
+            plat = _classify_asset_platform(aname)
+            if plat not in platforms:
+                platforms.append(plat)
+            assets_out.append(
+                {
+                    "name": aname,
+                    "platform": plat,
+                    "size": size_b,
+                    "size_mb": round(size_b / (1024 * 1024), 1),
+                    "updated_at": upd,
+                    "url": str(a.get("url") or ""),
+                }
+            )
+        assets_out.sort(key=lambda x: (x["platform"] == "Checksums", x["platform"], x["name"]))
+        pub = str(raw_preview.get("publishedAt") or "")
+        preview_obj = {
+            "exists": True,
+            "tag": str(raw_preview.get("tagName") or "preview"),
+            "name": str(raw_preview.get("name") or "Rolling Preview"),
+            "url": str(raw_preview.get("url") or ""),
+            "published_at": pub,
+            "latest_asset_at": latest_iso or pub,
+            "asset_count": len(assets_out),
+            "platforms_present": platforms,
+            "assets": assets_out,
+        }
+        if latest_release is None:
+            latest_release = {
+                "tag": preview_obj["tag"],
+                "name": preview_obj["name"],
+                "is_prerelease": True,
+                "published_at": preview_obj["published_at"],
+                "url": preview_obj["url"],
+            }
+
+    release_runs = [
+        {
+            "id": r.get("databaseId"),
+            "workflow": str(r.get("workflowName") or ""),
+            "status": str(r.get("status") or ""),
+            "conclusion": str(r.get("conclusion") or ""),
+            "branch": str(r.get("headBranch") or ""),
+            "event": str(r.get("event") or ""),
+            "created_at": str(r.get("createdAt") or ""),
+            "updated_at": str(r.get("updatedAt") or ""),
+            "url": str(r.get("url") or ""),
+        }
+        for r in (raw_gh_runs or [])
+        if RELEASE_WF_RE.search(str(r.get("workflowName") or ""))
+    ][:5]
+
+    return {
+        "latest_release": latest_release,
+        "preview": preview_obj,
+        "release_runs": release_runs,
+    }
+
+
+def build_velocity_24h(
+    merged_prs: list[dict[str, Any]],
+    now_ts: float,
+    hours: int = 12,
+) -> dict[str, Any]:
+    in_24h = [p for p in merged_prs if p.get("merged_24h")]
+    by_author: dict[str, int] = {}
+    by_scope: dict[str, int] = {}
+    for p in in_24h:
+        author = str(p.get("author") or "unknown")
+        by_author[author] = by_author.get(author, 0) + 1
+        title = str(p.get("title") or "")
+        m = CONV_SCOPE_RE.match(title)
+        if m:
+            raw_scope = m.group(1).strip().lower()
+            parts = [s.strip() for s in re.split(r"[,/]", raw_scope) if s.strip()]
+            for sc in parts[:2]:
+                by_scope[sc] = by_scope.get(sc, 0) + 1
+        else:
+            by_scope["other"] = by_scope.get("other", 0) + 1
+
+    # Hourly buckets ending at current hour (UTC converted to local label on client or HH:00)
+    buckets: list[dict[str, Any]] = []
+    hour_sec = 3600
+    anchor = int(now_ts // hour_sec) * hour_sec
+    counts = [0] * hours
+    for p in in_24h:
+        ts = _parse_iso(p.get("merged_at"))
+        if not ts:
+            continue
+        delta = int((anchor + hour_sec - 1 - ts) // hour_sec)
+        if 0 <= delta < hours:
+            counts[hours - 1 - delta] += 1
+    for i in range(hours):
+        b_ts = anchor - (hours - 1 - i) * hour_sec
+        dt = datetime.fromtimestamp(b_ts, tz=timezone.utc)
+        buckets.append(
+            {
+                "iso": dt.isoformat(),
+                "label": dt.strftime("%H:00"),
+                "count": counts[i],
+            }
+        )
+
+    return {
+        "total": len(in_24h),
+        "by_author": dict(sorted(by_author.items(), key=lambda kv: (-kv[1], kv[0].lower()))),
+        "by_scope": dict(sorted(by_scope.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "by_hour": buckets,
+    }
+
+
 def build_module_matrix(
     all_issues: list[dict[str, Any]],
     open_prs: list[dict[str, Any]],
@@ -748,9 +931,12 @@ def build_module_matrix(
             if iss:
                 matched_areas.update(iss.get("areas") or [])
         br = (pr.get("head_branch") or "").lower()
+        title_br = f"{pr.get('title', '')} {br}"
         for m in MUMBO_MODULES:
             if m["key"] in br:
                 matched_areas.add(m["label"])
+        if ADMIN_MATCH_RE.search(title_br):
+            matched_areas.add("area:admin")
         for a in matched_areas:
             if a in area_prs:
                 area_prs[a].add(pr_num)
@@ -758,10 +944,19 @@ def build_module_matrix(
     matrix: list[dict[str, Any]] = []
     for mod in MUMBO_MODULES:
         lbl = mod["label"]
-        scoped = [
-            i for i in all_issues
-            if lbl in (i.get("areas") or []) and not i.get("is_tracking_epic")
-        ]
+        if mod["key"] == "admin":
+            scoped = [
+                i for i in all_issues
+                if (
+                    lbl in (i.get("areas") or [])
+                    or ADMIN_MATCH_RE.search(str(i.get("title") or ""))
+                )
+            ]
+        else:
+            scoped = [
+                i for i in all_issues
+                if lbl in (i.get("areas") or []) and not i.get("is_tracking_epic")
+            ]
         closed = sum(1 for i in scoped if i["state"] == "CLOSED")
         open_iss = [i for i in scoped if i["state"] == "OPEN"]
         in_prog = sum(
@@ -873,6 +1068,8 @@ def assemble_github_snapshot(
     repo_dir: str = "",
     errors: list[str] | None = None,
     now_ts: float | None = None,
+    raw_releases: list[dict[str, Any]] | None = None,
+    raw_preview: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now = now_ts if now_ts is not None else time.time()
     me_lower = me.lower()
@@ -924,6 +1121,7 @@ def assemble_github_snapshot(
                 "head_branch": str(p.get("headRefName") or ""),
                 "merged_at": merged_at,
                 "merged_24h": (now - merged_ts) <= 86400 if merged_ts else False,
+                "merged_1h": (now - merged_ts) <= 3600 if merged_ts else False,
                 "url": str(p.get("url") or f"https://github.com/{repo_slug}/pull/{p['number']}"),
                 "linked_issues": extract_issue_refs(p.get("title"), p.get("headRefName")),
             }
@@ -974,7 +1172,7 @@ def assemble_github_snapshot(
             "is_tracking_epic": False,
             **cls,
         }
-        issue_obj["is_tracking_epic"] = state == "OPEN" and _is_tracking_epic(issue_obj, body)
+        issue_obj["is_tracking_epic"] = _is_tracking_epic(issue_obj, body)
         issues_by_num[num] = issue_obj
         all_issues.append(issue_obj)
 
@@ -1014,9 +1212,9 @@ def assemble_github_snapshot(
 
     open_issues = [i for i in all_issues if i["state"] == "OPEN"]
 
-    # Tracking Epics
+    # Tracking Epics (both OPEN and CLOSED so completed epics remain visible)
     epics: list[dict[str, Any]] = []
-    for iss in open_issues:
+    for iss in all_issues:
         if not iss["is_tracking_epic"]:
             continue
         num = iss["number"]
@@ -1026,13 +1224,15 @@ def assemble_github_snapshot(
         in_me = sum(1 for it in items if it["status"] == "in_progress_me")
         in_other = sum(1 for it in items if it["status"] == "in_progress_other")
         blocked = sum(1 for it in items if it["status"] in ("blocked", "waiting_dep"))
-        pct = round((done / total) * 100) if total else 0
+        pct = round((done / total) * 100) if total else (100 if iss["state"] == "CLOSED" else 0)
         epics.append(
             {
                 "number": num,
+                "state": iss["state"],
                 "title": iss["title"],
                 "url": iss["url"],
                 "updated_at": iss["updated_at"],
+                "closed_at": iss["closed_at"],
                 "labels": iss["labels"],
                 "areas": iss["areas"],
                 "total": total,
@@ -1044,7 +1244,13 @@ def assemble_github_snapshot(
                 "items": items,
             }
         )
-    epics.sort(key=lambda e: (e["total"] == 0, -_parse_iso(e["updated_at"])))
+    epics.sort(
+        key=lambda e: (
+            e["state"] == "CLOSED",
+            e["total"] == 0,
+            -_parse_iso(e["closed_at"] or e["updated_at"]),
+        )
+    )
 
     # Milestones & Module Matrix
     milestones, milestone_pct = build_milestones(raw_milestones, roadmap_sections, all_issues)
@@ -1157,6 +1363,12 @@ def assemble_github_snapshot(
         if epics_with_items
         else 0
     )
+    closed_issues_count = len(all_issues) - len(open_issues)
+    overall_issue_pct = (
+        round((closed_issues_count / len(all_issues)) * 100) if all_issues else 0
+    )
+    velocity_24h = build_velocity_24h(merged_prs, now, hours=12)
+    release_status = build_release_status(raw_releases, raw_preview, raw_gh_runs)
 
     return {
         "me": me,
@@ -1165,13 +1377,16 @@ def assemble_github_snapshot(
         "errors": list(errors or []),
         "all_issues_count": len(all_issues),
         "open_issues_count": len(open_issues),
-        "closed_issues_count": len(all_issues) - len(open_issues),
+        "closed_issues_count": closed_issues_count,
+        "overall_issue_percent": overall_issue_pct,
         "issues_by_num": issues_by_num,
         "milestones": milestones,
         "milestone_avg_percent": milestone_pct,
         "modules": modules,
         "epics": epics,
         "epic_avg_percent": epic_avg_pct,
+        "epics_open_count": sum(1 for e in epics if e["state"] == "OPEN"),
+        "epics_closed_count": sum(1 for e in epics if e["state"] == "CLOSED"),
         "mine": {
             "issues": my_issues,
             "open_prs": my_open_prs,
@@ -1202,6 +1417,12 @@ def assemble_github_snapshot(
         },
         "merged_prs": merged_prs,
         "gh_runs": raw_gh_runs,
+        "velocity_24h": velocity_24h,
+        "release_status": release_status,
+        "merged_1h": {
+            "mine": sum(1 for p in merged_prs if p["is_mine"] and p["merged_1h"]),
+            "others": sum(1 for p in merged_prs if not p["is_mine"] and p["merged_1h"]),
+        },
         "merged_24h": {
             "mine": sum(1 for p in merged_prs if p["is_mine"] and p["merged_24h"]),
             "others": sum(1 for p in merged_prs if not p["is_mine"] and p["merged_24h"]),
@@ -1215,6 +1436,7 @@ def collect_github(repo_dir: str) -> dict[str, Any]:
     repo_slug = get_repo_slug(repo_dir)
 
     errors: list[str] = []
+    non_fatal = {"gh_runs", "milestones", "releases", "preview_release"}
     tasks = {
         "issues": [
             "issue",
@@ -1242,7 +1464,7 @@ def collect_github(repo_dir: str) -> dict[str, Any]:
             "--state",
             "merged",
             "--limit",
-            "40",
+            "250",
             "--json",
             "number,title,author,headRefName,mergedAt,url",
         ],
@@ -1254,22 +1476,39 @@ def collect_github(repo_dir: str) -> dict[str, Any]:
             "run",
             "list",
             "--limit",
-            "25",
+            "30",
             "--json",
-            "databaseId,workflowName,status,conclusion,headBranch,createdAt,updatedAt,url",
+            "databaseId,workflowName,status,conclusion,headBranch,event,createdAt,updatedAt,url",
+        ],
+        "releases": [
+            "release",
+            "list",
+            "--limit",
+            "5",
+            "--json",
+            "tagName,name,isPrerelease,publishedAt,url",
+        ],
+        "preview_release": [
+            "release",
+            "view",
+            "preview",
+            "--json",
+            "tagName,name,publishedAt,url,assets",
         ],
     }
 
-    raw: dict[str, list[dict[str, Any]]] = {}
-    with ThreadPoolExecutor(max_workers=5) as ex:
+    raw: dict[str, Any] = {}
+    with ThreadPoolExecutor(max_workers=7) as ex:
         futs = {ex.submit(_run_gh, cmd, repo_dir): k for k, cmd in tasks.items()}
         for fut, k in futs.items():
             ok, data = fut.result()
-            if ok and isinstance(data, list):
+            if k == "preview_release":
+                raw[k] = data if ok and isinstance(data, dict) else None
+            elif ok and isinstance(data, list):
                 raw[k] = data
             else:
                 raw[k] = []
-                if k not in ("gh_runs", "milestones"):
+                if k not in non_fatal:
                     errors.append(f"{k}: {data}")
 
     roadmap_sections = parse_roadmap(repo_dir)
@@ -1284,4 +1523,6 @@ def collect_github(repo_dir: str) -> dict[str, Any]:
         repo_slug=repo_slug,
         repo_dir=repo_dir,
         errors=errors,
+        raw_releases=raw["releases"],
+        raw_preview=raw["preview_release"],
     )
