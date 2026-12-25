@@ -353,6 +353,39 @@ final class IMessageChatAndStackTests: XCTestCase {
         XCTAssertEqual(IMessagePhotoStackState.rotationDegrees(forLayer: 1, reduceMotion: false), -4.5)
     }
 
+    func testPhotoStackStateClampsSafelyWhenAttachmentCountShrinks() {
+        var stack = IMessagePhotoStackState(count: 4, initialIndex: 3, initialMode: .grid)
+        XCTAssertEqual(stack.activeIndex, 3)
+        XCTAssertEqual(stack.mode, .grid)
+
+        // Shrinking 4 -> 2 while activeIndex == 3 clamps index to 1 and keeps valid indices.
+        let shrunkTwo = stack.clamped(to: 2)
+        XCTAssertEqual(shrunkTwo.count, 2)
+        XCTAssertEqual(shrunkTwo.activeIndex, 1)
+        XCTAssertEqual(shrunkTwo.mode, .grid)
+        XCTAssertEqual(shrunkTwo.badgeText, "2 / 2")
+        XCTAssertEqual(shrunkTwo.visibleLayerIndices, [1, 0])
+
+        // Shrinking 4 -> 1 forces .stack mode and index 0.
+        let shrunkOne = stack.clamped(to: 1)
+        XCTAssertEqual(shrunkOne.count, 1)
+        XCTAssertEqual(shrunkOne.activeIndex, 0)
+        XCTAssertEqual(shrunkOne.mode, .stack)
+        XCTAssertEqual(shrunkOne.visibleLayerIndices, [0])
+
+        // Shrinking 4 -> 0 empties visibleLayerIndices safely with "0 / 0" badge.
+        let shrunkZero = stack.clamped(to: 0)
+        XCTAssertEqual(shrunkZero.count, 0)
+        XCTAssertEqual(shrunkZero.activeIndex, 0)
+        XCTAssertEqual(shrunkZero.mode, .stack)
+        XCTAssertEqual(shrunkZero.badgeText, "0 / 0")
+        XCTAssertTrue(shrunkZero.visibleLayerIndices.isEmpty)
+
+        // Equal count preserves state verbatim.
+        stack.stepForward()
+        XCTAssertEqual(stack.clamped(to: 4), stack)
+    }
+
     // MARK: - Typing Indicator & Reduce Motion Helpers
 
     func testTypingIndicatorAccessibilityAndMotionDegradation() {
@@ -372,7 +405,7 @@ final class IMessageChatAndStackTests: XCTestCase {
         let peakOffset = IMessageTypingIndicatorBubble.dotOffset(dotIndex: 0, timeSeconds: 0.24, reduceMotion: false)
         XCTAssertLessThan(peakOffset, 0)
         XCTAssertEqual(IMessageTypingIndicatorBubble.dotOffset(dotIndex: 0, timeSeconds: 0.24, reduceMotion: true), 0)
-        XCTAssertEqual(IMessageTypingIndicatorBubble.dotOpacity(dotIndex: 0, timeSeconds: 0.24, reduceMotion: true), 0.55)
+        XCTAssertEqual(IMessageTypingIndicatorBubble.dotOpacity(dotIndex: 0, timeSeconds: 0.24, reduceMotion: true), 0.45)
 
         // Entrance motion tokens degrade cleanly under Reduce Motion.
         XCTAssertEqual(IMessageMotionTokens.entranceOffset(isOutgoing: true, reduceMotion: true), .zero)

@@ -595,7 +595,7 @@ public struct IMessageTypingIndicatorBubble: View {
         timeSeconds: TimeInterval,
         reduceMotion: Bool
     ) -> Double {
-        if reduceMotion { return 0.55 }
+        if reduceMotion { return 0.45 }
         let phase = (timeSeconds - Double(dotIndex) * IMessageBubbleMetrics.typingDotStaggerSeconds)
             / IMessageBubbleMetrics.typingDotCycleDuration
         let angle = phase * 2.0 * .pi

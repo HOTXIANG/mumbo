@@ -86,6 +86,25 @@ public struct IMessagePhotoStackState: Equatable, Sendable {
         count >= 2
     }
 
+    /// Returns a copy safely clamped to `newCount` so views never read out-of-bounds indices
+    /// during a render pass before `.onChange` synchronizes `@State`.
+    public func clamped(to newCount: Int) -> IMessagePhotoStackState {
+        let safeCount = max(0, newCount)
+        if safeCount == count {
+            return self
+        }
+        guard safeCount > 0 else {
+            return IMessagePhotoStackState(count: 0, initialIndex: 0, initialMode: .stack)
+        }
+        let clampedIndex = min(max(0, activeIndex), safeCount - 1)
+        let clampedMode: IMessagePhotoStackLayoutMode = safeCount >= 2 ? mode : .stack
+        return IMessagePhotoStackState(
+            count: safeCount,
+            initialIndex: clampedIndex,
+            initialMode: clampedMode
+        )
+    }
+
     /// Modular step forward to the next photo in the stack.
     public mutating func stepForward() {
         guard count > 1 else { return }
@@ -186,7 +205,8 @@ public struct IMessagePhotoStackView: View {
     public let onOpenQuickLook: (([String], Int) -> Void)?
 
     @State private var stackState: IMessagePhotoStackState
-    @State private var dragOffsetX: CGFloat = 0
+    @GestureState private var dragOffsetX: CGFloat = 0
+    @GestureState private var isGestureDragging: Bool = false
     @State private var isHovered: Bool = false
     @State private var decodedImages: [String: PlatformImage] = [:]
     @State private var failedIDs: Set<String> = []
@@ -225,6 +245,10 @@ public struct IMessagePhotoStackView: View {
                 initialMode: initialMode
             )
         )
+    }
+
+    private var effectiveState: IMessagePhotoStackState {
+        stackState.clamped(to: attachmentIDs.count)
     }
 
     private var innerStrokeColor: Color {
@@ -379,9 +403,10 @@ public struct IMessagePhotoStackView: View {
     // MARK: - Multi-Image Photo Stack & Grid
 
     private var multiImageContainer: some View {
-        VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 6) {
+        let current = effectiveState
+        return VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 6) {
             Group {
-                if stackState.mode == .stack {
+                if current.mode == .stack {
                     fannedStackDeck
                         .transition(.opacity)
                 } else {
@@ -390,23 +415,26 @@ public struct IMessagePhotoStackView: View {
                 }
             }
         }
-        .accessibilityElement(children: stackState.mode == .stack ? .ignore : .contain)
-        .accessibilityLabel(stackState.mode == .stack ? stackState.accessibilitySummary : "Photo grid, \(attachmentIDs.count) images")
-        .accessibilityHint(stackState.mode == .stack ? quickLookAccessibilityHint : "")
+        .accessibilityElement(children: current.mode == .stack ? .ignore : .contain)
+        .accessibilityLabel(current.mode == .stack ? current.accessibilitySummary : "Photo grid, \(attachmentIDs.count) images")
+        .accessibilityHint(current.mode == .stack ? quickLookAccessibilityHint : "")
         .accessibilityActions {
-            if stackState.mode == .stack {
+            if current.mode == .stack {
                 Button("Next photo") { cycleForward() }
                 Button("Previous photo") { cycleBackward() }
                 Button("Switch to grid view") { toggleLayoutMode() }
-                Button("Open in Quick Look") { openQuickLook(at: stackState.activeIndex) }
+                Button("Open in Quick Look") { openQuickLook(at: current.activeIndex) }
             }
         }
     }
 
     private var fannedStackDeck: some View {
-        let visibleIndices = stackState.visibleLayerIndices
+        let current = effectiveState
+        let visibleIndices = current.visibleLayerIndices.filter { attachmentIDs.indices.contains($0) }
         let cardSize = resolvedStackCardSize()
-        let activeID = attachmentIDs[stackState.activeIndex]
+        let activeID: String? = attachmentIDs.indices.contains(current.activeIndex)
+            ? attachmentIDs[current.activeIndex]
+            : nil
 
         return ZStack {
             // Render back-to-front so layer 0 (active top card) sits on top.
@@ -473,29 +501,27 @@ public struct IMessagePhotoStackView: View {
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 12)
-                .onChanged { value in
+                .updating($dragOffsetX) { value, state, _ in
                     guard abs(value.translation.width) > abs(value.translation.height) * 0.9 else { return }
-                    if dragOffsetX == 0 {
-                        onDragActiveChange?(true)
-                    }
-                    dragOffsetX = value.translation.width
+                    state = value.translation.width
+                }
+                .updating($isGestureDragging) { value, state, _ in
+                    guard abs(value.translation.width) > abs(value.translation.height) * 0.9 else { return }
+                    state = true
                 }
                 .onEnded { value in
                     let translation = value.translation.width
+                    guard abs(translation) >= IMessagePhotoStackMetrics.swipeCommitThreshold else { return }
+                    var updated = effectiveState
                     var didCommit = false
-                    if abs(translation) >= IMessagePhotoStackMetrics.swipeCommitThreshold {
-                        withAnimation(IMessageMotionTokens.stackCycleAnimation(reduceMotion: reduceMotion)) {
-                            didCommit = stackState.applySwipe(translationWidth: translation)
-                            dragOffsetX = 0
-                        }
-                    } else {
-                        withAnimation(IMessageMotionTokens.swipeSnapBackAnimation(reduceMotion: reduceMotion)) {
-                            dragOffsetX = 0
-                        }
+                    withAnimation(IMessageMotionTokens.stackCycleAnimation(reduceMotion: reduceMotion)) {
+                        didCommit = updated.applySwipe(translationWidth: translation)
+                        stackState = updated
                     }
-                    onDragActiveChange?(false)
-                    if didCommit {
-                        let newActiveID = attachmentIDs[stackState.activeIndex]
+                    if didCommit,
+                       let activeID,
+                       attachmentIDs.indices.contains(updated.activeIndex) {
+                        let newActiveID = attachmentIDs[updated.activeIndex]
                         if isHovered {
                             onHoverChange?(activeID, false)
                             onHoverChange?(newActiveID, true)
@@ -504,12 +530,18 @@ public struct IMessagePhotoStackView: View {
                     }
                 }
         )
+        .onChange(of: isGestureDragging) { _, dragging in
+            onDragActiveChange?(dragging)
+        }
         #if os(macOS)
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.14)) {
                 isHovered = hovering
             }
-            onHoverChange?(attachmentIDs[stackState.activeIndex], hovering)
+            let currentIndex = effectiveState.activeIndex
+            if attachmentIDs.indices.contains(currentIndex) {
+                onHoverChange?(attachmentIDs[currentIndex], hovering)
+            }
         }
         #endif
         .focusable(true)
@@ -523,7 +555,7 @@ public struct IMessagePhotoStackView: View {
             return .handled
         }
         .onKeyPress(.space) {
-            openQuickLook(at: stackState.activeIndex)
+            openQuickLook(at: effectiveState.activeIndex)
             return .handled
         }
     }
@@ -702,7 +734,7 @@ public struct IMessagePhotoStackView: View {
     // MARK: - Overlay Controls
 
     private var badgeCapsule: some View {
-        Text(stackState.badgeText)
+        Text(effectiveState.badgeText)
             .font(.caption2.weight(.semibold).monospacedDigit())
             .foregroundStyle(.white)
             .padding(.horizontal, 8)
@@ -712,18 +744,19 @@ public struct IMessagePhotoStackView: View {
     }
 
     private func modeToggleButton(overPhoto: Bool) -> some View {
-        Button {
+        let currentMode = effectiveState.mode
+        return Button {
             toggleLayoutMode()
         } label: {
-            Image(systemName: stackState.mode == .stack ? "square.grid.2x2" : "square.stack.3d.down.right")
+            Image(systemName: currentMode == .stack ? "square.grid.2x2" : "square.stack.3d.down.right")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(overPhoto ? Color.white : Color.primary)
                 .frame(width: 26, height: 24)
                 .modifier(PhotoStackGlassCapsuleModifier(overPhoto: overPhoto))
         }
         .buttonStyle(.plain)
-        .help(stackState.mode == .stack ? "Show as grid" : "Show as stack")
-        .accessibilityLabel(stackState.mode == .stack ? "Switch to grid view" : "Switch to stack view")
+        .help(currentMode == .stack ? "Show as grid" : "Show as stack")
+        .accessibilityLabel(currentMode == .stack ? "Switch to grid view" : "Switch to stack view")
     }
 
     private func chevronButton(
@@ -745,12 +778,15 @@ public struct IMessagePhotoStackView: View {
     // MARK: - Actions & Helpers
 
     private func cycleForward() {
-        let oldID = attachmentIDs[stackState.activeIndex]
+        var updated = effectiveState
+        guard attachmentIDs.indices.contains(updated.activeIndex) else { return }
+        let oldID = attachmentIDs[updated.activeIndex]
         withAnimation(IMessageMotionTokens.stackCycleAnimation(reduceMotion: reduceMotion)) {
-            stackState.stepForward()
+            updated.stepForward()
+            stackState = updated
         }
-        let newID = attachmentIDs[stackState.activeIndex]
-        if isHovered {
+        if isHovered, attachmentIDs.indices.contains(updated.activeIndex) {
+            let newID = attachmentIDs[updated.activeIndex]
             onHoverChange?(oldID, false)
             onHoverChange?(newID, true)
         }
@@ -758,12 +794,15 @@ public struct IMessagePhotoStackView: View {
     }
 
     private func cycleBackward() {
-        let oldID = attachmentIDs[stackState.activeIndex]
+        var updated = effectiveState
+        guard attachmentIDs.indices.contains(updated.activeIndex) else { return }
+        let oldID = attachmentIDs[updated.activeIndex]
         withAnimation(IMessageMotionTokens.stackCycleAnimation(reduceMotion: reduceMotion)) {
-            stackState.stepBackward()
+            updated.stepBackward()
+            stackState = updated
         }
-        let newID = attachmentIDs[stackState.activeIndex]
-        if isHovered {
+        if isHovered, attachmentIDs.indices.contains(updated.activeIndex) {
+            let newID = attachmentIDs[updated.activeIndex]
             onHoverChange?(oldID, false)
             onHoverChange?(newID, true)
         }
@@ -771,8 +810,10 @@ public struct IMessagePhotoStackView: View {
     }
 
     private func toggleLayoutMode() {
+        var updated = effectiveState
         withAnimation(IMessageMotionTokens.stackModeToggleAnimation(reduceMotion: reduceMotion)) {
-            stackState.toggleMode()
+            updated.toggleMode()
+            stackState = updated
         }
         triggerSelectionHaptic()
     }
