@@ -3813,8 +3813,16 @@ pub mod ffi;
 pub mod lufs_agc;
 pub mod neural_aes;
 pub mod neural_ns;
+pub mod video_stage;
 
 pub use dsp::*;
+pub use video_stage::{
+    LiveTracksSnapshot, LiveVideoTrackInfo, LiveVideoTrackOrigin, LiveVideoTrackSource,
+    LocalScreenShareState, RgbaFrameBuffer, ScreenAudioTrackInfo, ScreenAudioTrackSource,
+    ScreenSharePreset, ScreenSharePublishConfig, VideoStageController, VideoStageError,
+    MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS, MAX_VIDEO_HEIGHT, MAX_VIDEO_WIDTH,
+    SCREEN_AUDIO_MUTE_THRESHOLD, SCREEN_AUDIO_VOLUME_BACKEND,
+};
 
 /// Optional LiveKit adapter boundary compiled only when `--features livekit` is
 /// enabled. Keeps default desktop CI builds free of WebRTC/native dependencies.

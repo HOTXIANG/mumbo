@@ -15,14 +15,15 @@ use crate::channel_switch::{
 };
 use crate::{
     zeroize_string, AudioProfile, AudioQoSStats, E2eeConfig, E2eeKeyInputMode, E2eeKeyStatus,
-    LoopbackMode, LoopbackTelemetry, ParticipantState, ServerLoopbackParams, VadConfig,
-    VoiceConnectionState, VoiceJoinParams, VoiceMediaOptions,
+    LoopbackMode, LoopbackTelemetry, ParticipantState, ScreenSharePublishConfig,
+    ServerLoopbackParams, VadConfig, VideoStageError, VoiceConnectionState, VoiceJoinParams,
+    VoiceMediaOptions,
 };
 
 #[cfg(not(feature = "livekit"))]
 use crate::{
     ChannelSwitchAck, ChannelSwitchInbox, ChannelSwitchValidator, E2eeSessionController,
-    LoopbackController, MockVoiceTransport, VoiceTransport,
+    LoopbackController, MockVoiceTransport, VideoStageController, VoiceTransport,
 };
 
 #[cfg(feature = "livekit")]
@@ -47,6 +48,23 @@ pub const MUMBO_VOICE_ERR_INTERNAL: i32 = -5;
 pub const MUMBO_VOICE_ERR_INVALID_ARG: i32 = -6;
 /// Return code indicating an inbound `mumbo.channel.switch` RPC was rejected.
 pub const MUMBO_VOICE_ERR_RPC_REJECTED: i32 = -7;
+/// Return code indicating no new decoded video frame is available to copy.
+pub const MUMBO_VOICE_NO_FRAME: i32 = 1;
+/// Return code indicating a concurrency or buffer-size limit was exceeded.
+pub const MUMBO_VOICE_ERR_LIMIT: i32 = -8;
+/// Return code indicating the caller's destination buffer is smaller than `height * stride`.
+pub const MUMBO_VOICE_ERR_BUFFER_TOO_SMALL: i32 = -9;
+
+fn map_video_stage_error(err: VideoStageError) -> i32 {
+    match err {
+        VideoStageError::LimitExceeded(_) => MUMBO_VOICE_ERR_LIMIT,
+        VideoStageError::BufferTooSmall { .. } => MUMBO_VOICE_ERR_BUFFER_TOO_SMALL,
+        VideoStageError::NoFrame => MUMBO_VOICE_NO_FRAME,
+        VideoStageError::InvalidArg(_) => MUMBO_VOICE_ERR_INVALID_ARG,
+        VideoStageError::Json(_) => MUMBO_VOICE_ERR_JSON,
+        VideoStageError::Transport(_) => MUMBO_VOICE_ERR_TRANSPORT,
+    }
+}
 
 static VERSION_CSTR: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
 
@@ -120,6 +138,8 @@ struct VoiceSession {
     channel_switch_inbox: ChannelSwitchInbox,
     #[cfg(not(feature = "livekit"))]
     loopback: LoopbackController,
+    #[cfg(not(feature = "livekit"))]
+    video_stage: VideoStageController,
     bvc: crate::bvc_voiceprint::BvcFfiController,
     last_error: Option<String>,
 }
@@ -128,6 +148,7 @@ impl Drop for VoiceSession {
     fn drop(&mut self) {
         #[cfg(not(feature = "livekit"))]
         {
+            self.video_stage.reset_session();
             self.loopback.stop();
             self.e2ee.clear_and_zeroize();
             self.channel_switch_inbox.clear();
@@ -152,6 +173,7 @@ impl VoiceSession {
             channel_switch_validator: ChannelSwitchValidator::default(),
             channel_switch_inbox: ChannelSwitchInbox::default(),
             loopback: LoopbackController::new(),
+            video_stage: VideoStageController::new(),
             bvc: crate::bvc_voiceprint::BvcFfiController::new(),
             last_error: None,
         }
@@ -401,7 +423,10 @@ pub unsafe extern "C" fn mumbo_voice_connect(
         };
 
         #[cfg(not(feature = "livekit"))]
-        session.loopback.stop();
+        {
+            session.video_stage.reset_session();
+            session.loopback.stop();
+        }
         let connect_res = session.transport.connect(params.clone(), options);
         zeroize_string(&mut params.token);
 
@@ -412,6 +437,7 @@ pub unsafe extern "C" fn mumbo_voice_connect(
                 session.active_identity = Some(identity);
                 #[cfg(not(feature = "livekit"))]
                 {
+                    session.video_stage.reset_session();
                     session.active_url = Some(url.clone());
                     session.channel_switch_validator.reset();
                     session.channel_switch_inbox.clear();
@@ -462,6 +488,7 @@ pub unsafe extern "C" fn mumbo_voice_disconnect(handle: *mut MumboVoiceHandle) -
                 session.active_identity = None;
                 #[cfg(not(feature = "livekit"))]
                 {
+                    session.video_stage.reset_session();
                     session.active_url = None;
                     session.e2ee.clear_and_zeroize();
                     session.channel_switch_validator.reset();
@@ -929,10 +956,347 @@ pub unsafe extern "C" fn mumbo_voice_local_mic_preview_level(handle: *mut MumboV
     result.unwrap_or(0.0)
 }
 
+/// Returns a heap-allocated NUL-terminated JSON snapshot matching
+/// `LiveTracksSnapshot`. Never contains JWTs, room join tokens, or WHIP
+/// `stream_key` values. Caller must release the returned pointer with
+/// [`mumbo_voice_free_string`].
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_live_tracks_json(
+    handle: *mut MumboVoiceHandle,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        #[cfg(feature = "livekit")]
+        let json = match serde_json::to_string(&session.transport.live_tracks_snapshot()) {
+            Ok(s) => s,
+            Err(_) => return ptr::null_mut(),
+        };
+        #[cfg(not(feature = "livekit"))]
+        let json = {
+            let deafened = session.transport.media_options().deafened;
+            match session.video_stage.snapshot_json(deafened) {
+                Ok(s) => s,
+                Err(_) => return ptr::null_mut(),
+            }
+        };
+        match CString::new(json) {
+            Ok(cstr) => cstr.into_raw(),
+            Err(_) => ptr::null_mut(),
+        }
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
+/// Explicitly subscribes or unsubscribes a remote video track by `TrackSid`.
+/// Enforces a maximum of 2 concurrently subscribed remote video tracks;
+/// attempting a 3rd returns [`MUMBO_VOICE_ERR_LIMIT`].
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `track_sid` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_video_track_subscribed(
+    handle: *mut MumboVoiceHandle,
+    track_sid: *const c_char,
+    subscribed: bool,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || track_sid.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `track_sid` is non-null and caller guarantees NUL-termination.
+        let sid = match unsafe { CStr::from_ptr(track_sid) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        #[cfg(feature = "livekit")]
+        let res = session
+            .transport
+            .set_video_track_subscribed(sid, subscribed);
+        #[cfg(not(feature = "livekit"))]
+        let res = session
+            .video_stage
+            .request_video_track_subscription(sid, subscribed)
+            .map(|_| ());
+        match res {
+            Ok(()) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error =
+                    Some(crate::video_stage::sanitize_stage_error(&err.to_string()));
+                map_video_stage_error(err)
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Polls the latest decoded RGBA8888 (`[R, G, B, A]`) frame for a subscribed
+/// remote video track into a caller-owned buffer.
+///
+/// Passing `dst_ptr == NULL` with `dst_len == 0` is allowed as a size probe
+/// and returns [`MUMBO_VOICE_ERR_BUFFER_TOO_SMALL`] (with `out_width`,
+/// `out_height`, and `out_stride` populated) when a frame is available.
+/// Passing `dst_ptr == NULL` with `dst_len > 0` returns [`MUMBO_VOICE_ERR_NULL`].
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `track_sid` must be NULL or a valid NUL-terminated UTF-8 C string.
+/// `dst_ptr` must be valid for writes of `dst_len` bytes when non-NULL.
+/// Output pointers may be NULL; when non-NULL they must be valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_poll_video_frame_rgba(
+    handle: *mut MumboVoiceHandle,
+    track_sid: *const c_char,
+    dst_ptr: *mut u8,
+    dst_len: usize,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_stride: *mut u32,
+    out_timestamp_us: *mut i64,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || track_sid.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        if dst_ptr.is_null() && dst_len > 0 {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `track_sid` is non-null and caller guarantees NUL-termination.
+        let sid = match unsafe { CStr::from_ptr(track_sid) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
+        let dst = if dst_len == 0 {
+            &mut []
+        } else {
+            // SAFETY: `dst_ptr` is non-null and valid for `dst_len` writable bytes.
+            unsafe { std::slice::from_raw_parts_mut(dst_ptr, dst_len) }
+        };
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        #[cfg_attr(feature = "livekit", allow(unused_mut))]
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        #[cfg(feature = "livekit")]
+        let poll_res = session.transport.poll_video_frame_rgba(sid, dst);
+        #[cfg(not(feature = "livekit"))]
+        let poll_res = session.video_stage.poll_video_frame_rgba(sid, dst);
+        match poll_res {
+            Ok(meta) => {
+                if !out_width.is_null() {
+                    // SAFETY: Caller guarantees non-null `out_width` is writable.
+                    unsafe { *out_width = meta.width };
+                }
+                if !out_height.is_null() {
+                    // SAFETY: Caller guarantees non-null `out_height` is writable.
+                    unsafe { *out_height = meta.height };
+                }
+                if !out_stride.is_null() {
+                    // SAFETY: Caller guarantees non-null `out_stride` is writable.
+                    unsafe { *out_stride = meta.stride };
+                }
+                if !out_timestamp_us.is_null() {
+                    // SAFETY: Caller guarantees non-null `out_timestamp_us` is writable.
+                    unsafe { *out_timestamp_us = meta.timestamp_us };
+                }
+                MUMBO_VOICE_OK
+            }
+            Err(VideoStageError::BufferTooSmall {
+                width,
+                height,
+                stride,
+            }) => {
+                if !out_width.is_null() {
+                    // SAFETY: Caller guarantees non-null `out_width` is writable.
+                    unsafe { *out_width = width };
+                }
+                if !out_height.is_null() {
+                    // SAFETY: Caller guarantees non-null `out_height` is writable.
+                    unsafe { *out_height = height };
+                }
+                if !out_stride.is_null() {
+                    // SAFETY: Caller guarantees non-null `out_stride` is writable.
+                    unsafe { *out_stride = stride };
+                }
+                MUMBO_VOICE_ERR_BUFFER_TOO_SMALL
+            }
+            Err(err) => map_video_stage_error(err),
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Sets independent playback gain for a `screen_share_audio` / WHIP audio track
+/// without altering remote microphone volume or global deafen state.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `track_sid` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_screen_audio_volume(
+    handle: *mut MumboVoiceHandle,
+    track_sid: *const c_char,
+    volume: f32,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        let sid_opt = if track_sid.is_null() {
+            None
+        } else {
+            // SAFETY: `track_sid` is non-null and caller guarantees NUL-termination.
+            match unsafe { CStr::from_ptr(track_sid) }.to_str() {
+                Ok(s) if s.trim().is_empty() => None,
+                Ok(s) => Some(s),
+                Err(_) => return MUMBO_VOICE_ERR_UTF8,
+            }
+        };
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        #[cfg(feature = "livekit")]
+        let res = session
+            .transport
+            .set_screen_audio_volume(sid_opt, volume)
+            .map(|_| ());
+        #[cfg(not(feature = "livekit"))]
+        let res = session
+            .video_stage
+            .set_screen_audio_volume(sid_opt, volume)
+            .map(|_| ());
+        match res {
+            Ok(()) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error =
+                    Some(crate::video_stage::sanitize_stage_error(&err.to_string()));
+                map_video_stage_error(err)
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Enables or disables local screen-share video publishing (track 1).
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `preset_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_screen_share_enabled(
+    handle: *mut MumboVoiceHandle,
+    enabled: bool,
+    preset_json: *const c_char,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        let raw_json = if preset_json.is_null() {
+            None
+        } else {
+            // SAFETY: `preset_json` is non-null and caller guarantees NUL-termination.
+            match unsafe { CStr::from_ptr(preset_json) }.to_str() {
+                Ok(s) => Some(s),
+                Err(_) => return MUMBO_VOICE_ERR_UTF8,
+            }
+        };
+        let config = match ScreenSharePublishConfig::parse_json(raw_json) {
+            Ok(cfg) => cfg,
+            Err(err) => return map_video_stage_error(err),
+        };
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        #[cfg(feature = "livekit")]
+        let res = session.transport.set_screen_share_enabled(enabled, config);
+        #[cfg(not(feature = "livekit"))]
+        let res = {
+            let preset = config.preset;
+            if !enabled {
+                session
+                    .video_stage
+                    .set_local_screen_share_state(false, preset, None, None);
+                Ok(())
+            } else if !session.transport.media_options().allow_screen_share {
+                let msg = "screen share disabled by options.allow_screen_share".to_string();
+                session.video_stage.set_local_screen_share_state(
+                    false,
+                    preset,
+                    None,
+                    Some(msg.clone()),
+                );
+                Err(VideoStageError::InvalidArg(msg))
+            } else if !matches!(session.transport.state(), VoiceConnectionState::Connected) {
+                let msg = "cannot start screen share while disconnected".to_string();
+                session.video_stage.set_local_screen_share_state(
+                    false,
+                    preset,
+                    None,
+                    Some(msg.clone()),
+                );
+                Err(VideoStageError::Transport(msg))
+            } else {
+                let msg = "DesktopCapturer unavailable in mock build".to_string();
+                session.video_stage.set_local_screen_share_state(
+                    false,
+                    preset,
+                    None,
+                    Some(msg.clone()),
+                );
+                Err(VideoStageError::Transport(msg))
+            }
+        };
+        match res {
+            Ok(()) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error =
+                    Some(crate::video_stage::sanitize_stage_error(&err.to_string()));
+                map_video_stage_error(err)
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
 /// Frees a string returned by [`mumbo_voice_state_json`], [`mumbo_voice_qos_json`],
 /// [`mumbo_voice_list_audio_devices_json`], [`mumbo_voice_poll_channel_switch_json`],
-/// [`mumbo_voice_switch_status_json`], or `out_ack_json` from
-/// [`mumbo_voice_handle_channel_switch_rpc`]. Safe to call with NULL.
+/// [`mumbo_voice_switch_status_json`], [`mumbo_voice_live_tracks_json`], or
+/// `out_ack_json` from [`mumbo_voice_handle_channel_switch_rpc`]. Safe to call with NULL.
 ///
 /// # Safety
 ///
@@ -3954,6 +4318,266 @@ mod tests {
             let status_after_disc = read_and_free(mumbo_voice_switch_status_json(handle));
             assert_eq!(status_after_disc["phase"], "idle");
             assert!(gen_f > gen_e);
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn video_stage_ffi_null_safety_caps_retry_and_redaction() {
+        unsafe {
+            assert!(mumbo_voice_live_tracks_json(ptr::null_mut()).is_null());
+            assert_eq!(
+                mumbo_voice_set_video_track_subscribed(ptr::null_mut(), ptr::null(), true),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_poll_video_frame_rgba(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_set_screen_audio_volume(ptr::null_mut(), ptr::null(), 0.5),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_set_screen_share_enabled(ptr::null_mut(), true, ptr::null()),
+                MUMBO_VOICE_ERR_NULL
+            );
+
+            let handle = mumbo_voice_create();
+            assert!(!handle.is_null());
+
+            // Verify exact default LiveTracksSnapshot JSON schema and zero secret fields.
+            let initial_ptr = mumbo_voice_live_tracks_json(handle);
+            assert!(!initial_ptr.is_null());
+            let initial_str = CStr::from_ptr(initial_ptr).to_str().unwrap().to_owned();
+            mumbo_voice_free_string(initial_ptr);
+            assert!(!initial_str.contains("stream_key"));
+            assert!(!initial_str.contains("token"));
+            assert!(!initial_str.contains("eyJ"));
+            let snap: serde_json::Value = serde_json::from_str(&initial_str).unwrap();
+            assert_eq!(snap["max_concurrent_streams"], 2);
+            assert_eq!(snap["subscribed_video_count"], 0);
+            assert_eq!(snap["default_screen_audio_volume"], 1.0);
+            assert_eq!(snap["local_screen_share"]["enabled"], false);
+            assert_eq!(snap["local_screen_share"]["preset"], "720p30");
+            assert_eq!(snap["local_screen_share"]["width"], 1280);
+            assert_eq!(snap["local_screen_share"]["height"], 720);
+            assert_eq!(snap["local_screen_share"]["fps"], 30);
+            assert_eq!(snap["local_screen_share"]["max_bitrate_bps"], 2_500_000);
+            assert!(snap["video_tracks"].is_array());
+            assert!(snap["screen_audio_tracks"].is_array());
+
+            // Screen share fails closed when allow_screen_share == false.
+            let bad_preset = CString::new(r#"{"preset":"4k60"}"#).unwrap();
+            assert_eq!(
+                mumbo_voice_set_screen_share_enabled(handle, true, bad_preset.as_ptr()),
+                MUMBO_VOICE_ERR_JSON
+            );
+            assert_eq!(
+                mumbo_voice_set_screen_share_enabled(handle, true, ptr::null()),
+                MUMBO_VOICE_ERR_INVALID_ARG
+            );
+
+            // Disabling screen share is idempotent and succeeds offline.
+            let preset_1080 =
+                CString::new(r#"{"preset":"1080p60","include_cursor":true}"#).unwrap();
+            assert_eq!(
+                mumbo_voice_set_screen_share_enabled(handle, false, preset_1080.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let after_preset_ptr = mumbo_voice_live_tracks_json(handle);
+            let after_preset: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(after_preset_ptr).to_str().unwrap()).unwrap();
+            mumbo_voice_free_string(after_preset_ptr);
+            assert_eq!(after_preset["local_screen_share"]["preset"], "1080p60");
+            assert_eq!(after_preset["local_screen_share"]["width"], 1920);
+            assert_eq!(after_preset["local_screen_share"]["height"], 1080);
+            assert_eq!(after_preset["local_screen_share"]["fps"], 60);
+            assert_eq!(
+                after_preset["local_screen_share"]["max_bitrate_bps"],
+                6_000_000
+            );
+
+            // Volume clamp: NaN -> 1.0, negative -> 0.0, >1.0 -> 1.0.
+            assert_eq!(
+                mumbo_voice_set_screen_audio_volume(handle, ptr::null(), f32::NAN),
+                MUMBO_VOICE_OK
+            );
+            assert_eq!(
+                mumbo_voice_set_screen_audio_volume(handle, ptr::null(), -2.0),
+                MUMBO_VOICE_OK
+            );
+            let vol_ptr = mumbo_voice_live_tracks_json(handle);
+            let vol_snap: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(vol_ptr).to_str().unwrap()).unwrap();
+            mumbo_voice_free_string(vol_ptr);
+            assert_eq!(vol_snap["default_screen_audio_volume"], 0.0);
+
+            assert_eq!(
+                mumbo_voice_set_screen_audio_volume(handle, ptr::null(), 2.5),
+                MUMBO_VOICE_OK
+            );
+            let vol_ptr2 = mumbo_voice_live_tracks_json(handle);
+            let vol_snap2: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(vol_ptr2).to_str().unwrap()).unwrap();
+            mumbo_voice_free_string(vol_ptr2);
+            assert_eq!(vol_snap2["default_screen_audio_volume"], 1.0);
+
+            // Poll on missing track returns MUMBO_VOICE_NO_FRAME; non-null length with NULL dst returns ERR_NULL.
+            let sid_missing = CString::new("TR_MISSING").unwrap();
+            assert_eq!(
+                mumbo_voice_poll_video_frame_rgba(
+                    handle,
+                    sid_missing.as_ptr(),
+                    ptr::null_mut(),
+                    16,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_poll_video_frame_rgba(
+                    handle,
+                    sid_missing.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                MUMBO_VOICE_NO_FRAME
+            );
+
+            // In mock mode, inject 3 discovered video tracks to verify 2-stream cap + buffer retry contract.
+            #[cfg(not(feature = "livekit"))]
+            {
+                let mut session = (&*handle).session.lock().unwrap();
+                for sid in ["TR_V1", "TR_V2", "TR_V3"] {
+                    session.video_stage.upsert_video_track(
+                        sid.into(),
+                        format!("user-{sid}"),
+                        format!("User {sid}"),
+                        crate::LiveVideoTrackSource::ScreenShare,
+                        false,
+                        false,
+                        2,
+                        2,
+                        false,
+                    );
+                }
+                drop(session);
+
+                let v1 = CString::new("TR_V1").unwrap();
+                let v2 = CString::new("TR_V2").unwrap();
+                let v3 = CString::new("TR_V3").unwrap();
+                assert_eq!(
+                    mumbo_voice_set_video_track_subscribed(handle, v1.as_ptr(), true),
+                    MUMBO_VOICE_OK
+                );
+                assert_eq!(
+                    mumbo_voice_set_video_track_subscribed(handle, v2.as_ptr(), true),
+                    MUMBO_VOICE_OK
+                );
+                assert_eq!(
+                    mumbo_voice_set_video_track_subscribed(handle, v3.as_ptr(), true),
+                    MUMBO_VOICE_ERR_LIMIT
+                );
+
+                // Stage a 2x2 RGBA frame on TR_V1.
+                let pixels: [u8; 16] = [
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+                ];
+                (&*handle)
+                    .session
+                    .lock()
+                    .unwrap()
+                    .video_stage
+                    .store_video_frame_rgba("TR_V1", 2, 2, 8, 123_456, &pixels)
+                    .unwrap();
+
+                let mut w = 0u32;
+                let mut h = 0u32;
+                let mut stride = 0u32;
+                let mut ts = 0i64;
+                // Size probe (dst_ptr = NULL, dst_len = 0) reports BUFFER_TOO_SMALL and populates dims.
+                assert_eq!(
+                    mumbo_voice_poll_video_frame_rgba(
+                        handle,
+                        v1.as_ptr(),
+                        ptr::null_mut(),
+                        0,
+                        &mut w,
+                        &mut h,
+                        &mut stride,
+                        &mut ts,
+                    ),
+                    MUMBO_VOICE_ERR_BUFFER_TOO_SMALL
+                );
+                assert_eq!((w, h, stride), (2, 2, 8));
+
+                // Full copy succeeds with exact RGBA8888 bytes and timestamp.
+                let mut dst = [0u8; 16];
+                assert_eq!(
+                    mumbo_voice_poll_video_frame_rgba(
+                        handle,
+                        v1.as_ptr(),
+                        dst.as_mut_ptr(),
+                        dst.len(),
+                        &mut w,
+                        &mut h,
+                        &mut stride,
+                        &mut ts,
+                    ),
+                    MUMBO_VOICE_OK
+                );
+                assert_eq!((w, h, stride, ts), (2, 2, 8, 123_456));
+                assert_eq!(dst, pixels);
+
+                // Second poll with no new frame returns MUMBO_VOICE_NO_FRAME.
+                assert_eq!(
+                    mumbo_voice_poll_video_frame_rgba(
+                        handle,
+                        v1.as_ptr(),
+                        dst.as_mut_ptr(),
+                        dst.len(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    ),
+                    MUMBO_VOICE_NO_FRAME
+                );
+
+                // Connect with allow_screen_share == true: mock DesktopCapturer fails cleanly with ERR_TRANSPORT.
+                let join = CString::new(
+                    r#"{"url":"wss://voice.example.com/rtc","token":"eyJhbGciOiJIUzI1NiJ9.fake.sig","channel_id":"ch-1","room_name":"room-1","identity":"alice","display_name":"Alice","options":{"muted":false,"deafened":false,"echo_cancellation":true,"noise_suppression":true,"auto_gain_control":true,"e2ee_enabled":false,"e2ee_mode":"none","allow_screen_share":true,"allow_video":true}}"#,
+                )
+                .unwrap();
+                assert_eq!(mumbo_voice_connect(handle, join.as_ptr()), MUMBO_VOICE_OK);
+                assert_eq!(
+                    mumbo_voice_set_screen_share_enabled(handle, true, preset_1080.as_ptr()),
+                    MUMBO_VOICE_ERR_TRANSPORT
+                );
+                let err_snap_ptr = mumbo_voice_live_tracks_json(handle);
+                let err_snap_str = CStr::from_ptr(err_snap_ptr).to_str().unwrap().to_owned();
+                mumbo_voice_free_string(err_snap_ptr);
+                assert!(!err_snap_str.contains("eyJhbGci"));
+                assert!(!err_snap_str.contains("voice.example.com"));
+            }
 
             mumbo_voice_destroy(handle);
         }

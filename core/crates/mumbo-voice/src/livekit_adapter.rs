@@ -62,6 +62,11 @@ use crate::channel_switch::{
     is_same_server_origin, sanitize_switch_error, ChannelSwitchCoordinator, ChannelSwitchPhase,
     ChannelSwitchTransitionSnapshot,
 };
+use crate::video_stage::livekit_runtime::LiveKitVideoStageRuntime;
+use crate::video_stage::{
+    apply_pcm_i16_gain, FrameCopyResult, LiveTracksSnapshot, ScreenSharePublishConfig,
+    VideoStageController, VideoStageError,
+};
 use crate::{
     aggregate_audio_qos_sample, channel_switch_rpc_error_code, clamp_loopback_gain,
     compute_audio_qos_stats, format_audio_device_error, format_audio_device_not_found_error,
@@ -99,7 +104,7 @@ pub struct LiveKitAdapterConfig {
 impl Default for LiveKitAdapterConfig {
     fn default() -> Self {
         Self {
-            auto_subscribe: true,
+            auto_subscribe: false,
             dynacast: false,
             fast_switch_rpc_method: CHANNEL_SWITCH_RPC_METHOD.to_string(),
             connect_timeout_ms: 10_000,
@@ -662,6 +667,7 @@ struct RemoteAudioRegistry {
     deafened: Arc<AtomicBool>,
     track_enable_mu: Mutex<()>,
     frames_processed: Arc<AtomicU64>,
+    video_stage_controller: Mutex<Option<Arc<Mutex<VideoStageController>>>>,
     inner: Mutex<RemoteAudioRegistryInner>,
 }
 
@@ -671,10 +677,59 @@ impl RemoteAudioRegistry {
             deafened: Arc::new(AtomicBool::new(false)),
             track_enable_mu: Mutex::new(()),
             frames_processed: Arc::new(AtomicU64::new(0)),
+            video_stage_controller: Mutex::new(None),
             inner: Mutex::new(RemoteAudioRegistryInner {
                 active: false,
                 entries: HashMap::new(),
             }),
+        }
+    }
+
+    fn attach_video_stage_controller(&self, controller: Arc<Mutex<VideoStageController>>) {
+        if let Ok(mut slot) = self.video_stage_controller.lock() {
+            *slot = Some(controller);
+        }
+    }
+
+    fn is_screen_audio_hard_muted(&self, track_sid: &str) -> bool {
+        self.video_stage_controller
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .and_then(|ctrl| {
+                ctrl.lock()
+                    .ok()
+                    .map(|c| c.is_audio_track_hard_muted(track_sid))
+            })
+            .unwrap_or(false)
+    }
+
+    fn screen_audio_gain(&self, track_sid: &str) -> f32 {
+        self.video_stage_controller
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .and_then(|ctrl| {
+                ctrl.lock()
+                    .ok()
+                    .map(|c| c.screen_audio_gain_for_track(track_sid))
+            })
+            .unwrap_or(1.0)
+    }
+
+    fn apply_screen_audio_hard_mute(&self, track_sid: &str, hard_muted: bool) {
+        let Ok(_gate) = self.track_enable_mu.lock() else {
+            return;
+        };
+        let track = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.entries.get(track_sid).map(|e| Arc::clone(&e.track)));
+        if let Some(track) = track {
+            // Global deafened ALWAYS wins over individual screen audio volume.
+            let enabled = !self.deafened.load(Ordering::Acquire) && !hard_muted;
+            track.set_enabled(enabled);
         }
     }
 
@@ -717,9 +772,11 @@ impl RemoteAudioRegistry {
             return false;
         }
 
-        // Apply initial deafen state before attaching/spawning the playback task.
+        // Apply initial deafen + screen-audio hard-mute state before attaching/spawning the playback task.
         if let Ok(_gate) = self.track_enable_mu.lock() {
-            track.set_enabled(!self.deafened.load(Ordering::Acquire));
+            let enabled = !self.deafened.load(Ordering::Acquire)
+                && !self.is_screen_audio_hard_muted(&track_sid);
+            track.set_enabled(enabled);
         }
 
         let meter = Arc::new(AtomicAudioMeter::new());
@@ -776,7 +833,9 @@ impl RemoteAudioRegistry {
                 })
                 .unwrap_or(false);
             if still_present {
-                track.set_enabled(!self.deafened.load(Ordering::Acquire));
+                let enabled = !self.deafened.load(Ordering::Acquire)
+                    && !self.is_screen_audio_hard_muted(&track_sid);
+                track.set_enabled(enabled);
             }
         }
         true
@@ -849,7 +908,7 @@ impl RemoteAudioRegistry {
         };
         self.deafened.store(deafened, Ordering::Release);
         let (tracks, meters): (
-            Vec<Arc<dyn RemoteAudioTrackControl>>,
+            Vec<(String, Arc<dyn RemoteAudioTrackControl>)>,
             Vec<Arc<AtomicAudioMeter>>,
         ) = self
             .inner
@@ -858,8 +917,8 @@ impl RemoteAudioRegistry {
                 (
                     inner
                         .entries
-                        .values()
-                        .map(|e| Arc::clone(&e.track))
+                        .iter()
+                        .map(|(sid, e)| (sid.clone(), Arc::clone(&e.track)))
                         .collect(),
                     inner
                         .entries
@@ -874,8 +933,9 @@ impl RemoteAudioRegistry {
                 meter.reset();
             }
         }
-        for track in tracks {
-            track.set_enabled(!deafened);
+        for (sid, track) in tracks {
+            let enabled = !deafened && !self.is_screen_audio_hard_muted(&sid);
+            track.set_enabled(enabled);
         }
     }
 
@@ -955,6 +1015,7 @@ pub struct LiveKitVoiceAdapter {
     switch_coordinator: Arc<Mutex<ChannelSwitchCoordinator>>,
     loopback: LoopbackRuntime,
     mic_preview: LocalMicPreviewController,
+    video_stage: Arc<LiveKitVideoStageRuntime>,
 }
 
 /// Active local or dual-peer LiveKit SFU loopback state inside [`LiveKitVoiceAdapter`].
@@ -1041,11 +1102,14 @@ impl LiveKitVoiceAdapter {
     /// Does not start a Tokio runtime, connect to LiveKit, or open any
     /// audio device.
     pub fn new(config: LiveKitAdapterConfig) -> Self {
+        let video_stage = Arc::new(LiveKitVideoStageRuntime::new());
+        let remote_audio = Arc::new(RemoteAudioRegistry::new());
+        remote_audio.attach_video_stage_controller(video_stage.controller());
         Self {
             config,
             shared: Arc::new(Mutex::new(SharedRoomState::new(ReconnectPolicy::default()))),
             session_active: Arc::new(AtomicBool::new(false)),
-            remote_audio: Arc::new(RemoteAudioRegistry::new()),
+            remote_audio,
             runtime_handle: None,
             owned_runtime: None,
             room: None,
@@ -1062,7 +1126,94 @@ impl LiveKitVoiceAdapter {
             switch_coordinator: Arc::new(Mutex::new(ChannelSwitchCoordinator::new())),
             loopback: LoopbackRuntime::new(),
             mic_preview: LocalMicPreviewController::new(),
+            video_stage,
         }
+    }
+
+    /// Returns a strictly redacted [`LiveTracksSnapshot`] for the active room.
+    pub fn live_tracks_snapshot(&self) -> LiveTracksSnapshot {
+        let deafened = self
+            .shared
+            .lock()
+            .map(|s| s.options.deafened)
+            .unwrap_or(false);
+        self.video_stage
+            .controller()
+            .lock()
+            .map(|ctrl| ctrl.snapshot(deafened))
+            .unwrap_or_else(|_| VideoStageController::new().snapshot(deafened))
+    }
+
+    /// Explicitly subscribes or unsubscribes a remote video track by `track_sid`.
+    pub fn set_video_track_subscribed(
+        &self,
+        track_sid: &str,
+        subscribed: bool,
+    ) -> Result<(), VideoStageError> {
+        self.video_stage
+            .set_video_track_subscribed(track_sid, subscribed)
+    }
+
+    /// Polls the latest decoded RGBA8888 frame for `track_sid` into `dst`.
+    pub fn poll_video_frame_rgba(
+        &self,
+        track_sid: &str,
+        dst: &mut [u8],
+    ) -> Result<FrameCopyResult, VideoStageError> {
+        self.video_stage
+            .controller()
+            .lock()
+            .map_err(|_| VideoStageError::Transport("video stage lock poisoned".to_string()))?
+            .poll_video_frame_rgba(track_sid, dst)
+    }
+
+    /// Updates independent screen-share / WHIP audio volume and applies
+    /// immediate hard-mute (`RemoteAudioTrack::disable()`) at `<= 0.001`
+    /// without altering microphone tracks or global `deafened` precedence.
+    pub fn set_screen_audio_volume(
+        &self,
+        track_sid: Option<&str>,
+        volume: f32,
+    ) -> Result<f32, VideoStageError> {
+        let (clamped, affected) = self
+            .video_stage
+            .controller()
+            .lock()
+            .map_err(|_| VideoStageError::Transport("video stage lock poisoned".to_string()))?
+            .set_screen_audio_volume(track_sid, volume)?;
+        for (sid, hard_muted) in affected {
+            self.remote_audio
+                .apply_screen_audio_hard_mute(&sid, hard_muted);
+        }
+        Ok(clamped)
+    }
+
+    /// Enables or disables local screen-share video publishing (track 1).
+    pub fn set_screen_share_enabled(
+        &mut self,
+        enabled: bool,
+        config: ScreenSharePublishConfig,
+    ) -> Result<(), VideoStageError> {
+        let (allow_screen_share, connected) = self
+            .shared
+            .lock()
+            .map(|s| {
+                (
+                    s.options.allow_screen_share,
+                    matches!(s.state, VoiceConnectionState::Connected),
+                )
+            })
+            .unwrap_or((false, false));
+        let room = if connected { self.room.clone() } else { None };
+        let rt_handle = self
+            .ensure_runtime_handle()
+            .map_err(|err| VideoStageError::Transport(err.to_string()))?;
+        rt_handle.block_on(self.video_stage.set_screen_share_enabled(
+            room.as_ref(),
+            allow_screen_share,
+            enabled,
+            config,
+        ))
     }
 
     /// Returns the shared [`ChannelSwitchCoordinator`] handle.
@@ -2202,6 +2353,7 @@ impl LiveKitVoiceAdapter {
 
         self.session_active.store(true, Ordering::Release);
         self.remote_audio.reset_for_session(options.deafened);
+        self.video_stage.scan_room_publications(&room);
         self.sync_local_meter_suppression();
 
         for (track_sid, participant_id, audio_track) in initial_remote_audio {
@@ -2240,6 +2392,7 @@ impl LiveKitVoiceAdapter {
                 expected_room_gen: new_room_gen,
                 room_generation: Arc::clone(&self.room_generation),
                 switch_coordinator: Arc::clone(&self.switch_coordinator),
+                video_stage: Arc::clone(&self.video_stage),
             },
         ));
 
@@ -2442,6 +2595,9 @@ impl LiveKitVoiceAdapter {
                 task.abort();
             }
             self.stop_local_audio_meter();
+            self.video_stage
+                .reset_session_async(self.room.as_ref())
+                .await;
             let _ = self.remote_audio.clear_all(true);
             if let Ok(mut track_slot) = self.local_audio_track.lock() {
                 *track_slot = None;
@@ -2484,6 +2640,9 @@ impl LiveKitVoiceAdapter {
                     let _ = task.await;
                 }
                 self.stop_local_audio_meter();
+                self.video_stage
+                    .reset_session_async(self.room.as_ref())
+                    .await;
                 let _ = self.remote_audio.clear_all(true);
                 if let Ok(mut track_slot) = self.local_audio_track.lock() {
                     *track_slot = None;
@@ -2683,6 +2842,7 @@ impl LiveKitVoiceAdapter {
         let new_room_gen = self.room_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.session_active.store(true, Ordering::Release);
         self.remote_audio.reset_for_session(options.deafened);
+        self.video_stage.scan_room_publications(&room);
         self.sync_local_meter_suppression();
 
         for (track_sid, participant_id, audio_track) in initial_remote_audio {
@@ -2720,6 +2880,7 @@ impl LiveKitVoiceAdapter {
                 expected_room_gen: new_room_gen,
                 room_generation: Arc::clone(&self.room_generation),
                 switch_coordinator: Arc::clone(&self.switch_coordinator),
+                video_stage: Arc::clone(&self.video_stage),
             },
         ));
 
@@ -2796,6 +2957,9 @@ impl LiveKitVoiceAdapter {
             let _ = task.await;
         }
         self.stop_local_audio_meter();
+        self.video_stage
+            .reset_session_async(self.room.as_ref())
+            .await;
         let _ = self.remote_audio.clear_all(true);
 
         // Stop recording and drop local audio resources before closing the room.
@@ -3061,6 +3225,12 @@ impl Drop for LiveKitVoiceAdapter {
             task.abort();
         }
         self.stop_local_audio_meter();
+        self.video_stage.reset_session_sync(
+            self.room.clone(),
+            self.runtime_handle
+                .as_ref()
+                .or_else(|| self.owned_runtime.as_ref().map(Runtime::handle)),
+        );
         let _ = self.remote_audio.clear_all(true);
         if let Ok(mut slot) = self.local_audio_track.lock() {
             *slot = None;
@@ -3681,6 +3851,8 @@ fn subscribe_livekit_audio_track(
     }
 
     let track_for_stream = audio_track.clone();
+    let track_sid_for_gain = track_sid.clone();
+    let remote_audio_for_gain = Arc::clone(remote_audio);
     let track_control: Arc<dyn RemoteAudioTrackControl> = Arc::new(audio_track);
     remote_audio.subscribe_track(
         track_sid,
@@ -3702,11 +3874,14 @@ fn subscribe_livekit_audio_track(
                 frames_processed,
                 meter,
                 meter_origin,
+                track_sid_for_gain,
+                remote_audio_for_gain,
             ))
         },
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_remote_audio_stream_task(
     mut stream: NativeAudioStream,
     mut cancel_rx: watch::Receiver<bool>,
@@ -3714,7 +3889,10 @@ async fn run_remote_audio_stream_task(
     frames_processed: Arc<AtomicU64>,
     meter: Arc<AtomicAudioMeter>,
     meter_origin: Instant,
+    track_sid: String,
+    remote_audio: Arc<RemoteAudioRegistry>,
 ) {
+    let mut gain_buf = Vec::<i16>::new();
     loop {
         if *cancel_rx.borrow() {
             break;
@@ -3735,7 +3913,15 @@ async fn run_remote_audio_stream_task(
                     continue;
                 }
                 frames_processed.fetch_add(1, Ordering::Relaxed);
-                meter.observe_pcm_i16(&frame.data, meter_now_ms(meter_origin));
+                let gain = remote_audio.screen_audio_gain(&track_sid);
+                if (gain - 1.0).abs() <= f32::EPSILON {
+                    meter.observe_pcm_i16(&frame.data, meter_now_ms(meter_origin));
+                } else {
+                    gain_buf.clear();
+                    gain_buf.extend_from_slice(&frame.data);
+                    apply_pcm_i16_gain(&mut gain_buf, gain);
+                    meter.observe_pcm_i16(&gain_buf, meter_now_ms(meter_origin));
+                }
             }
         }
     }
@@ -3753,6 +3939,7 @@ struct RoomEventLoopContext {
     expected_room_gen: u64,
     room_generation: Arc<AtomicU64>,
     switch_coordinator: Arc<Mutex<ChannelSwitchCoordinator>>,
+    video_stage: Arc<LiveKitVideoStageRuntime>,
 }
 
 async fn run_room_event_loop(
@@ -3769,6 +3956,7 @@ async fn run_room_event_loop(
         expected_room_gen,
         room_generation,
         switch_coordinator,
+        video_stage,
     } = ctx;
     while let Some(event) = events.recv().await {
         if room_generation.load(Ordering::Acquire) != expected_room_gen {
@@ -3805,7 +3993,23 @@ async fn run_room_event_loop(
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
                 }
+                video_stage.handle_participant_disconnected(&identity);
                 let _ = remote_audio.remove_participant_tracks(&identity);
+            }
+            RoomEvent::TrackPublished {
+                publication,
+                participant,
+            } => {
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
+                video_stage.handle_remote_publication_discovered(&publication, &participant);
+            }
+            RoomEvent::TrackUnpublished { publication, .. } => {
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
+                video_stage.handle_track_unpublished(&publication);
             }
             RoomEvent::TrackSubscribed {
                 track: RemoteTrack::Audio(audio_track),
@@ -3825,6 +4029,22 @@ async fn run_room_event_loop(
                     &remote_audio,
                 );
             }
+            RoomEvent::TrackSubscribed {
+                track: RemoteTrack::Video(video_track),
+                publication,
+                participant,
+            } => {
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
+                video_stage.handle_video_track_subscribed(
+                    video_track,
+                    &publication,
+                    &participant,
+                    expected_room_gen,
+                    Arc::clone(&room_generation),
+                );
+            }
             RoomEvent::TrackUnsubscribed {
                 track: RemoteTrack::Audio(_),
                 publication,
@@ -3834,6 +4054,16 @@ async fn run_room_event_loop(
                     break;
                 }
                 let _ = remote_audio.unsubscribe_track(&publication.sid().to_string());
+            }
+            RoomEvent::TrackUnsubscribed {
+                track: RemoteTrack::Video(_),
+                publication,
+                ..
+            } => {
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
+                video_stage.handle_video_track_unsubscribed(&publication.sid().to_string());
             }
             RoomEvent::ActiveSpeakersChanged { speakers } => {
                 let Ok(mut state) = shared.lock() else {
@@ -3891,34 +4121,50 @@ async fn run_room_event_loop(
             RoomEvent::TrackMuted {
                 participant,
                 publication,
-            } if publication.kind() == TrackKind::Audio => {
-                let Ok(mut state) = shared.lock() else {
-                    break;
-                };
+            } => {
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
                 }
-                let id = participant_identity(&participant);
-                state.server_speakers.remove(&id);
-                if let Some(p) = state.participants.iter_mut().find(|p| p.identity == id) {
-                    p.is_muted = true;
-                    p.is_speaking = false;
-                    p.audio_level = 0.0;
+                if let livekit::prelude::TrackPublication::Remote(remote_pub) = &publication {
+                    video_stage.handle_track_muted(remote_pub, true);
+                }
+                if publication.kind() == TrackKind::Audio {
+                    let Ok(mut state) = shared.lock() else {
+                        break;
+                    };
+                    if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                        break;
+                    }
+                    let id = participant_identity(&participant);
+                    state.server_speakers.remove(&id);
+                    if let Some(p) = state.participants.iter_mut().find(|p| p.identity == id) {
+                        p.is_muted = true;
+                        p.is_speaking = false;
+                        p.audio_level = 0.0;
+                    }
                 }
             }
             RoomEvent::TrackUnmuted {
                 participant,
                 publication,
-            } if publication.kind() == TrackKind::Audio => {
-                let Ok(mut state) = shared.lock() else {
-                    break;
-                };
+            } => {
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
                 }
-                let id = participant_identity(&participant);
-                if let Some(p) = state.participants.iter_mut().find(|p| p.identity == id) {
-                    p.is_muted = false;
+                if let livekit::prelude::TrackPublication::Remote(remote_pub) = &publication {
+                    video_stage.handle_track_muted(remote_pub, false);
+                }
+                if publication.kind() == TrackKind::Audio {
+                    let Ok(mut state) = shared.lock() else {
+                        break;
+                    };
+                    if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                        break;
+                    }
+                    let id = participant_identity(&participant);
+                    if let Some(p) = state.participants.iter_mut().find(|p| p.identity == id) {
+                        p.is_muted = false;
+                    }
                 }
             }
             RoomEvent::Reconnecting => {
@@ -3951,6 +4197,7 @@ async fn run_room_event_loop(
                 session_active.store(false, Ordering::Release);
                 local_meter_suppressed.store(true, Ordering::Release);
                 local_meter.reset();
+                video_stage.reset_session_sync(None, None);
                 let _ = remote_audio.clear_all(true);
                 take_and_stop_platform_audio(&platform_audio);
                 if let Ok(mut state) = shared.lock() {
@@ -5132,6 +5379,7 @@ mod tests {
                 expected_room_gen: 1, // stale room generation (active is 2)
                 room_generation: Arc::clone(&room_generation),
                 switch_coordinator: Arc::clone(&switch_coordinator),
+                video_stage: Arc::new(LiveKitVideoStageRuntime::new()),
             },
         ));
 
