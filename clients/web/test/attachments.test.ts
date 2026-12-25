@@ -603,3 +603,136 @@ test("MumboWebClientController binds uploaded attachments, caches URLs, and revo
     controller.dispose();
   }
 });
+
+test("loadAttachmentPreviewUrl refetches fresh bytes when LRU evicts entry before 304 completes", async () => {
+  const joinToken = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.evict-secret";
+  let urlSeq = 1;
+  const revokedUrls: string[] = [];
+  let att1Calls = 0;
+  let releaseAtt1Revalidate!: () => void;
+  const att1RevalidateGate = new Promise<void>((resolve) => {
+    releaseAtt1Revalidate = resolve;
+  });
+
+  const fakeRoom: LiveKitRoomLike = {
+    localParticipant: { identity: "alice", setMicrophoneEnabled: async () => undefined },
+    remoteParticipants: new Map(),
+    connect: async () => undefined,
+    disconnect: async () => undefined,
+    on: () => undefined,
+    off: () => undefined,
+  };
+  const transport = new LiveKitWebVoiceTransport({ roomFactory: { createRoom: () => fakeRoom } });
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    if (url.endsWith("/healthz")) return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+    if (url.endsWith("/api/v1/server")) {
+      return new Response(
+        JSON.stringify({
+          name: "Test",
+          version: "1.0.0",
+          protocol_version: "1",
+          livekit_url: "ws://127.0.0.1:7880",
+          root_channel_id: "root",
+          channel_count: 1,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return new Response(
+        JSON.stringify({
+          channels: [
+            {
+              id: "root",
+              parent_id: null,
+              name: "Lobby",
+              description: "",
+              position: 0,
+              max_users: 0,
+              room_name: "mumbo-root",
+              created_at: "2026-12-25T00:00:00Z",
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/presence")) return new Response(JSON.stringify({ participants: [] }), { status: 200 });
+    if (url.endsWith("/api/v1/channels/root/token")) {
+      return new Response(
+        JSON.stringify({
+          url: "ws://127.0.0.1:7880",
+          token: joinToken,
+          channel_id: "root",
+          room_name: "mumbo-root",
+          identity: "alice",
+          display_name: "Alice",
+          expires_at: "2026-12-25T01:00:00Z",
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes(`/api/v1/attachments/${ATT_1}?variant=thumb`)) {
+      att1Calls += 1;
+      if (att1Calls === 2 && headers.get("if-none-match") === '"e1"') {
+        await att1RevalidateGate;
+        return new Response(null, { status: 304, headers: { ETag: '"e1"' } });
+      }
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { "Content-Type": "image/jpeg", ETag: '"e1"' },
+      });
+    }
+    if (url.includes(`/api/v1/attachments/${ATT_2}?variant=thumb`)) {
+      return new Response(new Uint8Array([5, 6, 7, 8]), {
+        status: 200,
+        headers: { "Content-Type": "image/jpeg", ETag: '"e2"' },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const controller = new MumboWebClientController({
+    transport,
+    fetchImpl: mockFetch,
+    attachmentCacheMaxEntries: 1,
+    createObjectUrl: () => `blob:evict-${urlSeq++}`,
+    revokeObjectUrl: (url) => revokedUrls.push(url),
+  });
+
+  try {
+    controller.setServerUrl("http://127.0.0.1:8080");
+    controller.setDisplayName("Alice");
+    controller.setIdentity("alice");
+    assert.equal(await controller.connectToServer(), true);
+    assert.equal(await controller.joinChannel("root"), true);
+
+    // 1. Prime cache with ATT_1 (blob:evict-1).
+    const firstUrl = await controller.loadAttachmentPreviewUrl(ATT_1, "thumb");
+    assert.equal(firstUrl, "blob:evict-1");
+
+    // 2. Start conditional revalidation for ATT_1 (pauses awaiting 304).
+    const revalidatePromise = controller.loadAttachmentPreviewUrl(ATT_1, "thumb", {
+      forceRevalidate: true,
+    });
+    // Wait a tick so the fetch starts with If-None-Match: "e1".
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 3. Load ATT_2, evicting and revoking ATT_1 (blob:evict-1) because maxEntries=1.
+    const secondUrl = await controller.loadAttachmentPreviewUrl(ATT_2, "thumb");
+    assert.equal(secondUrl, "blob:evict-2");
+    assert.ok(revokedUrls.includes("blob:evict-1"));
+
+    // 4. Release the 304 response for ATT_1; controller must NOT return revoked blob:evict-1.
+    releaseAtt1Revalidate();
+    const refetchedUrl = await revalidatePromise;
+    assert.notEqual(refetchedUrl, "blob:evict-1");
+    assert.equal(refetchedUrl, "blob:evict-3");
+    assert.equal(att1Calls, 3);
+  } finally {
+    controller.dispose();
+  }
+});

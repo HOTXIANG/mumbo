@@ -1,5 +1,5 @@
-import { useEffect, useState } from "preact/hooks";
-import type { PresenceParticipant } from "../index.ts";
+import { useCallback, useEffect, useState } from "preact/hooks";
+import type { AttachmentVariant, PresenceParticipant } from "../index.ts";
 import type { MumboWebClientController } from "./client-controller.ts";
 import {
   classifyLatencyTone,
@@ -111,6 +111,52 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       window.removeEventListener("keyup", onKeyUp);
     };
   }, [controller, state.transmitMode, state.connectionState.status]);
+
+  const handleJoinChannel = useCallback(
+    (id: string) => {
+      void controller.joinChannel(id);
+    },
+    [controller],
+  );
+  const handleSendMessage = useCallback(
+    (body: string, retryId?: string) => {
+      void controller.sendChatMessage(body, retryId);
+    },
+    [controller],
+  );
+  const handleUploadImage = useCallback(
+    (channelId: string, file: Blob, filename?: string) => {
+      void controller.uploadImageAttachment(channelId, file, filename);
+    },
+    [controller],
+  );
+  const handleRetryAttachment = useCallback(
+    (channelId: string, localId: string) => {
+      void controller.retryPendingAttachment(channelId, localId);
+    },
+    [controller],
+  );
+  const handleRemoveAttachment = useCallback(
+    (channelId: string, localId: string) => {
+      controller.removePendingAttachment(channelId, localId);
+    },
+    [controller],
+  );
+  const handleLoadAttachmentUrl = useCallback(
+    (attachmentId: string, variant: AttachmentVariant, options?: { forceRevalidate?: boolean }) =>
+      controller.loadAttachmentPreviewUrl(attachmentId, variant, options),
+    [controller],
+  );
+  const handleDownloadAttachment = useCallback(
+    (attachmentId: string) => controller.downloadAttachmentFile(attachmentId),
+    [controller],
+  );
+  const handleNotify = useCallback(
+    (tone: "info" | "success" | "error", title: string, detail?: string) => {
+      controller.pushToast(tone, title, detail);
+    },
+    [controller],
+  );
 
   const handleCopyInvite = async () => {
     const url = controller.buildCurrentInviteUrl();
@@ -329,24 +375,14 @@ export function App({ controller, onRefreshQoS }: AppProps) {
             {(splitEnabled || compactPane === "chat") && (
               <ChatPane
                 state={state}
-                onJoinChannel={(id) => void controller.joinChannel(id)}
-                onSendMessage={(body, retryId) => void controller.sendChatMessage(body, retryId)}
-                onUploadImage={(channelId, file, filename) => {
-                  void controller.uploadImageAttachment(channelId, file, filename);
-                }}
-                onRetryAttachment={(channelId, localId) => {
-                  void controller.retryPendingAttachment(channelId, localId);
-                }}
-                onRemoveAttachment={(channelId, localId) => {
-                  controller.removePendingAttachment(channelId, localId);
-                }}
-                onLoadAttachmentUrl={(attachmentId, variant, options) =>
-                  controller.loadAttachmentPreviewUrl(attachmentId, variant, options)
-                }
-                onDownloadAttachment={(attachmentId) =>
-                  controller.downloadAttachmentFile(attachmentId)
-                }
-                onNotify={(tone, title, detail) => controller.pushToast(tone, title, detail)}
+                onJoinChannel={handleJoinChannel}
+                onSendMessage={handleSendMessage}
+                onUploadImage={handleUploadImage}
+                onRetryAttachment={handleRetryAttachment}
+                onRemoveAttachment={handleRemoveAttachment}
+                onLoadAttachmentUrl={handleLoadAttachmentUrl}
+                onDownloadAttachment={handleDownloadAttachment}
+                onNotify={handleNotify}
               />
             )}
           </main>

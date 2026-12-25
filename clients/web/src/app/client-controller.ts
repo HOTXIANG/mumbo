@@ -23,6 +23,7 @@ import {
   validateAttachmentIds,
 } from "../index.ts";
 import type {
+  AttachmentDownloadResult,
   AttachmentVariant,
   Channel,
   LiveKitExtendedSnapshot,
@@ -565,6 +566,7 @@ export class MumboWebClientController {
       identity,
     });
 
+    let pendingToken: string | null = null;
     try {
       await this.stopLoopback();
       await this.localMicPreview.suspendForVoiceCall();
@@ -572,6 +574,7 @@ export class MumboWebClientController {
         identity,
         display_name: displayName,
       });
+      pendingToken = join.token;
       this.clearStreamHandlers();
       this.clearAttachmentSessionState(false);
       await this.session.connect({
@@ -595,7 +598,7 @@ export class MumboWebClientController {
       this.pushToast("success", `Joined ${channelName}`);
       return true;
     } catch (err) {
-      const tokenToRedact = this.activeJoinToken;
+      const tokenToRedact = pendingToken ?? this.activeJoinToken;
       this.activeJoinToken = null;
       await this.localMicPreview.resumeFromVoiceCall();
       const message = redactSecretsFromError(
@@ -1153,35 +1156,31 @@ export class MumboWebClientController {
         ) {
           return null;
         }
-        if (result.status === "not_modified" && cached) {
-          this.attachmentCache.touchETag(scope, result.eTag);
-          return cached.objectUrl;
+        if (result.status === "not_modified") {
+          const refreshed = this.attachmentCache.touchETag(scope, result.eTag);
+          if (refreshed) {
+            return refreshed.objectUrl;
+          }
+          // Entry was evicted/revoked while the conditional GET was in flight; re-fetch fresh bytes.
+          const fallback = await api.downloadAttachment(attachmentId, {
+            token,
+            variant,
+          });
+          if (
+            this.disposed ||
+            this.activeJoinToken !== token ||
+            this.state.serverUrl !== scope.serverUrl ||
+            this.state.identity !== scope.identity ||
+            fallback.status !== "ok"
+          ) {
+            return null;
+          }
+          return this.storeDownloadedAttachment(scope, attachmentId, token, fallback);
         }
         if (result.status !== "ok") {
           return null;
         }
-        const blob = result.blob ?? new Blob([result.data], { type: result.mimeType });
-        const objectUrl = this.safeCreateObjectUrl(blob);
-        if (!objectUrl) {
-          return null;
-        }
-        if (
-          this.disposed ||
-          this.activeJoinToken !== token ||
-          this.state.serverUrl !== scope.serverUrl ||
-          this.state.identity !== scope.identity
-        ) {
-          this.safeRevokeObjectUrl(objectUrl);
-          return null;
-        }
-        this.attachmentCache.set(scope, {
-          objectUrl,
-          byteLength: result.data.byteLength,
-          mimeType: result.mimeType,
-          eTag: result.eTag,
-          metadata: this.state.attachmentsById[attachmentId],
-        });
-        return objectUrl;
+        return this.storeDownloadedAttachment(scope, attachmentId, token, result);
       } catch {
         return null;
       } finally {
@@ -1191,6 +1190,36 @@ export class MumboWebClientController {
 
     this.inflightAttachmentLoads.set(cacheKey, promise);
     return promise;
+  }
+
+  private storeDownloadedAttachment(
+    scope: { serverUrl: string; identity: string; attachmentId: string; variant: AttachmentVariant },
+    attachmentId: string,
+    token: string,
+    result: Extract<AttachmentDownloadResult, { status: "ok" }>,
+  ): string | null {
+    const blob = result.blob ?? new Blob([result.data], { type: result.mimeType });
+    const objectUrl = this.safeCreateObjectUrl(blob);
+    if (!objectUrl) {
+      return null;
+    }
+    if (
+      this.disposed ||
+      this.activeJoinToken !== token ||
+      this.state.serverUrl !== scope.serverUrl ||
+      this.state.identity !== scope.identity
+    ) {
+      this.safeRevokeObjectUrl(objectUrl);
+      return null;
+    }
+    this.attachmentCache.set(scope, {
+      objectUrl,
+      byteLength: result.data.byteLength,
+      mimeType: result.mimeType,
+      eTag: result.eTag,
+      metadata: this.state.attachmentsById[attachmentId],
+    });
+    return objectUrl;
   }
 
   async downloadAttachmentFile(
