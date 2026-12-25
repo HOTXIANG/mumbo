@@ -125,12 +125,17 @@ data class PublicEvent(
     val action: String? = null,
     val channel: Channel? = null,
     val participants: List<PresenceParticipant>? = null,
+    @SerialName("live_stream")
+    val liveStream: LiveStream? = null,
 ) {
     companion object {
         const val TYPE_CHANNEL_CREATED = "channel_created"
         const val TYPE_CHANNEL_UPDATED = "channel_updated"
         const val TYPE_CHANNEL_DELETED = "channel_deleted"
         const val TYPE_PRESENCE_UPDATED = "presence_updated"
+        const val TYPE_LIVE_STREAM_STARTED = "live_stream_started"
+        const val TYPE_LIVE_STREAM_UPDATED = "live_stream_updated"
+        const val TYPE_LIVE_STREAM_ENDED = "live_stream_ended"
     }
 }
 
@@ -151,6 +156,234 @@ data class ErrorDetail(
 @Serializable
 data class ErrorResponse(
     val error: ErrorDetail,
+)
+
+// LiveStage & WHIP live streaming DTOs aligned verbatim with protocol/openapi.yaml.
+
+@Serializable
+enum class LiveStreamSource(val wireValue: String) {
+    @SerialName("screen_share")
+    SCREEN_SHARE("screen_share"),
+
+    @SerialName("whip")
+    WHIP("whip"),
+    ;
+
+    val displayName: String
+        get() = when (this) {
+            SCREEN_SHARE -> "Screen"
+            WHIP -> "WHIP"
+        }
+}
+
+@Serializable
+enum class LiveStreamPreset(val wireValue: String) {
+    @SerialName("bypass")
+    BYPASS("bypass"),
+
+    @SerialName("720p30")
+    P720_30("720p30"),
+
+    @SerialName("1080p60")
+    P1080_60("1080p60"),
+    ;
+
+    val enableTranscoding: Boolean
+        get() = this != BYPASS
+
+    val displayName: String
+        get() = when (this) {
+            BYPASS -> "Bypass (Passthrough)"
+            P720_30 -> "720p 30fps"
+            P1080_60 -> "1080p 60fps"
+        }
+
+    val shortLabel: String
+        get() = when (this) {
+            BYPASS -> "Bypass"
+            P720_30 -> "720p30"
+            P1080_60 -> "1080p60"
+        }
+
+    val detailText: String
+        get() = when (this) {
+            BYPASS -> "Zero transcoding overhead; lowest latency (recommended for OBS 30+)."
+            P720_30 -> "Server-side adaptive transcode to 1280×720 @ 30 fps."
+            P1080_60 -> "Server-side adaptive transcode to 1920×1080 @ 60 fps."
+        }
+}
+
+@Serializable
+enum class LiveStreamStatus(val wireValue: String) {
+    @SerialName("pending")
+    PENDING("pending"),
+
+    @SerialName("buffering")
+    BUFFERING("buffering"),
+
+    @SerialName("live")
+    LIVE("live"),
+
+    @SerialName("ending")
+    ENDING("ending"),
+
+    @SerialName("error")
+    ERROR("error"),
+    ;
+
+    val isActive: Boolean
+        get() = this == PENDING || this == BUFFERING || this == LIVE
+
+    val displayName: String
+        get() = when (this) {
+            PENDING -> "Waiting for signal"
+            BUFFERING -> "Buffering…"
+            LIVE -> "LIVE"
+            ENDING -> "Ending…"
+            ERROR -> "Error"
+        }
+}
+
+/**
+ * Sanitized live stream entry aligned verbatim with `protocol/openapi.yaml` (`ChannelLiveStream`).
+ * Strictly omits `stream_key` and `whip_url`.
+ */
+@Serializable
+data class LiveStream(
+    @SerialName("stream_id")
+    val streamId: String,
+    @SerialName("channel_id")
+    val channelId: String,
+    @SerialName("room_name")
+    val roomName: String,
+    val source: LiveStreamSource,
+    @SerialName("ingress_id")
+    val ingressId: String? = null,
+    @SerialName("participant_identity")
+    val participantIdentity: String,
+    @SerialName("owner_identity")
+    val ownerIdentity: String? = null,
+    val title: String? = null,
+    val preset: LiveStreamPreset? = null,
+    @SerialName("enable_transcoding")
+    val enableTranscoding: Boolean? = null,
+    val status: LiveStreamStatus,
+    @SerialName("has_stream_key")
+    val hasStreamKey: Boolean? = null,
+    @SerialName("track_sid")
+    val trackSid: String? = null,
+    @SerialName("has_audio")
+    val hasAudio: Boolean = false,
+    @SerialName("has_video")
+    val hasVideo: Boolean = false,
+    @SerialName("started_at")
+    val startedAt: String? = null,
+    @SerialName("updated_at")
+    val updatedAt: String? = null,
+) {
+    val isActive: Boolean
+        get() = status.isActive
+
+    val displayTitle: String
+        get() = title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "$participantIdentity · ${source.displayName}"
+}
+
+/**
+ * Response from `GET /api/v1/channels/{id}/live`.
+ * Strictly omits `stream_key` and `whip_url`.
+ */
+@Serializable
+data class ChannelLiveResponse(
+    @SerialName("channel_id")
+    val channelId: String,
+    @SerialName("room_name")
+    val roomName: String,
+    @SerialName("e2ee_enabled")
+    val e2eeEnabled: Boolean = false,
+    @SerialName("whip_available")
+    val whipAvailable: Boolean = false,
+    @SerialName("max_concurrent_streams")
+    val maxConcurrentStreams: Int = DEFAULT_MAX_CONCURRENT_STREAMS,
+    @SerialName("active_count")
+    val activeCount: Int = 0,
+    val streams: List<LiveStream> = emptyList(),
+) {
+    companion object {
+        const val DEFAULT_MAX_CONCURRENT_STREAMS: Int = 2
+    }
+}
+
+/**
+ * Request body for `POST /api/v1/channels/{id}/live/whip`.
+ * Redacts [password] in [toString].
+ */
+@Serializable
+data class CreateWhipIngressRequest(
+    val title: String? = null,
+    val preset: LiveStreamPreset? = LiveStreamPreset.BYPASS,
+    val password: String? = null,
+) {
+    override fun toString(): String =
+        "CreateWhipIngressRequest(title=${title?.let { "<set>" } ?: "null"}, " +
+            "preset=${preset?.wireValue ?: "null"}, " +
+            "password=${if (password != null) "<redacted>" else "null"})"
+
+    companion object {
+        const val MAX_TITLE_CODE_POINTS: Int = 128
+    }
+}
+
+/**
+ * One-time response from `POST /api/v1/channels/{id}/live/whip`.
+ * Redacts [streamKey] and [whipUrl] in [toString] to prevent accidental log exposure.
+ */
+@Serializable
+data class CreateWhipIngressResponse(
+    @SerialName("ingress_id")
+    val ingressId: String,
+    @SerialName("channel_id")
+    val channelId: String,
+    @SerialName("room_name")
+    val roomName: String,
+    @SerialName("participant_identity")
+    val participantIdentity: String,
+    @SerialName("owner_identity")
+    val ownerIdentity: String,
+    val title: String = "",
+    val preset: LiveStreamPreset = LiveStreamPreset.BYPASS,
+    @SerialName("enable_transcoding")
+    val enableTranscoding: Boolean = false,
+    @SerialName("whip_url")
+    val whipUrl: String,
+    @SerialName("stream_key")
+    val streamKey: String,
+    @SerialName("has_stream_key")
+    val hasStreamKey: Boolean = true,
+    val status: String = "pending",
+    @SerialName("created_at")
+    val createdAt: String,
+    @SerialName("idle_expires_at")
+    val idleExpiresAt: String? = null,
+) {
+    override fun toString(): String =
+        "CreateWhipIngressResponse(ingressId=$ingressId, channelId=$channelId, roomName=$roomName, " +
+            "preset=${preset.wireValue}, enableTranscoding=$enableTranscoding, " +
+            "whipUrl=<redacted>, streamKey=<redacted>, hasStreamKey=$hasStreamKey, status=$status)"
+}
+
+/**
+ * Response from `DELETE /api/v1/channels/{id}/live/whip/{ingressID}`.
+ */
+@Serializable
+data class DeleteWhipIngressResponse(
+    @SerialName("ingress_id")
+    val ingressId: String,
+    @SerialName("channel_id")
+    val channelId: String,
+    @SerialName("room_name")
+    val roomName: String,
+    val deleted: Boolean = true,
 )
 
 // Image attachments & channel messages aligned with protocol/openapi.yaml.

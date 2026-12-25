@@ -3,8 +3,12 @@ package com.mumbo.feature.channels
 import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.Channel
+import com.mumbo.core.network.ChannelLiveResponse
 import com.mumbo.core.network.ChannelNode
+import com.mumbo.core.network.CreateWhipIngressResponse
 import com.mumbo.core.network.FlatChannelRow
+import com.mumbo.core.network.LiveStream
+import com.mumbo.core.network.LiveStreamPreset
 import com.mumbo.core.network.PresenceParticipant
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerInfo
@@ -12,6 +16,10 @@ import com.mumbo.core.network.buildChannelTree
 import com.mumbo.core.network.filterChannelTree
 import com.mumbo.core.network.flattenChannelTree
 import com.mumbo.core.voice.ChannelSwitchStatus
+import com.mumbo.core.voice.LiveVideoTrackInfo
+import com.mumbo.core.voice.ScreenSharePreset
+import com.mumbo.core.voice.StreamAudioOverride
+import com.mumbo.core.voice.VideoQoSSnapshot
 import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceParticipant
@@ -30,6 +38,149 @@ enum class VadDetectionMode {
 enum class ChannelTab {
     CHANNELS,
     MESSAGES,
+}
+
+enum class GoLiveTab {
+    SCREEN_SHARE,
+    WHIP,
+}
+
+/**
+ * Per-channel LiveStage capability & concurrency metadata derived from `GET /api/v1/channels/{id}/live`.
+ */
+data class ChannelLiveConfig(
+    val channelId: String,
+    val roomName: String = "",
+    val e2eeEnabled: Boolean = false,
+    val whipAvailable: Boolean = false,
+    val maxConcurrentStreams: Int = ChannelLiveResponse.DEFAULT_MAX_CONCURRENT_STREAMS,
+    val activeCount: Int = 0,
+) {
+    val safeMaxConcurrentStreams: Int
+        get() = maxConcurrentStreams.coerceAtLeast(1)
+
+    val hasCapacity: Boolean
+        get() = activeCount < safeMaxConcurrentStreams
+
+    val canStartWhip: Boolean
+        get() = !e2eeEnabled && whipAvailable && hasCapacity
+}
+
+/**
+ * Strictly volatile in-memory WHIP session holding the one-time `stream_key` in a zeroizable
+ * [ByteArray]. Never persisted, serialized, placed in `SavedStateHandle`, logged, or exposed via MCP.
+ */
+class EphemeralWhipSession(
+    val ingressId: String,
+    val channelId: String,
+    val roomName: String,
+    val participantIdentity: String,
+    val ownerIdentity: String,
+    val title: String,
+    val preset: LiveStreamPreset,
+    val enableTranscoding: Boolean,
+    whipUrl: String,
+    streamKey: String,
+    val status: String,
+    val createdAt: String,
+    val idleExpiresAt: String? = null,
+    val hasCopiedStreamKey: Boolean = false,
+) {
+    private var whipUrlInternal: String = whipUrl
+    private var streamKeyBytes: ByteArray = streamKey.toByteArray(Charsets.UTF_8)
+
+    @Volatile
+    var isWiped: Boolean = streamKeyBytes.isEmpty() && whipUrlInternal.isEmpty()
+        private set
+
+    val whipUrl: String
+        get() = if (isWiped) "" else whipUrlInternal
+
+    val streamKey: String
+        get() = if (isWiped || streamKeyBytes.isEmpty()) "" else String(streamKeyBytes, Charsets.UTF_8)
+
+    val hasLiveSecret: Boolean
+        get() = !isWiped && streamKeyBytes.isNotEmpty()
+
+    /** Explicitly zeroes the in-memory secret buffer and clears `whipUrl`. */
+    fun wipe() {
+        streamKeyBytes.fill(0)
+        streamKeyBytes = ByteArray(0)
+        whipUrlInternal = ""
+        isWiped = true
+    }
+
+    fun copyWithCopiedFlag(): EphemeralWhipSession = EphemeralWhipSession(
+        ingressId = ingressId,
+        channelId = channelId,
+        roomName = roomName,
+        participantIdentity = participantIdentity,
+        ownerIdentity = ownerIdentity,
+        title = title,
+        preset = preset,
+        enableTranscoding = enableTranscoding,
+        whipUrl = whipUrl,
+        streamKey = streamKey,
+        status = status,
+        createdAt = createdAt,
+        idleExpiresAt = idleExpiresAt,
+        hasCopiedStreamKey = true,
+    )
+
+    override fun toString(): String =
+        "EphemeralWhipSession(ingressId=$ingressId, channelId=$channelId, " +
+            "preset=${preset.wireValue}, status=$status, " +
+            "whipUrl=<redacted>, streamKey=<redacted>, isWiped=$isWiped)"
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is EphemeralWhipSession) return false
+        return ingressId == other.ingressId &&
+            channelId == other.channelId &&
+            roomName == other.roomName &&
+            participantIdentity == other.participantIdentity &&
+            ownerIdentity == other.ownerIdentity &&
+            title == other.title &&
+            preset == other.preset &&
+            enableTranscoding == other.enableTranscoding &&
+            whipUrlInternal == other.whipUrlInternal &&
+            streamKeyBytes.contentEquals(other.streamKeyBytes) &&
+            status == other.status &&
+            createdAt == other.createdAt &&
+            idleExpiresAt == other.idleExpiresAt &&
+            hasCopiedStreamKey == other.hasCopiedStreamKey &&
+            isWiped == other.isWiped
+    }
+
+    override fun hashCode(): Int {
+        var result = ingressId.hashCode()
+        result = 31 * result + channelId.hashCode()
+        result = 31 * result + roomName.hashCode()
+        result = 31 * result + preset.hashCode()
+        result = 31 * result + streamKeyBytes.contentHashCode()
+        result = 31 * result + isWiped.hashCode()
+        result = 31 * result + hasCopiedStreamKey.hashCode()
+        return result
+    }
+
+    companion object {
+        fun fromResponse(response: CreateWhipIngressResponse): EphemeralWhipSession =
+            EphemeralWhipSession(
+                ingressId = response.ingressId,
+                channelId = response.channelId,
+                roomName = response.roomName,
+                participantIdentity = response.participantIdentity,
+                ownerIdentity = response.ownerIdentity,
+                title = response.title,
+                preset = response.preset,
+                enableTranscoding = response.enableTranscoding,
+                whipUrl = response.whipUrl,
+                streamKey = response.streamKey,
+                status = response.status,
+                createdAt = response.createdAt,
+                idleExpiresAt = response.idleExpiresAt,
+            )
+    }
 }
 
 enum class FeedbackType {
@@ -188,6 +339,22 @@ data class ChannelSessionUiState(
     val isRefreshingChannels: Boolean = false,
     val switchStatus: ChannelSwitchStatus = ChannelSwitchStatus(),
     val feedback: FeedbackMessage? = null,
+    // LiveStage & WHIP state (on-demand default: autoWatchLive = false).
+    val liveStreamsByChannel: Map<String, List<LiveStream>> = emptyMap(),
+    val liveConfigByChannel: Map<String, ChannelLiveConfig> = emptyMap(),
+    val watchedStreamId: String? = null,
+    val subscribedStreamIds: Set<String> = emptySet(),
+    val autoWatchLive: Boolean = false,
+    val streamAudioOverrides: Map<String, StreamAudioOverride> = emptyMap(),
+    val screenSharePreset: ScreenSharePreset = ScreenSharePreset.P1080_60,
+    val showGoLiveSheet: Boolean = false,
+    val goLiveTab: GoLiveTab = GoLiveTab.SCREEN_SHARE,
+    val isCreatingWhip: Boolean = false,
+    val isStoppingWhip: Boolean = false,
+    val goLiveError: String? = null,
+    val ephemeralWhipSession: EphemeralWhipSession? = null,
+    val liveVideoTracks: List<LiveVideoTrackInfo> = emptyList(),
+    val videoQoSByTrackSid: Map<String, VideoQoSSnapshot> = emptyMap(),
 ) {
     val participantsByChannel: Map<String, List<VoiceParticipant>>
         get() {
@@ -245,6 +412,33 @@ data class ChannelSessionUiState(
 
     val currentChatMessages: List<ChannelChatMessage>
         get() = currentChatChannelId?.let { chatMessagesByChannel[it] }.orEmpty()
+
+    val currentChannelLiveStreams: List<LiveStream>
+        get() = (activeChannelId ?: selectedChannelId)
+            ?.let { liveStreamsByChannel[it] }
+            .orEmpty()
+            .filter { it.isActive }
+
+    val currentChannelLiveConfig: ChannelLiveConfig?
+        get() = (activeChannelId ?: selectedChannelId)?.let { liveConfigByChannel[it] }
+
+    val maxConcurrentLiveStreams: Int
+        get() = currentChannelLiveConfig?.safeMaxConcurrentStreams
+            ?: ChannelLiveResponse.DEFAULT_MAX_CONCURRENT_STREAMS
+
+    val isCurrentChannelE2EE: Boolean
+        get() = e2eeEnabled || (currentChannelLiveConfig?.e2eeEnabled == true)
+
+    val watchedStream: LiveStream?
+        get() = watchedStreamId?.let { id ->
+            currentChannelLiveStreams.firstOrNull { it.streamId == id }
+        }
+
+    fun activeLiveCountForChannel(channelId: String): Int =
+        liveStreamsByChannel[channelId]?.count { it.isActive } ?: 0
+
+    fun streamAudioOverride(streamId: String): StreamAudioOverride =
+        streamAudioOverrides[streamId] ?: StreamAudioOverride()
 
     fun userAudioOverride(userId: String): UserAudioOverride =
         userAudioOverrides[userId] ?: UserAudioOverride()

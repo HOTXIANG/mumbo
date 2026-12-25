@@ -119,6 +119,39 @@ interface MumboControlPlaneClient {
     ): MessageListResponse {
         throw UnsupportedOperationException("listChannelMessages is not implemented")
     }
+
+    /**
+     * Lists sanitized live streams and capability metadata via `GET /api/v1/channels/{id}/live`.
+     */
+    suspend fun listChannelLiveStreams(
+        channelId: String,
+        bearerToken: String? = null,
+    ): ChannelLiveResponse {
+        throw UnsupportedOperationException("listChannelLiveStreams is not implemented")
+    }
+
+    /**
+     * Creates a self-service WHIP live stream ingress endpoint via `POST /api/v1/channels/{id}/live/whip`.
+     * The returned `stream_key` is a one-time secret and must never be persisted or logged.
+     */
+    suspend fun createWhipIngress(
+        channelId: String,
+        bearerToken: String,
+        request: CreateWhipIngressRequest,
+    ): CreateWhipIngressResponse {
+        throw UnsupportedOperationException("createWhipIngress is not implemented")
+    }
+
+    /**
+     * Deletes a channel-scoped WHIP ingress endpoint via `DELETE /api/v1/channels/{id}/live/whip/{ingressID}`.
+     */
+    suspend fun deleteWhipIngress(
+        channelId: String,
+        bearerToken: String,
+        ingressId: String,
+    ): DeleteWhipIngressResponse {
+        throw UnsupportedOperationException("deleteWhipIngress is not implemented")
+    }
 }
 
 /**
@@ -354,6 +387,78 @@ class MumboApiClient(
         return decode(MessageListResponse.serializer(), body)
     }
 
+    override suspend fun listChannelLiveStreams(
+        channelId: String,
+        bearerToken: String?,
+    ): ChannelLiveResponse {
+        require(channelId.isNotBlank()) { "Channel id must not be blank" }
+        val cleanToken = bearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        val reqBuilder = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", channelId, "live"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .get()
+        cleanToken?.let { reqBuilder.header("Authorization", "Bearer $it") }
+        val body = execute(reqBuilder.build(), cleanToken)
+        return decode(ChannelLiveResponse.serializer(), body)
+    }
+
+    override suspend fun createWhipIngress(
+        channelId: String,
+        bearerToken: String,
+        request: CreateWhipIngressRequest,
+    ): CreateWhipIngressResponse {
+        require(channelId.isNotBlank()) { "Channel id must not be blank" }
+        val cleanToken = bearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        val trimmedTitle = request.title?.trim()?.takeIf { it.isNotEmpty() }
+        if (trimmedTitle != null) {
+            val codePointCount = trimmedTitle.codePointCount(0, trimmedTitle.length)
+            require(codePointCount <= CreateWhipIngressRequest.MAX_TITLE_CODE_POINTS) {
+                "Stream title must be at most ${CreateWhipIngressRequest.MAX_TITLE_CODE_POINTS} characters"
+            }
+        }
+        val cleanPassword = request.password?.takeIf { it.isNotEmpty() }
+        val sanitizedRequest = CreateWhipIngressRequest(
+            title = trimmedTitle,
+            preset = request.preset ?: LiveStreamPreset.BYPASS,
+            password = cleanPassword,
+        )
+        val encoded = json.encodeToString(CreateWhipIngressRequest.serializer(), sanitizedRequest)
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", channelId, "live", "whip"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val body = execute(
+            request = httpRequest,
+            redactSecret = cleanToken,
+            extraSecrets = listOfNotNull(cleanPassword),
+        )
+        return decode(CreateWhipIngressResponse.serializer(), body)
+    }
+
+    override suspend fun deleteWhipIngress(
+        channelId: String,
+        bearerToken: String,
+        ingressId: String,
+    ): DeleteWhipIngressResponse {
+        require(channelId.isNotBlank()) { "Channel id must not be blank" }
+        require(ingressId.isNotBlank()) { "Ingress id must not be blank" }
+        val cleanToken = bearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", channelId, "live", "whip", ingressId))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Authorization", "Bearer $cleanToken")
+            .delete()
+            .build()
+        val body = execute(httpRequest, cleanToken)
+        return decode(DeleteWhipIngressResponse.serializer(), body)
+    }
+
     override fun streamEvents(
         lastEventId: String?,
         types: List<String>,
@@ -485,13 +590,17 @@ class MumboApiClient(
         return builder.build()
     }
 
-    private suspend fun execute(request: Request, redactSecret: String? = null): String {
+    private suspend fun execute(
+        request: Request,
+        redactSecret: String? = null,
+        extraSecrets: List<String> = emptyList(),
+    ): String {
         val call = client.newCall(request)
         val response = call.await()
         return response.use { res ->
             val rawBody = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
-                throw parseHttpError(res.code, res.message, rawBody, redactSecret)
+                throw parseHttpError(res.code, res.message, rawBody, redactSecret, extraSecrets)
             }
             rawBody
         }
@@ -502,6 +611,7 @@ class MumboApiClient(
         statusMessage: String,
         rawBody: String,
         redactSecret: String? = null,
+        extraSecrets: List<String> = emptyList(),
     ): MumboApiException.HttpError {
         val parsed = runCatching {
             json.decodeFromString(ErrorResponse.serializer(), rawBody)
@@ -509,15 +619,15 @@ class MumboApiClient(
         if (parsed != null) {
             return MumboApiException.HttpError(
                 statusCode = statusCode,
-                code = scrubSecret(parsed.error.code, redactSecret),
-                detailMessage = scrubSecret(parsed.error.message, redactSecret),
+                code = scrubSecrets(parsed.error.code, redactSecret, extraSecrets),
+                detailMessage = scrubSecrets(parsed.error.message, redactSecret, extraSecrets),
             )
         }
         val fallback = rawBody.ifBlank { statusMessage.ifBlank { "Unexpected HTTP error" } }
         return MumboApiException.HttpError(
             statusCode = statusCode,
             code = "http_error",
-            detailMessage = scrubSecret(fallback, redactSecret),
+            detailMessage = scrubSecrets(fallback, redactSecret, extraSecrets),
         )
     }
 
@@ -562,11 +672,21 @@ class MumboApiClient(
         private val JSON_MEDIA_TYPE = JSON_MEDIA_TYPE_VALUE.toMediaType()
         private val JWT_TOKEN_REGEX = Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
 
-        private fun scrubSecret(text: String, secret: String?): String {
+        private fun scrubSecrets(
+            text: String,
+            secret: String?,
+            extraSecrets: List<String> = emptyList(),
+        ): String {
             var cleaned = text
             val trimmed = secret?.trim()
             if (!trimmed.isNullOrEmpty()) {
                 cleaned = cleaned.replace(trimmed, "<redacted>")
+            }
+            for (extra in extraSecrets) {
+                val candidate = extra.trim()
+                if (candidate.isNotEmpty()) {
+                    cleaned = cleaned.replace(candidate, "<redacted>")
+                }
             }
             return JWT_TOKEN_REGEX.replace(cleaned, "<redacted>")
         }

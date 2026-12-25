@@ -1,7 +1,10 @@
 package com.mumbo.android
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -36,7 +39,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private var pendingJoinChannel: Channel? = null
+    private var pendingProjectionGrant: android.content.Intent? = null
     private var notificationActionListener: VoiceNotificationActionListener? = null
+    private var projectionStartedListener: (() -> Unit)? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -72,6 +77,42 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val screenCaptureLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val data = result.data
+        if (result.resultCode != Activity.RESULT_OK || data == null) {
+            VoiceForegroundService.screenShareGuard.reset()
+            viewModel.onScreenShareError("Screen share permission cancelled.")
+            return@registerForActivityResult
+        }
+        val state = viewModel.uiState.value
+        val conn = state.connectionState as? VoiceConnectionState.Connected
+        if (conn == null) {
+            VoiceForegroundService.screenShareGuard.reset()
+            viewModel.onScreenShareError("Join a voice channel before sharing your screen.")
+            return@registerForActivityResult
+        }
+        try {
+            // Strict 3-step Android 14+ MediaProjection sequence:
+            // 1. Record fresh one-shot authorization grant.
+            pendingProjectionGrant = data
+            VoiceForegroundService.screenShareGuard.onProjectionAuthorized()
+            // 2. Start/upgrade foreground service with FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION.
+            // Step 3 runs from projectionStartedListener once onStartCommand completes FGS upgrade.
+            VoiceForegroundService.startForMediaProjection(
+                context = this,
+                roomName = conn.roomName,
+                isMuted = state.isMuted,
+                isDeafened = state.isDeafened,
+            )
+        } catch (sec: SecurityException) {
+            pendingProjectionGrant = null
+            VoiceForegroundService.screenShareGuard.reset()
+            viewModel.onScreenShareError(sec.message ?: "Screen share permission denied by Android.")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -83,12 +124,24 @@ class MainActivity : ComponentActivity() {
         }
         notificationActionListener = listener
         VoiceForegroundService.actionListener = listener
+        val startedListener: () -> Unit = {
+            runOnUiThread {
+                val grant = pendingProjectionGrant
+                pendingProjectionGrant = null
+                if (grant != null) {
+                    viewModel.startScreenShareWithGrant(grant)
+                }
+            }
+        }
+        projectionStartedListener = startedListener
+        VoiceForegroundService.mediaProjectionStartedListener = startedListener
 
         setContent {
             MumboTheme {
+                val app = application as MumboApplication
                 val state by viewModel.uiState.collectAsStateWithLifecycle()
 
-                LaunchedEffect(state.connectionState, state.isMuted, state.isDeafened) {
+                LaunchedEffect(state.connectionState, state.isMuted, state.isDeafened, state.isScreenSharing) {
                     when (val conn = state.connectionState) {
                         is VoiceConnectionState.Connected -> {
                             VoiceForegroundService.startOrUpdate(
@@ -96,6 +149,7 @@ class MainActivity : ComponentActivity() {
                                 roomName = conn.roomName,
                                 isMuted = state.isMuted,
                                 isDeafened = state.isDeafened,
+                                isScreenSharing = state.isScreenSharing,
                             )
                         }
 
@@ -145,6 +199,22 @@ class MainActivity : ComponentActivity() {
                         onTransmitModeChange = viewModel::setTransmitMode,
                         onPttPressedChange = viewModel::setPttPressed,
                         onSelectAudioDevice = viewModel::selectAudioDevice,
+                        onOpenGoLive = { viewModel.openGoLiveSheet() },
+                        onCloseGoLive = viewModel::closeGoLiveSheet,
+                        onGoLiveTabChange = viewModel::setGoLiveTab,
+                        onScreenSharePresetChange = viewModel::setScreenSharePreset,
+                        onRequestScreenShare = ::requestScreenShareCapture,
+                        onStopScreenShare = ::stopScreenShareAndDowngradeFgs,
+                        onCreateWhipIngress = viewModel::createWhipIngress,
+                        onResetWhipIngress = viewModel::resetWhipIngress,
+                        onStopWhipIngress = viewModel::stopWhipIngress,
+                        onWhipStreamKeyCopied = viewModel::markWhipStreamKeyCopied,
+                        onWatchStream = viewModel::watchStream,
+                        onStopWatchingStream = viewModel::stopWatchingStream,
+                        onStreamVolumeChange = viewModel::setStreamAudioVolume,
+                        onStreamMuteChange = viewModel::setStreamAudioMuted,
+                        createVideoRendererView = { ctx -> app.voiceTransport.createVideoRendererView(ctx) },
+                        bindVideoRenderer = { sid, view -> app.voiceTransport.bindVideoRenderer(sid, view) },
                         onSelectTab = viewModel::setActiveTab,
                         onSendChatMessage = viewModel::sendChatMessage,
                         onPickImages = {
@@ -185,8 +255,48 @@ class MainActivity : ComponentActivity() {
         if (VoiceForegroundService.actionListener === notificationActionListener) {
             VoiceForegroundService.actionListener = null
         }
+        if (VoiceForegroundService.mediaProjectionStartedListener === projectionStartedListener) {
+            VoiceForegroundService.mediaProjectionStartedListener = null
+        }
+        pendingProjectionGrant = null
+        projectionStartedListener = null
         notificationActionListener = null
         super.onDestroy()
+    }
+
+    private fun requestScreenShareCapture() {
+        val state = viewModel.uiState.value
+        if (state.connectionState !is VoiceConnectionState.Connected || state.activeChannelId == null) {
+            viewModel.onScreenShareError("Join a voice channel before sharing your screen.")
+            return
+        }
+        val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        if (projectionManager == null) {
+            viewModel.onScreenShareError("Screen capture is unavailable on this device.")
+            return
+        }
+        runCatching {
+            screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())
+        }.onFailure { err ->
+            VoiceForegroundService.screenShareGuard.reset()
+            viewModel.onScreenShareError(err.message ?: "Unable to launch screen capture prompt.")
+        }
+    }
+
+    private fun stopScreenShareAndDowngradeFgs() {
+        val state = viewModel.uiState.value
+        val conn = state.connectionState as? VoiceConnectionState.Connected
+        viewModel.stopScreenShare()
+        if (conn != null) {
+            VoiceForegroundService.stopMediaProjection(
+                context = this,
+                roomName = conn.roomName,
+                isMuted = state.isMuted,
+                isDeafened = state.isDeafened,
+            )
+        } else {
+            VoiceForegroundService.screenShareGuard.reset()
+        }
     }
 
     private fun requestJoinChannelWithPermission(channel: Channel) {

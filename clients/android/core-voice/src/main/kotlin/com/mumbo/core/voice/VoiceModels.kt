@@ -281,6 +281,96 @@ enum class ScreenShareStep {
 }
 
 /**
+ * Client-side screen capture quality preset for Track 1 (Android MediaProjection screen share).
+ */
+enum class ScreenSharePreset(
+    val wireValue: String,
+    val displayName: String,
+    val shortLabel: String,
+    val detailText: String,
+    val targetWidth: Int,
+    val targetHeight: Int,
+    val targetFps: Int,
+) {
+    P720_30(
+        wireValue = "720p30",
+        displayName = "720p · 30 fps",
+        shortLabel = "720p30",
+        detailText = "Balanced clarity & low battery usage (1280×720 @ 30 fps).",
+        targetWidth = 1280,
+        targetHeight = 720,
+        targetFps = 30,
+    ),
+    P1080_60(
+        wireValue = "1080p60",
+        displayName = "1080p · 60 fps",
+        shortLabel = "1080p60",
+        detailText = "Crisp motion (1920×1080 @ 60 fps, up to 6 Mbps).",
+        targetWidth = 1920,
+        targetHeight = 1080,
+        targetFps = 60,
+    ),
+    SOURCE(
+        wireValue = "source",
+        displayName = "Source",
+        shortLabel = "Source",
+        detailText = "Highest available resolution & frame rate from display capture.",
+        targetWidth = 3840,
+        targetHeight = 2160,
+        targetFps = 60,
+    ),
+}
+
+/**
+ * Per-stream independent audio override (decoupled from participant microphone volume/ducking;
+ * global deafen still silences stream audio output).
+ */
+data class StreamAudioOverride(
+    val volume: Float = DEFAULT_VOLUME,
+    val isMuted: Boolean = false,
+) {
+    val effectiveVolume: Float
+        get() = if (isMuted) 0f else volume.coerceIn(MIN_VOLUME, MAX_VOLUME)
+
+    companion object {
+        const val MIN_VOLUME = 0f
+        const val MAX_VOLUME = 2f
+        const val DEFAULT_VOLUME = 1f
+    }
+}
+
+/**
+ * Read-only metadata for a published remote video track in the active LiveKit room.
+ */
+data class LiveVideoTrackInfo(
+    val trackSid: String,
+    val participantIdentity: String,
+    val source: String = "screen_share",
+    val isSubscribed: Boolean = false,
+    val isMuted: Boolean = false,
+    val width: Int? = null,
+    val height: Int? = null,
+    val hasAudio: Boolean = false,
+    val audioTrackSid: String? = null,
+)
+
+/**
+ * Redacted inbound video QoS metrics for the LiveStage stats HUD.
+ * Strictly omits candidate IPs, ports, TURN URLs, and JWTs.
+ */
+data class VideoQoSSnapshot(
+    val width: Int? = null,
+    val height: Int? = null,
+    val fps: Int? = null,
+    val bitrateKbps: Double? = null,
+    val packetLossRatio: Double? = null,
+    val jitterMs: Double? = null,
+    val rttMs: Double? = null,
+    val codec: String? = null,
+    val layer: String? = null,
+)
+
+/**
  * JSON payload carried by `PerformRpc("mumbo.channel.switch")`, aligned with
  * `server/internal/livekit/rpc.go` and `clients/apple/Sources/MumboCore/ChannelSwitch.swift`.
  * Raw [token] is strictly redacted in [toString].
@@ -343,6 +433,9 @@ data class VoiceSessionSnapshot(
     val availableAudioDevices: List<VoiceAudioDevice> = emptyList(),
     val selectedAudioDeviceId: String? = null,
     val mediaQoS: MediaQoSSnapshot? = null,
+    val liveVideoTracks: List<LiveVideoTrackInfo> = emptyList(),
+    val videoQoSByTrackSid: Map<String, VideoQoSSnapshot> = emptyMap(),
+    val screenSharePreset: ScreenSharePreset = ScreenSharePreset.P1080_60,
     val participants: List<VoiceParticipant> = emptyList(),
     val switchStatus: ChannelSwitchStatus = ChannelSwitchStatus(),
 )

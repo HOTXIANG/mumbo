@@ -1,6 +1,8 @@
 package com.mumbo.feature.channels.ui
 
+import android.content.Context
 import android.provider.Settings
+import android.view.View
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -73,6 +75,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -94,14 +97,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.Channel
+import com.mumbo.core.network.LiveStreamPreset
 import com.mumbo.core.voice.ChannelSwitchStatus
+import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.TalkingState
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceParticipant
 import com.mumbo.feature.channels.ChannelSessionUiState
 import com.mumbo.feature.channels.ChannelTab
+import com.mumbo.feature.channels.GoLiveTab
 import com.mumbo.feature.channels.TransmitMode
 import com.mumbo.feature.channels.UserAudioOverride
 import com.mumbo.feature.channels.VadDetectionMode
@@ -131,6 +138,23 @@ fun ChannelTreeScreen(
     onPttPressedChange: (Boolean) -> Unit,
     onSelectAudioDevice: (String) -> Unit = {},
     onToggleScreenShare: () -> Unit = {},
+    onOpenGoLive: () -> Unit = {},
+    onCloseGoLive: () -> Unit = {},
+    onGoLiveTabChange: (GoLiveTab) -> Unit = {},
+    onScreenSharePresetChange: (ScreenSharePreset) -> Unit = {},
+    onRequestScreenShare: () -> Unit = onToggleScreenShare,
+    onStopScreenShare: () -> Unit = onToggleScreenShare,
+    onCreateWhipIngress: (title: String?, preset: LiveStreamPreset, password: String?) -> Unit = { _, _, _ -> },
+    onResetWhipIngress: (title: String?, preset: LiveStreamPreset, password: String?) -> Unit = { _, _, _ -> },
+    onStopWhipIngress: () -> Unit = {},
+    onWhipStreamKeyCopied: () -> Unit = {},
+    onWatchStream: (String) -> Unit = {},
+    onStopWatchingStream: (String) -> Unit = {},
+    onStreamVolumeChange: (String, Float) -> Unit = { _, _ -> },
+    onStreamMuteChange: (String, Boolean) -> Unit = { _, _ -> },
+    videoContent: (@Composable (trackSid: String, modifier: Modifier) -> Unit)? = null,
+    createVideoRendererView: ((Context) -> View?)? = null,
+    bindVideoRenderer: ((trackSid: String, rendererView: View) -> (() -> Unit)?)? = null,
     onSelectTab: (ChannelTab) -> Unit = {},
     onSendChatMessage: (String) -> Unit = {},
     onPickImages: () -> Unit = {},
@@ -168,6 +192,20 @@ fun ChannelTreeScreen(
             onPttPressedChange(false)
         }
     }
+
+    val resolvedVideoContent: (@Composable (String, Modifier) -> Unit)? = videoContent
+        ?: if (createVideoRendererView != null && bindVideoRenderer != null) {
+            { trackSid, videoModifier ->
+                LiveKitVideoSurface(
+                    trackSid = trackSid,
+                    createView = createVideoRendererView,
+                    bindView = bindVideoRenderer,
+                    modifier = videoModifier,
+                )
+            }
+        } else {
+            null
+        }
 
     BoxWithConstraints(
         modifier = modifier
@@ -217,7 +255,7 @@ fun ChannelTreeScreen(
                 onOpenCreateChannel = { showCreateDialog = true },
                 onOpenAudioSettings = { showAudioSettings = true },
                 onOpenStats = { showStatsSheet = true },
-                onToggleScreenShare = onToggleScreenShare,
+                onOpenGoLive = onOpenGoLive,
             )
 
             // Apple-benchmark hairline progress indicator + translucent phase status capsule
@@ -302,21 +340,43 @@ fun ChannelTreeScreen(
                             .fillMaxHeight()
                             .background(palette.glassBorder),
                     )
-                    RoomChatPane(
-                        channelName = chatChannelName,
-                        messages = state.currentChatMessages,
-                        onSendMessage = onSendChatMessage,
-                        bottomInsetForTabs = false,
-                        pendingAttachments = state.pendingAttachments,
-                        attachmentMetadataById = state.attachmentMetadataById,
-                        onPickImages = onPickImages,
-                        onRemovePendingAttachment = onRemovePendingAttachment,
-                        onRetryPendingAttachment = onRetryPendingAttachment,
-                        loadAttachmentBytes = loadAttachmentBytes,
+                    Column(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight(),
-                    )
+                    ) {
+                        LiveStageView(
+                            channelName = chatChannelName,
+                            streams = state.currentChannelLiveStreams,
+                            liveVideoTracks = state.liveVideoTracks,
+                            videoQoSByTrackSid = state.videoQoSByTrackSid,
+                            watchedStreamId = state.watchedStreamId,
+                            subscribedStreamIds = state.subscribedStreamIds,
+                            streamAudioOverrideLookup = { state.streamAudioOverride(it) },
+                            isGlobalDeafened = state.isDeafened,
+                            reducedMotion = reducedMotion,
+                            onWatchStream = onWatchStream,
+                            onStopWatchingStream = onStopWatchingStream,
+                            onStreamVolumeChange = onStreamVolumeChange,
+                            onStreamMuteChange = onStreamMuteChange,
+                            videoContent = resolvedVideoContent,
+                        )
+                        RoomChatPane(
+                            channelName = chatChannelName,
+                            messages = state.currentChatMessages,
+                            onSendMessage = onSendChatMessage,
+                            bottomInsetForTabs = false,
+                            pendingAttachments = state.pendingAttachments,
+                            attachmentMetadataById = state.attachmentMetadataById,
+                            onPickImages = onPickImages,
+                            onRemovePendingAttachment = onRemovePendingAttachment,
+                            onRetryPendingAttachment = onRetryPendingAttachment,
+                            loadAttachmentBytes = loadAttachmentBytes,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        )
+                    }
                 }
             } else {
                 // Compact phone view with floating dual-tab capsule (`Channels` / `Messages`)
@@ -340,19 +400,39 @@ fun ChannelTreeScreen(
                         }
 
                         ChannelTab.MESSAGES -> {
-                            RoomChatPane(
-                                channelName = chatChannelName,
-                                messages = state.currentChatMessages,
-                                onSendMessage = onSendChatMessage,
-                                bottomInsetForTabs = true,
-                                pendingAttachments = state.pendingAttachments,
-                                attachmentMetadataById = state.attachmentMetadataById,
-                                onPickImages = onPickImages,
-                                onRemovePendingAttachment = onRemovePendingAttachment,
-                                onRetryPendingAttachment = onRetryPendingAttachment,
-                                loadAttachmentBytes = loadAttachmentBytes,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                LiveStageView(
+                                    channelName = chatChannelName,
+                                    streams = state.currentChannelLiveStreams,
+                                    liveVideoTracks = state.liveVideoTracks,
+                                    videoQoSByTrackSid = state.videoQoSByTrackSid,
+                                    watchedStreamId = state.watchedStreamId,
+                                    subscribedStreamIds = state.subscribedStreamIds,
+                                    streamAudioOverrideLookup = { state.streamAudioOverride(it) },
+                                    isGlobalDeafened = state.isDeafened,
+                                    reducedMotion = reducedMotion,
+                                    onWatchStream = onWatchStream,
+                                    onStopWatchingStream = onStopWatchingStream,
+                                    onStreamVolumeChange = onStreamVolumeChange,
+                                    onStreamMuteChange = onStreamMuteChange,
+                                    videoContent = resolvedVideoContent,
+                                )
+                                RoomChatPane(
+                                    channelName = chatChannelName,
+                                    messages = state.currentChatMessages,
+                                    onSendMessage = onSendChatMessage,
+                                    bottomInsetForTabs = true,
+                                    pendingAttachments = state.pendingAttachments,
+                                    attachmentMetadataById = state.attachmentMetadataById,
+                                    onPickImages = onPickImages,
+                                    onRemovePendingAttachment = onRemovePendingAttachment,
+                                    onRetryPendingAttachment = onRetryPendingAttachment,
+                                    loadAttachmentBytes = loadAttachmentBytes,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth(),
+                                )
+                            }
                         }
                     }
                 }
@@ -428,6 +508,56 @@ fun ChannelTreeScreen(
             onDismiss = { selectedUserForAudio = null },
         )
     }
+
+    if (state.showGoLiveSheet) {
+        val activeChannelName = state.activeChannel?.name
+            ?: state.selectedChannel?.name
+            ?: "Channel"
+        GoLiveSheet(
+            channelName = activeChannelName,
+            activeTab = state.goLiveTab,
+            isScreenSharing = state.isScreenSharing,
+            isE2EEEnabled = state.isCurrentChannelE2EE,
+            liveConfig = state.currentChannelLiveConfig,
+            activeLiveCount = state.currentChannelLiveStreams.size,
+            maxConcurrentStreams = state.maxConcurrentLiveStreams,
+            screenSharePreset = state.screenSharePreset,
+            ephemeralWhipSession = state.ephemeralWhipSession,
+            isCreatingWhip = state.isCreatingWhip,
+            isStoppingWhip = state.isStoppingWhip,
+            goLiveError = state.goLiveError,
+            onTabChange = onGoLiveTabChange,
+            onScreenSharePresetChange = onScreenSharePresetChange,
+            onStartScreenShare = onRequestScreenShare,
+            onStopScreenShare = onStopScreenShare,
+            onCreateWhip = onCreateWhipIngress,
+            onResetWhip = onResetWhipIngress,
+            onStopWhip = onStopWhipIngress,
+            onWhipStreamKeyCopied = onWhipStreamKeyCopied,
+            onDismiss = onCloseGoLive,
+        )
+    }
+}
+
+@Composable
+private fun LiveKitVideoSurface(
+    trackSid: String,
+    createView: (Context) -> View?,
+    bindView: (trackSid: String, rendererView: View) -> (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val rendererView = remember(context) { createView(context) } ?: return
+    DisposableEffect(trackSid, rendererView) {
+        val detach = bindView(trackSid, rendererView)
+        onDispose {
+            detach?.invoke()
+        }
+    }
+    AndroidView(
+        factory = { rendererView },
+        modifier = modifier,
+    )
 }
 
 @Composable
@@ -450,7 +580,7 @@ private fun NeoChannelTopBar(
     onOpenCreateChannel: () -> Unit,
     onOpenAudioSettings: () -> Unit,
     onOpenStats: () -> Unit,
-    onToggleScreenShare: () -> Unit,
+    onOpenGoLive: () -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
     val subtitle = when (connectionState) {
@@ -603,20 +733,21 @@ private fun NeoChannelTopBar(
                     DropdownMenuItem(
                         text = {
                             Text(
-                                text = if (isScreenSharing) "Stop Screen Share" else "Share Screen",
-                                color = palette.labelPrimary,
+                                text = if (isScreenSharing) "Go Live (Sharing)" else "Go Live…",
+                                color = if (isScreenSharing) NeoMumbleTokens.LiveRed else palette.labelPrimary,
+                                fontWeight = if (isScreenSharing) FontWeight.SemiBold else FontWeight.Normal,
                             )
                         },
                         leadingIcon = {
                             Icon(
                                 imageVector = if (isScreenSharing) Icons.Default.StopScreenShare else Icons.Default.ScreenShare,
                                 contentDescription = null,
-                                tint = palette.labelPrimary,
+                                tint = if (isScreenSharing) NeoMumbleTokens.LiveRed else palette.labelPrimary,
                             )
                         },
                         onClick = {
                             onMoreMenuChange(false)
-                            onToggleScreenShare()
+                            onOpenGoLive()
                         },
                     )
                 }
@@ -741,6 +872,7 @@ private fun ChannelListPane(
                     reducedMotion = reducedMotion,
                     hasChildren = hasChildren,
                     canDelete = row.channel.id != rootId && !hasChildren,
+                    liveStreamCount = state.activeLiveCountForChannel(row.channel.id),
                     participants = participants,
                     audioOverrideLookup = { state.userAudioOverride(it) },
                     onJoin = { onJoinChannel(row.channel) },
@@ -968,6 +1100,7 @@ private fun ChannelRowCard(
     reducedMotion: Boolean,
     hasChildren: Boolean,
     canDelete: Boolean,
+    liveStreamCount: Int = 0,
     participants: List<VoiceParticipant>,
     audioOverrideLookup: (String) -> UserAudioOverride,
     onJoin: () -> Unit,
@@ -1058,6 +1191,9 @@ private fun ChannelRowCard(
                         reducedMotion = reducedMotion,
                         tint = palette.accentBlue,
                     )
+                }
+                if (liveStreamCount > 0) {
+                    LiveBadgePill(count = liveStreamCount)
                 }
                 if (channel.maxUsers > 0 || participants.isNotEmpty()) {
                     val badgeText = if (channel.maxUsers > 0) {

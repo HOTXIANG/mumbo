@@ -1,5 +1,8 @@
 package com.mumbo.core.voice
 
+import android.content.Context
+import android.content.Intent
+import android.view.View
 import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.network.JoinTokenResponse
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +26,16 @@ interface VoiceTransport {
     fun setForceHandleAudioRouting(enabled: Boolean) {}
     fun selectAudioDevice(deviceId: String) {}
     suspend fun stopScreenShare() {}
+    fun setPreferredScreenSharePreset(preset: ScreenSharePreset) {}
+    suspend fun startScreenShare(
+        permissionResultData: Intent,
+        preset: ScreenSharePreset = ScreenSharePreset.P1080_60,
+    ): Boolean = false
+    fun setVideoTrackSubscribed(trackSid: String, subscribed: Boolean) {}
+    fun setStreamAudioVolume(trackSid: String, volume: Float) {}
+    fun setStreamAudioMuted(trackSid: String, muted: Boolean) {}
+    fun createVideoRendererView(context: Context): View? = null
+    fun bindVideoRenderer(trackSid: String, rendererView: View): (() -> Unit)? = null
     fun configureE2EE(config: E2EEConfig?) {}
     fun rotateE2EEKey(): Int? = null
     fun setMediaQoSSink(sink: ((MediaQoSSnapshot?) -> Unit)?) {}
@@ -65,6 +78,16 @@ class FakeVoiceTransport(
         private set
     var currentE2EEKeyIndex: Int = 0
         private set
+    val subscribedVideoTrackSids: MutableSet<String> = linkedSetOf()
+    val streamAudioVolumes: MutableMap<String, Float> = linkedMapOf()
+    val streamAudioMutedSids: MutableSet<String> = linkedSetOf()
+    var lastScreenSharePreset: ScreenSharePreset = ScreenSharePreset.P1080_60
+        private set
+    var startScreenShareCallCount: Int = 0
+        private set
+    var stopScreenShareCallCount: Int = 0
+        private set
+    var failNextStartScreenShareWith: Throwable? = null
     private var mediaQoSSink: ((MediaQoSSnapshot?) -> Unit)? = null
     private var channelSwitchHandler: ((ChannelSwitchCommand) -> ChannelSwitchAck)? = null
 
@@ -154,6 +177,9 @@ class FakeVoiceTransport(
         currentE2EEConfig?.zeroize()
         currentE2EEConfig = null
         currentE2EEKeyIndex = 0
+        subscribedVideoTrackSids.clear()
+        streamAudioVolumes.clear()
+        streamAudioMutedSids.clear()
         mediaQoSSink?.invoke(null)
         _state.update {
             it.copy(
@@ -162,6 +188,8 @@ class FakeVoiceTransport(
                 isRecording = false,
                 e2eeEnabled = false,
                 mediaQoS = null,
+                liveVideoTracks = emptyList(),
+                videoQoSByTrackSid = emptyMap(),
                 participants = emptyList(),
                 switchStatus = ChannelSwitchStatus(generation = nextGen),
             )
@@ -229,7 +257,73 @@ class FakeVoiceTransport(
     }
 
     override suspend fun stopScreenShare() {
+        stopScreenShareCallCount += 1
+        VoiceForegroundService.screenShareGuard.reset()
         _state.update { it.copy(isScreenSharing = false) }
+    }
+
+    override fun setPreferredScreenSharePreset(preset: ScreenSharePreset) {
+        lastScreenSharePreset = preset
+        _state.update { it.copy(screenSharePreset = preset) }
+    }
+
+    override suspend fun startScreenShare(
+        permissionResultData: Intent,
+        preset: ScreenSharePreset,
+    ): Boolean {
+        startScreenShareCallCount += 1
+        lastScreenSharePreset = preset
+        VoiceForegroundService.screenShareGuard.requireCanStartCapture()
+        failNextStartScreenShareWith?.let { err ->
+            failNextStartScreenShareWith = null
+            VoiceForegroundService.screenShareGuard.reset()
+            _state.update { it.copy(isScreenSharing = false) }
+            throw err
+        }
+        VoiceForegroundService.screenShareGuard.onCaptureStarted()
+        _state.update { it.copy(isScreenSharing = true, screenSharePreset = preset) }
+        return true
+    }
+
+    override fun setVideoTrackSubscribed(trackSid: String, subscribed: Boolean) {
+        if (trackSid.isBlank()) return
+        if (subscribed) {
+            subscribedVideoTrackSids.add(trackSid)
+        } else {
+            subscribedVideoTrackSids.remove(trackSid)
+        }
+        _state.update { current ->
+            current.copy(
+                liveVideoTracks = current.liveVideoTracks.map { track ->
+                    if (track.trackSid == trackSid) track.copy(isSubscribed = subscribed) else track
+                },
+            )
+        }
+    }
+
+    override fun setStreamAudioVolume(trackSid: String, volume: Float) {
+        if (trackSid.isBlank()) return
+        streamAudioVolumes[trackSid] = volume.coerceIn(
+            StreamAudioOverride.MIN_VOLUME,
+            StreamAudioOverride.MAX_VOLUME,
+        )
+    }
+
+    override fun setStreamAudioMuted(trackSid: String, muted: Boolean) {
+        if (trackSid.isBlank()) return
+        if (muted) {
+            streamAudioMutedSids.add(trackSid)
+        } else {
+            streamAudioMutedSids.remove(trackSid)
+        }
+    }
+
+    fun emitLiveVideoTracks(tracks: List<LiveVideoTrackInfo>) {
+        _state.update { it.copy(liveVideoTracks = tracks) }
+    }
+
+    fun emitVideoQoS(qosByTrackSid: Map<String, VideoQoSSnapshot>) {
+        _state.update { it.copy(videoQoSByTrackSid = qosByTrackSid) }
     }
 
     override fun configureE2EE(config: E2EEConfig?) {

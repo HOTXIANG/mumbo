@@ -3,6 +3,7 @@ package com.mumbo.core.voice
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
+import android.view.View
 import com.mumbo.core.mcp.ClientMcpBridge
 import com.mumbo.core.mcp.MediaConnectionQuality
 import com.mumbo.core.mcp.MediaICEState
@@ -11,6 +12,7 @@ import com.mumbo.core.mcp.MediaTransportType
 import com.mumbo.core.network.JoinTokenResponse
 import com.twilio.audioswitch.AudioDevice
 import io.livekit.android.AudioOptions
+import io.livekit.android.ConnectOptions
 import io.livekit.android.LiveKit
 import io.livekit.android.LiveKitOverrides
 import io.livekit.android.RoomOptions
@@ -21,10 +23,15 @@ import io.livekit.android.e2ee.BaseKeyProvider
 import io.livekit.android.e2ee.E2EEOptions
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
+import io.livekit.android.renderer.TextureViewRenderer
 import io.livekit.android.room.Room
 import io.livekit.android.room.participant.ConnectionQuality
+import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.RemoteAudioTrack
+import io.livekit.android.room.track.RemoteTrackPublication
+import io.livekit.android.room.track.RemoteVideoTrack
 import io.livekit.android.room.track.Track
+import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.room.track.screencapture.ScreenCaptureParams
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -92,6 +99,11 @@ class LiveKitVoiceTransport(
     private var lastBytesSent: Long? = null
     private var lastBytesReceived: Long? = null
     private var lastStatsTimestampMs: Long? = null
+    private var preferredScreenSharePreset: ScreenSharePreset = ScreenSharePreset.P1080_60
+    private val requestedVideoTrackSids: MutableSet<String> = linkedSetOf()
+    private val streamAudioOverrides: MutableMap<String, StreamAudioOverride> = linkedMapOf()
+    private val initializedRenderers: java.util.WeakHashMap<TextureViewRenderer, Room> = java.util.WeakHashMap()
+    private val videoStatsPrevBySid: MutableMap<String, Pair<Long, Long>> = linkedMapOf()
 
     override suspend fun connect(joinToken: JoinTokenResponse) {
         switchGeneration += 1L
@@ -173,6 +185,14 @@ class LiveKitVoiceTransport(
         val e2eeOptions = buildE2EEOptions()
         val roomOptions = RoomOptions(
             e2eeOptions = e2eeOptions,
+            screenShareTrackCaptureDefaults = LocalVideoTrackOptions(
+                isScreencast = true,
+                captureParams = VideoCaptureParameter(
+                    width = preferredScreenSharePreset.targetWidth,
+                    height = preferredScreenSharePreset.targetHeight,
+                    maxFps = preferredScreenSharePreset.targetFps,
+                ),
+            ),
         )
         val effectiveAudioProcessorOptions = overrideAudioProcessorOptions ?: audioProcessorOptions
         val overrides = LiveKitOverrides(
@@ -205,11 +225,19 @@ class LiveKitVoiceTransport(
             newEventJob = launchedEventJob
             eventJob = launchedEventJob
 
-            createdRoom.connect(url = joinToken.url, token = joinToken.token)
+            // On-demand video: disable autoSubscribe so remote video tracks are NOT subscribed until
+            // the user explicitly taps Watch (or enables opt-in autoWatchLiveStreams). Remote audio
+            // tracks are auto-subscribed manually right below and in RoomEvent.TrackPublished.
+            createdRoom.connect(
+                url = joinToken.url,
+                token = joinToken.token,
+                options = ConnectOptions(autoSubscribe = false),
+            )
             if (gen != switchGeneration || room !== createdRoom) {
                 detachAndDisconnectOldRoomAsync(createdRoom, launchedEventJob, oldQosJob = null)
                 return
             }
+            subscribeExistingRemoteAudioOnly(createdRoom)
             val shouldEnableMic = !_state.value.isMuted && !_state.value.isDeafened
             createdRoom.localParticipant.setMicrophoneEnabled(shouldEnableMic)
             applyRemoteAudioVolume(createdRoom, deafened = _state.value.isDeafened)
@@ -218,6 +246,7 @@ class LiveKitVoiceTransport(
                 it.copy(
                     connectionState = VoiceConnectionState.Connected(joinToken.roomName),
                     e2eeEnabled = e2eeOptions != null,
+                    screenSharePreset = preferredScreenSharePreset,
                     switchStatus = ChannelSwitchStatus(
                         generation = gen,
                         targetChannelId = joinToken.channelId,
@@ -227,6 +256,7 @@ class LiveKitVoiceTransport(
                 )
             }
             rebuildParticipants(createdRoom)
+            rebuildLiveVideoTracks(createdRoom)
             startQoSPolling(createdRoom)
         } catch (cancel: CancellationException) {
             val created = newRoom
@@ -262,6 +292,8 @@ class LiveKitVoiceTransport(
                     isRecording = false,
                     e2eeEnabled = false,
                     mediaQoS = null,
+                    liveVideoTracks = emptyList(),
+                    videoQoSByTrackSid = emptyMap(),
                     participants = emptyList(),
                     switchStatus = ChannelSwitchStatus(
                         generation = gen,
@@ -294,6 +326,8 @@ class LiveKitVoiceTransport(
                 isRecording = false,
                 e2eeEnabled = false,
                 mediaQoS = null,
+                liveVideoTracks = emptyList(),
+                videoQoSByTrackSid = emptyMap(),
                 participants = emptyList(),
                 switchStatus = ChannelSwitchStatus(generation = nextGen),
             )
@@ -354,22 +388,99 @@ class LiveKitVoiceTransport(
      * has recorded both authorization and foreground service startup with
      * `FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION`.
      */
-    suspend fun startScreenShare(permissionResultData: Intent): Boolean {
+    override suspend fun startScreenShare(
+        permissionResultData: Intent,
+        preset: ScreenSharePreset,
+    ): Boolean {
         val activeRoom = room ?: return false
         VoiceForegroundService.screenShareGuard.requireCanStartCapture()
+        preferredScreenSharePreset = preset
         return try {
             val params = ScreenCaptureParams(
                 mediaProjectionPermissionResultData = permissionResultData,
                 notificationId = VoiceForegroundService.NOTIFICATION_ID,
+                onStop = {
+                    VoiceForegroundService.screenShareGuard.reset()
+                    _state.update { it.copy(isScreenSharing = false) }
+                },
             )
             activeRoom.localParticipant.setScreenShareEnabled(true, params)
             VoiceForegroundService.screenShareGuard.onCaptureStarted()
-            _state.update { it.copy(isScreenSharing = true) }
+            _state.update { it.copy(isScreenSharing = true, screenSharePreset = preset) }
             true
         } catch (err: Throwable) {
             VoiceForegroundService.screenShareGuard.reset()
             _state.update { it.copy(isScreenSharing = false) }
             throw err
+        }
+    }
+
+    override fun setPreferredScreenSharePreset(preset: ScreenSharePreset) {
+        preferredScreenSharePreset = preset
+        _state.update { it.copy(screenSharePreset = preset) }
+    }
+
+    override fun setVideoTrackSubscribed(trackSid: String, subscribed: Boolean) {
+        if (trackSid.isBlank()) return
+        if (subscribed) {
+            requestedVideoTrackSids.add(trackSid)
+        } else {
+            requestedVideoTrackSids.remove(trackSid)
+            videoStatsPrevBySid.remove(trackSid)
+        }
+        val activeRoom = room ?: return
+        activeRoom.remoteParticipants.values.forEach { participant ->
+            participant.videoTrackPublications.forEach { (pub, _) ->
+                if (pub is RemoteTrackPublication && pub.sid == trackSid) {
+                    runCatching { pub.setSubscribed(subscribed) }
+                }
+            }
+        }
+        applyRemoteAudioVolume(activeRoom, deafened = _state.value.isDeafened)
+        rebuildLiveVideoTracks(activeRoom)
+    }
+
+    override fun setStreamAudioVolume(trackSid: String, volume: Float) {
+        if (trackSid.isBlank()) return
+        val clamped = volume.coerceIn(StreamAudioOverride.MIN_VOLUME, StreamAudioOverride.MAX_VOLUME)
+        val existing = streamAudioOverrides[trackSid] ?: StreamAudioOverride()
+        streamAudioOverrides[trackSid] = existing.copy(volume = clamped)
+        room?.let { applyRemoteAudioVolume(it, deafened = _state.value.isDeafened) }
+    }
+
+    override fun setStreamAudioMuted(trackSid: String, muted: Boolean) {
+        if (trackSid.isBlank()) return
+        val existing = streamAudioOverrides[trackSid] ?: StreamAudioOverride()
+        streamAudioOverrides[trackSid] = existing.copy(isMuted = muted)
+        room?.let { applyRemoteAudioVolume(it, deafened = _state.value.isDeafened) }
+    }
+
+    override fun createVideoRendererView(context: Context): View? {
+        val activeRoom = room ?: return null
+        val renderer = TextureViewRenderer(context)
+        return runCatching {
+            activeRoom.initVideoRenderer(renderer)
+            initializedRenderers[renderer] = activeRoom
+            renderer
+        }.getOrElse {
+            runCatching { renderer.release() }
+            null
+        }
+    }
+
+    override fun bindVideoRenderer(trackSid: String, rendererView: View): (() -> Unit)? {
+        val activeRoom = room ?: return null
+        val renderer = rendererView as? TextureViewRenderer ?: return null
+        if (initializedRenderers[renderer] !== activeRoom) {
+            runCatching {
+                activeRoom.initVideoRenderer(renderer)
+                initializedRenderers[renderer] = activeRoom
+            }.onFailure { return null }
+        }
+        val videoTrack = findRemoteVideoTrack(activeRoom, trackSid) ?: return null
+        runCatching { videoTrack.addRenderer(renderer) }.onFailure { return null }
+        return {
+            runCatching { videoTrack.removeRenderer(renderer) }
         }
     }
 
@@ -497,10 +608,18 @@ class LiveKitVoiceTransport(
         qosJob = ensureScope().launch {
             while (isActive && room === targetRoom) {
                 val snapshot = collectQoSSnapshot(targetRoom)
-                if (snapshot != null && room === targetRoom) {
-                    val sanitized = ClientMcpBridge.sanitizeMediaQoS(snapshot)
-                    _state.update { it.copy(mediaQoS = sanitized) }
-                    mediaQoSSink?.invoke(sanitized)
+                val videoQoS = collectVideoQoSSnapshots(targetRoom)
+                if (room === targetRoom) {
+                    val sanitized = snapshot?.let { ClientMcpBridge.sanitizeMediaQoS(it) }
+                    _state.update { current ->
+                        current.copy(
+                            mediaQoS = sanitized ?: current.mediaQoS,
+                            videoQoSByTrackSid = videoQoS,
+                        )
+                    }
+                    if (sanitized != null) {
+                        mediaQoSSink?.invoke(sanitized)
+                    }
                 }
                 delay(QOS_POLL_INTERVAL_MS)
             }
@@ -720,6 +839,10 @@ class LiveKitVoiceTransport(
         lastBytesSent = null
         lastBytesReceived = null
         lastStatsTimestampMs = null
+        requestedVideoTrackSids.clear()
+        streamAudioOverrides.clear()
+        initializedRenderers.clear()
+        videoStatsPrevBySid.clear()
     }
 
     private fun detachAndDisconnectOldRoomAsync(
@@ -844,6 +967,9 @@ class LiveKitVoiceTransport(
                 activeChannelId = ""
                 activeRoomName = ""
                 VoiceForegroundService.screenShareGuard.reset()
+                requestedVideoTrackSids.clear()
+                streamAudioOverrides.clear()
+                videoStatsPrevBySid.clear()
                 mediaQoSSink?.invoke(null)
                 _state.update {
                     it.copy(
@@ -852,6 +978,8 @@ class LiveKitVoiceTransport(
                         isRecording = false,
                         e2eeEnabled = false,
                         mediaQoS = null,
+                        liveVideoTracks = emptyList(),
+                        videoQoSByTrackSid = emptyMap(),
                         participants = emptyList(),
                         switchStatus = ChannelSwitchStatus(generation = switchGeneration),
                     )
@@ -868,12 +996,44 @@ class LiveKitVoiceTransport(
                 }
             }
 
+            is RoomEvent.TrackPublished -> {
+                val publication = event.publication as? RemoteTrackPublication
+                if (publication != null) {
+                    if (publication.kind == Track.Kind.AUDIO) {
+                        // Auto-subscribe remote audio tracks so voice chat and WHIP/screen audio work.
+                        runCatching { publication.setSubscribed(true) }
+                    } else if (publication.kind == Track.Kind.VIDEO) {
+                        // Keep remote video unsubscribed unless explicitly requested by user Watch action.
+                        if (publication.sid in requestedVideoTrackSids) {
+                            runCatching { publication.setSubscribed(true) }
+                        }
+                    }
+                }
+                rebuildParticipants(sourceRoom)
+                rebuildLiveVideoTracks(sourceRoom)
+            }
+
             is RoomEvent.TrackSubscribed -> {
                 val track = event.track
                 if (track is RemoteAudioTrack) {
-                    track.setVolume(if (_state.value.isDeafened) 0.0 else 1.0)
+                    applyRemoteAudioVolume(sourceRoom, deafened = _state.value.isDeafened)
                 }
                 rebuildParticipants(sourceRoom)
+                rebuildLiveVideoTracks(sourceRoom)
+            }
+
+            is RoomEvent.TrackUnpublished -> {
+                requestedVideoTrackSids.remove(event.publication.sid)
+                streamAudioOverrides.remove(event.publication.sid)
+                videoStatsPrevBySid.remove(event.publication.sid)
+                rebuildParticipants(sourceRoom)
+                rebuildLiveVideoTracks(sourceRoom)
+            }
+
+            is RoomEvent.TrackUnsubscribed -> {
+                videoStatsPrevBySid.remove(event.publication.sid)
+                rebuildParticipants(sourceRoom)
+                rebuildLiveVideoTracks(sourceRoom)
             }
 
             is RoomEvent.ParticipantConnected,
@@ -882,24 +1042,179 @@ class LiveKitVoiceTransport(
             is RoomEvent.ParticipantNameChanged,
             is RoomEvent.TrackMuted,
             is RoomEvent.TrackUnmuted,
-            is RoomEvent.TrackPublished,
-            is RoomEvent.TrackUnpublished,
-            is RoomEvent.TrackUnsubscribed,
-            -> rebuildParticipants(sourceRoom)
+            -> {
+                rebuildParticipants(sourceRoom)
+                rebuildLiveVideoTracks(sourceRoom)
+            }
 
             else -> Unit
         }
     }
 
-    private fun applyRemoteAudioVolume(targetRoom: Room, deafened: Boolean) {
-        val volume = if (deafened) 0.0 else 1.0
+    private fun subscribeExistingRemoteAudioOnly(targetRoom: Room) {
         targetRoom.remoteParticipants.values.forEach { participant ->
-            participant.audioTrackPublications.forEach { (_, track) ->
+            participant.audioTrackPublications.forEach { (pub, _) ->
+                if (pub is RemoteTrackPublication) {
+                    runCatching { pub.setSubscribed(true) }
+                }
+            }
+            participant.videoTrackPublications.forEach { (pub, _) ->
+                if (pub is RemoteTrackPublication && pub.sid in requestedVideoTrackSids) {
+                    runCatching { pub.setSubscribed(true) }
+                }
+            }
+        }
+    }
+
+    private fun applyRemoteAudioVolume(targetRoom: Room, deafened: Boolean) {
+        targetRoom.remoteParticipants.values.forEach { participant ->
+            val videoSids = participant.videoTrackPublications.map { it.first.sid }.toSet()
+            participant.audioTrackPublications.forEach { (pub, track) ->
                 if (track is RemoteAudioTrack) {
+                    val isStreamAudio = pub.source == Track.Source.SCREEN_SHARE_AUDIO ||
+                        (pub.sid in streamAudioOverrides)
+                    val volume = when {
+                        deafened -> 0.0
+                        isStreamAudio -> {
+                            val override = streamAudioOverrides[pub.sid]
+                                ?: videoSids.firstNotNullOfOrNull { streamAudioOverrides[it] }
+                                ?: StreamAudioOverride()
+                            override.effectiveVolume.toDouble()
+                        }
+                        else -> 1.0
+                    }
                     track.setVolume(volume)
                 }
             }
         }
+    }
+
+    private fun findRemoteVideoTrack(targetRoom: Room, trackSid: String): RemoteVideoTrack? {
+        targetRoom.remoteParticipants.values.forEach { participant ->
+            participant.videoTrackPublications.forEach { (pub, track) ->
+                if (pub.sid == trackSid && track is RemoteVideoTrack) {
+                    return track
+                }
+            }
+        }
+        return null
+    }
+
+    private fun rebuildLiveVideoTracks(targetRoom: Room) {
+        if (room !== targetRoom) return
+        val tracks = mutableListOf<LiveVideoTrackInfo>()
+        targetRoom.remoteParticipants.values.forEach { participant ->
+            val identity = participant.identity?.value ?: return@forEach
+            val screenAudioPub = participant.audioTrackPublications.firstOrNull { (pub, _) ->
+                pub.source == Track.Source.SCREEN_SHARE_AUDIO
+            }?.first
+            participant.videoTrackPublications.forEach { (pub, track) ->
+                val remotePub = pub as? RemoteTrackPublication
+                val sourceName = when (pub.source) {
+                    Track.Source.SCREEN_SHARE -> "screen_share"
+                    Track.Source.CAMERA -> "camera"
+                    else -> if (identity.startsWith("whip-") || identity.contains("ingress")) "whip" else "screen_share"
+                }
+                val isSubscribed = remotePub?.isSubscribed == true && track is RemoteVideoTrack
+                val dims = pub.dimensions
+                tracks.add(
+                    LiveVideoTrackInfo(
+                        trackSid = pub.sid,
+                        participantIdentity = identity,
+                        source = sourceName,
+                        isSubscribed = isSubscribed,
+                        isMuted = pub.muted,
+                        width = dims?.width?.takeIf { it > 0 },
+                        height = dims?.height?.takeIf { it > 0 },
+                        hasAudio = screenAudioPub != null,
+                        audioTrackSid = screenAudioPub?.sid,
+                    ),
+                )
+            }
+        }
+        _state.update { it.copy(liveVideoTracks = tracks) }
+    }
+
+    private suspend fun collectVideoQoSSnapshots(targetRoom: Room): Map<String, VideoQoSSnapshot> {
+        val result = linkedMapOf<String, VideoQoSSnapshot>()
+        val nowMs = System.currentTimeMillis()
+        for (participant in targetRoom.remoteParticipants.values) {
+            for ((pub, track) in participant.videoTrackPublications) {
+                val remoteVideo = track as? RemoteVideoTrack ?: continue
+                val report = runCatching { remoteVideo.getRTCStats() }.getOrNull() ?: continue
+                var width = pub.dimensions?.width?.takeIf { it > 0 }
+                var height = pub.dimensions?.height?.takeIf { it > 0 }
+                var fps: Int? = null
+                var jitterMs: Double? = null
+                var rttMs: Double? = null
+                var lostSum = 0.0
+                var totalSum = 0.0
+                var bytesRecv: Long? = null
+                var codec: String? = null
+                var layer: String? = null
+
+                for (stats in report.statsMap.values) {
+                    val members = stats.members
+                    when (stats.type) {
+                        "inbound-rtp" -> {
+                            (members["frameWidth"] as? Number)?.toInt()?.takeIf { it > 0 }?.let { width = it }
+                            (members["frameHeight"] as? Number)?.toInt()?.takeIf { it > 0 }?.let { height = it }
+                            (members["framesPerSecond"] as? Number)?.toDouble()?.let { fps = it.toInt() }
+                            (members["jitter"] as? Number)?.toDouble()?.takeIf { it >= 0.0 }?.let { jitterMs = it * 1000.0 }
+                            val lost = (members["packetsLost"] as? Number)?.toDouble() ?: 0.0
+                            val recv = (members["packetsReceived"] as? Number)?.toDouble() ?: 0.0
+                            lostSum += lost.coerceAtLeast(0.0)
+                            totalSum += (recv + lost).coerceAtLeast(0.0)
+                            (members["bytesReceived"] as? Number)?.toLong()?.let { bytesRecv = it }
+                            (members["rid"] as? String)?.takeIf { it.isNotBlank() }?.let { layer = it }
+                        }
+
+                        "candidate-pair" -> {
+                            val selected = (members["selected"] as? Boolean) == true ||
+                                members["state"] == "succeeded"
+                            if (selected) {
+                                // Strictly omit candidate IPs, ports, and TURN URLs.
+                                (members["currentRoundTripTime"] as? Number)?.toDouble()
+                                    ?.takeIf { it >= 0.0 }
+                                    ?.let { rttMs = it * 1000.0 }
+                            }
+                        }
+
+                        "codec" -> {
+                            val mime = members["mimeType"] as? String
+                            if (!mime.isNullOrBlank() && mime.startsWith("video/", ignoreCase = true)) {
+                                codec = mime.substringAfter('/').uppercase(Locale.US)
+                            }
+                        }
+                    }
+                }
+
+                var bitrateKbps: Double? = null
+                val currentBytesRecv = bytesRecv
+                if (currentBytesRecv != null) {
+                    val prev = videoStatsPrevBySid[pub.sid]
+                    if (prev != null && nowMs > prev.first && currentBytesRecv >= prev.second) {
+                        val deltaSec = (nowMs - prev.first) / 1000.0
+                        bitrateKbps = ((currentBytesRecv - prev.second) * 8.0) / 1000.0 / deltaSec
+                    }
+                    videoStatsPrevBySid[pub.sid] = nowMs to currentBytesRecv
+                }
+
+                val lossRatio = if (totalSum > 0.0) (lostSum / totalSum).coerceIn(0.0, 1.0) else null
+                result[pub.sid] = VideoQoSSnapshot(
+                    width = width,
+                    height = height,
+                    fps = fps,
+                    bitrateKbps = bitrateKbps,
+                    packetLossRatio = lossRatio,
+                    jitterMs = jitterMs,
+                    rttMs = rttMs,
+                    codec = codec,
+                    layer = layer,
+                )
+            }
+        }
+        return result
     }
 
     private fun rebuildParticipants(targetRoom: Room) {

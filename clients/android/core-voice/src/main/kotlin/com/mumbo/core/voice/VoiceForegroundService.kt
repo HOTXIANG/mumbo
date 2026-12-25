@@ -92,6 +92,7 @@ class VoiceForegroundService : Service() {
                     Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
                         (serviceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) != 0
                 screenShareGuard.onForegroundServiceStarted(hasMediaProjectionType)
+                mediaProjectionStartedListener?.invoke()
                 return START_NOT_STICKY
             }
 
@@ -211,6 +212,9 @@ class VoiceForegroundService : Service() {
 
         @Volatile
         var actionListener: VoiceNotificationActionListener? = null
+
+        @Volatile
+        var mediaProjectionStartedListener: (() -> Unit)? = null
 
         fun startOrUpdate(
             context: Context,

@@ -1,5 +1,6 @@
 package com.mumbo.feature.channels
 
+import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -11,6 +12,9 @@ import com.mumbo.core.network.Channel
 import com.mumbo.core.network.CreateChannelRequest
 import com.mumbo.core.network.CreateMessageRequest
 import com.mumbo.core.network.CreateTokenRequest
+import com.mumbo.core.network.CreateWhipIngressRequest
+import com.mumbo.core.network.LiveStream
+import com.mumbo.core.network.LiveStreamPreset
 import com.mumbo.core.network.MumboApiClient
 import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.MumboControlPlaneClient
@@ -20,7 +24,10 @@ import com.mumbo.core.network.isValidAttachmentId
 import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.ChannelSwitchStatus
 import com.mumbo.core.voice.E2EEConfig
+import com.mumbo.core.voice.ScreenSharePreset
+import com.mumbo.core.voice.StreamAudioOverride
 import com.mumbo.core.voice.VoiceConnectionState
+import com.mumbo.core.voice.VoiceForegroundService
 import com.mumbo.core.voice.VoiceTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -74,6 +81,7 @@ class ChannelSessionViewModel(
     private var pollingJob: Job? = null
     private var channelSwitchGen: Long = 0L
     private var channelSwitchJob: Job? = null
+    private var whipRequestGen: Long = 0L
     private var lastEventId: String? = null
     private var muteBeforePtt: Boolean = false
 
@@ -81,6 +89,7 @@ class ChannelSessionViewModel(
         viewModelScope.launch {
             voiceTransport.state.collect { snapshot ->
                 var disconnectedFromActive = false
+                var previousSubscribed = emptySet<String>()
                 _uiState.update { current ->
                     val suppressDisconnect = current.switchStatus.isActive || current.switchStatus.isFailed
                     disconnectedFromActive = !suppressDisconnect && when (snapshot.connectionState) {
@@ -89,6 +98,10 @@ class ChannelSessionViewModel(
                         -> current.connectionState is VoiceConnectionState.Connected
 
                         else -> false
+                    }
+                    if (disconnectedFromActive) {
+                        previousSubscribed = current.subscribedStreamIds
+                        current.ephemeralWhipSession?.wipe()
                     }
                     val nextActiveChannelId = if (disconnectedFromActive) {
                         null
@@ -106,15 +119,28 @@ class ChannelSessionViewModel(
                         availableAudioDevices = snapshot.availableAudioDevices,
                         selectedAudioDeviceId = snapshot.selectedAudioDeviceId,
                         voiceParticipants = snapshot.participants,
+                        liveVideoTracks = snapshot.liveVideoTracks,
+                        videoQoSByTrackSid = snapshot.videoQoSByTrackSid,
+                        screenSharePreset = snapshot.screenSharePreset,
                         activeChannelId = nextActiveChannelId,
                         pendingAttachments = if (disconnectedFromActive) {
                             emptyList()
                         } else {
                             current.pendingAttachments
                         },
+                        watchedStreamId = if (disconnectedFromActive) null else current.watchedStreamId,
+                        subscribedStreamIds = if (disconnectedFromActive) emptySet() else current.subscribedStreamIds,
+                        streamAudioOverrides = if (disconnectedFromActive) emptyMap() else current.streamAudioOverrides,
+                        showGoLiveSheet = if (disconnectedFromActive) false else current.showGoLiveSheet,
+                        isCreatingWhip = if (disconnectedFromActive) false else current.isCreatingWhip,
+                        isStoppingWhip = if (disconnectedFromActive) false else current.isStoppingWhip,
+                        goLiveError = if (disconnectedFromActive) null else current.goLiveError,
+                        ephemeralWhipSession = if (disconnectedFromActive) null else current.ephemeralWhipSession,
                     )
                 }
                 if (disconnectedFromActive) {
+                    whipRequestGen += 1L
+                    unsubscribeStreams(previousSubscribed)
                     cancelAllAttachmentUploads()
                     clearSensitiveAttachmentState()
                 }
@@ -157,6 +183,7 @@ class ChannelSessionViewModel(
             _uiState.value.connectionState is VoiceConnectionState.Connected ||
             _uiState.value.switchStatus.isActive
         cancelActiveSwitch(resetStatus = true)
+        clearLiveStageState(clearCatalog = true)
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         viewModelScope.launch {
@@ -242,6 +269,7 @@ class ChannelSessionViewModel(
         cancelActiveSwitch(resetStatus = true)
         stopEventSync()
         releasePtt()
+        clearLiveStageState(clearCatalog = true)
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         viewModelScope.launch {
@@ -269,6 +297,10 @@ class ChannelSessionViewModel(
                     switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     availableAudioDevices = emptyList(),
                     selectedAudioDeviceId = null,
+                    liveStreamsByChannel = emptyMap(),
+                    liveConfigByChannel = emptyMap(),
+                    liveVideoTracks = emptyList(),
+                    videoQoSByTrackSid = emptyMap(),
                 )
             }
         }
@@ -392,7 +424,8 @@ class ChannelSessionViewModel(
                     )
                 }
 
-                // Clear prior room's uploads & attachment cache as the new room commits.
+                // Clear prior room's uploads, attachment cache, watched video, and any ephemeral WHIP secret as the new room commits.
+                clearLiveStageState(clearCatalog = false)
                 cancelAllAttachmentUploads()
                 clearSensitiveAttachmentState()
                 activeJoinToken = joinToken.token
@@ -426,6 +459,7 @@ class ChannelSessionViewModel(
                     if (gen != channelSwitchGen) return@update current
                     current.copy(switchStatus = ChannelSwitchStatus(generation = gen))
                 }
+                refreshChannelLive(channel.id)
                 showFeedback(FeedbackType.Success, "Joined ${channel.name}.")
             } catch (cancel: CancellationException) {
                 if (gen != channelSwitchGen) {
@@ -466,9 +500,13 @@ class ChannelSessionViewModel(
         val prevChannel = _uiState.value.activeChannel
         cancelActiveSwitch(resetStatus = true)
         releasePtt()
+        clearLiveStageState(clearCatalog = false)
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         viewModelScope.launch {
+            if (_uiState.value.isScreenSharing) {
+                runCatching { voiceTransport.stopScreenShare() }
+            }
             voiceTransport.disconnect()
             _uiState.update { current ->
                 val nextMsgs = if (prevChannel != null) {
@@ -901,14 +939,379 @@ class ChannelSessionViewModel(
     fun stopScreenShare() {
         viewModelScope.launch {
             runCatching { voiceTransport.stopScreenShare() }
+                .onSuccess {
+                    _uiState.value.activeChannelId?.let { refreshChannelLive(it) }
+                }
                 .onFailure { err ->
                     showFeedback(FeedbackType.Error, err.message ?: "Failed to stop screen share")
                 }
         }
     }
 
+    /**
+     * Step 3 of Android 14+ MediaProjection flow: invokes [VoiceTransport.startScreenShare]
+     * strictly after [VoiceForegroundService.screenShareGuard] recorded authorization and FGS startup.
+     */
+    fun startScreenShareWithGrant(permissionResultData: Intent) {
+        val preset = _uiState.value.screenSharePreset
+        viewModelScope.launch {
+            runCatching {
+                voiceTransport.startScreenShare(
+                    permissionResultData = permissionResultData,
+                    preset = preset,
+                )
+            }.onSuccess { started ->
+                if (!started) {
+                    VoiceForegroundService.screenShareGuard.reset()
+                    showFeedback(FeedbackType.Error, "Join a voice channel before sharing your screen.")
+                } else {
+                    _uiState.value.activeChannelId?.let { refreshChannelLive(it) }
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                VoiceForegroundService.screenShareGuard.reset()
+                showFeedback(
+                    FeedbackType.Error,
+                    redactToken(err.message ?: "Unable to start screen share."),
+                )
+            }
+        }
+    }
+
+    fun setScreenSharePreset(preset: ScreenSharePreset) {
+        voiceTransport.setPreferredScreenSharePreset(preset)
+        _uiState.update { it.copy(screenSharePreset = preset) }
+    }
+
     fun onScreenShareError(message: String) {
+        VoiceForegroundService.screenShareGuard.reset()
         showFeedback(FeedbackType.Error, message)
+    }
+
+    // --- LiveStage & WHIP actions ---
+
+    fun refreshChannelLive(channelId: String? = _uiState.value.activeChannelId ?: _uiState.value.selectedChannelId) {
+        val targetId = channelId?.takeIf { it.isNotBlank() } ?: return
+        val client = apiClient ?: return
+        val token = activeJoinToken
+        viewModelScope.launch {
+            runCatching {
+                client.listChannelLiveStreams(channelId = targetId, bearerToken = token)
+            }.onSuccess { response ->
+                val activeStreams = response.streams.filter { it.isActive }
+                val config = ChannelLiveConfig(
+                    channelId = response.channelId,
+                    roomName = response.roomName,
+                    e2eeEnabled = response.e2eeEnabled,
+                    whipAvailable = response.whipAvailable,
+                    maxConcurrentStreams = response.maxConcurrentStreams,
+                    activeCount = response.activeCount,
+                )
+                var removedSids = emptySet<String>()
+                var autoWatchTargets = emptyList<LiveStream>()
+                var resubscribeSids = emptyList<String>()
+                _uiState.update { current ->
+                    val previousTrackSids = current.liveStreamsByChannel[targetId].orEmpty()
+                        .associate { it.streamId to it.trackSid }
+                    val validIds = activeStreams.map { it.streamId }.toSet()
+                    val staleSubscribed = current.subscribedStreamIds.filterNot { it in validIds }.toSet()
+                    removedSids = staleSubscribed
+                    val remainingSubscribed = current.subscribedStreamIds - staleSubscribed
+                    resubscribeSids = activeStreams.mapNotNull { stream ->
+                        val newSid = stream.trackSid?.takeIf { it.isNotBlank() }
+                        val oldSid = previousTrackSids[stream.streamId]?.takeIf { it.isNotBlank() }
+                        if (stream.streamId in remainingSubscribed && newSid != null && newSid != oldSid) {
+                            newSid
+                        } else {
+                            null
+                        }
+                    }
+                    val nextWatched = current.watchedStreamId?.takeIf { it in validIds }
+                        ?: remainingSubscribed.firstOrNull()
+                    if (current.autoWatchLive && current.activeChannelId == targetId && remainingSubscribed.isEmpty()) {
+                        autoWatchTargets = activeStreams.take(config.safeMaxConcurrentStreams)
+                    }
+                    current.copy(
+                        liveStreamsByChannel = current.liveStreamsByChannel + (targetId to activeStreams),
+                        liveConfigByChannel = current.liveConfigByChannel + (targetId to config),
+                        watchedStreamId = nextWatched,
+                        subscribedStreamIds = remainingSubscribed,
+                    )
+                }
+                unsubscribeStreams(removedSids)
+                resubscribeSids.forEach { voiceTransport.setVideoTrackSubscribed(it, true) }
+                autoWatchTargets.forEach { watchStream(it.streamId) }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                if (err is UnsupportedOperationException) return@onFailure
+                if (err is MumboApiException.HttpError && (err.statusCode == 404 || err.statusCode == 405)) {
+                    return@onFailure
+                }
+            }
+        }
+    }
+
+    fun watchStream(streamId: String) {
+        val state = _uiState.value
+        val stream = state.currentChannelLiveStreams.firstOrNull { it.streamId == streamId } ?: return
+        val maxConcurrent = state.maxConcurrentLiveStreams
+        val nextSubscribed = state.subscribedStreamIds.toMutableSet()
+        var evictedStreamId: String? = null
+        if (streamId !in nextSubscribed && nextSubscribed.size >= maxConcurrent) {
+            evictedStreamId = nextSubscribed.firstOrNull { it != state.watchedStreamId }
+                ?: nextSubscribed.firstOrNull()
+            evictedStreamId?.let { nextSubscribed.remove(it) }
+        }
+        nextSubscribed.add(streamId)
+
+        _uiState.update {
+            it.copy(
+                watchedStreamId = streamId,
+                subscribedStreamIds = nextSubscribed,
+            )
+        }
+        evictedStreamId?.let { evictedId ->
+            resolveTrackSid(evictedId)?.let { voiceTransport.setVideoTrackSubscribed(it, false) }
+        }
+        resolveTrackSid(stream)?.let { voiceTransport.setVideoTrackSubscribed(it, true) }
+    }
+
+    fun stopWatchingStream(streamId: String? = _uiState.value.watchedStreamId) {
+        val targetId = streamId ?: return
+        val trackSid = resolveTrackSid(targetId)
+        _uiState.update { current ->
+            val nextSubscribed = current.subscribedStreamIds - targetId
+            val nextWatched = if (current.watchedStreamId == targetId) {
+                nextSubscribed.firstOrNull()
+            } else {
+                current.watchedStreamId
+            }
+            current.copy(
+                watchedStreamId = nextWatched,
+                subscribedStreamIds = nextSubscribed,
+            )
+        }
+        trackSid?.let { voiceTransport.setVideoTrackSubscribed(it, false) }
+    }
+
+    fun setStreamAudio(streamId: String, volume: Float, muted: Boolean) {
+        val clamped = volume.coerceIn(StreamAudioOverride.MIN_VOLUME, StreamAudioOverride.MAX_VOLUME)
+        _uiState.update { current ->
+            current.copy(
+                streamAudioOverrides = current.streamAudioOverrides + (
+                    streamId to StreamAudioOverride(volume = clamped, isMuted = muted)
+                    ),
+            )
+        }
+        resolveTrackSid(streamId)?.let { sid ->
+            voiceTransport.setStreamAudioVolume(sid, clamped)
+            voiceTransport.setStreamAudioMuted(sid, muted)
+        }
+    }
+
+    fun setStreamAudioVolume(streamId: String, volume: Float) {
+        val currentMuted = _uiState.value.streamAudioOverride(streamId).isMuted
+        setStreamAudio(streamId = streamId, volume = volume, muted = currentMuted)
+    }
+
+    fun setStreamAudioMuted(streamId: String, muted: Boolean) {
+        val currentVolume = _uiState.value.streamAudioOverride(streamId).volume
+        setStreamAudio(streamId = streamId, volume = currentVolume, muted = muted)
+    }
+
+    fun setAutoWatchLive(enabled: Boolean) {
+        _uiState.update { it.copy(autoWatchLive = enabled) }
+        if (enabled) {
+            val state = _uiState.value
+            val maxConcurrent = state.maxConcurrentLiveStreams
+            state.currentChannelLiveStreams
+                .take(maxConcurrent)
+                .forEach { watchStream(it.streamId) }
+        }
+    }
+
+    fun openGoLiveSheet(initialTab: GoLiveTab = GoLiveTab.SCREEN_SHARE) {
+        _uiState.update {
+            it.copy(
+                showGoLiveSheet = true,
+                goLiveTab = initialTab,
+                goLiveError = null,
+            )
+        }
+        _uiState.value.activeChannelId?.let { refreshChannelLive(it) }
+    }
+
+    fun setGoLiveTab(tab: GoLiveTab) {
+        _uiState.update { it.copy(goLiveTab = tab, goLiveError = null) }
+    }
+
+    fun closeGoLiveSheet() {
+        whipRequestGen += 1L
+        wipeEphemeralWhipSession()
+        _uiState.update {
+            it.copy(
+                showGoLiveSheet = false,
+                isCreatingWhip = false,
+                isStoppingWhip = false,
+                goLiveError = null,
+            )
+        }
+    }
+
+    fun markWhipStreamKeyCopied() {
+        _uiState.update { current ->
+            val session = current.ephemeralWhipSession ?: return@update current
+            current.copy(ephemeralWhipSession = session.copyWithCopiedFlag())
+        }
+    }
+
+    fun createWhipIngress(
+        title: String? = null,
+        preset: LiveStreamPreset = LiveStreamPreset.BYPASS,
+        password: String? = null,
+    ) {
+        val state = _uiState.value
+        val channelId = state.activeChannelId ?: run {
+            _uiState.update { it.copy(goLiveError = "Join a voice channel before creating a WHIP endpoint.") }
+            return
+        }
+        if (state.isCurrentChannelE2EE) {
+            _uiState.update {
+                it.copy(
+                    goLiveError = "WHIP ingest is unavailable in end-to-end encrypted channels. Use Screen Share instead.",
+                )
+            }
+            return
+        }
+        val client = apiClient ?: run {
+            _uiState.update { it.copy(goLiveError = "Connect to a server first.") }
+            return
+        }
+        val token = activeJoinToken?.takeIf { it.isNotBlank() } ?: run {
+            _uiState.update { it.copy(goLiveError = "Voice session authorization expired. Rejoin the channel.") }
+            return
+        }
+        val trimmedTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+        if (trimmedTitle != null && trimmedTitle.codePointCount(0, trimmedTitle.length) > CreateWhipIngressRequest.MAX_TITLE_CODE_POINTS) {
+            _uiState.update {
+                it.copy(goLiveError = "Stream title must be at most ${CreateWhipIngressRequest.MAX_TITLE_CODE_POINTS} characters.")
+            }
+            return
+        }
+
+        whipRequestGen += 1L
+        val reqGen = whipRequestGen
+        wipeEphemeralWhipSession()
+        _uiState.update {
+            it.copy(
+                isCreatingWhip = true,
+                goLiveError = null,
+            )
+        }
+
+        viewModelScope.launch {
+            val cleanPassword = password?.takeIf { it.isNotEmpty() }
+            try {
+                val response = client.createWhipIngress(
+                    channelId = channelId,
+                    bearerToken = token,
+                    request = CreateWhipIngressRequest(
+                        title = trimmedTitle,
+                        preset = preset,
+                        password = cleanPassword,
+                    ),
+                )
+                val session = EphemeralWhipSession.fromResponse(response)
+                // If sheet closed, channel changed, or ViewModel cleared mid-flight, zeroize immediately.
+                if (reqGen != whipRequestGen ||
+                    _uiState.value.activeChannelId != channelId ||
+                    !_uiState.value.showGoLiveSheet
+                ) {
+                    session.wipe()
+                    return@launch
+                }
+                _uiState.update {
+                    it.copy(
+                        isCreatingWhip = false,
+                        goLiveError = null,
+                        ephemeralWhipSession = session,
+                    )
+                }
+                refreshChannelLive(channelId)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                if (reqGen != whipRequestGen) return@launch
+                val message = mapLiveStreamError(err, explicitSecrets = listOfNotNull(token, cleanPassword))
+                _uiState.update {
+                    it.copy(
+                        isCreatingWhip = false,
+                        goLiveError = message,
+                    )
+                }
+            }
+        }
+    }
+
+    fun resetWhipIngress(
+        title: String? = null,
+        preset: LiveStreamPreset = LiveStreamPreset.BYPASS,
+        password: String? = null,
+    ) {
+        val existing = _uiState.value.ephemeralWhipSession
+        val existingIngressId = existing?.ingressId
+        val existingChannelId = existing?.channelId ?: _uiState.value.activeChannelId
+        val client = apiClient
+        val token = activeJoinToken
+        wipeEphemeralWhipSession()
+        if (existingIngressId != null && existingChannelId != null && client != null && !token.isNullOrBlank()) {
+            whipRequestGen += 1L
+            val reqGen = whipRequestGen
+            _uiState.update { it.copy(isCreatingWhip = true, goLiveError = null) }
+            viewModelScope.launch {
+                runCatching {
+                    client.deleteWhipIngress(
+                        channelId = existingChannelId,
+                        bearerToken = token,
+                        ingressId = existingIngressId,
+                    )
+                }
+                if (reqGen != whipRequestGen) return@launch
+                createWhipIngress(title = title, preset = preset, password = password)
+            }
+        } else {
+            createWhipIngress(title = title, preset = preset, password = password)
+        }
+    }
+
+    fun stopWhipIngress() {
+        val existing = _uiState.value.ephemeralWhipSession ?: return
+        val ingressId = existing.ingressId
+        val channelId = existing.channelId
+        val client = apiClient
+        val token = activeJoinToken
+        whipRequestGen += 1L
+        wipeEphemeralWhipSession()
+        if (client == null || token.isNullOrBlank()) {
+            return
+        }
+        _uiState.update { it.copy(isStoppingWhip = true, goLiveError = null) }
+        viewModelScope.launch {
+            runCatching {
+                client.deleteWhipIngress(
+                    channelId = channelId,
+                    bearerToken = token,
+                    ingressId = ingressId,
+                )
+            }.onSuccess {
+                _uiState.update { it.copy(isStoppingWhip = false) }
+                refreshChannelLive(channelId)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val message = mapLiveStreamError(err, explicitSecrets = listOfNotNull(token))
+                _uiState.update { it.copy(isStoppingWhip = false, goLiveError = message) }
+            }
+        }
     }
 
     fun configureE2EE(config: E2EEConfig?) {
@@ -923,6 +1326,7 @@ class ChannelSessionViewModel(
     override fun onCleared() {
         cancelActiveSwitch(resetStatus = false)
         stopEventSync()
+        clearLiveStageState(clearCatalog = true)
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         super.onCleared()
@@ -1032,6 +1436,101 @@ class ChannelSessionViewModel(
         attachmentCache.clear()
     }
 
+    private fun wipeEphemeralWhipSession() {
+        _uiState.value.ephemeralWhipSession?.wipe()
+        _uiState.update { it.copy(ephemeralWhipSession = null) }
+    }
+
+    private fun clearLiveStageState(clearCatalog: Boolean) {
+        whipRequestGen += 1L
+        val subscribedSnapshot = _uiState.value.subscribedStreamIds
+        _uiState.value.ephemeralWhipSession?.wipe()
+        unsubscribeStreams(subscribedSnapshot)
+        _uiState.update { current ->
+            current.copy(
+                watchedStreamId = null,
+                subscribedStreamIds = emptySet(),
+                streamAudioOverrides = emptyMap(),
+                showGoLiveSheet = false,
+                isCreatingWhip = false,
+                isStoppingWhip = false,
+                goLiveError = null,
+                ephemeralWhipSession = null,
+                liveStreamsByChannel = if (clearCatalog) emptyMap() else current.liveStreamsByChannel,
+                liveConfigByChannel = if (clearCatalog) emptyMap() else current.liveConfigByChannel,
+            )
+        }
+    }
+
+    private fun unsubscribeStreams(streamIds: Set<String>) {
+        if (streamIds.isEmpty()) return
+        for (streamId in streamIds) {
+            resolveTrackSid(streamId)?.let { sid ->
+                voiceTransport.setVideoTrackSubscribed(sid, false)
+            }
+        }
+    }
+
+    private fun resolveTrackSid(streamId: String): String? {
+        val state = _uiState.value
+        val stream = state.liveStreamsByChannel.values
+            .asSequence()
+            .flatten()
+            .firstOrNull { it.streamId == streamId }
+            ?: return null
+        return resolveTrackSid(stream)
+    }
+
+    private fun resolveTrackSid(stream: LiveStream): String? {
+        val explicit = stream.trackSid?.takeIf { it.isNotBlank() }
+        if (explicit != null) return explicit
+        return _uiState.value.liveVideoTracks
+            .firstOrNull { it.participantIdentity == stream.participantIdentity }
+            ?.trackSid
+    }
+
+    private fun mapLiveStreamError(
+        error: Throwable,
+        explicitSecrets: List<String> = emptyList(),
+    ): String {
+        if (error is MumboApiException.HttpError) {
+            return when (error.statusCode to error.code) {
+                400 to "invalid_channel_id" -> "Invalid channel identifier."
+                400 to "invalid_ingress_id" -> "Invalid WHIP ingress identifier."
+                400 to "invalid_live_preset" -> "Unsupported WHIP quality preset. Choose Bypass, 720p30, or 1080p60."
+                400 to "invalid_request" -> "Invalid live stream request. Verify your stream title (max 128 characters) and preset."
+                401 to "unauthorized" -> "Voice session authorization expired. Rejoin the channel and try again."
+                403 to "screen_share_forbidden" -> "You do not have permission to broadcast in this channel."
+                403 to "channel_password_required" -> "Enter the channel password to create a WHIP stream key."
+                403 to "invalid_channel_password" -> "Incorrect channel password. Please try again."
+                403 to "forbidden" -> "You are not permitted to manage this WHIP stream."
+                404 to "channel_not_found" -> "This channel is no longer available."
+                404 to "ingress_not_found" -> "The WHIP stream session was already removed."
+                409 to "e2ee_ingress_forbidden" -> "WHIP ingest is unavailable in end-to-end encrypted channels. Use Screen Share instead."
+                409 to "live_stream_limit_reached" -> "This channel has reached its maximum number of concurrent live streams."
+                502 to "ingress_error" -> "The streaming ingress service reported an error. Please try again."
+                503 to "ingress_unavailable" -> "WHIP streaming is currently unavailable on this server."
+                else -> redactSecrets(error.detailMessage.ifBlank { "Live stream operation failed (HTTP ${error.statusCode})." }, explicitSecrets)
+            }
+        }
+        return redactSecrets(error.message ?: "Live stream operation failed.", explicitSecrets)
+    }
+
+    private fun redactSecrets(raw: String, explicitSecrets: List<String>): String {
+        var cleaned = raw
+        val currentToken = activeJoinToken?.trim()
+        if (!currentToken.isNullOrEmpty()) {
+            cleaned = cleaned.replace(currentToken, "<redacted>")
+        }
+        for (secret in explicitSecrets) {
+            val trimmed = secret.trim()
+            if (trimmed.isNotEmpty()) {
+                cleaned = cleaned.replace(trimmed, "<redacted>")
+            }
+        }
+        return ChannelSwitchStatus.sanitizeErrorMessage(cleaned)
+    }
+
     private fun redactToken(raw: String, explicitToken: String? = null): String {
         var cleaned = raw
         val currentToken = activeJoinToken?.trim()
@@ -1115,6 +1614,75 @@ class ChannelSessionViewModel(
                         current.presenceParticipants.filterNot { it.channelId == targetChannelId } + nextParticipants
                     }
                     current.copy(presenceParticipants = merged)
+                }
+            }
+
+            PublicEvent.TYPE_LIVE_STREAM_STARTED,
+            PublicEvent.TYPE_LIVE_STREAM_UPDATED,
+            -> {
+                val stream = event.liveStream ?: return
+                val channelId = event.channelId ?: stream.channelId
+                var shouldAutoWatch = false
+                _uiState.update { current ->
+                    val existing = current.liveStreamsByChannel[channelId].orEmpty()
+                    val updated = if (existing.any { it.streamId == stream.streamId }) {
+                        existing.map { if (it.streamId == stream.streamId) stream else it }
+                    } else {
+                        existing + stream
+                    }.filter { it.isActive }
+                    val existingConfig = current.liveConfigByChannel[channelId]
+                    val nextConfigs = if (existingConfig != null) {
+                        current.liveConfigByChannel + (channelId to existingConfig.copy(activeCount = updated.size))
+                    } else {
+                        current.liveConfigByChannel
+                    }
+                    val maxConcurrent = existingConfig?.safeMaxConcurrentStreams ?: current.maxConcurrentLiveStreams
+                    shouldAutoWatch = current.autoWatchLive &&
+                        current.activeChannelId == channelId &&
+                        stream.isActive &&
+                        stream.streamId !in current.subscribedStreamIds &&
+                        current.subscribedStreamIds.size < maxConcurrent
+                    current.copy(
+                        liveStreamsByChannel = current.liveStreamsByChannel + (channelId to updated),
+                        liveConfigByChannel = nextConfigs,
+                    )
+                }
+                if (shouldAutoWatch) {
+                    watchStream(stream.streamId)
+                }
+            }
+
+            PublicEvent.TYPE_LIVE_STREAM_ENDED -> {
+                val stream = event.liveStream ?: return
+                val channelId = event.channelId ?: stream.channelId
+                val trackSid = resolveTrackSid(stream)
+                var wasSubscribed = false
+                _uiState.update { current ->
+                    val updated = current.liveStreamsByChannel[channelId].orEmpty()
+                        .filterNot { it.streamId == stream.streamId }
+                    val existingConfig = current.liveConfigByChannel[channelId]
+                    val nextConfigs = if (existingConfig != null) {
+                        current.liveConfigByChannel + (channelId to existingConfig.copy(activeCount = updated.size))
+                    } else {
+                        current.liveConfigByChannel
+                    }
+                    wasSubscribed = stream.streamId in current.subscribedStreamIds
+                    val nextSubscribed = current.subscribedStreamIds - stream.streamId
+                    val nextWatched = if (current.watchedStreamId == stream.streamId) {
+                        nextSubscribed.firstOrNull()
+                    } else {
+                        current.watchedStreamId
+                    }
+                    current.copy(
+                        liveStreamsByChannel = current.liveStreamsByChannel + (channelId to updated),
+                        liveConfigByChannel = nextConfigs,
+                        watchedStreamId = nextWatched,
+                        subscribedStreamIds = nextSubscribed,
+                        streamAudioOverrides = current.streamAudioOverrides - stream.streamId,
+                    )
+                }
+                if (wasSubscribed) {
+                    trackSid?.let { voiceTransport.setVideoTrackSubscribed(it, false) }
                 }
             }
         }
