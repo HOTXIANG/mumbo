@@ -456,9 +456,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
     }
 
-    public static func makeConnectOptions(from options: VoiceConnectionOptions) -> ConnectOptions {
+    public static func makeConnectOptions(
+        from options: VoiceConnectionOptions,
+        autoSubscribe: Bool = false
+    ) -> ConnectOptions {
         ConnectOptions(
-            autoSubscribe: false,
+            autoSubscribe: autoSubscribe,
             reconnectAttempts: options.autoReconnect ? 10 : 0,
             iceTransportPolicy: options.forceRelay ? .relay : .all
         )
@@ -2270,7 +2273,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             return 0.0
         }
         let audioSID = publication.sid.stringValue
-        let associatedVideoSID = participant.trackPublications.values.first { $0.kind == .video }?.sid.stringValue
+        let associatedVideoSID: String? = {
+            if publication.source == .screenShareAudio,
+               let screenPub = participant.trackPublications.values.first(where: { $0.kind == .video && $0.source == .screenShareVideo }) {
+                return screenPub.sid.stringValue
+            }
+            return participant.trackPublications.values.first { $0.kind == .video }?.sid.stringValue
+        }()
         let isMuted = remoteStreamAudioMutedIDs.contains(audioSID)
             || (associatedVideoSID.map { remoteStreamAudioMutedIDs.contains($0) } ?? false)
         if isMuted {
@@ -3129,16 +3138,17 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         loopbackLevelSmoother.reset()
 
         do {
-            // Connect subscriber (receive-only) and publisher (publish-only) into the isolated loopback room.
-            let loopbackConnectOptions = Self.makeConnectOptions(from: connectionOptions)
-            try await subRoom.connect(url: session.url, token: session.subscriberToken, connectOptions: loopbackConnectOptions)
+            // Connect subscriber (receive-only; must auto-subscribe audio) and publisher (publish-only).
+            let subConnectOptions = Self.makeConnectOptions(from: connectionOptions, autoSubscribe: true)
+            let pubConnectOptions = Self.makeConnectOptions(from: connectionOptions, autoSubscribe: false)
+            try await subRoom.connect(url: session.url, token: session.subscriberToken, connectOptions: subConnectOptions)
             guard expectedGen == loopbackGeneration else {
                 await cleanupLoopbackRooms(pubRoom: pubRoom, pubProxy: pubProxy, subRoom: subRoom, subProxy: subProxy)
                 return
             }
             applyServerLoopbackPlayoutGain(in: subRoom)
 
-            try await pubRoom.connect(url: session.url, token: session.publisherToken, connectOptions: loopbackConnectOptions)
+            try await pubRoom.connect(url: session.url, token: session.publisherToken, connectOptions: pubConnectOptions)
             guard expectedGen == loopbackGeneration else {
                 await cleanupLoopbackRooms(pubRoom: pubRoom, pubProxy: pubProxy, subRoom: subRoom, subProxy: subProxy)
                 return
