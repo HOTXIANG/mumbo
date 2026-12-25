@@ -373,6 +373,36 @@ private final class MacQuickLookPreviewItem: NSObject, QLPreviewItem {
     }
 }
 
+@MainActor
+protocol MacQuickLookPanelPointerTarget: AnyObject {
+    var qlDataSourceObject: AnyObject? { get set }
+    var qlDelegateObject: AnyObject? { get set }
+    func orderOutPanel()
+    func updatePanelAfterPresent(selectIndex: Int)
+}
+
+extension QLPreviewPanel: MacQuickLookPanelPointerTarget {
+    var qlDataSourceObject: AnyObject? {
+        get { dataSource as AnyObject? }
+        set { dataSource = newValue as? QLPreviewPanelDataSource }
+    }
+
+    var qlDelegateObject: AnyObject? {
+        get { delegate as AnyObject? }
+        set { delegate = newValue as? QLPreviewPanelDelegate }
+    }
+
+    func orderOutPanel() {
+        orderOut(nil)
+    }
+
+    func updatePanelAfterPresent(selectIndex: Int) {
+        reloadData()
+        currentPreviewItemIndex = selectIndex
+        makeKeyAndOrderFront(nil)
+    }
+}
+
 /// Manages an in-app `Quartz.QLPreviewPanel` session with panel-scoped `0600` temp files,
 /// deterministic cleanup on close/replacement/channel-switch/`deinit`, thumbnail zoom/morph
 /// transitions, Spacebar/Esc toggle, and Left/Right sibling navigation.
@@ -383,6 +413,7 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
 
     public weak var frameStore: MumboQuickLookFrameStore?
     weak var anchorView: MacQuickLookAnchorNSView?
+    var activePanelForTesting: (() -> MacQuickLookPanelPointerTarget?)?
 
     private var stateMachine = MumboQuickLookStateMachine()
     private var sessionExporter: MumboPreviewFileExporter?
@@ -437,8 +468,6 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         stateMachine.setSelected(attachmentID)
     }
 
-    /// Presents the in-app `QLPreviewPanel` for `attachmentIDs[initialIndex]`, exporting the
-    /// initial image first for low-latency display and lazily exporting sibling images.
     public enum LocalKeyAction: Equatable, Sendable {
         case passThrough
         case openSpacebarTarget(String)
@@ -446,6 +475,8 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         case stepPanel(Int)
     }
 
+    /// Presents the in-app `QLPreviewPanel` for `attachmentIDs[initialIndex]`, exporting the
+    /// initial image first for low-latency display and lazily exporting sibling images.
     public func present(
         attachmentIDs: [String],
         initialIndex: Int,
@@ -479,7 +510,8 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         fetchTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.openingAttachmentID == targetID {
+                if self.stateMachine.shouldApplyAsyncResult(for: generation),
+                   self.openingAttachmentID == targetID {
                     self.openingAttachmentID = nil
                 }
             }
@@ -668,6 +700,14 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
     }
 
     private func showSharedPanel(selectIndex: Int) {
+        if let testPanel = activePanelForTesting?() {
+            testPanel.qlDataSourceObject = self
+            testPanel.qlDelegateObject = self
+            ownsPanelControl = true
+            let safeIndex = previewItems.indices.contains(selectIndex) ? selectIndex : 0
+            testPanel.updatePanelAfterPresent(selectIndex: safeIndex)
+            return
+        }
         guard let panel = QLPreviewPanel.shared() else { return }
         let hadAnchorWindow = (anchorView?.window != nil)
         var acquiredFirstResponder = false
@@ -691,11 +731,8 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
             ownsPanelControl = true
         }
         observePanelClose(panel)
-        panel.reloadData()
-        if previewItems.indices.contains(selectIndex) {
-            panel.currentPreviewItemIndex = selectIndex
-        }
-        panel.makeKeyAndOrderFront(nil)
+        let safeIndex = previewItems.indices.contains(selectIndex) ? selectIndex : 0
+        panel.updatePanelAfterPresent(selectIndex: safeIndex)
     }
 
     private func observePanelClose(_ panel: QLPreviewPanel) {
@@ -766,18 +803,18 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         }
     }
 
-    func detachPanelPointers(on panel: QLPreviewPanel, orderOut: Bool) {
-        let dataSourceMatchesSelf = (panel.dataSource as AnyObject?) === self
-        let delegateMatchesSelf = (panel.delegate as AnyObject?) === self
+    func detachPanelPointers(on panel: MacQuickLookPanelPointerTarget, orderOut: Bool) {
+        let dataSourceMatchesSelf = panel.qlDataSourceObject === self
+        let delegateMatchesSelf = panel.qlDelegateObject === self
         let shouldOrderOut = orderOut && (ownsPanelControl || dataSourceMatchesSelf || delegateMatchesSelf)
         if shouldOrderOut {
-            panel.orderOut(nil)
+            panel.orderOutPanel()
         }
         if dataSourceMatchesSelf {
-            panel.dataSource = nil
+            panel.qlDataSourceObject = nil
         }
         if delegateMatchesSelf {
-            panel.delegate = nil
+            panel.qlDelegateObject = nil
         }
         ownsPanelControl = false
     }
@@ -800,7 +837,9 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
 
         // QLPreviewPanel.dataSource and delegate are `@property(assign)` (unsafe_unretained),
         // so ALWAYS nil any pointer referencing `self` even if `ownsPanelControl` was already cleared.
-        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared() {
+        if let testPanel = activePanelForTesting?() {
+            detachPanelPointers(on: testPanel, orderOut: closePanelIfOwned)
+        } else if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared() {
             detachPanelPointers(on: panel, orderOut: closePanelIfOwned)
         } else {
             ownsPanelControl = false

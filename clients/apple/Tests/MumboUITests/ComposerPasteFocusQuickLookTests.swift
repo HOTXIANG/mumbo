@@ -479,9 +479,77 @@ final class ComposerPasteFocusQuickLookTests: XCTestCase {
 
     @MainActor
     func testMacQuickLookControllerReplacementLoadFailureClearsStateAndErrorMessage() async {
-        let controller = MacQuickLookPanelController()
-        let loadError = NSError(domain: "MumboTest", code: 42, userInfo: [NSLocalizedDescriptionKey: "Network unavailable"])
+        final class SpyQuickLookPanel: MacQuickLookPanelPointerTarget {
+            var qlDataSourceObject: AnyObject?
+            var qlDelegateObject: AnyObject?
+            var orderOutCount = 0
+            var presentCount = 0
+            var lastSelectedIndex: Int?
 
+            func orderOutPanel() {
+                orderOutCount += 1
+            }
+
+            func updatePanelAfterPresent(selectIndex: Int) {
+                presentCount += 1
+                lastSelectedIndex = selectIndex
+            }
+        }
+
+        let controller = MacQuickLookPanelController()
+        let spy = SpyQuickLookPanel()
+        controller.activePanelForTesting = { spy }
+
+        // 1. Direct assign-pointer guard check: even when `ownsPanelControl == false`,
+        // `detachPanelPointers` must nil pointers referencing `self` and order out.
+        spy.qlDataSourceObject = controller
+        spy.qlDelegateObject = controller
+        controller.detachPanelPointers(on: spy, orderOut: true)
+        XCTAssertNil(spy.qlDataSourceObject)
+        XCTAssertNil(spy.qlDelegateObject)
+        XCTAssertEqual(spy.orderOutCount, 1)
+
+        // Foreign pointers owned by another responder must not be disturbed.
+        let otherOwner = NSObject()
+        spy.qlDataSourceObject = otherOwner
+        spy.qlDelegateObject = otherOwner
+        controller.detachPanelPointers(on: spy, orderOut: true)
+        XCTAssertTrue(spy.qlDataSourceObject === otherOwner)
+        XCTAssertTrue(spy.qlDelegateObject === otherOwner)
+        XCTAssertEqual(spy.orderOutCount, 1)
+
+        // 2. Real 2-step replacement: open first item successfully, then replace with a throwing load.
+        spy.qlDataSourceObject = nil
+        spy.qlDelegateObject = nil
+        spy.orderOutCount = 0
+        let samplePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let meta = MumboAttachment(
+            id: "att-ok",
+            mimeType: "image/png",
+            width: 1,
+            height: 1,
+            sizeBytes: Int64(samplePNG.count),
+            url: "/api/v1/attachments/att-ok",
+            thumbURL: "/api/v1/attachments/att-ok?variant=thumb",
+            createdAt: "2026-12-25T00:00:00Z"
+        )
+
+        controller.present(
+            attachmentIDs: ["att-ok"],
+            initialIndex: 0,
+            metadataByID: ["att-ok": meta]
+        ) { _, _ in
+            samplePNG
+        }
+        for _ in 0..<50 where spy.presentCount == 0 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(controller.isOpen)
+        XCTAssertEqual(spy.presentCount, 1)
+        XCTAssertTrue(spy.qlDataSourceObject === controller)
+        XCTAssertTrue(spy.qlDelegateObject === controller)
+
+        let loadError = NSError(domain: "MumboTest", code: 42, userInfo: [NSLocalizedDescriptionKey: "Network unavailable"])
         controller.present(
             attachmentIDs: ["att-fail"],
             initialIndex: 0,
@@ -489,15 +557,21 @@ final class ComposerPasteFocusQuickLookTests: XCTestCase {
         ) { _, _ in
             throw loadError
         }
+        // Prior panel must be ordered out and detached synchronously before the replacement fetch completes.
+        XCTAssertNil(spy.qlDataSourceObject)
+        XCTAssertNil(spy.qlDelegateObject)
+        XCTAssertGreaterThanOrEqual(spy.orderOutCount, 1)
 
-        // Allow the MainActor Task spawned by `present` to finish.
-        for _ in 0..<20 where controller.isOpen {
+        for _ in 0..<50 where controller.isOpen {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
 
         XCTAssertFalse(controller.isOpen)
         XCTAssertNil(controller.openingAttachmentID)
         XCTAssertNotNil(controller.lastErrorMessage)
+        XCTAssertNil(spy.qlDataSourceObject)
+        XCTAssertNil(spy.qlDelegateObject)
+        XCTAssertEqual(spy.presentCount, 1)
     }
 
     @MainActor
