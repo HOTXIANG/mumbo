@@ -878,3 +878,27 @@ export interface AdminResetUserBioResponse {
   had_bio: boolean;
   profile: UserProfile;
 }
+
+export interface AdminAttachmentStatsResponse {
+  backend: string;
+  total_count: number;
+  referenced_count: number;
+  orphan_count: number;
+  total_bytes: number;
+  original_bytes: number;
+  thumb_bytes: number;
+  max_total_bytes: number;
+  max_uploader_bytes: number;
+  by_mime_type: Record<string, number>;
+  bytes_by_mime_type: Record<string, number>;
+  by_scope: Record<string, number>;
+}
+
+export interface AdminDeleteAttachmentRequest {
+  reason?: string;
+}
+
+export interface AdminDeleteAttachmentResponse {
+  id: string;
+  deleted: boolean;
+}

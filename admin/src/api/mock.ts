@@ -10,6 +10,7 @@ import type {
   AdminAllowlistEntry,
   AdminAllowlistEntryResponse,
   AdminAllowlistState,
+  AdminAttachmentStatsResponse,
   AdminAuthMethod,
   AdminBan,
   AdminBanListResponse,
@@ -22,6 +23,7 @@ import type {
   AdminCreateTokenRequest,
   AdminDeafenRequest,
   AdminDeleteAgentDispatchResponse,
+  AdminDeleteAttachmentResponse,
   AdminEgressActionResponse,
   AdminEgressListResponse,
   AdminIngressListResponse,
@@ -1038,6 +1040,47 @@ export class MockOpsAPIClient implements OpsAPIClient {
   #channelRoleOverrides: Record<string, ChannelRoleOverridesResponse> = {};
   #users: RegisteredUser[] = buildInitialUsers();
   #nextUserSeq = 4;
+  #attachmentItems: Array<{
+    id: string;
+    mime_type: string;
+    size_bytes: number;
+    thumb_bytes: number;
+    scope: "channel" | "tree" | "direct" | "unbound";
+    referenced: boolean;
+  }> = [
+    {
+      id: "att_0123456789abcdef0123456789abcdef",
+      mime_type: "image/png",
+      size_bytes: 245760,
+      thumb_bytes: 18432,
+      scope: "channel",
+      referenced: true,
+    },
+    {
+      id: "att_fedcba9876543210fedcba9876543210",
+      mime_type: "image/webp",
+      size_bytes: 131072,
+      thumb_bytes: 0,
+      scope: "tree",
+      referenced: true,
+    },
+    {
+      id: "att_11112222333344445555666677778888",
+      mime_type: "application/octet-stream",
+      size_bytes: 98304,
+      thumb_bytes: 0,
+      scope: "direct",
+      referenced: true,
+    },
+    {
+      id: "att_aaaabbbbccccddddeeeeffff00001111",
+      mime_type: "image/jpeg",
+      size_bytes: 65536,
+      thumb_bytes: 12288,
+      scope: "unbound",
+      referenced: false,
+    },
+  ];
   #invites: AdminInvite[] = [
     {
       id: "inv_001",
@@ -2757,6 +2800,86 @@ export class MockOpsAPIClient implements OpsAPIClient {
       expires_at: "2026-12-25T12:00:00Z",
       token_ttl_seconds: 3600,
       server_time: MOCK_REFERENCE_TIME,
+    };
+  }
+
+  async getAttachmentStats(): Promise<AdminAttachmentStatsResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("viewer");
+    const byMime: Record<string, number> = {};
+    const bytesByMime: Record<string, number> = {};
+    const byScope: Record<string, number> = {
+      channel: 0,
+      tree: 0,
+      direct: 0,
+      unbound: 0,
+    };
+    let referencedCount = 0;
+    let orphanCount = 0;
+    let originalBytes = 0;
+    let thumbBytes = 0;
+
+    for (const item of this.#attachmentItems) {
+      if (item.referenced) {
+        referencedCount += 1;
+      } else {
+        orphanCount += 1;
+      }
+      originalBytes += item.size_bytes;
+      thumbBytes += item.thumb_bytes;
+      const itemTotal = item.size_bytes + item.thumb_bytes;
+      byMime[item.mime_type] = (byMime[item.mime_type] ?? 0) + 1;
+      bytesByMime[item.mime_type] = (bytesByMime[item.mime_type] ?? 0) + itemTotal;
+      byScope[item.scope] = (byScope[item.scope] ?? 0) + 1;
+    }
+
+    return {
+      backend: "local_disk",
+      total_count: this.#attachmentItems.length,
+      referenced_count: referencedCount,
+      orphan_count: orphanCount,
+      total_bytes: originalBytes + thumbBytes,
+      original_bytes: originalBytes,
+      thumb_bytes: thumbBytes,
+      max_total_bytes: 10 * 1024 * 1024,
+      max_uploader_bytes: 2 * 1024 * 1024,
+      by_mime_type: byMime,
+      bytes_by_mime_type: bytesByMime,
+      by_scope: byScope,
+    };
+  }
+
+  async deleteAttachment(id: string, reason?: string): Promise<AdminDeleteAttachmentResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("moderator");
+    const trimmed = id.trim();
+    if (!/^att_[0-9a-f]{32}$/.test(trimmed)) {
+      throw new OpsAPIError(400, "invalid_attachment_id", "invalid attachment id");
+    }
+    const idx = this.#attachmentItems.findIndex((item) => item.id === trimmed);
+    if (idx === -1) {
+      throw new OpsAPIError(404, "attachment_not_found", "attachment not found");
+    }
+    const [removed] = this.#attachmentItems.splice(idx, 1);
+    this.#auditEntries.unshift({
+      id: `aud-att-${this.#auditEntries.length + 1}`,
+      timestamp: MOCK_REFERENCE_TIME,
+      actor: this.#session().subject,
+      role: this.#role,
+      action: "admin.attachment.delete",
+      target: removed.id,
+      reason: reason?.trim() || undefined,
+      outcome: "success",
+      metadata: {
+        mime_type: removed.mime_type,
+        size_bytes: removed.size_bytes,
+        scope: removed.scope,
+        referenced: removed.referenced,
+      },
+    });
+    return {
+      id: removed.id,
+      deleted: true,
     };
   }
 
