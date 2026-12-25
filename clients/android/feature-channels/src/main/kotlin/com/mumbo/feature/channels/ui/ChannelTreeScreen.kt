@@ -75,6 +75,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.Channel
 import com.mumbo.core.voice.TalkingState
 import com.mumbo.core.voice.VoiceConnectionState
@@ -112,6 +113,10 @@ fun ChannelTreeScreen(
     onToggleScreenShare: () -> Unit = {},
     onSelectTab: (ChannelTab) -> Unit = {},
     onSendChatMessage: (String) -> Unit = {},
+    onPickImages: () -> Unit = {},
+    onRemovePendingAttachment: (String) -> Unit = {},
+    onRetryPendingAttachment: (String) -> Unit = {},
+    loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)? = null,
     onDismissFeedback: () -> Unit = {},
     onVadModeChange: (VadDetectionMode) -> Unit = {},
     onVadThresholdsChange: (Float, Float) -> Unit = { _, _ -> },
@@ -264,6 +269,12 @@ fun ChannelTreeScreen(
                         messages = state.currentChatMessages,
                         onSendMessage = onSendChatMessage,
                         bottomInsetForTabs = false,
+                        pendingAttachments = state.pendingAttachments,
+                        attachmentMetadataById = state.attachmentMetadataById,
+                        onPickImages = onPickImages,
+                        onRemovePendingAttachment = onRemovePendingAttachment,
+                        onRetryPendingAttachment = onRetryPendingAttachment,
+                        loadAttachmentBytes = loadAttachmentBytes,
                         modifier = Modifier
                             .weight(0.54f)
                             .fillMaxHeight(),
@@ -296,6 +307,12 @@ fun ChannelTreeScreen(
                                 messages = state.currentChatMessages,
                                 onSendMessage = onSendChatMessage,
                                 bottomInsetForTabs = true,
+                                pendingAttachments = state.pendingAttachments,
+                                attachmentMetadataById = state.attachmentMetadataById,
+                                onPickImages = onPickImages,
+                                onRemovePendingAttachment = onRemovePendingAttachment,
+                                onRetryPendingAttachment = onRetryPendingAttachment,
+                                loadAttachmentBytes = loadAttachmentBytes,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }

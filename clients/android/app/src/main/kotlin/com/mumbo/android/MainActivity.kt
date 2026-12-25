@@ -7,20 +7,25 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.mumbo.android.ui.MumboTheme
+import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.core.network.Channel
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceForegroundService
 import com.mumbo.core.voice.VoiceNotificationActionListener
+import com.mumbo.feature.channels.AndroidImageCompressor
 import com.mumbo.feature.channels.ChannelSessionViewModel
 import com.mumbo.feature.channels.ui.ChannelTreeScreen
 import com.mumbo.feature.channels.ui.ServerListScreen
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -40,6 +45,28 @@ class MainActivity : ComponentActivity() {
         pendingJoinChannel = null
         if (micGranted && target != null) {
             viewModel.joinChannel(target)
+        }
+    }
+
+    // Uses Android's system PickVisualMedia photo picker (no broad storage permission required).
+    private val pickImagesLauncher = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE),
+    ) { uris ->
+        if (uris.isEmpty()) return@registerForActivityResult
+        lifecycleScope.launch {
+            for (uri in uris) {
+                runCatching {
+                    AndroidImageCompressor.readUriBytes(contentResolver, uri)
+                }.onSuccess { source ->
+                    viewModel.addPendingImage(
+                        rawBytes = source.bytes,
+                        displayName = source.displayName,
+                        mimeType = source.mimeType,
+                    )
+                }.onFailure { err ->
+                    viewModel.reportAttachmentError(err.message ?: "Unable to read selected image.")
+                }
+            }
         }
     }
 
@@ -116,6 +143,14 @@ class MainActivity : ComponentActivity() {
                         onSelectAudioDevice = viewModel::selectAudioDevice,
                         onSelectTab = viewModel::setActiveTab,
                         onSendChatMessage = viewModel::sendChatMessage,
+                        onPickImages = {
+                            pickImagesLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                            )
+                        },
+                        onRemovePendingAttachment = viewModel::removePendingAttachment,
+                        onRetryPendingAttachment = viewModel::retryPendingAttachment,
+                        loadAttachmentBytes = viewModel::loadAttachmentBytes,
                         onDismissFeedback = viewModel::dismissFeedback,
                         onVadModeChange = viewModel::updateVadDetectionMode,
                         onVadThresholdsChange = viewModel::updateVadThresholds,
