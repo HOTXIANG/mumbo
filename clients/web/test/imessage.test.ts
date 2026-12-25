@@ -25,7 +25,10 @@ import {
   shouldCommitStackSwipe,
   shouldHandleGalleryKey,
   shouldInsertTimeSeparator,
+  shouldShowInlineSendButton,
   shouldTrackTimestampSwipe,
+  formatUnreadBadgeCount,
+  validateSendFileSelection,
 } from "../src/app/imessage.ts";
 import { groupChatMessages } from "../src/app/state.ts";
 import type { ChatMessageEntry } from "../src/app/state.ts";
@@ -49,21 +52,21 @@ test("bubble grouping positions, corner radii (LTR/RTL), and tail suppression ma
   assert.equal(computeEffectiveShowsTail("last", true), false);
   assert.equal(computeEffectiveShowsTail("last", false), true);
 
-  // Incoming (.leading, LTR) corner matrix
+  // Incoming (.leading, LTR) uniform 18px corner matrix (iMessage v2)
   assert.deepEqual(getBubbleCornerRadii("single", false), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 });
-  assert.deepEqual(getBubbleCornerRadii("first", false), { topLeft: 18, topRight: 18, bottomLeft: 5, bottomRight: 18 });
-  assert.deepEqual(getBubbleCornerRadii("middle", false), { topLeft: 5, topRight: 18, bottomLeft: 5, bottomRight: 18 });
-  assert.deepEqual(getBubbleCornerRadii("last", false), { topLeft: 5, topRight: 18, bottomLeft: 18, bottomRight: 18 });
+  assert.deepEqual(getBubbleCornerRadii("first", false), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 });
+  assert.deepEqual(getBubbleCornerRadii("middle", false), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 });
+  assert.deepEqual(getBubbleCornerRadii("last", false), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 });
 
-  // Outgoing (.trailing, LTR) corner matrix
+  // Outgoing (.trailing, LTR) uniform 18px corner matrix (iMessage v2)
   assert.deepEqual(getBubbleCornerRadii("single", true), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 });
-  assert.deepEqual(getBubbleCornerRadii("first", true), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 5 });
-  assert.deepEqual(getBubbleCornerRadii("middle", true), { topLeft: 18, topRight: 5, bottomLeft: 18, bottomRight: 5 });
-  assert.deepEqual(getBubbleCornerRadii("last", true), { topLeft: 18, topRight: 5, bottomLeft: 18, bottomRight: 18 });
+  assert.deepEqual(getBubbleCornerRadii("first", true), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 });
+  assert.deepEqual(getBubbleCornerRadii("middle", true), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 });
+  assert.deepEqual(getBubbleCornerRadii("last", true), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 });
 
-  // RTL horizontal mirroring
-  assert.deepEqual(getBubbleCornerRadii("first", true, true), { topLeft: 18, topRight: 18, bottomLeft: 5, bottomRight: 18 });
-  assert.deepEqual(getBubbleCornerRadii("middle", false, true), { topLeft: 18, topRight: 5, bottomLeft: 18, bottomRight: 5 });
+  // RTL uniform 18px corner matrix (iMessage v2)
+  assert.deepEqual(getBubbleCornerRadii("first", true, true), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 });
+  assert.deepEqual(getBubbleCornerRadii("middle", false, true), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 });
 });
 
 test("time separators insert on first message, >= 15 min gap, and day changes", () => {
@@ -424,6 +427,11 @@ test("repository invariants: single RTT dot, #474 3-button titlebar, no Paste bu
 
   const chatSrc = readFileSync(join(WEB_ROOT, "src/app/ChatPane.tsx"), "utf8");
   assert.equal(/Paste image/i.test(chatSrc), false, "Must NOT render a standalone Paste image button");
+  assert.equal(chatSrc.includes('class="chat-header"'), false, "v2 must remove <header class=\"chat-header\"> above chat");
+  assert.ok(chatSrc.includes("chat-plus-btn"), "v2 must render left + composer menu button");
+  assert.ok(chatSrc.includes("Send Image") && chatSrc.includes("Send File"), "v2 + menu must offer distinct Send Image and Send File");
+  assert.ok(chatSrc.includes("send-btn embedded"), "v2 must embed conditional send button inside composer field");
+  assert.ok(chatSrc.includes('closest(".chat-photo-stack")'), "handleScrollPointerDown must ignore Photo Stack origin");
 
   const cssSrc = readFileSync(join(WEB_ROOT, "src/styles/theme.css"), "utf8");
   assert.ok(cssSrc.includes("opacity: 0.45 !important"), "Reduced-motion typing dots must use 0.45 opacity");
@@ -432,4 +440,42 @@ test("repository invariants: single RTT dot, #474 3-button titlebar, no Paste bu
 
   const indexHtml = readFileSync(join(WEB_ROOT, "index.html"), "utf8");
   assert.equal(/https?:\/\//i.test(indexHtml), false, "index.html must stay strictly zero-CDN");
+});
+
+test("iMessage v2 helpers: Photo Stack lock, inline send visibility, unread 99+ cap, and Send File validation", () => {
+  assert.equal(shouldTrackTimestampSwipe(-40, 2, false, false), true);
+  assert.equal(shouldTrackTimestampSwipe(-40, 2, true, false), false);
+  assert.equal(shouldTrackTimestampSwipe(-40, 2, false, true), false);
+
+  assert.equal(shouldShowInlineSendButton("", 0), false);
+  assert.equal(shouldShowInlineSendButton("   \n\t ", 0), false);
+  assert.equal(shouldShowInlineSendButton("hi", 0), true);
+  assert.equal(shouldShowInlineSendButton("", 1), true);
+
+  assert.equal(formatUnreadBadgeCount(null), null);
+  assert.equal(formatUnreadBadgeCount(0), null);
+  assert.equal(formatUnreadBadgeCount(-5), null);
+  assert.equal(formatUnreadBadgeCount(3), "3");
+  assert.equal(formatUnreadBadgeCount(99), "99");
+  assert.equal(formatUnreadBadgeCount(100), "99+");
+  assert.equal(formatUnreadBadgeCount(450), "99+");
+
+  const badOnly = validateSendFileSelection([{ name: "notes.pdf", type: "application/pdf", size: 1200 }]);
+  assert.equal(badOnly.supportedImages.length, 0);
+  assert.equal(badOnly.unsupportedFiles.length, 1);
+  assert.match(badOnly.errorMessage ?? "", /application\/pdf/);
+
+  const mixed = validateSendFileSelection([
+    { name: "photo.png", type: "image/png", size: 512 },
+    { name: "archive.zip", type: "application/zip", size: 2048 },
+  ]);
+  assert.equal(mixed.supportedImages.length, 1);
+  assert.equal(mixed.unsupportedFiles.length, 1);
+  assert.match(mixed.errorMessage ?? "", /application\/zip/);
+
+  const imagesOnly = validateSendFileSelection([
+    { name: "a.webp", type: "image/webp", size: 100 },
+  ]);
+  assert.equal(imagesOnly.supportedImages.length, 1);
+  assert.equal(imagesOnly.errorMessage, null);
 });

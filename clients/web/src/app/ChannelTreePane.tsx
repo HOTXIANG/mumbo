@@ -9,14 +9,20 @@ import {
   isChannelFull,
 } from "./state.ts";
 import type { WebAppViewState } from "./state.ts";
-import { isBlankAreaDomTarget, shouldBlurOnBlankAreaClick } from "./imessage.ts";
+import {
+  formatUnreadBadgeCount,
+  isBlankAreaDomTarget,
+  shouldBlurOnBlankAreaClick,
+} from "./imessage.ts";
 import {
   IconBroadcast,
   IconChevronDown,
   IconChevronRight,
   IconHash,
+  IconLink,
   IconLock,
   IconMicOff,
+  IconPhone,
   IconPlay,
   IconSearch,
   IconSliders,
@@ -32,6 +38,7 @@ interface ChannelTreePaneProps {
   onOpenParticipantAudio: (participant: PresenceParticipant) => void;
   onOpenGoLive?: (channelId: string) => void;
   onWatchLive?: (channelId: string) => void;
+  onCopyChannelInvite?: (channelId: string) => void;
 }
 
 export function ChannelTreePane({
@@ -43,6 +50,7 @@ export function ChannelTreePane({
   onOpenParticipantAudio,
   onOpenGoLive,
   onWatchLive,
+  onCopyChannelInvite,
 }: ChannelTreePaneProps) {
   const [contextMenu, setContextMenu] = useState<{
     channelId: string;
@@ -91,6 +99,8 @@ export function ChannelTreePane({
     const profileBadge = formatAudioProfileBadge(ch.audio_profile);
     const activeStreams = getActiveLiveStreams(state.liveStreamsByChannel[ch.id]);
     const liveCount = activeStreams.length;
+    const unreadCount = state.unreadCountByChannel[ch.id] ?? 0;
+    const unreadBadge = formatUnreadBadgeCount(unreadCount);
     const countLabel = ch.max_users > 0 ? `${members.length}/${ch.max_users}` : `${members.length}`;
 
     return (
@@ -101,9 +111,6 @@ export function ChannelTreePane({
           onClick={() => onSelectChannel(ch.id)}
           onDblClick={() => onJoinChannel(ch.id)}
           onContextMenu={(e) => {
-            const canShowGoLive = isCurrent && ch.allow_screen_share !== false && Boolean(onOpenGoLive);
-            const canShowWatch = liveCount > 0 && Boolean(onWatchLive);
-            if (!canShowGoLive && !canShowWatch) return;
             e.preventDefault();
             e.stopPropagation();
             setContextMenu({ channelId: ch.id, x: e.clientX, y: e.clientY });
@@ -164,6 +171,16 @@ export function ChannelTreePane({
             </span>
           )}
           {profileBadge && <span class="channel-badge">{profileBadge}</span>}
+
+          {unreadBadge && (
+            <span
+              class="channel-unread-badge"
+              aria-label={`${unreadCount} unread messages`}
+              title={`${unreadCount} unread messages`}
+            >
+              {unreadBadge}
+            </span>
+          )}
 
           <span class={`channel-count${full ? " full" : ""}`}>{countLabel}</span>
 
@@ -307,8 +324,9 @@ export function ChannelTreePane({
       {contextMenu && (() => {
         const ch = state.channels.find((c) => c.id === contextMenu.channelId);
         if (!ch) return null;
+        const isCurrentChannel = state.joinedChannelId === ch.id;
         const activeCount = getActiveLiveStreams(state.liveStreamsByChannel[ch.id]).length;
-        const canGoLive = state.joinedChannelId === ch.id && ch.allow_screen_share !== false && Boolean(onOpenGoLive);
+        const canGoLive = isCurrentChannel && ch.allow_screen_share !== false && Boolean(onOpenGoLive);
         return (
           <div
             class="channel-context-menu"
@@ -317,6 +335,18 @@ export function ChannelTreePane({
             style={{ top: `${contextMenu.y}px`, left: `${contextMenu.x}px` }}
             onClick={(e) => e.stopPropagation()}
           >
+            <button
+              type="button"
+              role="menuitem"
+              class="toolbar-more-item"
+              onClick={() => {
+                setContextMenu(null);
+                onJoinChannel(ch.id);
+              }}
+            >
+              <IconPhone size={13} />
+              <span>{isCurrentChannel ? "Rejoin Channel" : "Join Channel"}</span>
+            </button>
             {canGoLive && (
               <button
                 type="button"
@@ -344,6 +374,23 @@ export function ChannelTreePane({
                 <IconPlay size={12} />
                 <span>Watch Live{activeCount > 1 ? ` (${activeCount})` : ""}</span>
               </button>
+            )}
+            {onCopyChannelInvite && (
+              <>
+                <div class="toolbar-more-divider" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="toolbar-more-item"
+                  onClick={() => {
+                    setContextMenu(null);
+                    onCopyChannelInvite(ch.id);
+                  }}
+                >
+                  <IconLink size={13} />
+                  <span>Copy Channel Invite Link</span>
+                </button>
+              </>
             )}
           </div>
         );

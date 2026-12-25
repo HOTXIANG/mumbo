@@ -19,6 +19,7 @@ import {
   VAD_THRESHOLD_SCALE_VERSION,
   amplitudeToNormalizedDbfs,
   applyPublicEvent,
+  applyReadCursorUpdatedEvent,
   audioDevicePickerSelection,
   buildFilteredChannelTree,
   buildParticipantMapByChannel,
@@ -28,10 +29,12 @@ import {
   computeImagePreviewSize,
   computeSplitViewEnabled,
   dbfsToNormalized,
+  dedupeAndMergeMessages,
   displayMeterLevelDbfs,
   formatAudioProfileBadge,
   formatChannelSwitchPhaseLabel,
   formatQoSRows,
+  formatReadReceiptCaption,
   formattedDbfs,
   getInitials,
   getUploadedAttachmentIds,
@@ -967,5 +970,404 @@ test("computeImagePreviewSize preserves natural aspect ratios within bounded lim
     [undefined, undefined],
   ] as const) {
     assert.equal(computeImagePreviewSize(w, h), null);
+  }
+});
+
+test("read receipts, DM fail-closed isolation, dedupeAndMergeMessages, and caption formatting", () => {
+  const merged = dedupeAndMergeMessages(
+    [
+      {
+        id: "uuid-1",
+        channelId: "lobby",
+        kind: "chat",
+        senderId: "alice",
+        senderName: "Alice",
+        body: "hi",
+        sentAtIso: "2026-12-26T00:00:01Z",
+        status: "pending",
+      },
+    ],
+    [
+      {
+        id: "msg_1",
+        seq: 1,
+        clientMsgId: "uuid-1",
+        channelId: "lobby",
+        kind: "chat",
+        senderId: "alice",
+        senderName: "Alice",
+        body: "hi",
+        sentAtIso: "2026-12-26T00:00:01Z",
+        status: "sent",
+      },
+      {
+        id: "msg_2",
+        seq: 2,
+        channelId: "lobby",
+        kind: "chat",
+        senderId: "maya",
+        senderName: "Maya",
+        body: "hey",
+        sentAtIso: "2026-12-26T00:00:02Z",
+        status: "sent",
+      },
+    ],
+  );
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].id, "msg_1");
+  assert.equal(merged[0].status, "sent");
+  assert.equal(merged[0].seq, 1);
+
+  // Fail-closed DM check: non-participant ignored, empty identity ignored.
+  const deniedThirdParty = applyReadCursorUpdatedEvent({
+    payload: {
+      scope: "direct",
+      identity: "maya",
+      peer_identity: "bob",
+      last_read_message_id: "dm_1",
+      last_read_seq: 1,
+      updated_at: "2026-12-26T00:00:03Z",
+    },
+    localIdentity: "alice",
+    readCursorsByChannel: {},
+    directReadCursorsByPeer: {},
+    directPeerReceiptsByPeer: {},
+    unreadCountByChannel: {},
+    unreadCountByPeer: {},
+  });
+  assert.equal(deniedThirdParty.applied, false);
+  assert.deepEqual(deniedThirdParty.directPeerReceiptsByPeer, {});
+
+  const deniedEmptySelf = applyReadCursorUpdatedEvent({
+    payload: {
+      scope: "direct",
+      identity: "maya",
+      peer_identity: "alice",
+      last_read_message_id: "dm_1",
+      last_read_seq: 1,
+      updated_at: "2026-12-26T00:00:03Z",
+    },
+    localIdentity: "",
+    readCursorsByChannel: {},
+    directReadCursorsByPeer: {},
+    directPeerReceiptsByPeer: {},
+    unreadCountByChannel: {},
+    unreadCountByPeer: {},
+  });
+  assert.equal(deniedEmptySelf.applied, false);
+
+  const acceptedPeer = applyReadCursorUpdatedEvent({
+    payload: {
+      scope: "direct",
+      identity: "maya",
+      peer_identity: "alice",
+      last_read_message_id: "dm_5",
+      last_read_seq: 5,
+      updated_at: "2026-12-26T00:00:05Z",
+    },
+    localIdentity: "alice",
+    readCursorsByChannel: {},
+    directReadCursorsByPeer: {},
+    directPeerReceiptsByPeer: {},
+    unreadCountByChannel: {},
+    unreadCountByPeer: {},
+  });
+  assert.equal(acceptedPeer.applied, true);
+  assert.equal(acceptedPeer.directPeerReceiptsByPeer.maya?.last_read_message_id, "dm_5");
+  assert.equal("unread_count" in (acceptedPeer.directPeerReceiptsByPeer.maya ?? {}), false);
+
+  assert.equal(
+    formatReadReceiptCaption({
+      scope: "direct",
+      status: "sent",
+      isLatestSentOutgoing: true,
+      messageId: "dm_5",
+      messageSeq: 5,
+      selfIdentity: "alice",
+      peerReceipt: acceptedPeer.directPeerReceiptsByPeer.maya,
+    }).text,
+    "Read",
+  );
+  assert.equal(
+    formatReadReceiptCaption({
+      scope: "channel",
+      status: "sent",
+      isLatestSentOutgoing: true,
+      messageId: "msg_1",
+      messageSeq: 1,
+      selfIdentity: "alice",
+      channelCursors: [
+        { identity: "alice", channel_id: "lobby", last_read_message_id: "msg_1", last_read_seq: 1, unread_count: 0, updated_at: "" },
+        { identity: "maya", channel_id: "lobby", last_read_message_id: "msg_1", last_read_seq: 1, unread_count: 0, updated_at: "" },
+        { identity: "sam", channel_id: "lobby", last_read_message_id: "msg_2", last_read_seq: 2, unread_count: 0, updated_at: "" },
+      ],
+    }).text,
+    "Read by 2",
+  );
+});
+
+test("MumboWebClientController guards late cross-server/identity responses, SSE freshness, leaveChannel abort, and stale unread preservation", async () => {
+  const holders: {
+    sseCtrl: ReadableStreamDefaultController<Uint8Array> | null;
+    resolveHistory: ((res: Response) => void) | null;
+    resolveDm: ((res: Response) => void) | null;
+    resolveRefresh: ((res: Response) => void) | null;
+  } = {
+    sseCtrl: null,
+    resolveHistory: null,
+    resolveDm: null,
+    resolveRefresh: null,
+  };
+  const sseRequests: Array<{ url: string; auth: string | null; signal: AbortSignal | null | undefined }> = [];
+  let holdNextHistory = false;
+  let holdNextDm = false;
+  let holdNextRefresh = false;
+  const encoder = new TextEncoder();
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(init?.headers);
+
+    if (url.endsWith("/healthz")) {
+      return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+    }
+    if (url.endsWith("/api/v1/server")) {
+      return new Response(
+        JSON.stringify({
+          name: url.includes("srv-b") ? "Server B" : "Server A",
+          version: "1.0.0",
+          protocol_version: "1",
+          livekit_url: "ws://127.0.0.1:7880",
+          root_channel_id: "lobby",
+          channel_count: 2,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      if (holdNextRefresh) {
+        holdNextRefresh = false;
+        return new Promise<Response>((resolve) => {
+          holders.resolveRefresh = resolve;
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          channels: [
+            { id: "lobby", parent_id: null, name: "Lobby", description: "", position: 0, max_users: 0, room_name: "m-lobby", created_at: "2026-12-26T00:00:00Z", unread_count: 0 },
+            { id: "side", parent_id: null, name: "Side", description: "", position: 1, max_users: 0, room_name: "m-side", created_at: "2026-12-26T00:00:00Z", unread_count: 2 },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/presence")) {
+      return new Response(JSON.stringify({ participants: [] }), { status: 200 });
+    }
+    if (url.includes("/api/v1/channels/lobby/token")) {
+      return new Response(
+        JSON.stringify({
+          url: "ws://127.0.0.1:7880",
+          token: url.includes("srv-b") ? "jwt-srv-b" : "jwt-srv-a",
+          channel_id: "lobby",
+          room_name: "m-lobby",
+          identity: "alice",
+          display_name: "Alice",
+          expires_at: "2026-12-26T01:00:00Z",
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/api/v1/events")) {
+      sseRequests.push({ url, auth: headers.get("authorization"), signal: init?.signal });
+      const body = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          holders.sseCtrl = ctrl;
+        },
+      });
+      return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    if (url.includes("/api/v1/channels/") && url.includes("/messages")) {
+      if (holdNextHistory) {
+        holdNextHistory = false;
+        return new Promise<Response>((resolve) => {
+          holders.resolveHistory = resolve;
+        });
+      }
+      return new Response(JSON.stringify({ messages: [], has_more: false }), { status: 200 });
+    }
+    if (url.includes("/api/v1/channels/") && url.includes("/read-cursors")) {
+      return new Response(JSON.stringify({ channel_id: "lobby", read_cursors: [], total_readers: 0 }), { status: 200 });
+    }
+    if (url.includes("/api/v1/channels/") && url.includes("/read-cursor")) {
+      return new Response(
+        JSON.stringify({
+          identity: "alice",
+          channel_id: "side",
+          last_read_message_id: "msg_10",
+          last_read_seq: 10,
+          unread_count: 0,
+          updated_at: "2026-12-26T00:05:00Z",
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/api/v1/direct-messages/maya")) {
+      if (holdNextDm) {
+        holdNextDm = false;
+        return new Promise<Response>((resolve) => {
+          holders.resolveDm = resolve;
+        });
+      }
+      return new Response(JSON.stringify({ messages: [], has_more: false }), { status: 200 });
+    }
+    if (url.includes("/live")) {
+      return new Response(
+        JSON.stringify({ channel_id: "lobby", room_name: "m-lobby", e2ee_enabled: false, whip_available: false, max_concurrent_streams: 2, active_count: 0, streams: [] }),
+        { status: 200 },
+      );
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  const roomFactory: LiveKitRoomFactory = {
+    createRoom: () => ({
+      localParticipant: {
+        identity: "alice",
+        setMicrophoneEnabled: async () => undefined,
+        publishData: async () => undefined,
+      },
+      connect: async () => undefined,
+      disconnect: async () => undefined,
+      on: () => undefined,
+      off: () => undefined,
+    }),
+  };
+  const transport = new LiveKitWebVoiceTransport({ roomFactory });
+  const controller = new MumboWebClientController({
+    transport,
+    fetchImpl,
+    readCursorDebounceMs: 5,
+  });
+
+  try {
+    controller.setDisplayName("Alice");
+    controller.setIdentity("alice");
+    assert.equal(await controller.connectToServer("http://srv-a.test"), true);
+    assert.equal(await controller.joinChannel("lobby"), true);
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Authenticated SSE used Bearer header only, never query string.
+    const authSse = sseRequests[sseRequests.length - 1];
+    assert.equal(authSse.auth, "Bearer jwt-srv-a");
+    assert.equal(authSse.url.includes("jwt-srv-a"), false);
+
+    // 1. read_cursor_updated bumps eventSequenceApplied so a concurrent stale refreshServerData is dropped.
+    holdNextRefresh = true;
+    const staleRefreshPromise = controller.refreshServerData();
+    await new Promise((r) => setTimeout(r, 5));
+    holders.sseCtrl?.enqueue(
+      encoder.encode(
+        `id: 99\nevent: read_cursor_updated\ndata: ${JSON.stringify({
+          id: 99,
+          timestamp: "2026-12-26T00:02:00Z",
+          type: "read_cursor_updated",
+          channel_id: "lobby",
+          identity: "maya",
+          read_cursor: {
+            scope: "channel",
+            identity: "maya",
+            channel_id: "lobby",
+            last_read_message_id: "msg_99",
+            last_read_seq: 99,
+            updated_at: "2026-12-26T00:02:00Z",
+          },
+        })}\n\n`,
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    holders.resolveRefresh?.(
+      new Response(
+        JSON.stringify({
+          channels: [
+            { id: "lobby", parent_id: null, name: "Stale Name", description: "", position: 0, max_users: 0, room_name: "m-lobby", created_at: "2026-12-26T00:00:00Z", unread_count: 88 },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+    await staleRefreshPromise;
+    assert.equal(controller.getState().channels[0]?.name, "Lobby", "Stale refreshServerData must be dropped after read_cursor_updated");
+    assert.equal(controller.getState().unreadCountByChannel.lobby, 0);
+
+    // 2. Stale history response with cursor behind local reported cursor must preserve unread count.
+    controller.scheduleMarkChannelRead("side", "msg_10", 10);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(controller.getState().unreadCountByChannel.side, 0);
+    holdNextHistory = true;
+    const staleSideHistory = controller.loadChannelHistory("side");
+    await new Promise((r) => setTimeout(r, 5));
+    holders.resolveHistory?.(
+      new Response(
+        JSON.stringify({
+          messages: [],
+          has_more: false,
+          read_cursor: {
+            identity: "alice",
+            channel_id: "side",
+            last_read_message_id: "msg_2",
+            last_read_seq: 2,
+            unread_count: 9,
+            updated_at: "2026-12-26T00:00:00Z",
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+    await staleSideHistory;
+    assert.equal(controller.getState().unreadCountByChannel.side, 0, "Stale cursor unread_count must not overwrite fresher local unread count");
+
+    // 3. Cross-server / identity late response drop for loadDirectMessages & loadChannelHistory.
+    holdNextDm = true;
+    const staleDm = controller.loadDirectMessages("maya");
+    await new Promise((r) => setTimeout(r, 5));
+    controller.setIdentity("bob");
+    holders.resolveDm?.(
+      new Response(
+        JSON.stringify({
+          messages: [
+            {
+              id: "dm_leak",
+              seq: 1,
+              client_msg_id: "u1",
+              scope: "direct",
+              sender_identity: "maya",
+              recipient_identity: "alice",
+              body: "private",
+              format: "plain",
+              created_at: "2026-12-26T00:01:00Z",
+            },
+          ],
+          has_more: false,
+        }),
+        { status: 200 },
+      ),
+    );
+    assert.equal(await staleDm, false);
+    assert.equal(controller.getState().directMessagesByPeer.maya, undefined, "Late DM response after identity switch must be dropped");
+
+    // 4. leaveChannel() immediately aborts authenticated SSE stream and clears Bearer token + read-receipt caches.
+    controller.setIdentity("alice");
+    assert.equal(await controller.joinChannel("lobby"), true);
+    await new Promise((r) => setTimeout(r, 10));
+    const liveSseBeforeLeave = sseRequests[sseRequests.length - 1];
+    assert.equal(liveSseBeforeLeave.auth, "Bearer jwt-srv-a");
+    await controller.leaveChannel();
+    assert.equal(liveSseBeforeLeave.signal?.aborted, true, "leaveChannel() must immediately abort authenticated SSE stream");
+    assert.equal(controller.getState().eventStreamState, "closed");
+    assert.deepEqual(controller.getState().readCursorsByChannel, {});
+    assert.deepEqual(controller.getState().directPeerReceiptsByPeer, {});
+  } finally {
+    controller.dispose();
   }
 });

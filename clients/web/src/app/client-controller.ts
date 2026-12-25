@@ -63,8 +63,11 @@ import {
   TOAST_CHAT_DURATION_MS,
   TOAST_SYSTEM_DURATION_MS,
   applyPublicEvent,
+  applyReadCursorUpdatedEvent,
   clampSilenceHoldMs,
   clampVadThresholds,
+  dedupeAndMergeMessages,
+  dtoToChatMessageEntry,
   formatLiveStreamError,
   getActiveLiveStreams,
   getChannelMaxConcurrentStreams,
@@ -72,10 +75,12 @@ import {
   hasInFlightPendingAttachments,
   isSystemDefaultDeviceId,
   loadAudioPreferences,
+  mergeChannelReadCursors,
   resolveSelectedDeviceId,
   sanitizeIdentity,
   sanitizeSwitchErrorMessage,
   saveAudioPreferences,
+  shouldAdvanceReadCursor,
   snapVolumeGain,
   wipeEphemeralWhipSession,
 } from "./state.ts";
@@ -116,7 +121,10 @@ export interface MumboWebClientControllerOptions {
   revokeObjectUrl?: (url: string) => void;
   attachmentCacheMaxBytes?: number;
   attachmentCacheMaxEntries?: number;
+  readCursorDebounceMs?: number;
 }
+
+export const DEFAULT_READ_CURSOR_DEBOUNCE_MS = 350;
 
 export class MumboWebClientController {
   private readonly transport: LiveKitWebVoiceTransport;
@@ -140,12 +148,33 @@ export class MumboWebClientController {
   >();
   private readonly canceledPendingIds = new Set<string>();
   private readonly inflightAttachmentLoads = new Map<string, Promise<string | null>>();
+  private readonly prefetchedDimensionsById = new Map<string, { width: number; height: number }>();
+  private readonly channelReadDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly directReadDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly lastReportedChannelCursorByChannel = new Map<
+    string,
+    { last_read_message_id: string; last_read_seq?: number }
+  >();
+  private readonly lastReportedDirectCursorByPeer = new Map<
+    string,
+    { last_read_message_id: string; last_read_seq?: number }
+  >();
+  private readonly readCursorDebounceMs: number;
 
   private api: MumboAPIClient | null = null;
   private activeJoinToken: string | null = null;
+  private activeEventStreamToken: string | null = null;
   private eventStream: MumboEventStreamClient | null = null;
+  private sessionScopeGeneration = 0;
+  private eventSequenceApplied = 0;
   private state: WebAppViewState = {
     ...INITIAL_WEB_APP_STATE,
+    readCursorsByChannel: {},
+    directReadCursorsByPeer: {},
+    directPeerReceiptsByPeer: {},
+    unreadCountByChannel: {},
+    unreadCountByPeer: {},
+    directMessagesByPeer: {},
     attachmentsById: {},
     pendingAttachmentsByChannel: {},
     audioPrefs: { ...INITIAL_WEB_APP_STATE.audioPrefs },
@@ -174,6 +203,7 @@ export class MumboWebClientController {
     this.transport = options.transport;
     this.session = new MumboWebSessionController(this.transport);
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+    this.readCursorDebounceMs = options.readCursorDebounceMs ?? DEFAULT_READ_CURSOR_DEBOUNCE_MS;
     this.createObjectUrl =
       options.createObjectUrl ??
       ((blob: Blob) => {
@@ -492,6 +522,17 @@ export class MumboWebClientController {
     return isLocalSpeaking;
   }
 
+  private shouldAllowMutedMicMonitor(): boolean {
+    const wantsPrefsAudio = this.state.preferencesOpen && this.state.preferencesTab === "audio";
+    const wantsMixer = this.state.workspacePage === "mixer";
+    const mutedOrDeafened = this.state.isMuted || this.state.isDeafened;
+    return (
+      this.state.connectionState.status === "connected" &&
+      mutedOrDeafened &&
+      (wantsPrefsAudio || wantsMixer)
+    );
+  }
+
   private syncLocalMicPreviewLeases(): void {
     const wantsPrefsAudio = this.state.preferencesOpen && this.state.preferencesTab === "audio";
     const wantsMixer = this.state.workspacePage === "mixer";
@@ -507,6 +548,8 @@ export class MumboWebClientController {
     } else {
       this.localMicPreview.release(AUDIO_MIXER_LEASE);
     }
+
+    void this.localMicPreview.setMutedMonitorAllowed(this.shouldAllowMutedMicMonitor());
   }
 
   setServerUrl(serverUrl: string): void {
@@ -518,6 +561,15 @@ export class MumboWebClientController {
   }
 
   setIdentity(identity: string): void {
+    const changed = identity !== this.state.identity;
+    if (changed) {
+      this.sessionScopeGeneration += 1;
+      this.clearReadReceiptAndSyncState(true);
+      this.clearAttachmentSessionState(true);
+      if (this.activeEventStreamToken !== null) {
+        this.stopEventStream();
+      }
+    }
     this.patch({ identity, serverError: null });
   }
 
@@ -546,6 +598,15 @@ export class MumboWebClientController {
     this.syncMcpSelection(channelId);
     if (this.state.serverConnected) {
       void this.refreshChannelLive(channelId);
+      void this.loadChannelHistory(channelId);
+      if (this.activeJoinToken) {
+        void this.refreshChannelReadCursors(channelId);
+      }
+      const existingMsgs = this.state.messagesByChannel[channelId] ?? [];
+      const latest = existingMsgs[existingMsgs.length - 1];
+      if (latest && latest.kind === "chat" && this.activeJoinToken) {
+        this.scheduleMarkChannelRead(channelId, latest.id, latest.seq);
+      }
     }
   }
 
@@ -596,8 +657,10 @@ export class MumboWebClientController {
     }
 
     const gen = ++this.serverConnectGen;
+    this.sessionScopeGeneration += 1;
     this.stopEventStream();
     this.wipeEphemeralWhipSession();
+    this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
     if (this.state.joinedChannelId !== null) {
@@ -621,14 +684,26 @@ export class MumboWebClientController {
       const startMs = performance.now();
       await this.api.healthz();
       const serverRttMs = Math.max(0, Math.round(performance.now() - startMs));
+      const expectedScope = this.sessionScopeGeneration;
+      const startEventSeq = this.eventSequenceApplied;
       const [serverInfo, channels, participants] = await Promise.all([
         this.api.getServerInfo(),
-        this.api.listChannels(),
+        this.api.listChannels(this.activeJoinToken ?? undefined),
         this.api.listPresence(),
       ]);
-      if (gen !== this.serverConnectGen || this.disposed) return false;
+      if (
+        gen !== this.serverConnectGen ||
+        expectedScope !== this.sessionScopeGeneration ||
+        this.disposed
+      ) {
+        return false;
+      }
 
       const selectedChannelId = this.pickInitialChannel(channels);
+      const nextUnread =
+        this.eventSequenceApplied === startEventSeq
+          ? this.extractChannelUnreadCounts(channels, this.state.unreadCountByChannel)
+          : this.state.unreadCountByChannel;
       this.patch({
         serverConnected: true,
         serverConnecting: false,
@@ -636,6 +711,7 @@ export class MumboWebClientController {
         serverRttMs,
         channels,
         participants,
+        unreadCountByChannel: nextUnread,
         selectedChannelId,
         serverError: null,
       });
@@ -644,9 +720,10 @@ export class MumboWebClientController {
       if (selectedChannelId) {
         this.syncMcpSelection(selectedChannelId);
         void this.refreshChannelLive(selectedChannelId);
+        void this.loadChannelHistory(selectedChannelId);
       }
 
-      this.startEventStream(serverUrl);
+      this.startEventStream(serverUrl, this.activeJoinToken);
       this.pushToast("success", `Connected to ${serverInfo.name}`, `${channels.length} channels`);
 
       // If opened via invite URL with a target channel, auto-select it cleanly.
@@ -668,20 +745,45 @@ export class MumboWebClientController {
   async refreshServerData(): Promise<void> {
     if (!this.api || !this.state.serverConnected) return;
     const gen = this.serverConnectGen;
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    const expectedToken = this.activeJoinToken;
+    const startEventSeq = this.eventSequenceApplied;
     try {
       const startMs = performance.now();
       const [channels, participants] = await Promise.all([
-        this.api.listChannels(),
+        this.api.listChannels(expectedToken ?? undefined),
         this.api.listPresence(),
       ]);
-      if (gen !== this.serverConnectGen || this.disposed || !this.state.serverConnected) {
+      if (
+        gen !== this.serverConnectGen ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.state.identity ||
+        expectedToken !== this.activeJoinToken ||
+        this.disposed ||
+        !this.state.serverConnected
+      ) {
+        return;
+      }
+      if (this.eventSequenceApplied !== startEventSeq) {
         return;
       }
       const serverRttMs = Math.max(0, Math.round(performance.now() - startMs));
-      this.patch({ channels, participants, serverRttMs });
+      const unreadCountByChannel = this.extractChannelUnreadCounts(
+        channels,
+        this.state.unreadCountByChannel,
+      );
+      this.patch({ channels, participants, unreadCountByChannel, serverRttMs });
       this.syncMcpChannels(channels);
     } catch (err) {
-      if (gen !== this.serverConnectGen || this.disposed || !this.state.serverConnected) {
+      if (
+        gen !== this.serverConnectGen ||
+        expectedScope !== this.sessionScopeGeneration ||
+        this.disposed ||
+        !this.state.serverConnected
+      ) {
         return;
       }
       const message = err instanceof Error ? err.message : "Failed to refresh channels";
@@ -814,8 +916,13 @@ export class MumboWebClientController {
         errorMessage: null,
       });
 
-      // Keep the active join JWT strictly in memory for authenticated attachment requests.
+      // Keep the active join JWT strictly in memory for authenticated attachment,
+      // read-receipt, and header-only Bearer SSE requests.
+      const prevToken = this.activeJoinToken;
       this.activeJoinToken = join.token;
+      if (this.state.serverUrl && (prevToken !== join.token || !this.eventStream)) {
+        this.startEventStream(this.state.serverUrl, join.token);
+      }
       this.registerChatStreamHandlers(join.channel_id);
       if (this.channelSwitchAbort === abortController) {
         this.channelSwitchAbort = null;
@@ -837,6 +944,8 @@ export class MumboWebClientController {
       this.appendSystemMessage(join.channel_id, `Joined ${resolvedName} as ${join.display_name}`);
       this.pushToast("success", `Joined ${resolvedName}`);
       void this.refreshChannelLive(join.channel_id);
+      void this.loadChannelHistory(join.channel_id);
+      void this.refreshChannelReadCursors(join.channel_id);
       return true;
     } catch (err) {
       if (isStale()) {
@@ -890,6 +999,8 @@ export class MumboWebClientController {
     const prevChannelId = this.state.joinedChannelId;
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true });
     this.clearStreamHandlers();
+    this.stopEventStream();
+    this.clearReadReceiptAndSyncState(false);
     this.clearAttachmentSessionState(false);
     try {
       await this.session.disconnect();
@@ -901,6 +1012,7 @@ export class MumboWebClientController {
     this.patch({
       joinedChannelId: null,
       joinedRoomName: null,
+      eventStreamState: "closed",
       channelSwitch: {
         ...INITIAL_CHANNEL_SWITCH_STATE,
         generation: this.channelSwitchGen,
@@ -929,9 +1041,11 @@ export class MumboWebClientController {
     await this.stopLoopback();
     await this.localMicPreview.stopAll();
     this.serverConnectGen += 1;
+    this.sessionScopeGeneration += 1;
     this.stopEventStream();
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
     this.clearStreamHandlers();
+    this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
     try {
       await this.session.disconnect();
@@ -1547,6 +1661,548 @@ export class MumboWebClientController {
     return this.attachmentCache.getStats();
   }
 
+  getCachedAttachmentUrl(
+    attachmentId: string,
+    variant: AttachmentVariant = "original",
+  ): string | null {
+    if (!isValidAttachmentId(attachmentId)) return null;
+    const cached = this.attachmentCache.get({
+      serverUrl: this.state.serverUrl,
+      identity: this.state.identity,
+      attachmentId,
+      variant,
+    });
+    return cached?.objectUrl ?? null;
+  }
+
+  getPrefetchedDimensions(attachmentId: string): { width: number; height: number } | null {
+    return this.prefetchedDimensionsById.get(attachmentId) ?? null;
+  }
+
+  /**
+   * Prefetches the `"original"` image blob into the bounded LRU cache and
+   * decodes `naturalWidth` / `naturalHeight` ahead of Quick Look presentation
+   * so opening the modal is single-phase with zero flash and zero size jump.
+   */
+  async prefetchAttachmentOriginal(attachmentId: string): Promise<string | null> {
+    const url = await this.loadAttachmentPreviewUrl(attachmentId, "original");
+    if (!url) return null;
+    if (
+      !this.prefetchedDimensionsById.has(attachmentId) &&
+      typeof Image === "function"
+    ) {
+      const expectedScope = this.sessionScopeGeneration;
+      const expectedToken = this.activeJoinToken;
+      await new Promise<void>((resolve) => {
+        const img = new Image();
+        const done = () => {
+          if (
+            expectedScope === this.sessionScopeGeneration &&
+            expectedToken === this.activeJoinToken &&
+            img.naturalWidth > 0 &&
+            img.naturalHeight > 0
+          ) {
+            this.prefetchedDimensionsById.set(attachmentId, {
+              width: img.naturalWidth,
+              height: img.naturalHeight,
+            });
+          }
+          resolve();
+        };
+        img.onload = done;
+        img.onerror = () => resolve();
+        img.src = url;
+        if (typeof img.decode === "function") {
+          void img.decode().then(done).catch(() => resolve());
+        }
+      });
+    }
+    return url;
+  }
+
+  // MARK: - Persistent Chat History & Authoritative Read Receipts (#523)
+
+  private extractChannelUnreadCounts(
+    channels: readonly Channel[],
+    base: Readonly<Record<string, number>>,
+  ): Record<string, number> {
+    const next: Record<string, number> = { ...base };
+    for (const ch of channels) {
+      if (typeof ch.unread_count === "number" && Number.isFinite(ch.unread_count)) {
+        next[ch.id] = Math.max(0, Math.floor(ch.unread_count));
+      }
+    }
+    return next;
+  }
+
+  async loadChannelHistory(
+    channelId: string,
+    options: { before?: string; limit?: number } = {},
+  ): Promise<boolean> {
+    const api = this.api;
+    if (!api || !channelId.trim()) return false;
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    const expectedToken = this.activeJoinToken;
+    const startEventSeq = this.eventSequenceApplied;
+    try {
+      const res = await api.listChannelMessages(channelId, {
+        before: options.before,
+        limit: options.limit ?? 50,
+        token: expectedToken ?? undefined,
+      });
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.state.identity ||
+        expectedToken !== this.activeJoinToken
+      ) {
+        return false;
+      }
+
+      const incomingEntries = res.messages
+        .slice()
+        .reverse()
+        .map((dto) => dtoToChatMessageEntry(dto, channelId));
+      const existingEntries = this.state.messagesByChannel[channelId] ?? [];
+      const mergedMessages = dedupeAndMergeMessages(existingEntries, incomingEntries);
+
+      let nextReadCursorsByChannel = this.state.readCursorsByChannel;
+      let nextUnreadByChannel = this.state.unreadCountByChannel;
+      const isFreshSnapshot = this.eventSequenceApplied === startEventSeq;
+
+      if (res.read_cursor) {
+        const currentList = nextReadCursorsByChannel[channelId] ?? [];
+        const existingSelf = currentList.find((c) => c.identity === res.read_cursor!.identity);
+        const isAdvancingOrInitial =
+          !existingSelf || shouldAdvanceReadCursor(existingSelf, res.read_cursor);
+        const reportedSelf = this.lastReportedChannelCursorByChannel.get(channelId);
+        const notBehindLocalReported =
+          !reportedSelf || !shouldAdvanceReadCursor(res.read_cursor, reportedSelf);
+
+        nextReadCursorsByChannel = {
+          ...nextReadCursorsByChannel,
+          [channelId]: mergeChannelReadCursors(currentList, [res.read_cursor]),
+        };
+
+        if (
+          isFreshSnapshot &&
+          this.state.selectedChannelId !== channelId &&
+          isAdvancingOrInitial &&
+          notBehindLocalReported
+        ) {
+          nextUnreadByChannel = {
+            ...nextUnreadByChannel,
+            [channelId]: Math.max(0, Math.floor(res.read_cursor.unread_count)),
+          };
+        }
+      }
+
+      if (res.read_cursors && res.read_cursors.length > 0) {
+        const currentList = nextReadCursorsByChannel[channelId] ?? [];
+        nextReadCursorsByChannel = {
+          ...nextReadCursorsByChannel,
+          [channelId]: mergeChannelReadCursors(currentList, res.read_cursors),
+        };
+      }
+
+      this.patch({
+        messagesByChannel: {
+          ...this.state.messagesByChannel,
+          [channelId]: mergedMessages,
+        },
+        readCursorsByChannel: nextReadCursorsByChannel,
+        unreadCountByChannel: nextUnreadByChannel,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async refreshChannelReadCursors(channelId: string): Promise<boolean> {
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token || !channelId.trim()) return false;
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    const startEventSeq = this.eventSequenceApplied;
+    try {
+      const res = await api.getChannelReadCursors(channelId, token);
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.state.identity ||
+        token !== this.activeJoinToken ||
+        this.eventSequenceApplied !== startEventSeq
+      ) {
+        return false;
+      }
+      const existingList = this.state.readCursorsByChannel[channelId] ?? [];
+      this.patch({
+        readCursorsByChannel: {
+          ...this.state.readCursorsByChannel,
+          [channelId]: mergeChannelReadCursors(existingList, res.read_cursors),
+        },
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  scheduleMarkChannelRead(channelId: string, messageId: string, seq?: number): void {
+    const trimmedChannel = channelId.trim();
+    const trimmedMsg = messageId.trim();
+    if (!trimmedChannel || !trimmedMsg || !this.activeJoinToken) return;
+    const lastReported = this.lastReportedChannelCursorByChannel.get(trimmedChannel);
+    if (
+      lastReported &&
+      !shouldAdvanceReadCursor(lastReported, {
+        last_read_message_id: trimmedMsg,
+        last_read_seq: seq,
+      })
+    ) {
+      return;
+    }
+    const existingTimer = this.channelReadDebounceTimers.get(trimmedChannel);
+    if (existingTimer) clearTimeout(existingTimer);
+
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    const expectedToken = this.activeJoinToken;
+
+    const timer = setTimeout(() => {
+      this.channelReadDebounceTimers.delete(trimmedChannel);
+      void this.flushChannelReadCursor(
+        trimmedChannel,
+        trimmedMsg,
+        seq,
+        expectedScope,
+        expectedServerUrl,
+        expectedIdentity,
+        expectedToken,
+      );
+    }, this.readCursorDebounceMs);
+    this.channelReadDebounceTimers.set(trimmedChannel, timer);
+  }
+
+  private async flushChannelReadCursor(
+    channelId: string,
+    messageId: string,
+    seq: number | undefined,
+    expectedScope: number,
+    expectedServerUrl: string,
+    expectedIdentity: string,
+    expectedToken: string,
+  ): Promise<void> {
+    if (
+      this.disposed ||
+      !this.api ||
+      expectedScope !== this.sessionScopeGeneration ||
+      expectedServerUrl !== this.state.serverUrl ||
+      expectedIdentity !== this.state.identity ||
+      expectedToken !== this.activeJoinToken
+    ) {
+      return;
+    }
+    const startEventSeq = this.eventSequenceApplied;
+    const prevReported = this.lastReportedChannelCursorByChannel.get(channelId);
+    if (
+      prevReported &&
+      !shouldAdvanceReadCursor(prevReported, {
+        last_read_message_id: messageId,
+        last_read_seq: seq,
+      })
+    ) {
+      return;
+    }
+    try {
+      const cursor = await this.api.putChannelReadCursor(
+        channelId,
+        { last_read_message_id: messageId },
+        expectedToken,
+      );
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.state.identity ||
+        expectedToken !== this.activeJoinToken
+      ) {
+        return;
+      }
+      this.lastReportedChannelCursorByChannel.set(channelId, {
+        last_read_message_id: cursor.last_read_message_id,
+        last_read_seq: cursor.last_read_seq,
+      });
+      const existingList = this.state.readCursorsByChannel[channelId] ?? [];
+      const nextReadCursorsByChannel = {
+        ...this.state.readCursorsByChannel,
+        [channelId]: mergeChannelReadCursors(existingList, [cursor]),
+      };
+      const existingSelf = existingList.find((c) => c.identity === cursor.identity);
+      const isAdvancingOrInitial =
+        !existingSelf || shouldAdvanceReadCursor(existingSelf, cursor);
+      const canOverwriteUnread =
+        this.eventSequenceApplied === startEventSeq && isAdvancingOrInitial;
+      const nextUnread = canOverwriteUnread
+        ? {
+            ...this.state.unreadCountByChannel,
+            [channelId]: Math.max(0, Math.floor(cursor.unread_count)),
+          }
+        : this.state.unreadCountByChannel;
+      this.patch({
+        readCursorsByChannel: nextReadCursorsByChannel,
+        unreadCountByChannel: nextUnread,
+      });
+    } catch {
+      // Best-effort monotonic cursor update.
+    }
+  }
+
+  async loadDirectMessages(
+    peerIdentity: string,
+    options: { before?: string; limit?: number } = {},
+  ): Promise<boolean> {
+    const api = this.api;
+    const token = this.activeJoinToken;
+    const trimmedPeer = peerIdentity.trim();
+    if (!api || !token || !trimmedPeer) return false;
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    const startEventSeq = this.eventSequenceApplied;
+    try {
+      const res = await api.listDirectMessages(trimmedPeer, {
+        token,
+        before: options.before,
+        limit: options.limit ?? 50,
+      });
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.state.identity ||
+        token !== this.activeJoinToken
+      ) {
+        return false;
+      }
+
+      const incoming = res.messages
+        .slice()
+        .reverse()
+        .map((dto) => dtoToChatMessageEntry(dto));
+      const existing = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+      const merged = dedupeAndMergeMessages(existing, incoming);
+
+      const isFreshSnapshot = this.eventSequenceApplied === startEventSeq;
+      let nextSelfByPeer = this.state.directReadCursorsByPeer;
+      let nextPeerReceipts = this.state.directPeerReceiptsByPeer;
+      let nextUnreadByPeer = this.state.unreadCountByPeer;
+
+      if (res.self_cursor) {
+        const existingSelf = nextSelfByPeer[trimmedPeer];
+        const isAdvancingOrInitial =
+          !existingSelf || shouldAdvanceReadCursor(existingSelf, res.self_cursor);
+        const reportedSelf = this.lastReportedDirectCursorByPeer.get(trimmedPeer);
+        const notBehindLocal =
+          !reportedSelf || !shouldAdvanceReadCursor(res.self_cursor, reportedSelf);
+        if (isAdvancingOrInitial) {
+          nextSelfByPeer = { ...nextSelfByPeer, [trimmedPeer]: res.self_cursor };
+        }
+        if (isFreshSnapshot && isAdvancingOrInitial && notBehindLocal) {
+          nextUnreadByPeer = {
+            ...nextUnreadByPeer,
+            [trimmedPeer]: Math.max(0, Math.floor(res.self_cursor.unread_count)),
+          };
+        }
+      }
+
+      if (res.peer_cursor) {
+        const existingPeer = nextPeerReceipts[trimmedPeer];
+        if (!existingPeer || shouldAdvanceReadCursor(existingPeer, res.peer_cursor)) {
+          nextPeerReceipts = { ...nextPeerReceipts, [trimmedPeer]: res.peer_cursor };
+        }
+      }
+
+      this.patch({
+        directMessagesByPeer: {
+          ...this.state.directMessagesByPeer,
+          [trimmedPeer]: merged,
+        },
+        directReadCursorsByPeer: nextSelfByPeer,
+        directPeerReceiptsByPeer: nextPeerReceipts,
+        unreadCountByPeer: nextUnreadByPeer,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async refreshDirectReadCursor(peerIdentity: string): Promise<boolean> {
+    const api = this.api;
+    const token = this.activeJoinToken;
+    const trimmedPeer = peerIdentity.trim();
+    if (!api || !token || !trimmedPeer) return false;
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    const startEventSeq = this.eventSequenceApplied;
+    try {
+      const res = await api.getDirectReadCursor(trimmedPeer, token);
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.state.identity ||
+        token !== this.activeJoinToken ||
+        this.eventSequenceApplied !== startEventSeq
+      ) {
+        return false;
+      }
+      const existingSelf = this.state.directReadCursorsByPeer[trimmedPeer];
+      const isAdvancingOrInitial =
+        !existingSelf || shouldAdvanceReadCursor(existingSelf, res.self_cursor);
+      const nextSelfByPeer = isAdvancingOrInitial
+        ? { ...this.state.directReadCursorsByPeer, [trimmedPeer]: res.self_cursor }
+        : this.state.directReadCursorsByPeer;
+      const nextUnreadByPeer = isAdvancingOrInitial
+        ? {
+            ...this.state.unreadCountByPeer,
+            [trimmedPeer]: Math.max(0, Math.floor(res.self_cursor.unread_count)),
+          }
+        : this.state.unreadCountByPeer;
+      let nextPeerReceipts = this.state.directPeerReceiptsByPeer;
+      if (res.peer_cursor) {
+        const existingPeer = nextPeerReceipts[trimmedPeer];
+        if (!existingPeer || shouldAdvanceReadCursor(existingPeer, res.peer_cursor)) {
+          nextPeerReceipts = { ...nextPeerReceipts, [trimmedPeer]: res.peer_cursor };
+        }
+      }
+      this.patch({
+        directReadCursorsByPeer: nextSelfByPeer,
+        directPeerReceiptsByPeer: nextPeerReceipts,
+        unreadCountByPeer: nextUnreadByPeer,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  scheduleMarkDirectRead(peerIdentity: string, messageId: string, seq?: number): void {
+    const trimmedPeer = peerIdentity.trim();
+    const trimmedMsg = messageId.trim();
+    if (!trimmedPeer || !trimmedMsg || !this.activeJoinToken) return;
+    const lastReported = this.lastReportedDirectCursorByPeer.get(trimmedPeer);
+    if (
+      lastReported &&
+      !shouldAdvanceReadCursor(lastReported, {
+        last_read_message_id: trimmedMsg,
+        last_read_seq: seq,
+      })
+    ) {
+      return;
+    }
+    const existingTimer = this.directReadDebounceTimers.get(trimmedPeer);
+    if (existingTimer) clearTimeout(existingTimer);
+
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    const expectedToken = this.activeJoinToken;
+
+    const timer = setTimeout(() => {
+      this.directReadDebounceTimers.delete(trimmedPeer);
+      void this.flushDirectReadCursor(
+        trimmedPeer,
+        trimmedMsg,
+        seq,
+        expectedScope,
+        expectedServerUrl,
+        expectedIdentity,
+        expectedToken,
+      );
+    }, this.readCursorDebounceMs);
+    this.directReadDebounceTimers.set(trimmedPeer, timer);
+  }
+
+  private async flushDirectReadCursor(
+    peerIdentity: string,
+    messageId: string,
+    _seq: number | undefined,
+    expectedScope: number,
+    expectedServerUrl: string,
+    expectedIdentity: string,
+    expectedToken: string,
+  ): Promise<void> {
+    if (
+      this.disposed ||
+      !this.api ||
+      expectedScope !== this.sessionScopeGeneration ||
+      expectedServerUrl !== this.state.serverUrl ||
+      expectedIdentity !== this.state.identity ||
+      expectedToken !== this.activeJoinToken
+    ) {
+      return;
+    }
+    const startEventSeq = this.eventSequenceApplied;
+    try {
+      const res = await this.api.putDirectReadCursor(
+        peerIdentity,
+        { last_read_message_id: messageId },
+        expectedToken,
+      );
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.state.identity ||
+        expectedToken !== this.activeJoinToken
+      ) {
+        return;
+      }
+      this.lastReportedDirectCursorByPeer.set(peerIdentity, {
+        last_read_message_id: res.self_cursor.last_read_message_id,
+        last_read_seq: res.self_cursor.last_read_seq,
+      });
+      const existingSelf = this.state.directReadCursorsByPeer[peerIdentity];
+      const isAdvancingOrInitial =
+        !existingSelf || shouldAdvanceReadCursor(existingSelf, res.self_cursor);
+      const nextSelfByPeer = isAdvancingOrInitial
+        ? { ...this.state.directReadCursorsByPeer, [peerIdentity]: res.self_cursor }
+        : this.state.directReadCursorsByPeer;
+      const nextUnreadByPeer =
+        this.eventSequenceApplied === startEventSeq && isAdvancingOrInitial
+          ? {
+              ...this.state.unreadCountByPeer,
+              [peerIdentity]: Math.max(0, Math.floor(res.self_cursor.unread_count)),
+            }
+          : this.state.unreadCountByPeer;
+      let nextPeerReceipts = this.state.directPeerReceiptsByPeer;
+      if (res.peer_cursor) {
+        const existingPeer = nextPeerReceipts[peerIdentity];
+        if (!existingPeer || shouldAdvanceReadCursor(existingPeer, res.peer_cursor)) {
+          nextPeerReceipts = { ...nextPeerReceipts, [peerIdentity]: res.peer_cursor };
+        }
+      }
+      this.patch({
+        directReadCursorsByPeer: nextSelfByPeer,
+        directPeerReceiptsByPeer: nextPeerReceipts,
+        unreadCountByPeer: nextUnreadByPeer,
+      });
+    } catch {
+      // Zero logging of DM cursors or tokens.
+    }
+  }
+
   async sendChatMessage(
     rawBody: string,
     retryMessageId?: string,
@@ -1622,7 +2278,7 @@ export class MumboWebClientController {
       // does not expire them. Failures fall back gracefully to LiveKit stream delivery.
       if (this.api && this.activeJoinToken && (attachmentIds.length > 0 || body.length > 0)) {
         try {
-          await this.api.sendChannelMessage(
+          const created = await this.api.sendChannelMessage(
             channelId,
             {
               client_msg_id: msgId,
@@ -1632,6 +2288,16 @@ export class MumboWebClientController {
             },
             this.activeJoinToken,
           );
+          if (created?.message) {
+            const canonical = dtoToChatMessageEntry(created.message, channelId);
+            const existing = this.state.messagesByChannel[channelId] ?? [];
+            this.patch({
+              messagesByChannel: {
+                ...this.state.messagesByChannel,
+                [channelId]: dedupeAndMergeMessages(existing, [canonical]),
+              },
+            });
+          }
         } catch {
           // Keep LiveKit text stream delivery active for real-time peers.
         }
@@ -2155,6 +2821,7 @@ export class MumboWebClientController {
     this.stopEventStream();
     this.wipeEphemeralWhipSession();
     this.clearStreamHandlers();
+    this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
     this.unsubSession?.();
     this.unsubExtended?.();
@@ -2193,14 +2860,22 @@ export class MumboWebClientController {
     return match?.name ?? channelId;
   }
 
-  private startEventStream(serverUrl: string): void {
+  private startEventStream(serverUrl: string, bearerToken: string | null = null): void {
     this.stopEventStream();
+    const trimmedToken = bearerToken?.trim() ?? "";
+    this.activeEventStreamToken = trimmedToken.length > 0 ? trimmedToken : null;
     try {
       const stream = new MumboEventStreamClient({
         baseUrl: serverUrl,
+        bearerToken: this.activeEventStreamToken,
+        fetchImpl: this.fetchImpl,
         onEvent: (event) => this.handlePublicEvent(event),
         onLag: () => {
           void this.refreshServerData();
+          const activeId = this.state.selectedChannelId ?? this.state.joinedChannelId;
+          if (activeId) {
+            void this.loadChannelHistory(activeId);
+          }
         },
         onStateChange: (eventStreamState) => {
           this.patch({ eventStreamState });
@@ -2209,11 +2884,13 @@ export class MumboWebClientController {
       this.eventStream = stream;
       stream.start();
     } catch {
+      this.activeEventStreamToken = null;
       this.patch({ eventStreamState: "closed" });
     }
   }
 
   private stopEventStream(): void {
+    this.activeEventStreamToken = null;
     if (this.eventStream) {
       this.eventStream.stop();
       this.eventStream = null;
@@ -2221,6 +2898,10 @@ export class MumboWebClientController {
   }
 
   private handlePublicEvent(event: PublicEvent): void {
+    // Unconditionally advance sequence on every applied SSE event so late HTTP
+    // snapshots never clobber fresher server push state.
+    this.eventSequenceApplied += 1;
+
     const next = applyPublicEvent(
       this.state.channels,
       this.state.participants,
@@ -2234,6 +2915,12 @@ export class MumboWebClientController {
 
     let nextSubscribed = this.state.subscribedStreamIds;
     let nextWatched = this.state.watchedStreamId;
+    let nextMessagesByChannel = this.state.messagesByChannel;
+    let nextReadCursorsByChannel = this.state.readCursorsByChannel;
+    let nextDirectReadCursorsByPeer = this.state.directReadCursorsByPeer;
+    let nextDirectPeerReceiptsByPeer = this.state.directPeerReceiptsByPeer;
+    let nextUnreadByChannel = this.state.unreadCountByChannel;
+    let nextUnreadByPeer = this.state.unreadCountByPeer;
 
     if (event.type === "live_stream_ended" || event.type === "channel_deleted") {
       const survivingStreamIds = new Set<string>();
@@ -2249,16 +2936,73 @@ export class MumboWebClientController {
       }
     }
 
+    if (next.messageCreated) {
+      const { channelId, entry } = next.messageCreated;
+      const existing = nextMessagesByChannel[channelId] ?? [];
+      nextMessagesByChannel = {
+        ...nextMessagesByChannel,
+        [channelId]: dedupeAndMergeMessages(existing, [entry]),
+      };
+      this.clearPendingChatTimer(entry.id);
+      if (entry.clientMsgId) this.clearPendingChatTimer(entry.clientMsgId);
+
+      const isSelf = Boolean(this.state.identity) && entry.senderId === this.state.identity;
+      if (!isSelf && this.state.selectedChannelId !== channelId) {
+        nextUnreadByChannel = {
+          ...nextUnreadByChannel,
+          [channelId]: (nextUnreadByChannel[channelId] ?? 0) + 1,
+        };
+      }
+    }
+
+    if (next.readCursorUpdated) {
+      const applied = applyReadCursorUpdatedEvent({
+        payload: next.readCursorUpdated,
+        localIdentity: this.state.identity,
+        readCursorsByChannel: nextReadCursorsByChannel,
+        directReadCursorsByPeer: nextDirectReadCursorsByPeer,
+        directPeerReceiptsByPeer: nextDirectPeerReceiptsByPeer,
+        unreadCountByChannel: nextUnreadByChannel,
+        unreadCountByPeer: nextUnreadByPeer,
+      });
+      if (applied.applied) {
+        nextReadCursorsByChannel = applied.readCursorsByChannel;
+        nextDirectReadCursorsByPeer = applied.directReadCursorsByPeer;
+        nextDirectPeerReceiptsByPeer = applied.directPeerReceiptsByPeer;
+        nextUnreadByChannel = applied.unreadCountByChannel;
+        nextUnreadByPeer = applied.unreadCountByPeer;
+      }
+    }
+
     this.patch({
       channels: next.channels,
       participants: next.participants,
       liveStreamsByChannel: nextLiveMap,
+      messagesByChannel: nextMessagesByChannel,
+      readCursorsByChannel: nextReadCursorsByChannel,
+      directReadCursorsByPeer: nextDirectReadCursorsByPeer,
+      directPeerReceiptsByPeer: nextDirectPeerReceiptsByPeer,
+      unreadCountByChannel: nextUnreadByChannel,
+      unreadCountByPeer: nextUnreadByPeer,
       subscribedStreamIds: nextSubscribed,
       watchedStreamId: nextWatched,
       selectedChannelId: activeChannelStillExists
         ? this.state.selectedChannelId
         : (next.channels[0]?.id ?? null),
     });
+
+    if (
+      next.messageCreated &&
+      next.messageCreated.entry.senderId !== this.state.identity &&
+      this.state.selectedChannelId === next.messageCreated.channelId &&
+      this.activeJoinToken
+    ) {
+      this.scheduleMarkChannelRead(
+        next.messageCreated.channelId,
+        next.messageCreated.entry.id,
+        next.messageCreated.entry.seq,
+      );
+    }
 
     if (
       event.type === "live_stream_started" ||
@@ -2385,6 +3129,7 @@ export class MumboWebClientController {
       isLocalSpeaking,
       activeSpeakerIds,
     });
+    void this.localMicPreview.setMutedMonitorAllowed(this.shouldAllowMutedMicMonitor());
   }
 
   private handleExtendedSnapshot(ext: LiveKitExtendedSnapshot): void {
@@ -2410,6 +3155,7 @@ export class MumboWebClientController {
         ? { isScreenSharing: ext.is_screen_sharing }
         : {}),
     });
+    void this.localMicPreview.setMutedMonitorAllowed(this.shouldAllowMutedMicMonitor());
     if (ext.duplicate_identity_kicked) {
       this.pushToast("error", "Disconnected", "Another session joined with your identity.");
     }
@@ -2518,11 +3264,7 @@ export class MumboWebClientController {
 
   private upsertMessage(channelId: string, entry: ChatMessageEntry): void {
     const existing = this.state.messagesByChannel[channelId] ?? [];
-    const idx = existing.findIndex((m) => m.id === entry.id);
-    const nextList =
-      idx >= 0
-        ? existing.map((m, i) => (i === idx ? entry : m))
-        : [...existing.slice(-249), entry];
+    const nextList = dedupeAndMergeMessages(existing, [entry], 250);
     this.patch({
       messagesByChannel: {
         ...this.state.messagesByChannel,
@@ -2632,9 +3374,36 @@ export class MumboWebClientController {
     this.patch({ pendingAttachmentsByChannel: nextMap });
   }
 
+  private clearReadReceiptAndSyncState(clearMessages: boolean): void {
+    for (const timer of this.channelReadDebounceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.channelReadDebounceTimers.clear();
+    for (const timer of this.directReadDebounceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.directReadDebounceTimers.clear();
+    this.lastReportedChannelCursorByChannel.clear();
+    this.lastReportedDirectCursorByPeer.clear();
+
+    const partial: Partial<WebAppViewState> = {
+      readCursorsByChannel: {},
+      directReadCursorsByPeer: {},
+      directPeerReceiptsByPeer: {},
+      unreadCountByPeer: {},
+      directMessagesByPeer: {},
+    };
+    if (clearMessages) {
+      partial.unreadCountByChannel = {};
+      partial.messagesByChannel = {};
+    }
+    this.patch(partial);
+  }
+
   private clearAttachmentSessionState(clearMetadata: boolean): void {
     this.activeJoinToken = null;
     this.inflightAttachmentLoads.clear();
+    this.prefetchedDimensionsById.clear();
     this.attachmentCache.clearAll();
     for (const list of Object.values(this.state.pendingAttachmentsByChannel)) {
       for (const item of list) {

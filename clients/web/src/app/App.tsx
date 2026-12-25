@@ -199,6 +199,21 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       controller.loadAttachmentPreviewUrl(attachmentId, variant, options),
     [controller],
   );
+  const handlePrefetchOriginal = useCallback(
+    (attachmentId: string) => {
+      void controller.prefetchAttachmentOriginal(attachmentId);
+    },
+    [controller],
+  );
+  const handleGetCachedAttachmentUrl = useCallback(
+    (attachmentId: string, variant: AttachmentVariant) =>
+      controller.getCachedAttachmentUrl(attachmentId, variant),
+    [controller],
+  );
+  const handleGetPrefetchedDimensions = useCallback(
+    (attachmentId: string) => controller.getPrefetchedDimensions(attachmentId),
+    [controller],
+  );
   const handleDownloadAttachment = useCallback(
     (attachmentId: string) => controller.downloadAttachmentFile(attachmentId),
     [controller],
@@ -588,6 +603,10 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   }
                   if (!splitEnabled) setCompactPane("chat");
                 }}
+                onCopyChannelInvite={(channelId) => {
+                  controller.selectChannel(channelId);
+                  void handleCopyInvite();
+                }}
               />
             )}
 
@@ -621,6 +640,9 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   onRetryAttachment={handleRetryAttachment}
                   onRemoveAttachment={handleRemoveAttachment}
                   onLoadAttachmentUrl={handleLoadAttachmentUrl}
+                  onPrefetchOriginal={handlePrefetchOriginal}
+                  getCachedAttachmentUrl={handleGetCachedAttachmentUrl}
+                  getPrefetchedDimensions={handleGetPrefetchedDimensions}
                   onDownloadAttachment={handleDownloadAttachment}
                   onNotify={handleNotify}
                 />

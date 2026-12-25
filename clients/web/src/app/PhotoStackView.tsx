@@ -36,8 +36,10 @@ export interface PhotoStackViewProps {
     variant: AttachmentVariant,
     options?: { forceRevalidate?: boolean },
   ) => Promise<string | null>;
+  onPrefetchOriginal?: (attachmentId: string) => void;
   onOpen: (payload: PhotoOpenPayload) => void;
   onStackDragChange?: (dragging: boolean) => void;
+  onStackInteractionLockChange?: (locked: boolean) => void;
 }
 
 function usePrefersReducedMotion(): boolean {
@@ -107,6 +109,7 @@ function SinglePhotoCard({
   attachmentId,
   metadata,
   onLoadAttachmentUrl,
+  onPrefetchOriginal,
   onOpen,
   tileClassName,
   showCaptionOverlay = false,
@@ -114,6 +117,7 @@ function SinglePhotoCard({
   attachmentId: string;
   metadata?: Attachment;
   onLoadAttachmentUrl?: PhotoStackViewProps["onLoadAttachmentUrl"];
+  onPrefetchOriginal?: (attachmentId: string) => void;
   onOpen: (payload: PhotoOpenPayload) => void;
   tileClassName?: string;
   showCaptionOverlay?: boolean;
@@ -170,6 +174,7 @@ function SinglePhotoCard({
     <div
       class={`chat-attachment-card${tileClassName ? ` ${tileClassName}` : ""}${url ? " loaded" : " placeholder"}`}
       style={cardStyle}
+      onPointerEnter={() => onPrefetchOriginal?.(attachmentId)}
     >
       {url ? (
         <button
@@ -177,6 +182,7 @@ function SinglePhotoCard({
           type="button"
           class="chat-attachment-open-btn"
           data-quicklook-trigger="true"
+          onFocus={() => onPrefetchOriginal?.(attachmentId)}
           onClick={(e) => openFromEl(e.currentTarget as HTMLElement)}
           onKeyDown={handleKeyDown}
           aria-label="Open image attachment in Quick Look preview (Space)"
@@ -265,8 +271,10 @@ export function PhotoStackView({
   metadataById,
   isSelf,
   onLoadAttachmentUrl,
+  onPrefetchOriginal,
   onOpen,
   onStackDragChange,
+  onStackInteractionLockChange,
 }: PhotoStackViewProps) {
   const [mode, setMode] = useState<"stack" | "grid">("stack");
   const [activeIndex, setActiveIndex] = useState(0);
@@ -290,8 +298,9 @@ export function PhotoStackView({
   useEffect(() => {
     return () => {
       onStackDragChange?.(false);
+      onStackInteractionLockChange?.(false);
     };
-  }, [onStackDragChange]);
+  }, [onStackDragChange, onStackInteractionLockChange]);
 
   if (count === 0) return null;
 
@@ -304,6 +313,7 @@ export function PhotoStackView({
           attachmentId={id}
           metadata={metadataById[id]}
           onLoadAttachmentUrl={onLoadAttachmentUrl}
+          onPrefetchOriginal={onPrefetchOriginal}
           onOpen={onOpen}
         />
       </div>
@@ -333,6 +343,7 @@ export function PhotoStackView({
               attachmentId={attId}
               metadata={metadataById[attId]}
               onLoadAttachmentUrl={onLoadAttachmentUrl}
+              onPrefetchOriginal={onPrefetchOriginal}
               onOpen={(payload) =>
                 onOpen({ ...payload, groupIds: attachmentIds })
               }
@@ -374,6 +385,10 @@ export function PhotoStackView({
   };
 
   const handlePointerDown = (e: PointerEvent) => {
+    e.stopPropagation();
+    onStackInteractionLockChange?.(true);
+    const frontId = attachmentIds[safeIndex];
+    if (frontId) onPrefetchOriginal?.(frontId);
     const target = e.target as HTMLElement | null;
     if (target?.closest("button")) return;
     didSwipeRef.current = false;
@@ -388,9 +403,10 @@ export function PhotoStackView({
   const handlePointerMove = (e: PointerEvent) => {
     const start = dragStartRef.current;
     if (!start || start.pointerId !== e.pointerId) return;
+    e.stopPropagation();
     const dx = e.clientX - start.x;
     const dy = e.clientY - start.y;
-    if (!isDragging && Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+    if (!isDragging && Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy) * 0.9) {
       setIsDragging(true);
       onStackDragChange?.(true);
     }
@@ -399,12 +415,13 @@ export function PhotoStackView({
     }
   };
 
-  const finishDrag = (clientX: number, clientY: number) => {
+  const finishDrag = (e: PointerEvent) => {
+    e.stopPropagation();
     const start = dragStartRef.current;
     dragStartRef.current = null;
     if (start) {
-      const dx = clientX - start.x;
-      const dy = clientY - start.y;
+      const dx = e.clientX - start.x;
+      const dy = e.clientY - start.y;
       const commit = shouldCommitStackSwipe(dx, dy);
       if (commit !== 0) {
         didSwipeRef.current = true;
@@ -416,6 +433,7 @@ export function PhotoStackView({
     setIsDragging(false);
     setDragOffsetX(0);
     onStackDragChange?.(false);
+    onStackInteractionLockChange?.(false);
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
@@ -462,10 +480,22 @@ export function PhotoStackView({
         tabIndex={0}
         data-quicklook-trigger="true"
         aria-label={`Photo stack, ${count} images, showing ${safeIndex + 1} of ${count}`}
+        onPointerEnter={() => {
+          onStackInteractionLockChange?.(true);
+          const frontId = attachmentIds[safeIndex];
+          if (frontId) onPrefetchOriginal?.(frontId);
+        }}
+        onPointerLeave={() => {
+          if (!isDragging) onStackInteractionLockChange?.(false);
+        }}
+        onFocus={() => {
+          const frontId = attachmentIds[safeIndex];
+          if (frontId) onPrefetchOriginal?.(frontId);
+        }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
-        onPointerUp={(e) => finishDrag(e.clientX, e.clientY)}
-        onPointerCancel={(e) => finishDrag(e.clientX, e.clientY)}
+        onPointerUp={finishDrag}
+        onPointerCancel={finishDrag}
         onKeyDown={handleKeyDown}
         onClick={(e) => {
           const target = e.target as HTMLElement | null;

@@ -83,55 +83,23 @@ export function computeEffectiveShowsTail(
 }
 
 /**
- * Returns corner radii `[TL, TR, BL, BR]` matching the Apple benchmark matrix
- * with optional RTL horizontal mirroring.
+ * Returns uniform corner radii `[TL, TR, BL, BR]` matching the Apple
+ * `docs/ui-reference/imessage-chat-v2/` benchmark (all four corners identical
+ * across `single`/`first`/`middle`/`last` on both incoming and outgoing sides,
+ * in both LTR and RTL).
  */
 export function getBubbleCornerRadii(
-  position: BubblePosition,
-  isSelf: boolean,
-  rtl = false,
+  _position: BubblePosition,
+  _isSelf: boolean,
+  _rtl = false,
 ): BubbleCornerRadii {
   const outer = IMESSAGE_BUBBLE_METRICS.outerCornerRadiusPx;
-  const grouped = IMESSAGE_BUBBLE_METRICS.groupedCornerRadiusPx;
-
-  let radii: BubbleCornerRadii;
-  if (position === "single") {
-    radii = { topLeft: outer, topRight: outer, bottomLeft: outer, bottomRight: outer };
-  } else if (isSelf) {
-    switch (position) {
-      case "first":
-        radii = { topLeft: outer, topRight: outer, bottomLeft: outer, bottomRight: grouped };
-        break;
-      case "middle":
-        radii = { topLeft: outer, topRight: grouped, bottomLeft: outer, bottomRight: grouped };
-        break;
-      case "last":
-        radii = { topLeft: outer, topRight: grouped, bottomLeft: outer, bottomRight: outer };
-        break;
-    }
-  } else {
-    switch (position) {
-      case "first":
-        radii = { topLeft: outer, topRight: outer, bottomLeft: grouped, bottomRight: outer };
-        break;
-      case "middle":
-        radii = { topLeft: grouped, topRight: outer, bottomLeft: grouped, bottomRight: outer };
-        break;
-      case "last":
-        radii = { topLeft: grouped, topRight: outer, bottomLeft: outer, bottomRight: outer };
-        break;
-    }
-  }
-
-  if (rtl) {
-    return {
-      topLeft: radii.topRight,
-      topRight: radii.topLeft,
-      bottomLeft: radii.bottomRight,
-      bottomRight: radii.bottomLeft,
-    };
-  }
-  return radii;
+  return {
+    topLeft: outer,
+    topRight: outer,
+    bottomLeft: outer,
+    bottomRight: outer,
+  };
 }
 
 function isSameCalendarDay(a: Date, b: Date): boolean {
@@ -331,11 +299,85 @@ export function shouldTrackTimestampSwipe(
   dx: number,
   dy: number,
   isStackDragging: boolean,
+  isPointerInsideStack = false,
 ): boolean {
-  if (isStackDragging) return false;
+  if (isStackDragging || isPointerInsideStack) return false;
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return false;
   return dx < 0 && Math.abs(dx) > Math.abs(dy) * IMESSAGE_PHOTO_STACK_METRICS.swipeAxisRatio;
 }
+
+/**
+ * iMessage v2 composer rule: embedded trailing send button (`↑`) is visible
+ * only when trimmed text is non-empty or at least one attachment is queued.
+ */
+export function shouldShowInlineSendButton(
+  draft: string,
+  pendingAttachmentCount: number,
+): boolean {
+  if (draft.trim().length > 0) return true;
+  return Number.isFinite(pendingAttachmentCount) && pendingAttachmentCount > 0;
+}
+
+/**
+ * Caps unread badge text at `99+` matching `docs/ui-reference/imessage-chat-v2/`.
+ */
+export function formatUnreadBadgeCount(count: number | null | undefined): string | null {
+  if (typeof count !== "number" || !Number.isFinite(count) || count <= 0) {
+    return null;
+  }
+  const n = Math.floor(count);
+  if (n <= 0) return null;
+  return n > 99 ? "99+" : String(n);
+}
+
+export interface SendFileCandidate {
+  name: string;
+  type?: string;
+  size?: number;
+}
+
+export interface SendFileValidationResult<F extends SendFileCandidate = SendFileCandidate> {
+  supportedImages: F[];
+  unsupportedFiles: F[];
+  errorMessage: string | null;
+}
+
+/**
+ * Validates files chosen via the distinct "Send File" action.
+ * Currently the server attachment endpoint only supports PNG, JPEG, WebP, and
+ * GIF images — unsupported non-image files return a clear user-facing error.
+ */
+export function validateSendFileSelection<F extends SendFileCandidate>(
+  files: readonly F[],
+): SendFileValidationResult<F> {
+  const supportedImages: F[] = [];
+  const unsupportedFiles: F[] = [];
+  for (const file of files) {
+    if (isAllowedAttachmentMimeType((file.type ?? "").trim())) {
+      supportedImages.push(file);
+    } else {
+      unsupportedFiles.push(file);
+    }
+  }
+  if (unsupportedFiles.length === 0) {
+    return { supportedImages, unsupportedFiles, errorMessage: null };
+  }
+  const sample = unsupportedFiles[0];
+  const label = (sample.type ?? "").trim() || sample.name || "unknown";
+  const errorMessage =
+    unsupportedFiles.length === 1
+      ? `Unsupported file (${label}). Generic file attachments are not yet supported; choose a PNG, JPEG, WebP, or GIF image.`
+      : `${unsupportedFiles.length} unsupported files skipped (including ${label}). Generic file attachments are not yet supported; choose PNG, JPEG, WebP, or GIF images.`;
+  return { supportedImages, unsupportedFiles, errorMessage };
+}
+
+export const IMESSAGE_COMPOSER_V2_METRICS = Object.freeze({
+  plusButtonSizePx: 34,
+  fieldCornerRadiusPx: 20,
+  embeddedSendButtonSizePx: 28,
+  horizontalPaddingPx: 14,
+  verticalPaddingPx: 10,
+});
 
 export function clampTimestampSwipeOffset(
   dx: number,

@@ -3,7 +3,9 @@ import { test } from "node:test";
 
 import {
   MumboEventStreamClient,
+  SseLineParser,
   buildEventsStreamUrl,
+  sanitizeReadCursorPayload,
 } from "../src/events.ts";
 import type {
   EventSourceFactoryContext,
@@ -217,4 +219,158 @@ test("MumboEventStreamClient reconnects with bounded exponential backoff and pas
   assert.equal(client.getState(), "closed");
   assert.equal(errors.length, 1);
   assert.match(errors[0].message, /max attempts exceeded/);
+});
+
+test("MumboEventStreamClient uses header-only Bearer fetch streaming, parses message_created/read_cursor_updated, and preserves lastEventId when id is omitted", async () => {
+  const requests: Array<{ url: string; headers: Headers; signal: AbortSignal | null | undefined }> = [];
+  const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const encoder = new TextEncoder();
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(init?.headers);
+    requests.push({ url, headers, signal: init?.signal });
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controllers.push(controller);
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  };
+
+  const received: PublicEvent[] = [];
+  const messageEvents: PublicEvent[] = [];
+  const cursorEvents: PublicEvent[] = [];
+  const errors: Error[] = [];
+
+  const client = new MumboEventStreamClient({
+    baseUrl: "https://mumbo.example.com",
+    bearerToken: "jwt-secret-header-only",
+    fetchImpl: fakeFetch,
+    reconnectPolicy: { initialDelayMs: 50, maxDelayMs: 50, multiplier: 1, jitterRatio: 0, maxAttempts: 3 },
+    onEvent: (e) => received.push(e),
+    onError: (e) => errors.push(e),
+  });
+  client.subscribeMessageEvents((e) => messageEvents.push(e));
+  client.subscribeReadCursorEvents((e) => cursorEvents.push(e));
+
+  client.start();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "https://mumbo.example.com/api/v1/events");
+  assert.equal(requests[0].url.includes("token"), false, "SSE URL must NEVER carry query-string tokens");
+  assert.equal(requests[0].url.includes("jwt-secret-header-only"), false);
+  assert.equal(requests[0].headers.get("authorization"), "Bearer jwt-secret-header-only");
+  assert.equal(requests[0].headers.get("accept"), "text/event-stream");
+
+  // Push message_created with id: 42
+  controllers[0].enqueue(
+    encoder.encode(
+      `id: 42\nevent: message_created\ndata: ${JSON.stringify({
+        id: 42,
+        timestamp: "2026-12-26T00:00:00Z",
+        type: "message_created",
+        channel_id: "lobby",
+        message: {
+          id: "msg_42",
+          seq: 10,
+          client_msg_id: "uuid-42",
+          scope: "channel",
+          channel_id: "lobby",
+          sender_identity: "maya",
+          sender_display_name: "Maya",
+          body: "Hello from macOS!",
+          format: "plain",
+          created_at: "2026-12-26T00:00:00Z",
+        },
+      })}\n\n`,
+    ),
+  );
+
+  // Push DM read_cursor_updated WITHOUT id: line (wire omits id:, JSON id is 0)
+  controllers[0].enqueue(
+    encoder.encode(
+      `event: read_cursor_updated\ndata: ${JSON.stringify({
+        id: 0,
+        timestamp: "2026-12-26T00:00:05Z",
+        type: "read_cursor_updated",
+        identity: "maya",
+        read_cursor: {
+          scope: "direct",
+          identity: "maya",
+          peer_identity: "alice",
+          last_read_message_id: "dm_7",
+          last_read_seq: 7,
+          unread_count: 99,
+          updated_at: "2026-12-26T00:00:05Z",
+        },
+      })}\n\n`,
+    ),
+  );
+
+  // Push forbidden secret key -> rejected cleanly without closing stream
+  controllers[0].enqueue(
+    encoder.encode(
+      `event: read_cursor_updated\ndata: ${JSON.stringify({
+        id: 0,
+        timestamp: "2026-12-26T00:00:06Z",
+        type: "read_cursor_updated",
+        read_cursor: {
+          scope: "channel",
+          identity: "maya",
+          channel_id: "lobby",
+          last_read_message_id: "msg_42",
+          token: "should-reject",
+          updated_at: "2026-12-26T00:00:06Z",
+        },
+      })}\n\n`,
+    ),
+  );
+
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(messageEvents.length, 1);
+  assert.equal(messageEvents[0].message?.body, "Hello from macOS!");
+  assert.equal(cursorEvents.length, 1);
+  assert.equal("unread_count" in (cursorEvents[0].read_cursor ?? {}), false, "unread_count must be omitted from read_cursor_updated");
+  assert.equal(client.getLastEventId(), "42", "Missing id: line on DM frame must preserve lastEventId");
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /forbidden key/);
+
+  // Rotating token immediately aborts previous stream and sends new Bearer header + Last-Event-ID
+  client.setBearerToken("jwt-rotated-v2");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(requests[0].signal?.aborted, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].headers.get("authorization"), "Bearer jwt-rotated-v2");
+  assert.equal(requests[1].headers.get("last-event-id"), "42");
+  assert.equal(requests[1].url.includes("jwt-rotated-v2"), false);
+
+  // stop() immediately aborts active stream and clears Bearer token
+  client.stop();
+  assert.equal(requests[1].signal?.aborted, true);
+  assert.equal(client.getBearerTokenPresent(), false);
+  assert.equal(client.getState(), "closed");
+
+  // Direct parser check for CRLF chunk boundaries
+  const parser = new SseLineParser();
+  assert.deepEqual(parser.push("event: ping\r"), []);
+  assert.deepEqual(parser.push("\ndata: {\"a\":1}\r\n\r\n"), [{ event: "ping", data: "{\"a\":1}" }]);
+
+  assert.throws(
+    () =>
+      sanitizeReadCursorPayload({
+        scope: "channel",
+        identity: "alice",
+        channel_id: "lobby",
+        last_read_message_id: "m1",
+        secret: "nope",
+        updated_at: "2026-12-26T00:00:00Z",
+      }),
+    /forbidden key/,
+  );
 });
