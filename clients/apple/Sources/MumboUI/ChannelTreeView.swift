@@ -1,8 +1,70 @@
 import MumboCore
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
+
+/// Coordinates clearing sidebar search focus and resigning AppKit first responder
+/// when clicking non-interactive blank space inside the sidebar.
+public enum SidebarFocusCoordinator {
+    /// Returns `true` only when a pointer click targets blank non-interactive sidebar space
+    /// on a window that currently exists as key window.
+    public static func shouldDismissFocus(
+        isBlankArea: Bool,
+        isInteractiveControl: Bool,
+        isSearchField: Bool,
+        hasKeyWindow: Bool
+    ) -> Bool {
+        isBlankArea && !isInteractiveControl && !isSearchField && hasKeyWindow
+    }
+
+    /// Clears sidebar search focus and, on macOS, invokes `NSApp.keyWindow?.makeFirstResponder(nil)`
+    /// when all blank-area guard conditions pass.
+    @discardableResult
+    @MainActor
+    public static func dismissFocus(
+        isBlankArea: Bool = true,
+        isInteractiveControl: Bool = false,
+        isSearchField: Bool = false,
+        hasKeyWindow: Bool? = nil,
+        clearSearchFocus: (() -> Void)? = nil,
+        resignFirstResponder: (() -> Bool)? = nil
+    ) -> Bool {
+        if isBlankArea && !isInteractiveControl && !isSearchField {
+            clearSearchFocus?()
+        }
+
+        #if os(macOS)
+        let resolvedHasKeyWindow = hasKeyWindow ?? (NSApp?.keyWindow != nil)
+        guard shouldDismissFocus(
+            isBlankArea: isBlankArea,
+            isInteractiveControl: isInteractiveControl,
+            isSearchField: isSearchField,
+            hasKeyWindow: resolvedHasKeyWindow
+        ) else {
+            return false
+        }
+        if let resignFirstResponder {
+            return resignFirstResponder()
+        }
+        guard let keyWindow = NSApp?.keyWindow else {
+            return false
+        }
+        return keyWindow.makeFirstResponder(nil)
+        #else
+        _ = hasKeyWindow
+        _ = resignFirstResponder
+        return false
+        #endif
+    }
+}
 
 /// Hierarchical channel tree ported from NeoMumble's `ChannelRowView` / `UserRowView` / `TalkingAvatarView`.
 public struct ChannelTreeView: View {
+    /// `ChannelTreeView` no longer emits a top-of-scroll RTT row; the canonical sidebar
+    /// latency indicator lives in `MumboWorkspaceView.sidebarFooter`.
+    public static let rendersHeaderLatencyRow: Bool = false
+
     public let nodes: [MumboChannelNode]
     public let pinnedChannels: [MumboChannel]
     public let pinnedChannelIDs: Set<String>
@@ -49,7 +111,11 @@ public struct ChannelTreeView: View {
     public let onToggleIgnoreParticipant: ((MumboParticipant) -> Void)?
     public let isParticipantIgnored: ((String) -> Bool)?
     public let isPriorityDuckingEnabled: Bool
+    /// Retained for source compatibility only; ignored for rendering because the canonical
+    /// sidebar RTT readout lives in `MumboWorkspaceView.sidebarFooter`.
     public let serverLatencyMs: Int?
+    /// Retained for source compatibility only; ignored for rendering because the canonical
+    /// sidebar RTT readout lives in `MumboWorkspaceView.sidebarFooter`.
     public let serverLatencyTier: MumboLatencyTier
     public let avatarServerKey: String
     public let avatarIdentity: String
@@ -59,6 +125,7 @@ public struct ChannelTreeView: View {
     public let onLoadUserProfile: ((String) async throws -> MumboUserProfile)?
     public let onLoadUserAvatar: ((String, String?) async throws -> Data?)?
     public let onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)?
+    public let onBlankAreaTap: (() -> Void)?
 
     @State private var collapsedChannelIDs: Set<String> = []
     @State private var activeUserPopover: UserPopoverTarget?
@@ -119,7 +186,8 @@ public struct ChannelTreeView: View {
         avatarVersionsByID: [String: String] = [:],
         onLoadUserProfile: ((String) async throws -> MumboUserProfile)? = nil,
         onLoadUserAvatar: ((String, String?) async throws -> Data?)? = nil,
-        onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)? = nil
+        onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)? = nil,
+        onBlankAreaTap: (() -> Void)? = nil
     ) {
         self.nodes = nodes
         self.pinnedChannels = pinnedChannels
@@ -177,27 +245,60 @@ public struct ChannelTreeView: View {
         self.onLoadUserProfile = onLoadUserProfile
         self.onLoadUserAvatar = onLoadUserAvatar
         self.onResetUserBio = onResetUserBio
+        self.onBlankAreaTap = onBlankAreaTap
     }
 
     public var body: some View {
         ZStack(alignment: .bottom) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: MumboChannelMetrics.rowSpacing) {
-                    if let serverLatencyMs {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(Self.latencyTierColor(serverLatencyTier))
-                                .frame(width: 6, height: 6)
-                            Text("RTT \(serverLatencyMs) ms")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            Spacer()
+            #if os(macOS)
+            GeometryReader { geometry in
+                ScrollView {
+                    channelTreeStack
+                        .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .topLeading)
+                        .background {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    handleBlankAreaTap()
+                                }
                         }
-                        .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
-                        .padding(.bottom, 2)
-                    }
+                }
+                .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty))
+            }
+            #else
+            ScrollView {
+                channelTreeStack
+            }
+            .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty))
+            #endif
 
-                    if !pinnedChannels.isEmpty {
+            if let movingParticipant {
+                MoveParticipantTargetBar(
+                    participant: movingParticipant,
+                    onCancel: {
+                        InteractionFeedback.cancel()
+                        onCancelMoveParticipant?()
+                    }
+                )
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.25, dampingFraction: 0.86), value: movingParticipant?.id)
+    }
+
+    private func handleBlankAreaTap() {
+        if let onBlankAreaTap {
+            onBlankAreaTap()
+        } else {
+            SidebarFocusCoordinator.dismissFocus()
+        }
+    }
+
+    private var channelTreeStack: some View {
+        LazyVStack(alignment: .leading, spacing: MumboChannelMetrics.rowSpacing) {
+            if !pinnedChannels.isEmpty {
                         HStack(spacing: 4) {
                             Image(systemName: "pin.fill")
                                 .font(.system(size: 9, weight: .semibold))
@@ -388,23 +489,6 @@ public struct ChannelTreeView: View {
                 .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
                 .padding(.vertical, MumboChannelMetrics.rowPaddingVertical)
                 .padding(.bottom, movingParticipant == nil ? 0 : 64)
-            }
-            .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty))
-
-            if let movingParticipant {
-                MoveParticipantTargetBar(
-                    participant: movingParticipant,
-                    onCancel: {
-                        InteractionFeedback.cancel()
-                        onCancelMoveParticipant?()
-                    }
-                )
-                .padding(.horizontal, 10)
-                .padding(.bottom, 10)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .animation(.spring(response: 0.25, dampingFraction: 0.86), value: movingParticipant?.id)
     }
 
     public static func latencyTierColor(_ tier: MumboLatencyTier) -> Color {
