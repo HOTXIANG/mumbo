@@ -34,43 +34,51 @@ type adminSecretField struct {
 }
 
 type adminConfigResponse struct {
-	ServerName               adminStringField  `json:"server_name"`
-	ServerVersion            adminStringField  `json:"server_version"`
-	ProtocolVersion          adminStringField  `json:"protocol_version"`
-	ListenAddr               adminStringField  `json:"listen_addr"`
-	DataPath                 adminStringField  `json:"data_path"`
-	DBDriver                 adminStringField  `json:"db_driver"`
-	DBDSN                    adminSecretField  `json:"db_dsn"`
-	TokenTTLSeconds          adminIntField     `json:"token_ttl_seconds"`
-	IdentityConflictPolicy   adminStringField  `json:"identity_conflict_policy"`
-	ShutdownTimeoutSeconds   adminIntField     `json:"shutdown_timeout_seconds"`
-	LiveKitURL               adminStringField  `json:"livekit_url"`
-	LiveKitAPIKey            adminSecretField  `json:"livekit_api_key"`
-	LiveKitAPISecret         adminSecretField  `json:"livekit_api_secret"`
-	LiveKitRPCTimeoutSeconds adminIntField     `json:"livekit_rpc_timeout_seconds"`
-	LiveKitRPCMaxAttempts    adminIntField     `json:"livekit_rpc_max_attempts"`
-	LiveKitRPCRetryBaseMS    adminIntField     `json:"livekit_rpc_retry_base_ms"`
-	LiveKitRPCRetryMaxMS     adminIntField     `json:"livekit_rpc_retry_max_ms"`
-	MCPEnabled               adminBoolField    `json:"mcp_enabled"`
-	MCPPath                  adminStringField  `json:"mcp_path"`
-	MCPAllowDebugTools       adminBoolField    `json:"mcp_allow_debug_tools"`
-	MCPAllowAdminTools       adminBoolField    `json:"mcp_allow_admin_tools"`
-	MCPAuthToken             adminSecretField  `json:"mcp_auth_token"`
-	AdminEnabled             adminBoolField    `json:"admin_enabled"`
-	AdminListenAddr          adminStringField  `json:"admin_listen_addr"`
-	AdminMountPath           adminStringField  `json:"admin_mount_path"`
-	AdminCookieSecure        adminBoolField    `json:"admin_cookie_secure"`
-	AdminBootstrapToken      adminSecretField  `json:"admin_bootstrap_token"`
-	MetricsAddr              adminStringField  `json:"metrics_addr"`
-	RedisAddr                adminStringField  `json:"redis_addr"`
-	ServerLoopbackEnabled    adminBoolField    `json:"server_loopback_enabled"`
-	PublicStatsEnabled       adminBoolField    `json:"public_stats_enabled"`
-	AuthMode                 adminStringField  `json:"auth_mode"`
-	InstancePassphraseHash   adminSecretField  `json:"instance_passphrase_hash"`
-	AuthAccessTokenTTLSecs   adminIntField     `json:"auth_access_token_ttl_seconds"`
-	AuthRefreshTokenTTLSecs  adminIntField     `json:"auth_refresh_token_ttl_seconds"`
-	AuthAllowLocalAccounts   adminBoolField    `json:"auth_allow_local_accounts"`
-	TrustedProxies           adminStringsField `json:"trusted_proxies"`
+	ServerName                  adminStringField  `json:"server_name"`
+	ServerVersion               adminStringField  `json:"server_version"`
+	ProtocolVersion             adminStringField  `json:"protocol_version"`
+	ListenAddr                  adminStringField  `json:"listen_addr"`
+	DataPath                    adminStringField  `json:"data_path"`
+	DBDriver                    adminStringField  `json:"db_driver"`
+	DBDSN                       adminSecretField  `json:"db_dsn"`
+	TokenTTLSeconds             adminIntField     `json:"token_ttl_seconds"`
+	IdentityConflictPolicy      adminStringField  `json:"identity_conflict_policy"`
+	ShutdownTimeoutSeconds      adminIntField     `json:"shutdown_timeout_seconds"`
+	LiveKitURL                  adminStringField  `json:"livekit_url"`
+	LiveKitAPIKey               adminSecretField  `json:"livekit_api_key"`
+	LiveKitAPISecret            adminSecretField  `json:"livekit_api_secret"`
+	LiveKitRPCTimeoutSeconds    adminIntField     `json:"livekit_rpc_timeout_seconds"`
+	LiveKitRPCMaxAttempts       adminIntField     `json:"livekit_rpc_max_attempts"`
+	LiveKitRPCRetryBaseMS       adminIntField     `json:"livekit_rpc_retry_base_ms"`
+	LiveKitRPCRetryMaxMS        adminIntField     `json:"livekit_rpc_retry_max_ms"`
+	MCPEnabled                  adminBoolField    `json:"mcp_enabled"`
+	MCPPath                     adminStringField  `json:"mcp_path"`
+	MCPAllowDebugTools          adminBoolField    `json:"mcp_allow_debug_tools"`
+	MCPAllowAdminTools          adminBoolField    `json:"mcp_allow_admin_tools"`
+	MCPAuthToken                adminSecretField  `json:"mcp_auth_token"`
+	AdminEnabled                adminBoolField    `json:"admin_enabled"`
+	AdminListenAddr             adminStringField  `json:"admin_listen_addr"`
+	AdminMountPath              adminStringField  `json:"admin_mount_path"`
+	AdminCookieSecure           adminBoolField    `json:"admin_cookie_secure"`
+	AdminBootstrapToken         adminSecretField  `json:"admin_bootstrap_token"`
+	MetricsAddr                 adminStringField  `json:"metrics_addr"`
+	RedisAddr                   adminStringField  `json:"redis_addr"`
+	ServerLoopbackEnabled       adminBoolField    `json:"server_loopback_enabled"`
+	PublicStatsEnabled          adminBoolField    `json:"public_stats_enabled"`
+	AuthMode                    adminStringField  `json:"auth_mode"`
+	InstancePassphraseHash      adminSecretField  `json:"instance_passphrase_hash"`
+	AuthAccessTokenTTLSecs      adminIntField     `json:"auth_access_token_ttl_seconds"`
+	AuthRefreshTokenTTLSecs     adminIntField     `json:"auth_refresh_token_ttl_seconds"`
+	AuthAllowLocalAccounts      adminBoolField    `json:"auth_allow_local_accounts"`
+	TrustedProxies              adminStringsField `json:"trusted_proxies"`
+	AttachmentBackend           adminStringField  `json:"attachment_backend"`
+	AttachmentS3Bucket          adminStringField  `json:"attachment_s3_bucket"`
+	AttachmentS3Region          adminStringField  `json:"attachment_s3_region"`
+	AttachmentS3Prefix          adminStringField  `json:"attachment_s3_prefix"`
+	AttachmentS3Endpoint        adminStringField  `json:"attachment_s3_endpoint"`
+	AttachmentS3PathStyle       adminBoolField    `json:"attachment_s3_path_style"`
+	AttachmentS3AccessKeyID     adminSecretField  `json:"attachment_s3_access_key_id"`
+	AttachmentS3SecretAccessKey adminSecretField  `json:"attachment_s3_secret_access_key"`
 }
 
 func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
@@ -84,6 +92,19 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
 	bootstrapSource := cfg.FieldSource("MUMBO_ADMIN_BOOTSTRAP_TOKEN")
 	if strings.TrimSpace(cfg.AdminBootstrapTokenFile) != "" {
 		bootstrapSource = cfg.FieldSource("MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE")
+	}
+
+	attachmentBackend := cfg.EffectiveAttachmentBackend()
+	attachmentBackendSource := "default"
+	switch attachmentBackend {
+	case "s3":
+		attachmentBackendSource = cfg.FieldSource("MUMBO_ATTACHMENT_S3_BUCKET")
+	case "local_disk":
+		if strings.TrimSpace(cfg.AttachmentDir) != "" {
+			attachmentBackendSource = cfg.FieldSource("MUMBO_ATTACHMENT_DIR")
+		} else {
+			attachmentBackendSource = cfg.FieldSource("MUMBO_DATA_PATH")
+		}
 	}
 
 	writeJSON(w, http.StatusOK, adminConfigResponse{
@@ -241,6 +262,41 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
 		TrustedProxies: adminStringsField{
 			Value:  proxies,
 			Source: cfg.FieldSource("MUMBO_TRUSTED_PROXIES"),
+		},
+		AttachmentBackend: adminStringField{
+			Value:  attachmentBackend,
+			Source: attachmentBackendSource,
+		},
+		AttachmentS3Bucket: adminStringField{
+			Value:  cfg.AttachmentS3Bucket,
+			Source: cfg.FieldSource("MUMBO_ATTACHMENT_S3_BUCKET"),
+		},
+		AttachmentS3Region: adminStringField{
+			Value:  cfg.AttachmentS3Region,
+			Source: cfg.FieldSource("MUMBO_ATTACHMENT_S3_REGION"),
+		},
+		AttachmentS3Prefix: adminStringField{
+			Value:  cfg.AttachmentS3Prefix,
+			Source: cfg.FieldSource("MUMBO_ATTACHMENT_S3_PREFIX"),
+		},
+		AttachmentS3Endpoint: adminStringField{
+			Value:  redactURLCredentials(cfg.AttachmentS3Endpoint),
+			Source: cfg.FieldSource("MUMBO_ATTACHMENT_S3_ENDPOINT"),
+		},
+		AttachmentS3PathStyle: adminBoolField{
+			Value:  cfg.AttachmentS3PathStyle,
+			Source: cfg.FieldSource("MUMBO_ATTACHMENT_S3_PATH_STYLE"),
+		},
+		AttachmentS3AccessKeyID: adminSecretField{
+			Configured: strings.TrimSpace(cfg.AttachmentS3AccessKeyID) != "",
+			Redacted:   true,
+			Source:     cfg.FieldSource("MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID"),
+			Masked:     maskIdentifier(cfg.AttachmentS3AccessKeyID),
+		},
+		AttachmentS3SecretAccessKey: adminSecretField{
+			Configured: strings.TrimSpace(cfg.AttachmentS3SecretAccessKey) != "",
+			Redacted:   true,
+			Source:     cfg.FieldSource("MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY"),
 		},
 	})
 }

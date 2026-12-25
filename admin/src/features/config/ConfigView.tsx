@@ -114,6 +114,46 @@ export function ConfigView({ config, locale }: ConfigViewProps) {
         { kind: "value", key: "trusted_proxies", field: config.trusted_proxies },
       ],
     },
+    ...(config.attachment_backend ||
+    config.attachment_s3_bucket ||
+    config.attachment_s3_region ||
+    config.attachment_s3_prefix ||
+    config.attachment_s3_endpoint ||
+    config.attachment_s3_path_style ||
+    config.attachment_s3_access_key_id ||
+    config.attachment_s3_secret_access_key
+      ? [
+          {
+            titleKey: "config.group.attachments" as Parameters<typeof t>[1],
+            rows: [
+              ...(config.attachment_backend
+                ? [{ kind: "value" as const, key: "attachment_backend", field: config.attachment_backend }]
+                : []),
+              ...(config.attachment_s3_bucket
+                ? [{ kind: "value" as const, key: "attachment_s3_bucket", field: config.attachment_s3_bucket }]
+                : []),
+              ...(config.attachment_s3_region
+                ? [{ kind: "value" as const, key: "attachment_s3_region", field: config.attachment_s3_region }]
+                : []),
+              ...(config.attachment_s3_prefix
+                ? [{ kind: "value" as const, key: "attachment_s3_prefix", field: config.attachment_s3_prefix }]
+                : []),
+              ...(config.attachment_s3_endpoint
+                ? [{ kind: "value" as const, key: "attachment_s3_endpoint", field: config.attachment_s3_endpoint }]
+                : []),
+              ...(config.attachment_s3_path_style
+                ? [{ kind: "value" as const, key: "attachment_s3_path_style", field: config.attachment_s3_path_style }]
+                : []),
+              ...(config.attachment_s3_access_key_id
+                ? [{ kind: "secret" as const, key: "attachment_s3_access_key_id", field: config.attachment_s3_access_key_id }]
+                : []),
+              ...(config.attachment_s3_secret_access_key
+                ? [{ kind: "secret" as const, key: "attachment_s3_secret_access_key", field: config.attachment_s3_secret_access_key }]
+                : []),
+            ],
+          },
+        ]
+      : []),
   ];
 
   const hasWarning =

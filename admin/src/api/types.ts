@@ -68,6 +68,14 @@ export interface AdminConfigResponse {
   auth_refresh_token_ttl_seconds?: AdminConfigField<number>;
   auth_allow_local_accounts?: AdminConfigField<boolean>;
   trusted_proxies: AdminConfigField<string[]>;
+  attachment_backend?: AdminConfigField<string>;
+  attachment_s3_bucket?: AdminConfigField<string>;
+  attachment_s3_region?: AdminConfigField<string>;
+  attachment_s3_prefix?: AdminConfigField<string>;
+  attachment_s3_endpoint?: AdminConfigField<string>;
+  attachment_s3_path_style?: AdminConfigField<boolean>;
+  attachment_s3_access_key_id?: AdminSecretField;
+  attachment_s3_secret_access_key?: AdminSecretField;
 }
 
 export interface ComponentHealth {

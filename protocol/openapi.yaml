@@ -6155,6 +6155,22 @@ components:
           $ref: "#/components/schemas/AdminBoolField"
         trusted_proxies:
           $ref: "#/components/schemas/AdminStringsField"
+        attachment_backend:
+          $ref: "#/components/schemas/AdminStringField"
+        attachment_s3_bucket:
+          $ref: "#/components/schemas/AdminStringField"
+        attachment_s3_region:
+          $ref: "#/components/schemas/AdminStringField"
+        attachment_s3_prefix:
+          $ref: "#/components/schemas/AdminStringField"
+        attachment_s3_endpoint:
+          $ref: "#/components/schemas/AdminStringField"
+        attachment_s3_path_style:
+          $ref: "#/components/schemas/AdminBoolField"
+        attachment_s3_access_key_id:
+          $ref: "#/components/schemas/AdminSecretField"
+        attachment_s3_secret_access_key:
+          $ref: "#/components/schemas/AdminSecretField"
 
     PublicStatusResponse:
       type: object
