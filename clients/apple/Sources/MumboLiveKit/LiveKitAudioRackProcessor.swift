@@ -818,6 +818,13 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         reconcileSidetonePlayback(shouldRun: shouldPlaySidetone)
     }
 
+    /// Whether LiveKit audio processing delegates are currently attached.
+    public var isAttached: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isAttached
+    }
+
     /// Attaches LiveKit audio processing delegates only when joining a voice room (and Safe Mode is off).
     public func attachProcessors() {
         lock.lock()

@@ -253,6 +253,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public var onE2EEDecryptionFailure: ((MumboE2EEDecryptionFailureEvent) -> Void)?
     public var onAudioHealthWarning: ((String) -> Void)?
     public var onAudioRouteFallback: ((String) -> Void)?
+    public var onAudioEngineSwitchDiagnostics: ((AudioEngineSwitchDiagnostics) -> Void)? {
+        get { audioEngineLifecycle.onDiagnostics }
+        set { audioEngineLifecycle.onDiagnostics = newValue }
+    }
     public private(set) var globalOutputVolume: Double = MumboPreferencesStore.globalOutputVolumeDefault
     public private(set) var isSpeakerOutputPreferred: Bool = true
     public var audioHealthLatencySnapshot: (input: MumboAudioLatencyHistogramSnapshot, output: MumboAudioLatencyHistogramSnapshot) {
@@ -295,6 +299,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
     public var chatTransportMode: MumboChatTransportMode = .textStream
     public let audioSessionCoordinator: MumboAudioSessionCoordinator
+    let audioEngineLifecycle: AudioEngineLifecycleCoordinator
     public var inStreamAudioGatingEnabled: Bool = true
     public var hardwareMutePolicy: MumboHardwareMutePolicy = .default
 
@@ -417,9 +422,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public init(
         connectionOptions: VoiceConnectionOptions = .default,
         audioSessionCoordinator: MumboAudioSessionCoordinator? = nil,
-        backgroundTaskDriver: (any MumboBackgroundTaskDriver)? = nil
+        backgroundTaskDriver: (any MumboBackgroundTaskDriver)? = nil,
+        audioEngineAlwaysPreparedDriver: (any AudioEngineAlwaysPreparedDriver)? = nil
     ) {
         self.connectionOptions = connectionOptions
+        self.audioEngineLifecycle = AudioEngineLifecycleCoordinator(
+            driver: audioEngineAlwaysPreparedDriver ?? LiveKitAudioEngineAlwaysPreparedDriver()
+        )
         #if os(macOS) || os(iOS)
         let ownedMonitorDriver: LocalMonitorAudioEngineDriver? = audioSessionCoordinator == nil
             ? LocalMonitorAudioEngineDriver(
@@ -582,6 +591,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         preserveParticipantAudioSettings: Bool,
         preserveAudioSession: Bool = false
     ) async throws {
+        let connectFlowStartNs = mumboMonotonicNowNs()
         isIdleHardwareMuted = false
         let shouldEnableMic = shouldEnableMicrophoneCapture()
         if shouldEnableMic {
@@ -594,11 +604,15 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
         connectionGeneration &+= 1
         let expectedGeneration = connectionGeneration
+        audioEngineLifecycle.beginGeneration(expectedGeneration)
 
         if !preserveParticipantAudioSettings {
             participantVolumes.removeAll()
             locallyMutedParticipantIDs.removeAll()
         }
+
+        let priorPublishedAudioConfig = lastPublishedAudioConfig
+        let priorPolicyCeilingBps = activePolicyCeilingBps
 
         let baseConfig = audioProcessingConfig.resolved(for: joinToken)
         baseChannelAudioProcessingConfig = baseConfig
@@ -632,6 +646,20 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 return false
             }
         }()
+
+        // Pre-warm (or keep warm) always-prepared recording BEFORE spawning previousRoom teardown
+        // so the 1 -> 0 -> 1 track transition never stops CoreAudio / AVAudioEngine on warm switches.
+        let prepareStartNs = mumboMonotonicNowNs()
+        let alwaysPreparedAction = await audioEngineLifecycle.prepareIfNeeded(
+            generation: expectedGeneration,
+            shouldEnableMic: shouldEnableMic,
+            config: effectiveConfig,
+            isWarmSwitch: isSameOriginWarmSwitch
+        )
+        let prepareMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: prepareStartNs)
+        guard expectedGeneration == connectionGeneration else {
+            return
+        }
 
         // Keep OS .activeCall lease and LiveKitAudioRackBridge delegates warm on same-server switches;
         // perform full detach/teardown on cold connects, server/identity switches, loopback, or error recovery.
@@ -797,6 +825,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             if let preserveToken {
                 audioSessionCoordinator.cancelPreserveHandoff(preserveToken)
             }
+            _ = await audioEngineLifecycle.disableIfOwned(generation: expectedGeneration, reason: "superseded_after_detach")
             newRoom.remove(delegate: proxy)
             await newRoom.disconnect()
             return
@@ -848,13 +877,16 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 )
             }
 
+            let roomConnectStartNs = mumboMonotonicNowNs()
             try await newRoom.connect(
                 url: joinToken.url,
                 token: joinToken.token,
                 connectOptions: Self.makeConnectOptions(from: connectionOptions)
             )
+            let connectMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: roomConnectStartNs)
 
             guard expectedGeneration == connectionGeneration, self.room === newRoom else {
+                _ = await audioEngineLifecycle.disableIfOwned(generation: expectedGeneration, reason: "superseded_after_room_connect")
                 newRoom.remove(delegate: proxy)
                 await newRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
                 await newRoom.disconnect()
@@ -865,25 +897,68 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             await subscribeExistingAudioTracks(in: newRoom)
 
             try await registerStructuredHandlers(on: newRoom)
-            LiveKitAudioRackBridge.shared.attachProcessors()
+            let skippedRackAttach: Bool
+            if isSameOriginWarmSwitch && LiveKitAudioRackBridge.shared.isAttached {
+                skippedRackAttach = true
+            } else {
+                LiveKitAudioRackBridge.shared.attachProcessors()
+                skippedRackAttach = false
+            }
             syncInputGateState()
-            attachNoiseCancellationProcessorIfNeeded()
+            let ncDecision = attachNoiseCancellationProcessorIfNeeded()
+            let skippedNCAttach = (ncDecision == .keepExisting || ncDecision == .none)
             applyLocalServerModeration(from: newRoom.localParticipant.permissions)
             applyAllRemoteAudioPlayoutVolumes(in: newRoom)
 
             let shouldEnableMicNow = shouldEnableMicrophoneCapture()
-            try await newRoom.localParticipant.setMicrophone(
-                enabled: shouldEnableMicNow,
-                captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: effectiveConfig),
-                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(
+            if !shouldEnableMicNow && audioEngineLifecycle.isAlwaysPreparedEnabled {
+                _ = await audioEngineLifecycle.disable(
+                    generation: expectedGeneration,
+                    reason: "post_connect_mic_ineligible"
+                )
+                guard expectedGeneration == connectionGeneration, self.room === newRoom else {
+                    newRoom.remove(delegate: proxy)
+                    await Self.unregisterRoomHandlersOnly(
+                        on: newRoom,
+                        textTopics: MumboRealtimeTopics.defaultTextTopics,
+                        byteTopics: MumboRealtimeTopics.defaultByteTopics,
+                        rpcMethods: Array(pendingRPCHandlers.keys),
+                        switchMethod: Self.channelSwitchRPCMethod
+                    )
+                    await newRoom.disconnect()
+                    return
+                }
+            }
+
+            let reusedCaptureOptions = AudioEngineLifecycleCoordinator.shouldReuseCaptureOptions(
+                isWarmSwitch: isSameOriginWarmSwitch,
+                previousConfig: priorPublishedAudioConfig,
+                nextConfig: effectiveConfig,
+                previousPolicyCeilingBps: priorPolicyCeilingBps,
+                nextPolicyCeilingBps: activePolicyCeilingBps
+            )
+            let captureOptionsToPass: AudioCaptureOptions? = reusedCaptureOptions
+                ? nil
+                : LiveKitAudioProfileMapper.makeCaptureOptions(from: effectiveConfig)
+            let publishOptionsToPass: AudioPublishOptions? = reusedCaptureOptions
+                ? nil
+                : LiveKitAudioProfileMapper.makePublishOptions(
                     from: effectiveConfig,
                     policyCeilingBps: activePolicyCeilingBps
                 )
+
+            let micPublishStartNs = mumboMonotonicNowNs()
+            try await newRoom.localParticipant.setMicrophone(
+                enabled: shouldEnableMicNow,
+                captureOptions: captureOptionsToPass,
+                publishOptions: publishOptionsToPass
             )
+            let micPublishMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: micPublishStartNs)
 
             // Generation isolation: if superseded during setMicrophone, tear down ONLY `newRoom`
             // without touching `self`, the active room's data tracks, rack processors, or audio lease.
             guard expectedGeneration == connectionGeneration, self.room === newRoom else {
+                _ = await audioEngineLifecycle.disableIfOwned(generation: expectedGeneration, reason: "superseded_after_mic_publish")
                 newRoom.remove(delegate: proxy)
                 await Self.unregisterRoomHandlersOnly(
                     on: newRoom,
@@ -896,6 +971,21 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 return
             }
             lastPublishedAudioConfig = effectiveConfig
+
+            let totalMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: connectFlowStartNs)
+            audioEngineLifecycle.recordSwitchDiagnostics(
+                AudioEngineSwitchDiagnostics(
+                    mode: isSameOriginWarmSwitch ? .warm : .cold,
+                    alwaysPreparedAction: alwaysPreparedAction,
+                    prepareMs: prepareMs,
+                    connectMs: connectMs,
+                    micPublishMs: micPublishMs,
+                    totalMs: totalMs,
+                    reusedCaptureOptions: reusedCaptureOptions,
+                    skippedRackAttach: skippedRackAttach,
+                    skippedNCAttach: skippedNCAttach
+                )
+            )
 
             endReconnectBackgroundTask()
             mediaPlaneState = .connected
@@ -950,6 +1040,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 throw error
             }
 
+            _ = await audioEngineLifecycle.disable(generation: expectedGeneration, reason: "connect_error_rollback")
+            guard expectedGeneration == connectionGeneration, self.room === newRoom else {
+                throw error
+            }
+
             detachNoiseCancellationProcessor()
             LiveKitAudioRackBridge.shared.detachProcessors()
             stopHealthWatchdog()
@@ -991,10 +1086,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public func disconnect() async {
         connectionGeneration &+= 1
         let expectedGeneration = connectionGeneration
+        audioEngineLifecycle.beginGeneration(expectedGeneration)
         endReconnectBackgroundTask()
         switchTask?.cancel()
         switchTask = nil
         await stopLoopback()
+        _ = await audioEngineLifecycle.disable(generation: expectedGeneration, reason: "disconnect")
         detachNoiseCancellationProcessor()
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopHealthWatchdog()
@@ -2699,17 +2796,45 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         onStateChange?()
     }
 
-    private func attachNoiseCancellationProcessorIfNeeded() {
-        guard LiveKitAudioProfileMapper.canAttachNoiseCancellationProvider(
+    @discardableResult
+    private func attachNoiseCancellationProcessorIfNeeded() -> NoiseCancellationAttachmentDecision {
+        let isEligible = LiveKitAudioProfileMapper.canAttachNoiseCancellationProvider(
             noiseCancellationProvider,
             for: audioProcessingConfig
-        ), let provider = noiseCancellationProvider else {
-            return
+        )
+        let desiredProvider = isEligible ? noiseCancellationProvider : nil
+        let activeProcessorIsInstalledAtHead: Bool = {
+            guard let ncProcessor else { return false }
+            return AudioManager.shared.capturePostProcessingDelegate === ncProcessor
+        }()
+        let decision = NoiseCancellationAttachmentPlanner.decide(
+            isEligible: isEligible,
+            activeProviderObjectID: ncProcessor.map { ObjectIdentifier($0.provider) },
+            desiredProviderObjectID: desiredProvider.map { ObjectIdentifier($0) },
+            activeProcessorIsInstalledAtHead: activeProcessorIsInstalledAtHead
+        )
+        switch decision {
+        case .keepExisting, .none:
+            return decision
+        case .detachOnly:
+            detachNoiseCancellationProcessor()
+            return decision
+        case .detachAndAttach:
+            detachNoiseCancellationProcessor()
+            guard let provider = desiredProvider else { return .detachOnly }
+            let existing = AudioManager.shared.capturePostProcessingDelegate
+            let processor = LiveKitNoiseCancellationProcessor(provider: provider, downstream: existing)
+            ncProcessor = processor
+            AudioManager.shared.capturePostProcessingDelegate = processor
+            return decision
+        case .attach:
+            guard let provider = desiredProvider else { return .none }
+            let existing = AudioManager.shared.capturePostProcessingDelegate
+            let processor = LiveKitNoiseCancellationProcessor(provider: provider, downstream: existing)
+            ncProcessor = processor
+            AudioManager.shared.capturePostProcessingDelegate = processor
+            return decision
         }
-        let existing = AudioManager.shared.capturePostProcessingDelegate
-        let processor = LiveKitNoiseCancellationProcessor(provider: provider, downstream: existing)
-        ncProcessor = processor
-        AudioManager.shared.capturePostProcessingDelegate = processor
     }
 
     private func detachNoiseCancellationProcessor() {
@@ -4794,6 +4919,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         // Generation isolation: ignore disconnect callbacks from superseded rooms.
         guard let room, let sourceRoom, sourceRoom === room else { return }
         connectionGeneration &+= 1
+        let expectedGeneration = connectionGeneration
+        audioEngineLifecycle.beginGeneration(expectedGeneration)
+        audioEngineLifecycle.scheduleDisable(generation: expectedGeneration, reason: "remote_disconnect")
         cancelDataTrackSubscriptions()
         for track in localDataTracksByName.values {
             track.unpublish()

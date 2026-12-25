@@ -1,0 +1,500 @@
+import Foundation
+import LiveKit
+import MumboCore
+import XCTest
+@testable import MumboLiveKit
+
+@MainActor
+private final class MockAlwaysPreparedDriver: AudioEngineAlwaysPreparedDriver {
+    struct Call: Equatable {
+        let enabled: Bool
+        let options: AudioProcessingOptions?
+    }
+
+    var isRecordingAlwaysPreparedMode: Bool = false
+    var calls: [Call] = []
+    var setEnabledError: Error?
+    var onBeforeSetMode: ((Bool) async -> Void)?
+
+    func setRecordingAlwaysPreparedMode(
+        _ enabled: Bool,
+        audioProcessingOptions: AudioProcessingOptions?
+    ) async throws {
+        if let onBeforeSetMode {
+            await onBeforeSetMode(enabled)
+        }
+        calls.append(Call(enabled: enabled, options: audioProcessingOptions))
+        if enabled, let setEnabledError {
+            throw setEnabledError
+        }
+        isRecordingAlwaysPreparedMode = enabled
+    }
+}
+
+private final class MockNCProvider: NoiseCancellationProvider, @unchecked Sendable {
+    let providerID: String
+    let displayName: String
+    let isCloudOnly: Bool
+    let isAvailable: Bool
+
+    init(
+        providerID: String = "mumbo.test.nc",
+        displayName: String = "Mock NC",
+        isCloudOnly: Bool = false,
+        isAvailable: Bool = true
+    ) {
+        self.providerID = providerID
+        self.displayName = displayName
+        self.isCloudOnly = isCloudOnly
+        self.isAvailable = isAvailable
+    }
+
+    func prepare(sampleRateHz: Int, channels: Int) throws {}
+
+    func processInPlace(
+        channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int
+    ) {}
+
+    func reset() {}
+}
+
+private func countNCWrapperDepth(_ delegate: (any AudioCustomProcessingDelegate)?) -> Int {
+    var depth = 0
+    var current = delegate
+    while let nc = current as? LiveKitNoiseCancellationProcessor {
+        depth += 1
+        current = nc.downstream
+    }
+    return depth
+}
+
+@MainActor
+final class AudioEngineWarmSwitchTests: XCTestCase {
+    func testColdConnectWithMicEligibleEnablesOnce() async {
+        let driver = MockAlwaysPreparedDriver()
+        let coordinator = AudioEngineLifecycleCoordinator(driver: driver)
+        let config = AudioProcessingConfig.preset(.voice)
+
+        coordinator.beginGeneration(1)
+        let action = await coordinator.prepareIfNeeded(
+            generation: 1,
+            shouldEnableMic: true,
+            config: config,
+            isWarmSwitch: false
+        )
+
+        XCTAssertEqual(action, .enabled)
+        XCTAssertTrue(coordinator.isAlwaysPreparedEnabled)
+        XCTAssertTrue(driver.isRecordingAlwaysPreparedMode)
+        XCTAssertEqual(coordinator.preparedProcessingConfig, config)
+        XCTAssertEqual(coordinator.enableCount, 1)
+        XCTAssertEqual(coordinator.disableCount, 0)
+        XCTAssertEqual(coordinator.restartCount, 0)
+        XCTAssertEqual(driver.calls.count, 1)
+        XCTAssertEqual(driver.calls.first?.enabled, true)
+        XCTAssertEqual(
+            driver.calls.first?.options,
+            LiveKitAudioProfileMapper.makeAudioProcessingOptions(from: config)
+        )
+    }
+
+    func testColdConnectWithMicIneligibleStaysDisabled() async {
+        let driver = MockAlwaysPreparedDriver()
+        let coordinator = AudioEngineLifecycleCoordinator(driver: driver)
+
+        coordinator.beginGeneration(1)
+        let action = await coordinator.prepareIfNeeded(
+            generation: 1,
+            shouldEnableMic: false,
+            config: .preset(.voice),
+            isWarmSwitch: false
+        )
+
+        XCTAssertEqual(action, .unchangedDisabled)
+        XCTAssertFalse(coordinator.isAlwaysPreparedEnabled)
+        XCTAssertFalse(driver.isRecordingAlwaysPreparedMode)
+        XCTAssertEqual(coordinator.enableCount, 0)
+        XCTAssertEqual(coordinator.disableCount, 0)
+        XCTAssertTrue(driver.calls.isEmpty)
+    }
+
+    func testFiveConsecutiveWarmSwitchesKeepEngineWarmWithoutRestartsOrRedundantReconfig() async {
+        let driver = MockAlwaysPreparedDriver()
+        let coordinator = AudioEngineLifecycleCoordinator(driver: driver)
+        let config = AudioProcessingConfig.preset(.voice)
+
+        // Initial cold connect
+        coordinator.beginGeneration(1)
+        let initial = await coordinator.prepareIfNeeded(
+            generation: 1,
+            shouldEnableMic: true,
+            config: config,
+            isWarmSwitch: false
+        )
+        XCTAssertEqual(initial, .enabled)
+
+        // 5 consecutive same-server warm switches with unchanged config
+        for step in 2...6 {
+            let gen = UInt64(step)
+            coordinator.beginGeneration(gen)
+            let action = await coordinator.prepareIfNeeded(
+                generation: gen,
+                shouldEnableMic: true,
+                config: config,
+                isWarmSwitch: true
+            )
+            XCTAssertEqual(action, .reused)
+            XCTAssertTrue(coordinator.isAlwaysPreparedEnabled)
+            XCTAssertTrue(driver.isRecordingAlwaysPreparedMode)
+            XCTAssertTrue(
+                AudioEngineLifecycleCoordinator.shouldReuseCaptureOptions(
+                    isWarmSwitch: true,
+                    previousConfig: config,
+                    nextConfig: config,
+                    previousPolicyCeilingBps: 64_000,
+                    nextPolicyCeilingBps: 64_000
+                )
+            )
+        }
+
+        XCTAssertEqual(coordinator.enableCount, 1)
+        XCTAssertEqual(coordinator.disableCount, 0)
+        XCTAssertEqual(coordinator.restartCount, 0)
+        XCTAssertEqual(driver.calls.count, 1)
+    }
+
+    func testWarmSwitchWithChangedProcessingOptionsReconfiguresWithoutDroppingToFalse() async {
+        let driver = MockAlwaysPreparedDriver()
+        let coordinator = AudioEngineLifecycleCoordinator(driver: driver)
+        let voiceConfig = AudioProcessingConfig.preset(.voice)
+        let musicConfig = AudioProcessingConfig.preset(.musicHiFi)
+
+        coordinator.beginGeneration(1)
+        _ = await coordinator.prepareIfNeeded(
+            generation: 1,
+            shouldEnableMic: true,
+            config: voiceConfig,
+            isWarmSwitch: false
+        )
+
+        coordinator.beginGeneration(2)
+        let action = await coordinator.prepareIfNeeded(
+            generation: 2,
+            shouldEnableMic: true,
+            config: musicConfig,
+            isWarmSwitch: true
+        )
+
+        XCTAssertEqual(action, .enabled)
+        XCTAssertEqual(coordinator.enableCount, 2)
+        XCTAssertEqual(coordinator.disableCount, 0)
+        XCTAssertEqual(coordinator.restartCount, 1)
+        XCTAssertEqual(coordinator.preparedProcessingConfig, musicConfig)
+        XCTAssertEqual(driver.calls.map(\.enabled), [true, true])
+
+        XCTAssertFalse(
+            AudioEngineLifecycleCoordinator.shouldReuseCaptureOptions(
+                isWarmSwitch: true,
+                previousConfig: voiceConfig,
+                nextConfig: musicConfig,
+                previousPolicyCeilingBps: 64_000,
+                nextPolicyCeilingBps: 64_000
+            )
+        )
+        XCTAssertFalse(
+            AudioEngineLifecycleCoordinator.shouldReuseCaptureOptions(
+                isWarmSwitch: true,
+                previousConfig: voiceConfig,
+                nextConfig: voiceConfig,
+                previousPolicyCeilingBps: 64_000,
+                nextPolicyCeilingBps: 128_000
+            )
+        )
+        XCTAssertFalse(
+            AudioEngineLifecycleCoordinator.shouldReuseCaptureOptions(
+                isWarmSwitch: false,
+                previousConfig: voiceConfig,
+                nextConfig: voiceConfig,
+                previousPolicyCeilingBps: 64_000,
+                nextPolicyCeilingBps: 64_000
+            )
+        )
+    }
+
+    func testNoiseCancellationPlannerPreventsWrapperNestingAndHandlesProviderSwap() {
+        let providerA = MockNCProvider(providerID: "mumbo.nc.a")
+        let providerASecondInstance = MockNCProvider(providerID: "mumbo.nc.a")
+        let providerB = MockNCProvider(providerID: "mumbo.nc.b")
+
+        var headDelegate: (any AudioCustomProcessingDelegate)?
+        var activeNC: LiveKitNoiseCancellationProcessor?
+
+        func apply(provider: MockNCProvider?, eligible: Bool) -> NoiseCancellationAttachmentDecision {
+            let decision = NoiseCancellationAttachmentPlanner.decide(
+                isEligible: eligible,
+                activeProviderObjectID: activeNC.map { ObjectIdentifier($0.provider) },
+                desiredProviderObjectID: (eligible ? provider : nil).map { ObjectIdentifier($0) },
+                activeProcessorIsInstalledAtHead: activeNC != nil && headDelegate === activeNC
+            )
+            switch decision {
+            case .keepExisting, .none:
+                break
+            case .detachOnly:
+                if let processor = activeNC, headDelegate === processor {
+                    headDelegate = processor.downstream
+                }
+                activeNC = nil
+            case .detachAndAttach:
+                if let processor = activeNC, headDelegate === processor {
+                    headDelegate = processor.downstream
+                }
+                activeNC = nil
+                if let provider, eligible {
+                    let next = LiveKitNoiseCancellationProcessor(provider: provider, downstream: headDelegate)
+                    activeNC = next
+                    headDelegate = next
+                }
+            case .attach:
+                if let provider, eligible {
+                    let next = LiveKitNoiseCancellationProcessor(provider: provider, downstream: headDelegate)
+                    activeNC = next
+                    headDelegate = next
+                }
+            }
+            return decision
+        }
+
+        // First attach -> depth 1
+        XCTAssertEqual(apply(provider: providerA, eligible: true), .attach)
+        XCTAssertEqual(countNCWrapperDepth(headDelegate), 1)
+
+        // 5 warm switches with same provider -> kept in place, depth stays 1
+        for _ in 0..<5 {
+            XCTAssertEqual(apply(provider: providerA, eligible: true), .keepExisting)
+            XCTAssertEqual(countNCWrapperDepth(headDelegate), 1)
+        }
+
+        // Swap to a different instance even with identical providerID -> detach & attach, depth stays 1
+        XCTAssertEqual(apply(provider: providerASecondInstance, eligible: true), .detachAndAttach)
+        XCTAssertEqual(countNCWrapperDepth(headDelegate), 1)
+
+        // Swap to another provider -> detach & attach, depth stays 1
+        XCTAssertEqual(apply(provider: providerB, eligible: true), .detachAndAttach)
+        XCTAssertEqual(countNCWrapperDepth(headDelegate), 1)
+
+        // Becoming ineligible -> detach only, depth drops to 0
+        XCTAssertEqual(apply(provider: providerB, eligible: false), .detachOnly)
+        XCTAssertEqual(countNCWrapperDepth(headDelegate), 0)
+        XCTAssertNil(headDelegate)
+    }
+
+    func testAllExitPathsDisableAlwaysPreparedExactlyOnce() async {
+        // 1. Disconnect / leaveChannel
+        do {
+            let driver = MockAlwaysPreparedDriver()
+            let coordinator = AudioEngineLifecycleCoordinator(driver: driver)
+            coordinator.beginGeneration(1)
+            _ = await coordinator.prepareIfNeeded(generation: 1, shouldEnableMic: true, config: .preset(.voice), isWarmSwitch: false)
+
+            coordinator.beginGeneration(2)
+            let d1 = await coordinator.disable(generation: 2, reason: "disconnect")
+            let d2 = await coordinator.disable(generation: 2, reason: "disconnect_idempotent")
+            XCTAssertEqual(d1, .disabled)
+            XCTAssertEqual(d2, .unchangedDisabled)
+            XCTAssertFalse(coordinator.isAlwaysPreparedEnabled)
+            XCTAssertFalse(driver.isRecordingAlwaysPreparedMode)
+            XCTAssertEqual(coordinator.disableCount, 1)
+        }
+
+        // 2. Cross-server switch without mic eligibility
+        do {
+            let driver = MockAlwaysPreparedDriver()
+            let coordinator = AudioEngineLifecycleCoordinator(driver: driver)
+            coordinator.beginGeneration(1)
+            _ = await coordinator.prepareIfNeeded(generation: 1, shouldEnableMic: true, config: .preset(.voice), isWarmSwitch: false)
+
+            coordinator.beginGeneration(2)
+            let action = await coordinator.prepareIfNeeded(
+                generation: 2,
+                shouldEnableMic: false,
+                config: .preset(.voice),
+                isWarmSwitch: false
+            )
+            XCTAssertEqual(action, .disabled)
+            XCTAssertFalse(driver.isRecordingAlwaysPreparedMode)
+            XCTAssertEqual(coordinator.disableCount, 1)
+        }
+
+        // 3. Connection error rollback
+        do {
+            let driver = MockAlwaysPreparedDriver()
+            let coordinator = AudioEngineLifecycleCoordinator(driver: driver)
+            coordinator.beginGeneration(1)
+            _ = await coordinator.prepareIfNeeded(generation: 1, shouldEnableMic: true, config: .preset(.voice), isWarmSwitch: false)
+
+            let rollback = await coordinator.disable(generation: 1, reason: "connect_error_rollback")
+            XCTAssertEqual(rollback, .disabled)
+            XCTAssertFalse(driver.isRecordingAlwaysPreparedMode)
+            XCTAssertEqual(coordinator.disableCount, 1)
+        }
+
+        // 4. Unexpected remote disconnect (synchronous scheduleDisable)
+        do {
+            let driver = MockAlwaysPreparedDriver()
+            let coordinator = AudioEngineLifecycleCoordinator(driver: driver)
+            coordinator.beginGeneration(1)
+            _ = await coordinator.prepareIfNeeded(generation: 1, shouldEnableMic: true, config: .preset(.voice), isWarmSwitch: false)
+
+            coordinator.beginGeneration(2)
+            coordinator.scheduleDisable(generation: 2, reason: "remote_disconnect")
+            try? await Task.sleep(for: .milliseconds(25))
+            XCTAssertFalse(coordinator.isAlwaysPreparedEnabled)
+            XCTAssertFalse(driver.isRecordingAlwaysPreparedMode)
+            XCTAssertEqual(coordinator.disableCount, 1)
+        }
+    }
+
+    func testStaleGenerationExitNeverDisablesNewerWarmSwitch() async {
+        let driver = MockAlwaysPreparedDriver()
+        let coordinator = AudioEngineLifecycleCoordinator(driver: driver)
+        let config = AudioProcessingConfig.preset(.voice)
+
+        // Old room gen 1 enabled alwaysPrepared
+        coordinator.beginGeneration(1)
+        _ = await coordinator.prepareIfNeeded(generation: 1, shouldEnableMic: true, config: config, isWarmSwitch: false)
+
+        // Newer warm switch gen 2 takes ownership
+        coordinator.beginGeneration(2)
+        let warmAction = await coordinator.prepareIfNeeded(generation: 2, shouldEnableMic: true, config: config, isWarmSwitch: true)
+        XCTAssertEqual(warmAction, .reused)
+
+        // Stale gen 1 exits / fails / triggers remote disconnect
+        let staleDisable = await coordinator.disableIfOwned(generation: 1, reason: "superseded_after_room_connect")
+        coordinator.scheduleDisable(generation: 1, reason: "stale_remote_disconnect")
+        try? await Task.sleep(for: .milliseconds(20))
+
+        XCTAssertEqual(staleDisable, .skippedStaleGeneration)
+        XCTAssertTrue(coordinator.isAlwaysPreparedEnabled)
+        XCTAssertTrue(driver.isRecordingAlwaysPreparedMode)
+        XCTAssertEqual(coordinator.disableCount, 0)
+        XCTAssertEqual(driver.calls.map(\.enabled), [true])
+    }
+
+    func testDisconnectSupersedingInFlightEnableRollsBackDanglingHardwareState() async {
+        let driver = MockAlwaysPreparedDriver()
+        let coordinator = AudioEngineLifecycleCoordinator(driver: driver)
+
+        coordinator.beginGeneration(1)
+        driver.onBeforeSetMode = { enabled in
+            if enabled {
+                driver.onBeforeSetMode = nil
+                // Simulate user pressing Leave while enable is awaiting in flight.
+                coordinator.beginGeneration(2)
+                _ = await coordinator.disable(generation: 2, reason: "disconnect_during_enable")
+            }
+        }
+
+        let action = await coordinator.prepareIfNeeded(
+            generation: 1,
+            shouldEnableMic: true,
+            config: .preset(.voice),
+            isWarmSwitch: false
+        )
+
+        XCTAssertEqual(action, .skippedStaleGeneration)
+        XCTAssertFalse(coordinator.isAlwaysPreparedEnabled)
+        XCTAssertFalse(driver.isRecordingAlwaysPreparedMode)
+    }
+
+    func testDriverErrorFallsBackWithoutThrowingAndSanitizesWarning() async {
+        let driver = MockAlwaysPreparedDriver()
+        driver.setEnabledError = LiveKitError(.deviceAccessDenied, message: "token=super-secret-jwt-value")
+        let coordinator = AudioEngineLifecycleCoordinator(driver: driver)
+
+        var warnings: [String] = []
+        coordinator.onWarning = { warnings.append($0) }
+
+        coordinator.beginGeneration(1)
+        let action = await coordinator.prepareIfNeeded(
+            generation: 1,
+            shouldEnableMic: true,
+            config: .preset(.voice),
+            isWarmSwitch: true
+        )
+
+        XCTAssertEqual(action, .fallbackOnError)
+        XCTAssertFalse(coordinator.isAlwaysPreparedEnabled)
+        XCTAssertFalse(driver.isRecordingAlwaysPreparedMode)
+        XCTAssertEqual(coordinator.enableCount, 0)
+        XCTAssertEqual(warnings.count, 1)
+        XCTAssertFalse(warnings[0].contains("super-secret-jwt-value"))
+        XCTAssertTrue(warnings[0].contains("LiveKitError(\(LiveKitErrorType.deviceAccessDenied.rawValue))"))
+    }
+
+    func testSanitizeErrorDescriptionStripsQuerySecretsFromGenericNSError() {
+        let error = NSError(
+            domain: "com.mumbo.test",
+            code: 42,
+            userInfo: [NSLocalizedDescriptionKey: "wss://voice.example.com/rtc?access_token=top-secret-token"]
+        )
+        let sanitized = AudioEngineLifecycleCoordinator.sanitizeErrorDescription(error)
+        XCTAssertEqual(sanitized, "com.mumbo.test(42)")
+        XCTAssertFalse(sanitized.contains("top-secret-token"))
+        XCTAssertFalse(sanitized.contains("wss://"))
+    }
+
+    func testTransportInjectionAndDisconnectTurnsOffAlwaysPrepared() async {
+        let driver = MockAlwaysPreparedDriver()
+        let transport = LiveKitVoiceTransport(audioEngineAlwaysPreparedDriver: driver)
+
+        transport.audioEngineLifecycle.beginGeneration(1)
+        _ = await transport.audioEngineLifecycle.prepareIfNeeded(
+            generation: 1,
+            shouldEnableMic: true,
+            config: .preset(.voice),
+            isWarmSwitch: false
+        )
+        XCTAssertTrue(driver.isRecordingAlwaysPreparedMode)
+
+        await transport.disconnect()
+        XCTAssertFalse(driver.isRecordingAlwaysPreparedMode)
+        XCTAssertFalse(transport.audioEngineLifecycle.isAlwaysPreparedEnabled)
+        XCTAssertEqual(transport.audioEngineLifecycle.disableCount, 1)
+
+        // Repeated disconnect stays idempotent.
+        await transport.disconnect()
+        XCTAssertEqual(transport.audioEngineLifecycle.disableCount, 1)
+    }
+
+    func testMonotonicDiagnosticsRedactedSummaryAndRackIsAttachedAccessor() {
+        let startNs = mumboMonotonicNowNs()
+        let elapsed = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: startNs, nowNs: startNs + 2_500_000)
+        XCTAssertEqual(elapsed, 2.5, accuracy: 0.001)
+
+        let diag = AudioEngineSwitchDiagnostics(
+            mode: .warm,
+            alwaysPreparedAction: .reused,
+            prepareMs: 0.04,
+            connectMs: 42.15,
+            micPublishMs: 3.20,
+            totalMs: 45.39,
+            reusedCaptureOptions: true,
+            skippedRackAttach: true,
+            skippedNCAttach: true
+        )
+        let summary = diag.redactedSummary()
+        XCTAssertTrue(summary.contains("mode=warm"))
+        XCTAssertTrue(summary.contains("alwaysPrepared=reused"))
+        XCTAssertTrue(summary.contains("reusedCaptureOptions=true"))
+        XCTAssertTrue(summary.contains("skippedRackAttach=true"))
+        XCTAssertTrue(summary.contains("skippedNCAttach=true"))
+        XCTAssertFalse(summary.contains("token"))
+        XCTAssertFalse(summary.contains("secret"))
+        XCTAssertFalse(summary.contains("wss://"))
+
+        // Read-only accessor must be safe to query while detached.
+        XCTAssertFalse(LiveKitAudioRackBridge.shared.isAttached)
+    }
+}
