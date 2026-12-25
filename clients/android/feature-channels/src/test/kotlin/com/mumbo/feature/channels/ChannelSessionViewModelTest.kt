@@ -713,14 +713,21 @@ class ChannelSessionViewModelTest {
         advanceUntilIdle()
         assertTrue(viewModel.uiState.value.isMovingParticipant)
 
-        // Leave channel (clears activeJoinToken) before move finishes.
+        // Dismiss prior "Joined Root." toast before leaving mid-move so we assert strictly on move output.
+        viewModel.dismissFeedback()
+        // Leave channel (clears activeJoinToken and resets stale move state) before move finishes.
         viewModel.leaveChannel()
         advanceUntilIdle()
+        assertFalse(viewModel.uiState.value.isMovingParticipant)
+        assertNull(viewModel.uiState.value.pendingMovePasswordPrompt)
+
         gate.complete(Unit)
         advanceUntilIdle()
 
-        // Stale move response must be ignored: no success toast.
-        assertFalse(viewModel.uiState.value.feedback?.type == FeedbackType.Success)
+        // Stale move response must be ignored: no move toast, spinner stays false.
+        assertFalse(viewModel.uiState.value.isMovingParticipant)
+        assertNull(viewModel.uiState.value.feedback)
+        assertFalse(viewModel.uiState.value.feedback?.message?.contains("Moved") == true)
     }
 
     @Test

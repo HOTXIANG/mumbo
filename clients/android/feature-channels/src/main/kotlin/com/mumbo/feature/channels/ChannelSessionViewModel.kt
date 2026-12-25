@@ -898,6 +898,8 @@ class ChannelSessionViewModel(
                 current.copy(
                     activeChannelId = null,
                     isPttPressed = false,
+                    isMovingParticipant = false,
+                    pendingMovePasswordPrompt = null,
                     mediaQoS = null,
                     pendingAttachments = emptyList(),
                     directUnreadCountsByPeer = emptyMap(),

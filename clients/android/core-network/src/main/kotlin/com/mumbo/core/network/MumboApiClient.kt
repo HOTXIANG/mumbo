@@ -739,6 +739,9 @@ class MumboApiClient(
     ): MoveChannelParticipantResponse {
         require(roomName.isNotBlank()) { "Room name must not be blank" }
         require(identity.isNotBlank()) { "Participant identity must not be blank" }
+        require(identity.codePointCount(0, identity.length) <= MoveChannelParticipantRequest.MAX_IDENTITY_CODE_POINTS) {
+            "Participant identity must be at most ${MoveChannelParticipantRequest.MAX_IDENTITY_CODE_POINTS} characters"
+        }
         require(request.targetChannelId.isNotBlank()) { "Target channel id must not be blank" }
         val cleanToken = adminBearerToken.trim()
         require(cleanToken.isNotEmpty()) { "Admin bearer token must not be blank" }

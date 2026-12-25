@@ -2784,7 +2784,7 @@ fun MoveParticipantChannelPickerDialog(
                                     if (subtitleText != null) {
                                         Text(
                                             text = subtitleText,
-                                            color = palette.labelTertiary,
+                                            color = palette.labelSecondary,
                                             style = MaterialTheme.typography.labelSmall,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
