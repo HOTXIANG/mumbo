@@ -215,6 +215,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         return base
     }
     public private(set) var audioProcessingConfig: AudioProcessingConfig = .preset(.voice)
+    private var preferredPostVADAGCEnabled: Bool = true
     public private(set) var e2eeState: MumboE2EEState = .disabled {
         didSet {
             if e2eeState != oldValue {
@@ -562,6 +563,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             userPreferences: userAudioQualityPreferences
         )
         audioProcessingConfig = effectiveConfig
+        syncPostVADAGCState()
 
         let previousRoom = room
         let previousProxy = delegateProxy
@@ -1654,6 +1656,18 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         LiveKitAudioRackBridge.shared.inputGate.setInputGain(gain)
     }
 
+    public func setPostVADAGCEnabled(_ enabled: Bool) {
+        preferredPostVADAGCEnabled = enabled
+        syncPostVADAGCState()
+    }
+
+    private func syncPostVADAGCState() {
+        let effective = preferredPostVADAGCEnabled
+            && userAudioQualityPreferences?.hiResAudioEnabled != true
+            && audioProcessingConfig.profile != .musicHiFi
+        LiveKitAudioRackBridge.shared.inputGate.setPostVADAGCEnabled(effective)
+    }
+
     /// Filters system-initiated mute callbacks through the `1.5s` Bluetooth route-change lock.
     /// Returns `true` if accepted, or `false` if rejected to preserve the user's mute intent.
     @discardableResult
@@ -2267,6 +2281,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             policyCeilingBps: activePolicyCeilingBps
         )
         audioProcessingConfig = updated
+        syncPostVADAGCState()
 
         guard room != nil, case .connected = connectionState else {
             onStateChange?()
@@ -2285,6 +2300,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     ) async throws {
         let normalized = config.normalized()
         audioProcessingConfig = normalized
+        syncPostVADAGCState()
 
         guard let room, case .connected = connectionState else {
             onStateChange?()

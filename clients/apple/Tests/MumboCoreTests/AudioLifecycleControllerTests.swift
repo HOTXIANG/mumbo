@@ -1277,4 +1277,211 @@ final class AudioLifecycleControllerTests: XCTestCase {
         XCTAssertEqual(coordinator.currentMode, .idleAmbient)
         XCTAssertEqual(driver.actions, ["startLocalMonitor", "stopLocalMonitor", "deactivateToAmbient"])
     }
+
+    // MARK: - Issue #391: Post-VAD AGC (Speech-Only Envelope Averaging)
+
+    func testPostVADAGCContinuousSpeechNeverDecaysPreVADLevelBelowThreshold() {
+        let agcConfig = MumboPostVADAGCConfig(
+            targetRMS: 0.18,
+            minGain: 0.25,
+            maxGain: 4.0,
+            envelopeTimeSeconds: 0.12,
+            attackTimeSeconds: 0.08,
+            releaseTimeSeconds: 0.35
+        )
+        let vadConfig = MumboVADConfiguration(
+            lowerThreshold: 0.08,
+            upperThreshold: 0.25,
+            holdDurationSeconds: 0.10,
+            minAttackSamples: 1
+        )
+        let gate = MumboInStreamAudioGate(
+            mode: .vad,
+            vadConfiguration: vadConfig,
+            blankingSeconds: 0.0,
+            postVADAGCEnabled: true,
+            postVADAGCConfig: agcConfig
+        )
+
+        // Loud continuous speech (0.55) well above upper threshold (0.25) for 3 seconds (300 x 10ms).
+        for frame in 0..<300 {
+            withBuffer(frames: 480, fill: 0.55) { base, _ in
+                let passed = gate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000)
+                XCTAssertTrue(passed, "Gate unexpectedly closed during continuous speech at frame \(frame)")
+            }
+            let snap = gate.meterSnapshot()
+            // Pre-VAD input level must stay strictly unchanged at 0.55, never decayed by AGC.
+            XCTAssertEqual(snap.rawInputRMS, 0.55, accuracy: 1e-4)
+            XCTAssertGreaterThan(snap.rawInputRMS, vadConfig.upperThreshold)
+            XCTAssertTrue(snap.isGateOpen)
+            XCTAssertTrue(snap.isAGCActive)
+        }
+
+        // Post-VAD output converges smoothly downward toward targetRMS (0.18) without clipping.
+        let finalSnap = gate.meterSnapshot()
+        XCTAssertEqual(finalSnap.outputRMS, agcConfig.targetRMS, accuracy: 0.02)
+        XCTAssertLessThan(finalSnap.agcGain, 0.4)
+        XCTAssertGreaterThanOrEqual(finalSnap.agcGain, agcConfig.minGain)
+    }
+
+    func testPostVADAGCFreezesCompletelyDuringClosedGateSilenceMuteAndDeafen() {
+        let vadConfig = MumboVADConfiguration(
+            lowerThreshold: 0.08,
+            upperThreshold: 0.20,
+            holdDurationSeconds: 0.0,
+            minAttackSamples: 1
+        )
+        let gate = MumboInStreamAudioGate(
+            mode: .vad,
+            vadConfiguration: vadConfig,
+            blankingSeconds: 0.0,
+            postVADAGCEnabled: true
+        )
+
+        // Drive quiet-ish speech above upper threshold so AGC adapts to a non-default state.
+        for _ in 0..<80 {
+            withBuffer(frames: 480, fill: 0.35) { base, _ in
+                XCTAssertTrue(gate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000))
+            }
+        }
+        let baseline = gate.meterSnapshot()
+        XCTAssertTrue(baseline.isAGCActive)
+        XCTAssertGreaterThan(baseline.agcEnvelopeRMS, 0.30)
+        XCTAssertNotEqual(baseline.agcGain, 1.0)
+
+        // Extended silence (5 seconds = 500 x 10ms) at ~-66 dBFS (0.0 on the [-60, 0] dBFS meter)
+        // with closed gate must produce ZERO bit-level change in AGC state.
+        for _ in 0..<500 {
+            withBuffer(frames: 480, fill: 0.0005) { base, ptrs in
+                let passed = gate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000)
+                XCTAssertFalse(passed)
+                XCTAssertEqual(ptrs[0][0], 0.0)
+            }
+            let silenceSnap = gate.meterSnapshot()
+            XCTAssertFalse(silenceSnap.isGateOpen)
+            XCTAssertFalse(silenceSnap.isAGCActive)
+            XCTAssertEqual(silenceSnap.agcEnvelopeRMS.bitPattern, baseline.agcEnvelopeRMS.bitPattern)
+            XCTAssertEqual(silenceSnap.agcGain.bitPattern, baseline.agcGain.bitPattern)
+        }
+
+        // Self-muted loud frames must also keep AGC completely frozen.
+        gate.setSelfMuted(true)
+        for _ in 0..<100 {
+            withBuffer(frames: 480, fill: 0.9) { base, ptrs in
+                XCTAssertFalse(gate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000))
+                XCTAssertEqual(ptrs[0][0], 0.0)
+            }
+            let mutedSnap = gate.meterSnapshot()
+            XCTAssertEqual(mutedSnap.agcEnvelopeRMS.bitPattern, baseline.agcEnvelopeRMS.bitPattern)
+            XCTAssertEqual(mutedSnap.agcGain.bitPattern, baseline.agcGain.bitPattern)
+        }
+
+        // Deafened frames must also keep AGC completely frozen.
+        gate.setDeafened(true)
+        for _ in 0..<100 {
+            withBuffer(frames: 480, fill: 0.9) { base, ptrs in
+                XCTAssertFalse(gate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000))
+                XCTAssertEqual(ptrs[0][0], 0.0)
+            }
+            let deafSnap = gate.meterSnapshot()
+            XCTAssertEqual(deafSnap.agcEnvelopeRMS.bitPattern, baseline.agcEnvelopeRMS.bitPattern)
+            XCTAssertEqual(deafSnap.agcGain.bitPattern, baseline.agcGain.bitPattern)
+        }
+    }
+
+    func testPostVADAGCBoostsQuietSpeechConvergesAndSoftLimitsWithoutNaNOrClipping() {
+        let agcConfig = MumboPostVADAGCConfig(
+            targetRMS: 0.18,
+            minGain: 0.25,
+            maxGain: 4.0,
+            envelopeTimeSeconds: 0.10,
+            attackTimeSeconds: 0.06,
+            releaseTimeSeconds: 0.25
+        )
+        let gate = MumboInStreamAudioGate(
+            mode: .continuous,
+            blankingSeconds: 0.0,
+            postVADAGCEnabled: true,
+            postVADAGCConfig: agcConfig
+        )
+
+        // Quiet speech (0.06) converges smoothly up toward targetRMS (0.18).
+        var previousGain: Float = 1.0
+        for _ in 0..<250 {
+            withBuffer(frames: 480, fill: 0.06) { base, _ in
+                XCTAssertTrue(gate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000))
+            }
+            let snap = gate.meterSnapshot()
+            XCTAssertGreaterThanOrEqual(snap.agcGain, previousGain - 1e-6)
+            XCTAssertLessThanOrEqual(snap.agcGain, agcConfig.maxGain)
+            previousGain = snap.agcGain
+        }
+        let quietSnap = gate.meterSnapshot()
+        XCTAssertEqual(quietSnap.outputRMS, agcConfig.targetRMS, accuracy: 0.02)
+
+        // Sudden loud peak + non-finite samples while gain is boosted must soft-limit cleanly to [-1, 1] with zero NaN/Inf.
+        withBuffer(frames: 6, fill: 0.9) { base, ptrs in
+            ptrs[0][0] = .nan
+            ptrs[0][1] = .infinity
+            ptrs[0][2] = -.infinity
+            ptrs[0][3] = 0.95
+            ptrs[0][4] = -0.95
+            ptrs[0][5] = 0.5
+            XCTAssertTrue(gate.processInPlace(channels: base, channelCount: 1, frameCount: 6, sampleRateHz: 48_000))
+            XCTAssertEqual(ptrs[0][0], 0.0)
+            XCTAssertEqual(ptrs[0][1], 0.0)
+            XCTAssertEqual(ptrs[0][2], 0.0)
+            for i in 3..<6 {
+                XCTAssertTrue(ptrs[0][i].isFinite)
+                XCTAssertLessThanOrEqual(abs(ptrs[0][i]), 1.0)
+            }
+        }
+        let burstSnap = gate.meterSnapshot()
+        XCTAssertTrue(burstSnap.outputRMS.isFinite)
+        XCTAssertTrue(burstSnap.outputPeak.isFinite)
+        XCTAssertLessThanOrEqual(burstSnap.outputPeak, 1.0)
+
+        // Disabling AGC resets state and restores bit-exact pass-through.
+        gate.setPostVADAGCEnabled(false)
+        withBuffer(frames: 4, fill: 0.42) { base, ptrs in
+            XCTAssertTrue(gate.processInPlace(channels: base, channelCount: 1, frameCount: 4, sampleRateHz: 48_000))
+            XCTAssertEqual(ptrs[0][0], 0.42, accuracy: 1e-6)
+        }
+        let bypassedSnap = gate.meterSnapshot()
+        XCTAssertFalse(bypassedSnap.isAGCActive)
+        XCTAssertEqual(bypassedSnap.agcEnvelopeRMS, 0.0)
+        XCTAssertEqual(bypassedSnap.agcGain, 1.0)
+    }
+
+    @MainActor
+    func testPostVADAGCInt16ScaleAndPreferencesPersistence() {
+        let gate = MumboInStreamAudioGate(
+            mode: .continuous,
+            blankingSeconds: 0.0,
+            postVADAGCEnabled: true
+        )
+        let scale: Float = 1.0 / 32_768.0
+        for _ in 0..<150 {
+            withBuffer(frames: 480, fill: 19_660.8) { base, ptrs in // 0.6 normalized
+                XCTAssertTrue(gate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000, sampleScale: scale))
+                XCTAssertTrue(ptrs[0][0].isFinite)
+                XCTAssertLessThanOrEqual(abs(ptrs[0][0]), 32_768.0)
+            }
+        }
+        let snap = gate.meterSnapshot()
+        XCTAssertEqual(snap.rawInputRMS, 0.6, accuracy: 1e-3)
+        XCTAssertLessThan(snap.outputRMS, 0.25)
+
+        // Verify MumboPreferencesStore persistence and default (true).
+        let suiteName = "com.mumbo.post-vad-agc.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = MumboPreferencesStore(userDefaults: defaults)
+        XCTAssertTrue(prefs.autoGainControlEnabled)
+        prefs.autoGainControlEnabled = false
+
+        let reloaded = MumboPreferencesStore(userDefaults: defaults)
+        XCTAssertFalse(reloaded.autoGainControlEnabled)
+    }
 }

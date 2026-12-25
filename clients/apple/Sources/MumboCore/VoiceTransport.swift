@@ -320,6 +320,7 @@ public protocol VoiceTransport: AnyObject {
     func setTransmitMode(_ mode: MumboTransmitMode)
     func setVADConfiguration(_ configuration: MumboVADConfiguration)
     func setInputMicGain(_ gain: Float)
+    func setPostVADAGCEnabled(_ enabled: Bool)
     func setInputChannelMapping(_ mapping: MumboInputChannelMapping)
     var isCustomRendererEnabled: Bool { get }
     func setChannelMediaACL(_ acl: ChannelMediaACL)
@@ -404,6 +405,8 @@ public extension VoiceTransport {
     func setVADConfiguration(_ configuration: MumboVADConfiguration) {}
 
     func setInputMicGain(_ gain: Float) {}
+
+    func setPostVADAGCEnabled(_ enabled: Bool) {}
 
     func setInputChannelMapping(_ mapping: MumboInputChannelMapping) {}
 
@@ -650,6 +653,7 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var lastTransmitMode: MumboTransmitMode = .vad
     public private(set) var lastVADConfiguration: MumboVADConfiguration = .default
     public private(set) var lastInputMicGain: Float = 1.0
+    public private(set) var lastPostVADAGCEnabled: Bool?
     public private(set) var sentChatMessages: [String] = []
     public private(set) var sentTextStreams: [MumboTextMessage] = []
     public private(set) var sentByteStreams: [MumboByteStreamMessage] = []
@@ -1415,6 +1419,10 @@ public final class MockVoiceTransport: VoiceTransport {
 
     public func setInputMicGain(_ gain: Float) {
         lastInputMicGain = MumboMicGainLimiter.sanitizeGain(gain)
+    }
+
+    public func setPostVADAGCEnabled(_ enabled: Bool) {
+        lastPostVADAGCEnabled = enabled
     }
 
     public func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {

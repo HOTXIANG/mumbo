@@ -165,6 +165,47 @@ public struct MumboHardwareMutePolicy: Codable, Equatable, Sendable {
     }
 }
 
+/// Configuration for the lock-free, speech-only post-VAD AGC stage.
+///
+/// Design invariants:
+/// - Runs strictly after the VAD gate opens (`gateOpen == true`).
+/// - Averages RMS envelope only during active speech; completely freezes during closed-gate silence.
+/// - Applies smooth attack/release gain slewing bounded to `[minGain, maxGain]`,
+///   followed by `MumboMicGainLimiter.softLimit(_:)` and non-finite sanitization.
+public struct MumboPostVADAGCConfig: Equatable, Sendable {
+    public static let minSpeechRMS: Float = 1e-6
+    public static let `default` = MumboPostVADAGCConfig()
+
+    public let targetRMS: Float
+    public let minGain: Float
+    public let maxGain: Float
+    public let envelopeTimeSeconds: Float
+    public let attackTimeSeconds: Float
+    public let releaseTimeSeconds: Float
+
+    public init(
+        targetRMS: Float = 0.18,
+        minGain: Float = 0.25,
+        maxGain: Float = 4.0,
+        envelopeTimeSeconds: Float = 0.12,
+        attackTimeSeconds: Float = 0.08,
+        releaseTimeSeconds: Float = 0.35
+    ) {
+        let safeTarget = targetRMS.isFinite ? min(max(0.01, targetRMS), 0.85) : 0.18
+        let safeMinGain = minGain.isFinite ? min(max(0.05, minGain), 1.0) : 0.25
+        let safeMaxGain = maxGain.isFinite ? min(max(safeMinGain, maxGain), 8.0) : 4.0
+        let safeEnv = envelopeTimeSeconds.isFinite ? min(max(0.01, envelopeTimeSeconds), 2.0) : 0.12
+        let safeAttack = attackTimeSeconds.isFinite ? min(max(0.005, attackTimeSeconds), 2.0) : 0.08
+        let safeRelease = releaseTimeSeconds.isFinite ? min(max(0.01, releaseTimeSeconds), 5.0) : 0.35
+        self.targetRMS = safeTarget
+        self.minGain = safeMinGain
+        self.maxGain = safeMaxGain
+        self.envelopeTimeSeconds = safeEnv
+        self.attackTimeSeconds = safeAttack
+        self.releaseTimeSeconds = safeRelease
+    }
+}
+
 /// Snapshot of real-time metering and gate state read off the audio thread.
 public struct MumboAudioGateMeterSnapshot: Equatable, Sendable {
     public let rawInputRMS: Float
@@ -173,6 +214,9 @@ public struct MumboAudioGateMeterSnapshot: Equatable, Sendable {
     public let outputPeak: Float
     public let isGateOpen: Bool
     public let closedSinceUptimeNs: UInt64
+    public let agcEnvelopeRMS: Float
+    public let agcGain: Float
+    public let isAGCActive: Bool
 
     public init(
         rawInputRMS: Float = 0.0,
@@ -180,7 +224,10 @@ public struct MumboAudioGateMeterSnapshot: Equatable, Sendable {
         outputRMS: Float = 0.0,
         outputPeak: Float = 0.0,
         isGateOpen: Bool = false,
-        closedSinceUptimeNs: UInt64 = 0
+        closedSinceUptimeNs: UInt64 = 0,
+        agcEnvelopeRMS: Float = 0.0,
+        agcGain: Float = 1.0,
+        isAGCActive: Bool = false
     ) {
         self.rawInputRMS = rawInputRMS
         self.rawInputPeak = rawInputPeak
@@ -188,6 +235,9 @@ public struct MumboAudioGateMeterSnapshot: Equatable, Sendable {
         self.outputPeak = outputPeak
         self.isGateOpen = isGateOpen
         self.closedSinceUptimeNs = closedSinceUptimeNs
+        self.agcEnvelopeRMS = agcEnvelopeRMS
+        self.agcGain = agcGain
+        self.isAGCActive = isAGCActive
     }
 }
 
@@ -216,6 +266,7 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
     private let holdDurationMs: MumboAtomicU32
     private let minAttackFrames: MumboAtomicU32
     private let blankingDurationMs: MumboAtomicU32
+    private let postVADAGCEnabled: MumboAtomicU32
     private let configGeneration = MumboAtomicU64(1)
 
     // RT thread -> Control-plane telemetry atomics.
@@ -225,19 +276,30 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
     private let outputPeakBits = MumboAtomicU32(Float(0.0).bitPattern)
     private let isGateOpenAtomic = MumboAtomicU32(0)
     private let closedSinceUptimeNs = MumboAtomicU64(0)
+    private let agcEnvelopeRMSBits = MumboAtomicU32(Float(0.0).bitPattern)
+    private let agcGainBits = MumboAtomicU32(Float(1.0).bitPattern)
+    private let agcActiveAtomic = MumboAtomicU32(0)
 
-    // RT-thread-exclusive VAD hysteresis & blanking state (never touched outside processInPlace).
+    public let postVADAGCConfig: MumboPostVADAGCConfig
+
+    // RT-thread-exclusive VAD hysteresis, blanking & post-VAD AGC state (never touched outside processInPlace).
     private var rtLastGeneration: UInt64 = 0
     private var rtVADState: UInt32 = 0
     private var rtAttackFrames: UInt32 = 0
     private var rtHoldElapsedFrames: UInt64 = 0
     private var rtBlankingFramesLeft: UInt64 = 0
     private var rtWasOpen: Bool = false
+    private var rtAGCInitialized: Bool = false
+    private var rtAGCEnvelopeRMS: Float = 0.0
+    private var rtAGCCurrentGain: Float = 1.0
+    private var rtAGCWasEnabled: Bool = false
 
     public init(
         mode: MumboInStreamTransmitMode = .vad,
         vadConfiguration: MumboVADConfiguration = .default,
-        blankingSeconds: TimeInterval = MumboHardwareMutePolicy.defaultModeSwitchBlankingSeconds
+        blankingSeconds: TimeInterval = MumboHardwareMutePolicy.defaultModeSwitchBlankingSeconds,
+        postVADAGCEnabled: Bool = false,
+        postVADAGCConfig: MumboPostVADAGCConfig = .default
     ) {
         let clamped = vadConfiguration.clampedForInStreamGating()
         self.modeRaw = MumboAtomicU32(mode.rawValue)
@@ -246,6 +308,18 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
         self.holdDurationMs = MumboAtomicU32(Self.secondsToClampedMs(clamped.holdDurationSeconds, maxMs: 300))
         self.minAttackFrames = MumboAtomicU32(UInt32(max(1, clamped.minAttackSamples)))
         self.blankingDurationMs = MumboAtomicU32(Self.secondsToClampedMs(blankingSeconds, maxMs: 1_000))
+        self.postVADAGCEnabled = MumboAtomicU32(postVADAGCEnabled ? 1 : 0)
+        self.postVADAGCConfig = postVADAGCConfig
+    }
+
+    /// Enables or disables the lock-free post-VAD AGC stage (speech-only averaging).
+    public func setPostVADAGCEnabled(_ enabled: Bool) {
+        postVADAGCEnabled.storeRelease(enabled ? 1 : 0)
+    }
+
+    /// Whether the post-VAD AGC stage is currently enabled.
+    public var isPostVADAGCEnabled: Bool {
+        postVADAGCEnabled.loadRelaxed() != 0
     }
 
     public func setMode(_ mode: MumboInStreamTransmitMode, blankingSeconds: TimeInterval? = nil) {
@@ -318,13 +392,19 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
         let outPeak = Float(bitPattern: outputPeakBits.loadRelaxed())
         let open = isGateOpenAtomic.loadAcquire() != 0
         let closedAt = closedSinceUptimeNs.loadRelaxed()
+        let agcEnv = Float(bitPattern: agcEnvelopeRMSBits.loadRelaxed())
+        let agcGain = Float(bitPattern: agcGainBits.loadRelaxed())
+        let agcActive = agcActiveAtomic.loadRelaxed() != 0
         return MumboAudioGateMeterSnapshot(
             rawInputRMS: rawRMS.isFinite ? rawRMS : 0.0,
             rawInputPeak: rawPeak.isFinite ? rawPeak : 0.0,
             outputRMS: outRMS.isFinite ? outRMS : 0.0,
             outputPeak: outPeak.isFinite ? outPeak : 0.0,
             isGateOpen: open,
-            closedSinceUptimeNs: closedAt
+            closedSinceUptimeNs: closedAt,
+            agcEnvelopeRMS: agcEnv.isFinite ? agcEnv : 0.0,
+            agcGain: agcGain.isFinite ? agcGain : 1.0,
+            isAGCActive: agcActive
         )
     }
 
@@ -468,21 +548,99 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
             rtHoldElapsedFrames = 0
         }
 
+        let agcEnabled = postVADAGCEnabled.loadAcquire() != 0
+        if !agcEnabled && rtAGCWasEnabled {
+            rtAGCInitialized = false
+            rtAGCEnvelopeRMS = 0.0
+            rtAGCCurrentGain = 1.0
+            rtAGCWasEnabled = false
+            agcEnvelopeRMSBits.storeRelaxed(Float(0.0).bitPattern)
+            agcGainBits.storeRelaxed(Float(1.0).bitPattern)
+            agcActiveAtomic.storeRelaxed(0)
+        }
+
         if gateOpen {
-            outputRMSBits.storeRelaxed(safeRMS.bitPattern)
-            outputPeakBits.storeRelaxed(safePeak.bitPattern)
+            var outRMS = safeRMS
+            var outPeak = safePeak
+            if agcEnabled {
+                rtAGCWasEnabled = true
+                // Speech-only averaging: update RMS envelope and gain strictly while gate is open
+                // and frame energy is above floor; non-speech / silent frames never pump gain.
+                if safeRMS.isFinite && safeRMS > MumboPostVADAGCConfig.minSpeechRMS {
+                    let cfg = postVADAGCConfig
+                    let dt = Float(frameCountU64) / Float(safeRate)
+                    if !rtAGCInitialized {
+                        rtAGCEnvelopeRMS = safeRMS
+                        rtAGCInitialized = true
+                    } else {
+                        let envAlpha = dt / (cfg.envelopeTimeSeconds + dt)
+                        let nextEnv = rtAGCEnvelopeRMS + envAlpha * (safeRMS - rtAGCEnvelopeRMS)
+                        rtAGCEnvelopeRMS = (nextEnv.isFinite && nextEnv > 0.0) ? nextEnv : safeRMS
+                    }
+                    let desiredRaw = cfg.targetRMS / rtAGCEnvelopeRMS
+                    let desiredGain = desiredRaw.isFinite
+                        ? min(max(cfg.minGain, desiredRaw), cfg.maxGain)
+                        : 1.0
+                    let tau = desiredGain < rtAGCCurrentGain ? cfg.attackTimeSeconds : cfg.releaseTimeSeconds
+                    let gainAlpha = dt / (tau + dt)
+                    let nextGain = rtAGCCurrentGain + gainAlpha * (desiredGain - rtAGCCurrentGain)
+                    rtAGCCurrentGain = nextGain.isFinite
+                        ? min(max(cfg.minGain, nextGain), cfg.maxGain)
+                        : 1.0
+                }
+
+                let activeGain = rtAGCCurrentGain.isFinite
+                    ? min(max(postVADAGCConfig.minGain, rtAGCCurrentGain), postVADAGCConfig.maxGain)
+                    : 1.0
+                var postSumSquares: Double = 0.0
+                var postPeak: Float = 0.0
+                for ch in 0..<channelCount {
+                    let buf = channels[ch]
+                    for i in 0..<frameCount {
+                        let sample = buf[i]
+                        if !sample.isFinite {
+                            buf[i] = 0.0
+                            continue
+                        }
+                        let normalized = sample * safeScale
+                        let limited = MumboMicGainLimiter.softLimit(normalized * activeGain)
+                        let outSample = limited * invScale
+                        buf[i] = outSample.isFinite ? outSample : 0.0
+                        let absVal = abs(limited)
+                        if absVal > postPeak { postPeak = absVal }
+                        postSumSquares += Double(limited * limited)
+                    }
+                }
+                let computedOutRMS = Float((postSumSquares / totalSamples).squareRoot())
+                outRMS = computedOutRMS.isFinite ? computedOutRMS : 0.0
+                outPeak = postPeak.isFinite ? postPeak : 0.0
+                agcEnvelopeRMSBits.storeRelaxed(rtAGCEnvelopeRMS.bitPattern)
+                agcGainBits.storeRelaxed(activeGain.bitPattern)
+                agcActiveAtomic.storeRelaxed(1)
+            } else {
+                agcActiveAtomic.storeRelaxed(0)
+            }
+
+            outputRMSBits.storeRelaxed(outRMS.bitPattern)
+            outputPeakBits.storeRelaxed(outPeak.bitPattern)
             isGateOpenAtomic.storeRelease(1)
             rtWasOpen = true
             return true
         }
 
         // Closed gate: zero every channel buffer in place while keeping capture track hot.
+        // Post-VAD AGC envelope and gain remain completely frozen across silence/mute/deafen.
         for ch in 0..<channelCount {
             let buf = channels[ch]
             for i in 0..<frameCount {
                 buf[i] = 0.0
             }
         }
+        if agcEnabled {
+            agcEnvelopeRMSBits.storeRelaxed(rtAGCEnvelopeRMS.bitPattern)
+            agcGainBits.storeRelaxed(rtAGCCurrentGain.bitPattern)
+        }
+        agcActiveAtomic.storeRelaxed(0)
         outputRMSBits.storeRelaxed(Float(0.0).bitPattern)
         outputPeakBits.storeRelaxed(Float(0.0).bitPattern)
         isGateOpenAtomic.storeRelease(0)

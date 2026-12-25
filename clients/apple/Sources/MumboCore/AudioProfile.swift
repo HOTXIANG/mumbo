@@ -147,6 +147,7 @@ public struct AudioProfilePreset: Codable, Equatable, Hashable, Sendable {
     public let sampleRateHz: Int
     public let recommendedAEC: Bool
     public let recommendedNS: Bool
+    /// Mumbo's post-VAD AGC preference (WebRTC pre-VAD capture AGC is always disabled).
     public let recommendedAGC: Bool
     public let noiseCancellationMode: NoiseCancellationMode
 
@@ -231,6 +232,9 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
     public var noiseCancellationMode: NoiseCancellationMode
     public var echoCancellation: Bool
     public var noiseSuppression: Bool
+    /// Mumbo's post-VAD automatic gain control preference.
+    /// WebRTC pre-VAD capture-side AGC is unconditionally disabled by
+    /// `LiveKitAudioProfileMapper` so VAD always sees an un-pumped signal.
     public var autoGainControl: Bool
     public var highpassFilter: Bool
     public var maxBitrateBps: Int
@@ -260,6 +264,12 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
     /// Automatically bypassed when `noiseCancellationMode` is `.none` or `.pluginOptional`.
     public var effectiveWebRTCNoiseSuppression: Bool {
         noiseCancellationMode == .webrtcNS && noiseSuppression
+    }
+
+    /// Whether Mumbo's post-VAD AGC stage should run.
+    /// Automatically bypassed in `.musicHiFi` mode to preserve full dynamic range.
+    public var effectivePostVADAGC: Bool {
+        profile != .musicHiFi && autoGainControl
     }
 
     /// True when the configuration preserves full musical dynamic range and stereo path
