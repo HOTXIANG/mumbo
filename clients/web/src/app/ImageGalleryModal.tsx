@@ -32,6 +32,8 @@ export interface ImageGalleryModalProps {
   metadataById: Record<string, Attachment>;
   originRect?: RectLike | null;
   onRequestRestoreFocus?: () => void;
+  getCachedAttachmentUrl?: (attachmentId: string, variant: AttachmentVariant) => string | null;
+  getPrefetchedDimensions?: (attachmentId: string) => { width: number; height: number } | null;
   onLoadAttachmentUrl: (
     attachmentId: string,
     variant: AttachmentVariant,
@@ -50,6 +52,8 @@ export function ImageGalleryModal({
   metadataById,
   originRect,
   onRequestRestoreFocus,
+  getCachedAttachmentUrl,
+  getPrefetchedDimensions,
   onLoadAttachmentUrl,
   onDownloadAttachment,
   onNotify,
@@ -58,7 +62,11 @@ export function ImageGalleryModal({
   const [currentIndex, setCurrentIndex] = useState(() =>
     clampStackIndex(initialIndex, attachmentIds.length),
   );
-  const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const [imageUrl, setImageUrl] = useState<string | null>(() => {
+    const firstId = attachmentIds[clampStackIndex(initialIndex, attachmentIds.length)] ?? null;
+    if (!firstId || !getCachedAttachmentUrl) return null;
+    return getCachedAttachmentUrl(firstId, "original");
+  });
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retrySeq, setRetrySeq] = useState(0);
@@ -182,6 +190,18 @@ export function ImageGalleryModal({
 
   useEffect(() => {
     if (!currentId) return;
+    // Consume prefetched "original" URL synchronously to avoid two-stage flash.
+    const cachedUrl =
+      retrySeq === 0 && getCachedAttachmentUrl
+        ? getCachedAttachmentUrl(currentId, "original")
+        : null;
+    if (cachedUrl) {
+      setImageUrl(cachedUrl);
+      setLoading(false);
+      setFailed(false);
+      return;
+    }
+
     let active = true;
     setLoading(true);
     setFailed(false);
@@ -206,7 +226,7 @@ export function ImageGalleryModal({
     return () => {
       active = false;
     };
-  }, [currentId, retrySeq, onLoadAttachmentUrl]);
+  }, [currentId, retrySeq, getCachedAttachmentUrl, onLoadAttachmentUrl]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -348,9 +368,13 @@ export function ImageGalleryModal({
     dragStartRef.current = null;
   };
 
-  const dimensionsLabel = currentMeta
-    ? formatAttachmentDimensions(currentMeta.width, currentMeta.height)
-    : "";
+  const prefetchedDims = currentId && getPrefetchedDimensions ? getPrefetchedDimensions(currentId) : null;
+  const knownWidth = prefetchedDims?.width || currentMeta?.width || 0;
+  const knownHeight = prefetchedDims?.height || currentMeta?.height || 0;
+  const dimensionsLabel =
+    knownWidth > 0 && knownHeight > 0
+      ? formatAttachmentDimensions(knownWidth, knownHeight)
+      : "";
   const sizeLabel = currentMeta ? formatAttachmentBytes(currentMeta.size_bytes) : "";
 
   const isMorphedOut = morphPhase === "opening" || morphPhase === "closing";
@@ -493,9 +517,14 @@ export function ImageGalleryModal({
             <img
               src={imageUrl}
               alt={dimensionsLabel ? `Image attachment (${dimensionsLabel})` : "Image attachment"}
+              width={knownWidth > 0 ? knownWidth : undefined}
+              height={knownHeight > 0 ? knownHeight : undefined}
               class={`image-gallery-img${zoom > 1.05 ? " zoomed" : ""}${dragging ? " dragging" : ""}`}
               style={{
                 transform: imageTransform,
+                ...(knownWidth > 0 && knownHeight > 0
+                  ? { aspectRatio: `${knownWidth} / ${knownHeight}` }
+                  : {}),
               }}
               draggable={false}
               onDblClick={handleDoubleClick}

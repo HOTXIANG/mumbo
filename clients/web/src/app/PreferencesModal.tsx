@@ -53,7 +53,11 @@ interface PreferencesModalProps {
 }
 
 function previewStatusLabel(state: WebAppViewState): string {
-  if (state.isMuted || state.isDeafened) return "Muted";
+  const isMutedOrDeaf = state.isMuted || state.isDeafened;
+  if (isMutedOrDeaf && state.localMicPreview.active) {
+    return "Muted · Local preview only";
+  }
+  if (isMutedOrDeaf) return "Muted";
   switch (state.localMicPreview.status) {
     case "active":
       return state.localMicPreview.gateOpen ? "Live input · Gate open" : "Live input";
@@ -106,7 +110,13 @@ export function PreferencesModal({
   const preview = state.localMicPreview;
   const inputGainPct = Math.round(audio.inputGain * 100);
   const outputVolPct = Math.round(audio.outputVolume * 100);
-  const effectiveLevel = state.isMuted || state.isDeafened ? 0 : preview.level;
+  const isMutedOrDeaf = state.isMuted || state.isDeafened;
+  const showingMutedLocalPreview = isMutedOrDeaf && preview.active;
+  const effectiveLevel = showingMutedLocalPreview
+    ? preview.level
+    : isMutedOrDeaf
+      ? 0
+      : preview.level;
   const levelPct = Math.round(effectiveLevel * 100);
   const levelDbfs = formattedDbfs(effectiveLevel, { showInfinityAtFloor: true });
   const lowerPct = Math.round(audio.vadLowerThreshold * 100);
@@ -310,14 +320,20 @@ export function PreferencesModal({
                 </div>
 
                 <AudioMeterBar
-                  level={preview.level}
+                  level={effectiveLevel}
                   lowerThreshold={audio.vadLowerThreshold}
                   upperThreshold={audio.vadUpperThreshold}
                   heightPx={20}
-                  muted={state.isMuted || state.isDeafened}
+                  muted={isMutedOrDeaf && !showingMutedLocalPreview}
                   gateOpen={preview.gateOpen}
                   label="Microphone live input level"
                 />
+
+                {showingMutedLocalPreview && (
+                  <p class="prefs-caption prefs-muted-preview-note">
+                    Local preview only — muted uplink (not transmitted to channel or played back).
+                  </p>
+                )}
 
                 <div class="prefs-slider-block">
                   <div class="prefs-slider-header">

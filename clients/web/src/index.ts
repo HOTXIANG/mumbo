@@ -15,6 +15,7 @@ import type {
   Attachment,
   AttachmentDownloadResult,
   AttachmentVariant,
+  ChannelMessageDTO,
   MessageMutationResponse,
   SendChannelMessageRequest,
 } from "./attachments.ts";
@@ -149,6 +150,102 @@ export interface Channel {
   e2ee_enabled?: boolean;
   e2ee_mode?: E2EEMode;
   created_at: string;
+  unread_count?: number;
+  last_read_message_id?: string;
+}
+
+/** Mirrors `ReadCursor` in `protocol/openapi.yaml` 1:1. */
+export interface ReadCursor {
+  identity: string;
+  channel_id: string;
+  last_read_message_id: string;
+  last_read_seq?: number;
+  unread_count: number;
+  updated_at: string;
+}
+
+/** Mirrors `ChannelReadCursorsResponse` in `protocol/openapi.yaml` 1:1. */
+export interface ChannelReadCursorsResponse {
+  channel_id: string;
+  read_cursors: ReadCursor[];
+  total_readers: number;
+}
+
+/** Mirrors `DirectReadCursor` in `protocol/openapi.yaml` 1:1. */
+export interface DirectReadCursor {
+  identity: string;
+  peer_identity: string;
+  last_read_message_id: string;
+  last_read_seq?: number;
+  unread_count: number;
+  updated_at?: string;
+}
+
+/**
+ * Mirrors `PeerReadReceipt` in `protocol/openapi.yaml` 1:1.
+ * Intentionally omits `unread_count` to preserve DM privacy isolation.
+ */
+export interface PeerReadReceipt {
+  identity: string;
+  last_read_message_id: string;
+  last_read_seq?: number;
+  updated_at?: string;
+}
+
+/** Mirrors `DirectReadCursorResponse` in `protocol/openapi.yaml` 1:1. */
+export interface DirectReadCursorResponse {
+  peer_identity: string;
+  self_cursor: DirectReadCursor;
+  peer_cursor?: PeerReadReceipt;
+}
+
+/** Mirrors `SetReadCursorRequest` in `protocol/openapi.yaml` 1:1. */
+export interface SetReadCursorRequest {
+  identity?: string;
+  last_read_message_id: string;
+}
+
+/** Mirrors `MessageListResponse` in `protocol/openapi.yaml` 1:1. */
+export interface MessageListResponse {
+  messages: ChannelMessageDTO[];
+  next_cursor?: string;
+  has_more: boolean;
+  read_cursor?: ReadCursor;
+  read_cursors?: ReadCursor[];
+}
+
+/** Mirrors `DirectMessageListResponse` in `protocol/openapi.yaml` 1:1. */
+export interface DirectMessageListResponse {
+  messages: ChannelMessageDTO[];
+  next_cursor?: string;
+  has_more: boolean;
+  self_cursor?: DirectReadCursor;
+  peer_cursor?: PeerReadReceipt;
+}
+
+/**
+ * Mirrors `ReadCursorUpdatedPayload` in `protocol/openapi.yaml` 1:1.
+ * Intentionally omits `unread_count`.
+ */
+export interface ReadCursorUpdatedPayload {
+  scope: "channel" | "direct";
+  identity: string;
+  channel_id?: string;
+  peer_identity?: string;
+  last_read_message_id: string;
+  last_read_seq?: number;
+  updated_at: string;
+}
+
+/** Mirrors `ReadCursorUpdatedEvent` in `protocol/openapi.yaml` 1:1. */
+export interface ReadCursorUpdatedEvent {
+  id: number;
+  timestamp: string;
+  type: "read_cursor_updated";
+  channel_id?: string;
+  room_name?: string;
+  identity?: string;
+  read_cursor: ReadCursorUpdatedPayload;
 }
 
 export interface ChannelsResponse {
@@ -378,9 +475,327 @@ export class MumboAPIClient {
     return this.request<ServerInfo>("GET", "/api/v1/server");
   }
 
-  async listChannels(): Promise<Channel[]> {
-    const res = await this.request<ChannelsResponse>("GET", "/api/v1/channels");
-    return res.channels;
+  async listChannels(bearerToken?: string): Promise<Channel[]> {
+    const trimmedToken = bearerToken?.trim() ?? "";
+    if (!trimmedToken) {
+      const res = await this.request<ChannelsResponse>("GET", "/api/v1/channels");
+      return res.channels;
+    }
+    const res = await this.fetchImpl(`${this.baseUrl}/api/v1/channels`, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${trimmedToken}`,
+      },
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    const parsed = (await res.json()) as ChannelsResponse;
+    return parsed.channels;
+  }
+
+  async listChannelMessages(
+    channelId: string,
+    options: { before?: string; limit?: number; token?: string } = {},
+  ): Promise<MessageListResponse> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const params = new URLSearchParams();
+    if (options.before && options.before.trim().length > 0) {
+      params.set("before", options.before.trim());
+    }
+    if (typeof options.limit === "number" && Number.isFinite(options.limit)) {
+      const clamped = Math.max(1, Math.min(100, Math.floor(options.limit)));
+      params.set("limit", String(clamped));
+    }
+    const qs = params.toString();
+    const trimmedToken = options.token?.trim() ?? "";
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (trimmedToken.length > 0) {
+      headers.Authorization = `Bearer ${trimmedToken}`;
+    }
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/messages${qs ? `?${qs}` : ""}`,
+      {
+        method: "GET",
+        headers,
+        cache: "no-store",
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, trimmedToken ? [trimmedToken] : []);
+    }
+    const raw = (await res.json()) as Partial<MessageListResponse>;
+    return {
+      messages: Array.isArray(raw.messages) ? raw.messages : [],
+      ...(typeof raw.next_cursor === "string" && raw.next_cursor.length > 0
+        ? { next_cursor: raw.next_cursor }
+        : {}),
+      has_more: Boolean(raw.has_more),
+      ...(raw.read_cursor ? { read_cursor: raw.read_cursor } : {}),
+      ...(Array.isArray(raw.read_cursors) ? { read_cursors: raw.read_cursors } : {}),
+    };
+  }
+
+  async getChannelReadCursor(channelId: string, token: string): Promise<ReadCursor> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/read-cursor`,
+      {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as ReadCursor;
+  }
+
+  async putChannelReadCursor(
+    channelId: string,
+    body: SetReadCursorRequest,
+    token: string,
+  ): Promise<ReadCursor> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const trimmedMsgId = body.last_read_message_id.trim();
+    if (!trimmedMsgId) {
+      throw new MumboAPIError(400, "invalid_request", "last_read_message_id is required.");
+    }
+    const payload: SetReadCursorRequest = { last_read_message_id: trimmedMsgId };
+    if (body.identity && body.identity.trim().length > 0) {
+      payload.identity = body.identity.trim();
+    }
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/read-cursor`,
+      {
+        method: "PUT",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as ReadCursor;
+  }
+
+  async getChannelReadCursors(
+    channelId: string,
+    token: string,
+  ): Promise<ChannelReadCursorsResponse> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/read-cursors`,
+      {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    const raw = (await res.json()) as Partial<ChannelReadCursorsResponse>;
+    const read_cursors = Array.isArray(raw.read_cursors) ? raw.read_cursors : [];
+    return {
+      channel_id: typeof raw.channel_id === "string" ? raw.channel_id : trimmedChannelId,
+      read_cursors,
+      total_readers:
+        typeof raw.total_readers === "number" && Number.isFinite(raw.total_readers)
+          ? Math.max(0, Math.floor(raw.total_readers))
+          : read_cursors.length,
+    };
+  }
+
+  private sanitizePeerReadReceipt(raw: unknown): PeerReadReceipt | undefined {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const obj = raw as Record<string, unknown>;
+    const identity = typeof obj.identity === "string" ? obj.identity.trim() : "";
+    const last_read_message_id =
+      typeof obj.last_read_message_id === "string" ? obj.last_read_message_id.trim() : "";
+    if (!identity || !last_read_message_id) return undefined;
+    const receipt: PeerReadReceipt = {
+      identity,
+      last_read_message_id,
+    };
+    if (
+      typeof obj.last_read_seq === "number" &&
+      Number.isFinite(obj.last_read_seq) &&
+      obj.last_read_seq >= 0
+    ) {
+      receipt.last_read_seq = Math.floor(obj.last_read_seq);
+    }
+    if (typeof obj.updated_at === "string" && obj.updated_at.length > 0) {
+      receipt.updated_at = obj.updated_at;
+    }
+    return receipt;
+  }
+
+  async listDirectMessages(
+    peerIdentity: string,
+    options: { token: string; before?: string; limit?: number },
+  ): Promise<DirectMessageListResponse> {
+    const trimmedPeer = peerIdentity.trim();
+    if (!trimmedPeer) {
+      throw new MumboAPIError(400, "invalid_request", "Peer identity is required.");
+    }
+    const trimmedToken = options.token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const params = new URLSearchParams();
+    if (options.before && options.before.trim().length > 0) {
+      params.set("before", options.before.trim());
+    }
+    if (typeof options.limit === "number" && Number.isFinite(options.limit)) {
+      const clamped = Math.max(1, Math.min(100, Math.floor(options.limit)));
+      params.set("limit", String(clamped));
+    }
+    const qs = params.toString();
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/direct-messages/${encodeURIComponent(trimmedPeer)}${qs ? `?${qs}` : ""}`,
+      {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    const raw = (await res.json()) as Partial<DirectMessageListResponse>;
+    const peer_cursor = this.sanitizePeerReadReceipt(raw.peer_cursor);
+    return {
+      messages: Array.isArray(raw.messages) ? raw.messages : [],
+      ...(typeof raw.next_cursor === "string" && raw.next_cursor.length > 0
+        ? { next_cursor: raw.next_cursor }
+        : {}),
+      has_more: Boolean(raw.has_more),
+      ...(raw.self_cursor ? { self_cursor: raw.self_cursor } : {}),
+      ...(peer_cursor ? { peer_cursor } : {}),
+    };
+  }
+
+  async getDirectReadCursor(
+    peerIdentity: string,
+    token: string,
+  ): Promise<DirectReadCursorResponse> {
+    const trimmedPeer = peerIdentity.trim();
+    if (!trimmedPeer) {
+      throw new MumboAPIError(400, "invalid_request", "Peer identity is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/direct-messages/${encodeURIComponent(trimmedPeer)}/read-cursor`,
+      {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    const raw = (await res.json()) as DirectReadCursorResponse;
+    const peer_cursor = this.sanitizePeerReadReceipt(raw.peer_cursor);
+    return {
+      peer_identity: typeof raw.peer_identity === "string" ? raw.peer_identity : trimmedPeer,
+      self_cursor: raw.self_cursor,
+      ...(peer_cursor ? { peer_cursor } : {}),
+    };
+  }
+
+  async putDirectReadCursor(
+    peerIdentity: string,
+    body: SetReadCursorRequest,
+    token: string,
+  ): Promise<DirectReadCursorResponse> {
+    const trimmedPeer = peerIdentity.trim();
+    if (!trimmedPeer) {
+      throw new MumboAPIError(400, "invalid_request", "Peer identity is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const trimmedMsgId = body.last_read_message_id.trim();
+    if (!trimmedMsgId) {
+      throw new MumboAPIError(400, "invalid_request", "last_read_message_id is required.");
+    }
+    const payload: SetReadCursorRequest = { last_read_message_id: trimmedMsgId };
+    if (body.identity && body.identity.trim().length > 0) {
+      payload.identity = body.identity.trim();
+    }
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/direct-messages/${encodeURIComponent(trimmedPeer)}/read-cursor`,
+      {
+        method: "PUT",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    const raw = (await res.json()) as DirectReadCursorResponse;
+    const peer_cursor = this.sanitizePeerReadReceipt(raw.peer_cursor);
+    return {
+      peer_identity: typeof raw.peer_identity === "string" ? raw.peer_identity : trimmedPeer,
+      self_cursor: raw.self_cursor,
+      ...(peer_cursor ? { peer_cursor } : {}),
+    };
   }
 
   async getChannel(id: string): Promise<Channel> {
@@ -899,8 +1314,10 @@ export function isValidMumboRpcMethod(method: string): boolean {
 export {
   MumboEventStreamClient,
   PUBLIC_EVENT_TYPES,
+  SseLineParser,
   buildEventsStreamUrl,
   sanitizeLiveStream,
+  sanitizeReadCursorPayload,
 } from "./events.ts";
 export type {
   EventSourceFactory,
@@ -911,6 +1328,7 @@ export type {
   LagEventPayload,
   MumboEventStreamOptions,
   MumboEventStreamState,
+  ParsedSseFrame,
   PublicEvent,
   PublicEventType,
 } from "./events.ts";

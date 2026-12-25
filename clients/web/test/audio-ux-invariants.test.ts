@@ -624,3 +624,41 @@ test("MumboWebClientController forwards audio quality preferences and falls back
 
   controller.dispose();
 });
+
+test("LocalMicPreviewController supports zero-uplink muted-call monitor and tears down cleanly on unmute", async () => {
+  const env = makeFakeMicEnv();
+  const preview = new LocalMicPreviewController(env.deps);
+
+  const release = preview.acquire(PREFERENCES_AUDIO_LEASE);
+  await flushMicrotasks();
+  assert.equal(preview.getState().active, true);
+  assert.equal(env.stats().connectedToDestination, false);
+
+  // Joining a voice call suspends local preview.
+  await preview.suspendForVoiceCall();
+  assert.equal(preview.getState().status, "suspended");
+  assert.equal(preview.getState().active, false);
+
+  // Allowing muted monitor while Preferences -> Audio is open starts zero-uplink preview.
+  await preview.setMutedMonitorAllowed(true);
+  await flushMicrotasks();
+  assert.equal(preview.getState().status, "active");
+  assert.equal(preview.getState().active, true);
+  assert.equal(preview.isMutedMonitorActive(), true);
+  assert.equal(env.stats().connectedToDestination, false, "Muted local monitor must NEVER connect to AudioContext.destination");
+
+  // Sample polling reports live input level.
+  env.setSamples(0.25);
+  env.tickMeter();
+  assert.ok(preview.getState().level > 0, "Muted local monitor must surface live local input level");
+
+  // Unmuting disables muted monitor and tears down capture cleanly.
+  await preview.setMutedMonitorAllowed(false);
+  assert.equal(preview.getState().status, "suspended");
+  assert.equal(preview.getState().active, false);
+  assert.equal(preview.isMutedMonitorActive(), false);
+  assert.equal(env.stats().tracksStopped >= 2, true);
+
+  release();
+  preview.dispose();
+});

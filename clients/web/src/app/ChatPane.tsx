@@ -9,6 +9,7 @@ import {
   CHAT_AUTO_SCROLL_THRESHOLD_PX,
   canSendComposerDraft,
   collectChannelGalleryAttachmentIds,
+  formatReadReceiptCaption,
   getActiveLiveStreams,
   getInitials,
   groupChatMessages,
@@ -22,7 +23,9 @@ import {
   getBubbleCornerRadii,
   isBlankAreaDomTarget,
   shouldBlurOnBlankAreaClick,
+  shouldShowInlineSendButton,
   shouldTrackTimestampSwipe,
+  validateSendFileSelection,
 } from "./imessage.ts";
 import type { RectLike } from "./imessage.ts";
 import { ImageGalleryModal } from "./ImageGalleryModal.tsx";
@@ -33,9 +36,10 @@ import {
   IconArrowDown,
   IconBroadcast,
   IconClose,
-  IconHash,
   IconImagePlus,
+  IconPaperclip,
   IconPlay,
+  IconPlus,
   IconRefresh,
   IconSend,
 } from "./Icons.tsx";
@@ -43,7 +47,7 @@ import {
 interface ChatPaneProps {
   state: WebAppViewState;
   typingNames?: readonly string[];
-  onJoinChannel: (channelId: string) => void;
+  onJoinChannel?: (channelId: string) => void;
   onOpenGoLive?: () => void;
   onWatchStream?: (streamId: string) => void;
   onSendMessage: (body: string, retryId?: string) => void;
@@ -55,6 +59,9 @@ interface ChatPaneProps {
     variant: AttachmentVariant,
     options?: { forceRevalidate?: boolean },
   ) => Promise<string | null>;
+  onPrefetchOriginal?: (attachmentId: string) => void;
+  getCachedAttachmentUrl?: (attachmentId: string, variant: AttachmentVariant) => string | null;
+  getPrefetchedDimensions?: (attachmentId: string) => { width: number; height: number } | null;
   onDownloadAttachment?: (
     attachmentId: string,
   ) => Promise<{ blob: Blob; filename: string; mimeType: string } | null>;
@@ -130,7 +137,6 @@ function formatPasteHint(): string {
 export function ChatPane({
   state,
   typingNames,
-  onJoinChannel,
   onOpenGoLive,
   onWatchStream,
   onSendMessage,
@@ -138,6 +144,9 @@ export function ChatPane({
   onRetryAttachment,
   onRemoveAttachment,
   onLoadAttachmentUrl,
+  onPrefetchOriginal,
+  getCachedAttachmentUrl,
+  getPrefetchedDimensions,
   onDownloadAttachment,
   onNotify,
 }: ChatPaneProps) {
@@ -148,14 +157,18 @@ export function ChatPane({
   const [isLockedToBottom, setIsLockedToBottom] = useState(true);
   const [unseenCount, setUnseenCount] = useState(0);
   const [swipeOffsetX, setSwipeOffsetX] = useState(0);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const generalFileInputRef = useRef<HTMLInputElement | null>(null);
+  const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
   const prevEntriesLenRef = useRef(0);
   const prevChannelIdRef = useRef<string | null>(null);
   const dragDepthRef = useRef(0);
   const stackDraggingRef = useRef(false);
+  const stackInteractionLockRef = useRef(false);
   const swipeStartRef = useRef<{ x: number; y: number; active: boolean } | null>(null);
   const blankDownRef = useRef<{ x: number; y: number; blank: boolean } | null>(null);
   const lastGalleryTriggerRef = useRef<HTMLElement | null>(null);
@@ -210,7 +223,32 @@ export function ChatPane({
   useEffect(() => {
     setIntakeError(null);
     setGalleryState(null);
+    setPlusMenuOpen(false);
   }, [activeChannelId]);
+
+  useEffect(() => {
+    if (!plusMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPlusMenuOpen(false);
+      }
+    };
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target;
+      if (target instanceof Node && plusMenuRef.current?.contains(target)) {
+        return;
+      }
+      setPlusMenuOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onOutside);
+    window.addEventListener("click", onOutside);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onOutside);
+      window.removeEventListener("click", onOutside);
+    };
+  }, [plusMenuOpen]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -285,6 +323,21 @@ export function ChatPane({
     const files = input.files ? Array.from(input.files) : [];
     input.value = "";
     intakeFiles(files);
+  };
+
+  const handleGeneralFileChange = (e: Event) => {
+    const input = e.currentTarget as HTMLInputElement;
+    const files = input.files ? Array.from(input.files) : [];
+    input.value = "";
+    if (!files.length) return;
+    const validation = validateSendFileSelection(files);
+    if (validation.supportedImages.length > 0) {
+      intakeFiles(validation.supportedImages);
+    }
+    if (validation.errorMessage) {
+      setIntakeError(validation.errorMessage);
+      onNotify?.("error", "Unsupported file type", validation.errorMessage);
+    }
   };
 
   const handlePaste = (e: ClipboardEvent) => {
@@ -362,6 +415,7 @@ export function ChatPane({
   const handleOpenGallery = useCallback(
     (payload: PhotoOpenPayload) => {
       lastGalleryTriggerRef.current = payload.triggerElement;
+      onPrefetchOriginal?.(payload.attachmentId);
       const ids =
         payload.groupIds && payload.groupIds.length > 0
           ? [...payload.groupIds]
@@ -375,7 +429,7 @@ export function ChatPane({
         originRect: payload.originRect,
       });
     },
-    [channelGalleryIds],
+    [channelGalleryIds, onPrefetchOriginal],
   );
 
   const handleCloseGallery = useCallback(() => {
@@ -392,6 +446,14 @@ export function ChatPane({
   const handleStackDragChange = useCallback((dragging: boolean) => {
     stackDraggingRef.current = dragging;
     if (dragging) {
+      swipeStartRef.current = null;
+      setSwipeOffsetX(0);
+    }
+  }, []);
+
+  const handleStackInteractionLockChange = useCallback((locked: boolean) => {
+    stackInteractionLockRef.current = locked;
+    if (locked) {
       swipeStartRef.current = null;
       setSwipeOffsetX(0);
     }
@@ -432,7 +494,10 @@ export function ChatPane({
 
   const handleScrollPointerDown = (e: PointerEvent) => {
     if (e.pointerType !== "touch" && e.pointerType !== "pen") return;
-    if (stackDraggingRef.current) return;
+    if (stackDraggingRef.current || stackInteractionLockRef.current) return;
+    if (e.target instanceof Element && e.target.closest(".chat-photo-stack") !== null) {
+      return;
+    }
     swipeStartRef.current = { x: e.clientX, y: e.clientY, active: false };
   };
 
@@ -441,7 +506,10 @@ export function ChatPane({
     if (!swipe) return;
     const dx = e.clientX - swipe.x;
     const dy = e.clientY - swipe.y;
-    if (swipe.active || shouldTrackTimestampSwipe(dx, dy, stackDraggingRef.current)) {
+    if (
+      swipe.active ||
+      shouldTrackTimestampSwipe(dx, dy, stackDraggingRef.current, stackInteractionLockRef.current)
+    ) {
       swipe.active = true;
       setSwipeOffsetX(clampTimestampSwipeOffset(dx));
     }
@@ -457,14 +525,15 @@ export function ChatPane({
   const activeStreams = activeChannelId
     ? getActiveLiveStreams(state.liveStreamsByChannel[activeChannelId])
     : [];
-  const hasUnwatchedLive = activeStreams.some(
-    (s) => !state.subscribedStreamIds.includes(s.stream_id),
-  );
+  const showInlineSend = shouldShowInlineSendButton(draft, pendingAttachments.length);
   const canGoLiveHere =
     isInVoiceChannel &&
     activeChannel?.allow_screen_share !== false &&
     Boolean(onOpenGoLive);
   const pasteHint = formatPasteHint();
+  const channelReadCursors = activeChannelId
+    ? (state.readCursorsByChannel[activeChannelId] ?? [])
+    : [];
 
   return (
     <section
@@ -477,65 +546,6 @@ export function ChatPane({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      <header class="chat-header">
-        <div class="chat-header-title">
-          <strong>
-            {activeChannel ? (
-              <>
-                <IconHash size={13} /> {activeChannel.name}
-              </>
-            ) : (
-              "Select a channel"
-            )}
-          </strong>
-          <span>
-            {activeChannel?.description ||
-              (isInVoiceChannel
-                ? `Connected to ${state.joinedRoomName ?? activeChannel?.room_name ?? ""}`
-                : "Join this channel to talk and exchange room messages.")}
-          </span>
-        </div>
-
-        <div class="chat-header-actions">
-          {hasUnwatchedLive && onWatchStream && activeStreams[0] && (
-            <button
-              type="button"
-              class="chat-watch-live-btn"
-              onClick={() => {
-                const target = activeStreams.find(
-                  (s) => !state.subscribedStreamIds.includes(s.stream_id),
-                );
-                if (target) onWatchStream(target.stream_id);
-              }}
-              aria-label="Watch live stream"
-            >
-              <IconPlay size={11} />
-              <span>Watch Live</span>
-            </button>
-          )}
-          {canGoLiveHere && (
-            <button
-              type="button"
-              class={`chat-golive-btn${state.isScreenSharing ? " active" : ""}`}
-              onClick={onOpenGoLive}
-              aria-label={state.isScreenSharing ? "Manage live stream" : "Go Live"}
-            >
-              <IconBroadcast size={13} />
-              <span>{state.isScreenSharing ? "Live" : "Go Live"}</span>
-            </button>
-          )}
-          {activeChannel && !isInVoiceChannel && (
-            <button
-              type="button"
-              class="btn-primary"
-              onClick={() => onJoinChannel(activeChannel.id)}
-            >
-              Join Voice
-            </button>
-          )}
-        </div>
-      </header>
-
       <div
         class={`chat-scroll${swipeOffsetX < 0 ? " revealing-timestamps" : ""}`}
         ref={scrollRef}
@@ -623,10 +633,25 @@ export function ChatPane({
                       const hasAttachments = Boolean(
                         entry.attachmentIds && entry.attachmentIds.length > 0,
                       );
-                      const showDeliveryCaption =
-                        entry.status === "pending" ||
-                        entry.status === "failed" ||
-                        isLatestSentOutgoing;
+                      const dmPeerId =
+                        entry.senderId === state.identity
+                          ? (entry.recipientIdentity ?? "")
+                          : entry.senderId;
+                      const receipt = formatReadReceiptCaption({
+                        scope: entry.variant === "pm" ? "direct" : "channel",
+                        status: entry.status,
+                        isLatestSentOutgoing,
+                        messageId: entry.id,
+                        messageSeq: entry.seq,
+                        selfIdentity: state.identity,
+                        channelCursors: channelReadCursors,
+                        peerReceipt:
+                          entry.variant === "pm" && dmPeerId
+                            ? state.directPeerReceiptsByPeer[dmPeerId]
+                            : null,
+                        errorMessage: entry.errorMessage,
+                      });
+                      const showDeliveryCaption = receipt.kind !== "none";
 
                       return (
                         <div
@@ -670,27 +695,32 @@ export function ChatPane({
                               metadataById={state.attachmentsById}
                               isSelf={group.isSelf}
                               onLoadAttachmentUrl={onLoadAttachmentUrl}
+                              onPrefetchOriginal={onPrefetchOriginal}
                               onOpen={handleOpenGallery}
                               onStackDragChange={handleStackDragChange}
+                              onStackInteractionLockChange={handleStackInteractionLockChange}
                             />
                           )}
 
                           {showDeliveryCaption && (
                             <div class={`chat-meta ${group.isSelf ? "self" : "peer"}`}>
-                              {entry.status === "pending" && (
+                              {receipt.kind === "sending" && (
                                 <span class="chat-delivery-sending">
                                   <span class="chat-spinner mini" aria-hidden="true" />
-                                  <span>Sending…</span>
+                                  <span>{receipt.text}</span>
                                 </span>
                               )}
-                              {isLatestSentOutgoing && entry.status === "sent" && (
-                                <span class="chat-delivery-sent">Delivered</span>
+                              {receipt.kind === "read" && (
+                                <span class="chat-delivery-read">{receipt.text}</span>
                               )}
-                              {entry.status === "failed" && (
+                              {receipt.kind === "delivered" && (
+                                <span class="chat-delivery-sent">{receipt.text}</span>
+                              )}
+                              {receipt.kind === "failed" && (
                                 <>
                                   <span class="chat-failed-label">
                                     <IconAlert size={11} />
-                                    <span>{entry.errorMessage || "Not sent"}</span>
+                                    <span>{receipt.text}</span>
                                   </span>
                                   <button
                                     type="button"
@@ -843,57 +873,145 @@ export function ChatPane({
             hidden
             onChange={handleFileChange}
           />
-          {onUploadImage && (
+          <input
+            ref={generalFileInputRef}
+            type="file"
+            multiple
+            hidden
+            onChange={handleGeneralFileChange}
+          />
+          <div class="chat-plus-wrap" ref={plusMenuRef}>
             <button
               type="button"
-              class="chat-attach-btn"
-              disabled={
-                !isInVoiceChannel ||
-                pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
-              }
-              onClick={() => fileInputRef.current?.click()}
-              aria-label="Attach images"
-              title={
-                pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
-                  ? `Attachment limit reached (${ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage})`
-                  : `Attach images (PNG, JPEG, WebP, GIF · or paste with ${pasteHint})`
-              }
+              class={`chat-plus-btn${plusMenuOpen ? " open" : ""}`}
+              onClick={() => setPlusMenuOpen((prev) => !prev)}
+              aria-label="More message actions"
+              aria-haspopup="menu"
+              aria-expanded={plusMenuOpen}
+              title={`More actions (${pasteHint} attaches clipboard images)`}
             >
-              <IconImagePlus size={16} />
+              <IconPlus size={16} />
+              {activeStreams.length > 0 && (
+                <span
+                  class="chat-plus-badge"
+                  aria-label={`${activeStreams.length} active streams`}
+                >
+                  {activeStreams.length > 99 ? "99+" : activeStreams.length}
+                </span>
+              )}
             </button>
-          )}
-          <textarea
-            class="chat-input"
-            rows={1}
-            value={draft}
-            disabled={!isInVoiceChannel}
-            placeholder={
-              isInVoiceChannel
-                ? inFlightUploads
-                  ? "Uploading images…"
-                  : `Message #${activeChannel?.name ?? "channel"} (Shift+Return for newline)`
-                : "Join channel to send messages..."
-            }
-            onInput={(e) => setDraft((e.currentTarget as HTMLTextAreaElement).value)}
-            onPaste={handlePaste}
-            onKeyDown={(e) => {
-              if (e.isComposing || e.keyCode === 229) return;
-              if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
-                e.preventDefault();
-                submitDraft();
+
+            {plusMenuOpen && (
+              <div class="chat-plus-menu" role="menu" aria-label="Message actions">
+                <button
+                  type="button"
+                  role="menuitem"
+                  class={`chat-plus-menu-item${state.isScreenSharing ? " live" : ""}`}
+                  disabled={!canGoLiveHere}
+                  onClick={() => {
+                    setPlusMenuOpen(false);
+                    onOpenGoLive?.();
+                  }}
+                >
+                  <IconBroadcast size={14} />
+                  <span>{state.isScreenSharing ? "Live" : "Go Live"}</span>
+                </button>
+                <div class="chat-plus-menu-divider" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="chat-plus-menu-item"
+                  disabled={
+                    !isInVoiceChannel ||
+                    !onUploadImage ||
+                    pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
+                  }
+                  onClick={() => {
+                    setPlusMenuOpen(false);
+                    fileInputRef.current?.click();
+                  }}
+                >
+                  <IconImagePlus size={14} />
+                  <span>Send Image</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="chat-plus-menu-item"
+                  disabled={
+                    !isInVoiceChannel ||
+                    !onUploadImage ||
+                    pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
+                  }
+                  onClick={() => {
+                    setPlusMenuOpen(false);
+                    generalFileInputRef.current?.click();
+                  }}
+                >
+                  <IconPaperclip size={14} />
+                  <span>Send File</span>
+                </button>
+                {activeStreams.length > 0 && onWatchStream && (
+                  <>
+                    <div class="chat-plus-menu-divider" role="separator" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="chat-plus-menu-item"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        const target =
+                          activeStreams.find(
+                            (s) => !state.subscribedStreamIds.includes(s.stream_id),
+                          ) ?? activeStreams[0];
+                        if (target) onWatchStream(target.stream_id);
+                      }}
+                    >
+                      <IconPlay size={13} />
+                      <span>Streams ({activeStreams.length})</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div class={`chat-composer-field${showInlineSend ? " has-send" : ""}`}>
+            <textarea
+              class="chat-input"
+              rows={1}
+              value={draft}
+              disabled={!isInVoiceChannel}
+              placeholder={
+                isInVoiceChannel
+                  ? inFlightUploads
+                    ? "Uploading images…"
+                    : `Message #${activeChannel?.name ?? "channel"} (Shift+Return for newline)`
+                  : "Join channel to send messages..."
               }
-            }}
-          />
-          <button
-            type="button"
-            class="send-btn"
-            disabled={!canSend}
-            onClick={submitDraft}
-            aria-label="Send message"
-            title={inFlightUploads ? "Waiting for uploads to finish" : "Send message"}
-          >
-            <IconSend />
-          </button>
+              onInput={(e) => setDraft((e.currentTarget as HTMLTextAreaElement).value)}
+              onPaste={handlePaste}
+              onKeyDown={(e) => {
+                if (e.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+                  e.preventDefault();
+                  submitDraft();
+                }
+              }}
+            />
+            {showInlineSend && (
+              <button
+                type="button"
+                class="send-btn embedded"
+                disabled={!canSend}
+                onClick={submitDraft}
+                aria-label="Send message"
+                title={inFlightUploads ? "Waiting for uploads to finish" : "Send message"}
+              >
+                <IconSend size={14} />
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -904,6 +1022,8 @@ export function ChatPane({
           metadataById={state.attachmentsById}
           originRect={galleryState.originRect}
           onRequestRestoreFocus={handleRestoreGalleryFocus}
+          getCachedAttachmentUrl={getCachedAttachmentUrl}
+          getPrefetchedDimensions={getPrefetchedDimensions}
           onLoadAttachmentUrl={onLoadAttachmentUrl}
           onDownloadAttachment={onDownloadAttachment}
           onNotify={onNotify}

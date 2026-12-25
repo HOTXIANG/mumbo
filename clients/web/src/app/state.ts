@@ -9,13 +9,18 @@
 import type {
   Attachment,
   Channel,
+  ChannelMessageDTO,
   ChannelNode,
+  DirectReadCursor,
   LiveStream,
   LiveStreamPreset,
   MediaConnectionQuality,
   MediaQoSSnapshot,
+  PeerReadReceipt,
   PresenceParticipant,
   PublicEvent,
+  ReadCursor,
+  ReadCursorUpdatedPayload,
   ScreenSharePreset,
   ServerInfo,
   VideoQoSSnapshot,
@@ -272,6 +277,9 @@ export interface ChatMessageEntry {
   status: ChatDeliveryStatus;
   errorMessage?: string;
   variant?: "friend" | "pm";
+  seq?: number;
+  clientMsgId?: string;
+  recipientIdentity?: string;
 }
 
 export interface ChatMessageGroupItem {
@@ -334,6 +342,12 @@ export interface WebAppViewState {
   channelQuery: string;
   collapsedChannelIds: string[];
   messagesByChannel: Record<string, ChatMessageEntry[]>;
+  directMessagesByPeer: Record<string, ChatMessageEntry[]>;
+  readCursorsByChannel: Record<string, ReadCursor[]>;
+  directReadCursorsByPeer: Record<string, DirectReadCursor>;
+  directPeerReceiptsByPeer: Record<string, PeerReadReceipt>;
+  unreadCountByChannel: Record<string, number>;
+  unreadCountByPeer: Record<string, number>;
   typingParticipantsByChannel?: Record<string, string[]>;
   attachmentsById: Record<string, Attachment>;
   pendingAttachmentsByChannel: Record<string, PendingAttachmentState[]>;
@@ -709,6 +723,12 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   channelQuery: "",
   collapsedChannelIds: [],
   messagesByChannel: {},
+  directMessagesByPeer: {},
+  readCursorsByChannel: {},
+  directReadCursorsByPeer: {},
+  directPeerReceiptsByPeer: {},
+  unreadCountByChannel: {},
+  unreadCountByPeer: {},
   attachmentsById: {},
   pendingAttachmentsByChannel: {},
   participantAudio: {},
@@ -994,6 +1014,398 @@ export function applyLiveStreamEvent(
 }
 
 /**
+ * Converts a server `ChannelMessageDTO` into a `ChatMessageEntry`.
+ */
+export function dtoToChatMessageEntry(
+  dto: ChannelMessageDTO,
+  fallbackChannelId?: string,
+): ChatMessageEntry {
+  const channelId = dto.channel_id || fallbackChannelId || "";
+  const isDirect = dto.scope === "direct";
+  return {
+    id: dto.id,
+    channelId,
+    kind: "chat",
+    senderId: dto.sender_identity,
+    senderName: dto.sender_display_name || dto.sender_identity,
+    body: dto.body,
+    ...(dto.attachment_ids && dto.attachment_ids.length > 0
+      ? { attachmentIds: validateAttachmentIds(dto.attachment_ids) }
+      : {}),
+    sentAtIso: dto.created_at || new Date().toISOString(),
+    status: "sent",
+    ...(isDirect ? { variant: "pm" as const } : {}),
+    ...(typeof dto.seq === "number" && Number.isFinite(dto.seq) && dto.seq > 0
+      ? { seq: Math.floor(dto.seq) }
+      : {}),
+    ...(dto.client_msg_id ? { clientMsgId: dto.client_msg_id } : {}),
+    ...(dto.recipient_identity ? { recipientIdentity: dto.recipient_identity } : {}),
+  };
+}
+
+/**
+ * Merges and deduplicates channel or DM messages by canonical `id` and
+ * `clientMsgId` (including matching optimistic client UUIDs against server
+ * `client_msg_id`). Orders chronologically (by `seq` when available, else
+ * `sentAtIso`).
+ */
+export function dedupeAndMergeMessages(
+  existing: readonly ChatMessageEntry[],
+  incoming: readonly ChatMessageEntry[],
+  maxEntries = 250,
+): ChatMessageEntry[] {
+  const merged: ChatMessageEntry[] = [];
+  const indexById = new Map<string, number>();
+  const indexByClientId = new Map<string, number>();
+
+  const upsert = (entry: ChatMessageEntry): void => {
+    const existingIdx =
+      indexById.get(entry.id) ??
+      (entry.clientMsgId ? indexById.get(entry.clientMsgId) : undefined) ??
+      (entry.clientMsgId ? indexByClientId.get(entry.clientMsgId) : undefined) ??
+      indexByClientId.get(entry.id);
+
+    if (existingIdx !== undefined) {
+      const prev = merged[existingIdx];
+      // Preserve authoritative server id/seq and delivered status when merging.
+      const preferNew =
+        (entry.seq ?? 0) > (prev.seq ?? 0) ||
+        (prev.status === "pending" && entry.status === "sent") ||
+        (prev.status === "failed" && entry.status === "sent") ||
+        entry.id !== prev.id;
+      const next: ChatMessageEntry = preferNew
+        ? {
+            ...prev,
+            ...entry,
+            attachmentIds:
+              entry.attachmentIds && entry.attachmentIds.length > 0
+                ? entry.attachmentIds
+                : prev.attachmentIds,
+            clientMsgId: entry.clientMsgId ?? prev.clientMsgId ?? (prev.id !== entry.id ? prev.id : undefined),
+            seq: Math.max(prev.seq ?? 0, entry.seq ?? 0) || undefined,
+          }
+        : {
+            ...entry,
+            ...prev,
+            attachmentIds:
+              prev.attachmentIds && prev.attachmentIds.length > 0
+                ? prev.attachmentIds
+                : entry.attachmentIds,
+            clientMsgId: prev.clientMsgId ?? entry.clientMsgId,
+            seq: Math.max(prev.seq ?? 0, entry.seq ?? 0) || undefined,
+          };
+      merged[existingIdx] = next;
+      indexById.set(prev.id, existingIdx);
+      indexById.set(next.id, existingIdx);
+      if (prev.clientMsgId) indexByClientId.set(prev.clientMsgId, existingIdx);
+      if (next.clientMsgId) indexByClientId.set(next.clientMsgId, existingIdx);
+      return;
+    }
+
+    const idx = merged.length;
+    merged.push(entry);
+    indexById.set(entry.id, idx);
+    if (entry.clientMsgId) {
+      indexByClientId.set(entry.clientMsgId, idx);
+    }
+  };
+
+  for (const item of existing) upsert(item);
+  for (const item of incoming) upsert(item);
+
+  merged.sort((a, b) => {
+    const aSeq = a.seq ?? 0;
+    const bSeq = b.seq ?? 0;
+    if (aSeq > 0 && bSeq > 0 && aSeq !== bSeq) {
+      return aSeq - bSeq;
+    }
+    const aTime = Date.parse(a.sentAtIso);
+    const bTime = Date.parse(b.sentAtIso);
+    if (Number.isFinite(aTime) && Number.isFinite(bTime) && aTime !== bTime) {
+      return aTime - bTime;
+    }
+    return 0;
+  });
+
+  if (merged.length > maxEntries) {
+    return merged.slice(merged.length - maxEntries);
+  }
+  return merged;
+}
+
+/**
+ * Monotonic cursor advancement rule matching Apple `MumboReadReceiptPolicy.shouldAdvance`.
+ */
+export function shouldAdvanceReadCursor(
+  current: { last_read_message_id?: string | null; last_read_seq?: number | null } | null | undefined,
+  candidate: { last_read_message_id: string; last_read_seq?: number | null },
+): boolean {
+  const nextId = candidate.last_read_message_id.trim();
+  if (!nextId) return false;
+  if (!current || !current.last_read_message_id) return true;
+
+  const curSeq =
+    typeof current.last_read_seq === "number" && Number.isFinite(current.last_read_seq)
+      ? current.last_read_seq
+      : null;
+  const nextSeq =
+    typeof candidate.last_read_seq === "number" && Number.isFinite(candidate.last_read_seq)
+      ? candidate.last_read_seq
+      : null;
+
+  if (curSeq !== null && nextSeq !== null) {
+    if (nextSeq > curSeq) return true;
+    if (nextSeq < curSeq) return false;
+    return false;
+  }
+  return nextId !== current.last_read_message_id;
+}
+
+/**
+ * Merges channel read cursors monotonically per participant identity.
+ * When `preserveUnreadWhenMissing` is set (for SSE `read_cursor_updated`, which
+ * omits `unread_count`), preserves the previous cursor's `unread_count`.
+ */
+export function mergeChannelReadCursors(
+  existing: readonly ReadCursor[],
+  incoming: readonly ReadCursor[],
+): ReadCursor[] {
+  const byIdentity = new Map<string, ReadCursor>();
+  for (const cursor of existing) {
+    byIdentity.set(cursor.identity, cursor);
+  }
+  for (const cursor of incoming) {
+    if (!cursor.identity || !cursor.last_read_message_id) continue;
+    const prev = byIdentity.get(cursor.identity);
+    if (!prev) {
+      byIdentity.set(cursor.identity, cursor);
+      continue;
+    }
+    const advances = shouldAdvanceReadCursor(prev, cursor);
+    if (advances || (cursor.last_read_message_id === prev.last_read_message_id && cursor.unread_count !== prev.unread_count)) {
+      byIdentity.set(cursor.identity, cursor);
+    }
+  }
+  return Array.from(byIdentity.values()).sort((a, b) => {
+    const aTime = Date.parse(a.updated_at || "");
+    const bTime = Date.parse(b.updated_at || "");
+    if (Number.isFinite(aTime) && Number.isFinite(bTime) && aTime !== bTime) {
+      return bTime - aTime;
+    }
+    return a.identity.localeCompare(b.identity);
+  });
+}
+
+/**
+ * Applies a `read_cursor_updated` SSE event to channel/DM read-receipt maps.
+ * Enforces fail-closed DM privacy isolation: `localIdentity` must be non-empty
+ * and match either `payload.identity` or `payload.peer_identity`.
+ */
+export function applyReadCursorUpdatedEvent(params: {
+  payload: ReadCursorUpdatedPayload;
+  localIdentity: string;
+  readCursorsByChannel: Readonly<Record<string, ReadCursor[]>>;
+  directReadCursorsByPeer: Readonly<Record<string, DirectReadCursor>>;
+  directPeerReceiptsByPeer: Readonly<Record<string, PeerReadReceipt>>;
+  unreadCountByChannel: Readonly<Record<string, number>>;
+  unreadCountByPeer: Readonly<Record<string, number>>;
+}): {
+  applied: boolean;
+  readCursorsByChannel: Record<string, ReadCursor[]>;
+  directReadCursorsByPeer: Record<string, DirectReadCursor>;
+  directPeerReceiptsByPeer: Record<string, PeerReadReceipt>;
+  unreadCountByChannel: Record<string, number>;
+  unreadCountByPeer: Record<string, number>;
+} {
+  const { payload, localIdentity } = params;
+  const trimmedSelf = localIdentity.trim();
+  const readCursorsByChannel = { ...params.readCursorsByChannel };
+  const directReadCursorsByPeer = { ...params.directReadCursorsByPeer };
+  const directPeerReceiptsByPeer = { ...params.directPeerReceiptsByPeer };
+  const unreadCountByChannel = { ...params.unreadCountByChannel };
+  const unreadCountByPeer = { ...params.unreadCountByPeer };
+
+  if (!payload.identity || !payload.last_read_message_id) {
+    return {
+      applied: false,
+      readCursorsByChannel,
+      directReadCursorsByPeer,
+      directPeerReceiptsByPeer,
+      unreadCountByChannel,
+      unreadCountByPeer,
+    };
+  }
+
+  if (payload.scope === "channel") {
+    const channelId = payload.channel_id?.trim() ?? "";
+    if (!channelId) {
+      return {
+        applied: false,
+        readCursorsByChannel,
+        directReadCursorsByPeer,
+        directPeerReceiptsByPeer,
+        unreadCountByChannel,
+        unreadCountByPeer,
+      };
+    }
+    const existingList = readCursorsByChannel[channelId] ?? [];
+    const existingForUser = existingList.find((c) => c.identity === payload.identity);
+    const updatedCursor: ReadCursor = {
+      identity: payload.identity,
+      channel_id: channelId,
+      last_read_message_id: payload.last_read_message_id,
+      ...(typeof payload.last_read_seq === "number"
+        ? { last_read_seq: payload.last_read_seq }
+        : {}),
+      unread_count: existingForUser?.unread_count ?? 0,
+      updated_at: payload.updated_at || existingForUser?.updated_at || "",
+    };
+    readCursorsByChannel[channelId] = mergeChannelReadCursors(existingList, [updatedCursor]);
+    return {
+      applied: true,
+      readCursorsByChannel,
+      directReadCursorsByPeer,
+      directPeerReceiptsByPeer,
+      unreadCountByChannel,
+      unreadCountByPeer,
+    };
+  }
+
+  // Direct message scope: fail-closed participant check!
+  const peerField = payload.peer_identity?.trim() ?? "";
+  if (
+    !trimmedSelf ||
+    !peerField ||
+    (payload.identity !== trimmedSelf && peerField !== trimmedSelf)
+  ) {
+    return {
+      applied: false,
+      readCursorsByChannel,
+      directReadCursorsByPeer,
+      directPeerReceiptsByPeer,
+      unreadCountByChannel,
+      unreadCountByPeer,
+    };
+  }
+
+  if (payload.identity === trimmedSelf) {
+    const existing = directReadCursorsByPeer[peerField];
+    if (shouldAdvanceReadCursor(existing, payload)) {
+      directReadCursorsByPeer[peerField] = {
+        identity: trimmedSelf,
+        peer_identity: peerField,
+        last_read_message_id: payload.last_read_message_id,
+        ...(typeof payload.last_read_seq === "number"
+          ? { last_read_seq: payload.last_read_seq }
+          : {}),
+        unread_count: existing?.unread_count ?? 0,
+        updated_at: payload.updated_at || existing?.updated_at,
+      };
+      return {
+        applied: true,
+        readCursorsByChannel,
+        directReadCursorsByPeer,
+        directPeerReceiptsByPeer,
+        unreadCountByChannel,
+        unreadCountByPeer,
+      };
+    }
+    return {
+      applied: false,
+      readCursorsByChannel,
+      directReadCursorsByPeer,
+      directPeerReceiptsByPeer,
+      unreadCountByChannel,
+      unreadCountByPeer,
+    };
+  }
+
+  // Peer read receipt (peer_identity === trimmedSelf); intentionally omits unread_count.
+  const peerId = payload.identity;
+  const existingPeer = directPeerReceiptsByPeer[peerId];
+  if (shouldAdvanceReadCursor(existingPeer, payload)) {
+    directPeerReceiptsByPeer[peerId] = {
+      identity: peerId,
+      last_read_message_id: payload.last_read_message_id,
+      ...(typeof payload.last_read_seq === "number"
+        ? { last_read_seq: payload.last_read_seq }
+        : {}),
+      updated_at: payload.updated_at || existingPeer?.updated_at,
+    };
+    return {
+      applied: true,
+      readCursorsByChannel,
+      directReadCursorsByPeer,
+      directPeerReceiptsByPeer,
+      unreadCountByChannel,
+      unreadCountByPeer,
+    };
+  }
+  return {
+    applied: false,
+    readCursorsByChannel,
+    directReadCursorsByPeer,
+    directPeerReceiptsByPeer,
+    unreadCountByChannel,
+    unreadCountByPeer,
+  };
+}
+
+/**
+ * Computes the outgoing delivery/read-receipt caption matching
+ * `docs/ui-reference/imessage-chat-v2/` (`Read` for DM, `Read by N` for channel).
+ */
+export function formatReadReceiptCaption(params: {
+  scope: "channel" | "direct";
+  status: ChatDeliveryStatus;
+  isLatestSentOutgoing: boolean;
+  messageId: string;
+  messageSeq?: number;
+  selfIdentity: string;
+  channelCursors?: readonly ReadCursor[];
+  peerReceipt?: PeerReadReceipt | null;
+  errorMessage?: string;
+}): { kind: "sending" | "failed" | "read" | "delivered" | "none"; text: string } {
+  if (params.status === "pending") {
+    return { kind: "sending", text: "Sending…" };
+  }
+  if (params.status === "failed") {
+    return { kind: "failed", text: params.errorMessage || "Not sent" };
+  }
+  if (!params.isLatestSentOutgoing) {
+    return { kind: "none", text: "" };
+  }
+
+  const hasReadMessage = (cursor: { last_read_message_id: string; last_read_seq?: number }): boolean => {
+    if (cursor.last_read_message_id === params.messageId) return true;
+    if (
+      typeof params.messageSeq === "number" &&
+      params.messageSeq > 0 &&
+      typeof cursor.last_read_seq === "number" &&
+      cursor.last_read_seq >= params.messageSeq
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  if (params.scope === "direct") {
+    if (params.peerReceipt && hasReadMessage(params.peerReceipt)) {
+      return { kind: "read", text: "Read" };
+    }
+    return { kind: "delivered", text: "Delivered" };
+  }
+
+  const readers = (params.channelCursors ?? []).filter(
+    (c) => c.identity !== params.selfIdentity && hasReadMessage(c),
+  );
+  if (readers.length > 0) {
+    return { kind: "read", text: `Read by ${readers.length}` };
+  }
+  return { kind: "delivered", text: "Delivered" };
+}
+
+/**
  * Applies a public SSE event from GET /api/v1/events to local channels/presence arrays.
  */
 export function applyPublicEvent(
@@ -1005,6 +1417,8 @@ export function applyPublicEvent(
   channels: Channel[];
   participants: PresenceParticipant[];
   liveStreamsByChannel?: Record<string, LiveStream[]>;
+  messageCreated?: { channelId: string; entry: ChatMessageEntry };
+  readCursorUpdated?: ReadCursorUpdatedPayload;
   systemNotice?: string;
 } {
   switch (event.type) {
@@ -1086,6 +1500,26 @@ export function applyPublicEvent(
         channels: [...channels],
         participants: [...participants],
         liveStreamsByChannel: nextLive,
+      };
+    }
+    case "message_created": {
+      const msg = event.message;
+      const channelId = event.channel_id ?? msg?.channel_id ?? "";
+      return {
+        channels: [...channels],
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        ...(msg && channelId
+          ? { messageCreated: { channelId, entry: dtoToChatMessageEntry(msg, channelId) } }
+          : {}),
+      };
+    }
+    case "read_cursor_updated": {
+      return {
+        channels: [...channels],
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        ...(event.read_cursor ? { readCursorUpdated: event.read_cursor } : {}),
       };
     }
     default:

@@ -4,15 +4,26 @@
  *
  * Consumes public channel mutations (`channel_created`, `channel_updated`,
  * `channel_deleted`), live participant presence updates (`presence_updated`),
- * sanitized live stream lifecycle events (`live_stream_started`,
- * `live_stream_updated`, `live_stream_ended`), and server `lag` notifications
- * with bounded exponential reconnect backoff.
+ * persistent channel messages (`message_created`), read cursor updates
+ * (`read_cursor_updated`), sanitized live stream lifecycle events
+ * (`live_stream_started`, `live_stream_updated`, `live_stream_ended`), and
+ * server `lag` notifications with bounded exponential reconnect backoff.
+ *
+ * When a `bearerToken` is supplied, ALWAYS streams via `fetch()` with the
+ * `Authorization: Bearer <token>` header (never query-string tokens or
+ * `EventSource` URL leaks).
  *
  * Compatible with TypeScript `strict: true` + `verbatimModuleSyntax: true`
  * and Node 22+/24+ native type stripping.
  */
 
-import type { Channel, LiveStream, PresenceParticipant } from "./index.ts";
+import type { ChannelMessageDTO } from "./attachments.ts";
+import type {
+  Channel,
+  LiveStream,
+  PresenceParticipant,
+  ReadCursorUpdatedPayload,
+} from "./index.ts";
 import {
   DEFAULT_RECONNECT_POLICY,
   computeReconnectDelayMs,
@@ -24,6 +35,8 @@ export type PublicEventType =
   | "channel_updated"
   | "channel_deleted"
   | "presence_updated"
+  | "message_created"
+  | "read_cursor_updated"
   | "live_stream_started"
   | "live_stream_updated"
   | "live_stream_ended";
@@ -33,6 +46,8 @@ export const PUBLIC_EVENT_TYPES: readonly PublicEventType[] = Object.freeze([
   "channel_updated",
   "channel_deleted",
   "presence_updated",
+  "message_created",
+  "read_cursor_updated",
   "live_stream_started",
   "live_stream_updated",
   "live_stream_ended",
@@ -60,6 +75,128 @@ const LIVE_STREAM_FORBIDDEN_KEYS = new Set([
   "jwt",
   "secret",
 ]);
+
+const READ_CURSOR_FORBIDDEN_KEYS = new Set([
+  "stream_key",
+  "whip_url",
+  "streamKey",
+  "whipUrl",
+  "password",
+  "token",
+  "jwt",
+  "secret",
+  "api_secret",
+  "auth_token",
+  "authorization",
+]);
+
+const VALID_READ_CURSOR_SCOPES = new Set(["channel", "direct"]);
+
+/**
+ * Validates and sanitizes a `read_cursor_updated` event payload.
+ * - Rejects objects carrying forbidden secret keys.
+ * - Intentionally omits `unread_count` per the `#523` privacy contract.
+ */
+export function sanitizeReadCursorPayload(raw: unknown): ReadCursorUpdatedPayload | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of READ_CURSOR_FORBIDDEN_KEYS) {
+    if (key in obj && obj[key] !== undefined) {
+      throw new Error(`forbidden key in read_cursor_updated payload: ${key}`);
+    }
+  }
+  const scope =
+    typeof obj.scope === "string" && VALID_READ_CURSOR_SCOPES.has(obj.scope)
+      ? (obj.scope as ReadCursorUpdatedPayload["scope"])
+      : null;
+  const identity = typeof obj.identity === "string" ? obj.identity.trim() : "";
+  const last_read_message_id =
+    typeof obj.last_read_message_id === "string" ? obj.last_read_message_id.trim() : "";
+  const updated_at = typeof obj.updated_at === "string" ? obj.updated_at : "";
+
+  if (!scope || !identity || !last_read_message_id) {
+    return null;
+  }
+
+  const sanitized: ReadCursorUpdatedPayload = {
+    scope,
+    identity,
+    last_read_message_id,
+    updated_at,
+  };
+  if (typeof obj.channel_id === "string" && obj.channel_id.trim().length > 0) {
+    sanitized.channel_id = obj.channel_id.trim();
+  }
+  if (typeof obj.peer_identity === "string" && obj.peer_identity.trim().length > 0) {
+    sanitized.peer_identity = obj.peer_identity.trim();
+  }
+  if (
+    typeof obj.last_read_seq === "number" &&
+    Number.isFinite(obj.last_read_seq) &&
+    obj.last_read_seq >= 0
+  ) {
+    sanitized.last_read_seq = Math.floor(obj.last_read_seq);
+  }
+  if (scope === "channel" && !sanitized.channel_id) {
+    return null;
+  }
+  if (scope === "direct" && !sanitized.peer_identity) {
+    return null;
+  }
+  return sanitized;
+}
+
+/**
+ * Validates and normalizes a `message_created` event message payload.
+ */
+function sanitizeMessagePayload(raw: unknown): ChannelMessageDTO | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === "string" ? obj.id.trim() : "";
+  const sender_identity = typeof obj.sender_identity === "string" ? obj.sender_identity.trim() : "";
+  if (!id || !sender_identity) {
+    return null;
+  }
+  const seq = typeof obj.seq === "number" && Number.isFinite(obj.seq) && obj.seq >= 0
+    ? Math.floor(obj.seq)
+    : 0;
+  const format = obj.format === "markdown" ? "markdown" : "plain";
+  const msg: ChannelMessageDTO = {
+    id,
+    seq,
+    client_msg_id: typeof obj.client_msg_id === "string" ? obj.client_msg_id : "",
+    scope: typeof obj.scope === "string" ? obj.scope : "channel",
+    sender_identity,
+    body: typeof obj.body === "string" ? obj.body : "",
+    format,
+    created_at: typeof obj.created_at === "string" ? obj.created_at : "",
+  };
+  if (typeof obj.channel_id === "string" && obj.channel_id.length > 0) {
+    msg.channel_id = obj.channel_id;
+  }
+  if (typeof obj.sender_display_name === "string" && obj.sender_display_name.length > 0) {
+    msg.sender_display_name = obj.sender_display_name;
+  }
+  if (typeof obj.recipient_identity === "string" && obj.recipient_identity.length > 0) {
+    msg.recipient_identity = obj.recipient_identity;
+  }
+  if (typeof obj.reply_to_id === "string" && obj.reply_to_id.length > 0) {
+    msg.reply_to_id = obj.reply_to_id;
+  }
+  if (typeof obj.tree_root_id === "string" && obj.tree_root_id.length > 0) {
+    msg.tree_root_id = obj.tree_root_id;
+  }
+  if (Array.isArray(obj.attachment_ids)) {
+    msg.attachment_ids = obj.attachment_ids.filter(
+      (x): x is string => typeof x === "string" && x.length > 0,
+    );
+  }
+  return msg;
+}
 
 const VALID_LIVE_SOURCES = new Set(["screen_share", "whip"]);
 const VALID_LIVE_PRESETS = new Set(["bypass", "720p30", "1080p60"]);
@@ -159,6 +296,8 @@ export interface PublicEvent {
   channel?: Channel;
   participants?: PresenceParticipant[];
   live_stream?: LiveStream;
+  message?: ChannelMessageDTO;
+  read_cursor?: ReadCursorUpdatedPayload;
 }
 
 export interface LagEventPayload {
@@ -205,6 +344,12 @@ export interface MumboEventStreamOptions {
   baseUrl: string;
   types?: readonly PublicEventType[];
   lastEventId?: string | null;
+  /**
+   * Optional join JWT sent strictly via the `Authorization: Bearer <token>`
+   * header over `fetch()` streaming. Never appended to URL query parameters.
+   */
+  bearerToken?: string | null;
+  fetchImpl?: typeof fetch;
   reconnectPolicy?: Partial<ReconnectPolicy>;
   eventSourceFactory?: EventSourceFactory;
   setTimeoutFn?: (fn: () => void, delayMs: number) => unknown;
@@ -214,6 +359,108 @@ export interface MumboEventStreamOptions {
   onLag?: (lag: LagEventPayload) => void;
   onStateChange?: (state: MumboEventStreamState) => void;
   onError?: (error: Error) => void;
+}
+
+export interface ParsedSseFrame {
+  event?: string;
+  data: string;
+  id?: string;
+}
+
+/**
+ * Incremental zero-dependency SSE wire-format parser.
+ * Preserves omission of `id:` (undefined when absent, never synthesized).
+ */
+export class SseLineParser {
+  private buffer = "";
+  private currentEvent: string | undefined = undefined;
+  private currentId: string | undefined = undefined;
+  private dataLines: string[] = [];
+
+  push(chunk: string): ParsedSseFrame[] {
+    if (!chunk) return [];
+    this.buffer += chunk;
+    const frames: ParsedSseFrame[] = [];
+
+    let idx = 0;
+    while (idx < this.buffer.length) {
+      const nl = this.buffer.indexOf("\n", idx);
+      const cr = this.buffer.indexOf("\r", idx);
+      if (nl === -1 && cr === -1) break;
+      let lineEnd: number;
+      let nextIdx: number;
+      if (cr !== -1 && (nl === -1 || cr < nl)) {
+        lineEnd = cr;
+        if (cr + 1 < this.buffer.length && this.buffer[cr + 1] === "\n") {
+          nextIdx = cr + 2;
+        } else if (cr + 1 === this.buffer.length) {
+          // Wait for potential trailing \n of CRLF split across chunks.
+          break;
+        } else {
+          nextIdx = cr + 1;
+        }
+      } else {
+        lineEnd = nl;
+        nextIdx = nl + 1;
+      }
+
+      const line = this.buffer.slice(idx, lineEnd);
+      idx = nextIdx;
+      const frame = this.processLine(line);
+      if (frame) frames.push(frame);
+    }
+
+    this.buffer = this.buffer.slice(idx);
+    return frames;
+  }
+
+  private processLine(line: string): ParsedSseFrame | null {
+    if (line.length === 0) {
+      if (this.dataLines.length === 0) {
+        this.currentEvent = undefined;
+        this.currentId = undefined;
+        return null;
+      }
+      const frame: ParsedSseFrame = {
+        data: this.dataLines.join("\n"),
+      };
+      if (this.currentEvent !== undefined) frame.event = this.currentEvent;
+      if (this.currentId !== undefined) frame.id = this.currentId;
+      this.currentEvent = undefined;
+      this.currentId = undefined;
+      this.dataLines = [];
+      return frame;
+    }
+
+    // Comment / heartbeat line
+    if (line.startsWith(":")) {
+      return null;
+    }
+
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) {
+      value = value.slice(1);
+    }
+
+    switch (field) {
+      case "event":
+        this.currentEvent = value;
+        break;
+      case "data":
+        this.dataLines.push(value);
+        break;
+      case "id":
+        if (!value.includes("\u0000")) {
+          this.currentId = value;
+        }
+        break;
+      default:
+        break;
+    }
+    return null;
+  }
 }
 
 function defaultEventSourceFactory(url: string): EventSourceLike {
@@ -315,17 +562,39 @@ function parsePublicEvent(raw: string, fallbackType?: string): PublicEvent {
       event.live_stream = sanitized;
     }
   }
+  if (event.type === "message_created") {
+    const sanitizedMsg = sanitizeMessagePayload(parsed.message);
+    if (!sanitizedMsg) {
+      throw new Error("invalid message_created event payload");
+    }
+    event.message = sanitizedMsg;
+    if (!event.channel_id && sanitizedMsg.channel_id) {
+      event.channel_id = sanitizedMsg.channel_id;
+    }
+  }
+  if (event.type === "read_cursor_updated") {
+    const sanitizedCursor = sanitizeReadCursorPayload(parsed.read_cursor);
+    if (!sanitizedCursor) {
+      throw new Error("invalid read_cursor_updated event payload");
+    }
+    event.read_cursor = sanitizedCursor;
+    if (!event.channel_id && sanitizedCursor.channel_id) {
+      event.channel_id = sanitizedCursor.channel_id;
+    }
+  }
   return event;
 }
 
 /**
  * Reconnecting SSE subscriber for Mumbo's `GET /api/v1/events` stream.
- * Never persists auth tokens or secrets.
+ * Uses `fetch()` streaming with `Authorization: Bearer <join JWT>` header ONLY
+ * when a bearer token is configured (never query-string tokens).
  */
 export class MumboEventStreamClient {
   private readonly streamUrl: string;
   private readonly reconnectPolicy: Partial<ReconnectPolicy>;
-  private readonly eventSourceFactory: EventSourceFactory;
+  private readonly eventSourceFactory?: EventSourceFactory;
+  private readonly fetchImpl?: typeof fetch;
   private readonly setTimeoutFn: (fn: () => void, delayMs: number) => unknown;
   private readonly clearTimeoutFn: (handle: unknown) => void;
   private readonly randomFn: () => number;
@@ -337,7 +606,10 @@ export class MumboEventStreamClient {
 
   private state: MumboEventStreamState = "idle";
   private lastEventId: string | null;
+  private bearerToken: string | null;
   private source: EventSourceLike | null = null;
+  private fetchAbort: AbortController | null = null;
+  private connectionGen = 0;
   private reconnectTimer: unknown = null;
   private reconnectAttempt = 0;
   private stopped = true;
@@ -345,16 +617,27 @@ export class MumboEventStreamClient {
   constructor(options: MumboEventStreamOptions) {
     this.streamUrl = buildEventsStreamUrl(options.baseUrl, { types: options.types });
     this.reconnectPolicy = options.reconnectPolicy ?? DEFAULT_RECONNECT_POLICY;
-    this.eventSourceFactory = options.eventSourceFactory ?? defaultEventSourceFactory;
+    this.eventSourceFactory = options.eventSourceFactory;
+    this.fetchImpl =
+      options.fetchImpl ??
+      (typeof globalThis.fetch === "function"
+        ? (input, init) => globalThis.fetch(input, init)
+        : undefined);
     this.setTimeoutFn = options.setTimeoutFn ?? ((fn, delayMs) => setTimeout(fn, delayMs));
     this.clearTimeoutFn = options.clearTimeoutFn ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
     this.randomFn = options.randomFn ?? Math.random;
     this.lastEventId = options.lastEventId ?? null;
+    const trimmedToken = options.bearerToken?.trim() ?? "";
+    this.bearerToken = trimmedToken.length > 0 ? trimmedToken : null;
 
     if (options.onEvent) this.eventListeners.add(options.onEvent);
     if (options.onLag) this.lagListeners.add(options.onLag);
     if (options.onStateChange) this.stateListeners.add(options.onStateChange);
     if (options.onError) this.errorListeners.add(options.onError);
+  }
+
+  getBearerTokenPresent(): boolean {
+    return this.bearerToken !== null;
   }
 
   getUrl(): string {
@@ -400,6 +683,22 @@ export class MumboEventStreamClient {
     });
   }
 
+  subscribeMessageEvents(listener: (event: PublicEvent) => void): () => void {
+    return this.subscribe((event) => {
+      if (event.type === "message_created") {
+        listener(event);
+      }
+    });
+  }
+
+  subscribeReadCursorEvents(listener: (event: PublicEvent) => void): () => void {
+    return this.subscribe((event) => {
+      if (event.type === "read_cursor_updated") {
+        listener(event);
+      }
+    });
+  }
+
   subscribeLag(listener: (lag: LagEventPayload) => void): () => void {
     this.lagListeners.add(listener);
     return () => {
@@ -414,8 +713,25 @@ export class MumboEventStreamClient {
     };
   }
 
+  /**
+   * Updates the Bearer token sent via `Authorization` header. If actively
+   * running and the token changed, immediately aborts the prior connection and
+   * reconnects with the updated header (never query-string tokens).
+   */
+  setBearerToken(token: string | null): void {
+    const trimmed = token?.trim() ?? "";
+    const next = trimmed.length > 0 ? trimmed : null;
+    if (this.bearerToken === next) return;
+    this.bearerToken = next;
+    if (!this.stopped) {
+      this.reconnectAttempt = 0;
+      this.clearReconnectTimer();
+      this.openConnection("reconnecting");
+    }
+  }
+
   start(): void {
-    if (!this.stopped && this.source !== null) {
+    if (!this.stopped && (this.source !== null || this.fetchAbort !== null)) {
       return;
     }
     this.stopped = false;
@@ -426,6 +742,8 @@ export class MumboEventStreamClient {
 
   stop(): void {
     this.stopped = true;
+    this.bearerToken = null;
+    this.connectionGen += 1;
     this.clearReconnectTimer();
     this.closeActiveSource();
     this.setState("closed");
@@ -433,11 +751,26 @@ export class MumboEventStreamClient {
 
   private openConnection(initialState: "connecting" | "reconnecting"): void {
     this.closeActiveSource();
+    const gen = ++this.connectionGen;
     this.setState(initialState);
 
+    // Strictly use fetch() streaming with Authorization: Bearer header whenever
+    // a bearerToken is set OR when fetchImpl is preferred without a custom EventSourceFactory.
+    const mustUseFetchStream = this.bearerToken !== null || (!this.eventSourceFactory && Boolean(this.fetchImpl));
+    if (mustUseFetchStream) {
+      if (!this.fetchImpl) {
+        this.emitError(new Error("fetch is required for authenticated header-only SSE streaming"));
+        this.scheduleReconnect();
+        return;
+      }
+      void this.runFetchStream(gen);
+      return;
+    }
+
+    const factory = this.eventSourceFactory ?? defaultEventSourceFactory;
     let es: EventSourceLike;
     try {
-      es = this.eventSourceFactory(this.streamUrl, { lastEventId: this.lastEventId });
+      es = factory(this.streamUrl, { lastEventId: this.lastEventId });
     } catch (err) {
       this.emitError(err instanceof Error ? err : new Error(String(err)));
       this.scheduleReconnect();
@@ -474,6 +807,107 @@ export class MumboEventStreamClient {
       this.closeActiveSource();
       this.scheduleReconnect();
     };
+  }
+
+  private async runFetchStream(gen: number): Promise<void> {
+    const fetchFn = this.fetchImpl;
+    if (!fetchFn) return;
+    const abort = new AbortController();
+    this.fetchAbort = abort;
+
+    const headers: Record<string, string> = {
+      Accept: "text/event-stream",
+    };
+    if (this.bearerToken) {
+      headers.Authorization = `Bearer ${this.bearerToken}`;
+    }
+    if (this.lastEventId) {
+      headers["Last-Event-ID"] = this.lastEventId;
+    }
+
+    try {
+      const response = await fetchFn(this.streamUrl, {
+        method: "GET",
+        headers,
+        cache: "no-store",
+        signal: abort.signal,
+      });
+      if (this.stopped || gen !== this.connectionGen || abort.signal.aborted) {
+        return;
+      }
+      if (!response.ok || !response.body) {
+        throw new Error(`SSE stream HTTP ${response.status}`);
+      }
+      this.reconnectAttempt = 0;
+      this.setState("open");
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      const parser = new SseLineParser();
+
+      while (!this.stopped && gen === this.connectionGen && !abort.signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (this.stopped || gen !== this.connectionGen || abort.signal.aborted) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore reader cancel errors.
+          }
+          return;
+        }
+        const text = decoder.decode(value, { stream: true });
+        const frames = parser.push(text);
+        for (const frame of frames) {
+          if (this.stopped || gen !== this.connectionGen) return;
+          if (frame.event === "lag") {
+            this.handleLagFrame({
+              data: frame.data,
+              lastEventId: frame.id,
+              type: frame.event,
+            });
+          } else {
+            this.handlePublicEventFrame(
+              {
+                data: frame.data,
+                lastEventId: frame.id,
+                type: frame.event,
+              },
+              frame.event,
+            );
+          }
+        }
+      }
+      const tail = decoder.decode();
+      if (tail && !this.stopped && gen === this.connectionGen) {
+        const frames = parser.push(tail);
+        for (const frame of frames) {
+          if (frame.event === "lag") {
+            this.handleLagFrame({ data: frame.data, lastEventId: frame.id, type: frame.event });
+          } else {
+            this.handlePublicEventFrame(
+              { data: frame.data, lastEventId: frame.id, type: frame.event },
+              frame.event,
+            );
+          }
+        }
+      }
+      if (!this.stopped && gen === this.connectionGen) {
+        this.closeActiveSource();
+        this.scheduleReconnect();
+      }
+    } catch (err) {
+      if (this.stopped || gen !== this.connectionGen || abort.signal.aborted) {
+        return;
+      }
+      this.emitError(err instanceof Error ? err : new Error(String(err)));
+      this.closeActiveSource();
+      this.scheduleReconnect();
+    } finally {
+      if (this.fetchAbort === abort) {
+        this.fetchAbort = null;
+      }
+    }
   }
 
   private handlePublicEventFrame(msg: EventSourceMessageLike, fallbackType?: string): void {
@@ -565,6 +999,11 @@ export class MumboEventStreamClient {
   }
 
   private closeActiveSource(): void {
+    const abort = this.fetchAbort;
+    this.fetchAbort = null;
+    if (abort) {
+      abort.abort();
+    }
     const current = this.source;
     this.source = null;
     if (current) {

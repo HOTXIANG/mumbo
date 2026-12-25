@@ -498,3 +498,170 @@ test("isValidMumboTopic and isValidMumboRpcMethod validate prefixes and reject i
   assert.equal(isValidMumboRpcMethod("mumbo.text.chat"), false);
   assert.equal(isValidMumboRpcMethod(`mumbo.rpc.${"a".repeat(250)}`), false);
 });
+
+test("MumboAPIClient #523 persistent history and read-cursor endpoints use Bearer header only and omit peer unread_count", async () => {
+  const { fetchImpl, requests } = createMockFetch((req) => {
+    const { url, method } = req;
+    if (url.endsWith("/api/v1/channels")) {
+      return new Response(
+        JSON.stringify({
+          channels: [
+            {
+              id: "lobby",
+              parent_id: null,
+              name: "Lobby",
+              description: "",
+              position: 0,
+              max_users: 0,
+              room_name: "mumbo-lobby",
+              created_at: "2026-12-26T00:00:00Z",
+              unread_count: 4,
+              last_read_message_id: "msg_1",
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/v1/channels/lobby/messages")) {
+      return new Response(
+        JSON.stringify({
+          messages: [
+            {
+              id: "msg_2",
+              seq: 2,
+              client_msg_id: "uuid-2",
+              scope: "channel",
+              channel_id: "lobby",
+              sender_identity: "maya",
+              body: "Hi",
+              format: "plain",
+              created_at: "2026-12-26T00:01:00Z",
+            },
+          ],
+          has_more: false,
+          read_cursor: {
+            identity: "alice",
+            channel_id: "lobby",
+            last_read_message_id: "msg_1",
+            last_read_seq: 1,
+            unread_count: 1,
+            updated_at: "2026-12-26T00:00:00Z",
+          },
+          read_cursors: [
+            {
+              identity: "maya",
+              channel_id: "lobby",
+              last_read_message_id: "msg_2",
+              last_read_seq: 2,
+              unread_count: 0,
+              updated_at: "2026-12-26T00:01:00Z",
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/v1/channels/lobby/read-cursor")) {
+      return new Response(
+        JSON.stringify({
+          identity: "alice",
+          channel_id: "lobby",
+          last_read_message_id: method === "PUT" ? "msg_2" : "msg_1",
+          last_read_seq: method === "PUT" ? 2 : 1,
+          unread_count: method === "PUT" ? 0 : 1,
+          updated_at: "2026-12-26T00:01:00Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/v1/channels/lobby/read-cursors")) {
+      return new Response(
+        JSON.stringify({
+          channel_id: "lobby",
+          read_cursors: [],
+          total_readers: 0,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/v1/direct-messages/maya/read-cursor")) {
+      return new Response(
+        JSON.stringify({
+          peer_identity: "maya",
+          self_cursor: {
+            identity: "alice",
+            peer_identity: "maya",
+            last_read_message_id: "dm_2",
+            last_read_seq: 2,
+            unread_count: 0,
+            updated_at: "2026-12-26T00:02:00Z",
+          },
+          peer_cursor: {
+            identity: "maya",
+            last_read_message_id: "dm_1",
+            last_read_seq: 1,
+            unread_count: 77, // must be stripped by client sanitizer
+            updated_at: "2026-12-26T00:01:00Z",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } },
+      );
+    }
+    if (url.includes("/api/v1/direct-messages/maya")) {
+      return new Response(
+        JSON.stringify({
+          messages: [],
+          has_more: false,
+          self_cursor: {
+            identity: "alice",
+            peer_identity: "maya",
+            last_read_message_id: "dm_1",
+            last_read_seq: 1,
+            unread_count: 1,
+          },
+          peer_cursor: {
+            identity: "maya",
+            last_read_message_id: "dm_1",
+            last_read_seq: 1,
+            unread_count: 55,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+  const channels = await client.listChannels("join-jwt-123");
+  assert.equal(channels[0].unread_count, 4);
+  assert.equal(requests[0].url.includes("identity="), false);
+  assert.equal(new Headers(requests[0].headers).get("authorization"), "Bearer join-jwt-123");
+  assert.equal(new Headers(requests[0].headers).get("x-mumbo-identity"), null);
+
+  const history = await client.listChannelMessages("lobby", { limit: 25, token: "join-jwt-123" });
+  assert.equal(history.messages.length, 1);
+  assert.equal(history.read_cursor?.unread_count, 1);
+  assert.equal(history.read_cursors?.length, 1);
+
+  const gotCursor = await client.getChannelReadCursor("lobby", "join-jwt-123");
+  assert.equal(gotCursor.last_read_message_id, "msg_1");
+  const putCursor = await client.putChannelReadCursor("lobby", { last_read_message_id: "msg_2" }, "join-jwt-123");
+  assert.equal(putCursor.last_read_message_id, "msg_2");
+  assert.equal(putCursor.unread_count, 0);
+
+  const listCursors = await client.getChannelReadCursors("lobby", "join-jwt-123");
+  assert.equal(listCursors.channel_id, "lobby");
+
+  const dmHistory = await client.listDirectMessages("maya", { token: "join-jwt-123", limit: 20 });
+  assert.equal(dmHistory.self_cursor?.unread_count, 1);
+  assert.equal("unread_count" in (dmHistory.peer_cursor ?? {}), false);
+
+  const dmCursor = await client.getDirectReadCursor("maya", "join-jwt-123");
+  assert.equal("unread_count" in (dmCursor.peer_cursor ?? {}), false);
+
+  const dmPut = await client.putDirectReadCursor("maya", { last_read_message_id: "dm_2" }, "join-jwt-123");
+  assert.equal(dmPut.self_cursor.unread_count, 0);
+  assert.equal("unread_count" in (dmPut.peer_cursor ?? {}), false);
+});

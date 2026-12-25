@@ -196,6 +196,7 @@ export class LocalMicPreviewController {
   private vadUpperThreshold = DEFAULT_VAD_UPPER_THRESHOLD;
   private vadSilenceHoldMs = 120;
   private suspended = false;
+  private mutedMonitorAllowed = false;
   private disposed = false;
   private captureGen = 0;
 
@@ -266,6 +267,10 @@ export class LocalMicPreviewController {
     };
   }
 
+  private isCaptureAllowed(): boolean {
+    return !this.disposed && this.leases.size > 0 && (!this.suspended || this.mutedMonitorAllowed);
+  }
+
   /**
    * Acquires a named local mic preview lease. Returns an idempotent release function.
    */
@@ -277,9 +282,10 @@ export class LocalMicPreviewController {
     const wasEmpty = this.leases.size === 0;
     this.leases.add(key);
 
-    if (wasEmpty && !this.suspended) {
+    const notRunning = this.state.status !== "starting" && this.state.status !== "active";
+    if (this.isCaptureAllowed() && (wasEmpty || notRunning)) {
       void this.startCapture();
-    } else if (this.suspended) {
+    } else if (!this.isCaptureAllowed()) {
       this.patch({ status: "suspended", active: false, rms: 0, peak: 0, level: 0, gateOpen: false });
     }
 
@@ -319,7 +325,7 @@ export class LocalMicPreviewController {
     const normalized = deviceId && deviceId.trim().length > 0 ? deviceId.trim() : null;
     if (this.inputDeviceId === normalized) return;
     this.inputDeviceId = normalized;
-    if (this.leases.size > 0 && !this.suspended && !this.disposed) {
+    if (this.isCaptureAllowed()) {
       await this.startCapture();
     }
   }
@@ -355,11 +361,33 @@ export class LocalMicPreviewController {
   }
 
   /**
-   * Stops local preview hardware immediately before joining a live voice channel.
+   * Stops local preview hardware immediately before joining a live voice channel
+   * (unless zero-uplink muted-call monitoring is explicitly allowed).
    */
   async suspendForVoiceCall(): Promise<void> {
     this.suspended = true;
+    this.mutedMonitorAllowed = false;
     await this.teardownCapture("suspended", null);
+  }
+
+  /**
+   * Enables or disables zero-uplink local microphone preview while muted in an
+   * active voice call. Never connects to `AudioContext.destination` or LiveKit.
+   */
+  async setMutedMonitorAllowed(allowed: boolean): Promise<void> {
+    const next = Boolean(allowed);
+    if (this.mutedMonitorAllowed === next) return;
+    this.mutedMonitorAllowed = next;
+    if (!this.suspended) return;
+    if (this.isCaptureAllowed()) {
+      await this.startCapture();
+    } else {
+      await this.teardownCapture("suspended", null);
+    }
+  }
+
+  isMutedMonitorActive(): boolean {
+    return this.suspended && this.mutedMonitorAllowed && this.state.active;
   }
 
   /**
@@ -367,6 +395,7 @@ export class LocalMicPreviewController {
    */
   async resumeFromVoiceCall(): Promise<void> {
     this.suspended = false;
+    this.mutedMonitorAllowed = false;
     if (this.leases.size > 0 && !this.disposed) {
       await this.startCapture();
     } else {
@@ -376,19 +405,20 @@ export class LocalMicPreviewController {
 
   async stopAll(): Promise<void> {
     this.leases.clear();
+    this.mutedMonitorAllowed = false;
     await this.teardownCapture("idle", null);
   }
 
   dispose(): void {
     this.disposed = true;
     this.leases.clear();
+    this.mutedMonitorAllowed = false;
     void this.teardownCapture("idle", null);
     this.listeners.clear();
   }
 
   private async startCapture(): Promise<void> {
     const gen = ++this.captureGen;
-    await this.releaseHardwareOnly();
     this.vadGate.reset();
     this.patch({
       status: "starting",
@@ -399,6 +429,10 @@ export class LocalMicPreviewController {
       gateOpen: false,
       permissionError: null,
     });
+    await this.releaseHardwareOnly();
+    if (gen !== this.captureGen || !this.isCaptureAllowed()) {
+      return;
+    }
 
     const audioConstraints: boolean | MediaTrackConstraints = this.inputDeviceId
       ? { deviceId: { exact: this.inputDeviceId } }
@@ -408,7 +442,7 @@ export class LocalMicPreviewController {
     try {
       stream = await this.getUserMediaFn({ audio: audioConstraints, video: false });
     } catch (err) {
-      if (gen !== this.captureGen || this.disposed || this.suspended || this.leases.size === 0) {
+      if (gen !== this.captureGen || !this.isCaptureAllowed()) {
         return;
       }
       const denied = isPermissionDeniedError(err);
@@ -429,7 +463,7 @@ export class LocalMicPreviewController {
       return;
     }
 
-    if (gen !== this.captureGen || this.disposed || this.suspended || this.leases.size === 0) {
+    if (gen !== this.captureGen || !this.isCaptureAllowed()) {
       for (const track of stream.getTracks()) {
         try {
           track.stop();
@@ -452,7 +486,7 @@ export class LocalMicPreviewController {
         await ctx.resume().catch(() => undefined);
       }
 
-      if (gen !== this.captureGen || this.disposed || this.suspended || this.leases.size === 0) {
+      if (gen !== this.captureGen || !this.isCaptureAllowed()) {
         try {
           source.disconnect();
         } catch {
