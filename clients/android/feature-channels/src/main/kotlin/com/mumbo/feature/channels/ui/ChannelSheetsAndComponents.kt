@@ -1036,14 +1036,15 @@ private fun InlineAttachmentCard(
         }
     }
 
+    val loadedBitmap = bitmap
     val sourceW = when {
         metadata != null && metadata.width > 0 -> metadata.width.toFloat()
-        bitmap != null -> bitmap!!.width.toFloat()
+        loadedBitmap != null -> loadedBitmap.width.toFloat()
         else -> 0f
     }
     val sourceH = when {
         metadata != null && metadata.height > 0 -> metadata.height.toFloat()
-        bitmap != null -> bitmap!!.height.toFloat()
+        loadedBitmap != null -> loadedBitmap.height.toFloat()
         else -> 0f
     }
     val fitted = computeAspectFittedSize(

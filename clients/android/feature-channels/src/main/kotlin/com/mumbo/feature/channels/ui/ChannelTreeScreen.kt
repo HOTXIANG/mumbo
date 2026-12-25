@@ -176,12 +176,13 @@ fun ChannelTreeScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        val nextSplit = NeoMumbleTokens.resolveSplitLayout(maxWidth.value, isSplitLayout)
+        val containerMaxWidth = maxWidth
+        val nextSplit = NeoMumbleTokens.resolveSplitLayout(containerMaxWidth.value, isSplitLayout)
         LaunchedEffect(nextSplit) {
             isSplitLayout = nextSplit
         }
         val metrics = NeoMumbleTokens.metricsFor(isSplitLayout)
-        val parentWidthPx = with(density) { maxWidth.toPx() }
+        val parentWidthPx = with(density) { containerMaxWidth.toPx() }
         val parentHeightPx = with(density) { maxHeight.toPx() }
 
         val chatChannelName = state.activeChannel?.name
@@ -274,7 +275,7 @@ fun ChannelTreeScreen(
             if (isSplitLayout) {
                 // iPad / tablet side-by-side split-view (`ipad-channels-messages-split-{light,dark}.png`)
                 // Enforces minimum sidebar width of 240.dp matching Apple's navigationSplitViewColumnWidth(min: 240, max: 400).
-                val sidebarWidth = (maxWidth * 0.42f).coerceIn(
+                val sidebarWidth = (containerMaxWidth * 0.42f).coerceIn(
                     NeoMumbleTokens.SidebarMinWidth,
                     NeoMumbleTokens.SidebarMaxWidth,
                 )
