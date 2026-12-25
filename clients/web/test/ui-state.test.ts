@@ -503,6 +503,15 @@ test("channelSwitch initial state, phase labels, and error redaction/cap match A
   assert.equal(cleaned.includes(fakeJwt), false);
   assert.equal(cleaned.includes("secretTok123"), false);
   assert.ok(cleaned.length <= CHANNEL_SWITCH_ERROR_MAX_LEN);
+
+  // URL query-param and key-value secrets must be scrubbed too.
+  const urlCleaned = sanitizeSwitchErrorMessage(
+    "Connect failed for wss://lk.example.com/rtc?token=rawQTok&access_token=acc123&api_key=ak999&secret=sec777&key=k555&sig=s333&stream_key=sk111",
+  );
+  for (const leaked of ["rawQTok", "acc123", "ak999", "sec777", "k555", "s333", "sk111"]) {
+    assert.equal(urlCleaned.includes(leaked), false, `expected ${leaked} to be redacted in: ${urlCleaned}`);
+  }
+  assert.ok(urlCleaned.includes("token=[REDACTED]"));
 });
 
 class MockSwitchRoom implements LiveKitRoomLike {
@@ -722,6 +731,168 @@ test("MumboWebClientController enforces A->B->C latest-wins switching and non-bl
     );
     await refreshPromise;
     assert.equal(controller.getState().channels.length, 0);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("MumboWebClientController clears phantom room on failed warm switch, tears down cancelled connect, and aborts on leaveChannel", async () => {
+  const rooms: MockSwitchRoom[] = [];
+  let failNextConnect = false;
+  let shouldHoldConnect = false;
+  const heldResolvers: Array<() => void> = [];
+  let failTokenChannel: string | null = null;
+
+  const roomFactory: LiveKitRoomFactory = {
+    createRoom: () => {
+      const r = new MockSwitchRoom();
+      const origConnect = r.connect.bind(r);
+      r.connect = async (url, token) => {
+        if (failNextConnect) {
+          failNextConnect = false;
+          throw new Error("sfu unreachable?token=leakMe123");
+        }
+        await origConnect(url, token);
+        if (shouldHoldConnect) {
+          shouldHoldConnect = false;
+          await new Promise<void>((resolve) => {
+            heldResolvers.push(resolve);
+          });
+        }
+      };
+      rooms.push(r);
+      return r;
+    },
+  };
+
+  const jsonResponse = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+
+  const channels: Channel[] = [
+    {
+      id: "ch-a",
+      parent_id: null,
+      name: "Studio A",
+      description: "",
+      position: 0,
+      max_users: 0,
+      room_name: "mumbo-studio-a",
+      created_at: "2026-12-25T00:00:00Z",
+    },
+    {
+      id: "ch-b",
+      parent_id: null,
+      name: "Studio B",
+      description: "",
+      position: 1,
+      max_users: 0,
+      room_name: "mumbo-studio-b",
+      created_at: "2026-12-25T00:00:00Z",
+    },
+  ];
+
+  const deferredTokenResolvers = new Map<string, (res: Response) => void>();
+  let deferTokenFor: string | null = null;
+
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith("/healthz")) return jsonResponse({ status: "ok" });
+    if (url.endsWith("/api/v1/server")) {
+      return jsonResponse({ name: "Demo Server", root_channel_id: "ch-a" });
+    }
+    if (url.endsWith("/api/v1/channels")) return jsonResponse({ channels });
+    if (url.endsWith("/api/v1/presence")) return jsonResponse({ participants: [] });
+    const match = url.match(/\/api\/v1\/channels\/([^/]+)\/token$/);
+    if (match) {
+      const chId = decodeURIComponent(match[1]);
+      if (chId === failTokenChannel) {
+        return jsonResponse({ error: { code: "denied", message: "token fetch failed?api_key=badKey" } }, 500);
+      }
+      if (chId === deferTokenFor) {
+        return new Promise<Response>((resolve) => {
+          deferredTokenResolvers.set(chId, resolve);
+        });
+      }
+      return jsonResponse({
+        url: "wss://lk.example.com",
+        token: `tok-${chId}`,
+        channel_id: chId,
+        room_name: `mumbo-${chId}`,
+        identity: "alice",
+        display_name: "Alice",
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  const transport = new LiveKitWebVoiceTransport({ roomFactory });
+  const controller = new MumboWebClientController({
+    transport,
+    fetchImpl,
+    storage: null,
+  });
+
+  try {
+    controller.setDisplayName("Alice");
+    await controller.connectToServer("http://127.0.0.1:8080");
+
+    // 1. Join A cleanly, then switch A -> B where B fails inside session.connect().
+    //    Must NOT leave phantom joinedChannelId: "ch-a".
+    assert.equal(await controller.joinChannel("ch-a"), true);
+    assert.equal(controller.getState().joinedChannelId, "ch-a");
+    failNextConnect = true;
+    assert.equal(await controller.joinChannel("ch-b"), false);
+    assert.equal(controller.getState().joinedChannelId, null);
+    assert.equal(controller.getState().joinedRoomName, null);
+    assert.equal(controller.getState().channelSwitch.phase, "failed");
+    assert.equal(controller.getState().channelSwitch.errorMessage?.includes("leakMe123"), false);
+
+    // 2. Cancelled switch A in session.connect() when superseding B fails in requestJoinToken():
+    //    A must disconnect cleanly instead of staying live as a hot mic.
+    shouldHoldConnect = true;
+    const switchAPromise = controller.joinChannel("ch-a");
+    for (let i = 0; i < 50 && heldResolvers.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    assert.equal(heldResolvers.length, 1);
+    const roomA = rooms[rooms.length - 1];
+    const disconnectCallsBefore = roomA.disconnectCalls;
+
+    failTokenChannel = "ch-b";
+    assert.equal(await controller.joinChannel("ch-b"), false);
+    assert.equal(controller.getState().channelSwitch.errorMessage?.includes("badKey"), false);
+    failTokenChannel = null;
+
+    heldResolvers[0]();
+    assert.equal(await switchAPromise, false);
+    assert.ok(roomA.disconnectCalls > disconnectCallsBefore, "cancelled room A must be disconnected");
+    assert.equal(controller.getState().joinedChannelId, null);
+
+    // 3. leaveChannel() aborts an in-flight switch and resets channelSwitch to idle.
+    shouldHoldConnect = false;
+    deferTokenFor = "ch-b";
+    const switchWhileLeaving = controller.joinChannel("ch-b");
+    for (let i = 0; i < 50 && !deferredTokenResolvers.has("ch-b"); i += 1) {
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    assert.equal(controller.getState().channelSwitch.phase, "requesting_token");
+    await controller.leaveChannel();
+    assert.equal(controller.getState().channelSwitch.phase, "idle");
+    deferredTokenResolvers.get("ch-b")?.(
+      jsonResponse({
+        url: "wss://lk.example.com",
+        token: "tok-late-b",
+        channel_id: "ch-b",
+        room_name: "mumbo-ch-b",
+        identity: "alice",
+        display_name: "Alice",
+      }),
+    );
+    assert.equal(await switchWhileLeaving, false);
+    assert.equal(controller.getState().joinedChannelId, null);
   } finally {
     controller.dispose();
   }

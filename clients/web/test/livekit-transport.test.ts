@@ -842,4 +842,31 @@ test("LiveKitWebVoiceTransport isolates E2EE keyProvider per room and never reus
   assert.equal(createdProviders.length, 3);
   assert.equal(transport.getExtendedSnapshot().switch_phase, "failed");
   assert.equal(transport.getExtendedSnapshot().switch_target_channel_id, "ch-3");
+  assert.equal(transport.getExtendedSnapshot().e2ee_enabled, false);
+
+  // Binary key buffer must be zeroized and e2eeMeta reset on explicit disconnect().
+  const rawKeyBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+  shouldFailConnect = false;
+  const binTransport = new LiveKitWebVoiceTransport({
+    roomFactory: factory,
+    e2ee: {
+      mode: "sframe_shared_key",
+      key: rawKeyBytes,
+    },
+  });
+  await binTransport.connect({
+    url: "wss://lk.example.com",
+    token: "tok-bin",
+    channel_id: "ch-bin",
+    room_name: "mumbo-bin",
+    identity: "alice",
+    display_name: "Alice",
+  });
+  assert.equal(binTransport.getExtendedSnapshot().e2ee_enabled, true);
+  assert.equal(rawKeyBytes.some((b) => b !== 0), true);
+
+  await binTransport.disconnect();
+  assert.equal(binTransport.getExtendedSnapshot().e2ee_enabled, false);
+  assert.equal(binTransport.getExtendedSnapshot().e2ee_key_derivation, null);
+  assert.equal(rawKeyBytes.every((b) => b === 0), true);
 });

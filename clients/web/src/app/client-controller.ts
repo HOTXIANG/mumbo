@@ -143,6 +143,7 @@ export class MumboWebClientController {
   private disposed = false;
   private serverConnectGen = 0;
   private channelSwitchGen = 0;
+  private sessionConnectClaimGen = 0;
   private channelSwitchAbort: AbortController | null = null;
   private channelSwitchResetTimer: ReturnType<typeof setTimeout> | null = null;
   private loopbackGen = 0;
@@ -729,6 +730,7 @@ export class MumboWebClientController {
       this.clearStreamHandlers();
       this.clearAttachmentSessionState(false);
       replacedActiveSession = true;
+      this.sessionConnectClaimGen = gen;
 
       await this.session.connect({
         url: join.url,
@@ -740,6 +742,14 @@ export class MumboWebClientController {
       });
       if (isStale()) {
         pendingToken = null;
+        if (this.sessionConnectClaimGen === gen) {
+          this.sessionConnectClaimGen = 0;
+          try {
+            await this.session.disconnect();
+          } catch {
+            // Swallow teardown errors from cancelled switch.
+          }
+        }
         return false;
       }
 
@@ -787,7 +797,17 @@ export class MumboWebClientController {
       if (replacedActiveSession || !this.state.joinedChannelId) {
         this.activeJoinToken = null;
       }
-      if (!this.state.joinedChannelId) {
+      if (replacedActiveSession) {
+        if (this.sessionConnectClaimGen === gen) {
+          this.sessionConnectClaimGen = 0;
+        }
+        this.patch({
+          joinedChannelId: null,
+          joinedRoomName: null,
+          e2eeEnabled: false,
+        });
+        await this.localMicPreview.resumeFromVoiceCall();
+      } else if (!this.state.joinedChannelId) {
         await this.localMicPreview.resumeFromVoiceCall();
       }
       const message = sanitizeSwitchErrorMessage(
@@ -810,6 +830,7 @@ export class MumboWebClientController {
   async leaveChannel(): Promise<void> {
     this.clearChannelSwitchResetTimer();
     this.channelSwitchGen += 1;
+    this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
     this.channelSwitchAbort = null;
     await this.stopLoopback();
@@ -848,6 +869,7 @@ export class MumboWebClientController {
   async disconnectServer(): Promise<void> {
     this.clearChannelSwitchResetTimer();
     this.channelSwitchGen += 1;
+    this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
     this.channelSwitchAbort = null;
     await this.stopLoopback();
@@ -856,12 +878,10 @@ export class MumboWebClientController {
     this.stopEventStream();
     this.clearStreamHandlers();
     this.clearAttachmentSessionState(true);
-    if (this.state.connectionState.status !== "disconnected") {
-      try {
-        await this.session.disconnect();
-      } catch {
-        // Ignore teardown errors.
-      }
+    try {
+      await this.session.disconnect();
+    } catch {
+      // Ignore teardown errors.
     }
     this.api = null;
     this.mcpBridge.setMediaQoS(null);

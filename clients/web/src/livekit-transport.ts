@@ -1489,6 +1489,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
         return;
       }
       this.detachActiveRoom();
+      this.e2eeMeta = { ...this.e2eeMeta, enabled: false };
       this.switchPhase = "failed";
       this.switchTargetChannelId = params.channel_id;
       const message = err instanceof Error ? err.message : String(err);
@@ -1504,6 +1505,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   async disconnect(): Promise<void> {
     this.connectGeneration += 1;
     const room = this.detachActiveRoom();
+    this.clearE2EEState();
     if (room) {
       await room.disconnect(true);
     }
@@ -1906,6 +1908,27 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     } catch {
       // Swallow synchronous teardown errors from superseded rooms.
     }
+  }
+
+  private clearE2EEState(): void {
+    this.keyProvider = null;
+    const cfg = this.e2eeConfig;
+    if (cfg && cfg.key !== undefined) {
+      if (ArrayBuffer.isView(cfg.key)) {
+        new Uint8Array(cfg.key.buffer, cfg.key.byteOffset, cfg.key.byteLength).fill(0);
+      } else if (cfg.key instanceof ArrayBuffer) {
+        new Uint8Array(cfg.key).fill(0);
+      }
+    }
+    this.e2eeConfig = null;
+    this.e2eeMeta = {
+      enabled: false,
+      mode: "none",
+      keyDerivation: null,
+      keyIndex: 0,
+      ratchetWindowSize: DEFAULT_RATCHET_WINDOW_SIZE,
+      failureTolerance: DEFAULT_FAILURE_TOLERANCE,
+    };
   }
 
   private detachActiveRoom(): LiveKitRoomLike | null {
