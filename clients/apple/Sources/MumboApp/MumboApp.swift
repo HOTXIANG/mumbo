@@ -109,42 +109,22 @@ struct MumboApp: App {
         #if os(macOS)
         .defaultSize(width: 1_100, height: 820)
         .commands {
-            CommandGroup(replacing: .newItem) {
-                Button("Show Mumbo") {
-                    appDelegate.reopenMainWindow()
-                }
-                .keyboardShortcut("0", modifiers: .command)
-            }
-            CommandMenu("Voice") {
-                Button(store.isMuted ? "Unmute" : "Mute") {
-                    Task { await store.toggleMute() }
-                }
-                .keyboardShortcut("m", modifiers: [.command, .shift])
-                .disabled(!store.isConnectedToServer || store.isServerMuted || store.isServerDeafened)
-
-                Button(store.isDeafened ? "Undeafen" : "Deafen") {
-                    Task { await store.toggleDeafen() }
-                }
-                .keyboardShortcut("d", modifiers: [.command, .shift])
-                .disabled(!store.isConnectedToServer || store.isServerDeafened)
-
-                Divider()
-
-                Button("Leave Voice Channel") {
-                    Task { await store.leaveChannel() }
-                }
-                .keyboardShortcut("l", modifiers: [.command, .shift])
-                .disabled(!store.isVoiceActive)
-
-                Button("Disconnect from Server") {
-                    Task { await store.disconnectFromServer() }
-                }
-                .keyboardShortcut("k", modifiers: [.command, .shift])
-                .disabled(!store.isConnectedToServer)
-            }
+            MumboAppCommands(store: store, appDelegate: appDelegate)
         }
         #endif
         #if os(macOS)
+        Window("Audio Plugin Mixer", id: MumboWindowID.audioMixer) {
+            AudioPluginMixerView(
+                rackManager: rackManager,
+                store: store,
+                showsBackButton: false
+            )
+            .preferredColorScheme(preferences.colorSchemeOption.preferredColorScheme)
+            .frame(minWidth: 760, minHeight: 500)
+        }
+        .defaultSize(width: 840, height: 580)
+        .windowResizability(.contentMinSize)
+
         Settings {
             PreferencesView(store: store, preferences: preferences, rackManager: rackManager)
                 .preferredColorScheme(preferences.colorSchemeOption.preferredColorScheme)
@@ -232,6 +212,55 @@ struct MumboApp: App {
 }
 
 #if os(macOS)
+private struct MumboAppCommands: Commands {
+    @ObservedObject var store: MumboSessionStore
+    let appDelegate: MumboMacAppDelegate
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("Show Mumbo") {
+                appDelegate.reopenMainWindow()
+            }
+            .keyboardShortcut("0", modifiers: .command)
+        }
+        CommandMenu("Voice") {
+            Button(store.isMuted ? "Unmute" : "Mute") {
+                Task { await store.toggleMute() }
+            }
+            .keyboardShortcut("m", modifiers: [.command, .shift])
+            .disabled(!store.isConnectedToServer || store.isServerMuted || store.isServerDeafened)
+
+            Button(store.isDeafened ? "Undeafen" : "Deafen") {
+                Task { await store.toggleDeafen() }
+            }
+            .keyboardShortcut("d", modifiers: [.command, .shift])
+            .disabled(!store.isConnectedToServer || store.isServerDeafened)
+
+            Divider()
+
+            Button("Audio Plugin Mixer…") {
+                openWindow(id: MumboWindowID.audioMixer)
+            }
+            .keyboardShortcut("e", modifiers: [.command, .shift])
+
+            Divider()
+
+            Button("Leave Voice Channel") {
+                Task { await store.leaveChannel() }
+            }
+            .keyboardShortcut("l", modifiers: [.command, .shift])
+            .disabled(!store.isVoiceActive)
+
+            Button("Disconnect from Server") {
+                Task { await store.disconnectFromServer() }
+            }
+            .keyboardShortcut("k", modifiers: [.command, .shift])
+            .disabled(!store.isConnectedToServer)
+        }
+    }
+}
+
 @MainActor
 private final class MumboMainWindowDelegateProxy: NSObject, NSWindowDelegate {
     weak var forwardedDelegate: (any NSWindowDelegate)?

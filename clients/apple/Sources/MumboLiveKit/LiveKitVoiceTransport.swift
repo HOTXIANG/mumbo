@@ -142,6 +142,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var outputDevices: [MumboAudioDevice] = []
     public private(set) var selectedInputDeviceID: String?
     public private(set) var selectedOutputDeviceID: String?
+    private var followsSystemDefaultInput: Bool = true
+    private var followsSystemDefaultOutput: Bool = true
     public private(set) var inputChannelMapping: MumboInputChannelMapping = .default
     public var isCustomRendererEnabled: Bool {
         LiveKitAudioRackBridge.shared.isCustomRendererEnabled
@@ -2069,15 +2071,42 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     public func selectInputDevice(id: String) async throws {
         let manager = AudioManager.shared
-        guard let device = manager.inputDevices.first(where: { $0.deviceId == id }) else {
-            return
+        if MumboAudioDevice.isSystemDefaultSelection(id) {
+            followsSystemDefaultInput = true
+            selectedInputDeviceID = nil
+            #if os(macOS)
+            manager.inputDevice = manager.defaultInputDevice
+            #endif
+            #if os(macOS) || os(iOS)
+            localMonitorDriver?.setPreferredInputDeviceUID(nil)
+            #endif
+        } else if let device = manager.inputDevices.first(where: { $0.deviceId == id }) {
+            followsSystemDefaultInput = false
+            selectedInputDeviceID = device.deviceId
+            #if os(macOS)
+            manager.inputDevice = device
+            #endif
+            #if os(macOS) || os(iOS)
+            localMonitorDriver?.setPreferredInputDeviceUID(device.deviceId)
+            #endif
+        } else if inputDevices.contains(where: { $0.id == id }) {
+            followsSystemDefaultInput = false
+            selectedInputDeviceID = id
+            #if os(macOS) || os(iOS)
+            localMonitorDriver?.setPreferredInputDeviceUID(id)
+            #endif
+        } else {
+            // Unplugged or unknown device ID — fall back safely to System Default.
+            followsSystemDefaultInput = true
+            selectedInputDeviceID = nil
+            #if os(macOS)
+            manager.inputDevice = manager.defaultInputDevice
+            #endif
+            #if os(macOS) || os(iOS)
+            localMonitorDriver?.setPreferredInputDeviceUID(nil)
+            #endif
         }
-        manager.inputDevice = device
-        #if os(macOS) || os(iOS)
-        localMonitorDriver?.setPreferredInputDeviceUID(device.isDefault ? nil : device.deviceId)
-        #endif
         refreshAudioDevices()
-        syncInputChannelMappingToBridge()
         routeChangeDebouncer.setBaseline(currentRouteFingerprint())
         onStateChange?()
     }
@@ -2106,10 +2135,29 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     public func selectOutputDevice(id: String) async throws {
         let manager = AudioManager.shared
-        guard let device = manager.outputDevices.first(where: { $0.deviceId == id }) else {
-            return
+        if MumboAudioDevice.isSystemDefaultSelection(id) {
+            followsSystemDefaultOutput = true
+            selectedOutputDeviceID = nil
+            #if os(macOS)
+            manager.outputDevice = manager.defaultOutputDevice
+            #endif
+        } else if let device = manager.outputDevices.first(where: { $0.deviceId == id }) {
+            followsSystemDefaultOutput = false
+            selectedOutputDeviceID = device.deviceId
+            #if os(macOS)
+            manager.outputDevice = device
+            #endif
+        } else if outputDevices.contains(where: { $0.id == id }) {
+            followsSystemDefaultOutput = false
+            selectedOutputDeviceID = id
+        } else {
+            // Unplugged or unknown device ID — fall back safely to System Default.
+            followsSystemDefaultOutput = true
+            selectedOutputDeviceID = nil
+            #if os(macOS)
+            manager.outputDevice = manager.defaultOutputDevice
+            #endif
         }
-        manager.outputDevice = device
         refreshAudioDevices()
         routeChangeDebouncer.setBaseline(currentRouteFingerprint())
         onStateChange?()
@@ -3281,10 +3329,20 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private func currentRouteFingerprint() -> MumboAudioRouteFingerprint {
         let manager = AudioManager.shared
         #if os(macOS)
-        let currentInputID = selectedInputDeviceID ?? manager.inputDevice.deviceId
-        let currentOutputID = selectedOutputDeviceID ?? manager.outputDevice.deviceId
-        let inputAlive = manager.inputDevices.contains { $0.deviceId == currentInputID }
-        let outputAlive = manager.outputDevices.contains { $0.deviceId == currentOutputID }
+        let currentInputID = followsSystemDefaultInput
+            ? (Self.queryMacOSDefaultDeviceUID(isInput: true) ?? manager.defaultInputDevice.deviceId)
+            : (selectedInputDeviceID ?? manager.defaultInputDevice.deviceId)
+        let currentOutputID = followsSystemDefaultOutput
+            ? (Self.queryMacOSDefaultDeviceUID(isInput: false) ?? manager.defaultOutputDevice.deviceId)
+            : (selectedOutputDeviceID ?? manager.defaultOutputDevice.deviceId)
+        let inputAlive = followsSystemDefaultInput
+            ? true
+            : (Self.queryMacOSAudioDevices(isInput: true).contains { $0.id == currentInputID }
+                || manager.inputDevices.contains { $0.deviceId == currentInputID })
+        let outputAlive = followsSystemDefaultOutput
+            ? true
+            : (Self.queryMacOSAudioDevices(isInput: false).contains { $0.id == currentOutputID }
+                || manager.outputDevices.contains { $0.deviceId == currentOutputID })
         let sampleRateHz = LiveKitAudioRackBridge.shared.inputLevelSnapshot().sampleRateHz
         let inputChannels = LiveKitAudioRackBridge.shared.inputLevelSnapshot().hasProcessedFrames ? 1 : 0
         let outputChannels = LiveKitAudioRackBridge.shared.outputLevelSnapshot().hasProcessedFrames ? 1 : 0
@@ -3418,14 +3476,23 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
 
         let manager = AudioManager.shared
-        #if os(macOS)
         if directions.contains(.input) {
+            followsSystemDefaultInput = true
+            selectedInputDeviceID = nil
+            #if os(macOS)
             manager.inputDevice = manager.defaultInputDevice
+            #endif
+            #if os(macOS) || os(iOS)
+            localMonitorDriver?.setPreferredInputDeviceUID(nil)
+            #endif
         }
         if directions.contains(.output) {
+            followsSystemDefaultOutput = true
+            selectedOutputDeviceID = nil
+            #if os(macOS)
             manager.outputDevice = manager.defaultOutputDevice
+            #endif
         }
-        #endif
         refreshAudioDevices()
         routeChangeDebouncer.setBaseline(currentRouteFingerprint())
         let message = MumboAudioRouteChangeDebouncer.fallbackToastMessage(
@@ -3437,6 +3504,33 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     private func refreshAudioDeviceListsOnly() {
+        #if os(macOS)
+        let coreAudioInputs = Self.queryMacOSAudioDevices(isInput: true)
+        if !coreAudioInputs.isEmpty {
+            inputDevices = coreAudioInputs
+        } else {
+            let manager = AudioManager.shared
+            inputDevices = manager.inputDevices.map {
+                let channels = Self.queryInputDeviceChannelCount(deviceUID: $0.deviceId) ?? 2
+                return MumboAudioDevice(
+                    id: $0.deviceId,
+                    name: $0.name,
+                    isDefault: $0.isDefault,
+                    channelCount: channels
+                )
+            }
+        }
+
+        let coreAudioOutputs = Self.queryMacOSAudioDevices(isInput: false)
+        if !coreAudioOutputs.isEmpty {
+            outputDevices = coreAudioOutputs
+        } else {
+            let manager = AudioManager.shared
+            outputDevices = manager.outputDevices.map {
+                MumboAudioDevice(id: $0.deviceId, name: $0.name, isDefault: $0.isDefault)
+            }
+        }
+        #else
         let manager = AudioManager.shared
         inputDevices = manager.inputDevices.map {
             let channels = Self.queryInputDeviceChannelCount(deviceUID: $0.deviceId) ?? 2
@@ -3450,17 +3544,219 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         outputDevices = manager.outputDevices.map {
             MumboAudioDevice(id: $0.deviceId, name: $0.name, isDefault: $0.isDefault)
         }
+        #endif
     }
 
-    private func refreshAudioDevices() {
+    public func refreshAudioDevices() {
         let manager = AudioManager.shared
         refreshAudioDeviceListsOnly()
-        selectedInputDeviceID = manager.inputDevice.deviceId
-        selectedOutputDeviceID = manager.outputDevice.deviceId
-        lastKnownSelectedInputName = inputDevices.first(where: { $0.id == selectedInputDeviceID })?.name
-        lastKnownSelectedOutputName = outputDevices.first(where: { $0.id == selectedOutputDeviceID })?.name
+
+        if followsSystemDefaultInput {
+            selectedInputDeviceID = nil
+            #if os(macOS)
+            if !manager.inputDevice.isDefault {
+                manager.inputDevice = manager.defaultInputDevice
+            }
+            #endif
+            #if os(macOS) || os(iOS)
+            localMonitorDriver?.setPreferredInputDeviceUID(nil)
+            #endif
+        } else {
+            #if os(macOS)
+            let resolvedInput = MumboAudioDevice.resolveSelectedDeviceID(selectedInputDeviceID, in: inputDevices)
+            if resolvedInput == nil {
+                followsSystemDefaultInput = true
+                selectedInputDeviceID = nil
+                manager.inputDevice = manager.defaultInputDevice
+                localMonitorDriver?.setPreferredInputDeviceUID(nil)
+            } else {
+                selectedInputDeviceID = resolvedInput
+            }
+            #endif
+        }
+
+        if followsSystemDefaultOutput {
+            selectedOutputDeviceID = nil
+            #if os(macOS)
+            if !manager.outputDevice.isDefault {
+                manager.outputDevice = manager.defaultOutputDevice
+            }
+            #endif
+        } else {
+            #if os(macOS)
+            let resolvedOutput = MumboAudioDevice.resolveSelectedDeviceID(selectedOutputDeviceID, in: outputDevices)
+            if resolvedOutput == nil {
+                followsSystemDefaultOutput = true
+                selectedOutputDeviceID = nil
+                manager.outputDevice = manager.defaultOutputDevice
+            } else {
+                selectedOutputDeviceID = resolvedOutput
+            }
+            #endif
+        }
+
+        lastKnownSelectedInputName = MumboAudioDevice.resolveEffectiveDevice(
+            selectedID: selectedInputDeviceID,
+            in: inputDevices
+        )?.name
+        lastKnownSelectedOutputName = MumboAudioDevice.resolveEffectiveDevice(
+            selectedID: selectedOutputDeviceID,
+            in: outputDevices
+        )?.name
         syncInputChannelMappingToBridge()
     }
+
+    #if os(macOS)
+    private static func queryMacOSDefaultDeviceUID(isInput: Bool) -> String? {
+        var defaultAddress = AudioObjectPropertyAddress(
+            mSelector: isInput ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultAddress,
+            0,
+            nil,
+            &size,
+            &deviceID
+        ) == noErr, deviceID != AudioDeviceID(kAudioObjectUnknown) else {
+            return nil
+        }
+        return queryMacOSDeviceUID(deviceID: deviceID)
+    }
+
+    private static func queryMacOSDeviceUID(deviceID: AudioDeviceID) -> String? {
+        var uidAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var uidRef: Unmanaged<CFString>?
+        var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(deviceID, &uidAddress, 0, nil, &uidSize, &uidRef) == noErr,
+              let uid = uidRef?.takeRetainedValue() as String?,
+              !uid.isEmpty else {
+            return nil
+        }
+        return uid
+    }
+
+    private static func queryMacOSDeviceName(deviceID: AudioDeviceID) -> String? {
+        var nameAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var nameRef: Unmanaged<CFString>?
+        var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(deviceID, &nameAddress, 0, nil, &nameSize, &nameRef) == noErr,
+              let name = nameRef?.takeRetainedValue() as String?,
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return name
+    }
+
+    private static func queryMacOSDeviceChannelCount(deviceID: AudioDeviceID, isInput: Bool) -> Int {
+        var streamAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: isInput ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var streamSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &streamAddress, 0, nil, &streamSize) == noErr,
+              streamSize > 0 else {
+            return 0
+        }
+        let rawBuffer = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(streamSize),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawBuffer.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &streamAddress, 0, nil, &streamSize, rawBuffer) == noErr else {
+            return 0
+        }
+        let abl = UnsafeMutableAudioBufferListPointer(rawBuffer.assumingMemoryBound(to: AudioBufferList.self))
+        return abl.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+
+    private static func queryMacOSAudioDevices(isInput: Bool) -> [MumboAudioDevice] {
+        var defaultAddress = AudioObjectPropertyAddress(
+            mSelector: isInput ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var defaultDeviceID = AudioDeviceID(kAudioObjectUnknown)
+        var defaultSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        _ = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultAddress,
+            0,
+            nil,
+            &defaultSize,
+            &defaultDeviceID
+        )
+
+        var propertyAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &propertyAddress,
+            0,
+            nil,
+            &dataSize
+        ) == noErr, dataSize > 0 else {
+            return []
+        }
+
+        let deviceCount = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = [AudioDeviceID](repeating: 0, count: deviceCount)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &propertyAddress,
+            0,
+            nil,
+            &dataSize,
+            &deviceIDs
+        ) == noErr else {
+            return []
+        }
+
+        var devices: [MumboAudioDevice] = []
+        var seenUIDs: Set<String> = []
+        for deviceID in deviceIDs {
+            let channels = queryMacOSDeviceChannelCount(deviceID: deviceID, isInput: isInput)
+            guard channels > 0,
+                  let uid = queryMacOSDeviceUID(deviceID: deviceID),
+                  uid != MumboAudioDevice.systemDefaultID,
+                  seenUIDs.insert(uid).inserted else {
+                continue
+            }
+            let name = queryMacOSDeviceName(deviceID: deviceID) ?? uid
+            devices.append(
+                MumboAudioDevice(
+                    id: uid,
+                    name: name,
+                    isDefault: deviceID == defaultDeviceID,
+                    channelCount: isInput ? channels : 2
+                )
+            )
+        }
+        return devices.sorted { lhs, rhs in
+            if lhs.isDefault != rhs.isDefault {
+                return lhs.isDefault && !rhs.isDefault
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+    #endif
 
     private static func queryInputDeviceChannelCount(deviceUID: String) -> Int? {
         #if os(macOS)

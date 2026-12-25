@@ -157,12 +157,45 @@ public enum MumboWorkspacePage: String, CaseIterable, Equatable, Hashable, Senda
     case audioMixer
 }
 
+/// Canonical layout metadata for the decluttered macOS window toolbar and `More` overflow menu.
+public enum MumboMacToolbarLayout {
+    public enum PrimaryItem: String, CaseIterable, Equatable, Sendable {
+        case mute
+        case deafen
+        case leave
+        case audioMixer
+        case preferences
+        case more
+    }
+
+    public enum MoreMenuItem: String, CaseIterable, Equatable, Sendable {
+        case connectionStats
+        case moderationConsole
+        case toggleHiddenChannels
+        case createChannel
+        case refresh
+        case disconnectFromServer
+    }
+
+    public static let primaryItems: [PrimaryItem] = PrimaryItem.allCases
+    public static let moreMenuItems: [MoreMenuItem] = MoreMenuItem.allCases
+
+    public static func visiblePrimaryItems(isVoiceActive: Bool) -> [PrimaryItem] {
+        primaryItems.filter { item in
+            item == .leave ? isVoiceActive : true
+        }
+    }
+}
+
 /// NeoMumble-styled workspace switching between `WelcomeView`, the connected `NavigationSplitView`,
-/// and the standalone `AudioPluginMixerView` page.
+/// and the standalone `AudioPluginMixerView` page (on iOS/iPadOS; macOS opens a dedicated `Window`).
 public struct MumboWorkspaceView: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
     @ObservedObject var rackManager: AudioPluginRackManager
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
 
     @State private var selectedChannelID: String?
     @State private var activePage: MumboWorkspacePage
@@ -278,9 +311,13 @@ public struct MumboWorkspaceView: View {
             showingPreferences = true
         }
         .onReceive(NotificationCenter.default.publisher(for: .mumboOpenAudioMixer)) { _ in
+            #if os(macOS)
+            openWindow(id: MumboWindowID.audioMixer)
+            #else
             showingPreferences = false
             activePage = .audioMixer
             onWindowReopened?()
+            #endif
         }
         .sheet(isPresented: $showingConnectionStats) {
             UserStatsView(store: store)
@@ -293,8 +330,12 @@ public struct MumboWorkspaceView: View {
                 initialTab: preferencesTab,
                 selectedTab: $preferencesTab,
                 onOpenAudioMixer: {
+                    #if os(macOS)
+                    openWindow(id: MumboWindowID.audioMixer)
+                    #else
                     showingPreferences = false
                     activePage = .audioMixer
+                    #endif
                 }
             )
         }
@@ -538,7 +579,7 @@ public struct MumboWorkspaceView: View {
                         Task { await store.resetParticipantAudio(id: id) }
                     },
                     onOpenAudioMixer: { _ in
-                        activePage = .audioMixer
+                        openAudioMixer()
                     },
                     canModerate: store.canModerateParticipants,
                     movingParticipant: store.moveTargetParticipant,
@@ -645,103 +686,154 @@ public struct MumboWorkspaceView: View {
                 sidebarFooter
             }
             .navigationTitle(store.serverInfo?.name ?? "Mumbo")
+            #if !os(macOS)
             .toolbar {
-                ToolbarItemGroup(placement: .automatic) {
-                    macAudioToolbarButton(control: .deafen)
-                    macAudioToolbarButton(control: .mute)
-
-                    Menu {
-                        Button {
-                            showingAdminAuth = true
-                        } label: {
-                            Label(
-                                store.isAdminAuthenticated
-                                    ? "Operator Session (\(store.adminRole?.displayName ?? "Active"))"
-                                    : "Operator Sign In…",
-                                systemImage: store.isAdminAuthenticated ? "person.badge.shield.checkmark" : "key.fill"
-                            )
-                        }
-                        if store.isAdminAuthenticated {
-                            Divider()
-                            Button {
-                                showingBanList = true
-                            } label: {
-                                Label("Ban List…", systemImage: "hand.raised.slash")
-                            }
-                            Button {
-                                showingRegisteredUsers = true
-                            } label: {
-                                Label("Registered Users…", systemImage: "person.2.badge.gearshape")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: store.isAdminAuthenticated ? "shield.lefthalf.filled" : "shield")
-                            .foregroundStyle(store.isAdminAuthenticated ? Color.accentColor : Color.primary)
-                    }
-                    .help("Moderation Console")
-                    .accessibilityLabel("Moderation Console")
-
-                    Button {
-                        activePage = (activePage == .audioMixer) ? .channels : .audioMixer
-                    } label: {
-                        Image(systemName: "waveform.path.ecg")
-                            .foregroundStyle(activePage == .audioMixer ? Color.accentColor : Color.primary)
-                    }
-                    .help("Audio Plugin Mixer")
-                    .accessibilityLabel("Audio Plugin Mixer")
-
-                    Button {
-                        showingConnectionStats = true
-                    } label: {
-                        Image(systemName: "chart.bar.xaxis")
-                    }
-                    .help("Connection Stats & Server Info")
-
-                    Button {
-                        showingPreferences = true
-                    } label: {
-                        Image(systemName: "gearshape")
-                    }
-                    .help("Preferences")
-
-                    Button {
-                        store.toggleShowHiddenChannels()
-                    } label: {
-                        Image(systemName: store.showHiddenChannels ? "eye" : "eye.slash")
-                    }
-                    .help(store.showHiddenChannels ? "Hide hidden channels" : "Show hidden channels")
-                    .accessibilityLabel(store.showHiddenChannels ? "Hide hidden channels" : "Show hidden channels")
-
-                    Button {
-                        if let root = store.channels.first(where: { $0.id == rootChannelID }) ?? store.channels.first {
-                            parentForNewChannel = root
-                        }
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .help("Create a channel")
-
-                    Button {
-                        Task { await store.refreshChannelsAndPresence() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .help("Refresh channels and presence")
-
-                    Button {
-                        Task { await store.disconnectFromServer() }
-                    } label: {
-                        Image(systemName: "rectangle.portrait.and.arrow.right")
-                    }
-                    .help("Disconnect from server")
-                }
+                mainToolbarContent
             }
+            #endif
         } detail: {
+            #if os(macOS)
+            detailView
+                .toolbar {
+                    mainToolbarContent
+                }
+            #else
             if activePage == .audioMixer {
                 audioMixerPage
             } else {
                 detailView
             }
+            #endif
+        }
+    }
+
+    private func openAudioMixer() {
+        #if os(macOS)
+        openWindow(id: MumboWindowID.audioMixer)
+        #else
+        activePage = .audioMixer
+        #endif
+    }
+
+    @ToolbarContentBuilder
+    private var mainToolbarContent: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            macAudioToolbarButton(control: .mute)
+            macAudioToolbarButton(control: .deafen)
+
+            if store.isVoiceActive {
+                Button(role: .destructive) {
+                    InteractionFeedback.action()
+                    Task { await store.leaveChannel() }
+                } label: {
+                    Image(systemName: "phone.down.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 28, height: 22)
+                        .background(Color.red, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.borderless)
+                .help("Leave Voice Channel")
+                .accessibilityLabel("Leave Voice Channel")
+            }
+
+            Button {
+                InteractionFeedback.action()
+                openAudioMixer()
+            } label: {
+                Image(systemName: "waveform.path.ecg")
+                #if !os(macOS)
+                    .foregroundStyle(activePage == .audioMixer ? Color.accentColor : Color.primary)
+                #endif
+            }
+            .help("Audio Plugin Mixer")
+            .accessibilityLabel("Audio Plugin Mixer")
+
+            Button {
+                InteractionFeedback.action()
+                showingPreferences = true
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .help("Preferences")
+            .accessibilityLabel("Preferences")
+
+            Menu {
+                Button {
+                    showingConnectionStats = true
+                } label: {
+                    Label("Connection Stats & Server Info", systemImage: "chart.bar.xaxis")
+                }
+
+                Menu {
+                    Button {
+                        showingAdminAuth = true
+                    } label: {
+                        Label(
+                            store.isAdminAuthenticated
+                                ? "Operator Session (\(store.adminRole?.displayName ?? "Active"))"
+                                : "Operator Sign In…",
+                            systemImage: store.isAdminAuthenticated ? "person.badge.shield.checkmark" : "key.fill"
+                        )
+                    }
+                    if store.isAdminAuthenticated {
+                        Divider()
+                        Button {
+                            showingBanList = true
+                        } label: {
+                            Label("Ban List…", systemImage: "hand.raised.slash")
+                        }
+                        Button {
+                            showingRegisteredUsers = true
+                        } label: {
+                            Label("Registered Users…", systemImage: "person.2.badge.gearshape")
+                        }
+                    }
+                } label: {
+                    Label(
+                        "Moderation Console",
+                        systemImage: store.isAdminAuthenticated ? "shield.lefthalf.filled" : "shield"
+                    )
+                }
+
+                Divider()
+
+                Button {
+                    store.toggleShowHiddenChannels()
+                } label: {
+                    Label(
+                        store.showHiddenChannels ? "Hide Hidden Channels" : "Show Hidden Channels",
+                        systemImage: store.showHiddenChannels ? "eye" : "eye.slash"
+                    )
+                }
+
+                Button {
+                    if let root = store.channels.first(where: { $0.id == rootChannelID }) ?? store.channels.first {
+                        parentForNewChannel = root
+                    }
+                } label: {
+                    Label("Create Channel", systemImage: "plus")
+                }
+
+                Button {
+                    Task { await store.refreshChannelsAndPresence() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+
+                Divider()
+
+                Button(role: .destructive) {
+                    Task { await store.disconnectFromServer() }
+                } label: {
+                    Label("Disconnect from Server", systemImage: "rectangle.portrait.and.arrow.right")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .help("More Actions")
+            .accessibilityLabel("More")
         }
     }
 
@@ -1221,16 +1313,7 @@ public struct MumboWorkspaceView: View {
                 .help("Open Text & Byte Streams panel")
             }
 
-            if isJoined {
-                Button(role: .destructive) {
-                    Task { await store.leaveChannel() }
-                } label: {
-                    Label("Leave", systemImage: "phone.down.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .controlSize(.small)
-            } else {
+            if !isJoined {
                 Button {
                     Task { await store.joinChannel(channel) }
                 } label: {

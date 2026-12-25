@@ -2545,6 +2545,11 @@ public final class MumboSessionStore: ObservableObject {
         return device.channelCount
     }
 
+    public func refreshAudioDevices() {
+        voiceTransport.refreshAudioDevices()
+        syncFromTransport()
+    }
+
     public func selectInputDevice(id: String) async {
         do {
             try await voiceTransport.selectInputDevice(id: id)
