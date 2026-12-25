@@ -2540,6 +2540,56 @@ public sealed class MumboCoreTests
         Assert.Equal(ToastSeverity.Warning, restoredSession.LatestToast?.Severity);
     }
 
+    [Fact]
+    public async Task SessionStore_PreJoinMuteAndDeafenToggleWhileDisconnectedAndCarryOverOnJoin()
+    {
+        using var http = CreateSessionHttpClient();
+        var transport = new MockVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http));
+
+        var bookmark = new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice");
+        await session.ConnectAsync(bookmark);
+
+        // Connected to server, but not in a voice channel.
+        Assert.True(session.IsConnected);
+        Assert.Equal(VoiceConnectionState.Disconnected, session.VoiceState);
+        Assert.Null(session.ActiveChannelId);
+
+        // Pre-join mute toggle succeeds cleanly without errors.
+        await session.ToggleMuteAsync();
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsDeafened);
+        Assert.False(session.IsTransmitting);
+
+        await session.ToggleMuteAsync();
+        Assert.False(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+
+        // Pre-join deafen implies muted and carries over when joining a voice channel.
+        await session.ToggleDeafenAsync();
+        Assert.True(session.IsDeafened);
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+
+        // ToggleMuteAsync cannot unmute while deafened.
+        await session.ToggleMuteAsync();
+        Assert.True(session.IsDeafened);
+        Assert.True(session.IsMuted);
+
+        await session.JoinChannelAsync("general");
+        Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
+        Assert.True(session.IsDeafened);
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+        Assert.Single(session.Participants);
+        Assert.True(session.Participants[0].IsDeafened);
+        Assert.True(session.Participants[0].IsMuted);
+        Assert.False(session.Participants[0].IsSpeaking);
+    }
+
     private static HttpResponseMessage JsonResponse<T>(HttpStatusCode statusCode, T payload) =>
         new(statusCode)
         {

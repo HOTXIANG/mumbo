@@ -1895,7 +1895,7 @@ impl LiveKitVoiceAdapter {
     pub async fn connect_async(
         &mut self,
         params: VoiceJoinParams,
-        options: VoiceMediaOptions,
+        mut options: VoiceMediaOptions,
     ) -> Result<(), VoiceError> {
         // Always tear down any active loopback session before joining a normal channel
         // to avoid dual-producer mic capture races.
@@ -1913,6 +1913,8 @@ impl LiveKitVoiceAdapter {
             ) {
                 return Err(VoiceError::AlreadyConnected);
             }
+            options.deafened |= shared.options.deafened;
+            options.muted |= shared.options.muted || options.deafened;
         }
         self.config.validate()?;
         validate_join_params(&params)?;
@@ -2058,6 +2060,7 @@ impl LiveKitVoiceAdapter {
 
         self.session_active.store(true, Ordering::Release);
         self.remote_audio.reset_for_session(options.deafened);
+        self.sync_local_meter_suppression();
 
         for (track_sid, participant_id, audio_track) in initial_remote_audio {
             subscribe_livekit_audio_track(
@@ -3219,27 +3222,28 @@ impl VoiceTransport for LiveKitVoiceAdapter {
     }
 
     fn set_muted(&mut self, muted: bool) -> Result<(), VoiceError> {
-        let should_unmute_pub = {
+        let (connected, effective_muted, should_unmute_pub) = {
             let mut shared = self
                 .shared
                 .lock()
                 .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
-            if !matches!(shared.state, VoiceConnectionState::Connected) {
-                return Err(VoiceError::NotConnected);
-            }
-            shared.options.muted = muted;
-            shared.input_gate.set_muted(muted);
-            if muted {
+            let connected = matches!(shared.state, VoiceConnectionState::Connected);
+            let effective_muted = muted || shared.options.deafened;
+            shared.options.muted = effective_muted;
+            shared.input_gate.set_muted(effective_muted);
+            if effective_muted {
                 shared.transmitting = false;
             }
             shared.sync_local_participant();
-            !muted && shared.transmitting && !shared.options.deafened
+            let should_unmute_pub =
+                connected && !effective_muted && shared.transmitting && !shared.options.deafened;
+            (connected, effective_muted, should_unmute_pub)
         };
-        if self.local_audio_pub.is_some() && (muted || should_unmute_pub) {
+        if connected && self.local_audio_pub.is_some() && (effective_muted || should_unmute_pub) {
             let _ = self.ensure_runtime_handle()?;
             // Keep WASAPI capture running while published so unmuting resumes
             // immediately without sending silence or restarting the OS stream.
-            self.set_local_pub_muted(muted);
+            self.set_local_pub_muted(effective_muted);
         }
         self.sync_local_meter_suppression();
         Ok(())
@@ -3250,14 +3254,12 @@ impl VoiceTransport for LiveKitVoiceAdapter {
         if deafened {
             self.loopback.meter.reset();
         }
-        {
+        let connected = {
             let mut shared = self
                 .shared
                 .lock()
                 .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
-            if !matches!(shared.state, VoiceConnectionState::Connected) {
-                return Err(VoiceError::NotConnected);
-            }
+            let connected = matches!(shared.state, VoiceConnectionState::Connected);
             shared.options.deafened = deafened;
             shared.input_gate.set_deafened(deafened);
             if deafened {
@@ -3265,9 +3267,10 @@ impl VoiceTransport for LiveKitVoiceAdapter {
                 shared.transmitting = false;
             }
             shared.sync_local_participant();
-        }
+            connected
+        };
         self.remote_audio.set_deafened(deafened);
-        if deafened && self.local_audio_pub.is_some() {
+        if connected && deafened && self.local_audio_pub.is_some() {
             let _ = self.ensure_runtime_handle()?;
             // Keep WASAPI capture running while published; mute via track state.
             self.set_local_pub_muted(true);
@@ -4156,5 +4159,52 @@ mod tests {
 
         zeroize_bytes(&mut e1);
         zeroize_bytes(&mut e1_128);
+    }
+
+    #[test]
+    fn livekit_adapter_prejoin_mute_and_deafen_succeed_while_disconnected() {
+        let mut adapter = LiveKitVoiceAdapter::new(LiveKitAdapterConfig::default());
+        assert_eq!(adapter.state(), VoiceConnectionState::Disconnected);
+        assert!(clone_platform_audio(&adapter.platform_audio).is_none());
+        assert!(adapter.owned_runtime.is_none());
+
+        // Pre-join mute/unmute succeeds without returning NotConnected or spawning runtime/audio.
+        adapter.set_muted(true).expect("pre-join mute succeeds");
+        assert!(adapter.media_options().muted);
+        assert!(!adapter.media_options().deafened);
+        assert!(!adapter.is_transmitting());
+        assert_eq!(adapter.state(), VoiceConnectionState::Disconnected);
+        assert!(clone_platform_audio(&adapter.platform_audio).is_none());
+        assert!(adapter.owned_runtime.is_none());
+
+        adapter.set_muted(false).expect("pre-join unmute succeeds");
+        assert!(!adapter.media_options().muted);
+
+        // Pre-join deafen implies muted and prevents unmuting while deafened.
+        adapter
+            .set_deafened(true)
+            .expect("pre-join deafen succeeds");
+        assert!(adapter.media_options().deafened);
+        assert!(adapter.media_options().muted);
+        assert!(!adapter.is_transmitting());
+        assert!(adapter.remote_audio.deafened.load(Ordering::Acquire));
+
+        adapter
+            .set_muted(false)
+            .expect("set_muted while deafened returns Ok");
+        assert!(
+            adapter.media_options().muted,
+            "deafened => muted invariant must hold while disconnected"
+        );
+
+        // Undeafen keeps muted until explicitly unmuted.
+        adapter
+            .set_deafened(false)
+            .expect("pre-join undeafen succeeds");
+        assert!(!adapter.media_options().deafened);
+        assert!(adapter.media_options().muted);
+        assert!(!adapter.remote_audio.deafened.load(Ordering::Acquire));
+        assert!(clone_platform_audio(&adapter.platform_audio).is_none());
+        assert!(adapter.owned_runtime.is_none());
     }
 }
