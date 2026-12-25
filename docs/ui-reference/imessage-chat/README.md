@@ -123,7 +123,7 @@
 
 | State | Inline Preview | Quick Look Open (Click / Tap / Spacebar) | Visual Badge (`MumboOriginalDownloadBadge`) |
 | --- | --- | :---: | --- |
-| `.idle` (eager prefetch configured) | `.thumb` shown immediately at true aspect ratio; eager `.original` download auto-enqueues on message receipt / timeline load (newest-first, **not** deferred to hover/click) | **Blocked / disabled** | Dark-frosted downloading pill |
+| `.idle` (not yet queued or LRU-evicted) | `.thumb` shown immediately at true aspect ratio; eager `.original` download auto-enqueues on message receipt / timeline load (newest-first, **not** deferred to hover/click) | **Blocked** (tap/click or Spacebar re-enqueues `.original` download; never disabled permanently) | **Hidden** (no perpetual spinner on LRU eviction) |
 | `.downloading` | `.thumb` remains crisp and unobstructed (zero full-photo dark veil) | **Blocked / disabled** | Dark-frosted downloading pill |
 | `.ready(URL)` | Upgraded to Retina-decoded `.original` from local disk; `MumboQuickLookFrameStore` image refreshed | **Allowed — instant zero-wait open** from local disk with matched source-frame zoom transition (already-cached siblings included immediately without blocking on unready siblings) | **Hidden** (fade `easeOut(0.16s)` / Reduce Motion fade) |
 | `.failed(String)` | `.thumb` preserved; passive re-renders do **not** infinitely auto-retry | **Blocked** (tapping card or Retry pill re-attempts `.original` download at front of queue) | Red-tinted frosted Retry pill |

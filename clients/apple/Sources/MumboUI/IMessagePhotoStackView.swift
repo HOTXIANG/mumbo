@@ -413,17 +413,6 @@ public struct IMessagePhotoStackView: View {
                 }
             }
             .frame(width: cardSize.width, height: cardSize.height)
-            .overlay(alignment: .bottomTrailing) {
-                if shouldShowOriginalBadge(for: attachmentID) && !isOpening {
-                    MumboOriginalDownloadBadge(
-                        state: origState,
-                        isCompact: false,
-                        onRetry: { retryOriginalDownload(attachmentID) }
-                    )
-                    .padding(8)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
-                }
-            }
             .clipShape(shape)
             .overlay(
                 shape.strokeBorder(
@@ -448,6 +437,17 @@ public struct IMessagePhotoStackView: View {
         }
         .buttonStyle(.plain)
         .disabled(isOpening || isBlockedDownloading)
+        .overlay(alignment: .bottomTrailing) {
+            if shouldShowOriginalBadge(for: attachmentID) && !isOpening {
+                MumboOriginalDownloadBadge(
+                    state: origState,
+                    isCompact: false,
+                    onRetry: { retryOriginalDownload(attachmentID) }
+                )
+                .padding(8)
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
+            }
+        }
         #if os(macOS)
         .onHover { hovering in
             onHoverChange?(attachmentID, hovering)
@@ -658,11 +658,16 @@ public struct IMessagePhotoStackView: View {
             let idx = effectiveState.activeIndex
             if attachmentIDs.indices.contains(idx) {
                 let attID = attachmentIDs[idx]
-                guard !isOpenBlockedByDownload(for: attID) else {
-                    return .handled
-                }
-                if case .failed = originalState(for: attID), shouldUseEagerCacheGate {
-                    return .handled
+                if shouldUseEagerCacheGate {
+                    switch MumboQuickLookOpenGate.evaluate(state: originalState(for: attID)) {
+                    case .allowed:
+                        break
+                    case .blockedNotReady:
+                        retryOriginalDownload(attID)
+                        return .handled
+                    case .blockedDownloading, .retryRequired:
+                        return .handled
+                    }
                 }
             }
             openQuickLook(at: idx)
@@ -714,17 +719,6 @@ public struct IMessagePhotoStackView: View {
                 }
             }
             .frame(width: size.width, height: size.height)
-            .overlay(alignment: .bottomTrailing) {
-                if isTopCard && shouldShowOriginalBadge(for: attachmentID) && !isOpening {
-                    MumboOriginalDownloadBadge(
-                        state: origState,
-                        isCompact: false,
-                        onRetry: { retryOriginalDownload(attachmentID) }
-                    )
-                    .padding(8)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
-                }
-            }
             .clipShape(shape)
             .overlay(
                 shape.strokeBorder(
@@ -750,6 +744,17 @@ public struct IMessagePhotoStackView: View {
         }
         .buttonStyle(.plain)
         .disabled(isOpening || isBlockedTop)
+        .overlay(alignment: .bottomTrailing) {
+            if isTopCard && shouldShowOriginalBadge(for: attachmentID) && !isOpening {
+                MumboOriginalDownloadBadge(
+                    state: origState,
+                    isCompact: false,
+                    onRetry: { retryOriginalDownload(attachmentID) }
+                )
+                .padding(8)
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
+            }
+        }
     }
 
     private var twoColumnGrid: some View {
@@ -826,17 +831,6 @@ public struct IMessagePhotoStackView: View {
                 width: IMessagePhotoStackMetrics.gridTileWidth,
                 height: IMessagePhotoStackMetrics.gridTileHeight
             )
-            .overlay(alignment: .bottomTrailing) {
-                if shouldShowOriginalBadge(for: attachmentID) && !isOpening {
-                    MumboOriginalDownloadBadge(
-                        state: origState,
-                        isCompact: true,
-                        onRetry: { retryOriginalDownload(attachmentID) }
-                    )
-                    .padding(6)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
-                }
-            }
             .clipShape(shape)
             .overlay(
                 shape.strokeBorder(
@@ -862,6 +856,17 @@ public struct IMessagePhotoStackView: View {
         }
         .buttonStyle(.plain)
         .disabled(isOpening || isBlockedDownloading)
+        .overlay(alignment: .bottomTrailing) {
+            if shouldShowOriginalBadge(for: attachmentID) && !isOpening {
+                MumboOriginalDownloadBadge(
+                    state: origState,
+                    isCompact: true,
+                    onRetry: { retryOriginalDownload(attachmentID) }
+                )
+                .padding(6)
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
+            }
+        }
         #if os(macOS)
         .onHover { hovering in
             onHoverChange?(attachmentID, hovering)
@@ -1014,17 +1019,17 @@ public struct IMessagePhotoStackView: View {
 
     private func isOpenBlockedByDownload(for attachmentID: String) -> Bool {
         guard shouldUseEagerCacheGate else { return false }
-        switch originalState(for: attachmentID) {
-        case .idle, .downloading:
-            return true
-        case .ready, .failed:
-            return false
-        }
+        return originalState(for: attachmentID).isDownloading
     }
 
     private func shouldShowOriginalBadge(for attachmentID: String) -> Bool {
         guard shouldUseEagerCacheGate else { return false }
-        return !originalState(for: attachmentID).isReady
+        switch originalState(for: attachmentID) {
+        case .downloading, .failed:
+            return true
+        case .idle, .ready:
+            return false
+        }
     }
 
     private func handleCardPrimaryAction(attachmentID: String, at index: Int) {
@@ -1035,9 +1040,9 @@ public struct IMessagePhotoStackView: View {
         switch MumboQuickLookOpenGate.evaluate(state: originalState(for: attachmentID)) {
         case .allowed:
             openQuickLook(at: index)
-        case .retryRequired:
+        case .blockedNotReady, .retryRequired:
             retryOriginalDownload(attachmentID)
-        case .blockedDownloading, .blockedNotReady:
+        case .blockedDownloading:
             break
         }
     }
@@ -1310,11 +1315,11 @@ public struct IMessagePhotoStackView: View {
         }
         guard shouldUseEagerCacheGate else { return base }
         switch state {
-        case .idle, .downloading:
+        case .downloading:
             return "\(base), \(String(localized: "Downloading full-resolution image"))"
         case .failed:
             return "\(base), \(String(localized: "Full-resolution download failed"))"
-        case .ready:
+        case .idle, .ready:
             return base
         }
     }
@@ -1327,11 +1332,11 @@ public struct IMessagePhotoStackView: View {
             return current.accessibilitySummary
         }
         switch originalState(for: activeID) {
-        case .idle, .downloading:
+        case .downloading:
             return "\(current.accessibilitySummary), \(String(localized: "Downloading full-resolution image"))"
         case .failed:
             return "\(current.accessibilitySummary), \(String(localized: "Full-resolution download failed"))"
-        case .ready:
+        case .idle, .ready:
             return current.accessibilitySummary
         }
     }
@@ -1343,11 +1348,11 @@ public struct IMessagePhotoStackView: View {
         let base = "Photo \(index + 1) of \(attachmentIDs.count)"
         guard shouldUseEagerCacheGate else { return base }
         switch state {
-        case .idle, .downloading:
+        case .downloading:
             return "\(base), \(String(localized: "Downloading full-resolution image"))"
         case .failed:
             return "\(base), \(String(localized: "Full-resolution download failed"))"
-        case .ready:
+        case .idle, .ready:
             return base
         }
     }
@@ -1355,9 +1360,9 @@ public struct IMessagePhotoStackView: View {
     private func quickLookAccessibilityHint(for attachmentID: String) -> String {
         if shouldUseEagerCacheGate {
             switch originalState(for: attachmentID) {
-            case .idle, .downloading:
+            case .downloading:
                 return String(localized: "Downloading full-resolution image")
-            case .failed:
+            case .idle, .failed:
                 return String(localized: "Activate to retry downloading full-resolution image")
             case .ready:
                 break

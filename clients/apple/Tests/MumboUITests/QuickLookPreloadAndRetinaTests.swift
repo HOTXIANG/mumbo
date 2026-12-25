@@ -900,6 +900,114 @@ final class QuickLookPreloadAndRetinaTests: XCTestCase {
         XCTAssertEqual(cache.originalDownloadState(for: "ch-1-b"), .idle)
     }
 
+    func testStaleEpochTrackerCannotClobberNewEpochActiveEagerEntry() async throws {
+        let cache = AttachmentPrefetchCache(
+            baseDirectory: tempRootURL,
+            maxConcurrentEagerDownloads: 1,
+            registerTerminationObserver: false,
+            cleanupOnDeinit: true
+        )
+        let pngData = try makePNGData(width: 120, height: 120)
+        let oldGate = AsyncGate()
+        let newGate = AsyncGate()
+        let newAttempts = FetchCounter()
+
+        // Epoch 0: start eager download for "dup-id".
+        cache.enqueueEagerOriginalDownloads(
+            attachmentIDs: ["dup-id"],
+            metadataByID: [:]
+        ) { _, _ in
+            await oldGate.wait()
+            return pngData
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(cache.eagerActiveCount, 1)
+
+        // Channel switch bumps epoch to 1 and immediately re-enqueues the same ID in epoch 1.
+        cache.clearForChannelSwitch()
+        XCTAssertEqual(cache.eagerActiveCount, 0)
+
+        cache.enqueueEagerOriginalDownloads(
+            attachmentIDs: ["dup-id"],
+            metadataByID: [:]
+        ) { _, _ in
+            newAttempts.increment()
+            await newGate.wait()
+            return pngData
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(cache.eagerActiveCount, 1)
+        XCTAssertEqual(newAttempts.count, 1)
+
+        // Now let the cancelled epoch 0 tracker finish; it MUST NOT remove epoch 1's active entry!
+        await oldGate.open()
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(cache.eagerActiveCount, 1)
+        XCTAssertEqual(cache.originalDownloadState(for: "dup-id"), .downloading)
+
+        // Re-enqueueing in epoch 1 must still deduplicate (zero second download!).
+        cache.enqueueEagerOriginalDownloads(
+            attachmentIDs: ["dup-id"],
+            metadataByID: [:]
+        ) { _, _ in
+            newAttempts.increment()
+            return pngData
+        }
+        XCTAssertEqual(newAttempts.count, 1)
+
+        // Finish epoch 1 cleanly.
+        await newGate.open()
+        for _ in 0..<50 where !cache.originalDownloadState(for: "dup-id").isReady {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(cache.eagerActiveCount, 0)
+        XCTAssertTrue(cache.originalDownloadState(for: "dup-id").isReady)
+    }
+
+    func testDiskLRUEvictionEmitsIdleDistinctFromDownloadingAndAllowsReDownload() async throws {
+        let pngData = try makePNGData(width: 100, height: 100)
+        let cache = AttachmentPrefetchCache(
+            baseDirectory: tempRootURL,
+            maxDiskBytes: pngData.count * 2 + 64,
+            maxDiskItems: 1,
+            registerTerminationObserver: false,
+            cleanupOnDeinit: true
+        )
+
+        let stream = cache.stateChanges()
+        let collector = StateChangeCollector()
+        let observerTask = Task {
+            for await change in stream {
+                collector.append(change)
+            }
+        }
+
+        // Store first item -> ready.
+        _ = try cache.storeOriginalData(pngData, attachmentID: "evict-1", mimeType: "image/png")
+        XCTAssertTrue(cache.originalDownloadState(for: "evict-1").isReady)
+
+        // Storing second item evicts "evict-1" -> emits `.idle` (NOT `.downloading`).
+        _ = try cache.storeOriginalData(pngData, attachmentID: "evict-2", mimeType: "image/png")
+        XCTAssertEqual(cache.originalDownloadState(for: "evict-1"), .idle)
+        XCTAssertFalse(cache.originalDownloadState(for: "evict-1").isDownloading)
+        XCTAssertEqual(
+            MumboQuickLookOpenGate.evaluate(state: cache.originalDownloadState(for: "evict-1")),
+            .blockedNotReady
+        )
+
+        // Explicit retry / re-enqueue transitions evicted item `.idle -> .downloading -> .ready`.
+        cache.retryOriginalDownload(attachmentID: "evict-1") { _, _ in pngData }
+        for _ in 0..<50 where !cache.originalDownloadState(for: "evict-1").isReady {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(cache.originalDownloadState(for: "evict-1").isReady)
+
+        observerTask.cancel()
+        let recorded = collector.snapshot()
+        XCTAssertTrue(recorded.contains(where: { $0.attachmentID == "evict-1" && $0.state == .idle }))
+        XCTAssertTrue(recorded.contains(where: { $0.attachmentID == "evict-1" && $0.state.isReady }))
+    }
+
     #if os(macOS)
     @MainActor
     func testMacQuickLookBlocksUnreadyAndSpacebarWhileOpeningReadySynchronously() async throws {

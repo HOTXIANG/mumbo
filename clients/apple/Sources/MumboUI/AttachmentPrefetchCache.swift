@@ -492,12 +492,17 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
     private var diskOrder: [String] = []
     private var currentDiskBytes: Int = 0
 
+    private struct ActiveEagerEntry {
+        let token: UUID
+        let epoch: UInt64
+        let task: Task<Void, Never>
+    }
+
     private var inFlightRequests: [RequestKey: InFlightRequest] = [:]
     private var originalStates: [String: MumboOriginalDownloadState] = [:]
     private var eagerQueue: [EagerQueueItem] = []
     private var queuedEagerIDs: Set<String> = []
-    private var activeEagerIDs: Set<String> = []
-    private var activeEagerTasks: [String: Task<Void, Never>] = [:]
+    private var activeEagerEntries: [String: ActiveEagerEntry] = [:]
     private var stateObservers: [UUID: (MumboOriginalDownloadStateChange) -> Void] = [:]
     private var terminationObserver: NSObjectProtocol?
 
@@ -591,7 +596,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
     public var eagerActiveCount: Int {
         lock.lock()
         defer { lock.unlock() }
-        return activeEagerIDs.count
+        return activeEagerEntries.count
     }
 
     public var eagerQueuedCount: Int {
@@ -1015,7 +1020,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
             }
 
             // Already active or queued as eager download.
-            if activeEagerIDs.contains(attID) || queuedEagerIDs.contains(attID) {
+            if activeEagerEntries[attID] != nil || queuedEagerIDs.contains(attID) {
                 continue
             }
 
@@ -1028,7 +1033,6 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
             let key = RequestKey(attachmentID: attID, variant: .original)
             if let existing = inFlightRequests[key], existing.epoch == currentEpoch {
                 existing.isEager = true
-                activeEagerIDs.insert(attID)
                 if originalStates[attID] != .downloading {
                     originalStates[attID] = .downloading
                     changesToEmit.append(MumboOriginalDownloadStateChange(attachmentID: attID, state: .downloading))
@@ -1055,7 +1059,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
                 changesToEmit.append(MumboOriginalDownloadStateChange(attachmentID: attID, state: .downloading))
             }
         }
-        pumpEagerQueueLocked()
+        changesToEmit.append(contentsOf: pumpEagerQueueLocked())
         lock.unlock()
 
         if !changesToEmit.isEmpty {
@@ -1088,7 +1092,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
             return
         }
 
-        if activeEagerIDs.contains(attID) || queuedEagerIDs.contains(attID) {
+        if activeEagerEntries[attID] != nil || queuedEagerIDs.contains(attID) {
             lock.unlock()
             return
         }
@@ -1096,7 +1100,6 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         let key = RequestKey(attachmentID: attID, variant: .original)
         if let existing = inFlightRequests[key], existing.epoch == currentEpoch {
             existing.isEager = true
-            activeEagerIDs.insert(attID)
             if originalStates[attID] != .downloading {
                 originalStates[attID] = .downloading
                 changesToEmit.append(MumboOriginalDownloadStateChange(attachmentID: attID, state: .downloading))
@@ -1126,7 +1129,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
             originalStates[attID] = .downloading
             changesToEmit.append(MumboOriginalDownloadStateChange(attachmentID: attID, state: .downloading))
         }
-        pumpEagerQueueLocked()
+        changesToEmit.append(contentsOf: pumpEagerQueueLocked())
         lock.unlock()
 
         if !changesToEmit.isEmpty {
@@ -1331,24 +1334,35 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         return request
     }
 
-    private func pumpEagerQueueLocked() {
-        while activeEagerIDs.count < maxConcurrentEagerDownloads, !eagerQueue.isEmpty {
+    private func pumpEagerQueueLocked() -> [MumboOriginalDownloadStateChange] {
+        var changesToEmit: [MumboOriginalDownloadStateChange] = []
+        while activeEagerEntries.count < maxConcurrentEagerDownloads, !eagerQueue.isEmpty {
             let item = eagerQueue.removeFirst()
             queuedEagerIDs.remove(item.attachmentID)
             guard item.epoch == epoch else { continue }
-            guard !activeEagerIDs.contains(item.attachmentID) else { continue }
+            guard activeEagerEntries[item.attachmentID] == nil else { continue }
 
             // Re-verify disk cache in case another caller populated it while queued.
             if let dir = directoryURL,
                let entry = diskEntries[item.attachmentID],
                MumboPreviewFileExporter.isURLInsideDirectory(entry.fileURL, directory: dir),
                FileManager.default.fileExists(atPath: entry.fileURL.path) {
-                originalStates[item.attachmentID] = .ready(entry.fileURL)
+                let readyState = MumboOriginalDownloadState.ready(entry.fileURL)
+                if originalStates[item.attachmentID] != readyState {
+                    originalStates[item.attachmentID] = readyState
+                    changesToEmit.append(
+                        MumboOriginalDownloadStateChange(attachmentID: item.attachmentID, state: readyState)
+                    )
+                }
                 continue
             }
 
-            activeEagerIDs.insert(item.attachmentID)
-            originalStates[item.attachmentID] = .downloading
+            if originalStates[item.attachmentID] != .downloading {
+                originalStates[item.attachmentID] = .downloading
+                changesToEmit.append(
+                    MumboOriginalDownloadStateChange(attachmentID: item.attachmentID, state: .downloading)
+                )
+            }
             let request = startOrJoinOriginalRequestLocked(
                 attachmentID: item.attachmentID,
                 metadata: item.metadata,
@@ -1362,6 +1376,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
                 request: request
             )
         }
+        return changesToEmit
     }
 
     private func startEagerTrackerLocked(
@@ -1369,6 +1384,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         epoch expectedEpoch: UInt64,
         request: InFlightRequest
     ) {
+        let trackerToken = UUID()
         let tracker = Task { [weak self] in
             var resultState: MumboOriginalDownloadState?
             do {
@@ -1390,22 +1406,32 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
             self?.completeEagerRequest(
                 attachmentID: attachmentID,
                 expectedEpoch: expectedEpoch,
+                trackerToken: trackerToken,
                 resultState: resultState
             )
         }
-        activeEagerTasks[attachmentID] = tracker
+        activeEagerEntries[attachmentID] = ActiveEagerEntry(
+            token: trackerToken,
+            epoch: expectedEpoch,
+            task: tracker
+        )
     }
 
     private func completeEagerRequest(
         attachmentID: String,
         expectedEpoch: UInt64,
+        trackerToken: UUID,
         resultState: MumboOriginalDownloadState?
     ) {
         var changesToEmit: [MumboOriginalDownloadStateChange] = []
         lock.lock()
-        activeEagerTasks.removeValue(forKey: attachmentID)
-        activeEagerIDs.remove(attachmentID)
-        if epoch == expectedEpoch, let resultState {
+        guard epoch == expectedEpoch,
+              activeEagerEntries[attachmentID]?.token == trackerToken else {
+            lock.unlock()
+            return
+        }
+        activeEagerEntries.removeValue(forKey: attachmentID)
+        if let resultState {
             let shouldOverwrite: Bool
             if case .ready = originalStates[attachmentID], case .idle = resultState {
                 shouldOverwrite = false
@@ -1423,7 +1449,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
                 )
             }
         }
-        pumpEagerQueueLocked()
+        changesToEmit.append(contentsOf: pumpEagerQueueLocked())
         lock.unlock()
 
         if !changesToEmit.isEmpty {
@@ -1484,9 +1510,8 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         epoch &+= 1
         let tasksToCancel = inFlightRequests.values.map(\.task)
         inFlightRequests.removeAll()
-        let trackerTasksToCancel = Array(activeEagerTasks.values)
-        activeEagerTasks.removeAll()
-        activeEagerIDs.removeAll()
+        let trackerTasksToCancel = activeEagerEntries.values.map(\.task)
+        activeEagerEntries.removeAll()
         eagerQueue.removeAll()
         queuedEagerIDs.removeAll()
 

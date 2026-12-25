@@ -1779,7 +1779,6 @@ public struct MessagesView: View {
         #elseif os(iOS)
         // Zero-wait local-disk fast path when eager `.original` cache already holds `targetID`.
         if let prefetchCache, let cachedURL = prefetchCache.cachedOriginalFileURL(for: targetID) {
-            let metadataSnapshot = attachmentsByID
             var items: [NativeQuickLookItem] = []
             var resolvedIndex = 0
             for (idx, attID) in attachmentIDs.enumerated() {
@@ -1813,7 +1812,6 @@ public struct MessagesView: View {
                 items: items,
                 initialIndex: resolvedIndex
             )
-            _ = metadataSnapshot
             return
         }
 

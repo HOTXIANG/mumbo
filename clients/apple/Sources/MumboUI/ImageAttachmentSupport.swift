@@ -1102,7 +1102,7 @@ struct MumboOriginalDownloadBadge: View {
 
     var body: some View {
         switch state {
-        case .idle, .downloading:
+        case .downloading:
             HStack(spacing: isCompact ? 4 : 5) {
                 ProgressView()
                     .controlSize(.mini)
@@ -1148,7 +1148,7 @@ struct MumboOriginalDownloadBadge: View {
             .help(reason)
             .accessibilityLabel("Retry download")
 
-        case .ready:
+        case .idle, .ready:
             EmptyView()
         }
     }
@@ -1249,17 +1249,17 @@ public struct ImageAttachmentCardView: View {
 
     private var isOpenBlockedByDownload: Bool {
         guard prefetchCache != nil else { return false }
-        switch effectiveOriginalState {
-        case .idle, .downloading:
-            return true
-        case .ready, .failed:
-            return false
-        }
+        return effectiveOriginalState.isDownloading
     }
 
-    private var isOriginalFailed: Bool {
-        if case .failed = effectiveOriginalState { return true }
-        return false
+    private var shouldShowOriginalBadge: Bool {
+        guard prefetchCache != nil else { return false }
+        switch effectiveOriginalState {
+        case .downloading, .failed:
+            return true
+        case .idle, .ready:
+            return false
+        }
     }
 
     public var body: some View {
@@ -1272,13 +1272,13 @@ public struct ImageAttachmentCardView: View {
                 switch currentOriginalState {
                 case .ready:
                     onTap()
-                case .failed:
+                case .idle, .failed:
                     prefetchCache.retryOriginalDownload(
                         attachmentID: attachmentID,
                         metadata: metadata,
                         loadData: loadData
                     )
-                case .idle, .downloading:
+                case .downloading:
                     break
                 }
             } else {
@@ -1320,23 +1320,6 @@ public struct ImageAttachmentCardView: View {
                 }
             }
             .frame(width: cardSize.width, height: cardSize.height)
-            .overlay(alignment: .bottomTrailing) {
-                if prefetchCache != nil && !isOpening && !currentOriginalState.isReady {
-                    MumboOriginalDownloadBadge(
-                        state: currentOriginalState,
-                        isCompact: false,
-                        onRetry: {
-                            prefetchCache?.retryOriginalDownload(
-                                attachmentID: attachmentID,
-                                metadata: metadata,
-                                loadData: loadData
-                            )
-                        }
-                    )
-                    .padding(8)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
-                }
-            }
             .clipShape(shape)
             .overlay(
                 shape
@@ -1355,6 +1338,23 @@ public struct ImageAttachmentCardView: View {
         }
         .buttonStyle(.plain)
         .disabled(isOpening || isOpenBlockedByDownload)
+        .overlay(alignment: .bottomTrailing) {
+            if shouldShowOriginalBadge && !isOpening {
+                MumboOriginalDownloadBadge(
+                    state: currentOriginalState,
+                    isCompact: false,
+                    onRetry: {
+                        prefetchCache?.retryOriginalDownload(
+                            attachmentID: attachmentID,
+                            metadata: metadata,
+                            loadData: loadData
+                        )
+                    }
+                )
+                .padding(8)
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
+            }
+        }
         #if os(macOS)
         .onHover { isHovering in
             onHoverChange?(isHovering)
@@ -1388,11 +1388,11 @@ public struct ImageAttachmentCardView: View {
         }
         guard prefetchCache != nil else { return base }
         switch effectiveOriginalState {
-        case .idle, .downloading:
+        case .downloading:
             return "\(base), \(String(localized: "Downloading full-resolution image"))"
         case .failed:
             return "\(base), \(String(localized: "Full-resolution download failed"))"
-        case .ready:
+        case .idle, .ready:
             return base
         }
     }
@@ -1400,9 +1400,11 @@ public struct ImageAttachmentCardView: View {
     private var accessibilityHintText: String {
         if prefetchCache != nil {
             switch effectiveOriginalState {
-            case .idle, .downloading:
+            case .downloading:
                 return String(localized: "Downloading full-resolution image")
             case .failed:
+                return String(localized: "Activate to retry downloading full-resolution image")
+            case .idle:
                 return String(localized: "Activate to retry downloading full-resolution image")
             case .ready:
                 break
