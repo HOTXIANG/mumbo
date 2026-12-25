@@ -167,6 +167,19 @@ function buildConfig(scenario: MockScenario): AdminConfigResponse {
     auth_refresh_token_ttl_seconds: { value: 2_592_000, source: "default" },
     auth_allow_local_accounts: { value: true, source: "default" },
     trusted_proxies: { value: ["127.0.0.1/32"], source: "env" },
+    attachment_backend: { value: "s3", source: "env" },
+    attachment_s3_bucket: { value: "mumbo-attachments-dev", source: "env" },
+    attachment_s3_region: { value: "us-east-1", source: "env" },
+    attachment_s3_prefix: { value: "mumbo/attachments", source: "env" },
+    attachment_s3_endpoint: { value: "http://127.0.0.1:9000", source: "env" },
+    attachment_s3_path_style: { value: true, source: "env" },
+    attachment_s3_access_key_id: {
+      configured: true,
+      redacted: true,
+      source: "env",
+      masked: "min***",
+    },
+    attachment_s3_secret_access_key: { configured: true, redacted: true, source: "env" },
   };
 }
 

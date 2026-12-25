@@ -372,6 +372,22 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                 state={state}
                 onJoinChannel={(id) => void controller.joinChannel(id)}
                 onSendMessage={(body, retryId) => void controller.sendChatMessage(body, retryId)}
+                onUploadImage={(channelId, file, filename) => {
+                  void controller.uploadImageAttachment(channelId, file, filename);
+                }}
+                onRetryAttachment={(channelId, localId) => {
+                  void controller.retryPendingAttachment(channelId, localId);
+                }}
+                onRemoveAttachment={(channelId, localId) => {
+                  controller.removePendingAttachment(channelId, localId);
+                }}
+                onLoadAttachmentUrl={(attachmentId, variant, options) =>
+                  controller.loadAttachmentPreviewUrl(attachmentId, variant, options)
+                }
+                onDownloadAttachment={(attachmentId) =>
+                  controller.downloadAttachmentFile(attachmentId)
+                }
+                onNotify={(tone, title, detail) => controller.pushToast(tone, title, detail)}
               />
             )}
           </main>

@@ -708,32 +708,41 @@ func TestAdminAuthLifecycleConfigRedactionAndDedicatedHandler(t *testing.T) {
 	const (
 		bootstrapSecret = "admin-bootstrap-super-secret-value"
 		mcpSecret       = "mcp-auth-super-secret-value"
+		s3AccessKeyID   = "AKIA-TEST-FULL-KEY-ID-12345"
+		s3SecretKey     = "s3-super-secret-access-key-value"
 	)
 	cfg := config.Config{
-		ListenAddr:            ":0",
-		LiveKitURL:            "ws://user:pass@localhost:7880",
-		LiveKitAPIKey:         testAPIKey,
-		LiveKitAPISecret:      testAPISecret,
-		ServerName:            "Mumbo Admin Test",
-		ServerVersion:         "0.1.0",
-		ProtocolVersion:       "1",
-		DBDriver:              config.DBDriverPostgres,
-		DBDSN:                 "postgres://mumbo:db-secret-pass@127.0.0.1:5432/mumbo?sslmode=disable",
-		TokenTTL:              time.Hour,
-		ShutdownTimeout:       5 * time.Second,
-		MCPEnabled:            true,
-		MCPPath:               "/mcp",
-		MCPAuthToken:          mcpSecret,
-		AdminEnabled:          true,
-		AdminListenAddr:       config.DefaultAdminListenAddr,
-		AdminMountPath:        "/admin",
-		AdminBootstrapToken:   bootstrapSecret,
-		AdminCookieSecure:     true,
-		MetricsAddr:           "127.0.0.1:9090",
-		RedisAddr:             "127.0.0.1:6379",
-		ServerLoopbackEnabled: true,
-		PublicStatsEnabled:    true,
-		TrustedProxies:        []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+		ListenAddr:                  ":0",
+		LiveKitURL:                  "ws://user:pass@localhost:7880",
+		LiveKitAPIKey:               testAPIKey,
+		LiveKitAPISecret:            testAPISecret,
+		ServerName:                  "Mumbo Admin Test",
+		ServerVersion:               "0.1.0",
+		ProtocolVersion:             "1",
+		DBDriver:                    config.DBDriverPostgres,
+		DBDSN:                       "postgres://mumbo:db-secret-pass@127.0.0.1:5432/mumbo?sslmode=disable",
+		AttachmentS3Bucket:          "mumbo-attachments-test",
+		AttachmentS3Endpoint:        "https://s3user:s3pass@s3.example.com",
+		AttachmentS3Region:          "us-west-2",
+		AttachmentS3Prefix:          "prod/attachments",
+		AttachmentS3AccessKeyID:     s3AccessKeyID,
+		AttachmentS3SecretAccessKey: s3SecretKey,
+		AttachmentS3PathStyle:       true,
+		TokenTTL:                    time.Hour,
+		ShutdownTimeout:             5 * time.Second,
+		MCPEnabled:                  true,
+		MCPPath:                     "/mcp",
+		MCPAuthToken:                mcpSecret,
+		AdminEnabled:                true,
+		AdminListenAddr:             config.DefaultAdminListenAddr,
+		AdminMountPath:              "/admin",
+		AdminBootstrapToken:         bootstrapSecret,
+		AdminCookieSecure:           true,
+		MetricsAddr:                 "127.0.0.1:9090",
+		RedisAddr:                   "127.0.0.1:6379",
+		ServerLoopbackEnabled:       true,
+		PublicStatsEnabled:          true,
+		TrustedProxies:              []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
 	}
 	store := channel.NewStore()
 	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
@@ -811,7 +820,7 @@ func TestAdminAuthLifecycleConfigRedactionAndDedicatedHandler(t *testing.T) {
 		t.Fatalf("GET /config with cookie: got %d (%s)", rec.Code, rec.Body.String())
 	}
 	bodyStr := rec.Body.String()
-	for _, secret := range []string{testAPISecret, mcpSecret, bootstrapSecret, c.Value, "user:pass@", "db-secret-pass", "postgres://"} {
+	for _, secret := range []string{testAPISecret, mcpSecret, bootstrapSecret, c.Value, "user:pass@", "db-secret-pass", "postgres://", s3AccessKeyID, s3SecretKey, "s3user:s3pass@"} {
 		if strings.Contains(bodyStr, secret) {
 			t.Fatalf("GET /config leaked secret %q in response: %s", secret, bodyStr)
 		}
@@ -819,6 +828,21 @@ func TestAdminAuthLifecycleConfigRedactionAndDedicatedHandler(t *testing.T) {
 	var cfgResp adminConfigResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &cfgResp); err != nil {
 		t.Fatalf("decode config response: %v", err)
+	}
+	if cfgResp.AttachmentBackend.Value != "s3" {
+		t.Fatalf("unexpected attachment_backend: %+v", cfgResp.AttachmentBackend)
+	}
+	if cfgResp.AttachmentS3Bucket.Value != "mumbo-attachments-test" || cfgResp.AttachmentS3Region.Value != "us-west-2" || cfgResp.AttachmentS3Prefix.Value != "prod/attachments" || !cfgResp.AttachmentS3PathStyle.Value {
+		t.Fatalf("unexpected attachment s3 metadata: bucket=%+v region=%+v prefix=%+v pathStyle=%+v", cfgResp.AttachmentS3Bucket, cfgResp.AttachmentS3Region, cfgResp.AttachmentS3Prefix, cfgResp.AttachmentS3PathStyle)
+	}
+	if cfgResp.AttachmentS3Endpoint.Value != "https://s3.example.com" {
+		t.Fatalf("expected sanitized attachment_s3_endpoint, got %q", cfgResp.AttachmentS3Endpoint.Value)
+	}
+	if !cfgResp.AttachmentS3AccessKeyID.Configured || !cfgResp.AttachmentS3AccessKeyID.Redacted || cfgResp.AttachmentS3AccessKeyID.Masked != "AKI***" {
+		t.Fatalf("unexpected masked attachment_s3_access_key_id: %+v", cfgResp.AttachmentS3AccessKeyID)
+	}
+	if !cfgResp.AttachmentS3SecretAccessKey.Configured || !cfgResp.AttachmentS3SecretAccessKey.Redacted || cfgResp.AttachmentS3SecretAccessKey.Masked != "" {
+		t.Fatalf("unexpected attachment_s3_secret_access_key: %+v", cfgResp.AttachmentS3SecretAccessKey)
 	}
 	if cfgResp.DBDriver.Value != config.DBDriverPostgres {
 		t.Fatalf("unexpected db_driver: %+v", cfgResp.DBDriver)

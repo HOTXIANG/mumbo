@@ -7,6 +7,7 @@
  */
 
 import type {
+  Attachment,
   Channel,
   ChannelNode,
   MediaConnectionQuality,
@@ -16,6 +17,7 @@ import type {
   ServerInfo,
   WebConnectionState,
 } from "../index.ts";
+import { validateAttachmentIds } from "../attachments.ts";
 import type { WebTransmitMode } from "../session.ts";
 import { buildChannelTree, filterChannelTree } from "../index.ts";
 import {
@@ -33,6 +35,19 @@ export type WorkspacePage = "channels" | "mixer";
 export type PreferencesTab = "general" | "audio";
 export type MixerTrackId = "in" | "mon" | "m1" | "m2";
 export type ChatDeliveryStatus = "sent" | "pending" | "failed";
+export type PendingAttachmentStatus = "compressing" | "uploading" | "uploaded" | "failed";
+
+export interface PendingAttachmentState {
+  localId: string;
+  channelId: string;
+  filename: string;
+  mimeType: string;
+  previewUrl: string;
+  status: PendingAttachmentStatus;
+  progress: number;
+  attachment?: Attachment;
+  errorMessage?: string;
+}
 
 export interface AudioDeviceOption {
   deviceId: string;
@@ -153,6 +168,7 @@ export interface ChatMessageEntry {
   senderId: string;
   senderName: string;
   body: string;
+  attachmentIds?: string[];
   sentAtIso: string;
   status: ChatDeliveryStatus;
   errorMessage?: string;
@@ -210,6 +226,8 @@ export interface WebAppViewState {
   channelQuery: string;
   collapsedChannelIds: string[];
   messagesByChannel: Record<string, ChatMessageEntry[]>;
+  attachmentsById: Record<string, Attachment>;
+  pendingAttachmentsByChannel: Record<string, PendingAttachmentState[]>;
   participantAudio: Record<string, ParticipantAudioPreference>;
   workspacePage: WorkspacePage;
   preferencesOpen: boolean;
@@ -563,6 +581,8 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   channelQuery: "",
   collapsedChannelIds: [],
   messagesByChannel: {},
+  attachmentsById: {},
+  pendingAttachmentsByChannel: {},
   participantAudio: {},
   workspacePage: "channels",
   preferencesOpen: false,
@@ -916,4 +936,43 @@ export function getInitials(name: string): string {
     return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
   }
   return trimmed.slice(0, 2).toUpperCase();
+}
+
+export function getUploadedAttachmentIds(
+  pending: readonly PendingAttachmentState[],
+): string[] {
+  const rawIds: string[] = [];
+  for (const item of pending) {
+    if (item.status === "uploaded" && item.attachment?.id) {
+      rawIds.push(item.attachment.id);
+    }
+  }
+  return validateAttachmentIds(rawIds);
+}
+
+export function hasInFlightPendingAttachments(
+  pending: readonly PendingAttachmentState[],
+): boolean {
+  return pending.some((item) => item.status === "compressing" || item.status === "uploading");
+}
+
+export function canSendComposerDraft(
+  draft: string,
+  pending: readonly PendingAttachmentState[],
+): boolean {
+  if (hasInFlightPendingAttachments(pending)) return false;
+  if (draft.trim().length > 0) return true;
+  return getUploadedAttachmentIds(pending).length > 0;
+}
+
+export function collectChannelGalleryAttachmentIds(
+  entries: readonly ChatMessageEntry[],
+): string[] {
+  const rawIds: string[] = [];
+  for (const entry of entries) {
+    if (entry.attachmentIds && entry.attachmentIds.length > 0) {
+      rawIds.push(...entry.attachmentIds);
+    }
+  }
+  return validateAttachmentIds(rawIds, Number.MAX_SAFE_INTEGER);
 }

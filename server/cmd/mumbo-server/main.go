@@ -248,24 +248,45 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		logger.Info("avatar file storage disabled; using in-memory storage", "max_bytes", cfg.AvatarMaxBytes)
 	}
 	var attachmentStore attachments.Store
-	attachmentDir := strings.TrimSpace(cfg.AttachmentDir)
-	if attachmentDir == "" && cfg.DataPath != "" {
-		attachmentDir = filepath.Join(filepath.Dir(cfg.DataPath), "attachments")
-	}
 	attachmentOpts := attachments.StoreOptions{
 		OrphanTTL:    cfg.AttachmentOrphanTTL,
 		RetentionTTL: cfg.AttachmentRetentionTTL,
 	}
-	if attachmentDir != "" {
-		diskAttachments, err := attachments.NewLocalDiskStore(attachmentDir, attachmentOpts)
+	s3Cfg := cfg.AttachmentS3Config()
+	if s3Cfg.Enabled() {
+		s3Backend, err := attachments.NewS3ObjectBackend(s3Cfg)
 		if err != nil {
 			return err
 		}
-		attachmentStore = diskAttachments
-		logger.Info("attachment persistence enabled", "attachment_dir", attachmentDir)
+		objectStore, err := attachments.NewObjectStore(s3Backend, s3Cfg.Prefix, attachmentOpts)
+		if err != nil {
+			return err
+		}
+		attachmentStore = objectStore
+		logger.Info("attachment persistence enabled",
+			"backend", "s3",
+			"bucket", s3Cfg.Bucket,
+			"region", s3Backend.Region(),
+			"prefix", strings.Trim(strings.TrimSpace(s3Cfg.Prefix), "/"),
+			"path_style", s3Backend.PathStyle(),
+			"endpoint", s3Backend.Endpoint(),
+		)
 	} else {
-		attachmentStore = attachments.NewMemoryStore(attachmentOpts)
-		logger.Info("attachment persistence disabled; using in-memory store")
+		attachmentDir := strings.TrimSpace(cfg.AttachmentDir)
+		if attachmentDir == "" && cfg.DataPath != "" {
+			attachmentDir = filepath.Join(filepath.Dir(cfg.DataPath), "attachments")
+		}
+		if attachmentDir != "" {
+			diskAttachments, err := attachments.NewLocalDiskStore(attachmentDir, attachmentOpts)
+			if err != nil {
+				return err
+			}
+			attachmentStore = diskAttachments
+			logger.Info("attachment persistence enabled", "backend", "local_disk", "attachment_dir", attachmentDir)
+		} else {
+			attachmentStore = attachments.NewMemoryStore(attachmentOpts)
+			logger.Info("attachment persistence disabled; using in-memory store", "backend", "memory")
+		}
 	}
 
 	var rbacStore rbac.Store
