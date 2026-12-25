@@ -18,7 +18,11 @@
 //!     system notices, glass composer capsule, and slim voice-status banner.
 //! - **Preferences window** (`adw::PreferencesWindow`): General (Appearance,
 //!   Close-to-Tray) and Audio & VAD (lazy device pickers, gain, transmit mode,
-//!   PTT shortcut, detection mode, Cairo 3-zone VAD meter, thresholds & hold).
+//!   PTT shortcut, detection mode, live Cairo 3-zone VAD meter, thresholds,
+//!   hold, and Audio Loopback Test with SFU round-trip telemetry).
+//! - **Standalone Audio Mixer page** (`WorkspacePage::AudioMixer`): dedicated
+//!   workspace page (`< Channels` / `< Back`) with zero-uplink local monitor
+//!   status indicator and `IN`/`MON`/`M1`/`M2` track strips.
 //! - **System tray**: Native Freedesktop/KDE `StatusNotifierItem` over `gio`
 //!   D-Bus with 5-state live status updates and close-to-tray lifecycle.
 //!   Gracefully degrades when no D-Bus session bus or watcher is present.
@@ -46,9 +50,9 @@ use crate::api::{should_clear_last_event_id, DecodedSseEvent, MumboApiClient, St
 use crate::hotkey::{PttReleaseReason, PttSource};
 use crate::state::{
     derive_tray_menu_state, format_user_count, format_volume_percent, ping_quality_class,
-    should_show_message_header, AppearanceMode, ChannelMessage, MumboSessionState, ServerBookmark,
-    SessionError, SessionSnapshot, ToastMessage, ToastSeverity, TrayVoiceStatus, VadDetectionMode,
-    MAX_VAD_HOLD_MS, USER_VOLUME_MAX,
+    should_show_message_header, AppearanceMode, ChannelMessage, MumboSessionState, PreferencesTab,
+    ServerBookmark, SessionError, SessionSnapshot, ToastMessage, ToastSeverity, TrayVoiceStatus,
+    VadDetectionMode, WorkspacePage, MAX_VAD_HOLD_MS, USER_VOLUME_MAX,
 };
 use crate::voice::{default_voice_transport, LoopbackMode, ReconnectPolicy, TransmitMode};
 
@@ -320,6 +324,52 @@ const NEOMUMBLE_CSS: &str = r#"
     border-radius: 4px;
     border: 1px solid rgba(142, 142, 147, 0.30);
 }
+.mumbo-warning-banner {
+    border-radius: 12px;
+    padding: 8px 12px;
+    background-color: rgba(255, 149, 0, 0.14);
+    border: 1px solid rgba(255, 149, 0, 0.30);
+    font-size: 12px;
+}
+.mumbo-dark .mumbo-warning-banner {
+    color: #ffd59a;
+}
+.mumbo-light .mumbo-warning-banner {
+    color: #7c4400;
+}
+.mumbo-mixer-card {
+    border-radius: 14px;
+    padding: 12px 14px;
+}
+.mumbo-dark .mumbo-mixer-card {
+    background-color: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+}
+.mumbo-light .mumbo-mixer-card {
+    background-color: rgba(0, 0, 0, 0.035);
+    border: 1px solid rgba(0, 0, 0, 0.09);
+}
+.mumbo-mixer-badge {
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 700;
+    font-family: monospace;
+    background-color: rgba(10, 132, 255, 0.18);
+    color: #0a84ff;
+}
+.mumbo-status-dot-active {
+    border-radius: 999px;
+    min-width: 7px;
+    min-height: 7px;
+    background-color: #34c759;
+}
+.mumbo-status-dot-idle {
+    border-radius: 999px;
+    min-width: 7px;
+    min-height: 7px;
+    background-color: rgba(142, 142, 147, 0.65);
+}
 "#;
 
 const SNI_INTERFACE_XML: &str = r#"
@@ -556,6 +606,41 @@ enum TrayAction {
 }
 
 #[derive(Clone)]
+struct MixerTrackWidgets {
+    level_bar: gtk::LevelBar,
+    level_label: gtk::Label,
+    gain_scale: gtk::Scale,
+    gain_label: gtk::Label,
+    mute_button: gtk::ToggleButton,
+    bypass_button: gtk::ToggleButton,
+}
+
+#[derive(Clone)]
+struct PreferencesWidgets {
+    window: adw::PreferencesWindow,
+    general_page: adw::PreferencesPage,
+    audio_page: adw::PreferencesPage,
+    vad_meter: gtk::DrawingArea,
+    vad_level_state: Rc<Cell<f64>>,
+    meter_row: adw::ActionRow,
+    preview_error_banner: gtk::Box,
+    preview_error_label: gtk::Label,
+    loopback_server_btn: gtk::Button,
+    loopback_disabled_label: gtk::Label,
+    loopback_paused_row: gtk::Box,
+    loopback_level_bar: gtk::LevelBar,
+    loopback_level_label: gtk::Label,
+    loopback_gain_scale: gtk::Scale,
+    loopback_gain_label: gtk::Label,
+    loopback_deafen_label: gtk::Label,
+    loopback_telemetry_box: gtk::Box,
+    loopback_rtt_val: gtk::Label,
+    loopback_jitter_val: gtk::Label,
+    loopback_loss_val: gtk::Label,
+    loopback_codec_val: gtk::Label,
+}
+
+#[derive(Clone)]
 struct Widgets {
     window: adw::ApplicationWindow,
     toast_overlay: adw::ToastOverlay,
@@ -593,23 +678,15 @@ struct Widgets {
     loopback_banner_title: gtk::Label,
     loopback_banner_subtitle: gtk::Label,
     loopback_banner_rtt: gtk::Label,
+    loopback_banner_prefs: gtk::Button,
     loopback_banner_stop: gtk::Button,
-    loopback_off_btn: gtk::Button,
-    loopback_local_btn: gtk::Button,
-    loopback_server_btn: gtk::Button,
-    loopback_disabled_label: gtk::Label,
-    loopback_paused_row: gtk::Box,
-    loopback_paused_stop: gtk::Button,
-    loopback_level_bar: gtk::LevelBar,
-    loopback_level_label: gtk::Label,
-    loopback_gain_scale: gtk::Scale,
-    loopback_gain_label: gtk::Label,
-    loopback_deafen_label: gtk::Label,
-    loopback_telemetry_box: gtk::Box,
-    loopback_rtt_val: gtk::Label,
-    loopback_jitter_val: gtk::Label,
-    loopback_loss_val: gtk::Label,
-    loopback_codec_val: gtk::Label,
+    mixer_toggle_button: gtk::ToggleButton,
+    mixer_back_button: gtk::Button,
+    mixer_status_dot: gtk::Box,
+    mixer_status_label: gtk::Label,
+    mixer_error_banner: gtk::Box,
+    mixer_error_label: gtk::Label,
+    mixer_track_widgets: Vec<MixerTrackWidgets>,
 }
 
 type SseStopSlot = Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>;
@@ -619,7 +696,9 @@ struct UiContext {
     tx: mpsc::Sender<UiUpdate>,
     widgets: Widgets,
     latest_snapshot: RefCell<SessionSnapshot>,
+    prefs_widgets: RefCell<Option<PreferencesWidgets>>,
     syncing_audio: RefCell<bool>,
+    syncing_mixer: Cell<bool>,
     quitting: Cell<bool>,
     sse_stop: SseStopSlot,
     tray: RefCell<Option<StatusNotifierHost>>,
@@ -798,154 +877,16 @@ pub fn build_main_window(app: &adw::Application) {
         .child(&sidebar_toolbar)
         .build();
 
-    // Content header with glass capsule audio pill (Deafen / Mute / Disconnect).
+    // Content header with standalone Audio Mixer toggle and glass capsule audio pill.
+    // All Audio/VAD/Loopback settings live strictly in Preferences (Audio & VAD).
     let content_title = adw::WindowTitle::new("Mumbo", "Welcome");
     let content_header = adw::HeaderBar::new();
     content_header.set_title_widget(Some(&content_title));
 
-    // Audio Loopback Test popover button in content header (Apple benchmark).
-    let loopback_menu_btn = gtk::MenuButton::new();
-    loopback_menu_btn.set_icon_name("audio-headphones-symbolic");
-    loopback_menu_btn.set_tooltip_text(Some("Audio Loopback Test"));
-
-    let loopback_pop_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    loopback_pop_box.set_margin_start(12);
-    loopback_pop_box.set_margin_end(12);
-    loopback_pop_box.set_margin_top(12);
-    loopback_pop_box.set_margin_bottom(12);
-    loopback_pop_box.set_width_request(340);
-
-    let loopback_title = gtk::Label::new(Some("Audio Loopback Test"));
-    loopback_title.add_css_class("heading");
-    loopback_title.set_xalign(0.0);
-    loopback_pop_box.append(&loopback_title);
-
-    let seg_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    seg_box.add_css_class("linked");
-    let loopback_off_btn = gtk::Button::with_label("Off");
-    loopback_off_btn.set_hexpand(true);
-    let loopback_local_btn = gtk::Button::with_label("Local");
-    loopback_local_btn.set_hexpand(true);
-    let loopback_server_btn = gtk::Button::with_label("Server");
-    loopback_server_btn.set_hexpand(true);
-    seg_box.append(&loopback_off_btn);
-    seg_box.append(&loopback_local_btn);
-    seg_box.append(&loopback_server_btn);
-    loopback_pop_box.append(&seg_box);
-
-    let loopback_paused_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let loopback_paused_label =
-        gtk::Label::new(Some("Not transmitting — normal channel uplink paused"));
-    loopback_paused_label.add_css_class("caption");
-    loopback_paused_label.set_xalign(0.0);
-    loopback_paused_label.set_hexpand(true);
-    loopback_paused_label.set_wrap(true);
-    let loopback_paused_stop = gtk::Button::with_label("Stop");
-    loopback_paused_stop.add_css_class("flat");
-    loopback_paused_row.append(&loopback_paused_label);
-    loopback_paused_row.append(&loopback_paused_stop);
-    loopback_paused_row.set_visible(false);
-    loopback_pop_box.append(&loopback_paused_row);
-
-    let loopback_disabled_label = gtk::Label::new(None);
-    loopback_disabled_label.add_css_class("caption");
-    loopback_disabled_label.add_css_class("dim-label");
-    loopback_disabled_label.set_xalign(0.0);
-    loopback_disabled_label.set_wrap(true);
-    loopback_disabled_label.set_visible(false);
-    loopback_pop_box.append(&loopback_disabled_label);
-
-    let level_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let loopback_level_bar = gtk::LevelBar::for_interval(0.0, 1.0);
-    loopback_level_bar.set_hexpand(true);
-    let loopback_level_label = gtk::Label::new(Some("0%"));
-    loopback_level_label.add_css_class("caption");
-    loopback_level_label.add_css_class("numeric");
-    level_row.append(&loopback_level_bar);
-    level_row.append(&loopback_level_label);
-    loopback_pop_box.append(&level_row);
-
-    let gain_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let gain_title = gtk::Label::new(Some("Loopback Volume"));
-    gain_title.add_css_class("caption");
-    let loopback_gain_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
-    loopback_gain_scale.set_value(0.8);
-    loopback_gain_scale.set_draw_value(false);
-    loopback_gain_scale.set_hexpand(true);
-    let loopback_gain_label = gtk::Label::new(Some("80%"));
-    loopback_gain_label.add_css_class("caption");
-    loopback_gain_label.add_css_class("numeric");
-    gain_row.append(&gain_title);
-    gain_row.append(&loopback_gain_scale);
-    gain_row.append(&loopback_gain_label);
-    loopback_pop_box.append(&gain_row);
-
-    let loopback_deafen_label = gtk::Label::new(Some(
-        "Muted while deafened — loopback playback is silenced.",
-    ));
-    loopback_deafen_label.add_css_class("caption");
-    loopback_deafen_label.add_css_class("error");
-    loopback_deafen_label.set_xalign(0.0);
-    loopback_deafen_label.set_wrap(true);
-    loopback_deafen_label.set_visible(false);
-    loopback_pop_box.append(&loopback_deafen_label);
-
-    let warn_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    warn_box.add_css_class("card");
-    warn_box.set_margin_top(2);
-    let warn_title = gtk::Label::new(Some("Use Headphones to Avoid Feedback"));
-    warn_title.add_css_class("caption-heading");
-    warn_title.add_css_class("warning");
-    warn_title.set_xalign(0.0);
-    let warn_body = gtk::Label::new(Some(
-        "Loopback plays your microphone back immediately. Using open speakers can cause loud acoustic howling.",
-    ));
-    warn_body.add_css_class("caption");
-    warn_body.add_css_class("dim-label");
-    warn_body.set_xalign(0.0);
-    warn_body.set_wrap(true);
-    warn_box.append(&warn_title);
-    warn_box.append(&warn_body);
-    loopback_pop_box.append(&warn_box);
-
-    let loopback_telemetry_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    loopback_telemetry_box.add_css_class("card");
-    let tel_title = gtk::Label::new(Some("SFU Round-Trip Telemetry"));
-    tel_title.add_css_class("caption-heading");
-    tel_title.set_xalign(0.0);
-    let tel_grid = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let mk_metric = |label: &str| {
-        let col = gtk::Box::new(gtk::Orientation::Vertical, 1);
-        col.set_hexpand(true);
-        let k = gtk::Label::new(Some(label));
-        k.add_css_class("caption");
-        k.add_css_class("dim-label");
-        k.set_xalign(0.0);
-        let v = gtk::Label::new(Some("—"));
-        v.add_css_class("caption");
-        v.add_css_class("numeric");
-        v.set_xalign(0.0);
-        col.append(&k);
-        col.append(&v);
-        (col, v)
-    };
-    let (rtt_col, loopback_rtt_val) = mk_metric("RTT");
-    let (jitter_col, loopback_jitter_val) = mk_metric("Jitter");
-    let (loss_col, loopback_loss_val) = mk_metric("Loss");
-    let (codec_col, loopback_codec_val) = mk_metric("Codec");
-    tel_grid.append(&rtt_col);
-    tel_grid.append(&jitter_col);
-    tel_grid.append(&loss_col);
-    tel_grid.append(&codec_col);
-    loopback_telemetry_box.append(&tel_title);
-    loopback_telemetry_box.append(&tel_grid);
-    loopback_telemetry_box.set_visible(false);
-    loopback_pop_box.append(&loopback_telemetry_box);
-
-    let loopback_popover = gtk::Popover::new();
-    loopback_popover.set_child(Some(&loopback_pop_box));
-    loopback_menu_btn.set_popover(Some(&loopback_popover));
-    content_header.pack_end(&loopback_menu_btn);
+    let mixer_toggle_button = gtk::ToggleButton::new();
+    mixer_toggle_button.set_icon_name("multimedia-volume-control-symbolic");
+    mixer_toggle_button.set_tooltip_text(Some("Audio Plugin Mixer"));
+    content_header.pack_end(&mixer_toggle_button);
 
     let loopback_banner = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     loopback_banner.add_css_class("accent");
@@ -968,10 +909,13 @@ pub fn build_main_window(app: &adw::Application) {
     loopback_banner_rtt.add_css_class("caption");
     loopback_banner_rtt.add_css_class("numeric");
     loopback_banner_rtt.set_visible(false);
+    let loopback_banner_prefs = gtk::Button::with_label("Preferences");
+    loopback_banner_prefs.add_css_class("pill");
     let loopback_banner_stop = gtk::Button::with_label("Stop");
     loopback_banner_stop.add_css_class("pill");
     loopback_banner.append(&banner_labels);
     loopback_banner.append(&loopback_banner_rtt);
+    loopback_banner.append(&loopback_banner_prefs);
     loopback_banner.append(&loopback_banner_stop);
     loopback_banner.set_visible(false);
 
@@ -1091,9 +1035,149 @@ pub fn build_main_window(app: &adw::Application) {
     detail_pane.append(&composer_capsule);
     detail_pane.append(&voice_banner);
 
+    // Standalone Audio Mixer workspace page (matching docs/ui-reference/audio-mixer-local-mic/).
+    let mixer_header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    mixer_header.set_margin_start(16);
+    mixer_header.set_margin_end(16);
+    mixer_header.set_margin_top(10);
+    mixer_header.set_margin_bottom(10);
+
+    let mixer_back_button = gtk::Button::with_label("< Back");
+    mixer_back_button.add_css_class("flat");
+    mixer_header.append(&mixer_back_button);
+
+    let mixer_heading = gtk::Label::new(Some("Audio Plugin Mixer"));
+    mixer_heading.add_css_class("heading");
+    mixer_heading.set_xalign(0.0);
+    mixer_heading.set_hexpand(true);
+    mixer_header.append(&mixer_heading);
+
+    let mixer_status_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    mixer_status_dot.set_valign(gtk::Align::Center);
+    mixer_status_dot.add_css_class("mumbo-status-dot-idle");
+    let mixer_status_label = gtk::Label::new(Some("Idle · Zero network uplink"));
+    mixer_status_label.add_css_class("caption");
+    mixer_status_label.add_css_class("dim-label");
+    let mixer_status_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    mixer_status_box.set_valign(gtk::Align::Center);
+    mixer_status_box.append(&mixer_status_dot);
+    mixer_status_box.append(&mixer_status_label);
+    mixer_header.append(&mixer_status_box);
+
+    let mixer_error_banner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    mixer_error_banner.add_css_class("mumbo-warning-banner");
+    mixer_error_banner.set_margin_start(16);
+    mixer_error_banner.set_margin_end(16);
+    mixer_error_banner.set_margin_top(8);
+    let mixer_error_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+    let mixer_error_label = gtk::Label::new(None);
+    mixer_error_label.set_xalign(0.0);
+    mixer_error_label.set_wrap(true);
+    mixer_error_banner.append(&mixer_error_icon);
+    mixer_error_banner.append(&mixer_error_label);
+    mixer_error_banner.set_visible(false);
+
+    let mixer_tracks_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    mixer_tracks_box.set_margin_start(16);
+    mixer_tracks_box.set_margin_end(16);
+    mixer_tracks_box.set_margin_top(12);
+    mixer_tracks_box.set_margin_bottom(12);
+
+    let mut mixer_track_widgets = Vec::with_capacity(initial_snapshot.mixer_tracks.len());
+    for track in &initial_snapshot.mixer_tracks {
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        card.add_css_class("mumbo-mixer-card");
+
+        let top_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let badge_lbl = gtk::Label::new(Some(track.badge));
+        badge_lbl.add_css_class("mumbo-mixer-badge");
+        let title_lbl = gtk::Label::new(Some(track.label));
+        title_lbl.add_css_class("heading");
+        title_lbl.set_xalign(0.0);
+        title_lbl.set_hexpand(true);
+        let route_lbl = gtk::Label::new(Some(track.route));
+        route_lbl.add_css_class("caption");
+        route_lbl.add_css_class("dim-label");
+        top_row.append(&badge_lbl);
+        top_row.append(&title_lbl);
+        top_row.append(&route_lbl);
+        card.append(&top_row);
+
+        let meter_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let level_bar = gtk::LevelBar::for_interval(0.0, 1.0);
+        level_bar.set_hexpand(true);
+        level_bar.set_valign(gtk::Align::Center);
+        let level_label = gtk::Label::new(Some("0%"));
+        level_label.add_css_class("caption");
+        level_label.add_css_class("numeric");
+        level_label.set_width_chars(4);
+        meter_row.append(&level_bar);
+        meter_row.append(&level_label);
+        card.append(&meter_row);
+
+        let controls_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let gain_title = gtk::Label::new(Some("Gain"));
+        gain_title.add_css_class("caption");
+        let gain_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 2.0, 0.05);
+        gain_scale.set_draw_value(false);
+        gain_scale.set_value(track.gain);
+        gain_scale.set_hexpand(true);
+        let gain_label =
+            gtk::Label::new(Some(&format!("{}%", (track.gain * 100.0).round() as u32)));
+        gain_label.add_css_class("caption");
+        gain_label.add_css_class("numeric");
+        gain_label.set_width_chars(5);
+        let mute_button = gtk::ToggleButton::with_label("Mute");
+        mute_button.set_active(track.muted);
+        let bypass_button = gtk::ToggleButton::with_label("Bypass");
+        bypass_button.set_active(track.bypassed);
+        controls_row.append(&gain_title);
+        controls_row.append(&gain_scale);
+        controls_row.append(&gain_label);
+        controls_row.append(&mute_button);
+        controls_row.append(&bypass_button);
+        card.append(&controls_row);
+
+        mixer_tracks_box.append(&card);
+        mixer_track_widgets.push(MixerTrackWidgets {
+            level_bar,
+            level_label,
+            gain_scale,
+            gain_label,
+            mute_button,
+            bypass_button,
+        });
+    }
+
+    let mixer_scroll = gtk::ScrolledWindow::new();
+    mixer_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    mixer_scroll.set_vexpand(true);
+    mixer_scroll.set_child(Some(&mixer_tracks_box));
+
+    let mixer_footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    mixer_footer.set_margin_start(16);
+    mixer_footer.set_margin_end(16);
+    mixer_footer.set_margin_top(8);
+    mixer_footer.set_margin_bottom(8);
+    let mixer_footer_label = gtk::Label::new(Some("48 kHz · Local monitor · Zero network uplink"));
+    mixer_footer_label.add_css_class("caption");
+    mixer_footer_label.add_css_class("dim-label");
+    mixer_footer_label.set_hexpand(true);
+    mixer_footer_label.set_xalign(1.0);
+    mixer_footer.append(&mixer_footer_label);
+
+    let mixer_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    mixer_page.append(&mixer_header);
+    mixer_page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    mixer_page.append(&mixer_error_banner);
+    mixer_page.append(&mixer_scroll);
+    mixer_page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    mixer_page.append(&mixer_footer);
+
     let content_stack = gtk::Stack::new();
     content_stack.add_named(&empty_page, Some("welcome"));
     content_stack.add_named(&detail_pane, Some("detail"));
+    content_stack.add_named(&mixer_page, Some("mixer"));
     content_stack.set_visible_child_name("welcome");
 
     let content_toolbar = adw::ToolbarView::new();
@@ -1165,23 +1249,15 @@ pub fn build_main_window(app: &adw::Application) {
         loopback_banner_title,
         loopback_banner_subtitle,
         loopback_banner_rtt,
+        loopback_banner_prefs,
         loopback_banner_stop,
-        loopback_off_btn,
-        loopback_local_btn,
-        loopback_server_btn,
-        loopback_disabled_label,
-        loopback_paused_row,
-        loopback_paused_stop,
-        loopback_level_bar,
-        loopback_level_label,
-        loopback_gain_scale,
-        loopback_gain_label,
-        loopback_deafen_label,
-        loopback_telemetry_box,
-        loopback_rtt_val,
-        loopback_jitter_val,
-        loopback_loss_val,
-        loopback_codec_val,
+        mixer_toggle_button,
+        mixer_back_button,
+        mixer_status_dot,
+        mixer_status_label,
+        mixer_error_banner,
+        mixer_error_label,
+        mixer_track_widgets,
     };
 
     let ctx = Rc::new(UiContext {
@@ -1189,7 +1265,9 @@ pub fn build_main_window(app: &adw::Application) {
         tx,
         widgets,
         latest_snapshot: RefCell::new(initial_snapshot.clone()),
+        prefs_widgets: RefCell::new(None),
         syncing_audio: RefCell::new(false),
+        syncing_mixer: Cell::new(false),
         quitting: Cell::new(false),
         sse_stop: Arc::new(Mutex::new(None)),
         tray: RefCell::new(None),
@@ -1262,6 +1340,7 @@ pub fn build_main_window(app: &adw::Application) {
         stop_active_sse(&ctx_close.sse_stop);
         let cleanup = if let Ok(mut guard) = ctx_close.session.lock() {
             let pending = guard.stop_loopback_take_cleanup();
+            let _ = guard.force_stop_local_mic_preview();
             let _ = guard.force_release_ptt(PttReleaseReason::Teardown);
             let _ = guard.disconnect();
             pending
@@ -1316,15 +1395,25 @@ pub fn build_main_window(app: &adw::Application) {
         }
         let maybe_voice_snapshot = if let Ok(mut guard) = ctx_poll.session.try_lock() {
             let _ = guard.check_ptt_failsafe();
-            if guard.is_connected() {
-                guard.sync_voice_state();
+            let preview_active = guard.is_local_mic_preview_active();
+            if guard.is_connected() || preview_active {
+                if guard.is_connected() {
+                    guard.sync_voice_state();
+                }
                 let next = guard.snapshot();
                 let prev = ctx_poll.latest_snapshot.borrow();
+                let level_changed =
+                    (next.local_mic_preview_level - prev.local_mic_preview_level).abs() > 0.002;
                 if next.voice_state != prev.voice_state
                     || next.active_channel_id != prev.active_channel_id
                     || next.local_participants != prev.local_participants
                     || next.is_transmitting != prev.is_transmitting
+                    || next.local_speaking != prev.local_speaking
                     || next.ptt_backend != prev.ptt_backend
+                    || next.local_mic_preview_active != prev.local_mic_preview_active
+                    || next.mic_preview_error != prev.mic_preview_error
+                    || next.loopback != prev.loopback
+                    || level_changed
                 {
                     Some(next)
                 } else {
@@ -1479,7 +1568,7 @@ fn wire_app_actions(app: &adw::Application, ctx: &Rc<UiContext>) {
     let prefs_action = gio::SimpleAction::new("preferences", None);
     let ctx_p = Rc::clone(ctx);
     prefs_action.connect_activate(move |_, _| {
-        present_preferences_window(&ctx_p);
+        present_preferences_window(&ctx_p, PreferencesTab::General);
     });
     app.add_action(&prefs_action);
     app.set_accels_for_action("app.preferences", &["<Ctrl>comma"]);
@@ -1491,6 +1580,7 @@ fn wire_app_actions(app: &adw::Application, ctx: &Rc<UiContext>) {
         ctx_q.quitting.set(true);
         stop_active_sse(&ctx_q.sse_stop);
         if let Ok(mut guard) = ctx_q.session.lock() {
+            let _ = guard.force_stop_local_mic_preview();
             let _ = guard.force_release_ptt(PttReleaseReason::Teardown);
             let _ = guard.disconnect();
         }
@@ -1514,8 +1604,76 @@ fn wire_signals(
     // Preferences button.
     let ctx_p = Rc::clone(ctx);
     settings_button.connect_clicked(move |_| {
-        present_preferences_window(&ctx_p);
+        present_preferences_window(&ctx_p, PreferencesTab::General);
     });
+
+    // Standalone Audio Mixer toggle and back buttons.
+    let ctx_mx = Rc::clone(ctx);
+    ctx.widgets.mixer_toggle_button.connect_toggled(move |btn| {
+        if ctx_mx.syncing_mixer.get() {
+            return;
+        }
+        if let Ok(mut state) = ctx_mx.session.lock() {
+            if btn.is_active() {
+                state.open_audio_mixer();
+            } else {
+                state.close_audio_mixer();
+            }
+            let snap = state.snapshot();
+            drop(state);
+            apply_snapshot(&ctx_mx, snap);
+        }
+    });
+    let ctx_mb = Rc::clone(ctx);
+    ctx.widgets.mixer_back_button.connect_clicked(move |_| {
+        if let Ok(mut state) = ctx_mb.session.lock() {
+            state.close_audio_mixer();
+            let snap = state.snapshot();
+            drop(state);
+            apply_snapshot(&ctx_mb, snap);
+        }
+    });
+    for (idx, tw) in ctx.widgets.mixer_track_widgets.iter().enumerate() {
+        let ctx_g = Rc::clone(ctx);
+        let gain_lbl = tw.gain_label.clone();
+        tw.gain_scale.connect_value_changed(move |scale| {
+            if ctx_g.syncing_mixer.get() {
+                return;
+            }
+            let val = scale.value();
+            if let Ok(mut state) = ctx_g.session.lock() {
+                let clamped = state.set_mixer_track_gain(idx, val);
+                gain_lbl.set_text(&format!("{}%", (clamped * 100.0).round() as u32));
+                let snap = state.snapshot();
+                drop(state);
+                *ctx_g.latest_snapshot.borrow_mut() = snap;
+            }
+        });
+        let ctx_m = Rc::clone(ctx);
+        tw.mute_button.connect_toggled(move |btn| {
+            if ctx_m.syncing_mixer.get() {
+                return;
+            }
+            if let Ok(mut state) = ctx_m.session.lock() {
+                state.set_mixer_track_muted(idx, btn.is_active());
+                let snap = state.snapshot();
+                drop(state);
+                apply_snapshot(&ctx_m, snap);
+            }
+        });
+        let ctx_b = Rc::clone(ctx);
+        tw.bypass_button.connect_toggled(move |btn| {
+            if ctx_b.syncing_mixer.get() {
+                return;
+            }
+            if let Ok(mut state) = ctx_b.session.lock() {
+                state.set_mixer_track_bypassed(idx, btn.is_active());
+                let snap = state.snapshot();
+                drop(state);
+                *ctx_b.latest_snapshot.borrow_mut() = snap;
+            }
+        });
+    }
 
     // Save bookmark button.
     let ctx_b = Rc::clone(ctx);
@@ -1802,86 +1960,15 @@ fn wire_signals(
         });
     });
 
-    // Audio loopback controls (Apple benchmark).
+    // Active loopback banner actions (Preferences -> Audio & VAD, Stop).
     let ctx_c = Rc::clone(ctx);
-    ctx.widgets.loopback_off_btn.connect_clicked(move |_| {
-        spawn_session_task(&ctx_c, |state| state.stop_loopback());
+    ctx.widgets.loopback_banner_prefs.connect_clicked(move |_| {
+        present_preferences_window(&ctx_c, PreferencesTab::Audio);
     });
     let ctx_c = Rc::clone(ctx);
     ctx.widgets.loopback_banner_stop.connect_clicked(move |_| {
         spawn_session_task(&ctx_c, |state| state.stop_loopback());
     });
-    let ctx_c = Rc::clone(ctx);
-    ctx.widgets.loopback_paused_stop.connect_clicked(move |_| {
-        spawn_session_task(&ctx_c, |state| state.stop_loopback());
-    });
-    let ctx_c = Rc::clone(ctx);
-    ctx.widgets.loopback_local_btn.connect_clicked(move |_| {
-        spawn_session_task(&ctx_c, |state| state.set_loopback_local(true));
-    });
-    let ctx_c = Rc::clone(ctx);
-    ctx.widgets.loopback_server_btn.connect_clicked(move |_| {
-        spawn_background_task(&ctx_c, move |session, tx| {
-            let (client, req, generation) = match session.lock() {
-                Ok(mut guard) => match guard.begin_server_loopback() {
-                    Ok(tuple) => tuple,
-                    Err(err) => {
-                        drop(guard);
-                        send_result(&session, &tx, Err(err));
-                        return;
-                    }
-                },
-                Err(_) => return,
-            };
-            let result = match client.create_loopback_session(&req) {
-                Ok(resp) => {
-                    let sid = resp.session_id.clone();
-                    match session.lock() {
-                        Ok(mut guard) => match guard.finish_server_loopback(generation, resp) {
-                            Ok(true) => Ok(()),
-                            Ok(false) => {
-                                drop(guard);
-                                let _ = client.delete_loopback_session(&sid);
-                                Ok(())
-                            }
-                            Err(err) => {
-                                drop(guard);
-                                let _ = client.delete_loopback_session(&sid);
-                                Err(err)
-                            }
-                        },
-                        Err(_) => {
-                            let _ = client.delete_loopback_session(&sid);
-                            Ok(())
-                        }
-                    }
-                }
-                Err(err) => {
-                    if let Ok(mut guard) = session.lock() {
-                        guard.set_loopback_error(Some(err.to_string()));
-                    }
-                    Err(SessionError::Api(err))
-                }
-            };
-            send_result(&session, &tx, result);
-        });
-    });
-    let ctx_c = Rc::clone(ctx);
-    ctx.widgets
-        .loopback_gain_scale
-        .connect_value_changed(move |scale| {
-            if *ctx_c.syncing_audio.borrow() {
-                return;
-            }
-            let val = scale.value() as f32;
-            if let Ok(mut state) = ctx_c.session.lock() {
-                let clamped = state.set_loopback_gain(val);
-                ctx_c
-                    .widgets
-                    .loopback_gain_label
-                    .set_text(&format!("{}%", (clamped * 100.0).round() as i32));
-            }
-        });
 
     // PTT press-and-hold gesture.
     let ptt_gesture = gtk::GestureClick::new();
@@ -1963,7 +2050,22 @@ fn initiate_connect(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
     });
 }
 
-fn present_preferences_window(ctx: &Rc<UiContext>) {
+fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) {
+    if let Some(existing) = ctx.prefs_widgets.borrow().clone() {
+        match initial_tab {
+            PreferencesTab::General => existing.window.set_visible_page(&existing.general_page),
+            PreferencesTab::Audio => existing.window.set_visible_page(&existing.audio_page),
+        }
+        if let Ok(mut guard) = ctx.session.lock() {
+            guard.open_preferences(initial_tab);
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(ctx, snap);
+        }
+        existing.window.present();
+        return;
+    }
+
     let snapshot = ctx.latest_snapshot.borrow().clone();
     let settings = snapshot.audio_settings.clone();
 
@@ -1972,7 +2074,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>) {
         .transient_for(&ctx.widgets.window)
         .modal(true)
         .default_width(680)
-        .default_height(600)
+        .default_height(640)
         .build();
     prefs.set_destroy_with_parent(true);
 
@@ -2034,7 +2136,9 @@ fn present_preferences_window(ctx: &Rc<UiContext>) {
 
     let devices_group = adw::PreferencesGroup::builder()
         .title("Devices")
-        .description("Cold start keeps the microphone closed until you join and transmit.")
+        .description(
+            "Microphone preview runs only on this tab or Audio Mixer (zero network uplink).",
+        )
         .build();
 
     let devices = ctx
@@ -2223,6 +2327,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>) {
     // 3-zone Cairo VAD audio meter (24px height, 4px radius, red/yellow/green).
     let vad_lower_state = Rc::new(Cell::new(settings.vad_config.lower_threshold as f64));
     let vad_upper_state = Rc::new(Cell::new(settings.vad_config.upper_threshold as f64));
+    let vad_level_state = Rc::new(Cell::new(0.0));
     let vad_meter = gtk::DrawingArea::new();
     vad_meter.set_content_height(24);
     vad_meter.set_content_width(240);
@@ -2231,15 +2336,36 @@ fn present_preferences_window(ctx: &Rc<UiContext>) {
     vad_meter.add_css_class("mumbo-vad-frame");
     let lower_draw = Rc::clone(&vad_lower_state);
     let upper_draw = Rc::clone(&vad_upper_state);
+    let level_draw = Rc::clone(&vad_level_state);
     vad_meter.set_draw_func(move |_area, cr, width, height| {
-        draw_vad_meter(cr, width, height, lower_draw.get(), upper_draw.get(), 0.0);
+        draw_vad_meter(
+            cr,
+            width,
+            height,
+            lower_draw.get(),
+            upper_draw.get(),
+            level_draw.get(),
+        );
     });
     let meter_row = adw::ActionRow::builder()
         .title("Level")
-        .subtitle("Idle on cold start (0% mic capture)")
+        .subtitle("Idle (0% mic capture)")
         .build();
     meter_row.add_suffix(&vad_meter);
     transmit_group.add(&meter_row);
+
+    let preview_error_banner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    preview_error_banner.add_css_class("mumbo-warning-banner");
+    preview_error_banner.set_margin_top(6);
+    preview_error_banner.set_margin_bottom(6);
+    let preview_error_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+    let preview_error_label = gtk::Label::new(None);
+    preview_error_label.set_xalign(0.0);
+    preview_error_label.set_wrap(true);
+    preview_error_banner.append(&preview_error_icon);
+    preview_error_banner.append(&preview_error_label);
+    preview_error_banner.set_visible(false);
+    transmit_group.add(&preview_error_banner);
 
     let silence_label = gtk::Label::new(Some(&format!(
         "{}%",
@@ -2357,8 +2483,375 @@ fn present_preferences_window(ctx: &Rc<UiContext>) {
     transmit_group.add(&hold_row);
 
     audio_page.add(&transmit_group);
+
+    // Unified Audio Loopback Test group (moved out of main header into Preferences -> Audio & VAD).
+    let loopback_group = adw::PreferencesGroup::builder()
+        .title("Audio Loopback Test")
+        .description(
+            "Use headphones to avoid acoustic feedback. Channel uplink is paused while active.",
+        )
+        .build();
+
+    let seg_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    seg_box.add_css_class("linked");
+    seg_box.set_valign(gtk::Align::Center);
+    let loopback_off_btn = gtk::Button::with_label("Off");
+    let loopback_local_btn = gtk::Button::with_label("Local");
+    let loopback_server_btn = gtk::Button::with_label("Server");
+    seg_box.append(&loopback_off_btn);
+    seg_box.append(&loopback_local_btn);
+    seg_box.append(&loopback_server_btn);
+    let loopback_mode_row = adw::ActionRow::builder().title("Loopback Mode").build();
+    loopback_mode_row.add_suffix(&seg_box);
+    loopback_group.add(&loopback_mode_row);
+
+    let loopback_paused_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    loopback_paused_row.set_margin_top(4);
+    let loopback_paused_label =
+        gtk::Label::new(Some("Not transmitting — normal channel uplink paused"));
+    loopback_paused_label.add_css_class("caption");
+    loopback_paused_label.set_xalign(0.0);
+    loopback_paused_label.set_hexpand(true);
+    loopback_paused_label.set_wrap(true);
+    let loopback_paused_stop = gtk::Button::with_label("Stop");
+    loopback_paused_stop.add_css_class("flat");
+    loopback_paused_row.append(&loopback_paused_label);
+    loopback_paused_row.append(&loopback_paused_stop);
+    loopback_paused_row.set_visible(false);
+    loopback_group.add(&loopback_paused_row);
+
+    let loopback_disabled_label = gtk::Label::new(None);
+    loopback_disabled_label.add_css_class("caption");
+    loopback_disabled_label.add_css_class("dim-label");
+    loopback_disabled_label.set_xalign(0.0);
+    loopback_disabled_label.set_wrap(true);
+    loopback_disabled_label.set_visible(false);
+    loopback_group.add(&loopback_disabled_label);
+
+    let loopback_level_bar = gtk::LevelBar::for_interval(0.0, 1.0);
+    loopback_level_bar.set_width_request(180);
+    loopback_level_bar.set_valign(gtk::Align::Center);
+    let loopback_level_label = gtk::Label::new(Some("0%"));
+    loopback_level_label.add_css_class("caption");
+    loopback_level_label.add_css_class("numeric");
+    loopback_level_label.set_width_chars(5);
+    let loopback_level_row = adw::ActionRow::builder().title("Loopback Level").build();
+    loopback_level_row.add_suffix(&loopback_level_bar);
+    loopback_level_row.add_suffix(&loopback_level_label);
+    loopback_group.add(&loopback_level_row);
+
+    let loopback_gain_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
+    loopback_gain_scale.set_value(f64::from(snapshot.loopback.gain));
+    loopback_gain_scale.set_draw_value(false);
+    loopback_gain_scale.set_width_request(180);
+    let loopback_gain_label = gtk::Label::new(Some(&format!(
+        "{}%",
+        (snapshot.loopback.gain * 100.0).round() as i32
+    )));
+    loopback_gain_label.add_css_class("caption");
+    loopback_gain_label.add_css_class("numeric");
+    loopback_gain_label.set_width_chars(5);
+    let loopback_gain_row = adw::ActionRow::builder().title("Loopback Volume").build();
+    loopback_gain_row.add_suffix(&loopback_gain_scale);
+    loopback_gain_row.add_suffix(&loopback_gain_label);
+    loopback_group.add(&loopback_gain_row);
+
+    let loopback_deafen_label = gtk::Label::new(Some(
+        "Muted while deafened — loopback playback is silenced.",
+    ));
+    loopback_deafen_label.add_css_class("caption");
+    loopback_deafen_label.add_css_class("error");
+    loopback_deafen_label.set_xalign(0.0);
+    loopback_deafen_label.set_wrap(true);
+    loopback_deafen_label.set_visible(false);
+    loopback_group.add(&loopback_deafen_label);
+
+    let loopback_telemetry_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    loopback_telemetry_box.add_css_class("card");
+    loopback_telemetry_box.set_margin_top(6);
+    let tel_title = gtk::Label::new(Some("SFU Round-Trip Telemetry"));
+    tel_title.add_css_class("caption-heading");
+    tel_title.set_xalign(0.0);
+    let tel_grid = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let mk_metric = |label: &str| {
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        col.set_hexpand(true);
+        let k = gtk::Label::new(Some(label));
+        k.add_css_class("caption");
+        k.add_css_class("dim-label");
+        k.set_xalign(0.0);
+        let v = gtk::Label::new(Some("—"));
+        v.add_css_class("caption");
+        v.add_css_class("numeric");
+        v.set_xalign(0.0);
+        col.append(&k);
+        col.append(&v);
+        (col, v)
+    };
+    let (rtt_col, loopback_rtt_val) = mk_metric("RTT");
+    let (jitter_col, loopback_jitter_val) = mk_metric("Jitter");
+    let (loss_col, loopback_loss_val) = mk_metric("Loss");
+    let (codec_col, loopback_codec_val) = mk_metric("Codec");
+    tel_grid.append(&rtt_col);
+    tel_grid.append(&jitter_col);
+    tel_grid.append(&loss_col);
+    tel_grid.append(&codec_col);
+    loopback_telemetry_box.append(&tel_title);
+    loopback_telemetry_box.append(&tel_grid);
+    loopback_telemetry_box.set_visible(false);
+    loopback_group.add(&loopback_telemetry_box);
+
+    let ctx_lb = Rc::clone(ctx);
+    loopback_off_btn.connect_clicked(move |_| {
+        spawn_session_task(&ctx_lb, |state| state.stop_loopback());
+    });
+    let ctx_lb = Rc::clone(ctx);
+    loopback_paused_stop.connect_clicked(move |_| {
+        spawn_session_task(&ctx_lb, |state| state.stop_loopback());
+    });
+    let ctx_lb = Rc::clone(ctx);
+    loopback_local_btn.connect_clicked(move |_| {
+        spawn_session_task(&ctx_lb, |state| state.set_loopback_local(true));
+    });
+    let ctx_lb = Rc::clone(ctx);
+    loopback_server_btn.connect_clicked(move |_| {
+        spawn_background_task(&ctx_lb, move |session, tx| {
+            let (client, req, generation) = match session.lock() {
+                Ok(mut guard) => match guard.begin_server_loopback() {
+                    Ok(tuple) => tuple,
+                    Err(err) => {
+                        drop(guard);
+                        send_result(&session, &tx, Err(err));
+                        return;
+                    }
+                },
+                Err(_) => return,
+            };
+            let result = match client.create_loopback_session(&req) {
+                Ok(resp) => {
+                    let sid = resp.session_id.clone();
+                    match session.lock() {
+                        Ok(mut guard) => match guard.finish_server_loopback(generation, resp) {
+                            Ok(true) => Ok(()),
+                            Ok(false) => {
+                                drop(guard);
+                                let _ = client.delete_loopback_session(&sid);
+                                Ok(())
+                            }
+                            Err(err) => {
+                                drop(guard);
+                                let _ = client.delete_loopback_session(&sid);
+                                Err(err)
+                            }
+                        },
+                        Err(_) => {
+                            let _ = client.delete_loopback_session(&sid);
+                            Ok(())
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = session.lock() {
+                        guard.set_loopback_error(Some(err.to_string()));
+                    }
+                    Err(SessionError::Api(err))
+                }
+            };
+            send_result(&session, &tx, result);
+        });
+    });
+    let ctx_lb = Rc::clone(ctx);
+    let lb_gain_lbl = loopback_gain_label.clone();
+    loopback_gain_scale.connect_value_changed(move |scale| {
+        if *ctx_lb.syncing_audio.borrow() {
+            return;
+        }
+        let val = scale.value() as f32;
+        if let Ok(mut state) = ctx_lb.session.lock() {
+            let clamped = state.set_loopback_gain(val);
+            lb_gain_lbl.set_text(&format!("{}%", (clamped * 100.0).round() as i32));
+        }
+    });
+    audio_page.add(&loopback_group);
+
+    let mixer_group = adw::PreferencesGroup::builder()
+        .title("Audio Mixer")
+        .build();
+    let open_mixer_btn = gtk::Button::with_label("Open Audio Plugin Mixer…");
+    open_mixer_btn.set_valign(gtk::Align::Center);
+    let open_mixer_row = adw::ActionRow::builder()
+        .title("Standalone Mixer")
+        .subtitle("Inspect IN, MON, M1, and M2 tracks with zero network uplink")
+        .build();
+    open_mixer_row.add_suffix(&open_mixer_btn);
+    mixer_group.add(&open_mixer_row);
+    let ctx_om = Rc::clone(ctx);
+    let prefs_om = prefs.clone();
+    open_mixer_btn.connect_clicked(move |_| {
+        if let Ok(mut guard) = ctx_om.session.lock() {
+            guard.open_audio_mixer();
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(&ctx_om, snap);
+        }
+        prefs_om.close();
+    });
+    audio_page.add(&mixer_group);
+
     prefs.add(&audio_page);
+
+    let prefs_widgets = PreferencesWidgets {
+        window: prefs.clone(),
+        general_page: general_page.clone(),
+        audio_page: audio_page.clone(),
+        vad_meter,
+        vad_level_state,
+        meter_row,
+        preview_error_banner,
+        preview_error_label,
+        loopback_server_btn,
+        loopback_disabled_label,
+        loopback_paused_row,
+        loopback_level_bar,
+        loopback_level_label,
+        loopback_gain_scale,
+        loopback_gain_label,
+        loopback_deafen_label,
+        loopback_telemetry_box,
+        loopback_rtt_val,
+        loopback_jitter_val,
+        loopback_loss_val,
+        loopback_codec_val,
+    };
+    *ctx.prefs_widgets.borrow_mut() = Some(prefs_widgets);
+
+    if initial_tab == PreferencesTab::Audio {
+        prefs.set_visible_page(&audio_page);
+    }
+    if let Ok(mut guard) = ctx.session.lock() {
+        guard.open_preferences(initial_tab);
+        let snap = guard.snapshot();
+        drop(guard);
+        apply_snapshot(ctx, snap);
+    }
+
+    let ctx_tab = Rc::clone(ctx);
+    prefs.connect_visible_page_notify(move |win| {
+        let is_audio = win
+            .visible_page()
+            .is_some_and(|p| p.title() == "Audio & VAD");
+        let next_tab = if is_audio {
+            PreferencesTab::Audio
+        } else {
+            PreferencesTab::General
+        };
+        if let Ok(mut guard) = ctx_tab.session.lock() {
+            guard.set_preferences_tab(next_tab);
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(&ctx_tab, snap);
+        }
+    });
+
+    let ctx_close = Rc::clone(ctx);
+    prefs.connect_close_request(move |_| {
+        *ctx_close.prefs_widgets.borrow_mut() = None;
+        if let Ok(mut guard) = ctx_close.session.lock() {
+            guard.close_preferences();
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(&ctx_close, snap);
+        }
+        glib::Propagation::Proceed
+    });
+
     prefs.present();
+}
+
+fn sync_preferences_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    let Some(pw) = ctx.prefs_widgets.borrow().clone() else {
+        return;
+    };
+
+    let preview_active = snapshot.local_mic_preview_active;
+    let preview_level = if preview_active {
+        f64::from(snapshot.local_mic_preview_level.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    pw.vad_level_state.set(preview_level);
+    pw.vad_meter.queue_draw();
+    let meter_sub = if preview_active {
+        format!(
+            "Live local monitor · Zero network uplink ({}%)",
+            (preview_level * 100.0).round() as u32
+        )
+    } else {
+        "Idle (0% mic capture)".to_string()
+    };
+    pw.meter_row.set_subtitle(&meter_sub);
+
+    if let Some(err) = &snapshot.mic_preview_error {
+        pw.preview_error_label.set_text(err);
+        pw.preview_error_banner.set_visible(true);
+    } else {
+        pw.preview_error_banner.set_visible(false);
+    }
+
+    let lb_active = snapshot.loopback.mode.is_active();
+    let lb_server = snapshot.loopback.mode == LoopbackMode::Server;
+    pw.loopback_paused_row.set_visible(lb_active);
+    pw.loopback_telemetry_box.set_visible(lb_server);
+    pw.loopback_deafen_label.set_visible(snapshot.is_deafened);
+
+    let server_enabled = snapshot.loopback_disabled_reason.is_none();
+    pw.loopback_server_btn.set_sensitive(server_enabled);
+    pw.loopback_disabled_label.set_visible(!server_enabled);
+    if let Some(reason) = &snapshot.loopback_disabled_reason {
+        pw.loopback_disabled_label.set_text(reason);
+    }
+
+    *ctx.syncing_audio.borrow_mut() = true;
+    pw.loopback_gain_scale
+        .set_value(f64::from(snapshot.loopback.gain));
+    pw.loopback_gain_label.set_text(&format!(
+        "{}%",
+        (snapshot.loopback.gain * 100.0).round() as i32
+    ));
+    *ctx.syncing_audio.borrow_mut() = false;
+
+    let display_level = if !lb_active || snapshot.is_deafened {
+        0.0
+    } else {
+        snapshot.loopback.audio_level
+    };
+    pw.loopback_level_bar
+        .set_value(f64::from(display_level.clamp(0.0, 1.0)));
+    pw.loopback_level_label.set_text(&format!(
+        "{}%",
+        (display_level.clamp(0.0, 1.0) * 100.0).round() as i32
+    ));
+    if lb_server {
+        if let Some(tel) = &snapshot.loopback.telemetry {
+            pw.loopback_rtt_val.set_text(
+                &tel.rtt_ms
+                    .map(|v| format!("{v} ms"))
+                    .unwrap_or_else(|| "—".to_string()),
+            );
+            pw.loopback_jitter_val.set_text(
+                &tel.jitter_ms
+                    .map(|v| format!("{v:.1} ms"))
+                    .unwrap_or_else(|| "—".to_string()),
+            );
+            pw.loopback_loss_val.set_text(
+                &tel.packet_loss_pct
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "—".to_string()),
+            );
+            pw.loopback_codec_val
+                .set_text(tel.audio_codec.as_deref().unwrap_or("opus"));
+        }
+    }
 }
 
 fn populate_device_combo(
@@ -2541,13 +3034,6 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     *ctx.syncing_audio.borrow_mut() = true;
     ctx.widgets.mute_button.set_active(snapshot.is_muted);
     ctx.widgets.deafen_button.set_active(snapshot.is_deafened);
-    ctx.widgets
-        .loopback_gain_scale
-        .set_value(f64::from(snapshot.loopback.gain));
-    ctx.widgets.loopback_gain_label.set_text(&format!(
-        "{}%",
-        (snapshot.loopback.gain * 100.0).round() as i32
-    ));
     ctx.widgets.audio_pill.set_tooltip_text(Some(&format!(
         "PTT: {} ({})",
         snapshot.ptt_hotkey.display_label(),
@@ -2555,14 +3041,69 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     )));
     *ctx.syncing_audio.borrow_mut() = false;
 
+    // Sync standalone Audio Mixer toggle, header status, error banner, and track strips.
+    let mixer_open = snapshot.workspace_page == WorkspacePage::AudioMixer;
+    ctx.syncing_mixer.set(true);
+    ctx.widgets.mixer_toggle_button.set_active(mixer_open);
+    ctx.widgets
+        .mixer_back_button
+        .set_label(if snapshot.is_connected {
+            "< Channels"
+        } else {
+            "< Back"
+        });
+    if snapshot.local_mic_preview_active {
+        ctx.widgets
+            .mixer_status_dot
+            .remove_css_class("mumbo-status-dot-idle");
+        ctx.widgets
+            .mixer_status_dot
+            .add_css_class("mumbo-status-dot-active");
+        ctx.widgets
+            .mixer_status_label
+            .set_text("Local Monitor · Zero network uplink");
+    } else {
+        ctx.widgets
+            .mixer_status_dot
+            .remove_css_class("mumbo-status-dot-active");
+        ctx.widgets
+            .mixer_status_dot
+            .add_css_class("mumbo-status-dot-idle");
+        ctx.widgets
+            .mixer_status_label
+            .set_text("Idle · Zero network uplink");
+    }
+    if let Some(err) = &snapshot.mic_preview_error {
+        ctx.widgets.mixer_error_label.set_text(err);
+        ctx.widgets.mixer_error_banner.set_visible(true);
+    } else {
+        ctx.widgets.mixer_error_banner.set_visible(false);
+    }
+    for (track, tw) in snapshot
+        .mixer_tracks
+        .iter()
+        .zip(ctx.widgets.mixer_track_widgets.iter())
+    {
+        tw.gain_scale.set_value(track.gain);
+        tw.gain_label
+            .set_text(&format!("{}%", (track.gain * 100.0).round() as u32));
+        tw.mute_button.set_active(track.muted);
+        tw.bypass_button.set_active(track.bypassed);
+        let meter_val = if !snapshot.local_mic_preview_active || track.muted {
+            0.0
+        } else {
+            (f64::from(snapshot.local_mic_preview_level.clamp(0.0, 1.0)) * track.gain)
+                .clamp(0.0, 1.0)
+        };
+        tw.level_bar.set_value(meter_val);
+        tw.level_label
+            .set_text(&format!("{}%", (meter_val * 100.0).round() as u32));
+    }
+    ctx.syncing_mixer.set(false);
+
     let lb_active = snapshot.loopback.mode.is_active();
     let lb_server = snapshot.loopback.mode == LoopbackMode::Server;
     ctx.widgets.loopback_banner.set_visible(lb_active);
-    ctx.widgets.loopback_paused_row.set_visible(lb_active);
-    ctx.widgets.loopback_telemetry_box.set_visible(lb_server);
-    ctx.widgets
-        .loopback_deafen_label
-        .set_visible(snapshot.is_deafened);
     if lb_active {
         ctx.widgets.loopback_banner_title.set_text(if lb_server {
             "Server Audio Loopback Active"
@@ -2586,50 +3127,8 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             ctx.widgets.loopback_banner_rtt.set_text(&rtt_text);
         }
     }
-    let server_enabled = snapshot.loopback_disabled_reason.is_none();
-    ctx.widgets
-        .loopback_server_btn
-        .set_sensitive(server_enabled);
-    ctx.widgets
-        .loopback_disabled_label
-        .set_visible(!server_enabled);
-    if let Some(reason) = &snapshot.loopback_disabled_reason {
-        ctx.widgets.loopback_disabled_label.set_text(reason);
-    }
-    let display_level = if !lb_active || snapshot.is_deafened {
-        0.0
-    } else {
-        snapshot.loopback.audio_level
-    };
-    ctx.widgets
-        .loopback_level_bar
-        .set_value(f64::from(display_level.clamp(0.0, 1.0)));
-    ctx.widgets.loopback_level_label.set_text(&format!(
-        "{}%",
-        (display_level.clamp(0.0, 1.0) * 100.0).round() as i32
-    ));
-    if lb_server {
-        if let Some(tel) = &snapshot.loopback.telemetry {
-            ctx.widgets.loopback_rtt_val.set_text(
-                &tel.rtt_ms
-                    .map(|v| format!("{v} ms"))
-                    .unwrap_or_else(|| "—".to_string()),
-            );
-            ctx.widgets.loopback_jitter_val.set_text(
-                &tel.jitter_ms
-                    .map(|v| format!("{v:.1} ms"))
-                    .unwrap_or_else(|| "—".to_string()),
-            );
-            ctx.widgets.loopback_loss_val.set_text(
-                &tel.packet_loss_pct
-                    .map(|v| format!("{v:.1}%"))
-                    .unwrap_or_else(|| "—".to_string()),
-            );
-            ctx.widgets
-                .loopback_codec_val
-                .set_text(tel.audio_codec.as_deref().unwrap_or("opus"));
-        }
-    }
+
+    sync_preferences_widgets(ctx, &snapshot);
 
     ctx.widgets
         .deafen_button
@@ -2682,17 +3181,46 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
 
     if !snapshot.is_connected {
         ctx.widgets.sidebar_stack.set_visible_child_name("welcome");
-        ctx.widgets.content_stack.set_visible_child_name("welcome");
-        ctx.widgets.content_title.set_title("Mumbo");
-        ctx.widgets.content_title.set_subtitle("Welcome");
+        if mixer_open {
+            ctx.widgets.content_stack.set_visible_child_name("mixer");
+            ctx.widgets.content_title.set_title("Audio Plugin Mixer");
+            ctx.widgets
+                .content_title
+                .set_subtitle(if snapshot.local_mic_preview_active {
+                    "Local Monitor · Zero network uplink"
+                } else {
+                    "Idle · Zero network uplink"
+                });
+        } else {
+            ctx.widgets.content_stack.set_visible_child_name("welcome");
+            ctx.widgets.content_title.set_title("Mumbo");
+            ctx.widgets.content_title.set_subtitle("Welcome");
+        }
         rebuild_favourites(ctx, &snapshot);
         return;
     }
 
     ctx.widgets.sidebar_stack.set_visible_child_name("channels");
-    ctx.widgets.content_stack.set_visible_child_name("detail");
+    ctx.widgets
+        .content_stack
+        .set_visible_child_name(if mixer_open { "mixer" } else { "detail" });
 
     rebuild_channel_tree(ctx, &snapshot);
+
+    let in_voice = matches!(snapshot.voice_state, VoiceConnectionState::Connected { .. });
+    ctx.widgets.leave_button.set_sensitive(in_voice);
+
+    if mixer_open {
+        ctx.widgets.content_title.set_title("Audio Plugin Mixer");
+        ctx.widgets
+            .content_title
+            .set_subtitle(if snapshot.local_mic_preview_active {
+                "Local Monitor · Zero network uplink"
+            } else {
+                "Idle · Zero network uplink"
+            });
+        return;
+    }
 
     let selected = snapshot.selected_channel_id.as_deref().and_then(|id| {
         snapshot
@@ -2752,8 +3280,6 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.widgets.delete_button.set_sensitive(false);
     }
 
-    let in_voice = matches!(snapshot.voice_state, VoiceConnectionState::Connected { .. });
-    ctx.widgets.leave_button.set_sensitive(in_voice);
     ctx.widgets.voice_banner.set_visible(!in_voice);
     if !in_voice {
         ctx.widgets
@@ -2938,6 +3464,7 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         let ch_id = ch.id.clone();
         row_btn.connect_clicked(move |_| {
             if let Ok(mut state) = ctx_sel.session.lock() {
+                state.close_audio_mixer();
                 state.set_selected_channel_id(Some(ch_id.clone()));
                 let snap = state.snapshot();
                 drop(state);
@@ -2955,7 +3482,13 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
             } else {
                 None
             };
-            let is_speaking = local_p.is_some_and(|lp| lp.is_speaking);
+            let is_speaking = local_p.is_some_and(|lp| {
+                if lp.is_local {
+                    snapshot.local_speaking
+                } else {
+                    lp.is_speaking
+                }
+            });
             let is_muted = p.is_muted || p.server_muted || local_p.is_some_and(|lp| lp.is_muted);
             let is_deafened = p.server_deafened || local_p.is_some_and(|lp| lp.is_deafened);
             let row = build_participant_row(
@@ -2981,7 +3514,11 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                     snapshot,
                     &lp.identity,
                     &lp.display_name,
-                    lp.is_speaking,
+                    if lp.is_local {
+                        snapshot.local_speaking
+                    } else {
+                        lp.is_speaking
+                    },
                     lp.is_muted,
                     lp.is_deafened,
                     indent + 16,

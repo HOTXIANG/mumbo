@@ -539,6 +539,7 @@ export {
   buildLiveKitRoomOptions,
   isDuplicateIdentityReason,
   mapLiveKitConnectionQuality,
+  resolveLocalSpeakingState,
   validateE2EEConfig,
 } from "./livekit-transport.ts";
 export type {
@@ -558,6 +559,7 @@ export type {
   LiveKitTextStreamReaderLike,
   LiveKitTrackLike,
   LiveKitWebVoiceTransportOptions,
+  LocalSpeakingStateInput,
   RTCStatsReportLike,
   ValidatedE2EEMetadata,
   WebAudioContextLike,

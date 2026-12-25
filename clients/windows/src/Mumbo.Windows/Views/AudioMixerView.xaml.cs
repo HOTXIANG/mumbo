@@ -137,6 +137,8 @@ public sealed partial class AudioMixerView : UserControl
 
     public event EventHandler? ResetRequested;
 
+    public event EventHandler? BackRequested;
+
     public int BufferSizeFrames => _bufferSizeFrames;
 
     public string SelectedPreset => _selectedPreset;
@@ -300,6 +302,46 @@ public sealed partial class AudioMixerView : UserControl
         _selectedTrackKey = resolvedKey;
         RefreshSelectionBorders();
     }
+
+    /// <summary>Updates the standalone page back-button label based on server connection state.</summary>
+    public void SetBackNavigationLabel(bool isConnectedToServer)
+    {
+        BackButtonLabel.Text = isConnectedToServer ? "Channels" : "Back";
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
+            BackButton,
+            isConnectedToServer ? "Back to Channels" : "Back");
+    }
+
+    /// <summary>Updates the local monitor status dot and label in the standalone page header.</summary>
+    public void SetAudioMonitorStatus(bool isInVoiceCall, bool isLocalPreviewActive)
+    {
+        if (isInVoiceCall)
+        {
+            LocalMonitorStatusDot.Fill = CreateBrush(ColorAppleGreen);
+            LocalMonitorStatusText.Text = "Active Voice Call";
+        }
+        else if (isLocalPreviewActive)
+        {
+            LocalMonitorStatusDot.Fill = CreateBrush(ColorAppleGreen);
+            LocalMonitorStatusText.Text = "Local Monitor · Zero network uplink";
+        }
+        else
+        {
+            LocalMonitorStatusDot.Fill = CreateBrush(ColorMutedGray);
+            LocalMonitorStatusText.Text = "Idle";
+        }
+    }
+
+    /// <summary>Shows or hides a non-blocking microphone permission/device warning banner.</summary>
+    public void SetMicPermissionWarning(string? message)
+    {
+        bool hasWarning = !string.IsNullOrWhiteSpace(message);
+        MicPermissionWarningBanner.Visibility = hasWarning ? Visibility.Visible : Visibility.Collapsed;
+        MicPermissionWarningText.Text = hasWarning ? message : string.Empty;
+    }
+
+    private void BackButton_Click(object sender, RoutedEventArgs e) =>
+        BackRequested?.Invoke(this, EventArgs.Empty);
 
     /// <summary>
     /// Builds the canonical track key for a remote participant identity.

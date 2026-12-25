@@ -127,9 +127,9 @@ export function ChannelTreePane({
           <div class="channel-members">
             {members.map((member) => {
               const isSelf = member.identity === state.identity;
-              const isTalking =
-                speaking.has(member.identity) &&
-                (!isSelf || (!state.isMuted && !state.isDeafened));
+              const isTalking = isSelf
+                ? state.isLocalSpeaking
+                : speaking.has(member.identity);
               const localMix = state.participantAudio[member.identity];
               const gainPct = Math.round((localMix?.gain ?? 1) * 100);
               const showGain = !isSelf && gainPct !== 100;

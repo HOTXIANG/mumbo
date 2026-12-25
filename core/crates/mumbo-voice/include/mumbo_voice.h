@@ -241,6 +241,30 @@ int32_t mumbo_voice_stop_loopback(MumboVoiceHandle *handle);
 int32_t mumbo_voice_set_loopback_gain(MumboVoiceHandle *handle, float gain);
 
 /**
+ * Acquires a local-only microphone preview lease (zero room uplink).
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_start_local_mic_preview(MumboVoiceHandle *handle);
+
+/**
+ * Releases a local-only microphone preview lease.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_stop_local_mic_preview(MumboVoiceHandle *handle);
+
+/**
+ * Returns whether a local-only microphone preview lease is currently active.
+ * Returns false if handle is NULL.
+ */
+bool mumbo_voice_is_local_mic_preview_active(MumboVoiceHandle *handle);
+
+/**
+ * Returns the latest normalized local-only microphone preview level in [0.0, 1.0].
+ * Returns 0.0 if handle is NULL or preview is inactive.
+ */
+float mumbo_voice_local_mic_preview_level(MumboVoiceHandle *handle);
+
+/**
  * Frees a string returned by mumbo_voice_state_json, mumbo_voice_qos_json,
  * mumbo_voice_list_audio_devices_json, mumbo_voice_poll_channel_switch_json,
  * or mumbo_voice_handle_channel_switch_rpc.

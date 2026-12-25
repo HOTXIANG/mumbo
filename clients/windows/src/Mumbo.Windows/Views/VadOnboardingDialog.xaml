@@ -97,6 +97,27 @@
                            TextWrapping="Wrap" />
             </StackPanel>
 
+            <!-- Non-blocking mic permission / device warning banner (#377) -->
+            <Border x:Name="MicPermissionWarningBanner"
+                    Visibility="Collapsed"
+                    CornerRadius="12"
+                    Padding="12,10"
+                    Background="#24FF9500"
+                    BorderBrush="#47FF9500"
+                    BorderThickness="1">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <FontIcon Glyph="&#xE7BA;"
+                              FontSize="14"
+                              Foreground="#FFFF9500"
+                              VerticalAlignment="Top"
+                              Margin="0,2,0,0" />
+                    <TextBlock x:Name="MicPermissionWarningText"
+                               FontSize="11.5"
+                               TextWrapping="Wrap"
+                               Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                </StackPanel>
+            </Border>
+
             <!-- Live Input Level & Self-Contained 3-Zone VAD Bar -->
             <StackPanel Spacing="8">
                 <Grid ColumnSpacing="8">

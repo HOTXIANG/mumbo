@@ -25,7 +25,49 @@ export type ThemePreference = "system" | "light" | "dark";
 export type LatencyTone = "good" | "warn" | "bad" | "unknown";
 export type ToastTone = "info" | "success" | "error";
 export type CompactPane = "channels" | "chat";
+export type WorkspacePage = "channels" | "mixer";
+export type PreferencesTab = "general" | "audio";
+export type MixerTrackId = "in" | "mon" | "m1" | "m2";
 export type ChatDeliveryStatus = "sent" | "pending" | "failed";
+
+export interface AudioDeviceOption {
+  deviceId: string;
+  label: string;
+  kind: "audioinput" | "audiooutput";
+}
+
+export interface AudioPreferencesState {
+  inputDeviceId: string | null;
+  outputDeviceId: string | null;
+  inputGain: number;
+  vadLowerThreshold: number;
+  vadUpperThreshold: number;
+  vadSilenceHoldMs: number;
+  outputVolume: number;
+}
+
+export interface LocalMicPreviewState {
+  status: "idle" | "starting" | "active" | "denied" | "error" | "suspended";
+  active: boolean;
+  rms: number;
+  peak: number;
+  level: number;
+  gateOpen: boolean;
+  permissionError: string | null;
+  inputDevices: AudioDeviceOption[];
+  outputDevices: AudioDeviceOption[];
+}
+
+export interface MixerTrackState {
+  id: MixerTrackId;
+  badge: string;
+  name: string;
+  role: string;
+  sendRoute: string;
+  gain: number;
+  muted: boolean;
+  bypassed: boolean;
+}
 
 export interface ToastNotice {
   id: string;
@@ -93,25 +135,131 @@ export interface WebAppViewState {
   e2eeEnabled: boolean;
   connectionQuality: MediaConnectionQuality;
   activeSpeakerIds: string[];
+  isLocalSpeaking: boolean;
+  localGateOpen: boolean;
+  isLocalProcessorActive: boolean;
   qos: MediaQoSSnapshot | null;
   channelQuery: string;
   collapsedChannelIds: string[];
   messagesByChannel: Record<string, ChatMessageEntry[]>;
   participantAudio: Record<string, ParticipantAudioPreference>;
+  workspacePage: WorkspacePage;
+  preferencesOpen: boolean;
+  preferencesTab: PreferencesTab;
+  selectedMixerTrackId: MixerTrackId;
+  audioPrefs: AudioPreferencesState;
+  localMicPreview: LocalMicPreviewState;
+  mixerTracks: MixerTrackState[];
   loopback: LoopbackStateSnapshot;
   toasts: ToastNotice[];
 }
 
 export const SPLIT_DEACTIVATE_WIDTH_PX = 602;
 export const SPLIT_ACTIVATE_WIDTH_PX = 626;
+export const MIXER_SIDEBAR_BREAKPOINT_PX = 680;
 export const CHAT_AUTO_SCROLL_THRESHOLD_PX = 24;
 export const CHAT_OPTIMISTIC_TIMEOUT_MS = 15_000;
 export const VOLUME_SNAP_TARGET = 1.0;
 export const VOLUME_SNAP_TOLERANCE = 0.025;
 export const VOLUME_MIN = 0.0;
 export const VOLUME_MAX = 2.0;
+export const VAD_MIN_GAP = 0.02;
+export const VAD_HOLD_MIN_MS = 0;
+export const VAD_HOLD_MAX_MS = 300;
 export const TOAST_SYSTEM_DURATION_MS = 3_000;
 export const TOAST_CHAT_DURATION_MS = 6_000;
+
+export const DEFAULT_AUDIO_PREFERENCES: Readonly<AudioPreferencesState> = Object.freeze({
+  inputDeviceId: null,
+  outputDeviceId: null,
+  inputGain: 1.0,
+  vadLowerThreshold: 0.08,
+  vadUpperThreshold: 0.25,
+  vadSilenceHoldMs: 120,
+  outputVolume: 1.0,
+});
+
+export const INITIAL_LOCAL_MIC_PREVIEW_STATE: Readonly<LocalMicPreviewState> = Object.freeze({
+  status: "idle",
+  active: false,
+  rms: 0,
+  peak: 0,
+  level: 0,
+  gateOpen: false,
+  permissionError: null,
+  inputDevices: [],
+  outputDevices: [],
+});
+
+export const DEFAULT_MIXER_TRACKS: readonly MixerTrackState[] = Object.freeze([
+  {
+    id: "in",
+    badge: "IN",
+    name: "Input",
+    role: "Local microphone capture",
+    sendRoute: "IN → MON · M1 · M2",
+    gain: 1.0,
+    muted: false,
+    bypassed: false,
+  },
+  {
+    id: "mon",
+    badge: "MON",
+    name: "Monitor",
+    role: "Local headphone monitor bus",
+    sendRoute: "MON → Local Output",
+    gain: 1.0,
+    muted: false,
+    bypassed: false,
+  },
+  {
+    id: "m1",
+    badge: "M1",
+    name: "Main Mix",
+    role: "Primary voice processing bus",
+    sendRoute: "M1 → Main Bus",
+    gain: 1.0,
+    muted: false,
+    bypassed: false,
+  },
+  {
+    id: "m2",
+    badge: "M2",
+    name: "Aux Mix",
+    role: "Secondary auxiliary bus",
+    sendRoute: "M2 → Aux Bus",
+    gain: 1.0,
+    muted: false,
+    bypassed: false,
+  },
+]);
+
+export function clampVadThresholds(
+  rawLower: number,
+  rawUpper: number,
+): { lower: number; upper: number } {
+  const lowerBase = Number.isFinite(rawLower) ? rawLower : DEFAULT_AUDIO_PREFERENCES.vadLowerThreshold;
+  const upperBase = Number.isFinite(rawUpper) ? rawUpper : DEFAULT_AUDIO_PREFERENCES.vadUpperThreshold;
+  const lower = Math.max(0, Math.min(1 - VAD_MIN_GAP, Math.round(lowerBase * 100) / 100));
+  const minUpper = Math.round((lower + VAD_MIN_GAP) * 100) / 100;
+  const upper = Math.max(minUpper, Math.min(1, Math.round(upperBase * 100) / 100));
+  return { lower, upper };
+}
+
+export function clampSilenceHoldMs(rawMs: number): number {
+  if (!Number.isFinite(rawMs)) return DEFAULT_AUDIO_PREFERENCES.vadSilenceHoldMs;
+  const clamped = Math.max(VAD_HOLD_MIN_MS, Math.min(VAD_HOLD_MAX_MS, rawMs));
+  return Math.round(clamped / 10) * 10;
+}
+
+export function computeMixerTrackDisplayLevel(
+  track: Pick<MixerTrackState, "gain" | "muted" | "bypassed">,
+  inputLevel: number,
+): number {
+  if (track.muted || !Number.isFinite(inputLevel) || inputLevel <= 0) return 0;
+  const effectiveGain = track.bypassed ? 1 : snapVolumeGain(track.gain);
+  return Math.max(0, Math.min(1, Math.round(inputLevel * effectiveGain * 1000) / 1000));
+}
 
 export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   theme: "system",
@@ -140,11 +288,21 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   e2eeEnabled: false,
   connectionQuality: "unknown",
   activeSpeakerIds: [],
+  isLocalSpeaking: false,
+  localGateOpen: false,
+  isLocalProcessorActive: true,
   qos: null,
   channelQuery: "",
   collapsedChannelIds: [],
   messagesByChannel: {},
   participantAudio: {},
+  workspacePage: "channels",
+  preferencesOpen: false,
+  preferencesTab: "general",
+  selectedMixerTrackId: "in",
+  audioPrefs: { ...DEFAULT_AUDIO_PREFERENCES },
+  localMicPreview: { ...INITIAL_LOCAL_MIC_PREVIEW_STATE, inputDevices: [], outputDevices: [] },
+  mixerTracks: DEFAULT_MIXER_TRACKS.map((t) => ({ ...t })),
   loopback: { ...INITIAL_LOOPBACK_STATE },
   toasts: [],
 };

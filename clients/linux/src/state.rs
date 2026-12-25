@@ -25,8 +25,80 @@ use crate::hotkey::{
     PttReleaseReason, PttSource,
 };
 use crate::voice::{
-    LoopbackState, ParticipantState, ServerLoopbackParams, TransmitMode, VoiceError, VoiceTransport,
+    resolve_local_speaking, LocalSpeakingInputs, LoopbackState, ParticipantState,
+    ServerLoopbackParams, TransmitMode, VoiceError, VoiceTransport,
 };
+
+/// Top-level workspace page matching Apple's `MumboWorkspacePage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspacePage {
+    #[default]
+    Channels,
+    AudioMixer,
+}
+
+/// Unified Preferences window tabs matching Apple's `MumboPreferencesTab`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreferencesTab {
+    #[default]
+    General,
+    Audio,
+}
+
+/// Track strip descriptor for the standalone Audio Mixer workspace page
+/// matching `docs/ui-reference/audio-mixer-local-mic/README.md`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MixerTrackState {
+    pub id: &'static str,
+    pub badge: &'static str,
+    pub label: &'static str,
+    pub route: &'static str,
+    pub gain: f64,
+    pub muted: bool,
+    pub bypassed: bool,
+}
+
+/// Returns the default 4-track standalone mixer layout (`IN` / `MON` / `M1` / `M2`).
+pub fn default_mixer_tracks() -> Vec<MixerTrackState> {
+    vec![
+        MixerTrackState {
+            id: "in",
+            badge: "IN",
+            label: "Input Mic",
+            route: "Mic → Gate",
+            gain: 1.0,
+            muted: false,
+            bypassed: false,
+        },
+        MixerTrackState {
+            id: "mon",
+            badge: "MON",
+            label: "Local Monitor",
+            route: "Zero Uplink",
+            gain: 1.0,
+            muted: false,
+            bypassed: false,
+        },
+        MixerTrackState {
+            id: "m1",
+            badge: "M1",
+            label: "Master Bus 1",
+            route: "Post-FX",
+            gain: 1.0,
+            muted: false,
+            bypassed: false,
+        },
+        MixerTrackState {
+            id: "m2",
+            badge: "M2",
+            label: "Master Bus 2",
+            route: "Aux Send",
+            gain: 1.0,
+            muted: false,
+            bypassed: false,
+        },
+    ]
+}
 
 /// Maximum number of recent server connections retained in the welcome view.
 pub const MAX_RECENT_BOOKMARKS: usize = 10;
@@ -348,6 +420,30 @@ impl TrayVoiceStatus {
     }
 }
 
+/// Strictly resolves local participant speaking state from post-VAD /
+/// post-PTT uplink flags via [`mumbo_voice::resolve_local_speaking`].
+/// Never triggers from pre-VAD raw mic preview level or lagged server events.
+pub fn is_local_speaking(snapshot: &SessionSnapshot) -> bool {
+    let connected = snapshot.is_connected
+        && matches!(snapshot.voice_state, VoiceConnectionState::Connected { .. });
+    let transport_local_speaking = snapshot
+        .local_participants
+        .iter()
+        .find(|p| p.is_local)
+        .is_some_and(|p| p.is_speaking);
+    resolve_local_speaking(LocalSpeakingInputs {
+        connected,
+        is_muted: snapshot.is_muted,
+        is_deafened: snapshot.is_deafened,
+        transmitting: snapshot.is_transmitting,
+        loopback_active: snapshot.loopback.mode.is_active() || snapshot.loopback.uplink_paused,
+        transmit_mode: snapshot.transmit_mode.to_voice_mode(),
+        ptt_active: snapshot.ptt_active,
+        processor_active: snapshot.local_processor_active,
+        gate_open: snapshot.local_gate_open && transport_local_speaking,
+    })
+}
+
 /// Computes the 5-state tray icon status from the current session snapshot.
 pub fn derive_tray_status(snapshot: &SessionSnapshot) -> TrayVoiceStatus {
     if !snapshot.is_connected {
@@ -359,12 +455,7 @@ pub fn derive_tray_status(snapshot: &SessionSnapshot) -> TrayVoiceStatus {
     if snapshot.is_muted {
         return TrayVoiceStatus::Muted;
     }
-    if snapshot.is_transmitting
-        || snapshot
-            .local_participants
-            .iter()
-            .any(|p| p.is_local && p.is_speaking)
-    {
+    if is_local_speaking(snapshot) {
         return TrayVoiceStatus::Speaking;
     }
     TrayVoiceStatus::Idle
@@ -548,6 +639,17 @@ pub struct SessionSnapshot {
     pub loopback: LoopbackState,
     pub loopback_disabled_reason: Option<String>,
     pub loopback_error: Option<String>,
+    pub workspace_page: WorkspacePage,
+    pub preferences_tab: Option<PreferencesTab>,
+    pub local_mic_preview_active: bool,
+    pub local_mic_preview_level: f32,
+    pub mic_preview_error: Option<String>,
+    pub ptt_active: bool,
+    pub local_processor_active: bool,
+    pub local_gate_open: bool,
+    pub local_speaking: bool,
+    pub mixer_tracks: Vec<MixerTrackState>,
+    pub selected_mixer_track: usize,
     pub audio_settings: AudioSettings,
     pub user_audio_settings: HashMap<String, UserAudioSetting>,
     pub messages: Vec<ChannelMessage>,
@@ -624,6 +726,14 @@ pub struct MumboSessionState {
     active_loopback_session_id: Option<String>,
     loopback_error: Option<String>,
     loopback_generation: u64,
+    workspace_page: WorkspacePage,
+    preferences_tab: Option<PreferencesTab>,
+    mic_preview_error: Option<String>,
+    ptt_button_held: bool,
+    local_processor_active: bool,
+    local_gate_open_override: Option<bool>,
+    mixer_tracks: Vec<MixerTrackState>,
+    selected_mixer_track: usize,
 }
 
 impl MumboSessionState {
@@ -667,6 +777,14 @@ impl MumboSessionState {
             active_loopback_session_id: None,
             loopback_error: None,
             loopback_generation: 0,
+            workspace_page: WorkspacePage::Channels,
+            preferences_tab: None,
+            mic_preview_error: None,
+            ptt_button_held: false,
+            local_processor_active: true,
+            local_gate_open_override: None,
+            mixer_tracks: default_mixer_tracks(),
+            selected_mixer_track: 0,
         }
     }
 
@@ -793,7 +911,187 @@ impl MumboSessionState {
         self.transmit_mode = mode;
         if !mode.is_push_to_talk() {
             let _ = self.force_release_ptt(PttReleaseReason::ModeChanged);
+        } else {
+            self.ptt_button_held = false;
         }
+        self.sync_local_speaking_context();
+    }
+
+    pub fn workspace_page(&self) -> WorkspacePage {
+        self.workspace_page
+    }
+
+    pub fn preferences_tab(&self) -> Option<PreferencesTab> {
+        self.preferences_tab
+    }
+
+    pub fn is_local_mic_preview_active(&self) -> bool {
+        self.voice.is_local_mic_preview_active()
+    }
+
+    pub fn local_mic_preview_level(&self) -> f32 {
+        self.voice.local_mic_preview_level()
+    }
+
+    pub fn mic_preview_error(&self) -> Option<&str> {
+        self.mic_preview_error.as_deref()
+    }
+
+    /// Acquires a zero-uplink local microphone preview lease.
+    pub fn acquire_local_mic_preview(&mut self) -> bool {
+        match self.voice.start_local_mic_preview() {
+            Ok(started) => {
+                self.mic_preview_error = None;
+                started
+            }
+            Err(err) => {
+                self.mic_preview_error = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    /// Releases a zero-uplink local microphone preview lease.
+    pub fn release_local_mic_preview(&mut self) -> bool {
+        match self.voice.stop_local_mic_preview() {
+            Ok(stopped) => {
+                if !self.voice.is_local_mic_preview_active() {
+                    self.mic_preview_error = None;
+                }
+                stopped
+            }
+            Err(err) => {
+                self.mic_preview_error = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    /// Forces all active local mic preview leases closed (e.g. teardown or voice connect).
+    pub fn force_stop_local_mic_preview(&mut self) -> bool {
+        let stopped = self.voice.force_stop_local_mic_preview();
+        self.mic_preview_error = None;
+        stopped
+    }
+
+    /// Opens the unified Preferences window on `tab`, acquiring the local mic
+    /// preview lease if and only if entering [`PreferencesTab::Audio`].
+    pub fn open_preferences(&mut self, tab: PreferencesTab) {
+        let prev = self.preferences_tab;
+        self.preferences_tab = Some(tab);
+        if prev != Some(PreferencesTab::Audio) && tab == PreferencesTab::Audio {
+            self.acquire_local_mic_preview();
+        } else if prev == Some(PreferencesTab::Audio) && tab != PreferencesTab::Audio {
+            self.release_local_mic_preview();
+        }
+    }
+
+    /// Updates the active Preferences tab, acquiring or releasing the local mic
+    /// preview lease strictly on transitions into/out of [`PreferencesTab::Audio`].
+    pub fn set_preferences_tab(&mut self, tab: PreferencesTab) {
+        self.open_preferences(tab);
+    }
+
+    /// Closes the unified Preferences window and releases its mic preview lease if held.
+    pub fn close_preferences(&mut self) {
+        if self.preferences_tab.take() == Some(PreferencesTab::Audio) {
+            self.release_local_mic_preview();
+        }
+    }
+
+    /// Opens the standalone Audio Mixer workspace page and acquires a local mic preview lease.
+    pub fn open_audio_mixer(&mut self) {
+        if self.workspace_page != WorkspacePage::AudioMixer {
+            self.workspace_page = WorkspacePage::AudioMixer;
+            self.acquire_local_mic_preview();
+        }
+    }
+
+    /// Leaves the standalone Audio Mixer workspace page and releases its local mic preview lease.
+    pub fn close_audio_mixer(&mut self) {
+        if self.workspace_page == WorkspacePage::AudioMixer {
+            self.workspace_page = WorkspacePage::Channels;
+            self.release_local_mic_preview();
+        }
+    }
+
+    /// Toggles between [`WorkspacePage::Channels`] and [`WorkspacePage::AudioMixer`].
+    pub fn toggle_audio_mixer(&mut self) {
+        if self.workspace_page == WorkspacePage::AudioMixer {
+            self.close_audio_mixer();
+        } else {
+            self.open_audio_mixer();
+        }
+    }
+
+    /// Updates the active workspace page with balanced local mic preview lease transitions.
+    pub fn set_workspace_page(&mut self, page: WorkspacePage) {
+        match page {
+            WorkspacePage::Channels => self.close_audio_mixer(),
+            WorkspacePage::AudioMixer => self.open_audio_mixer(),
+        }
+    }
+
+    pub fn mixer_tracks(&self) -> &[MixerTrackState] {
+        &self.mixer_tracks
+    }
+
+    pub fn selected_mixer_track(&self) -> usize {
+        self.selected_mixer_track
+    }
+
+    pub fn select_mixer_track(&mut self, index: usize) {
+        if index < self.mixer_tracks.len() {
+            self.selected_mixer_track = index;
+        }
+    }
+
+    pub fn set_mixer_track_gain(&mut self, index: usize, gain: f64) -> f64 {
+        let clamped = if gain.is_finite() {
+            gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        if let Some(track) = self.mixer_tracks.get_mut(index) {
+            track.gain = clamped;
+        }
+        clamped
+    }
+
+    pub fn set_mixer_track_muted(&mut self, index: usize, muted: bool) {
+        if let Some(track) = self.mixer_tracks.get_mut(index) {
+            track.muted = muted;
+        }
+    }
+
+    pub fn set_mixer_track_bypassed(&mut self, index: usize, bypassed: bool) {
+        if let Some(track) = self.mixer_tracks.get_mut(index) {
+            track.bypassed = bypassed;
+        }
+    }
+
+    /// Overrides post-VAD gate state for deterministic local speaking resolution.
+    pub fn set_local_gate_state(&mut self, processor_active: bool, gate_open: bool) {
+        self.local_processor_active = processor_active;
+        self.local_gate_open_override = Some(gate_open);
+        self.sync_local_speaking_context();
+    }
+
+    /// Returns whether PTT is actively held via hotkey or on-screen hold button.
+    pub fn is_ptt_active(&self) -> bool {
+        self.ptt_controller.is_active() || self.ptt_button_held
+    }
+
+    fn sync_local_speaking_context(&mut self) {
+        let gate_open = self
+            .local_gate_open_override
+            .unwrap_or(self.voice.is_transmitting());
+        self.voice.set_local_speaking_context(
+            self.transmit_mode,
+            self.is_ptt_active(),
+            self.local_processor_active,
+            gate_open,
+        );
     }
 
     pub fn ptt_backend(&self) -> PttBackend {
@@ -837,12 +1135,14 @@ impl MumboSessionState {
                 == PttAction::StartTransmitting
             {
                 self.voice.set_transmitting(true)?;
+                self.sync_local_speaking_context();
             }
         } else if matches!(
             self.ptt_controller.on_key_up(source),
             PttAction::StopTransmitting(_)
         ) {
             self.voice.set_transmitting(false)?;
+            self.sync_local_speaking_context();
         }
         Ok(())
     }
@@ -855,6 +1155,7 @@ impl MumboSessionState {
             PttAction::StopTransmitting(_)
         ) {
             self.voice.set_transmitting(false)?;
+            self.sync_local_speaking_context();
         }
         Ok(())
     }
@@ -866,6 +1167,7 @@ impl MumboSessionState {
             PttAction::StopTransmitting(_)
         ) {
             self.voice.set_transmitting(false)?;
+            self.sync_local_speaking_context();
             return Ok(true);
         }
         Ok(false)
@@ -873,6 +1175,7 @@ impl MumboSessionState {
 
     /// Forces PTT release immediately (disconnect, leave, mode change, mute, or teardown).
     pub fn force_release_ptt(&mut self, reason: PttReleaseReason) -> Result<(), SessionError> {
+        self.ptt_button_held = false;
         let released = matches!(
             self.ptt_controller.force_release(reason),
             PttAction::StopTransmitting(_)
@@ -880,6 +1183,7 @@ impl MumboSessionState {
         if released || self.voice.is_transmitting() {
             self.voice.set_transmitting(false)?;
         }
+        self.sync_local_speaking_context();
         Ok(())
     }
 
@@ -1099,8 +1403,10 @@ impl MumboSessionState {
         self.stop_loopback()?;
         self.loopback_error = None;
         if enabled {
+            let _ = self.force_release_ptt(PttReleaseReason::MutedOrDeafened);
             self.voice.set_loopback_local(true)?;
         }
+        self.sync_local_speaking_context();
         Ok(())
     }
 
@@ -1163,8 +1469,10 @@ impl MumboSessionState {
             self.loopback_error = Some(err.to_string());
             return Err(SessionError::Voice(err));
         }
+        let _ = self.force_release_ptt(PttReleaseReason::MutedOrDeafened);
         self.active_loopback_session_id = Some(session_id);
         self.loopback_error = None;
+        self.sync_local_speaking_context();
         Ok(true)
     }
 
@@ -1366,8 +1674,10 @@ impl MumboSessionState {
         token: &mumbo_core::JoinTokenResponse,
     ) -> Result<(), SessionError> {
         self.stop_loopback()?;
+        self.force_stop_local_mic_preview();
         let room_name = token.room_name.clone();
         self.voice.connect(token)?;
+        self.sync_local_speaking_context();
         self.selected_channel_id = Some(channel_id.to_string());
         self.push_toast(
             "Joined channel",
@@ -1479,7 +1789,9 @@ impl MumboSessionState {
             },
         )?;
         let room_name = token.room_name.clone();
+        self.force_stop_local_mic_preview();
         self.voice.connect(&token)?;
+        self.sync_local_speaking_context();
         self.selected_channel_id = Some(channel_id.to_string());
         self.append_system_message(channel_id, format!("Joined voice ({room_name})"));
         self.push_toast(
@@ -1523,7 +1835,9 @@ impl MumboSessionState {
             let _ = self.force_release_ptt(PttReleaseReason::KeyUp);
             return Ok(());
         }
+        self.ptt_button_held = true;
         self.voice.set_transmitting(true)?;
+        self.sync_local_speaking_context();
         Ok(())
     }
 
@@ -1534,6 +1848,45 @@ impl MumboSessionState {
             .as_deref()
             .map(|id| self.messages_for_channel(id).to_vec())
             .unwrap_or_default();
+        let loopback = self.voice.loopback_state();
+        let ptt_active = self.is_ptt_active();
+        let voice_connected = self.is_connected
+            && matches!(
+                self.voice.connection_state(),
+                VoiceConnectionState::Connected { .. }
+            );
+        let transport_local_speaking = self
+            .voice
+            .participants()
+            .iter()
+            .find(|p| p.is_local)
+            .is_some_and(|p| p.is_speaking);
+        let local_gate_open = self
+            .local_gate_open_override
+            .unwrap_or(transport_local_speaking);
+        let local_speaking = resolve_local_speaking(LocalSpeakingInputs {
+            connected: voice_connected,
+            is_muted: self.voice.is_muted(),
+            is_deafened: self.voice.is_deafened(),
+            transmitting: self.voice.is_transmitting(),
+            loopback_active: loopback.mode.is_active() || loopback.uplink_paused,
+            transmit_mode: self.transmit_mode.to_voice_mode(),
+            ptt_active,
+            processor_active: self.local_processor_active,
+            gate_open: local_gate_open && transport_local_speaking,
+        });
+        let local_participants = self
+            .voice
+            .participants()
+            .iter()
+            .cloned()
+            .map(|mut p| {
+                if p.is_local {
+                    p.is_speaking = local_speaking;
+                }
+                p
+            })
+            .collect();
         SessionSnapshot {
             is_connected: self.is_connected,
             server_info: self.server_info.clone(),
@@ -1552,16 +1905,27 @@ impl MumboSessionState {
             is_deafened: self.voice.is_deafened(),
             is_transmitting: self.voice.is_transmitting(),
             transmit_mode: self.transmit_mode,
-            loopback: self.voice.loopback_state(),
+            loopback,
             loopback_disabled_reason: self.loopback_server_disabled_reason(),
             loopback_error: self.loopback_error.clone(),
+            workspace_page: self.workspace_page,
+            preferences_tab: self.preferences_tab,
+            local_mic_preview_active: self.voice.is_local_mic_preview_active(),
+            local_mic_preview_level: self.voice.local_mic_preview_level(),
+            mic_preview_error: self.mic_preview_error.clone(),
+            ptt_active,
+            local_processor_active: self.local_processor_active,
+            local_gate_open,
+            local_speaking,
+            mixer_tracks: self.mixer_tracks.clone(),
+            selected_mixer_track: self.selected_mixer_track,
             audio_settings: self.audio_settings.clone(),
             user_audio_settings: self.user_audio_settings.clone(),
             messages,
             ptt_backend: self.ptt_controller.backend(),
             ptt_hotkey: self.ptt_controller.binding().clone(),
             presence: self.presence.clone(),
-            local_participants: self.voice.participants().to_vec(),
+            local_participants,
         }
     }
 
@@ -2238,8 +2602,31 @@ mod tests {
         snap.is_connected = true;
         assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Idle);
 
+        // Strict post-VAD invariant: is_transmitting alone without connected voice
+        // and open post-VAD gate MUST NOT show Speaking.
         snap.is_transmitting = true;
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Idle);
+
+        snap.voice_state = VoiceConnectionState::Connected {
+            room_name: "mumbo-root".to_string(),
+        };
+        snap.local_participants = vec![ParticipantState {
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            is_speaking: true,
+            is_muted: false,
+            is_deafened: false,
+            is_local: true,
+        }];
+        snap.local_processor_active = true;
+        snap.local_gate_open = true;
         assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Speaking);
+
+        // Loopback active strictly suppresses Speaking.
+        snap.loopback.mode = crate::voice::LoopbackMode::Local;
+        snap.loopback.uplink_paused = true;
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Idle);
+        snap.loopback = crate::voice::LoopbackState::default();
 
         snap.is_muted = true;
         assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Muted);
@@ -2356,5 +2743,169 @@ mod tests {
         assert!(session.is_transmitting());
         session.disconnect().expect("disconnect");
         assert!(!session.is_transmitting());
+    }
+
+    #[test]
+    fn post_vad_local_speaking_blocks_pre_vad_and_loopback() {
+        let http = QueueTransport::new(vec![
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Mumbo VAD","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-24T00:00:00Z"}]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+            json_resp(
+                200,
+                r#"{"url":"ws://127.0.0.1:7880","token":"jwt-vad","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}"#,
+            ),
+        ]);
+
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+        // Cold start: disconnected, not speaking.
+        let snap = session.snapshot();
+        assert!(!snap.local_speaking);
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Disconnected);
+
+        session
+            .connect(ServerBookmark::default_local())
+            .expect("connect");
+        session.join_channel("root").expect("join");
+
+        // Gate closed -> never speaking even if transmitting.
+        session.set_local_gate_state(true, false);
+        session.set_push_to_talk_active(true).expect("tx");
+        let snap = session.snapshot();
+        assert!(!snap.local_speaking);
+        assert!(!snap.local_participants[0].is_speaking);
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Idle);
+
+        // Processor inactive -> never speaking even if gate open.
+        session.set_local_gate_state(false, true);
+        let snap = session.snapshot();
+        assert!(!snap.local_speaking);
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Idle);
+
+        // Processor active + open post-VAD gate -> speaking!
+        session.set_local_gate_state(true, true);
+        let snap = session.snapshot();
+        assert!(snap.local_speaking);
+        assert!(snap.local_participants[0].is_speaking);
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Speaking);
+
+        // Loopback active strictly suppresses speaking.
+        session.set_loopback_local(true).expect("loopback");
+        let snap = session.snapshot();
+        assert!(!snap.local_speaking);
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Idle);
+        session.stop_loopback().expect("stop loopback");
+
+        // PTT mode requires active hold even when gate is open.
+        session.set_transmit_mode(TransmitMode::PushToTalk);
+        session.set_local_gate_state(true, true);
+        let snap = session.snapshot();
+        assert!(!snap.ptt_active);
+        assert!(!snap.local_speaking);
+
+        session.set_push_to_talk_active(true).expect("hold ptt");
+        let snap = session.snapshot();
+        assert!(snap.ptt_active);
+        assert!(snap.local_speaking);
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Speaking);
+    }
+
+    #[test]
+    fn preferences_and_mixer_navigation_manage_mic_preview_leases() {
+        let http = QueueTransport::new(vec![
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Mumbo Nav","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-24T00:00:00Z"}]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+            json_resp(
+                200,
+                r#"{"url":"ws://127.0.0.1:7880","token":"jwt-nav","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}"#,
+            ),
+        ]);
+
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+
+        // Cold start invariants.
+        assert_eq!(session.workspace_page(), WorkspacePage::Channels);
+        assert_eq!(session.preferences_tab(), None);
+        assert!(!session.is_local_mic_preview_active());
+        assert_eq!(session.local_mic_preview_level(), 0.0);
+
+        // Opening Preferences on General keeps mic strictly idle.
+        session.open_preferences(PreferencesTab::General);
+        assert_eq!(session.preferences_tab(), Some(PreferencesTab::General));
+        assert!(!session.is_local_mic_preview_active());
+
+        // Switching to Audio acquires the preview lease (count = 1).
+        session.set_preferences_tab(PreferencesTab::Audio);
+        assert_eq!(session.preferences_tab(), Some(PreferencesTab::Audio));
+        assert!(session.is_local_mic_preview_active());
+
+        // Idempotent re-selection of Audio must not leak extra leases.
+        session.set_preferences_tab(PreferencesTab::Audio);
+        assert!(session.is_local_mic_preview_active());
+
+        // Opening standalone Audio Mixer while Audio tab is open adds lease (count = 2).
+        session.open_audio_mixer();
+        assert_eq!(session.workspace_page(), WorkspacePage::AudioMixer);
+        assert!(session.is_local_mic_preview_active());
+
+        // Closing Preferences releases one lease; Mixer keeps preview active (count = 1).
+        session.close_preferences();
+        assert_eq!(session.preferences_tab(), None);
+        assert!(session.is_local_mic_preview_active());
+
+        // Closing Audio Mixer releases the final lease (count = 0).
+        session.close_audio_mixer();
+        assert_eq!(session.workspace_page(), WorkspacePage::Channels);
+        assert!(!session.is_local_mic_preview_active());
+        assert_eq!(session.local_mic_preview_level(), 0.0);
+
+        // Joining voice force-stops any active preview lease before connect.
+        session
+            .connect(ServerBookmark::default_local())
+            .expect("connect");
+        session.open_audio_mixer();
+        assert!(session.is_local_mic_preview_active());
+        session.join_channel("root").expect("join");
+        assert!(!session.is_local_mic_preview_active());
+        assert_eq!(session.local_mic_preview_level(), 0.0);
+    }
+
+    #[test]
+    fn mixer_track_controls_clamp_gain_and_toggle_mute_bypass() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let badges: Vec<&str> = session.mixer_tracks().iter().map(|t| t.badge).collect();
+        assert_eq!(badges, vec!["IN", "MON", "M1", "M2"]);
+
+        assert_eq!(session.set_mixer_track_gain(0, 2.5), 2.0);
+        assert_eq!(session.set_mixer_track_gain(0, -1.0), 0.0);
+        assert_eq!(session.set_mixer_track_gain(0, f64::NAN), 1.0);
+        assert_eq!(session.set_mixer_track_gain(1, 1.35), 1.35);
+
+        session.set_mixer_track_muted(1, true);
+        session.set_mixer_track_bypassed(2, true);
+        assert!(session.mixer_tracks()[1].muted);
+        assert!(session.mixer_tracks()[2].bypassed);
+
+        session.select_mixer_track(3);
+        assert_eq!(session.selected_mixer_track(), 3);
+        session.select_mixer_track(99);
+        assert_eq!(session.selected_mixer_track(), 3);
     }
 }

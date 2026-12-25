@@ -154,6 +154,10 @@ public sealed class MumboCoreTests
 
         await session.SetPushToTalkActiveAsync(true);
         Assert.True(session.IsTransmitting);
+        // Strict post-VAD/post-PTT invariant (#377): transmitting alone does not light IsSpeaking
+        // until the post-VAD gate is actually open.
+        Assert.False(session.Participants[0].IsSpeaking);
+        transport.SetLocalGateState(TransmitMode.PushToTalk, isPttActive: true, isPostVadGateOpen: true);
         Assert.True(session.Participants[0].IsSpeaking);
 
         await session.ToggleMuteAsync();
@@ -367,7 +371,7 @@ public sealed class MumboCoreTests
 
         await transport.SetTransmittingAsync(true);
         Assert.True(transport.IsTransmitting);
-        Assert.True(transport.Participants[0].IsSpeaking);
+        Assert.False(transport.Participants[0].IsSpeaking);
 
         await transport.SetMutedAsync(true);
         Assert.True(transport.IsMuted);
@@ -608,7 +612,8 @@ public sealed class MumboCoreTests
         ParticipantState alice = snapshot.Participants.Single(p => p.Identity == "alice");
         Assert.Equal("Alice", alice.DisplayName);
         Assert.True(alice.IsLocal);
-        Assert.True(alice.IsSpeaking);
+        // Strict post-VAD invariant (#377): JSON has is_speaking=false even though transmitting=true.
+        Assert.False(alice.IsSpeaking);
         Assert.False(alice.IsMuted);
         Assert.False(alice.IsDeafened);
 
@@ -934,6 +939,8 @@ public sealed class MumboCoreTests
         await session.JoinChannelAsync("general");
         await session.SetPushToTalkActiveAsync(true);
         Assert.Single(session.GetParticipantsForChannel("general"));
+        Assert.False(session.GetParticipantsForChannel("general")[0].IsSpeaking);
+        transport.SetLocalGateState(TransmitMode.PushToTalk, isPttActive: true, isPostVadGateOpen: true);
         Assert.True(session.GetParticipantsForChannel("general")[0].IsSpeaking);
         Assert.Equal(["charlie"], session.GetParticipantsForChannel("music").Select(p => p.Identity).ToArray());
 
@@ -1009,7 +1016,9 @@ public sealed class MumboCoreTests
         await session.JoinChannelAsync("general");
         Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
         Assert.True(session.IsTransmitting);
-        Assert.True(session.Participants[0].IsSpeaking);
+        Assert.False(session.Participants[0].IsSpeaking);
+        transport.SetPostVadGateOpen(true);
+        Assert.True(session.IsLocalSpeaking);
         Assert.Equal("Joined channel", session.LatestToast?.Title);
         Assert.Equal(ToastSeverity.Success, session.LatestToast?.Severity);
 
@@ -1076,7 +1085,9 @@ public sealed class MumboCoreTests
 
         await session.SetPushToTalkActiveAsync(true);
         Assert.True(session.IsTransmitting);
-        Assert.True(session.Participants[0].IsSpeaking);
+        Assert.False(session.Participants[0].IsSpeaking);
+        transport.SetPostVadGateOpen(true);
+        Assert.True(session.IsLocalSpeaking);
 
         await session.SetPushToTalkActiveAsync(false);
         Assert.False(session.IsTransmitting);
@@ -1300,6 +1311,8 @@ public sealed class MumboCoreTests
             _forceTransmittingActive = false;
             return _inner.DisconnectAsync(cancellationToken);
         }
+
+        public void SetPostVadGateOpen(bool open) => _inner.SetPostVadGateOpen(open);
 
         public Task SetMutedAsync(bool muted, CancellationToken cancellationToken = default) =>
             _inner.SetMutedAsync(muted, cancellationToken);
@@ -1687,7 +1700,13 @@ public sealed class MumboCoreTests
             _participants.Add(new ParticipantState(
                 Identity: token.Identity,
                 DisplayName: token.DisplayName,
-                IsSpeaking: IsTransmitting && !IsMuted,
+                IsSpeaking: LocalSpeakingResolver.Resolve(
+                    connectionState: ConnectionState,
+                    isMuted: IsMuted,
+                    isDeafened: IsDeafened,
+                    isLoopbackActive: false,
+                    isTransmitting: IsTransmitting,
+                    isPostVadGateOpen: IsPostVadGateOpen),
                 IsMuted: IsMuted,
                 IsDeafened: IsDeafened,
                 IsLocal: true));
@@ -1706,6 +1725,28 @@ public sealed class MumboCoreTests
             _participants.Clear();
             StateChanged?.Invoke(this, EventArgs.Empty);
             return Task.CompletedTask;
+        }
+
+        public bool IsPostVadGateOpen { get; private set; }
+
+        public void SetPostVadGateOpen(bool open)
+        {
+            IsPostVadGateOpen = open;
+            if (_participants.Count > 0)
+            {
+                _participants[0] = _participants[0] with
+                {
+                    IsSpeaking = LocalSpeakingResolver.Resolve(
+                        connectionState: ConnectionState,
+                        isMuted: IsMuted,
+                        isDeafened: IsDeafened,
+                        isLoopbackActive: false,
+                        isTransmitting: IsTransmitting,
+                        isPostVadGateOpen: IsPostVadGateOpen),
+                };
+            }
+
+            StateChanged?.Invoke(this, EventArgs.Empty);
         }
 
         public Task SetMutedAsync(bool muted, CancellationToken cancellationToken = default)
@@ -1736,6 +1777,25 @@ public sealed class MumboCoreTests
         public Task SetTransmittingAsync(bool transmitting, CancellationToken cancellationToken = default)
         {
             IsTransmitting = transmitting && !IsMuted;
+            if (!IsTransmitting)
+            {
+                IsPostVadGateOpen = false;
+            }
+
+            if (_participants.Count > 0)
+            {
+                _participants[0] = _participants[0] with
+                {
+                    IsSpeaking = LocalSpeakingResolver.Resolve(
+                        connectionState: ConnectionState,
+                        isMuted: IsMuted,
+                        isDeafened: IsDeafened,
+                        isLoopbackActive: false,
+                        isTransmitting: IsTransmitting,
+                        isPostVadGateOpen: IsPostVadGateOpen),
+                };
+            }
+
             StateChanged?.Invoke(this, EventArgs.Empty);
             return Task.CompletedTask;
         }

@@ -1578,6 +1578,20 @@ impl AudioTransmitGate {
         self.vad_gate.reset();
     }
 
+    /// Returns `true` when the active transmit gate is currently open.
+    ///
+    /// In [`TransmitMode::Ptt`], requires `ptt_active` (and unmuted/undeafened).
+    /// In [`TransmitMode::Vad`], requires [`VadGate::is_open`].
+    pub fn is_gate_open(&self) -> bool {
+        if self.deafened || self.muted {
+            return false;
+        }
+        match self.mode {
+            TransmitMode::Ptt => self.ptt_active,
+            TransmitMode::Vad => self.vad_gate.is_open(),
+        }
+    }
+
     /// Evaluates whether the current audio frame should be transmitted.
     ///
     /// Invariants:
@@ -2323,6 +2337,167 @@ impl AtomicAudioMeter {
     }
 }
 
+/// Inputs for the deterministic post-VAD local speaking indicator resolver.
+///
+/// Mirrors Apple's `MumboLocalTalkingStateResolver` so local participant
+/// `is_speaking` lights up **if and only if** post-gate audio is actively
+/// eligible for upstream transmission to the active server channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalSpeakingInputs {
+    pub connected: bool,
+    pub is_muted: bool,
+    pub is_deafened: bool,
+    pub transmitting: bool,
+    pub loopback_active: bool,
+    pub transmit_mode: TransmitMode,
+    pub ptt_active: bool,
+    pub processor_active: bool,
+    pub gate_open: bool,
+}
+
+/// Strictly resolves local `ParticipantState::is_speaking` from post-VAD /
+/// post-PTT uplink state — never from pre-VAD raw microphone level or lagged
+/// server `ActiveSpeakersChanged` events.
+pub fn resolve_local_speaking(inputs: LocalSpeakingInputs) -> bool {
+    if !inputs.connected
+        || inputs.is_muted
+        || inputs.is_deafened
+        || !inputs.transmitting
+        || inputs.loopback_active
+    {
+        return false;
+    }
+    match inputs.transmit_mode {
+        TransmitMode::Vad => inputs.processor_active && inputs.gate_open,
+        TransmitMode::Ptt => inputs.ptt_active && inputs.processor_active && inputs.gate_open,
+    }
+}
+
+/// Zero-uplink, reference-counted local microphone preview lease controller.
+///
+/// Shared by Windows and Linux clients for live input level calibration inside
+/// Preferences (Input/Audio tab), VAD Onboarding, and the standalone Audio
+/// Mixer without ever touching a LiveKit room or publishing audio upstream.
+#[derive(Debug)]
+pub struct LocalMicPreviewController {
+    lease_count: usize,
+    selected_input_id: Option<String>,
+    meter: AtomicAudioMeter,
+}
+
+impl Default for LocalMicPreviewController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for LocalMicPreviewController {
+    fn clone(&self) -> Self {
+        let cloned = Self {
+            lease_count: self.lease_count,
+            selected_input_id: self.selected_input_id.clone(),
+            meter: AtomicAudioMeter::new(),
+        };
+        if self.is_active() {
+            let snap = self.meter.snapshot();
+            if snap.has_pcm {
+                cloned.meter.observe_level(snap.level, snap.last_pcm_ms);
+            }
+        }
+        cloned
+    }
+}
+
+impl LocalMicPreviewController {
+    /// Creates an inactive preview controller (cold-start zero mic capture).
+    pub const fn new() -> Self {
+        Self {
+            lease_count: 0,
+            selected_input_id: None,
+            meter: AtomicAudioMeter::new(),
+        }
+    }
+
+    /// Acquires a preview lease. Returns `true` on the `0 -> 1` transition when
+    /// the host should start local-only microphone capture.
+    pub fn acquire(&mut self) -> bool {
+        self.lease_count = self.lease_count.saturating_add(1);
+        if self.lease_count == 1 {
+            self.meter.reset();
+            return true;
+        }
+        false
+    }
+
+    /// Releases a preview lease. Returns `true` on the `1 -> 0` transition when
+    /// the host should stop local-only microphone capture.
+    pub fn release(&mut self) -> bool {
+        if self.lease_count == 0 {
+            return false;
+        }
+        self.lease_count -= 1;
+        if self.lease_count == 0 {
+            self.meter.reset();
+            return true;
+        }
+        false
+    }
+
+    /// Immediately clears all leases and zeroes the meter (e.g. before joining
+    /// an active voice call to prevent dual-capture conflicts). Returns `true`
+    /// if a preview was previously active.
+    pub fn force_stop(&mut self) -> bool {
+        let was_active = self.lease_count > 0;
+        self.lease_count = 0;
+        self.meter.reset();
+        was_active
+    }
+
+    /// Whether at least one local preview lease is currently active.
+    pub fn is_active(&self) -> bool {
+        self.lease_count > 0
+    }
+
+    /// Current active lease reference count.
+    pub fn lease_count(&self) -> usize {
+        self.lease_count
+    }
+
+    /// Selected input device ID for preview capture (`None` = system default).
+    pub fn selected_input_id(&self) -> Option<&str> {
+        self.selected_input_id.as_deref()
+    }
+
+    /// Updates the preferred preview input device ID (normalized).
+    pub fn set_input_device(&mut self, device_id: Option<&str>) {
+        self.selected_input_id = normalize_audio_device_id(device_id);
+    }
+
+    /// Feeds a local-only PCM16 frame into the lock-free meter when active.
+    pub fn observe_pcm_i16(&self, samples: &[i16], now_ms: u64) -> AudioLevelSnapshot {
+        if !self.is_active() {
+            return AudioLevelSnapshot::default();
+        }
+        self.meter.observe_pcm_i16(samples, now_ms)
+    }
+
+    /// Feeds a normalized local-only level in `[0.0, 1.0]` when active.
+    pub fn observe_level(&self, raw_level: f32, now_ms: u64) -> AudioLevelSnapshot {
+        if !self.is_active() {
+            return AudioLevelSnapshot::default();
+        }
+        self.meter.observe_level(raw_level, now_ms)
+    }
+
+    /// Returns the latest normalized preview level, strictly `0.0` when inactive.
+    pub fn level(&self) -> f32 {
+        if !self.is_active() {
+            return 0.0;
+        }
+        self.meter.snapshot().level
+    }
+}
+
 /// Computes the exported `local_audio_level` while strictly enforcing
 /// `muted || deafened || !transmitting || !connected => 0.0`.
 pub fn compute_local_audio_level(
@@ -2720,6 +2895,28 @@ pub trait VoiceTransport: Send + Sync {
             "audio output device selection is not supported by this transport".to_string(),
         ))
     }
+
+    /// Acquires a local-only microphone preview lease (zero room uplink).
+    /// Returns `Ok(true)` on the `0 -> 1` transition that should start capture.
+    fn start_local_mic_preview(&mut self) -> Result<bool, VoiceError> {
+        Ok(false)
+    }
+
+    /// Releases a local-only microphone preview lease.
+    /// Returns `Ok(true)` on the `1 -> 0` transition that should stop capture.
+    fn stop_local_mic_preview(&mut self) -> Result<bool, VoiceError> {
+        Ok(false)
+    }
+
+    /// Whether a local-only microphone preview lease is currently active.
+    fn is_local_mic_preview_active(&self) -> bool {
+        false
+    }
+
+    /// Returns the normalized local-only microphone preview level in `[0.0, 1.0]`.
+    fn local_mic_preview_level(&self) -> f32 {
+        0.0
+    }
 }
 
 /// Offline in-memory [`VoiceTransport`] implementation for desktop development
@@ -2736,6 +2933,7 @@ pub struct MockVoiceTransport {
     selected_input_id: Option<String>,
     selected_output_id: Option<String>,
     reconnect_policy: ReconnectPolicy,
+    mic_preview: LocalMicPreviewController,
 }
 
 impl Default for MockVoiceTransport {
@@ -2771,6 +2969,7 @@ impl MockVoiceTransport {
             selected_input_id: None,
             selected_output_id: None,
             reconnect_policy: ReconnectPolicy::default(),
+            mic_preview: LocalMicPreviewController::new(),
         }
     }
 
@@ -2874,6 +3073,9 @@ impl VoiceTransport for MockVoiceTransport {
             ));
         }
 
+        // Safely tear down any local-only mic preview lease before joining an active call.
+        self.mic_preview.force_stop();
+
         options.deafened |= self.options.deafened;
         options.muted |= self.options.muted || options.deafened;
 
@@ -2959,6 +3161,9 @@ impl VoiceTransport for MockVoiceTransport {
             ));
         }
 
+        // Safely tear down any local-only mic preview lease before joining an active call.
+        self.mic_preview.force_stop();
+
         let local = ParticipantState {
             identity: params.identity.clone(),
             display_name: params.display_name.clone(),
@@ -3004,6 +3209,8 @@ impl VoiceTransport for MockVoiceTransport {
             None => None,
         };
         self.selected_input_id = canonical;
+        self.mic_preview
+            .set_input_device(self.selected_input_id.as_deref());
         Ok(())
     }
 
@@ -3030,6 +3237,22 @@ impl VoiceTransport for MockVoiceTransport {
         };
         self.selected_output_id = canonical;
         Ok(())
+    }
+
+    fn start_local_mic_preview(&mut self) -> Result<bool, VoiceError> {
+        Ok(self.mic_preview.acquire())
+    }
+
+    fn stop_local_mic_preview(&mut self) -> Result<bool, VoiceError> {
+        Ok(self.mic_preview.release())
+    }
+
+    fn is_local_mic_preview_active(&self) -> bool {
+        self.mic_preview.is_active()
+    }
+
+    fn local_mic_preview_level(&self) -> f32 {
+        self.mic_preview.level()
     }
 }
 
@@ -4267,5 +4490,123 @@ mod tests {
         assert!(!opts.auto_reconnect);
         assert!(opts.force_relay);
         assert_eq!(opts.ice_transport_policy(), IceTransportPolicy::Relay);
+    }
+
+    #[test]
+    fn resolve_local_speaking_strictly_gates_on_post_vad_uplink() {
+        let base = LocalSpeakingInputs {
+            connected: true,
+            is_muted: false,
+            is_deafened: false,
+            transmitting: true,
+            loopback_active: false,
+            transmit_mode: TransmitMode::Vad,
+            ptt_active: false,
+            processor_active: true,
+            gate_open: true,
+        };
+
+        // Only true when all guards pass and post-VAD gate is open.
+        assert!(resolve_local_speaking(base));
+
+        // Disconnected, muted, deafened, uplink inactive, or loopback active => false.
+        assert!(!resolve_local_speaking(LocalSpeakingInputs {
+            connected: false,
+            ..base
+        }));
+        assert!(!resolve_local_speaking(LocalSpeakingInputs {
+            is_muted: true,
+            ..base
+        }));
+        assert!(!resolve_local_speaking(LocalSpeakingInputs {
+            is_deafened: true,
+            ..base
+        }));
+        assert!(!resolve_local_speaking(LocalSpeakingInputs {
+            transmitting: false,
+            ..base
+        }));
+        assert!(!resolve_local_speaking(LocalSpeakingInputs {
+            loopback_active: true,
+            ..base
+        }));
+
+        // Closed gate or inactive processor => false (never pre-VAD or lagged server).
+        assert!(!resolve_local_speaking(LocalSpeakingInputs {
+            gate_open: false,
+            ..base
+        }));
+        assert!(!resolve_local_speaking(LocalSpeakingInputs {
+            processor_active: false,
+            ..base
+        }));
+
+        // PTT requires ptt_active && processor_active && gate_open.
+        assert!(resolve_local_speaking(LocalSpeakingInputs {
+            transmit_mode: TransmitMode::Ptt,
+            ptt_active: true,
+            ..base
+        }));
+        assert!(!resolve_local_speaking(LocalSpeakingInputs {
+            transmit_mode: TransmitMode::Ptt,
+            ptt_active: false,
+            ..base
+        }));
+        assert!(!resolve_local_speaking(LocalSpeakingInputs {
+            transmit_mode: TransmitMode::Ptt,
+            ptt_active: true,
+            gate_open: false,
+            ..base
+        }));
+    }
+
+    #[test]
+    fn local_mic_preview_lease_lifecycle_and_safe_teardown_on_connect() {
+        let mut preview = LocalMicPreviewController::new();
+        assert!(!preview.is_active());
+        assert_eq!(preview.lease_count(), 0);
+        assert_eq!(preview.level(), 0.0);
+
+        // Observing frames while inactive stays strictly silent.
+        preview.observe_level(0.85, 100);
+        assert_eq!(preview.level(), 0.0);
+
+        // Ref-counted 0 -> 1 -> 2 -> 1 -> 0 transitions.
+        assert!(preview.acquire());
+        assert!(preview.is_active());
+        assert!(!preview.acquire());
+        assert_eq!(preview.lease_count(), 2);
+
+        let snap = preview.observe_level(0.6, 200);
+        assert!(snap.level > 0.0);
+        assert!(preview.level() > 0.0);
+
+        assert!(!preview.release());
+        assert!(preview.is_active());
+        assert!(preview.release());
+        assert!(!preview.is_active());
+        assert_eq!(preview.level(), 0.0);
+        // Underflow-safe release.
+        assert!(!preview.release());
+
+        // MockVoiceTransport safely tears down preview lease on connect().
+        let mut transport = MockVoiceTransport::new();
+        assert!(transport.start_local_mic_preview().expect("start preview"));
+        assert!(transport.is_local_mic_preview_active());
+        transport
+            .connect(
+                VoiceJoinParams {
+                    url: "ws://127.0.0.1:7880".to_string(),
+                    token: "tok".to_string(),
+                    channel_id: "general".to_string(),
+                    room_name: "mumbo-general".to_string(),
+                    identity: "alice".to_string(),
+                    display_name: "Alice".to_string(),
+                },
+                VoiceMediaOptions::default(),
+            )
+            .expect("connect tears down preview");
+        assert!(!transport.is_local_mic_preview_active());
+        assert_eq!(transport.local_mic_preview_level(), 0.0);
     }
 }

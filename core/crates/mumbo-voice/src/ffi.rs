@@ -72,6 +72,8 @@ struct FfiStateSnapshot {
     transmitting: bool,
     ptt_active: bool,
     local_audio_level: f32,
+    local_mic_preview_active: bool,
+    local_mic_preview_level: f32,
     loopback_mode: LoopbackMode,
     loopback_gain: f32,
     loopback_uplink_paused: bool,
@@ -202,6 +204,8 @@ impl VoiceSession {
             transmitting,
             ptt_active: self.ptt_active,
             local_audio_level,
+            local_mic_preview_active: self.transport.is_local_mic_preview_active(),
+            local_mic_preview_level: self.transport.local_mic_preview_level(),
             loopback_mode: loopback.mode,
             loopback_gain: loopback.gain,
             loopback_uplink_paused: loopback.uplink_paused,
@@ -738,6 +742,111 @@ pub unsafe extern "C" fn mumbo_voice_state_json(handle: *mut MumboVoiceHandle) -
         }
     }));
     result.unwrap_or(ptr::null_mut())
+}
+
+/// Acquires a local-only microphone preview lease (zero room uplink).
+/// Returns `0` on success, non-zero on error.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_start_local_mic_preview(handle: *mut MumboVoiceHandle) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        match session.transport.start_local_mic_preview() {
+            Ok(_) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Releases a local-only microphone preview lease. Returns `0` on success.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_stop_local_mic_preview(handle: *mut MumboVoiceHandle) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        match session.transport.stop_local_mic_preview() {
+            Ok(_) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Returns whether a local-only microphone preview lease is currently active.
+/// Returns `false` if `handle` is NULL.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_is_local_mic_preview_active(
+    handle: *mut MumboVoiceHandle,
+) -> bool {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return false;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        match unsafe { &*handle }.session.lock() {
+            Ok(session) => session.transport.is_local_mic_preview_active(),
+            Err(_) => false,
+        }
+    }));
+    result.unwrap_or(false)
+}
+
+/// Returns the latest normalized local-only microphone preview level in `[0.0, 1.0]`.
+/// Returns `0.0` if `handle` is NULL or preview is inactive.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_local_mic_preview_level(handle: *mut MumboVoiceHandle) -> f32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return 0.0;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        match unsafe { &*handle }.session.lock() {
+            Ok(session) => session.transport.local_mic_preview_level(),
+            Err(_) => 0.0,
+        }
+    }));
+    result.unwrap_or(0.0)
 }
 
 /// Frees a string returned by [`mumbo_voice_state_json`], [`mumbo_voice_qos_json`],
@@ -2479,6 +2588,69 @@ mod tests {
             let joined = read_and_free(mumbo_voice_state_json(handle));
             assert_eq!(joined["auto_reconnect"], false);
             assert_eq!(joined["force_relay"], true);
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[cfg(not(feature = "livekit"))]
+    #[test]
+    fn ffi_local_mic_preview_lease_and_connect_teardown() {
+        let handle = mumbo_voice_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            assert_eq!(
+                mumbo_voice_start_local_mic_preview(ptr::null_mut()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_stop_local_mic_preview(ptr::null_mut()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert!(!mumbo_voice_is_local_mic_preview_active(ptr::null_mut()));
+            assert_eq!(mumbo_voice_local_mic_preview_level(ptr::null_mut()), 0.0);
+
+            assert!(!mumbo_voice_is_local_mic_preview_active(handle));
+            assert_eq!(mumbo_voice_local_mic_preview_level(handle), 0.0);
+
+            let initial = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(initial["local_mic_preview_active"], false);
+            assert_eq!(initial["local_mic_preview_level"], 0.0);
+
+            // Ref-counted acquire/release.
+            assert_eq!(mumbo_voice_start_local_mic_preview(handle), MUMBO_VOICE_OK);
+            assert_eq!(mumbo_voice_start_local_mic_preview(handle), MUMBO_VOICE_OK);
+            assert!(mumbo_voice_is_local_mic_preview_active(handle));
+            let active = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(active["local_mic_preview_active"], true);
+
+            assert_eq!(mumbo_voice_stop_local_mic_preview(handle), MUMBO_VOICE_OK);
+            assert!(mumbo_voice_is_local_mic_preview_active(handle));
+            assert_eq!(mumbo_voice_stop_local_mic_preview(handle), MUMBO_VOICE_OK);
+            assert!(!mumbo_voice_is_local_mic_preview_active(handle));
+
+            // Connect cleanly tears down an active local preview lease.
+            assert_eq!(mumbo_voice_start_local_mic_preview(handle), MUMBO_VOICE_OK);
+            assert!(mumbo_voice_is_local_mic_preview_active(handle));
+            let join_json = CString::new(
+                serde_json::json!({
+                    "url": "ws://127.0.0.1:7880",
+                    "token": "join-tok",
+                    "channel_id": "general",
+                    "room_name": "mumbo-general",
+                    "identity": "alice",
+                    "display_name": "Alice"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, join_json.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            assert!(!mumbo_voice_is_local_mic_preview_active(handle));
+            assert_eq!(mumbo_voice_local_mic_preview_level(handle), 0.0);
 
             mumbo_voice_destroy(handle);
         }

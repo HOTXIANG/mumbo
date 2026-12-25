@@ -27,6 +27,7 @@ import type {
   MediaTransportType,
 } from "./mcp.ts";
 import type {
+  WebTransmitMode,
   WebVoiceJoinParams,
   WebVoiceSessionSnapshot,
   WebVoiceTransport,
@@ -198,8 +199,66 @@ export interface LiveKitRoomFactory {
   createE2EEWorker?(): unknown;
 }
 
+export interface LocalSpeakingStateInput {
+  connectionStatus: WebVoiceSessionSnapshot["connection_state"]["status"];
+  isMicrophoneEnabled: boolean;
+  isChannelUplinkPaused?: boolean;
+  loopbackMode: "off" | "local" | "server";
+  isLocallyMuted: boolean;
+  isLocallyDeafened: boolean;
+  isServerMuted?: boolean;
+  isServerDeafened?: boolean;
+  transmitMode: WebTransmitMode | "continuous";
+  isPttActive: boolean;
+  isProcessorActive: boolean;
+  isGateOpen: boolean;
+}
+
+/**
+ * Pure deterministic resolver for the local participant's talking indicator,
+ * mirroring Apple's `MumboLocalTalkingStateResolver`.
+ *
+ * Returns `true` if and only if connected, microphone enabled, uplink unpaused,
+ * loopback inactive, unmuted, undeafened (both locally and server-side), and
+ * the real-time post-VAD / post-PTT capture gate is open.
+ */
+export function resolveLocalSpeakingState(input: LocalSpeakingStateInput): boolean {
+  // 1. Active voice room, published & enabled mic track, uplink unpaused, loopback inactive.
+  if (
+    input.connectionStatus !== "connected" ||
+    !input.isMicrophoneEnabled ||
+    input.isChannelUplinkPaused === true ||
+    input.loopbackMode !== "off"
+  ) {
+    return false;
+  }
+
+  // 2. No local or server mute/deafen suppression.
+  if (
+    input.isLocallyMuted ||
+    input.isLocallyDeafened ||
+    input.isServerMuted === true ||
+    input.isServerDeafened === true
+  ) {
+    return false;
+  }
+
+  // 3. Real-time post-VAD / post-PTT capture gate must actually be open.
+  switch (input.transmitMode) {
+    case "vad":
+      return input.isProcessorActive && input.isGateOpen;
+    case "ptt":
+      return input.isPttActive && input.isProcessorActive && input.isGateOpen;
+    case "continuous":
+      return input.isProcessorActive ? input.isGateOpen : true;
+    default:
+      return false;
+  }
+}
+
 export interface LiveKitExtendedSnapshot extends WebVoiceSessionSnapshot {
   is_recording: boolean;
+  is_local_speaking: boolean;
   active_speaker_identities: string[];
   connection_quality: MediaConnectionQuality;
   duplicate_identity_kicked: boolean;
@@ -749,9 +808,16 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     is_ptt_pressed: false,
   };
   private isRecording = false;
+  private rawActiveSpeakerIdentities: string[] = [];
   private activeSpeakerIdentities: string[] = [];
   private connectionQuality: MediaConnectionQuality = "unknown";
   private duplicateIdentityKicked = false;
+  private isChannelUplinkPaused = false;
+  private loopbackMode: "off" | "local" | "server" = "off";
+  private isServerMuted = false;
+  private isServerDeafened = false;
+  private isProcessorActive = true;
+  private isGateOpen = false;
   private qosTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: LiveKitWebVoiceTransportOptions) {
@@ -789,10 +855,72 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     };
   }
 
+  isLocalSpeaking(): boolean {
+    return resolveLocalSpeakingState({
+      connectionStatus: this.snapshot.connection_state.status,
+      isMicrophoneEnabled: !this.snapshot.is_muted,
+      isChannelUplinkPaused: this.isChannelUplinkPaused,
+      loopbackMode: this.loopbackMode,
+      isLocallyMuted: this.snapshot.is_muted,
+      isLocallyDeafened: this.snapshot.is_deafened,
+      isServerMuted: this.isServerMuted,
+      isServerDeafened: this.isServerDeafened,
+      transmitMode: this.snapshot.transmit_mode,
+      isPttActive: this.snapshot.is_ptt_pressed,
+      isProcessorActive: this.isProcessorActive,
+      isGateOpen: this.isGateOpen,
+    });
+  }
+
+  /**
+   * Updates post-VAD / post-PTT speaking gate inputs and recomputes the
+   * filtered `active_speaker_identities` list. Lagged server
+   * `activeSpeakersChanged` entries for the local identity are never allowed
+   * to keep the local talking indicator lit when the gate is closed.
+   */
+  setLocalAudioGateState(params: {
+    isGateOpen?: boolean;
+    isProcessorActive?: boolean;
+    isChannelUplinkPaused?: boolean;
+    loopbackMode?: "off" | "local" | "server";
+    isServerMuted?: boolean;
+    isServerDeafened?: boolean;
+    transmitMode?: WebTransmitMode;
+    isPttPressed?: boolean;
+  }): boolean {
+    const prevSpeaking = this.isLocalSpeaking();
+    const prevSpeakers = this.activeSpeakerIdentities.join("\0");
+
+    if (params.isGateOpen !== undefined) this.isGateOpen = params.isGateOpen;
+    if (params.isProcessorActive !== undefined) this.isProcessorActive = params.isProcessorActive;
+    if (params.isChannelUplinkPaused !== undefined) {
+      this.isChannelUplinkPaused = params.isChannelUplinkPaused;
+    }
+    if (params.loopbackMode !== undefined) this.loopbackMode = params.loopbackMode;
+    if (params.isServerMuted !== undefined) this.isServerMuted = params.isServerMuted;
+    if (params.isServerDeafened !== undefined) this.isServerDeafened = params.isServerDeafened;
+    if (params.transmitMode !== undefined || params.isPttPressed !== undefined) {
+      this.snapshot = {
+        ...this.snapshot,
+        transmit_mode: params.transmitMode ?? this.snapshot.transmit_mode,
+        is_ptt_pressed: params.isPttPressed ?? this.snapshot.is_ptt_pressed,
+      };
+    }
+
+    this.syncActiveSpeakers();
+    const nextSpeaking = this.isLocalSpeaking();
+    if (nextSpeaking !== prevSpeaking || this.activeSpeakerIdentities.join("\0") !== prevSpeakers) {
+      this.emit();
+    }
+    return nextSpeaking;
+  }
+
   getExtendedSnapshot(): LiveKitExtendedSnapshot {
+    this.syncActiveSpeakers();
     return {
       ...this.getSnapshot(),
       is_recording: this.isRecording,
+      is_local_speaking: this.isLocalSpeaking(),
       active_speaker_identities: [...this.activeSpeakerIdentities],
       connection_quality: this.connectionQuality,
       duplicate_identity_kicked: this.duplicateIdentityKicked,
@@ -822,7 +950,9 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
 
     this.duplicateIdentityKicked = false;
     this.connectionQuality = "unknown";
+    this.rawActiveSpeakerIdentities = [];
     this.activeSpeakerIdentities = [];
+    this.isGateOpen = false;
     this.isRecording = false;
 
     const roomOptions = buildLiveKitRoomOptions(this.baseRoomOptions);
@@ -896,7 +1026,9 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       await room.disconnect(true);
     }
     this.isRecording = false;
+    this.rawActiveSpeakerIdentities = [];
     this.activeSpeakerIdentities = [];
+    this.isGateOpen = false;
     this.snapshot = {
       ...this.snapshot,
       connection_state: { status: "disconnected" },
@@ -908,6 +1040,10 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
 
   async setMuted(muted: boolean): Promise<void> {
     this.snapshot = { ...this.snapshot, is_muted: muted };
+    if (muted) {
+      this.isGateOpen = false;
+    }
+    this.syncActiveSpeakers();
     await this.room?.localParticipant?.setMicrophoneEnabled?.(!muted);
     this.emit();
   }
@@ -918,6 +1054,10 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       is_deafened: deafened,
       is_muted: deafened ? true : this.snapshot.is_muted,
     };
+    if (deafened) {
+      this.isGateOpen = false;
+    }
+    this.syncActiveSpeakers();
     this.mixer.setGlobalDeafened(deafened);
     if (deafened) {
       await this.room?.localParticipant?.setMicrophoneEnabled?.(false);
@@ -1118,7 +1258,9 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       const duplicate = isDuplicateIdentityReason(reason);
       this.cleanupRoomResources();
       this.isRecording = false;
+      this.rawActiveSpeakerIdentities = [];
       this.activeSpeakerIdentities = [];
+      this.isGateOpen = false;
       if (duplicate) {
         this.duplicateIdentityKicked = true;
         this.snapshot = {
@@ -1148,9 +1290,10 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
 
     on("activeSpeakersChanged", (speakers) => {
       if (Array.isArray(speakers)) {
-        this.activeSpeakerIdentities = speakers
+        this.rawActiveSpeakerIdentities = speakers
           .map((s) => (s && typeof s === "object" && "identity" in s ? String((s as { identity: unknown }).identity) : ""))
           .filter((id) => id.length > 0);
+        this.syncActiveSpeakers();
         this.emit();
       }
     });
@@ -1244,6 +1387,17 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
         this.emit();
       }
     });
+  }
+
+  private syncActiveSpeakers(): void {
+    const localId = this.snapshot.identity ?? this.room?.localParticipant?.identity ?? null;
+    const filtered = localId
+      ? this.rawActiveSpeakerIdentities.filter((id) => id !== localId)
+      : [...this.rawActiveSpeakerIdentities];
+    if (localId && this.isLocalSpeaking()) {
+      filtered.push(localId);
+    }
+    this.activeSpeakerIdentities = filtered;
   }
 
   private cleanupRoomResources(): void {
