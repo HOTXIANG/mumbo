@@ -1110,10 +1110,15 @@ paths:
         Accepts a PNG, JPEG, WebP, or GIF image (via `multipart/form-data` field `file`
         or raw image request body), validates MIME type strictly via magic-byte sniffing
         (rejecting SVG, HTML, executables, and polyglots with HTTP 415), enforces the
-        configured maximum byte cap (HTTP 413) and upload rate limits (HTTP 429), strips
-        EXIF/metadata via re-encoding or container chunk stripping, and generates a
-        bounded aspect-preserving thumbnail. Requires a valid `Authorization: Bearer <join JWT>`
-        token. Unreferenced uploads expire after the configured orphan TTL.
+        configured maximum byte cap (HTTP 413 `attachment_too_large`), per-uploader
+        storage quota (HTTP 413 `attachment_quota_exceeded`), total storage quota
+        (HTTP 507 `storage_full`), and upload rate limits (HTTP 429), normalizes JPEG
+        EXIF Orientation tags (`1`–`8`), strips EXIF/metadata via re-encoding or
+        container chunk stripping, and generates a bounded aspect-preserving thumbnail.
+        Note: WebP thumbnail pixel downscaling is deferred pending a separate dependency
+        decision; `variant=thumb` currently serves the EXIF/XMP-stripped WebP directly.
+        Requires a valid `Authorization: Bearer <join JWT>` token. Unreferenced uploads
+        expire after the configured orphan TTL.
       security:
         - bearerJoinToken: []
       requestBody:
@@ -1182,7 +1187,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "413":
-          description: Attachment exceeds maximum allowed byte size
+          description: Attachment exceeds maximum allowed byte size (`attachment_too_large`) or per-uploader storage quota (`attachment_quota_exceeded`)
           content:
             application/json:
               schema:
@@ -1199,6 +1204,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "507":
+          description: Total server attachment storage quota exceeded (`storage_full`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/attachments/{id}:
     get:
@@ -1207,7 +1218,10 @@ paths:
       summary: Download an authenticated image attachment or its thumbnail
       description: |
         Streams the sanitized original image (`variant=original`, default) or
-        server-generated thumbnail (`variant=thumb`). Enforces bearer JWT authentication,
+        server-generated thumbnail (`variant=thumb`). For WebP attachments (`image/webp`),
+        `variant=thumb` currently serves the EXIF/XMP-stripped WebP without pixel downscaling
+        (zero-dependency pass-through pending a separate dependency decision to adopt
+        `golang.org/x/image/webp`). Enforces bearer JWT authentication,
         ban/allowlist policy, and channel ACL / password-room membership or DM
         participant ownership. Always sets `X-Content-Type-Options: nosniff`,
         `Content-Security-Policy: default-src 'none'`, `Content-Disposition`, and `ETag`

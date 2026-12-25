@@ -16,6 +16,10 @@ import (
 const (
 	// DefaultMaxBytes is the default maximum accepted upload size (10 MiB).
 	DefaultMaxBytes int64 = 10 << 20
+	// DefaultMaxTotalBytes is the default total storage quota (0 = unlimited).
+	DefaultMaxTotalBytes int64 = 0
+	// DefaultMaxUploaderBytes is the default per-uploader storage quota (0 = unlimited).
+	DefaultMaxUploaderBytes int64 = 0
 	// DefaultThumbMaxDimension is the default maximum width/height of generated thumbnails.
 	DefaultThumbMaxDimension = 320
 	// DefaultMaxImageDimension caps width and height to prevent decompression bombs.
@@ -79,6 +83,10 @@ var (
 	ErrUnsupportedMediaType = errors.New("unsupported media type; only PNG, JPEG, WebP, and GIF images are allowed")
 	// ErrTooLarge indicates the upload exceeds the configured byte limit.
 	ErrTooLarge = errors.New("attachment exceeds maximum allowed size")
+	// ErrStorageFull indicates total attachment storage byte quota is exceeded.
+	ErrStorageFull = errors.New("attachment storage quota exceeded")
+	// ErrQuotaExceeded indicates the uploader's attachment byte quota is exceeded.
+	ErrQuotaExceeded = errors.New("uploader attachment quota exceeded")
 	// ErrInvalidImage indicates a corrupt, truncated, or unsafe image payload.
 	ErrInvalidImage = errors.New("invalid or corrupt image payload")
 	// ErrImageTooLargeDimensions indicates image dimensions exceed safety bounds.

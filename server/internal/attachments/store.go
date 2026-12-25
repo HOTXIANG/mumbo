@@ -15,11 +15,106 @@ import (
 	"time"
 )
 
-// StoreOptions configures TTL and clock behavior for attachment stores.
+// StoreOptions configures TTL, quota, and clock behavior for attachment stores.
 type StoreOptions struct {
-	OrphanTTL    time.Duration
-	RetentionTTL time.Duration
-	Now          func() time.Time
+	OrphanTTL        time.Duration
+	RetentionTTL     time.Duration
+	MaxTotalBytes    int64
+	MaxUploaderBytes int64
+	Now              func() time.Time
+}
+
+type usageEntry struct {
+	uploader string
+	bytes    int64
+}
+
+func isDedupedThumb(meta Metadata) bool {
+	return meta.ThumbETag != "" && meta.ThumbETag == meta.ETag
+}
+
+func shouldDedupeThumb(meta Metadata, original, thumb []byte) bool {
+	return isDedupedThumb(meta) && bytes.Equal(original, thumb)
+}
+
+func metaChargedBytes(meta Metadata) int64 {
+	total := max(meta.SizeBytes, int64(0))
+	if !isDedupedThumb(meta) {
+		total += max(meta.ThumbSizeBytes, int64(0))
+	}
+	return total
+}
+
+func putChargedBytes(meta Metadata, original, thumb []byte) int64 {
+	total := int64(len(original))
+	if !shouldDedupeThumb(meta, original, thumb) {
+		total += int64(len(thumb))
+	}
+	return total
+}
+
+func checkQuotaLocked(opts StoreOptions, totalBytes int64, perUploader map[string]int64, usage map[string]usageEntry, id, uploader string, needed int64) error {
+	baseTotal := totalBytes
+	baseUploader := perUploader[uploader]
+	if prev, ok := usage[id]; ok {
+		baseTotal -= prev.bytes
+		if baseTotal < 0 {
+			baseTotal = 0
+		}
+		if prev.uploader == uploader {
+			baseUploader -= prev.bytes
+			if baseUploader < 0 {
+				baseUploader = 0
+			}
+		}
+	}
+	if opts.MaxTotalBytes > 0 && (needed > opts.MaxTotalBytes || baseTotal > opts.MaxTotalBytes-needed) {
+		return ErrStorageFull
+	}
+	if opts.MaxUploaderBytes > 0 && (needed > opts.MaxUploaderBytes || baseUploader > opts.MaxUploaderBytes-needed) {
+		return ErrQuotaExceeded
+	}
+	return nil
+}
+
+func setUsageLocked(totalBytes *int64, perUploader map[string]int64, usage map[string]usageEntry, id, uploader string, bytesUsed int64) {
+	if prev, ok := usage[id]; ok {
+		removeUsageLocked(totalBytes, perUploader, usage, id, prev)
+	}
+	usage[id] = usageEntry{uploader: uploader, bytes: bytesUsed}
+	*totalBytes += bytesUsed
+	perUploader[uploader] += bytesUsed
+}
+
+func removeUsageLocked(totalBytes *int64, perUploader map[string]int64, usage map[string]usageEntry, id string, entry usageEntry) {
+	delete(usage, id)
+	*totalBytes -= entry.bytes
+	if *totalBytes < 0 {
+		*totalBytes = 0
+	}
+	if cur, ok := perUploader[entry.uploader]; ok {
+		next := cur - entry.bytes
+		if next <= 0 {
+			delete(perUploader, entry.uploader)
+		} else {
+			perUploader[entry.uploader] = next
+		}
+	}
+}
+
+func isHexShardDir(name string) bool {
+	if len(name) != 2 {
+		return false
+	}
+	for i := 0; i < 2; i++ {
+		c := name[i]
+		isDigit := c >= '0' && c <= '9'
+		isHexLower := c >= 'a' && c <= 'f'
+		if !isDigit && !isHexLower {
+			return false
+		}
+	}
+	return true
 }
 
 func (o StoreOptions) normalized() StoreOptions {
@@ -66,9 +161,12 @@ func validateBindCompatibility(meta Metadata, req BindRequest, now time.Time, re
 
 // MemoryStore is an in-memory AttachmentStore suitable for tests and non-persistent runs.
 type MemoryStore struct {
-	mu      sync.RWMutex
-	opts    StoreOptions
-	records map[string]memoryRecord
+	mu               sync.RWMutex
+	opts             StoreOptions
+	records          map[string]memoryRecord
+	totalBytes       int64
+	perUploaderBytes map[string]int64
+	usage            map[string]usageEntry
 }
 
 type memoryRecord struct {
@@ -84,8 +182,10 @@ func NewMemoryStore(opts ...StoreOptions) *MemoryStore {
 		o = opts[0]
 	}
 	return &MemoryStore{
-		opts:    o.normalized(),
-		records: make(map[string]memoryRecord),
+		opts:             o.normalized(),
+		records:          make(map[string]memoryRecord),
+		perUploaderBytes: make(map[string]int64),
+		usage:            make(map[string]usageEntry),
 	}
 }
 
@@ -100,16 +200,28 @@ func (s *MemoryStore) Put(_ context.Context, meta Metadata, original, thumb []by
 	if !meta.Referenced && meta.ExpiresAt.IsZero() {
 		meta.ExpiresAt = meta.CreatedAt.Add(s.opts.OrphanTTL)
 	}
+	deduped := shouldDedupeThumb(meta, original, thumb)
+	needed := int64(len(original))
+	if !deduped {
+		needed += int64(len(thumb))
+	}
 	origCopy := append([]byte(nil), original...)
-	thumbCopy := append([]byte(nil), thumb...)
+	thumbCopy := origCopy
+	if !deduped {
+		thumbCopy = append([]byte(nil), thumb...)
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := checkQuotaLocked(s.opts, s.totalBytes, s.perUploaderBytes, s.usage, meta.ID, meta.UploaderIdentity, needed); err != nil {
+		return Metadata{}, err
+	}
 	s.records[meta.ID] = memoryRecord{
 		meta:     meta,
 		original: origCopy,
 		thumb:    thumbCopy,
 	}
+	setUsageLocked(&s.totalBytes, s.perUploaderBytes, s.usage, meta.ID, meta.UploaderIdentity, needed)
 	return meta, nil
 }
 
@@ -208,6 +320,9 @@ func (s *MemoryStore) Delete(_ context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.records, id)
+	if entry, ok := s.usage[id]; ok {
+		removeUsageLocked(&s.totalBytes, s.perUploaderBytes, s.usage, id, entry)
+	}
 	return nil
 }
 
@@ -221,6 +336,9 @@ func (s *MemoryStore) CleanupOrphans(_ context.Context, now time.Time) (int, err
 	for id, rec := range s.records {
 		if isExpiredAt(rec.meta, now, s.opts.RetentionTTL) {
 			delete(s.records, id)
+			if entry, ok := s.usage[id]; ok {
+				removeUsageLocked(&s.totalBytes, s.perUploaderBytes, s.usage, id, entry)
+			}
 			removed++
 		}
 	}
@@ -228,11 +346,15 @@ func (s *MemoryStore) CleanupOrphans(_ context.Context, now time.Time) (int, err
 }
 
 // LocalDiskStore persists sanitized attachments and thumbnails in a local
-// directory with strict path-traversal protection and atomic 0600 writes.
+// directory with 2-level hex prefix sharding, backward-compatible legacy flat
+// reads/cleanup, quota accounting, path-traversal protection, and atomic 0600 writes.
 type LocalDiskStore struct {
-	mu      sync.RWMutex
-	rootDir string
-	opts    StoreOptions
+	mu               sync.RWMutex
+	rootDir          string
+	opts             StoreOptions
+	totalBytes       int64
+	perUploaderBytes map[string]int64
+	usage            map[string]usageEntry
 }
 
 // NewLocalDiskStore initializes a local-disk AttachmentStore rooted at dir.
@@ -252,10 +374,16 @@ func NewLocalDiskStore(dir string, opts ...StoreOptions) (*LocalDiskStore, error
 	if len(opts) > 0 {
 		o = opts[0]
 	}
-	return &LocalDiskStore{
-		rootDir: absDir,
-		opts:    o.normalized(),
-	}, nil
+	store := &LocalDiskStore{
+		rootDir:          absDir,
+		opts:             o.normalized(),
+		perUploaderBytes: make(map[string]int64),
+		usage:            make(map[string]usageEntry),
+	}
+	if err := store.initUsageLocked(); err != nil {
+		return nil, fmt.Errorf("initialize attachment quota accounting: %w", err)
+	}
+	return store, nil
 }
 
 // RootDir returns the canonical absolute directory path used by this store.
@@ -263,7 +391,101 @@ func (s *LocalDiskStore) RootDir() string {
 	return s.rootDir
 }
 
-func (s *LocalDiskStore) safePath(id, suffix string) (string, error) {
+func (s *LocalDiskStore) initUsageLocked() error {
+	ids, err := s.listMetaIDsLocked()
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		meta, _, err := s.locateMetaLocked(id)
+		if err != nil {
+			continue
+		}
+		setUsageLocked(&s.totalBytes, s.perUploaderBytes, s.usage, id, meta.UploaderIdentity, metaChargedBytes(meta))
+	}
+	return nil
+}
+
+func (s *LocalDiskStore) listMetaIDsLocked() ([]string, error) {
+	entries, err := os.ReadDir(s.rootDir)
+	if err != nil {
+		return nil, fmt.Errorf("read attachment directory: %w", err)
+	}
+	seen := make(map[string]struct{})
+	ids := make([]string, 0)
+	addID := func(name string) {
+		if !strings.HasSuffix(name, ".meta.json") {
+			return
+		}
+		id := strings.TrimSuffix(name, ".meta.json")
+		if !IsValidID(id) {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			addID(entry.Name())
+			continue
+		}
+		lvl1 := entry.Name()
+		if !isHexShardDir(lvl1) {
+			continue
+		}
+		lvl1Path := filepath.Join(s.rootDir, lvl1)
+		subEntries, err := os.ReadDir(lvl1Path)
+		if err != nil {
+			continue
+		}
+		for _, sub := range subEntries {
+			if !sub.IsDir() {
+				continue
+			}
+			lvl2 := sub.Name()
+			if !isHexShardDir(lvl2) {
+				continue
+			}
+			lvl2Path := filepath.Join(lvl1Path, lvl2)
+			leafEntries, err := os.ReadDir(lvl2Path)
+			if err != nil {
+				continue
+			}
+			for _, leaf := range leafEntries {
+				if !leaf.IsDir() {
+					addID(leaf.Name())
+				}
+			}
+		}
+	}
+	return ids, nil
+}
+
+func (s *LocalDiskStore) safeShardedPath(id, suffix string) (string, error) {
+	if !IsValidID(id) {
+		return "", ErrInvalidID
+	}
+	name := id + suffix
+	if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
+		return "", ErrPathTraversal
+	}
+	shard1, shard2 := id[4:6], id[6:8]
+	if !isHexShardDir(shard1) || !isHexShardDir(shard2) {
+		return "", ErrPathTraversal
+	}
+	target := filepath.Join(s.rootDir, shard1, shard2, name)
+	rel, err := filepath.Rel(s.rootDir, target)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return "", ErrPathTraversal
+	}
+	return target, nil
+}
+
+func (s *LocalDiskStore) safeLegacyPath(id, suffix string) (string, error) {
 	if !IsValidID(id) {
 		return "", ErrInvalidID
 	}
@@ -279,16 +501,26 @@ func (s *LocalDiskStore) safePath(id, suffix string) (string, error) {
 	return target, nil
 }
 
+func (s *LocalDiskStore) pruneEmptyShardDirs(id string) {
+	if !IsValidID(id) {
+		return
+	}
+	lvl1 := filepath.Join(s.rootDir, id[4:6])
+	lvl2 := filepath.Join(lvl1, id[6:8])
+	_ = os.Remove(lvl2)
+	_ = os.Remove(lvl1)
+}
+
 func (s *LocalDiskStore) Put(_ context.Context, meta Metadata, original, thumb []byte) (Metadata, error) {
-	metaPath, err := s.safePath(meta.ID, ".meta.json")
+	metaPath, err := s.safeShardedPath(meta.ID, ".meta.json")
 	if err != nil {
 		return Metadata{}, err
 	}
-	origPath, err := s.safePath(meta.ID, ".orig")
+	origPath, err := s.safeShardedPath(meta.ID, ".orig")
 	if err != nil {
 		return Metadata{}, err
 	}
-	thumbPath, err := s.safePath(meta.ID, ".thumb")
+	thumbPath, err := s.safeShardedPath(meta.ID, ".thumb")
 	if err != nil {
 		return Metadata{}, err
 	}
@@ -301,6 +533,9 @@ func (s *LocalDiskStore) Put(_ context.Context, meta Metadata, original, thumb [
 		meta.ExpiresAt = meta.CreatedAt.Add(s.opts.OrphanTTL)
 	}
 
+	deduped := shouldDedupeThumb(meta, original, thumb)
+	needed := putChargedBytes(meta, original, thumb)
+
 	encodedMeta, err := json.Marshal(meta)
 	if err != nil {
 		return Metadata{}, fmt.Errorf("marshal attachment metadata: %w", err)
@@ -308,38 +543,100 @@ func (s *LocalDiskStore) Put(_ context.Context, meta Metadata, original, thumb [
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := atomicWriteFile(origPath, original); err != nil {
+	if err := checkQuotaLocked(s.opts, s.totalBytes, s.perUploaderBytes, s.usage, meta.ID, meta.UploaderIdentity, needed); err != nil {
 		return Metadata{}, err
 	}
-	if err := atomicWriteFile(thumbPath, thumb); err != nil {
-		_ = os.Remove(origPath)
+	if err := os.MkdirAll(filepath.Dir(origPath), 0o700); err != nil {
+		return Metadata{}, fmt.Errorf("create attachment shard directory: %w", err)
+	}
+	if err := atomicWriteFile(origPath, original); err != nil {
+		s.pruneEmptyShardDirs(meta.ID)
 		return Metadata{}, err
+	}
+	if !deduped {
+		if err := atomicWriteFile(thumbPath, thumb); err != nil {
+			_ = os.Remove(origPath)
+			s.pruneEmptyShardDirs(meta.ID)
+			return Metadata{}, err
+		}
 	}
 	if err := atomicWriteFile(metaPath, encodedMeta); err != nil {
 		_ = os.Remove(origPath)
-		_ = os.Remove(thumbPath)
+		if !deduped {
+			_ = os.Remove(thumbPath)
+		}
+		s.pruneEmptyShardDirs(meta.ID)
 		return Metadata{}, err
 	}
+	if deduped {
+		if err := os.Remove(thumbPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return Metadata{}, fmt.Errorf("remove redundant thumbnail file: %w", err)
+		}
+	}
+	setUsageLocked(&s.totalBytes, s.perUploaderBytes, s.usage, meta.ID, meta.UploaderIdentity, needed)
 	return meta, nil
 }
 
 func (s *LocalDiskStore) readMetaLocked(id string) (Metadata, error) {
-	metaPath, err := s.safePath(id, ".meta.json")
+	meta, _, err := s.locateMetaLocked(id)
+	return meta, err
+}
+
+func (s *LocalDiskStore) locateMetaLocked(id string) (Metadata, string, error) {
+	shardedPath, err := s.safeShardedPath(id, ".meta.json")
 	if err != nil {
-		return Metadata{}, err
+		return Metadata{}, "", err
 	}
-	raw, err := os.ReadFile(metaPath)
+	raw, err := os.ReadFile(shardedPath)
+	metaPath := shardedPath
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return Metadata{}, ErrNotFound
+		if !errors.Is(err, os.ErrNotExist) {
+			return Metadata{}, "", fmt.Errorf("read attachment metadata: %w", err)
 		}
-		return Metadata{}, fmt.Errorf("read attachment metadata: %w", err)
+		legacyPath, lerr := s.safeLegacyPath(id, ".meta.json")
+		if lerr != nil {
+			return Metadata{}, "", lerr
+		}
+		raw, err = os.ReadFile(legacyPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return Metadata{}, "", ErrNotFound
+			}
+			return Metadata{}, "", fmt.Errorf("read attachment metadata: %w", err)
+		}
+		metaPath = legacyPath
 	}
 	var meta Metadata
 	if err := json.Unmarshal(raw, &meta); err != nil {
-		return Metadata{}, fmt.Errorf("decode attachment metadata: %w", err)
+		return Metadata{}, "", fmt.Errorf("decode attachment metadata: %w", err)
 	}
-	return meta, nil
+	return meta, metaPath, nil
+}
+
+func (s *LocalDiskStore) openBlobLocked(id, suffix string) (*os.File, error) {
+	shardedPath, err := s.safeShardedPath(id, suffix)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(shardedPath)
+	if err == nil {
+		return f, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("open attachment blob: %w", err)
+	}
+	legacyPath, err := s.safeLegacyPath(id, suffix)
+	if err != nil {
+		return nil, err
+	}
+	f, err = os.Open(legacyPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("open attachment blob: %w", err)
+	}
+	return f, nil
 }
 
 func (s *LocalDiskStore) GetMetadata(_ context.Context, id string) (Metadata, error) {
@@ -357,13 +654,8 @@ func (s *LocalDiskStore) GetMetadata(_ context.Context, id string) (Metadata, er
 }
 
 func (s *LocalDiskStore) Open(_ context.Context, id string, variant Variant) (Metadata, io.ReadCloser, error) {
-	suffix := ".orig"
-	if variant == VariantThumb {
-		suffix = ".thumb"
-	}
-	blobPath, err := s.safePath(id, suffix)
-	if err != nil {
-		return Metadata{}, nil, err
+	if !IsValidID(id) {
+		return Metadata{}, nil, ErrInvalidID
 	}
 
 	now := s.opts.Now()
@@ -376,12 +668,19 @@ func (s *LocalDiskStore) Open(_ context.Context, id string, variant Variant) (Me
 	if isExpiredAt(meta, now, s.opts.RetentionTTL) {
 		return Metadata{}, nil, ErrNotFound
 	}
-	f, err := os.Open(blobPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return Metadata{}, nil, ErrNotFound
+	if variant == VariantThumb {
+		f, err := s.openBlobLocked(id, ".thumb")
+		if err == nil {
+			return meta, f, nil
 		}
-		return Metadata{}, nil, fmt.Errorf("open attachment blob: %w", err)
+		if !errors.Is(err, ErrNotFound) || !isDedupedThumb(meta) {
+			return Metadata{}, nil, err
+		}
+		// Deduplicated thumbnails (e.g. WebP pass-through) omit .thumb on disk.
+	}
+	f, err := s.openBlobLocked(id, ".orig")
+	if err != nil {
+		return Metadata{}, nil, err
 	}
 	return meta, f, nil
 }
@@ -403,21 +702,26 @@ func (s *LocalDiskStore) ValidateForMessage(_ context.Context, req BindRequest) 
 }
 
 func (s *LocalDiskStore) BindMessage(_ context.Context, req BindRequest) error {
+	type locatedMeta struct {
+		meta     Metadata
+		metaPath string
+	}
 	now := s.opts.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	metas := make([]Metadata, 0, len(req.AttachmentIDs))
+	items := make([]locatedMeta, 0, len(req.AttachmentIDs))
 	for _, id := range req.AttachmentIDs {
-		meta, err := s.readMetaLocked(id)
+		meta, metaPath, err := s.locateMetaLocked(id)
 		if err != nil {
 			return err
 		}
 		if err := validateBindCompatibility(meta, req, now, s.opts.RetentionTTL); err != nil {
 			return err
 		}
-		metas = append(metas, meta)
+		items = append(items, locatedMeta{meta: meta, metaPath: metaPath})
 	}
-	for _, meta := range metas {
+	for _, item := range items {
+		meta := item.meta
 		meta.Referenced = true
 		meta.Scope = req.Scope
 		meta.ChannelID = req.ChannelID
@@ -426,15 +730,11 @@ func (s *LocalDiskStore) BindMessage(_ context.Context, req BindRequest) error {
 			meta.MessageID = req.MessageID
 		}
 		meta.ExpiresAt = time.Time{}
-		metaPath, err := s.safePath(meta.ID, ".meta.json")
-		if err != nil {
-			return err
-		}
 		encoded, err := json.Marshal(meta)
 		if err != nil {
 			return fmt.Errorf("marshal bound attachment metadata: %w", err)
 		}
-		if err := atomicWriteFile(metaPath, encoded); err != nil {
+		if err := atomicWriteFile(item.metaPath, encoded); err != nil {
 			return err
 		}
 	}
@@ -448,14 +748,35 @@ func (s *LocalDiskStore) Delete(_ context.Context, id string) error {
 }
 
 func (s *LocalDiskStore) deleteLocked(id string) error {
+	if !IsValidID(id) {
+		return ErrInvalidID
+	}
+	entry, hasUsage := s.usage[id]
+	if !hasUsage {
+		if meta, err := s.readMetaLocked(id); err == nil {
+			entry = usageEntry{uploader: meta.UploaderIdentity, bytes: metaChargedBytes(meta)}
+			hasUsage = true
+		}
+	}
 	for _, suffix := range []string{".meta.json", ".orig", ".thumb"} {
-		p, err := s.safePath(id, suffix)
+		shardedPath, err := s.safeShardedPath(id, suffix)
 		if err != nil {
 			return err
 		}
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove attachment file %s: %w", filepath.Base(p), err)
+		if err := os.Remove(shardedPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove attachment file %s: %w", filepath.Base(shardedPath), err)
 		}
+		legacyPath, err := s.safeLegacyPath(id, suffix)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(legacyPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove attachment file %s: %w", filepath.Base(legacyPath), err)
+		}
+	}
+	s.pruneEmptyShardDirs(id)
+	if hasUsage {
+		removeUsageLocked(&s.totalBytes, s.perUploaderBytes, s.usage, id, entry)
 	}
 	return nil
 }
@@ -467,19 +788,12 @@ func (s *LocalDiskStore) CleanupOrphans(_ context.Context, now time.Time) (int, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	entries, err := os.ReadDir(s.rootDir)
+	ids, err := s.listMetaIDsLocked()
 	if err != nil {
-		return 0, fmt.Errorf("read attachment directory: %w", err)
+		return 0, err
 	}
 	removed := 0
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".meta.json") {
-			continue
-		}
-		id := strings.TrimSuffix(entry.Name(), ".meta.json")
-		if !IsValidID(id) {
-			continue
-		}
+	for _, id := range ids {
 		meta, err := s.readMetaLocked(id)
 		if err != nil {
 			continue
@@ -490,7 +804,31 @@ func (s *LocalDiskStore) CleanupOrphans(_ context.Context, now time.Time) (int, 
 			}
 		}
 	}
+	s.pruneAllEmptyShardDirsLocked()
 	return removed, nil
+}
+
+func (s *LocalDiskStore) pruneAllEmptyShardDirsLocked() {
+	entries, err := os.ReadDir(s.rootDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !isHexShardDir(entry.Name()) {
+			continue
+		}
+		lvl1Path := filepath.Join(s.rootDir, entry.Name())
+		subEntries, err := os.ReadDir(lvl1Path)
+		if err != nil {
+			continue
+		}
+		for _, sub := range subEntries {
+			if sub.IsDir() && isHexShardDir(sub.Name()) {
+				_ = os.Remove(filepath.Join(lvl1Path, sub.Name()))
+			}
+		}
+		_ = os.Remove(lvl1Path)
+	}
 }
 
 func atomicWriteFile(path string, data []byte) error {

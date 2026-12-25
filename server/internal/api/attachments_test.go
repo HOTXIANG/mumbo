@@ -374,3 +374,112 @@ func TestAttachmentUploadDownloadSecurityHeadersETagAndAccessControl(t *testing.
 		t.Fatalf("dm third-party download: got %d, want 403", rec.Code)
 	}
 }
+
+func TestAttachmentQuotaErrorMappingAndRecovery(t *testing.T) {
+	// Use an image larger than ThumbMaxDimension (160) so original and thumbnail differ (non-deduplicated).
+	pngBytes := makeSamplePNG(t, 320, 240)
+	proc, err := attachments.ProcessImage(pngBytes, attachments.ProcessOptions{ThumbMaxDimension: 160})
+	if err != nil {
+		t.Fatalf("ProcessImage: %v", err)
+	}
+	if proc.ETag == proc.ThumbETag {
+		t.Fatal("expected distinct ETags for non-deduplicated PNG test fixture")
+	}
+	oneItemBytes := int64(len(proc.Original) + len(proc.Thumb))
+
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	attStore, err := attachments.NewLocalDiskStore(t.TempDir(), attachments.StoreOptions{
+		OrphanTTL:        time.Hour,
+		MaxUploaderBytes: oneItemBytes,
+		MaxTotalBytes:    oneItemBytes * 2,
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewLocalDiskStore: %v", err)
+	}
+	cfg := config.Config{
+		ListenAddr:                      ":0",
+		LiveKitURL:                      "ws://localhost:7880",
+		LiveKitAPIKey:                   "devkey",
+		LiveKitAPISecret:                "secret-test-key",
+		ServerName:                      "Mumbo",
+		ServerVersion:                   "0.1.0",
+		ProtocolVersion:                 "1",
+		TokenTTL:                        time.Hour,
+		AttachmentMaxBytes:              1 << 20,
+		AttachmentUploadRateLimitPerMin: 60,
+		AttachmentThumbMaxDim:           160,
+	}
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	h := NewHandlerWithOptions(
+		cfg,
+		channel.NewStore(),
+		minter,
+		minter,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		WithACLStore(acl.NewMemoryStore()),
+		WithPolicyStore(policy.NewMemoryStore()),
+		WithMessageStore(message.NewMemoryStore()),
+		WithAttachmentStore(attStore),
+		WithAttachmentUploadRateLimiter(60, func() time.Time { return now }),
+	)
+
+	aliceAuth := mintBearerForTest(t, minter, "alice", "mumbo-root")
+	bobAuth := mintBearerForTest(t, minter, "bob", "mumbo-root")
+	charlieAuth := mintBearerForTest(t, minter, "charlie", "mumbo-root")
+
+	// Alice upload 1 succeeds (fills alice quota and half total quota).
+	rec := uploadMultipartAttachment(t, h, aliceAuth, "a1.png", pngBytes, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("alice upload 1: got %d, want 201 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Alice upload 2 hits per-uploader quota -> 413 attachment_quota_exceeded.
+	rec = uploadMultipartAttachment(t, h, aliceAuth, "a2.png", pngBytes, nil)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("alice upload 2: got %d, want 413 (%s)", rec.Code, rec.Body.String())
+	}
+	var errResp struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode 413 response: %v", err)
+	}
+	if errResp.Error.Code != "attachment_quota_exceeded" {
+		t.Fatalf("413 error.code = %q, want attachment_quota_exceeded", errResp.Error.Code)
+	}
+
+	// Bob upload 1 succeeds (fills total quota 2/2).
+	rec = uploadMultipartAttachment(t, h, bobAuth, "b1.png", pngBytes, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("bob upload 1: got %d, want 201 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Charlie upload 1 hits total storage quota -> 507 storage_full.
+	rec = uploadMultipartAttachment(t, h, charlieAuth, "c1.png", pngBytes, nil)
+	if rec.Code != http.StatusInsufficientStorage {
+		t.Fatalf("charlie upload 1: got %d, want 507 (%s)", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode 507 response: %v", err)
+	}
+	if errResp.Error.Code != "storage_full" {
+		t.Fatalf("507 error.code = %q, want storage_full", errResp.Error.Code)
+	}
+
+	// Advance clock past orphan TTL and clean up; Alice and Charlie can upload again.
+	now = now.Add(2 * time.Hour)
+	removed, err := attStore.CleanupOrphans(context.Background(), now)
+	if err != nil || removed != 2 {
+		t.Fatalf("CleanupOrphans: removed=%d err=%v", removed, err)
+	}
+	rec = uploadMultipartAttachment(t, h, aliceAuth, "a3.png", pngBytes, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("alice upload after cleanup: got %d, want 201 (%s)", rec.Code, rec.Body.String())
+	}
+}
