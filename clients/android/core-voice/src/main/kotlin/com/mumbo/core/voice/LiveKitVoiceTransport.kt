@@ -14,6 +14,7 @@ import io.livekit.android.AudioOptions
 import io.livekit.android.LiveKit
 import io.livekit.android.LiveKitOverrides
 import io.livekit.android.RoomOptions
+import io.livekit.android.audio.AudioHandler
 import io.livekit.android.audio.AudioProcessorOptions
 import io.livekit.android.audio.AudioSwitchHandler
 import io.livekit.android.e2ee.BaseKeyProvider
@@ -25,6 +26,7 @@ import io.livekit.android.room.participant.ConnectionQuality
 import io.livekit.android.room.track.RemoteAudioTrack
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.screencapture.ScreenCaptureParams
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,13 +66,18 @@ class LiveKitVoiceTransport(
 
     private val appContext: Context = context.applicationContext
     private var scope: CoroutineScope = newScope()
+    private val cleanupScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
     private val _state = MutableStateFlow(VoiceSessionSnapshot())
     override val state: StateFlow<VoiceSessionSnapshot> = _state.asStateFlow()
 
+    @Volatile
+    private var switchGeneration: Long = 0L
+    private var activeServerOrigin: String? = null
     private var room: Room? = null
     private var audioHandler: AudioSwitchHandler? = null
+    private var sharedAudioHandler: SharedAudioHandler? = null
     private val audioDeviceListener: (List<AudioDevice>, AudioDevice?) -> Unit = { devices, selected ->
         updateAudioDevices(devices, selected)
     }
@@ -87,24 +94,81 @@ class LiveKitVoiceTransport(
     private var lastStatsTimestampMs: Long? = null
 
     override suspend fun connect(joinToken: JoinTokenResponse) {
-        if (room != null) {
-            disconnect()
+        switchGeneration += 1L
+        val gen = switchGeneration
+
+        val existingRoom = room
+        val existingHandler = audioHandler
+        val existingSharedHandler = sharedAudioHandler
+        val nextOrigin = normalizedServerOriginKey(joinToken.url)
+        val isWarmSameServerSwitch = existingRoom != null &&
+            existingHandler != null &&
+            existingSharedHandler != null &&
+            activeServerOrigin != null &&
+            nextOrigin != null &&
+            activeServerOrigin == nextOrigin
+
+        if (isWarmSameServerSwitch && existingRoom != null && existingSharedHandler != null) {
+            // Pin the shared AudioSwitchHandler so async oldRoom.disconnect() cannot stop
+            // audio mode / Bluetooth SCO routing while the new Room connects.
+            existingSharedHandler.pin()
+            val oldEventJob = eventJob
+            val oldQosJob = qosJob
+            eventJob = null
+            qosJob = null
+            room = null
+            VoiceForegroundService.screenShareGuard.reset()
+            // Never share E2EE keys across rooms on warm switch.
+            keyProvider = null
+            activeE2EEConfig?.zeroize()
+            activeE2EEConfig = null
+            activeE2EEKeyIndex = 0
+            detachAndDisconnectOldRoomAsync(
+                oldRoom = existingRoom,
+                oldEventJob = oldEventJob,
+                oldQosJob = oldQosJob,
+            )
+        } else if (existingRoom != null || existingHandler != null) {
+            teardownRoom(keepAudioHandler = false)
         }
 
+        activeServerOrigin = nextOrigin
         activeChannelId = joinToken.channelId
         activeRoomName = joinToken.roomName
         lastConnectionQuality = MediaConnectionQuality.UNKNOWN
         lastBytesSent = null
         lastBytesReceived = null
         lastStatsTimestampMs = null
-        _state.update { it.copy(connectionState = VoiceConnectionState.Connecting(joinToken.roomName)) }
+        _state.update {
+            it.copy(
+                connectionState = VoiceConnectionState.Connecting(joinToken.roomName),
+                switchStatus = ChannelSwitchStatus(
+                    generation = gen,
+                    targetChannelId = joinToken.channelId,
+                    phase = ChannelSwitchPhase.CONNECTING_MEDIA,
+                    progress = ChannelSwitchPhase.CONNECTING_MEDIA.defaultProgress,
+                ),
+            )
+        }
 
-        val switchHandler = AudioSwitchHandler(appContext).apply {
-            audioMode = AudioManager.MODE_IN_COMMUNICATION
-            this.forceHandleAudioRouting = this@LiveKitVoiceTransport.forceHandleAudioRouting
-            registerAudioDeviceChangeListener(audioDeviceListener)
+        val switchHandler = if (isWarmSameServerSwitch && existingHandler != null) {
+            existingHandler.apply {
+                this.forceHandleAudioRouting = this@LiveKitVoiceTransport.forceHandleAudioRouting
+            }
+        } else {
+            AudioSwitchHandler(appContext).apply {
+                audioMode = AudioManager.MODE_IN_COMMUNICATION
+                this.forceHandleAudioRouting = this@LiveKitVoiceTransport.forceHandleAudioRouting
+                registerAudioDeviceChangeListener(audioDeviceListener)
+            }
+        }
+        val wrappedHandler = if (isWarmSameServerSwitch && existingSharedHandler != null) {
+            existingSharedHandler
+        } else {
+            SharedAudioHandler(switchHandler)
         }
         audioHandler = switchHandler
+        sharedAudioHandler = wrappedHandler
 
         val e2eeOptions = buildE2EEOptions()
         val roomOptions = RoomOptions(
@@ -113,58 +177,113 @@ class LiveKitVoiceTransport(
         val effectiveAudioProcessorOptions = overrideAudioProcessorOptions ?: audioProcessorOptions
         val overrides = LiveKitOverrides(
             audioOptions = AudioOptions(
-                audioHandler = switchHandler,
+                audioHandler = wrappedHandler,
                 audioProcessorOptions = effectiveAudioProcessorOptions,
             ),
         )
 
-        val newRoom = LiveKit.create(
-            appContext = appContext,
-            options = roomOptions,
-            overrides = overrides,
-        )
-        room = newRoom
-        registerChannelSwitchRpc(newRoom)
-        eventJob = ensureScope().launch {
-            newRoom.events.collect { event ->
-                handleRoomEvent(event, newRoom)
-            }
-        }
-
+        var newRoom: Room? = null
+        var newEventJob: Job? = null
         try {
-            newRoom.connect(url = joinToken.url, token = joinToken.token)
+            val createdRoom = LiveKit.create(
+                appContext = appContext,
+                options = roomOptions,
+                overrides = overrides,
+            )
+            newRoom = createdRoom
+            if (gen != switchGeneration) {
+                detachAndDisconnectOldRoomAsync(createdRoom, oldEventJob = null, oldQosJob = null)
+                return
+            }
+            room = createdRoom
+            registerChannelSwitchRpc(createdRoom)
+            val launchedEventJob = ensureScope().launch {
+                createdRoom.events.collect { event ->
+                    handleRoomEvent(event, createdRoom)
+                }
+            }
+            newEventJob = launchedEventJob
+            eventJob = launchedEventJob
+
+            createdRoom.connect(url = joinToken.url, token = joinToken.token)
+            if (gen != switchGeneration || room !== createdRoom) {
+                detachAndDisconnectOldRoomAsync(createdRoom, launchedEventJob, oldQosJob = null)
+                return
+            }
             val shouldEnableMic = !_state.value.isMuted && !_state.value.isDeafened
-            newRoom.localParticipant.setMicrophoneEnabled(shouldEnableMic)
-            applyRemoteAudioVolume(newRoom, deafened = _state.value.isDeafened)
+            createdRoom.localParticipant.setMicrophoneEnabled(shouldEnableMic)
+            applyRemoteAudioVolume(createdRoom, deafened = _state.value.isDeafened)
             updateAudioDevices(switchHandler.availableAudioDevices, switchHandler.selectedAudioDevice)
             _state.update {
                 it.copy(
                     connectionState = VoiceConnectionState.Connected(joinToken.roomName),
                     e2eeEnabled = e2eeOptions != null,
+                    switchStatus = ChannelSwitchStatus(
+                        generation = gen,
+                        targetChannelId = joinToken.channelId,
+                        phase = ChannelSwitchPhase.READY,
+                        progress = 1f,
+                    ),
                 )
             }
-            rebuildParticipants(newRoom)
-            startQoSPolling(newRoom)
+            rebuildParticipants(createdRoom)
+            startQoSPolling(createdRoom)
+        } catch (cancel: CancellationException) {
+            val created = newRoom
+            if (created != null && (gen != switchGeneration || room !== created)) {
+                detachAndDisconnectOldRoomAsync(created, newEventJob, oldQosJob = null)
+            } else if (gen == switchGeneration) {
+                teardownRoom(keepAudioHandler = false)
+                _state.update {
+                    it.copy(
+                        switchStatus = ChannelSwitchStatus(generation = gen),
+                    )
+                }
+            }
+            throw cancel
         } catch (err: Throwable) {
-            teardownRoom()
+            val created = newRoom
+            if (created != null && (gen != switchGeneration || room !== created)) {
+                detachAndDisconnectOldRoomAsync(created, newEventJob, oldQosJob = null)
+                throw err
+            }
+            if (gen != switchGeneration) {
+                throw err
+            }
+            teardownRoom(keepAudioHandler = false)
+            val safeMsg = ChannelSwitchStatus.sanitizeErrorMessage(
+                err.message ?: "Failed to connect to voice room",
+                joinToken.token,
+            )
             _state.update {
                 it.copy(
-                    connectionState = VoiceConnectionState.Failed(
-                        err.message ?: "Failed to connect to voice room",
-                    ),
+                    connectionState = VoiceConnectionState.Failed(safeMsg),
                     isScreenSharing = false,
                     isRecording = false,
                     e2eeEnabled = false,
                     mediaQoS = null,
                     participants = emptyList(),
+                    switchStatus = ChannelSwitchStatus(
+                        generation = gen,
+                        targetChannelId = joinToken.channelId,
+                        phase = ChannelSwitchPhase.FAILED,
+                        progress = ChannelSwitchPhase.CONNECTING_MEDIA.defaultProgress,
+                        errorMessage = safeMsg,
+                    ),
                 )
             }
             throw err
+        } finally {
+            if (isWarmSameServerSwitch) {
+                wrappedHandler.unpin()
+            }
         }
     }
 
     override suspend fun disconnect() {
-        teardownRoom()
+        switchGeneration += 1L
+        val nextGen = switchGeneration
+        teardownRoom(keepAudioHandler = false)
         activeChannelId = ""
         activeRoomName = ""
         mediaQoSSink?.invoke(null)
@@ -176,7 +295,21 @@ class LiveKitVoiceTransport(
                 e2eeEnabled = false,
                 mediaQoS = null,
                 participants = emptyList(),
+                switchStatus = ChannelSwitchStatus(generation = nextGen),
             )
+        }
+    }
+
+    override fun cancelChannelSwitch(generation: Long?) {
+        if (generation != null && generation != switchGeneration) return
+        switchGeneration += 1L
+        val nextGen = switchGeneration
+        _state.update { current ->
+            if (current.switchStatus.isActive) {
+                current.copy(switchStatus = ChannelSwitchStatus(generation = nextGen))
+            } else {
+                current
+            }
         }
     }
 
@@ -292,7 +425,8 @@ class LiveKitVoiceTransport(
         voiceProcessingPipeline?.redactedTelemetry()
 
     override fun release() {
-        teardownRoom()
+        switchGeneration += 1L
+        teardownRoom(keepAudioHandler = false)
         scope.cancel()
     }
 
@@ -363,7 +497,7 @@ class LiveKitVoiceTransport(
         qosJob = ensureScope().launch {
             while (isActive && room === targetRoom) {
                 val snapshot = collectQoSSnapshot(targetRoom)
-                if (snapshot != null) {
+                if (snapshot != null && room === targetRoom) {
                     val sanitized = ClientMcpBridge.sanitizeMediaQoS(snapshot)
                     _state.update { it.copy(mediaQoS = sanitized) }
                     mediaQoSSink?.invoke(sanitized)
@@ -559,7 +693,7 @@ class LiveKitVoiceTransport(
     private fun newScope(): CoroutineScope =
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private fun teardownRoom() {
+    private fun teardownRoom(keepAudioHandler: Boolean = false) {
         qosJob?.cancel()
         qosJob = null
         eventJob?.cancel()
@@ -571,8 +705,13 @@ class LiveKitVoiceTransport(
             runCatching { existing.release() }
         }
         room = null
-        audioHandler?.unregisterAudioDeviceChangeListener(audioDeviceListener)
-        audioHandler = null
+        if (!keepAudioHandler) {
+            sharedAudioHandler?.forceStop()
+            sharedAudioHandler = null
+            audioHandler?.unregisterAudioDeviceChangeListener(audioDeviceListener)
+            audioHandler = null
+            activeServerOrigin = null
+        }
         keyProvider = null
         activeE2EEConfig?.zeroize()
         activeE2EEConfig = null
@@ -581,6 +720,69 @@ class LiveKitVoiceTransport(
         lastBytesSent = null
         lastBytesReceived = null
         lastStatsTimestampMs = null
+    }
+
+    private fun detachAndDisconnectOldRoomAsync(
+        oldRoom: Room,
+        oldEventJob: Job?,
+        oldQosJob: Job?,
+    ) {
+        oldQosJob?.cancel()
+        oldEventJob?.cancel()
+        cleanupScope.launch {
+            runCatching { oldRoom.localParticipant.unregisterRpcMethod(ChannelSwitchValidator.RPC_METHOD) }
+            runCatching { oldRoom.disconnect() }
+            runCatching { oldRoom.release() }
+        }
+    }
+
+    private class SharedAudioHandler(
+        private val delegate: AudioHandler,
+    ) : AudioHandler {
+        private val lock = Any()
+        private var activeCount: Int = 0
+
+        override fun start() {
+            val shouldStart = synchronized(lock) {
+                activeCount += 1
+                activeCount == 1
+            }
+            if (shouldStart) {
+                delegate.start()
+            }
+        }
+
+        override fun stop() {
+            val shouldStop = synchronized(lock) {
+                if (activeCount <= 0) return@synchronized false
+                activeCount -= 1
+                activeCount == 0
+            }
+            if (shouldStop) {
+                delegate.stop()
+            }
+        }
+
+        fun pin() {
+            synchronized(lock) {
+                activeCount += 1
+            }
+        }
+
+        fun unpin() {
+            stop()
+        }
+
+        fun forceStop() {
+            val shouldStop = synchronized(lock) {
+                val wasActive = activeCount > 0
+                activeCount = 0
+                wasActive
+            }
+            if (shouldStop) {
+                delegate.stop()
+            }
+        }
     }
 
     private fun handleRoomEvent(event: RoomEvent, sourceRoom: Room) {
@@ -608,20 +810,32 @@ class LiveKitVoiceTransport(
             }
 
             is RoomEvent.FailedToConnect -> {
+                val safeMsg = ChannelSwitchStatus.sanitizeErrorMessage(
+                    event.error.message ?: "Failed to connect",
+                )
                 _state.update {
                     it.copy(
-                        connectionState = VoiceConnectionState.Failed(
-                            event.error.message ?: "Failed to connect",
-                        ),
+                        connectionState = VoiceConnectionState.Failed(safeMsg),
                         isScreenSharing = false,
                         isRecording = false,
                         participants = emptyList(),
+                        switchStatus = if (it.switchStatus.isActive) {
+                            ChannelSwitchStatus(
+                                generation = switchGeneration,
+                                targetChannelId = it.switchStatus.targetChannelId,
+                                phase = ChannelSwitchPhase.FAILED,
+                                progress = it.switchStatus.clampedProgress,
+                                errorMessage = safeMsg,
+                            )
+                        } else {
+                            it.switchStatus
+                        },
                     )
                 }
             }
 
             is RoomEvent.Disconnected -> {
-                val message = event.error?.message
+                val message = event.error?.message?.let { ChannelSwitchStatus.sanitizeErrorMessage(it) }
                 val nextState = if (!message.isNullOrBlank()) {
                     VoiceConnectionState.Failed(message)
                 } else {
@@ -639,6 +853,7 @@ class LiveKitVoiceTransport(
                         e2eeEnabled = false,
                         mediaQoS = null,
                         participants = emptyList(),
+                        switchStatus = ChannelSwitchStatus(generation = switchGeneration),
                     )
                 }
             }
@@ -688,6 +903,7 @@ class LiveKitVoiceTransport(
     }
 
     private fun rebuildParticipants(targetRoom: Room) {
+        if (room !== targetRoom) return
         val snapshot = _state.value
         val mapped = mutableListOf<VoiceParticipant>()
 

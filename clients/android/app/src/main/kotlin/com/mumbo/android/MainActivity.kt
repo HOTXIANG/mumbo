@@ -130,6 +130,8 @@ class MainActivity : ComponentActivity() {
                         onSearchQueryChange = viewModel::updateSearchQuery,
                         onRequestJoinChannel = ::requestJoinChannelWithPermission,
                         onLeaveChannel = viewModel::leaveChannel,
+                        onRetryChannelSwitch = viewModel::retryChannelSwitch,
+                        onDismissChannelSwitch = viewModel::dismissChannelSwitch,
                         onCreateChannel = { parentId, name, description ->
                             viewModel.createChannel(
                                 parentId = parentId,

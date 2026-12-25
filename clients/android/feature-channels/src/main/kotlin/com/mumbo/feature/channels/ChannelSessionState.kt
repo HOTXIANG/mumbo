@@ -11,6 +11,7 @@ import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.network.buildChannelTree
 import com.mumbo.core.network.filterChannelTree
 import com.mumbo.core.network.flattenChannelTree
+import com.mumbo.core.voice.ChannelSwitchStatus
 import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceParticipant
@@ -184,6 +185,8 @@ data class ChannelSessionUiState(
     val transmitMode: TransmitMode = TransmitMode.VAD,
     val isPttPressed: Boolean = false,
     val isLoading: Boolean = false,
+    val isRefreshingChannels: Boolean = false,
+    val switchStatus: ChannelSwitchStatus = ChannelSwitchStatus(),
     val feedback: FeedbackMessage? = null,
 ) {
     val participantsByChannel: Map<String, List<VoiceParticipant>>

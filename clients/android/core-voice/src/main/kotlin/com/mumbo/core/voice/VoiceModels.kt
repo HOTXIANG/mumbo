@@ -3,6 +3,151 @@ package com.mumbo.core.voice
 import com.mumbo.core.mcp.MediaQoSSnapshot
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import java.net.URI
+
+/**
+ * Sequential phases of a channel switch transition, aligned with
+ * `docs/ui-reference/channel-switch-transition/README.md`.
+ */
+enum class ChannelSwitchPhase(
+    val defaultProgress: Float,
+    val statusLabel: String,
+    val accessibilityLabel: String,
+) {
+    IDLE(0f, "", ""),
+    REQUESTING_TOKEN(0.15f, "Preparing…", "Preparing channel switch"),
+    CONNECTING_MEDIA(0.55f, "Connecting…", "Connecting voice audio"),
+    FINALIZING(0.90f, "Finalizing…", "Finalizing channel switch"),
+    READY(1f, "Ready", "Channel switch complete"),
+    FAILED(0f, "Failed", "Channel switch failed"),
+}
+
+/**
+ * Monotonic-generation-guarded channel switch status model.
+ * Secrets (JWTs, bearer tokens, E2EE keys, query strings) are strictly redacted in
+ * [sanitizeErrorMessage] and [toString].
+ */
+data class ChannelSwitchStatus(
+    val generation: Long = 0L,
+    val targetChannelId: String? = null,
+    val targetChannelName: String? = null,
+    val phase: ChannelSwitchPhase = ChannelSwitchPhase.IDLE,
+    val progress: Float = 0f,
+    val errorMessage: String? = null,
+) {
+    val isActive: Boolean
+        get() = phase == ChannelSwitchPhase.REQUESTING_TOKEN ||
+            phase == ChannelSwitchPhase.CONNECTING_MEDIA ||
+            phase == ChannelSwitchPhase.FINALIZING
+
+    val isFailed: Boolean
+        get() = phase == ChannelSwitchPhase.FAILED
+
+    val isVisible: Boolean
+        get() = isActive || isFailed
+
+    val clampedProgress: Float
+        get() = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 0f
+
+    val displayChannelName: String?
+        get() = targetChannelName?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun isTargeting(channelId: String): Boolean =
+        isActive && targetChannelId == channelId
+
+    val accessibilitySummary: String?
+        get() = when {
+            isActive -> {
+                val target = displayChannelName
+                if (target != null) "${phase.accessibilityLabel} to $target" else phase.accessibilityLabel
+            }
+
+            isFailed -> {
+                val target = displayChannelName?.let { " to $it" }.orEmpty()
+                val msg = errorMessage?.takeIf { it.isNotBlank() }
+                if (msg != null) "Channel switch$target failed: $msg" else "Channel switch$target failed"
+            }
+
+            else -> null
+        }
+
+    override fun toString(): String {
+        val safeName = displayChannelName?.let { name ->
+            if (JWT_REGEX.containsMatchIn(name)) "<redacted>" else name
+        }
+        return "ChannelSwitchStatus(generation=$generation, targetChannelId=$targetChannelId, " +
+            "targetChannelName=$safeName, phase=$phase, " +
+            "progress=$clampedProgress, errorMessage=${if (errorMessage != null) "<redacted>" else "null"})"
+    }
+
+    companion object {
+        const val MAX_ERROR_MESSAGE_LENGTH = 240
+        private val JWT_REGEX = Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
+        private val URL_QUERY_FRAGMENT_REGEX = Regex(
+            "(https?|wss?)://([^\\s/?#]+)(/[^\\s?#]*)?[?#][^\\s\"'<>]+",
+            RegexOption.IGNORE_CASE,
+        )
+        private val SECRET_KV_REGEX = Regex(
+            "(?i)(bearer\\s+|(?:token|api[_-]?secret|key|passphrase|password|secret)\\s*[=:]\\s*)([^\\s,;\"'&]+)",
+        )
+
+        /** Redacts JWTs, bearer/key/secret tokens, URL query strings, collapses newlines, and caps length. */
+        fun sanitizeErrorMessage(raw: String?, explicitSecret: String? = null): String {
+            var cleaned = raw?.trim().orEmpty()
+            if (cleaned.isEmpty()) return "Unable to switch channels."
+            // Strip URL query/fragment before inserting `<redacted>` placeholders (which contain `<`/`>`).
+            cleaned = URL_QUERY_FRAGMENT_REGEX.replace(cleaned, "$1://$2$3")
+            val secret = explicitSecret?.trim()
+            if (!secret.isNullOrEmpty()) {
+                cleaned = cleaned.replace(secret, "<redacted>")
+            }
+            cleaned = JWT_REGEX.replace(cleaned, "<redacted>")
+            cleaned = SECRET_KV_REGEX.replace(cleaned) { match -> "${match.groupValues[1]}<redacted>" }
+            cleaned = cleaned.replace('\r', ' ').replace('\n', ' ').trim()
+            if (cleaned.isEmpty()) return "Unable to switch channels."
+            return if (cleaned.length <= MAX_ERROR_MESSAGE_LENGTH) {
+                cleaned
+            } else {
+                cleaned.take(MAX_ERROR_MESSAGE_LENGTH - 1) + "…"
+            }
+        }
+    }
+}
+
+/**
+ * Returns a normalized `scheme://host:port` origin key for determining whether a warm
+ * same-server channel switch is safe. Fails closed on userinfo (`@`), backslashes,
+ * whitespace/control chars, non-HTTP(S)/WS(S) schemes, or invalid ports.
+ */
+internal fun normalizedServerOriginKey(urlString: String): String? {
+    val trimmed = urlString.trim()
+    if (trimmed.isEmpty() || trimmed.contains('\\')) return null
+    if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return null
+    val schemeSep = trimmed.indexOf("://")
+    if (schemeSep <= 0) return null
+    val afterScheme = trimmed.substring(schemeSep + 3)
+    val authorityEnd = afterScheme.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        .takeIf { it >= 0 } ?: afterScheme.length
+    val authority = afterScheme.substring(0, authorityEnd)
+    if (authority.contains('@')) return null
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    if (uri.rawUserInfo != null) return null
+    val scheme = uri.scheme?.lowercase() ?: return null
+    if (scheme != "ws" && scheme != "wss" && scheme != "http" && scheme != "https") return null
+    val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+    val port = when (val explicitPort = uri.port) {
+        -1 -> if (scheme == "wss" || scheme == "https") 443 else 80
+        in 1..65535 -> explicitPort
+        else -> return null
+    }
+    return "$scheme://$host:$port"
+}
+
+internal fun isSameServerOrigin(lhs: String, rhs: String): Boolean {
+    val lhsKey = normalizedServerOriginKey(lhs) ?: return false
+    val rhsKey = normalizedServerOriginKey(rhs) ?: return false
+    return lhsKey == rhsKey
+}
 
 /**
  * Connection lifecycle state for a voice room session.
@@ -199,4 +344,5 @@ data class VoiceSessionSnapshot(
     val selectedAudioDeviceId: String? = null,
     val mediaQoS: MediaQoSSnapshot? = null,
     val participants: List<VoiceParticipant> = emptyList(),
+    val switchStatus: ChannelSwitchStatus = ChannelSwitchStatus(),
 )

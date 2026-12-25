@@ -17,6 +17,7 @@ interface VoiceTransport {
 
     suspend fun connect(joinToken: JoinTokenResponse)
     suspend fun disconnect()
+    fun cancelChannelSwitch(generation: Long? = null) {}
     suspend fun setMuted(muted: Boolean)
     suspend fun setDeafened(deafened: Boolean)
     fun setForceHandleAudioRouting(enabled: Boolean) {}
@@ -45,7 +46,17 @@ class FakeVoiceTransport(
         private set
     var connectCallCount: Int = 0
         private set
+    var warmSwitchCallCount: Int = 0
+        private set
     var disconnectCallCount: Int = 0
+        private set
+    var cancelChannelSwitchCallCount: Int = 0
+        private set
+    var lastCancelledGeneration: Long? = null
+        private set
+    var currentSwitchGeneration: Long = 0L
+        private set
+    var lastConnectedOrigin: String? = null
         private set
     var failNextConnectWith: Throwable? = null
     var forceHandleAudioRouting: Boolean = false
@@ -59,17 +70,58 @@ class FakeVoiceTransport(
 
     override suspend fun connect(joinToken: JoinTokenResponse) {
         connectCallCount += 1
-        _state.update { it.copy(connectionState = VoiceConnectionState.Connecting(joinToken.roomName)) }
+        currentSwitchGeneration += 1L
+        val gen = currentSwitchGeneration
+        val nextOrigin = normalizedServerOriginKey(joinToken.url)
+        val isWarmSwitch = lastJoinToken != null &&
+            lastConnectedOrigin != null &&
+            nextOrigin != null &&
+            lastConnectedOrigin == nextOrigin
+
+        if (isWarmSwitch) {
+            warmSwitchCallCount += 1
+            // Never share E2EE key material across rooms on a warm switch.
+            currentE2EEConfig?.zeroize()
+            currentE2EEConfig = null
+            currentE2EEKeyIndex = 0
+        }
+
+        _state.update {
+            it.copy(
+                connectionState = VoiceConnectionState.Connecting(joinToken.roomName),
+                switchStatus = ChannelSwitchStatus(
+                    generation = gen,
+                    targetChannelId = joinToken.channelId,
+                    phase = ChannelSwitchPhase.CONNECTING_MEDIA,
+                    progress = ChannelSwitchPhase.CONNECTING_MEDIA.defaultProgress,
+                ),
+            )
+        }
 
         failNextConnectWith?.let { error ->
             failNextConnectWith = null
+            val safeMsg = ChannelSwitchStatus.sanitizeErrorMessage(error.message, joinToken.token)
             _state.update {
-                it.copy(connectionState = VoiceConnectionState.Failed(error.message ?: "Connect failed"))
+                it.copy(
+                    connectionState = VoiceConnectionState.Failed(safeMsg),
+                    switchStatus = ChannelSwitchStatus(
+                        generation = gen,
+                        targetChannelId = joinToken.channelId,
+                        phase = ChannelSwitchPhase.FAILED,
+                        progress = ChannelSwitchPhase.CONNECTING_MEDIA.defaultProgress,
+                        errorMessage = safeMsg,
+                    ),
+                )
             }
             throw error
         }
 
+        if (gen != currentSwitchGeneration) {
+            return
+        }
+
         lastJoinToken = joinToken
+        lastConnectedOrigin = nextOrigin
         _state.update { current ->
             val localParticipant = VoiceParticipant(
                 id = joinToken.identity,
@@ -83,13 +135,22 @@ class FakeVoiceTransport(
                 connectionState = VoiceConnectionState.Connected(joinToken.roomName),
                 e2eeEnabled = currentE2EEConfig != null,
                 participants = (listOf(localParticipant) + others).sortedBy { it.displayName.lowercase() },
+                switchStatus = ChannelSwitchStatus(
+                    generation = gen,
+                    targetChannelId = joinToken.channelId,
+                    phase = ChannelSwitchPhase.READY,
+                    progress = 1f,
+                ),
             )
         }
     }
 
     override suspend fun disconnect() {
         disconnectCallCount += 1
+        currentSwitchGeneration += 1L
+        val nextGen = currentSwitchGeneration
         lastJoinToken = null
+        lastConnectedOrigin = null
         currentE2EEConfig?.zeroize()
         currentE2EEConfig = null
         currentE2EEKeyIndex = 0
@@ -102,7 +163,23 @@ class FakeVoiceTransport(
                 e2eeEnabled = false,
                 mediaQoS = null,
                 participants = emptyList(),
+                switchStatus = ChannelSwitchStatus(generation = nextGen),
             )
+        }
+    }
+
+    override fun cancelChannelSwitch(generation: Long?) {
+        cancelChannelSwitchCallCount += 1
+        lastCancelledGeneration = generation
+        if (generation != null && generation != currentSwitchGeneration) return
+        currentSwitchGeneration += 1L
+        val nextGen = currentSwitchGeneration
+        _state.update { current ->
+            if (current.switchStatus.isActive) {
+                current.copy(switchStatus = ChannelSwitchStatus(generation = nextGen))
+            } else {
+                current
+            }
         }
     }
 
