@@ -62,6 +62,7 @@ public struct MessagesView: View {
     public let isLoadingHistory: Bool
     public let attachmentsByID: [String: MumboAttachment]
     public let directMessageTarget: DirectMessageTarget?
+    public let typingParticipants: [String]
     public let onClearDirectMessageTarget: (() -> Void)?
     public let onLoadMoreHistory: (() async -> Void)?
     public let onSendMessage: (String) async -> Bool
@@ -76,7 +77,13 @@ public struct MessagesView: View {
     @State private var isSending: Bool = false
     @State private var isLockedToBottom: Bool = true
     @State private var hasUnseenBelow: Bool = false
+    @State private var unseenCount: Int = 0
     @State private var scrollViewportHeight: CGFloat = 0
+    @State private var hoveredMessageID: UUID?
+    @State private var swipeRevealOffset: CGFloat = 0
+    @State private var isDraggingPhotoStack: Bool = false
+    @State private var knownMessageIDs: Set<UUID> = []
+    @State private var hasSeededInitialMessages: Bool = false
     @State private var attachmentQueue = MumboPendingAttachmentQueue()
     @State private var activeUploadTasks: [UUID: Task<Void, Never>] = [:]
     @State private var uploadNotice: String?
@@ -96,6 +103,8 @@ public struct MessagesView: View {
     @State private var isComposerFocused: Bool = false
     @StateObject private var quickLookFrameStore = MumboQuickLookFrameStore()
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
 
     private static let bottomAnchorID = "mumbo-chat-bottom-anchor"
 
@@ -113,6 +122,7 @@ public struct MessagesView: View {
         isLoadingHistory: Bool = false,
         attachmentsByID: [String: MumboAttachment] = [:],
         directMessageTarget: DirectMessageTarget? = nil,
+        typingParticipants: [String] = [],
         onClearDirectMessageTarget: (() -> Void)? = nil,
         onLoadMoreHistory: (() async -> Void)? = nil,
         onSendMessage: @escaping (String) async -> Bool,
@@ -132,6 +142,7 @@ public struct MessagesView: View {
         self.isLoadingHistory = isLoadingHistory
         self.attachmentsByID = attachmentsByID
         self.directMessageTarget = directMessageTarget
+        self.typingParticipants = typingParticipants
         self.onClearDirectMessageTarget = onClearDirectMessageTarget
         self.onLoadMoreHistory = onLoadMoreHistory
         self.onSendMessage = onSendMessage
@@ -176,8 +187,16 @@ public struct MessagesView: View {
         #endif
     }
 
+    private var latestSentOutgoingMessageID: UUID? {
+        visibleMessages.last(where: {
+            $0.senderID == localIdentity && $0.kind != .systemEvent && $0.deliveryState == .sent
+        })?.id
+    }
+
     public var body: some View {
         let timeline = MumboMessageGrouper.group(visibleMessages)
+        let separatorIDs = computeTimeSeparatorIDs(for: timeline)
+        let latestSentMineID = latestSentOutgoingMessageID
 
         VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
@@ -194,22 +213,64 @@ public struct MessagesView: View {
                                 ForEach(timeline) { item in
                                     switch item {
                                     case let .systemEvent(event):
-                                        systemEventPill(event)
-                                            .id(event.id)
+                                        VStack(spacing: 6) {
+                                            if separatorIDs.contains(item.id) {
+                                                timeSeparatorHeader(for: event.sentAt)
+                                            }
+                                            systemEventPill(event)
+                                        }
+                                        .id(event.id)
                                     case let .group(group):
+                                        let isMine = (group.senderID == localIdentity)
+                                        let isPM = (group.kind == .directMessage)
+                                        let showsGroupHeader = !isMine || isPM
+                                        let showSeparator = separatorIDs.contains(item.id)
+                                        let positions = IMessageBubblePosition.classifyGroup(group.messages)
+
+                                        if showSeparator {
+                                            timeSeparatorHeader(for: group.startedAt)
+                                        }
                                         Section {
                                             VStack(alignment: .leading, spacing: MumboChatStyle.timelineMessageSpacing) {
-                                                ForEach(group.messages) { message in
-                                                    messageRow(message)
-                                                        .id(message.id)
+                                                ForEach(Array(group.messages.enumerated()), id: \.element.id) { idx, message in
+                                                    let pos = positions.indices.contains(idx) ? positions[idx] : .single
+                                                    let isNewArrival = hasSeededInitialMessages && !knownMessageIDs.contains(message.id)
+                                                    messageRow(
+                                                        message,
+                                                        position: pos,
+                                                        latestSentOutgoingMessageID: latestSentMineID
+                                                    )
+                                                    .modifier(
+                                                        IMessageEntranceModifier(
+                                                            isOutgoing: message.senderID == localIdentity && message.kind != .directMessage,
+                                                            shouldAnimate: isNewArrival,
+                                                            reduceMotion: reduceMotion
+                                                        )
+                                                    )
+                                                    .id(message.id)
                                                 }
                                             }
                                             .padding(.bottom, 4)
                                         } header: {
-                                            stickyGroupHeader(group)
+                                            if showsGroupHeader {
+                                                stickyGroupHeader(group)
+                                            }
                                         }
                                     }
                                 }
+                            }
+
+                            if !typingParticipants.isEmpty {
+                                HStack {
+                                    IMessageTypingIndicatorBubble(participants: typingParticipants)
+                                    Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
+                                }
+                                .padding(.top, 2)
+                                .transition(
+                                    reduceMotion
+                                        ? .opacity
+                                        : .scale(scale: 0.90, anchor: .bottomLeading).combined(with: .opacity)
+                                )
                             }
 
                             Color.clear
@@ -235,6 +296,22 @@ public struct MessagesView: View {
                                 }
                         }
                     }
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 14)
+                            .onChanged { value in
+                                guard !isDraggingPhotoStack else { return }
+                                let dx = value.translation.width
+                                let dy = value.translation.height
+                                guard abs(dx) > abs(dy) * 1.4, dx < 0 else { return }
+                                let clamped = max(-IMessageBubbleMetrics.swipeTimestampRevealMax, dx * 0.72)
+                                swipeRevealOffset = clamped
+                            }
+                            .onEnded { _ in
+                                withAnimation(IMessageMotionTokens.swipeSnapBackAnimation(reduceMotion: reduceMotion)) {
+                                    swipeRevealOffset = 0
+                                }
+                            }
+                    )
                     .coordinateSpace(name: "mumbo-chat-scroll")
                     .background {
                         ZStack {
@@ -253,6 +330,12 @@ public struct MessagesView: View {
                             .allowsHitTesting(false)
                         }
                     }
+                    .onAppear {
+                        if !hasSeededInitialMessages {
+                            knownMessageIDs = Set(visibleMessages.map(\.id))
+                            hasSeededInitialMessages = true
+                        }
+                    }
                     .onPreferenceChange(BottomAnchorOffsetKey.self) { bottomMaxY in
                         guard scrollViewportHeight > 0 else { return }
                         let distanceFromBottom = bottomMaxY - scrollViewportHeight
@@ -261,39 +344,54 @@ public struct MessagesView: View {
                             isLockedToBottom = locked
                             if locked {
                                 hasUnseenBelow = false
+                                unseenCount = 0
                             }
                         }
                     }
-                    .onChange(of: visibleMessages.count) { _, _ in
+                    .onChange(of: visibleMessages.count) { oldCount, newCount in
                         guard let last = visibleMessages.last else { return }
                         let isMine = (last.senderID == localIdentity)
+                        let addedCount = max(1, newCount - oldCount)
                         if isLockedToBottom || isMine {
-                            withAnimation(.easeOut(duration: 0.2)) {
+                            withAnimation(IMessageMotionTokens.scrollToBottomAnimation(reduceMotion: reduceMotion)) {
                                 proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
                             }
                             hasUnseenBelow = false
-                        } else {
+                            unseenCount = 0
+                        } else if newCount > oldCount {
                             hasUnseenBelow = true
+                            unseenCount += addedCount
+                        }
+                        let currentIDs = Set(visibleMessages.map(\.id))
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 450_000_000)
+                            knownMessageIDs.formUnion(currentIDs)
                         }
                     }
-                    .overlay(alignment: .bottom) {
+                    .onChange(of: typingParticipants.isEmpty) { _, isEmpty in
+                        if !isEmpty && isLockedToBottom {
+                            withAnimation(IMessageMotionTokens.scrollToBottomAnimation(reduceMotion: reduceMotion)) {
+                                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                            }
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
                         if hasUnseenBelow && !isLockedToBottom {
-                            Button {
+                            scrollToBottomButton {
                                 hasUnseenBelow = false
+                                unseenCount = 0
                                 isLockedToBottom = true
-                                withAnimation(.easeOut(duration: 0.2)) {
+                                withAnimation(IMessageMotionTokens.scrollToBottomAnimation(reduceMotion: reduceMotion)) {
                                     proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
                                 }
-                            } label: {
-                                Label("New messages", systemImage: "arrow.down")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .modifier(ChatGlassCapsuleModifier(isElevated: true))
                             }
-                            .buttonStyle(.plain)
-                            .padding(.bottom, 10)
-                            .accessibilityLabel("Jump to latest messages")
+                            .padding(.trailing, 16)
+                            .padding(.bottom, 12)
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .scale(scale: 0.85, anchor: .bottomTrailing).combined(with: .opacity)
+                            )
                         }
                     }
                     .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -561,12 +659,91 @@ public struct MessagesView: View {
             .background(isMine ? Color.accentColor : Color.secondary, in: Circle())
     }
 
-    private func messageRow(_ message: MumboChatMessage) -> some View {
+    private func computeTimeSeparatorIDs(for timeline: [MumboMessageTimelineItem]) -> Set<String> {
+        var ids = Set<String>()
+        var previousDate: Date?
+        for item in timeline {
+            let itemDate: Date
+            switch item {
+            case let .systemEvent(event):
+                itemDate = event.sentAt
+            case let .group(group):
+                itemDate = group.startedAt
+            }
+            if IMessageTimeSeparatorHelper.shouldShowSeparator(
+                previousDate: previousDate,
+                currentDate: itemDate
+            ) {
+                ids.insert(item.id)
+            }
+            switch item {
+            case let .systemEvent(event):
+                previousDate = event.sentAt
+            case let .group(group):
+                previousDate = group.lastSentAt
+            }
+        }
+        return ids
+    }
+
+    private func timeSeparatorHeader(for date: Date) -> some View {
+        HStack {
+            Spacer()
+            Text(IMessageTimeSeparatorHelper.formattedSeparatorLabel(for: date))
+                .font(.caption2.weight(.medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+            Spacer()
+        }
+        .padding(.vertical, 4)
+        .accessibilityLabel("Sent \(IMessageTimeSeparatorHelper.formattedSeparatorLabel(for: date))")
+    }
+
+    private func scrollToBottomButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "arrow.down")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(
+                        width: IMessageBubbleMetrics.scrollToBottomButtonSize,
+                        height: IMessageBubbleMetrics.scrollToBottomButtonSize
+                    )
+                    .modifier(ChatCircularGlassButtonModifier())
+
+                if unseenCount > 0 {
+                    Text(unseenCount > 99 ? "99+" : "\(unseenCount)")
+                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, unseenCount > 9 ? 4 : 0)
+                        .frame(minWidth: 16, minHeight: 16)
+                        .background(Color.accentColor, in: Capsule())
+                        .offset(x: 4, y: -4)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(unseenCount > 0 ? "Jump to \(unseenCount) new messages" : "Jump to latest messages")
+    }
+
+    private func messageRow(
+        _ message: MumboChatMessage,
+        position: IMessageBubblePosition = .single,
+        latestSentOutgoingMessageID: UUID? = nil
+    ) -> some View {
         let isMine = (message.senderID == localIdentity)
         let isPM = (message.kind == .directMessage)
+        let isOutgoingSide = isMine && !isPM
         let isFriend = !isMine && (socialPreferences[message.senderID]?.isFriend ?? false)
         let isFailed = (message.deliveryState == .failed)
-        let usesOutgoingAccentText = isMine && !isPM && !isFailed
+        let usesOutgoingAccentText = isOutgoingSide && !isFailed
+        let hasTrailingAttachments = !message.attachmentIDs.isEmpty
+        let showsTail = IMessageBubblePosition.effectiveShowsTail(
+            position: position,
+            hasTrailingAttachments: hasTrailingAttachments
+        )
+        let side: IMessageBubbleSide = isOutgoingSide ? .trailing : .leading
         let bubbleStyle: ChatBubbleGlassModifier.Style = {
             if isFailed { return .failed }
             if isPM { return .directMessage }
@@ -574,79 +751,147 @@ public struct MessagesView: View {
             if isMine { return .outgoing }
             return .incoming
         }()
-        return HStack(alignment: .bottom, spacing: 6) {
-            if isMine && !isPM {
-                Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
-                    .contentShape(Rectangle())
-                    .onTapGesture { dismissComposerFocus() }
-            }
+        let deliveryCaption = IMessageDeliveryCaption.resolve(
+            for: message,
+            isMine: isMine,
+            latestSentOutgoingMessageID: latestSentOutgoingMessageID
+        )
+        let isHoveringRow = (hoveredMessageID == message.id)
+        let swipeRevealProgress = min(1.0, max(0.0, abs(swipeRevealOffset) / IMessageBubbleMetrics.swipeTimestampRevealMax))
+        let timestampLabel = IMessageTimeSeparatorHelper.formattedHoverTimestamp(for: message.sentAt)
 
-            VStack(alignment: isMine && !isPM ? .trailing : .leading, spacing: 6) {
-                if !message.body.isEmpty {
-                    RestrictedMessageBodyView(
-                        text: message.body,
-                        isMarkdown: message.format == .markdown,
-                        isOutgoing: usesOutgoingAccentText
-                    )
-                    .padding(.horizontal, MumboChatStyle.bubbleHorizontalPadding)
-                    .padding(.vertical, MumboChatStyle.bubbleVerticalPadding)
-                    .modifier(ChatBubbleGlassModifier(style: bubbleStyle))
+        return ZStack(alignment: .trailing) {
+            HStack(alignment: .bottom, spacing: 6) {
+                if isOutgoingSide {
+                    Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
+                        .contentShape(Rectangle())
+                        .onTapGesture { dismissComposerFocus() }
                 }
 
-                if !message.attachmentIDs.isEmpty {
-                    HStack(alignment: .bottom, spacing: 8) {
-                        ForEach(Array(message.attachmentIDs.enumerated()), id: \.offset) { index, attID in
-                            if let onLoadAttachmentData {
-                                ImageAttachmentCardView(
-                                    attachmentID: attID,
-                                    metadata: attachmentsByID[attID],
-                                    maxWidth: MumboChatStyle.imageMaxWidth,
-                                    maxHeight: MumboChatStyle.imageMaxHeight,
-                                    cornerRadius: MumboChatStyle.attachmentCornerRadius,
-                                    isOpening: activeOpeningAttachmentID == attID,
-                                    frameStore: quickLookFrameStore,
-                                    onHoverChange: { hovering in
-                                        #if os(macOS)
-                                        if hovering {
-                                            macQuickLookController.setHovered(attID)
-                                        } else {
-                                            macQuickLookController.clearHoveredIfMatching(attID)
-                                        }
-                                        #endif
-                                    },
-                                    loadData: onLoadAttachmentData,
-                                    onTap: {
-                                        #if os(macOS)
-                                        macQuickLookController.setSelected(attID)
-                                        #else
-                                        quickLookState.setSelected(attID)
-                                        #endif
-                                        openAttachmentInNativeViewer(
-                                            attachmentIDs: message.attachmentIDs,
-                                            initialIndex: index
-                                        )
-                                    }
-                                )
-                            } else {
-                                Label("Image attachment", systemImage: "photo")
-                                    .font(.caption)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .modifier(ChatBubbleGlassModifier(style: .incoming))
-                            }
-                        }
+                #if os(macOS)
+                if isOutgoingSide && isHoveringRow && swipeRevealProgress < 0.05 {
+                    Text(timestampLabel)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .padding(.bottom, 6)
+                        .transition(.opacity)
+                }
+                #endif
+
+                VStack(alignment: isOutgoingSide ? .trailing : .leading, spacing: 4) {
+                    if !message.body.isEmpty {
+                        RestrictedMessageBodyView(
+                            text: message.body,
+                            isMarkdown: message.format == .markdown,
+                            isOutgoing: usesOutgoingAccentText
+                        )
+                        .padding(.horizontal, MumboChatStyle.bubbleHorizontalPadding)
+                        .padding(.vertical, MumboChatStyle.bubbleVerticalPadding)
+                        .modifier(
+                            ChatBubbleGlassModifier(
+                                style: bubbleStyle,
+                                position: position,
+                                side: side,
+                                showsTail: showsTail,
+                                layoutDirection: layoutDirection
+                            )
+                        )
+                        .padding(
+                            side == .trailing ? .trailing : .leading,
+                            IMessageBubbleMetrics.tailWidth
+                        )
                     }
+
+                    if !message.attachmentIDs.isEmpty {
+                        IMessagePhotoStackView(
+                            attachmentIDs: message.attachmentIDs,
+                            attachmentsByID: attachmentsByID,
+                            isOutgoing: isOutgoingSide,
+                            openingAttachmentID: activeOpeningAttachmentID,
+                            frameStore: quickLookFrameStore,
+                            onHoverChange: { attID, hovering in
+                                #if os(macOS)
+                                if hovering {
+                                    macQuickLookController.setHovered(attID)
+                                } else {
+                                    macQuickLookController.clearHoveredIfMatching(attID)
+                                }
+                                #endif
+                            },
+                            onDragActiveChange: { active in
+                                isDraggingPhotoStack = active
+                                if active && swipeRevealOffset != 0 {
+                                    swipeRevealOffset = 0
+                                }
+                            },
+                            loadData: onLoadAttachmentData,
+                            onOpenQuickLook: { groupIDs, tappedIndex in
+                                if groupIDs.indices.contains(tappedIndex) {
+                                    let selectedID = groupIDs[tappedIndex]
+                                    #if os(macOS)
+                                    macQuickLookController.setSelected(selectedID)
+                                    #else
+                                    quickLookState.setSelected(selectedID)
+                                    #endif
+                                }
+                                openAttachmentInNativeViewer(
+                                    attachmentIDs: groupIDs,
+                                    initialIndex: tappedIndex
+                                )
+                            }
+                        )
+                        .padding(
+                            side == .trailing ? .trailing : .leading,
+                            IMessageBubbleMetrics.tailWidth
+                        )
+                    }
+
+                    deliveryStatusRow(for: message, caption: deliveryCaption)
+                        .padding(
+                            side == .trailing ? .trailing : .leading,
+                            IMessageBubbleMetrics.tailWidth
+                        )
                 }
 
-                deliveryStatusRow(for: message)
-            }
+                #if os(macOS)
+                if !isOutgoingSide && isHoveringRow && swipeRevealProgress < 0.05 {
+                    Text(timestampLabel)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .padding(.bottom, 6)
+                        .transition(.opacity)
+                }
+                #endif
 
-            if !isMine || isPM {
-                Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
-                    .contentShape(Rectangle())
-                    .onTapGesture { dismissComposerFocus() }
+                if !isOutgoingSide {
+                    Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
+                        .contentShape(Rectangle())
+                        .onTapGesture { dismissComposerFocus() }
+                }
+            }
+            .offset(x: swipeRevealOffset)
+
+            if swipeRevealProgress > 0.05 {
+                Text(timestampLabel)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .opacity(swipeRevealProgress)
+                    .frame(width: IMessageBubbleMetrics.swipeTimestampRevealMax - 6, alignment: .trailing)
+                    .offset(x: IMessageBubbleMetrics.swipeTimestampRevealMax + swipeRevealOffset)
+                    .allowsHitTesting(false)
             }
         }
+        #if os(macOS)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                if hovering {
+                    hoveredMessageID = message.id
+                } else if hoveredMessageID == message.id {
+                    hoveredMessageID = nil
+                }
+            }
+        }
+        #endif
         .background {
             Color.clear
                 .contentShape(Rectangle())
@@ -655,9 +900,12 @@ public struct MessagesView: View {
     }
 
     @ViewBuilder
-    private func deliveryStatusRow(for message: MumboChatMessage) -> some View {
-        switch message.deliveryState {
-        case .sent:
+    private func deliveryStatusRow(
+        for message: MumboChatMessage,
+        caption: IMessageDeliveryCaption
+    ) -> some View {
+        switch caption {
+        case .none:
             EmptyView()
         case .sending:
             HStack(spacing: 4) {
@@ -667,12 +915,17 @@ public struct MessagesView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-        case .failed:
+        case .delivered:
+            Text("Delivered")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.top, 1)
+        case let .failed(reason):
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.circle.fill")
                     .font(.caption2)
                     .foregroundStyle(.red)
-                Text(message.failureReason ?? "Not sent")
+                Text(reason)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.red)
                 if let onRetryMessage {
@@ -1468,6 +1721,47 @@ private struct ChatGlassCapsuleModifier: ViewModifier {
     }
 }
 
+private struct IMessageEntranceModifier: ViewModifier {
+    let isOutgoing: Bool
+    let shouldAnimate: Bool
+    let reduceMotion: Bool
+
+    @State private var isRevealed: Bool = false
+
+    func body(content: Content) -> some View {
+        let initialOffset = IMessageMotionTokens.entranceOffset(
+            isOutgoing: isOutgoing,
+            reduceMotion: reduceMotion
+        )
+        let initialScale = IMessageMotionTokens.entranceScale(
+            isOutgoing: isOutgoing,
+            reduceMotion: reduceMotion
+        )
+
+        content
+            .opacity(shouldAnimate && !isRevealed ? 0 : 1)
+            .scaleEffect(
+                shouldAnimate && !isRevealed ? initialScale : 1.0,
+                anchor: isOutgoing ? .bottomTrailing : .bottomLeading
+            )
+            .offset(
+                x: shouldAnimate && !isRevealed ? initialOffset.width : 0,
+                y: shouldAnimate && !isRevealed ? initialOffset.height : 0
+            )
+            .onAppear {
+                guard shouldAnimate, !isRevealed else { return }
+                withAnimation(
+                    IMessageMotionTokens.messageEntranceAnimation(
+                        isOutgoing: isOutgoing,
+                        reduceMotion: reduceMotion
+                    )
+                ) {
+                    isRevealed = true
+                }
+            }
+    }
+}
+
 private struct ChatBubbleGlassModifier: ViewModifier {
     enum Style {
         case outgoing
@@ -1479,9 +1773,18 @@ private struct ChatBubbleGlassModifier: ViewModifier {
 
     @Environment(\.colorScheme) private var colorScheme
     let style: Style
+    let position: IMessageBubblePosition
+    let side: IMessageBubbleSide
+    let showsTail: Bool
+    let layoutDirection: LayoutDirection
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: MumboChatStyle.bubbleCornerRadius, style: .continuous)
+        let shape = IMessageBubbleShape(
+            position: position,
+            side: side,
+            showsTail: showsTail,
+            layoutDirection: layoutDirection
+        )
         if style == .outgoing {
             content
                 .background {
@@ -1507,7 +1810,7 @@ private struct ChatBubbleGlassModifier: ViewModifier {
                             shape.fill(wash)
                         }
                     }
-                    .glassEffect(liquidGlassSpec, in: .rect(cornerRadius: MumboChatStyle.bubbleCornerRadius))
+                    .glassEffect(liquidGlassSpec, in: shape)
                     .overlay(
                         shape.strokeBorder(borderColor, lineWidth: borderWidth)
                     )
@@ -1567,7 +1870,7 @@ private struct ChatBubbleGlassModifier: ViewModifier {
     }
     #endif
 
-    private func fallbackBody(_ content: Content, shape: RoundedRectangle) -> some View {
+    private func fallbackBody(_ content: Content, shape: IMessageBubbleShape) -> some View {
         content
             .background {
                 fallbackBackground
