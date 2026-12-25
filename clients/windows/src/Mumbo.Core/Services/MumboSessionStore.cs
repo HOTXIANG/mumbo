@@ -84,6 +84,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private MumboApiClient? _apiClient;
     private string? _activeJoinToken;
     private string? _activeJoinTokenChannelId;
+    private string? _adminBearerToken;
+    private string? _adminCsrfToken;
+    private bool _canModerateParticipants;
     private string? _activeVoiceServerUrl;
     private ulong _switchGeneration;
     private CancellationTokenSource? _switchCts;
@@ -2725,7 +2728,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public MumboAttachmentCache AttachmentCache => _attachmentCache;
 
-    internal bool HasActiveJoinToken
+    public bool HasActiveJoinToken
     {
         get
         {
@@ -3268,6 +3271,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         WipeEphemeralWhipSession();
         ResetLiveStageLocalState(clearChannelStreams: true);
         ClearJoinTokenAndAttachmentState();
+        ClearModeratorSession();
         _activeVoiceServerUrl = null;
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
         if (_transport.ConnectionState != VoiceConnectionState.Disconnected)
@@ -3330,6 +3334,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         ResetLiveStageLocalState(clearChannelStreams: true);
         await StopEventStreamAsync().ConfigureAwait(false);
         ClearJoinTokenAndAttachmentState(restartEventStream: false);
+        ClearModeratorSession();
         _activeVoiceServerUrl = null;
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
         await StopPresencePollingAsync().ConfigureAwait(false);
@@ -3780,6 +3785,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         WipeEphemeralWhipSession();
         ResetLiveStageLocalState(clearChannelStreams: false);
         ClearJoinTokenAndAttachmentState();
+        ClearModeratorSession();
         _activeVoiceServerUrl = null;
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
         string? previousChannelId = ActiveChannelId;
@@ -7344,5 +7350,369 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         return null;
+    }
+
+    // =========================================================================
+    // Participant Move (ACL Endpoint + Moderator Fallback, NeoMumble v3 / #536)
+    // =========================================================================
+
+    /// <summary>Whether the active session holds moderator privileges for participant moves.</summary>
+    public bool CanModerateParticipants
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _canModerateParticipants;
+            }
+        }
+    }
+
+    /// <summary>Configures or clears moderator credentials used for fallback participant moves.</summary>
+    public void SetModeratorSession(string? adminBearerToken, string? csrfToken = null, bool canModerate = true)
+    {
+        lock (_stateSync)
+        {
+            _adminBearerToken = string.IsNullOrWhiteSpace(adminBearerToken) ? null : adminBearerToken.Trim();
+            _adminCsrfToken = string.IsNullOrWhiteSpace(csrfToken) ? null : csrfToken.Trim();
+            _canModerateParticipants = canModerate && (_adminBearerToken is not null || _adminCsrfToken is not null);
+        }
+
+        OnPropertyChanged(nameof(CanModerateParticipants));
+    }
+
+    /// <summary>Clears any cached moderator credentials.</summary>
+    public void ClearModeratorSession()
+    {
+        lock (_stateSync)
+        {
+            _adminBearerToken = null;
+            _adminCsrfToken = null;
+            _canModerateParticipants = false;
+        }
+
+        OnPropertyChanged(nameof(CanModerateParticipants));
+    }
+
+    /// <summary>Returns whether moving <paramref name="participant"/> from <paramref name="sourceChannelId"/> is permitted.</summary>
+    public bool CanMoveParticipant(
+        string? sourceChannelId,
+        string? targetChannelId,
+        ParticipantState participant)
+    {
+        ArgumentNullException.ThrowIfNull(participant);
+        if (string.IsNullOrWhiteSpace(sourceChannelId))
+        {
+            return false;
+        }
+
+        if (targetChannelId is not null && string.Equals(sourceChannelId, targetChannelId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (participant.IsLocal)
+        {
+            return targetChannelId is not null
+                || _channels.Any(c => !string.Equals(c.Id, sourceChannelId, StringComparison.Ordinal));
+        }
+
+        if (CanModerateParticipants)
+        {
+            return targetChannelId is not null
+                || _channels.Any(c => !string.Equals(c.Id, sourceChannelId, StringComparison.Ordinal));
+        }
+
+        Channel? source = _channels.FirstOrDefault(c => string.Equals(c.Id, sourceChannelId, StringComparison.Ordinal));
+        if (source?.MyPermissions?.Move != true)
+        {
+            return false;
+        }
+
+        if (targetChannelId is not null)
+        {
+            Channel? target = _channels.FirstOrDefault(c => string.Equals(c.Id, targetChannelId, StringComparison.Ordinal));
+            return target?.MyPermissions?.Move == true;
+        }
+
+        return _channels.Any(c =>
+            !string.Equals(c.Id, sourceChannelId, StringComparison.Ordinal)
+            && c.MyPermissions?.Move == true);
+    }
+
+    /// <summary>Formats a move error into an actionable message without exposing secrets.</summary>
+    public static string DescribeMoveError(Exception error) => error switch
+    {
+        MumboApiException apiEx => ParticipantMoveResolver.DescribeMoveError(
+            (int)apiEx.StatusCode, apiEx.ErrorCode, apiEx.Message),
+        _ => $"Move failed: {ChannelSwitchStatus.SanitizeError(error.Message)}",
+    };
+
+    /// <summary>
+    /// Moves a participant between channels:
+    /// self moves route through <see cref="JoinChannelAsync"/>; peer moves call
+    /// <c>POST /api/v1/channels/{id}/participants/{identity}/move</c> with
+    /// <c>Authorization: Bearer &lt;activeJoinToken&gt;</c> and fall back cleanly to
+    /// <see cref="MumboApiClient.AdminMoveParticipantAsync"/> when <see cref="CanModerateParticipants"/>
+    /// is true and either the join token is absent or ACL move returns <c>403 move_permission_denied</c>.
+    /// Validates <c>(sessionScopeGeneration, serverKey, identity, activeJoinToken)</c> across every await.
+    /// </summary>
+    public async Task<ParticipantMoveResult> MoveParticipantAsync(
+        string sourceChannelId,
+        string targetChannelId,
+        string identity,
+        string? reason = null,
+        string? password = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(sourceChannelId)
+            || string.IsNullOrWhiteSpace(targetChannelId)
+            || string.IsNullOrWhiteSpace(identity))
+        {
+            return new ParticipantMoveResult(false, ErrorCode: "invalid_request", ErrorMessage: "Invalid move parameters.");
+        }
+
+        string trimmedSource = sourceChannelId.Trim();
+        string trimmedTarget = targetChannelId.Trim();
+        string trimmedIdentity = identity.Trim();
+
+        if (string.Equals(trimmedSource, trimmedTarget, StringComparison.Ordinal))
+        {
+            return new ParticipantMoveResult(false, ErrorCode: "same_channel", ErrorMessage: "Participant is already in that channel.");
+        }
+
+        bool isSelf = string.Equals(trimmedIdentity, ActiveBookmark?.Identity, StringComparison.Ordinal)
+            || (ParticipantsByChannel.TryGetValue(trimmedSource, out IReadOnlyList<ParticipantState>? sourceList)
+                && sourceList.Any(p => p.IsLocal && string.Equals(p.Identity, trimmedIdentity, StringComparison.Ordinal)));
+
+        if (isSelf)
+        {
+            await JoinChannelAsync(trimmedTarget, cancellationToken).ConfigureAwait(false);
+            bool joined = string.Equals(ActiveChannelId, trimmedTarget, StringComparison.Ordinal);
+            return new ParticipantMoveResult(Succeeded: joined);
+        }
+
+        SessionScopeSnapshot scope;
+        bool canModerate;
+        string? adminBearer;
+        string? adminCsrf;
+        lock (_stateSync)
+        {
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+            canModerate = _canModerateParticipants;
+            adminBearer = _adminBearerToken;
+            adminCsrf = _adminCsrfToken;
+        }
+
+        if (scope.Client is null)
+        {
+            const string msg = "Not connected to a server.";
+            PushToast("Move failed", msg, ToastSeverity.Error);
+            return new ParticipantMoveResult(false, ErrorCode: "not_connected", ErrorMessage: msg);
+        }
+
+        string targetName = _channels.FirstOrDefault(c => string.Equals(c.Id, trimmedTarget, StringComparison.Ordinal))?.Name ?? trimmedTarget;
+        string participantName = ParticipantsByChannel.TryGetValue(trimmedSource, out IReadOnlyList<ParticipantState>? parts)
+            ? (parts.FirstOrDefault(p => string.Equals(p.Identity, trimmedIdentity, StringComparison.Ordinal))?.DisplayName ?? trimmedIdentity)
+            : trimmedIdentity;
+
+        string? normalizedReason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim();
+        string? token = scope.JoinToken?.Trim();
+        if (string.IsNullOrEmpty(token))
+        {
+            if (canModerate)
+            {
+                return await AdminMoveParticipantInternalAsync(
+                    scope, trimmedSource, trimmedTarget, trimmedIdentity,
+                    participantName, targetName, normalizedReason,
+                    adminBearer, adminCsrf, cancellationToken).ConfigureAwait(false);
+            }
+
+            const string msg = "Join a voice channel before moving participants.";
+            PushToast("Move failed", msg, ToastSeverity.Error);
+            return new ParticipantMoveResult(false, ErrorCode: "unauthorized", ErrorMessage: msg);
+        }
+
+        try
+        {
+            var req = new MoveChannelParticipantRequest(
+                TargetChannelId: trimmedTarget,
+                Reason: normalizedReason,
+                Password: string.IsNullOrEmpty(password) ? null : password);
+
+            MoveChannelParticipantResponse response = await scope.Client.MoveChannelParticipantAsync(
+                trimmedSource, trimmedIdentity, req, token, cancellationToken).ConfigureAwait(false);
+
+            bool stillCurrent;
+            lock (_stateSync)
+            {
+                stillCurrent = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+            }
+
+            if (!stillCurrent)
+            {
+                return new ParticipantMoveResult(false, ErrorCode: "stale_scope");
+            }
+
+            try
+            {
+                await RefreshChannelsAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Best-effort refresh; check scope before reporting success.
+            }
+
+            lock (_stateSync)
+            {
+                stillCurrent = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+            }
+
+            if (!stillCurrent)
+            {
+                return new ParticipantMoveResult(false, ErrorCode: "stale_scope");
+            }
+
+            PushToast("Participant moved", $"Moved {participantName} to {targetName}.", ToastSeverity.Success);
+            return new ParticipantMoveResult(Succeeded: true, MoveMode: response.MoveMode);
+        }
+        catch (MumboApiException ex)
+        {
+            bool stillCurrent;
+            lock (_stateSync)
+            {
+                stillCurrent = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+            }
+
+            if (!stillCurrent)
+            {
+                return new ParticipantMoveResult(false, ErrorCode: "stale_scope");
+            }
+
+            int status = (int)ex.StatusCode;
+            if (status == 403 && string.Equals(ex.ErrorCode, "move_permission_denied", StringComparison.Ordinal) && canModerate)
+            {
+                return await AdminMoveParticipantInternalAsync(
+                    scope, trimmedSource, trimmedTarget, trimmedIdentity,
+                    participantName, targetName, normalizedReason,
+                    adminBearer, adminCsrf, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (status == 403 && (string.Equals(ex.ErrorCode, "channel_password_required", StringComparison.Ordinal)
+                || string.Equals(ex.ErrorCode, "invalid_channel_password", StringComparison.Ordinal)))
+            {
+                bool isInvalid = string.Equals(ex.ErrorCode, "invalid_channel_password", StringComparison.Ordinal);
+                string promptMessage = isInvalid
+                    ? "Incorrect target channel password. Please try again."
+                    : "Target channel requires a password.";
+                return new ParticipantMoveResult(
+                    Succeeded: false,
+                    RequiresPassword: true,
+                    IsInvalidPassword: isInvalid,
+                    ErrorCode: ex.ErrorCode,
+                    ErrorMessage: promptMessage);
+            }
+
+            string userMessage = ParticipantMoveResolver.DescribeMoveError(status, ex.ErrorCode, ex.Message);
+            PushToast("Move failed", userMessage, ToastSeverity.Error);
+            return new ParticipantMoveResult(false, ErrorCode: ex.ErrorCode, ErrorMessage: userMessage);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            bool stillCurrent;
+            lock (_stateSync)
+            {
+                stillCurrent = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+            }
+
+            if (!stillCurrent)
+            {
+                return new ParticipantMoveResult(false, ErrorCode: "stale_scope");
+            }
+
+            string userMessage = DescribeMoveError(ex);
+            PushToast("Move failed", userMessage, ToastSeverity.Error);
+            return new ParticipantMoveResult(false, ErrorCode: "move_failed", ErrorMessage: userMessage);
+        }
+    }
+
+    private async Task<ParticipantMoveResult> AdminMoveParticipantInternalAsync(
+        SessionScopeSnapshot scope,
+        string sourceChannelId,
+        string targetChannelId,
+        string identity,
+        string participantName,
+        string targetName,
+        string? reason,
+        string? adminBearerToken,
+        string? adminCsrfToken,
+        CancellationToken cancellationToken)
+    {
+        string? roomName = _channels
+            .FirstOrDefault(c => string.Equals(c.Id, sourceChannelId, StringComparison.Ordinal))
+            ?.RoomName;
+        if (string.IsNullOrWhiteSpace(roomName))
+        {
+            const string msg = "Unable to resolve participant's current room.";
+            PushToast("Move failed", msg, ToastSeverity.Error);
+            return new ParticipantMoveResult(false, ErrorCode: "channel_not_found", ErrorMessage: msg, UsedAdminFallback: true);
+        }
+
+        try
+        {
+            var req = new AdminMoveRequest(targetChannelId, reason);
+            MoveChannelParticipantResponse response = await scope.Client!.AdminMoveParticipantAsync(
+                roomName, identity, req, adminBearerToken, adminCsrfToken, cancellationToken).ConfigureAwait(false);
+
+            bool stillCurrent;
+            lock (_stateSync)
+            {
+                stillCurrent = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+            }
+
+            if (!stillCurrent)
+            {
+                return new ParticipantMoveResult(false, ErrorCode: "stale_scope", UsedAdminFallback: true);
+            }
+
+            try
+            {
+                await RefreshChannelsAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Best-effort refresh; check scope before reporting success.
+            }
+
+            lock (_stateSync)
+            {
+                stillCurrent = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+            }
+
+            if (!stillCurrent)
+            {
+                return new ParticipantMoveResult(false, ErrorCode: "stale_scope", UsedAdminFallback: true);
+            }
+
+            PushToast("Participant moved", $"Moved {participantName} to {targetName}.", ToastSeverity.Success);
+            return new ParticipantMoveResult(Succeeded: true, MoveMode: response.MoveMode, UsedAdminFallback: true);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            bool stillCurrent;
+            lock (_stateSync)
+            {
+                stillCurrent = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+            }
+
+            if (!stillCurrent)
+            {
+                return new ParticipantMoveResult(false, ErrorCode: "stale_scope", UsedAdminFallback: true);
+            }
+
+            string userMessage = DescribeMoveError(ex);
+            PushToast("Move failed", userMessage, ToastSeverity.Error);
+            return new ParticipantMoveResult(false, ErrorCode: "move_failed", ErrorMessage: userMessage, UsedAdminFallback: true);
+        }
     }
 }

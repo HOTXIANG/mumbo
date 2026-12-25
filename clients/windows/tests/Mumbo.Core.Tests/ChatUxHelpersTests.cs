@@ -397,4 +397,167 @@ public sealed class ChatUxHelpersTests
         Assert.False(QuickLookKeyboardGuard.ShouldClearFocusOnBlankPointer(false, true, false));
         Assert.False(QuickLookKeyboardGuard.ShouldClearFocusOnBlankPointer(false, false, true));
     }
+
+    // -------------------------------------------------------------------------
+    // NeoMumble Chrome v3 (#536): Concentric Pill, Pull Search, Drag-to-Move
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(20.0, 3.0, 1.0)]
+    [InlineData(24.0, 3.0, 1.0)]
+    [InlineData(28.0, 3.0, 1.0)]
+    [InlineData(32.0, 3.0, 1.0)]
+    [InlineData(40.0, 3.0, 1.0)]
+    [InlineData(44.0, 4.0, 1.5)]
+    public void ConcentricSenderPillMath_MaintainsStrictConcentricityAcrossScales(
+        double contentHeight,
+        double inset,
+        double borderThickness)
+    {
+        ConcentricSenderPillMetrics m = ConcentricSenderPillMath.Compute(contentHeight, inset, borderThickness);
+
+        Assert.Equal(m.OuterHeight / 2.0, m.CornerRadius, precision: 6);
+        Assert.Equal(m.OuterHeight - (2.0 * m.UniformInset), m.AvatarDiameter, precision: 6);
+        Assert.Equal(m.AvatarDiameter / 2.0, m.AvatarRadius, precision: 6);
+        Assert.Equal(m.CornerRadius, m.AvatarCenterX, precision: 6);
+        Assert.Equal(m.CornerRadius, m.AvatarCenterY, precision: 6);
+        Assert.Equal(m.UniformInset + m.AvatarRadius, m.AvatarCenterX, precision: 6);
+
+        (double peerL, double peerT, double peerR, double peerB) =
+            ConcentricSenderPillMath.GetPaddingTuple(m, isLocal: false, borderThickness);
+        Assert.Equal(m.UniformInset, peerL + borderThickness, precision: 6);
+        Assert.Equal(m.UniformInset, peerT + borderThickness, precision: 6);
+        Assert.Equal(m.UniformInset, peerB + borderThickness, precision: 6);
+        Assert.Equal(m.TrailingPadding, peerR + borderThickness, precision: 6);
+
+        (double localL, double localT, double localR, double localB) =
+            ConcentricSenderPillMath.GetPaddingTuple(m, isLocal: true, borderThickness);
+        Assert.Equal(m.UniformInset, localR + borderThickness, precision: 6);
+        Assert.Equal(m.UniformInset, localT + borderThickness, precision: 6);
+        Assert.Equal(m.UniformInset, localB + borderThickness, precision: 6);
+        Assert.Equal(m.TrailingPadding, localL + borderThickness, precision: 6);
+    }
+
+    [Fact]
+    public void ConcentricSenderPillMath_HandlesThickBorderAndBadInputs()
+    {
+        ConcentricSenderPillMetrics thick = ConcentricSenderPillMath.Compute(24.0, uniformInset: 1.0, borderThickness: 3.0);
+        Assert.Equal(3.0, thick.UniformInset, precision: 6);
+        Assert.Equal(thick.OuterHeight - 6.0, thick.AvatarDiameter, precision: 6);
+
+        ConcentricSenderPillMetrics bad = ConcentricSenderPillMath.Compute(double.NaN, double.NegativeInfinity, -1.0);
+        Assert.True(bad.OuterHeight >= ConcentricSenderPillMath.MinAvatarDiameter);
+        Assert.Equal(bad.OuterHeight / 2.0, bad.CornerRadius, precision: 6);
+    }
+
+    [Fact]
+    public void SidebarSearchState_FollowsV3PullShortcutFocusAndQueryTransitions()
+    {
+        var state = new SidebarSearchState();
+
+        // Hidden by default
+        Assert.False(state.ShouldShowBar);
+        Assert.False(state.IsFocused);
+
+        // Sub-threshold pull does not reveal
+        Assert.False(state.OnPullOffsetChanged(SidebarSearchState.RevealThreshold - 1.0));
+        Assert.False(state.ShouldShowBar);
+
+        // NaN / negative offsets ignored
+        Assert.False(state.OnPullOffsetChanged(double.NaN));
+        Assert.False(state.OnPullOffsetChanged(-10.0));
+        Assert.False(state.ShouldShowBar);
+
+        // Pull >= 28pt reveals without focusing
+        Assert.True(state.OnPullOffsetChanged(SidebarSearchState.RevealThreshold));
+        Assert.True(state.ShouldShowBar);
+        Assert.False(state.IsFocused);
+
+        // Dismiss while query empty collapses
+        state.Dismiss();
+        Assert.False(state.ShouldShowBar);
+
+        // Ctrl+F reveals AND focuses
+        state.OnShortcutTriggered();
+        Assert.True(state.ShouldShowBar);
+        Assert.True(state.IsFocused);
+
+        // Non-empty query pins bar visible even after blur/dismiss
+        state.OnQueryChanged("ops");
+        state.OnFocusChanged(false);
+        Assert.True(state.ShouldShowBar);
+        state.Dismiss();
+        Assert.True(state.ShouldShowBar);
+
+        // Clearing query while unfocused collapses cleanly
+        state.OnQueryChanged("   ");
+        Assert.False(state.ShouldShowBar);
+
+        // ClearAndCollapse resets everything
+        state.OnShortcutTriggered();
+        state.OnQueryChanged("maya");
+        state.ClearAndCollapse();
+        Assert.False(state.ShouldShowBar);
+        Assert.False(state.IsFocused);
+        Assert.Equal(string.Empty, state.Query);
+
+        Assert.Equal(0, SidebarSearchState.GetTransitionDurationMs(animationsEnabled: false));
+        Assert.True(SidebarSearchState.GetTransitionDurationMs(animationsEnabled: true) > 0);
+    }
+
+    [Fact]
+    public void ParticipantMoveResolver_RoutesDropsAndValidatesPayloads()
+    {
+        var permsMove = new EffectivePermissions(Move: true);
+        var permsNoMove = new EffectivePermissions(Move: false);
+        var channels = new List<Channel>
+        {
+            new("lobby", null, "Lobby", "", 0, 0, "mumbo-lobby", "2026-12-25T00:00:00Z", MyPermissions: permsMove),
+            new("ops", "lobby", "Ops", "", 1, 0, "mumbo-ops", "2026-12-25T00:00:00Z", MyPermissions: permsMove),
+            new("locked", "lobby", "Locked", "", 2, 0, "mumbo-locked", "2026-12-25T00:00:00Z", MyPermissions: permsNoMove),
+        };
+
+        Assert.True(ParticipantMoveResolver.CanDragParticipant(isLocal: true, "locked", channels, canModerateParticipants: false));
+        Assert.False(ParticipantMoveResolver.CanDragParticipant(isLocal: false, "locked", channels, canModerateParticipants: false));
+        Assert.True(ParticipantMoveResolver.CanDragParticipant(isLocal: false, "locked", channels, canModerateParticipants: true));
+        Assert.True(ParticipantMoveResolver.CanDragParticipant(isLocal: false, "lobby", channels, canModerateParticipants: false));
+
+        Assert.Equal(
+            ParticipantMoveActionKind.RejectInvalidInput,
+            ParticipantMoveResolver.ResolveDrop("", "ops", "maya", false, true, true, true, false));
+        Assert.Equal(
+            ParticipantMoveActionKind.RejectSameChannel,
+            ParticipantMoveResolver.ResolveDrop("lobby", "lobby", "maya", true, true, true, true, true));
+        Assert.Equal(
+            ParticipantMoveActionKind.JoinSelf,
+            ParticipantMoveResolver.ResolveDrop("lobby", "ops", "self", true, false, false, false, false));
+        Assert.Equal(
+            ParticipantMoveActionKind.AclMovePeer,
+            ParticipantMoveResolver.ResolveDrop("lobby", "ops", "maya", false, true, true, true, false));
+        Assert.Equal(
+            ParticipantMoveActionKind.AdminMovePeer,
+            ParticipantMoveResolver.ResolveDrop("lobby", "ops", "maya", false, true, true, hasActiveJoinToken: false, canModerateParticipants: true));
+        Assert.Equal(
+            ParticipantMoveActionKind.AdminMovePeer,
+            ParticipantMoveResolver.ResolveDrop("lobby", "locked", "maya", false, false, false, hasActiveJoinToken: true, canModerateParticipants: true));
+        Assert.Equal(
+            ParticipantMoveActionKind.RejectUnauthorized,
+            ParticipantMoveResolver.ResolveDrop("lobby", "locked", "maya", false, true, false, hasActiveJoinToken: true, canModerateParticipants: false));
+
+        var payload = new DraggedParticipantPayload("lobby", "maya", "Maya", IsLocal: false);
+        string json = ParticipantMoveResolver.SerializePayload(payload);
+        Assert.True(ParticipantMoveResolver.TryDeserializePayload(json, out DraggedParticipantPayload? roundTripped));
+        Assert.Equal(payload, roundTripped);
+        Assert.False(ParticipantMoveResolver.TryDeserializePayload("{not-json", out _));
+        Assert.False(ParticipantMoveResolver.TryDeserializePayload("{\"SourceChannelId\":\"\",\"Identity\":\"maya\"}", out _));
+    }
+
+    [Fact]
+    public void DarkAndLightUnreadBadges_MeetWcagContrastRatio()
+    {
+        double lightRatio = WcagContrastHelper.ComputeContrastRatio((0xFF, 0xFF, 0xFF), (0x00, 0x5E, 0xC4));
+        double darkRatio = WcagContrastHelper.ComputeContrastRatio((0xFF, 0xFF, 0xFF), (0x00, 0x66, 0xCC));
+        Assert.True(lightRatio >= WcagContrastHelper.MinimumNormalTextRatio, $"Light ratio {lightRatio:F2}");
+        Assert.True(darkRatio >= WcagContrastHelper.MinimumNormalTextRatio, $"Dark ratio {darkRatio:F2}");
+    }
 }

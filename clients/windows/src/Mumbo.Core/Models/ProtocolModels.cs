@@ -35,7 +35,20 @@ public sealed record Channel(
     [property: JsonPropertyName("allow_screen_share")] bool AllowScreenShare = false,
     [property: JsonPropertyName("allow_video")] bool AllowVideo = false,
     [property: JsonPropertyName("unread_count")] int? UnreadCount = null,
-    [property: JsonPropertyName("last_read_message_id")] string? LastReadMessageId = null);
+    [property: JsonPropertyName("last_read_message_id")] string? LastReadMessageId = null,
+    [property: JsonPropertyName("my_permissions")] EffectivePermissions? MyPermissions = null);
+
+/// <summary>Effective ACL permissions for the caller on a channel (matching protocol/openapi.yaml).</summary>
+public sealed record EffectivePermissions(
+    [property: JsonPropertyName("traverse")] bool Traverse = false,
+    [property: JsonPropertyName("enter")] bool Enter = false,
+    [property: JsonPropertyName("speak")] bool Speak = false,
+    [property: JsonPropertyName("text_message")] bool TextMessage = false,
+    [property: JsonPropertyName("screen_share")] bool ScreenShare = false,
+    [property: JsonPropertyName("screen_share_audio")] bool ScreenShareAudio = false,
+    [property: JsonPropertyName("camera")] bool Camera = false,
+    [property: JsonPropertyName("write_acl")] bool WriteAcl = false,
+    [property: JsonPropertyName("move")] bool Move = false);
 
 /// <summary>Response payload from GET /api/v1/channels.</summary>
 public sealed record ChannelsResponse(
@@ -158,7 +171,9 @@ public sealed record ParticipantState(
     bool IsServerDeafened = false,
     double LocalVolume = ParticipantAudioPreference.DefaultVolume,
     bool IsLocalMuted = false,
-    float AudioLevel = 0f);
+    float AudioLevel = 0f,
+    string? AvatarUrl = null,
+    byte[]? AvatarBytes = null);
 
 /// <summary>Per-user local playback preferences mirroring NeoMumble UserAudioSettings.</summary>
 public sealed record ParticipantAudioPreference(
@@ -2028,3 +2043,50 @@ public static class VideoFrameSwizzle
         return requiredDst;
     }
 }
+
+/// <summary>Request payload for POST /api/v1/channels/{id}/participants/{identity}/move.</summary>
+public sealed record MoveChannelParticipantRequest(
+    [property: JsonPropertyName("target_channel_id")] string TargetChannelId,
+    [property: JsonPropertyName("reason")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Reason = null,
+    [property: JsonPropertyName("password")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Password = null)
+{
+    public override string ToString() =>
+        $"MoveChannelParticipantRequest {{ TargetChannelId = {TargetChannelId}, Reason = {(Reason is null ? "null" : "[SET]")}, Password = {(Password is null ? "null" : "[REDACTED]")} }}";
+}
+
+/// <summary>Request payload for POST /api/v1/admin/rooms/{roomName}/participants/{identity}/move.</summary>
+public sealed record AdminMoveRequest(
+    [property: JsonPropertyName("target_channel_id")] string TargetChannelId,
+    [property: JsonPropertyName("reason")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Reason = null);
+
+/// <summary>
+/// Response payload from ACL and admin moderation endpoints (aligned with OpenAPI AdminModerationResponse).
+/// </summary>
+public sealed record MoveChannelParticipantResponse(
+    [property: JsonPropertyName("room_name")] string RoomName,
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("action")] string Action,
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("reason")] string? Reason = null,
+    [property: JsonPropertyName("muted")] bool? Muted = null,
+    [property: JsonPropertyName("deafened")] bool? Deafened = null,
+    [property: JsonPropertyName("was_muted_before_deafen")] bool? WasMutedBeforeDeafen = null,
+    [property: JsonPropertyName("can_subscribe")] bool? CanSubscribe = null,
+    [property: JsonPropertyName("muted_track_sids")] IReadOnlyList<string>? MutedTrackSids = null,
+    [property: JsonPropertyName("target_channel_id")] string? TargetChannelId = null,
+    [property: JsonPropertyName("destination_room")] string? DestinationRoom = null,
+    [property: JsonPropertyName("move_mode")] string? MoveMode = null,
+    [property: JsonPropertyName("request_id")] string? RequestId = null);
+
+/// <summary>Outcome of a participant move operation surfaced to the UI without exposing secrets.</summary>
+public sealed record ParticipantMoveResult(
+    bool Succeeded,
+    bool RequiresPassword = false,
+    bool IsInvalidPassword = false,
+    string? ErrorCode = null,
+    string? ErrorMessage = null,
+    string? MoveMode = null,
+    bool UsedAdminFallback = false);

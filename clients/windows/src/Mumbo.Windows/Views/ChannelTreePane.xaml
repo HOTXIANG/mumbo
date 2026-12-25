@@ -22,7 +22,7 @@
             BorderBrush="{StaticResource TreePaneBorderBrush}"
             BorderThickness="1"
             PointerPressed="BlankArea_PointerPressed">
-        <Grid RowSpacing="8">
+        <Grid RowSpacing="0">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
@@ -39,28 +39,65 @@
                             TabIndex="9999"
                             UseSystemFocusVisuals="False" />
 
-            <!-- Row 0: Live Search / Filter Box -->
-            <Grid Grid.Row="0">
-                <TextBox x:Name="SearchBox"
-                         PlaceholderText="Filter channels &amp; participants..."
-                         FontSize="13"
-                         Padding="30,5,10,5"
-                         CornerRadius="12"
-                         Background="{StaticResource TreeSearchBgBrush}"
-                         BorderBrush="{StaticResource TreeSearchBorderBrush}"
-                         BorderThickness="1"
-                         TextChanged="SearchBox_TextChanged" />
-                <FontIcon Glyph="&#xE721;"
-                          FontSize="12"
-                          Foreground="{StaticResource TreeMutedTextBrush}"
-                          HorizontalAlignment="Left"
-                          VerticalAlignment="Center"
-                          Margin="10,0,0,0"
-                          IsHitTestVisible="False" />
-            </Grid>
+            <!-- Row 0: Hidden-by-default pull-to-reveal / Ctrl+F capsule search bar (0px when collapsed) -->
+            <Border x:Name="SearchBarHost"
+                    Grid.Row="0"
+                    Height="0"
+                    Opacity="0"
+                    Margin="0"
+                    Visibility="Collapsed">
+                <Border.RenderTransform>
+                    <TranslateTransform x:Name="SearchBarTransform" Y="-8" />
+                </Border.RenderTransform>
+                <Grid VerticalAlignment="Top">
+                    <TextBox x:Name="SearchBox"
+                             Height="32"
+                             MinHeight="32"
+                             PlaceholderText="Filter channels or users"
+                             FontSize="13"
+                             Padding="32,0,28,0"
+                             CornerRadius="16"
+                             VerticalContentAlignment="Center"
+                             Background="{StaticResource TreeSearchBgBrush}"
+                             BorderBrush="{StaticResource TreeSearchBorderBrush}"
+                             BorderThickness="1"
+                             AutomationProperties.Name="Filter channels or users"
+                             TextChanged="SearchBox_TextChanged"
+                             GotFocus="SearchBox_GotFocus"
+                             LostFocus="SearchBox_LostFocus"
+                             KeyDown="SearchBox_KeyDown" />
+                    <FontIcon Glyph="&#xE721;"
+                              FontSize="12"
+                              Foreground="{StaticResource TreeMutedTextBrush}"
+                              HorizontalAlignment="Left"
+                              VerticalAlignment="Center"
+                              Margin="11,0,0,0"
+                              IsHitTestVisible="False" />
+                    <Button x:Name="SearchClearButton"
+                            Width="22"
+                            Height="22"
+                            MinWidth="22"
+                            MinHeight="22"
+                            Padding="0"
+                            Margin="0,0,5,0"
+                            CornerRadius="11"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Center"
+                            Visibility="Collapsed"
+                            AutomationProperties.Name="Clear channel search"
+                            ToolTipService.ToolTip="Clear search"
+                            Click="SearchClearButton_Click">
+                        <FontIcon Glyph="&#xE711;"
+                                  FontSize="10"
+                                  Foreground="{StaticResource TreeMutedTextBrush}" />
+                    </Button>
+                </Grid>
+            </Border>
 
             <!-- Row 1: Compact Section Header & Channel Count -->
-            <Grid Grid.Row="1" Margin="4,0,4,0">
+            <Grid Grid.Row="1" Margin="4,0,4,8">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
@@ -91,6 +128,10 @@
                               Background="Transparent"
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled"
+                              ManipulationMode="TranslateY,System"
+                              ManipulationDelta="TreeScrollViewer_ManipulationDelta"
+                              PointerWheelChanged="TreeScrollViewer_PointerWheelChanged"
+                              ViewChanged="TreeScrollViewer_ViewChanged"
                               PointerPressed="BlankArea_PointerPressed">
                     <StackPanel x:Name="TreeItemsPanel"
                                 Spacing="6"

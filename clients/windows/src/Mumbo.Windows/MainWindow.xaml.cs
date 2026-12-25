@@ -2,10 +2,13 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
+using Microsoft.UI.Text;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Interop;
@@ -210,6 +213,8 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ChannelDeleteRequested += ChannelTreePane_ChannelDeleteRequested;
         ChannelTreePane.ParticipantAudioSettingsRequested += ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested += ChannelTreePane_ParticipantMuteToggleRequested;
+        ChannelTreePane.ParticipantMoveRequested += ChannelTreePane_ParticipantMoveRequested;
+        ChannelTreePane.ParticipantMovePickerRequested += ChannelTreePane_ParticipantMovePickerRequested;
         ChannelTreePane.GoLiveRequested += ChannelTreePane_GoLiveRequested;
         ChannelTreePane.WatchLiveRequested += ChannelTreePane_WatchLiveRequested;
 
@@ -257,6 +262,8 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ChannelDeleteRequested -= ChannelTreePane_ChannelDeleteRequested;
         ChannelTreePane.ParticipantAudioSettingsRequested -= ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested -= ChannelTreePane_ParticipantMuteToggleRequested;
+        ChannelTreePane.ParticipantMoveRequested -= ChannelTreePane_ParticipantMoveRequested;
+        ChannelTreePane.ParticipantMovePickerRequested -= ChannelTreePane_ParticipantMovePickerRequested;
         ChannelTreePane.GoLiveRequested -= ChannelTreePane_GoLiveRequested;
         ChannelTreePane.WatchLiveRequested -= ChannelTreePane_WatchLiveRequested;
 
@@ -633,7 +640,9 @@ public sealed partial class MainWindow : Window
                 GetAnimationsEnabled(),
                 BuildLiveStreamCountsMap(),
                 _session.GetChannelUnreadCountsSnapshot(),
-                _session.CanDeleteChannel);
+                _session.CanDeleteChannel,
+                _session.HasActiveJoinToken,
+                _session.CanModerateParticipants);
 
             LiveStageView.RefreshFromSession(_session.ActiveChannelId ?? _session.SelectedChannelId);
             UpdateMessagesPane();
@@ -2704,6 +2713,217 @@ public sealed partial class MainWindow : Window
         catch
         {
             // Error toast is already surfaced by MumboSessionStore.
+        }
+    }
+
+    private void RootGrid_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (!_session.IsConnected || ChannelTreePane.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        if (e.Key != global::Windows.System.VirtualKey.F)
+        {
+            return;
+        }
+
+        static bool IsDown(global::Windows.System.VirtualKey key) =>
+            (InputKeyboardSource.GetKeyStateForCurrentThread(key) & global::Windows.UI.Core.CoreVirtualKeyStates.Down) ==
+            global::Windows.UI.Core.CoreVirtualKeyStates.Down;
+
+        bool ctrlDown = IsDown(global::Windows.System.VirtualKey.Control);
+        bool altOrWinDown = IsDown(global::Windows.System.VirtualKey.Menu)
+            || IsDown(global::Windows.System.VirtualKey.LeftWindows)
+            || IsDown(global::Windows.System.VirtualKey.RightWindows);
+
+        if (ctrlDown && !altOrWinDown)
+        {
+            ChannelTreePane.ShowAndFocusSearch();
+            e.Handled = true;
+        }
+    }
+
+    private async void ChannelTreePane_ParticipantMoveRequested(object? sender, ParticipantMoveRequestEventArgs e)
+    {
+        await MoveParticipantWithPasswordFlowAsync(
+            e.SourceChannelId,
+            e.TargetChannelId,
+            e.Identity,
+            e.DisplayName);
+    }
+
+    private async void ChannelTreePane_ParticipantMovePickerRequested(object? sender, ParticipantMovePickerRequestEventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        IReadOnlyList<Channel> channels = _session.Channels;
+        if (channels.Count < 2)
+        {
+            return;
+        }
+
+        var searchBox = new TextBox
+        {
+            PlaceholderText = "Filter channels",
+            CornerRadius = new CornerRadius(14),
+            Margin = new Thickness(0, 0, 0, 8),
+        };
+        AutomationProperties.SetName(searchBox, "Filter destination channels");
+
+        var listView = new ListView
+        {
+            Height = 280,
+            SelectionMode = ListViewSelectionMode.Single,
+        };
+
+        void PopulateList(string filter)
+        {
+            listView.Items.Clear();
+            string q = filter.Trim();
+            foreach (Channel ch in channels)
+            {
+                if (q.Length > 0 && !ch.Name.Contains(q, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                bool isCurrent = string.Equals(ch.Id, e.SourceChannelId, StringComparison.Ordinal);
+                bool canMove = !isCurrent && _session.CanMoveParticipant(e.SourceChannelId, ch.Id, e.Participant);
+                var label = new StackPanel { Orientation = Orientation.Vertical, Spacing = 1 };
+                label.Children.Add(new TextBlock
+                {
+                    Text = $"# {ch.Name}",
+                    FontWeight = FontWeights.Medium,
+                    Opacity = canMove ? 1.0 : 0.45,
+                });
+                if (isCurrent)
+                {
+                    label.Children.Add(new TextBlock
+                    {
+                        Text = "Current channel",
+                        FontSize = 11,
+                        Opacity = 0.6,
+                    });
+                }
+                else if (!canMove)
+                {
+                    label.Children.Add(new TextBlock
+                    {
+                        Text = "Move permission required",
+                        FontSize = 11,
+                        Opacity = 0.6,
+                    });
+                }
+
+                var item = new ListViewItem
+                {
+                    Content = label,
+                    Tag = ch.Id,
+                    IsEnabled = canMove,
+                };
+                listView.Items.Add(item);
+            }
+        }
+
+        PopulateList(string.Empty);
+        searchBox.TextChanged += (_, _) => PopulateList(searchBox.Text ?? string.Empty);
+
+        var body = new StackPanel { Spacing = 4, MinWidth = 320 };
+        body.Children.Add(searchBox);
+        body.Children.Add(listView);
+
+        var dialog = new ContentDialog
+        {
+            Title = $"Move {e.Participant.DisplayName}",
+            Content = body,
+            PrimaryButtonText = "Move",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            IsPrimaryButtonEnabled = false,
+            XamlRoot = RootGrid.XamlRoot,
+        };
+
+        listView.SelectionChanged += (_, _) =>
+        {
+            dialog.IsPrimaryButtonEnabled = listView.SelectedItem is ListViewItem { IsEnabled: true, Tag: string };
+        };
+
+        if (await ShowDialogSafeAsync(dialog) == ContentDialogResult.Primary
+            && listView.SelectedItem is ListViewItem { Tag: string targetChannelId })
+        {
+            await MoveParticipantWithPasswordFlowAsync(
+                e.SourceChannelId,
+                targetChannelId,
+                e.Participant.Identity,
+                e.Participant.DisplayName);
+        }
+    }
+
+    private async Task MoveParticipantWithPasswordFlowAsync(
+        string sourceChannelId,
+        string targetChannelId,
+        string identity,
+        string displayName)
+    {
+        string? password = null;
+        while (!_isClosed)
+        {
+            ParticipantMoveResult result = await _session.MoveParticipantAsync(
+                sourceChannelId,
+                targetChannelId,
+                identity,
+                password: password);
+            password = null;
+
+            if (result.Succeeded || !result.RequiresPassword)
+            {
+                return;
+            }
+
+            string targetName = _session.Channels
+                .FirstOrDefault(c => string.Equals(c.Id, targetChannelId, StringComparison.Ordinal))?.Name
+                ?? targetChannelId;
+            var passwordBox = new PasswordBox
+            {
+                PlaceholderText = "Channel password",
+            };
+            AutomationProperties.SetName(passwordBox, "Target channel password");
+
+            var panel = new StackPanel { Spacing = 8, MinWidth = 300 };
+            panel.Children.Add(new TextBlock
+            {
+                Text = result.IsInvalidPassword
+                    ? "Incorrect password. Please try again."
+                    : $"Enter the password for \"{targetName}\" to move {displayName}.",
+                TextWrapping = TextWrapping.Wrap,
+            });
+            panel.Children.Add(passwordBox);
+
+            var prompt = new ContentDialog
+            {
+                Title = "Channel Password Required",
+                Content = panel,
+                PrimaryButtonText = "Move",
+                CloseButtonText = "Cancel",
+                DefaultButton = ContentDialogButton.Primary,
+                XamlRoot = RootGrid.XamlRoot,
+            };
+
+            if (await ShowDialogSafeAsync(prompt) != ContentDialogResult.Primary)
+            {
+                return;
+            }
+
+            password = passwordBox.Password;
+            passwordBox.Password = string.Empty;
+            if (string.IsNullOrEmpty(password))
+            {
+                return;
+            }
         }
     }
 
