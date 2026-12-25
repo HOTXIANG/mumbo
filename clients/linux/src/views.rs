@@ -62,6 +62,10 @@ use crate::image_gallery::{
     compress_image_async, fetch_attachment_async, present_gallery, texture_from_bytes,
     GalleryOptions,
 };
+use crate::live_stage_view::{
+    format_whip_error, GoLiveCallbacks, GoLiveDialog, LiveStageAction, LiveStageWidgets,
+    LIVE_STAGE_CSS,
+};
 use crate::state::{
     derive_tray_menu_state, device_picker_selection, format_bitrate_tier_label,
     format_dbfs_percent_label, format_user_count, format_volume_percent, ping_quality_class,
@@ -1069,6 +1073,7 @@ struct Widgets {
     disconnect_button: gtk::Button,
     refresh_button: gtk::Button,
     create_channel_menu_button: gtk::Button,
+    go_live_menu_button: gtk::Button,
     audio_pill: gtk::Box,
     ptt_button: gtk::Button,
     voice_banner: gtk::Box,
@@ -1100,6 +1105,9 @@ struct UiContext {
     latest_snapshot: RefCell<SessionSnapshot>,
     prefs_widgets: RefCell<Option<PreferencesWidgets>>,
     mixer_widgets: RefCell<Option<MixerWidgets>>,
+    live_stage: RefCell<Option<LiveStageWidgets>>,
+    go_live_dialog: RefCell<Option<GoLiveDialog>>,
+    last_live_fetch_channel: RefCell<Option<String>>,
     syncing_audio: RefCell<bool>,
     syncing_mixer: Cell<bool>,
     quitting: Cell<bool>,
@@ -1281,6 +1289,8 @@ pub fn build_main_window(app: &adw::Application) {
     content_header.set_title_widget(Some(&content_title));
 
     let mixer_menu_button = make_overflow_menu_button("Audio Mixer…", false);
+    let go_live_menu_button = make_overflow_menu_button("Go Live…", false);
+    go_live_menu_button.set_sensitive(false);
     let preferences_menu_button = make_overflow_menu_button("Preferences…", false);
     preferences_menu_button.set_tooltip_text(Some("Preferences (Ctrl+,)"));
     let server_info_button = make_overflow_menu_button("Connection Stats & Server Info", false);
@@ -1297,6 +1307,7 @@ pub fn build_main_window(app: &adw::Application) {
     more_menu_box.set_margin_top(6);
     more_menu_box.set_margin_bottom(6);
     more_menu_box.append(&mixer_menu_button);
+    more_menu_box.append(&go_live_menu_button);
     more_menu_box.append(&preferences_menu_button);
     more_menu_box.append(&server_info_button);
     more_menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -1630,6 +1641,7 @@ pub fn build_main_window(app: &adw::Application) {
         disconnect_button,
         refresh_button,
         create_channel_menu_button,
+        go_live_menu_button,
         audio_pill,
         ptt_button,
         voice_banner,
@@ -1659,6 +1671,9 @@ pub fn build_main_window(app: &adw::Application) {
         latest_snapshot: RefCell::new(initial_snapshot.clone()),
         prefs_widgets: RefCell::new(None),
         mixer_widgets: RefCell::new(None),
+        live_stage: RefCell::new(None),
+        go_live_dialog: RefCell::new(None),
+        last_live_fetch_channel: RefCell::new(None),
         syncing_audio: RefCell::new(false),
         syncing_mixer: Cell::new(false),
         quitting: Cell::new(false),
@@ -1675,6 +1690,51 @@ pub fn build_main_window(app: &adw::Application) {
         #[cfg(debug_assertions)]
         _mcp_bridge: RefCell::new(mcp_bridge),
     });
+
+    // Mount Apple-benchmark LiveStage above chat messages (zero new titlebar buttons).
+    {
+        let ctx_ls = Rc::clone(&ctx);
+        let stage = LiveStageWidgets::new(&window, move |action| match action {
+            LiveStageAction::WatchStream(track_sid) => {
+                if let Ok(mut guard) = ctx_ls.session.lock() {
+                    if let Err(err) = guard.watch_live_stream(&track_sid) {
+                        guard.set_live_error(Some(err.to_string()));
+                    }
+                    let snap = guard.snapshot();
+                    drop(guard);
+                    apply_snapshot(&ctx_ls, snap);
+                }
+            }
+            LiveStageAction::UnwatchStream(track_sid) => {
+                if let Ok(mut guard) = ctx_ls.session.lock() {
+                    let _ = guard.unwatch_live_stream(&track_sid);
+                    let snap = guard.snapshot();
+                    drop(guard);
+                    apply_snapshot(&ctx_ls, snap);
+                }
+            }
+            LiveStageAction::FocusStream(track_sid) => {
+                if let Ok(mut guard) = ctx_ls.session.lock() {
+                    guard.focus_live_stream(Some(track_sid));
+                    let snap = guard.snapshot();
+                    drop(guard);
+                    apply_snapshot(&ctx_ls, snap);
+                }
+            }
+            LiveStageAction::SetStreamAudioVolume { track_sid, volume } => {
+                if let Ok(mut guard) = ctx_ls.session.lock() {
+                    let target = (!track_sid.is_empty()).then_some(track_sid.as_str());
+                    let _ = guard.set_stream_audio_volume(target, volume);
+                    let snap = guard.snapshot();
+                    drop(guard);
+                    apply_snapshot(&ctx_ls, snap);
+                }
+            }
+            LiveStageAction::OpenGoLive => open_go_live_dialog(&ctx_ls),
+        });
+        detail_pane.insert_child_after(&stage.root, Some(&channel_strip));
+        *ctx.live_stage.borrow_mut() = Some(stage);
+    }
 
     // Follow OS light/dark theme dynamically when AppearanceMode::System is active.
     let style_mgr = adw::StyleManager::default();
@@ -1758,19 +1818,29 @@ pub fn build_main_window(app: &adw::Application) {
         if let Some(mw) = maybe_mixer {
             mw.window.close();
         }
-        let cleanup = if let Ok(mut guard) = ctx_close.session.lock() {
+        let (cleanup, whip_cleanup) = if let Ok(mut guard) = ctx_close.session.lock() {
+            let whip = guard.wipe_ephemeral_whip_session();
+            let whip_client = guard.api_client();
+            guard.stop_live_media_and_wipe_whip();
             let pending = guard.stop_loopback_take_cleanup();
             let _ = guard.force_stop_local_mic_preview();
             let _ = guard.force_release_ptt(PttReleaseReason::Teardown);
             let _ = guard.disconnect();
-            pending
+            (pending, whip_client.zip(whip))
         } else {
-            None
+            (None, None)
         };
+        let maybe_go_live = ctx_close.go_live_dialog.borrow_mut().take();
+        if let Some(gl) = maybe_go_live {
+            gl.window.close();
+        }
         if let Some((client, sid)) = cleanup {
             std::thread::spawn(move || {
                 let _ = client.delete_loopback_session(&sid);
             });
+        }
+        if let Some((client, (ch_id, ing_id, token))) = whip_cleanup {
+            spawn_whip_delete(client, ch_id, ing_id, token);
         }
         if let Some(mut tray) = ctx_close.tray.borrow_mut().take() {
             tray.unregister();
@@ -1838,6 +1908,13 @@ pub fn build_main_window(app: &adw::Application) {
                     || next.loopback != prev.loopback
                     || next.switch_status != prev.switch_status
                     || next.is_refreshing != prev.is_refreshing
+                    || next.live_streams_by_channel != prev.live_streams_by_channel
+                    || next.live_config_by_channel != prev.live_config_by_channel
+                    || next.watched_stream_id != prev.watched_stream_id
+                    || next.subscribed_stream_ids != prev.subscribed_stream_ids
+                    || next.has_ephemeral_whip_session != prev.has_ephemeral_whip_session
+                    || next.live_tracks != prev.live_tracks
+                    || next.live_error != prev.live_error
                     || level_changed
                 {
                     Some(next)
@@ -1852,6 +1929,9 @@ pub fn build_main_window(app: &adw::Application) {
         };
         if let Some(snapshot) = maybe_voice_snapshot {
             apply_snapshot(&ctx_poll, snapshot);
+        }
+        if let Some(stage) = ctx_poll.live_stage.borrow().clone() {
+            stage.poll_and_render_frame(&ctx_poll.session);
         }
         glib::ControlFlow::Continue
     });
@@ -1933,7 +2013,7 @@ fn wire_ptt_window_events(window: &adw::ApplicationWindow, ctx: &Rc<UiContext>) 
 
 fn install_css_provider() {
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(NEOMUMBLE_CSS);
+    provider.load_from_string(&format!("{NEOMUMBLE_CSS}\n{LIVE_STAGE_CSS}"));
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,
@@ -2152,6 +2232,14 @@ fn wire_signals(
     mixer_menu_button.connect_clicked(move |_| {
         pop_mx.popdown();
         present_audio_mixer_window(&ctx_mx);
+    });
+
+    // Go Live action inside the titlebar overflow menu (keeps #474 headerbar minimal).
+    let ctx_gl = Rc::clone(ctx);
+    let pop_gl = more_popover.clone();
+    ctx.widgets.go_live_menu_button.connect_clicked(move |_| {
+        pop_gl.popdown();
+        open_go_live_dialog(&ctx_gl);
     });
 
     // Preferences action inside the titlebar overflow menu.
@@ -4007,6 +4095,9 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     ctx.widgets
         .create_channel_menu_button
         .set_sensitive(snapshot.is_connected);
+    ctx.widgets
+        .go_live_menu_button
+        .set_sensitive(snapshot.is_connected);
     ctx.widgets.audio_pill.set_visible(true);
 
     let subtitle = if let Some(info) = &snapshot.server_info {
@@ -4118,6 +4209,14 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.widgets.content_title.set_subtitle("Welcome");
         ctx.widgets.leave_button.set_visible(false);
         ctx.widgets.leave_button.set_sensitive(false);
+        ctx.last_live_fetch_channel.borrow_mut().take();
+        if let Some(stage) = ctx.live_stage.borrow().as_ref() {
+            stage.apply_snapshot(&snapshot);
+        }
+        let maybe_gl = ctx.go_live_dialog.borrow_mut().take();
+        if let Some(gl) = maybe_gl {
+            gl.window.close();
+        }
         sync_switch_transition_widgets(ctx, &snapshot, anim_on);
         rebuild_favourites(ctx, &snapshot);
         return;
@@ -4225,6 +4324,20 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
 
     rebuild_pending_attachments(ctx);
     rebuild_messages(ctx, &snapshot);
+
+    if let Some(stage) = ctx.live_stage.borrow().clone() {
+        stage.apply_snapshot(&snapshot);
+    }
+    if let Some(gl) = ctx.go_live_dialog.borrow().clone() {
+        gl.sync_from_session(&snapshot, &ctx.session);
+    }
+    let ch_fetch_changed = snapshot.selected_channel_id != *ctx.last_live_fetch_channel.borrow();
+    if ch_fetch_changed {
+        *ctx.last_live_fetch_channel.borrow_mut() = snapshot.selected_channel_id.clone();
+        if let Some(ch_id) = snapshot.selected_channel_id.clone() {
+            fetch_channel_live_streams_async(ctx, ch_id);
+        }
+    }
 }
 
 fn rebuild_favourites(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
@@ -4535,6 +4648,30 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
             row_box.append(&b_lbl);
         }
 
+        let live_count = snapshot.channel_live_count(&ch.id);
+        if live_count > 0 {
+            let live_pill = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+            live_pill.add_css_class("mumbo-live-badge");
+            live_pill.set_valign(gtk::Align::Center);
+            let live_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            live_dot.add_css_class("mumbo-live-dot");
+            live_dot.set_valign(gtk::Align::Center);
+            let live_text = if live_count > 1 {
+                format!("LIVE {live_count}")
+            } else {
+                "LIVE".to_string()
+            };
+            let live_lbl = gtk::Label::new(Some(&live_text));
+            live_pill.append(&live_dot);
+            live_pill.append(&live_lbl);
+            live_pill.update_property(&[gtk::accessible::Property::Label(&if live_count > 1 {
+                format!("{live_count} live streams active")
+            } else {
+                "1 live stream active".to_string()
+            })]);
+            row_box.append(&live_pill);
+        }
+
         let count = snapshot.channel_participant_count(&ch.id);
         let (count_text, is_full) = format_user_count(count, ch.max_users);
         let count_lbl = gtk::Label::new(Some(&count_text));
@@ -4557,6 +4694,85 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                 apply_snapshot(&ctx_sel, snap);
             }
         });
+        // Right-click context menu: Go Live… and Watch Live (when active).
+        let ctx_menu = Rc::clone(ctx);
+        let ch_id_menu = ch.id.clone();
+        let first_stream_sid = snapshot
+            .channel_live_streams(&ch.id)
+            .iter()
+            .find(|s| s.status.is_active())
+            .map(|s| s.track_sid.clone().unwrap_or_else(|| s.stream_id.clone()));
+        let right_click = gtk::GestureClick::new();
+        right_click.set_button(3);
+        let row_btn_weak = row_btn.downgrade();
+        right_click.connect_pressed(move |_, _, x, y| {
+            let Some(anchor) = row_btn_weak.upgrade() else {
+                return;
+            };
+            let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            menu_box.set_margin_start(6);
+            menu_box.set_margin_end(6);
+            menu_box.set_margin_top(6);
+            menu_box.set_margin_bottom(6);
+            let popover = gtk::Popover::new();
+            popover.set_parent(&anchor);
+            popover.set_has_arrow(false);
+            popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+
+            if let Some(sid) = first_stream_sid.clone() {
+                let watch_item = make_overflow_menu_button("Watch Live", false);
+                let pop_w = popover.clone();
+                let ctx_w = Rc::clone(&ctx_menu);
+                let ch_w = ch_id_menu.clone();
+                watch_item.connect_clicked(move |_| {
+                    pop_w.popdown();
+                    let (snap, need_join_notice) = if let Ok(mut guard) = ctx_w.session.lock() {
+                        guard.set_selected_channel_id(Some(ch_w.clone()));
+                        let in_channel = guard.active_channel_id() == Some(ch_w.as_str());
+                        if in_channel {
+                            if let Err(err) = guard.watch_live_stream(&sid) {
+                                guard.set_live_error(Some(err.to_string()));
+                            }
+                        }
+                        (guard.snapshot(), !in_channel)
+                    } else {
+                        return;
+                    };
+                    apply_snapshot(&ctx_w, snap);
+                    if need_join_notice {
+                        let toast = adw::Toast::builder()
+                            .title("Join voice in this channel to watch the live stream.")
+                            .use_markup(false)
+                            .build();
+                        ctx_w.widgets.toast_overlay.add_toast(toast);
+                    }
+                });
+                menu_box.append(&watch_item);
+            }
+
+            let go_live_item = make_overflow_menu_button("Go Live…", false);
+            let pop_gl = popover.clone();
+            let ctx_gl = Rc::clone(&ctx_menu);
+            let ch_gl = ch_id_menu.clone();
+            go_live_item.connect_clicked(move |_| {
+                pop_gl.popdown();
+                if let Ok(mut guard) = ctx_gl.session.lock() {
+                    guard.set_selected_channel_id(Some(ch_gl.clone()));
+                    let snap = guard.snapshot();
+                    drop(guard);
+                    apply_snapshot(&ctx_gl, snap);
+                }
+                open_go_live_dialog(&ctx_gl);
+            });
+            menu_box.append(&go_live_item);
+
+            popover.set_child(Some(&menu_box));
+            popover.connect_closed(|p| {
+                p.unparent();
+            });
+            popover.popup();
+        });
+        row_btn.add_controller(right_click);
         ctx.widgets.channel_tree_box.append(&row_btn);
 
         // Nested participant sub-rows with speaking ring + per-user audio popover.
@@ -5709,6 +5925,202 @@ fn fallback_poll_sync(
         snapshot,
         toast: None,
     });
+}
+
+fn fetch_channel_live_streams_async(ctx: &Rc<UiContext>, channel_id: String) {
+    let session = Arc::clone(&ctx.session);
+    let tx = ctx.tx.clone();
+    std::thread::spawn(move || {
+        let (client, epoch, token) = match session.lock() {
+            Ok(guard) => {
+                let Some(client) = guard.api_client() else {
+                    return;
+                };
+                (
+                    client,
+                    guard.connection_epoch(),
+                    guard.active_join_token().map(str::to_string),
+                )
+            }
+            Err(_) => return,
+        };
+        let Ok(resp) = client.list_channel_live_streams(&channel_id, token.as_deref()) else {
+            return;
+        };
+        let snapshot = match session.lock() {
+            Ok(mut guard) => {
+                if guard.connection_epoch() != epoch {
+                    return;
+                }
+                guard.apply_channel_live_response(resp);
+                guard.snapshot()
+            }
+            Err(_) => return,
+        };
+        let _ = tx.send(UiUpdate {
+            snapshot,
+            toast: None,
+        });
+    });
+}
+
+fn spawn_whip_delete(client: MumboApiClient, ch_id: String, ing_id: String, mut token: String) {
+    std::thread::spawn(move || {
+        let _ = client.delete_whip_ingress(&ch_id, &token, &ing_id);
+        mumbo_voice::zeroize_string(&mut token);
+    });
+}
+
+fn spawn_whip_create(
+    ctx: &Rc<UiContext>,
+    req: crate::api::CreateWhipIngressRequest,
+    preset: crate::api::LiveStreamPreset,
+) {
+    let session = Arc::clone(&ctx.session);
+    let tx = ctx.tx.clone();
+    std::thread::spawn(move || {
+        let (client, epoch, channel_id, mut token) = match session.lock() {
+            Ok(mut guard) => {
+                let Some(client) = guard.api_client() else {
+                    guard.set_live_error(Some("Not connected to a server.".to_string()));
+                    let _ = tx.send(UiUpdate {
+                        snapshot: guard.snapshot(),
+                        toast: None,
+                    });
+                    return;
+                };
+                let Some(ch_id) = guard
+                    .active_channel_id()
+                    .or(guard.selected_channel_id())
+                    .map(str::to_string)
+                else {
+                    guard.set_live_error(Some("Select a channel first.".to_string()));
+                    let _ = tx.send(UiUpdate {
+                        snapshot: guard.snapshot(),
+                        toast: None,
+                    });
+                    return;
+                };
+                let Some(tok) = guard.active_join_token().map(str::to_string) else {
+                    guard.set_live_error(Some(
+                        "Join voice in this channel before creating a WHIP stream.".to_string(),
+                    ));
+                    let _ = tx.send(UiUpdate {
+                        snapshot: guard.snapshot(),
+                        toast: None,
+                    });
+                    return;
+                };
+                (client, guard.connection_epoch(), ch_id, tok)
+            }
+            Err(_) => return,
+        };
+        let result = client.create_whip_ingress(&channel_id, &token, &req);
+        mumbo_voice::zeroize_string(&mut token);
+        let snapshot = match session.lock() {
+            Ok(mut guard) => {
+                if guard.connection_epoch() != epoch {
+                    return;
+                }
+                match result {
+                    Ok(resp) => guard.set_ephemeral_whip_session(resp, preset),
+                    Err(err) => guard.set_live_error(Some(format_whip_error(&err))),
+                }
+                guard.snapshot()
+            }
+            Err(_) => return,
+        };
+        let _ = tx.send(UiUpdate {
+            snapshot,
+            toast: None,
+        });
+    });
+}
+
+fn open_go_live_dialog(ctx: &Rc<UiContext>) {
+    let existing = ctx.go_live_dialog.borrow().clone();
+    if let Some(existing) = existing {
+        let snap = ctx.latest_snapshot.borrow().clone();
+        existing.sync_from_session(&snap, &ctx.session);
+        existing.present();
+        return;
+    }
+
+    let ctx_share = Rc::clone(ctx);
+    let ctx_create = Rc::clone(ctx);
+    let ctx_stop = Rc::clone(ctx);
+    let ctx_reset = Rc::clone(ctx);
+    let ctx_close = Rc::clone(ctx);
+    let ctx_copy = Rc::clone(ctx);
+
+    let dialog = GoLiveDialog::new(
+        &ctx.widgets.window,
+        GoLiveCallbacks {
+            on_toggle_screen_share: Rc::new(move |enable, preset_json| {
+                if let Ok(mut guard) = ctx_share.session.lock() {
+                    let _ = guard.set_screen_share_enabled(enable, Some(&preset_json));
+                    let snap = guard.snapshot();
+                    drop(guard);
+                    apply_snapshot(&ctx_share, snap);
+                }
+            }),
+            on_create_whip: Rc::new(move |req, preset| {
+                spawn_whip_create(&ctx_create, req, preset);
+            }),
+            on_stop_whip: Rc::new(move || {
+                let (client, cleanup, snap) = match ctx_stop.session.lock() {
+                    Ok(mut guard) => {
+                        let c = guard.api_client();
+                        let cl = guard.wipe_ephemeral_whip_session();
+                        guard.set_live_error(None);
+                        (c, cl, guard.snapshot())
+                    }
+                    Err(_) => return,
+                };
+                if let (Some(client), Some((ch_id, ing_id, token))) = (client, cleanup) {
+                    spawn_whip_delete(client, ch_id, ing_id, token);
+                }
+                apply_snapshot(&ctx_stop, snap);
+            }),
+            on_reset_whip: Rc::new(move |preset| {
+                let (client, cleanup) = match ctx_reset.session.lock() {
+                    Ok(mut guard) => (guard.api_client(), guard.wipe_ephemeral_whip_session()),
+                    Err(_) => return,
+                };
+                if let (Some(client), Some((ch_id, ing_id, token))) = (client, cleanup) {
+                    spawn_whip_delete(client, ch_id, ing_id, token);
+                }
+                spawn_whip_create(
+                    &ctx_reset,
+                    crate::api::CreateWhipIngressRequest {
+                        title: None,
+                        preset: Some(preset),
+                        password: None,
+                    },
+                    preset,
+                );
+            }),
+            on_wipe_on_close: Rc::new(move || {
+                // Closing the dialog wipes the one-time in-memory stream_key / whip_url
+                // immediately without terminating an active OBS/FFmpeg WHIP broadcast.
+                // Explicit Stop Stream or Reset Key calls DELETE /live/whip/{ingressID}.
+                if let Ok(mut guard) = ctx_close.session.lock() {
+                    let _ = guard.wipe_ephemeral_whip_session();
+                }
+                ctx_close.go_live_dialog.borrow_mut().take();
+            }),
+            on_mark_key_copied: Rc::new(move || {
+                if let Ok(mut guard) = ctx_copy.session.lock() {
+                    guard.mark_whip_key_copied();
+                }
+            }),
+        },
+    );
+
+    let snap = ctx.latest_snapshot.borrow().clone();
+    dialog.sync_from_session(&snap, &ctx.session);
+    *ctx.go_live_dialog.borrow_mut() = Some(dialog.clone());
+    dialog.present();
 }
 
 #[cfg(debug_assertions)]
