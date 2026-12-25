@@ -354,4 +354,212 @@ class MumboApiClientTest {
         assertFalse(PeerReadReceipt.serializer().descriptor.elementNames.contains("unread_count"))
         assertFalse(ReadCursorUpdatedPayload.serializer().descriptor.elementNames.contains("unread_count"))
     }
+
+    @Test
+    fun `EffectivePermissions move defaults to false when omitted`() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "channels": [
+                    {
+                      "id": "legacy",
+                      "parent_id": null,
+                      "name": "Legacy",
+                      "position": 0,
+                      "max_users": 0,
+                      "room_name": "mumbo-legacy",
+                      "created_at": "2026-12-25T12:00:00Z",
+                      "my_permissions": {
+                        "traverse": true,
+                        "enter": true,
+                        "speak": true,
+                        "text_message": true,
+                        "screen_share": false,
+                        "screen_share_audio": false,
+                        "camera": false,
+                        "write_acl": false
+                      }
+                    },
+                    {
+                      "id": "ops",
+                      "parent_id": "legacy",
+                      "name": "Ops",
+                      "position": 1,
+                      "max_users": 8,
+                      "has_password": true,
+                      "room_name": "mumbo-ops",
+                      "created_at": "2026-12-25T12:01:00Z",
+                      "my_permissions": {
+                        "traverse": true,
+                        "enter": true,
+                        "speak": true,
+                        "text_message": true,
+                        "screen_share": true,
+                        "screen_share_audio": false,
+                        "camera": false,
+                        "write_acl": false,
+                        "move": true
+                      }
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val channels = client.listChannels()
+        assertEquals(2, channels.size)
+        assertFalse(channels[0].hasPassword)
+        assertEquals(false, channels[0].myPermissions?.move)
+        assertTrue(channels[1].hasPassword)
+        assertEquals(true, channels[1].myPermissions?.move)
+    }
+
+    @Test
+    fun `moveChannelParticipant sends header-only bearer auth and decodes sfu_move and rpc_switch`() = runTest {
+        val joinJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJtYXlhIn0.signaturevalue123"
+        val secretPassword = "top-secret-room-password-xyz"
+
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "room_name": "mumbo-lobby",
+                  "identity": "alex",
+                  "action": "move",
+                  "reason": "rebalance",
+                  "ok": true,
+                  "target_channel_id": "ops",
+                  "destination_room": "mumbo-ops",
+                  "move_mode": "sfu_move"
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val moveReq = MoveChannelParticipantRequest(
+            targetChannelId = "ops",
+            reason = "  rebalance  ",
+            password = secretPassword,
+        )
+        assertFalse(moveReq.toString().contains(secretPassword))
+        assertTrue(moveReq.toString().contains("<redacted>"))
+
+        val resp1 = client.moveChannelParticipant(
+            sourceChannelId = "lobby",
+            identity = "alex",
+            request = moveReq,
+            joinJwt = joinJwt,
+        )
+        assertTrue(resp1.ok)
+        assertEquals("move", resp1.action)
+        assertEquals("sfu_move", resp1.moveMode)
+        assertEquals("ops", resp1.targetChannelId)
+        assertEquals("mumbo-ops", resp1.destinationRoom)
+
+        val http1 = server.takeRequest()
+        assertEquals("POST", http1.method)
+        assertEquals("/api/v1/channels/lobby/participants/alex/move", http1.path)
+        assertFalse(http1.path!!.contains("?"))
+        assertEquals("Bearer $joinJwt", http1.getHeader("Authorization"))
+        assertNull(http1.getHeader("X-Mumbo-Identity"))
+        assertEquals("no-store", http1.getHeader("Cache-Control"))
+        val body1 = http1.body.readUtf8()
+        assertTrue(body1.contains(""""target_channel_id":"ops""""))
+        assertTrue(body1.contains(""""reason":"rebalance""""))
+        assertTrue(body1.contains(""""password":"$secretPassword""""))
+        assertFalse(body1.contains(""""identity":"""))
+
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "room_name": "mumbo-lobby",
+                  "identity": "alex",
+                  "action": "move",
+                  "ok": true,
+                  "target_channel_id": "stage",
+                  "destination_room": "mumbo-stage",
+                  "move_mode": "rpc_switch",
+                  "request_id": "req-42"
+                }
+                """.trimIndent(),
+            ),
+        )
+        val resp2 = client.moveChannelParticipant(
+            sourceChannelId = "lobby",
+            identity = "alex",
+            request = MoveChannelParticipantRequest(targetChannelId = "stage"),
+            joinJwt = joinJwt,
+        )
+        assertEquals("rpc_switch", resp2.moveMode)
+        assertEquals("req-42", resp2.requestId)
+    }
+
+    @Test
+    fun `moveChannelParticipant parses structured error codes and scrubs secrets`() = runTest {
+        val joinJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJtYXlhIn0.secretSig999"
+        val secretPassword = "very-secret-channel-pw"
+
+        server.enqueue(
+            MockResponse().setResponseCode(403).setBody(
+                """{"error":{"code":"invalid_channel_password","message":"bad password $secretPassword with token $joinJwt"}}""",
+            ),
+        )
+
+        try {
+            client.moveChannelParticipant(
+                sourceChannelId = "lobby",
+                identity = "alex",
+                request = MoveChannelParticipantRequest(
+                    targetChannelId = "ops",
+                    password = secretPassword,
+                ),
+                joinJwt = joinJwt,
+            )
+            fail("Expected HttpError")
+        } catch (err: MumboApiException.HttpError) {
+            assertEquals(403, err.statusCode)
+            assertEquals("invalid_channel_password", err.code)
+            assertFalse(err.detailMessage.contains(secretPassword))
+            assertFalse(err.detailMessage.contains(joinJwt))
+            assertTrue(err.detailMessage.contains("<redacted>"))
+        }
+    }
+
+    @Test
+    fun `adminMoveParticipant uses admin endpoint and bearer auth`() = runTest {
+        val adminToken = "adm-token-secret-123"
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "room_name": "mumbo-lobby",
+                  "identity": "alex",
+                  "action": "move",
+                  "ok": true,
+                  "target_channel_id": "ops",
+                  "destination_room": "mumbo-ops",
+                  "move_mode": "sfu_move"
+                }
+                """.trimIndent(),
+            ),
+        )
+        val resp = client.adminMoveParticipant(
+            roomName = "mumbo-lobby",
+            identity = "alex",
+            request = AdminMoveRequest(targetChannelId = "ops", reason = "mod action"),
+            adminBearerToken = adminToken,
+        )
+        assertTrue(resp.ok)
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals("/api/v1/admin/rooms/mumbo-lobby/participants/alex/move", req.path)
+        assertEquals("Bearer $adminToken", req.getHeader("Authorization"))
+        assertEquals("no-store", req.getHeader("Cache-Control"))
+        val body = req.body.readUtf8()
+        assertTrue(body.contains(""""target_channel_id":"ops""""))
+        assertTrue(body.contains(""""reason":"mod action""""))
+    }
 }

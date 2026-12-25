@@ -321,6 +321,116 @@ data class ChannelChatMessage(
     val clientMsgId: String = "",
 )
 
+data class MovePasswordPromptState(
+    val participant: VoiceParticipant,
+    val targetChannel: Channel,
+    val reason: String? = null,
+    val errorMessage: String? = null,
+    val isRetry: Boolean = false,
+)
+
+/**
+ * Pure geometry metrics for concentric chat sender header pills (`D = H - 2p`),
+ * aligned with `docs/ui-reference/neomumble-chrome-v3/README.md` §4.
+ */
+data class ConcentricPillMetrics(
+    val heightDp: Float,
+    val paddingDp: Float,
+) {
+    val outerRadiusDp: Float get() = heightDp / 2f
+    val avatarDiameterDp: Float get() = heightDp - 2f * paddingDp
+    val avatarRadiusDp: Float get() = avatarDiameterDp / 2f
+    val avatarCenterXDp: Float get() = paddingDp + avatarRadiusDp
+    val avatarCenterYDp: Float get() = paddingDp + avatarRadiusDp
+
+    companion object {
+        const val DEFAULT_PADDING_DP: Float = 3f
+        const val DEFAULT_TRAILING_PADDING_DP: Float = 10f
+        const val MIN_AVATAR_DIAMETER_DP: Float = 12f
+        const val DEFAULT_HEIGHT_DP: Float = 24f
+
+        fun compute(
+            contentHeightDp: Float,
+            paddingDp: Float = DEFAULT_PADDING_DP,
+        ): ConcentricPillMetrics {
+            val safePadding = paddingDp.coerceAtLeast(0f)
+            val safeHeight = maxOf(
+                if (contentHeightDp.isFinite()) contentHeightDp else DEFAULT_HEIGHT_DP,
+                2f * safePadding + MIN_AVATAR_DIAMETER_DP,
+            )
+            return ConcentricPillMetrics(
+                heightDp = safeHeight,
+                paddingDp = safePadding,
+            )
+        }
+    }
+}
+
+/**
+ * Pull-to-reveal capsule search bar state machine aligned with
+ * `docs/ui-reference/neomumble-chrome-v3/README.md` §6 (`offset >= 28pt` or `Ctrl+F`).
+ */
+data class SidebarSearchState(
+    val isRevealed: Boolean = false,
+    val isFocused: Boolean = false,
+    val query: String = "",
+    val pullOffsetDp: Float = 0f,
+    val focusRequestToken: Long = 0L,
+) {
+    val shouldShowBar: Boolean
+        get() = isRevealed || isFocused || query.isNotBlank()
+
+    fun onPullAtTop(deltaDp: Float): SidebarSearchState {
+        if (!deltaDp.isFinite() || deltaDp <= 0f) return this
+        if (isRevealed) return copy(pullOffsetDp = 0f)
+        val next = (pullOffsetDp + deltaDp).coerceAtLeast(0f)
+        return if (next >= REVEAL_THRESHOLD_DP) {
+            copy(isRevealed = true, pullOffsetDp = 0f)
+        } else {
+            copy(pullOffsetDp = next)
+        }
+    }
+
+    fun onPullRelease(): SidebarSearchState =
+        if (pullOffsetDp == 0f) this else copy(pullOffsetDp = 0f)
+
+    fun onFocusShortcut(): SidebarSearchState =
+        copy(
+            isRevealed = true,
+            isFocused = true,
+            pullOffsetDp = 0f,
+            focusRequestToken = focusRequestToken + 1L,
+        )
+
+    fun onFocusChanged(focused: Boolean): SidebarSearchState =
+        if (focused) {
+            copy(isFocused = true, isRevealed = true)
+        } else {
+            copy(isFocused = false, isRevealed = query.isNotBlank())
+        }
+
+    fun onQueryChanged(nextQuery: String): SidebarSearchState =
+        if (nextQuery.isNotBlank()) {
+            copy(query = nextQuery, isRevealed = true)
+        } else {
+            copy(query = nextQuery, isRevealed = isRevealed && isFocused)
+        }
+
+    fun onClearAndUnfocus(): SidebarSearchState =
+        copy(query = "", isFocused = false, isRevealed = false, pullOffsetDp = 0f)
+
+    fun onDismissIfEmpty(): SidebarSearchState =
+        if (query.isBlank() && !isFocused) {
+            copy(isRevealed = false, pullOffsetDp = 0f)
+        } else {
+            this
+        }
+
+    companion object {
+        const val REVEAL_THRESHOLD_DP: Float = 28f
+    }
+}
+
 data class ChannelSessionUiState(
     val bookmarks: List<ServerBookmark> = listOf(ServerBookmark.LOCAL_DEV_DEFAULT),
     val activeBookmark: ServerBookmark? = null,
@@ -378,6 +488,10 @@ data class ChannelSessionUiState(
     // Live local microphone input monitor (zero SFU uplink, stays live while muted).
     val localInputMonitorLevel: Float = 0f,
     val localInputMonitorDbfs: Float = -60f,
+    // NeoMumble v3 participant move & moderator fallback state (never stores plaintext passwords/tokens).
+    val canModerateParticipants: Boolean = false,
+    val isMovingParticipant: Boolean = false,
+    val pendingMovePasswordPrompt: MovePasswordPromptState? = null,
 ) {
     val participantsByChannel: Map<String, List<VoiceParticipant>>
         get() {
@@ -481,5 +595,40 @@ data class ChannelSessionUiState(
             targetMessageId = message.id,
             targetSeq = message.seq,
         )
+    }
+
+    /**
+     * Returns whether the local user can move [participant] from [sourceChannelId]
+     * (optionally to a specific [targetChannelId]).
+     * - Self moves are always allowed to any other channel via `joinChannel`.
+     * - Peer moves require `canModerateParticipants` or `myPermissions.move == true` on
+     *   both the source and target channels.
+     */
+    fun canMoveParticipant(
+        participant: VoiceParticipant,
+        sourceChannelId: String = participant.channelId,
+        targetChannelId: String? = null,
+    ): Boolean {
+        if (targetChannelId != null && targetChannelId == sourceChannelId) return false
+        val localIdentity = activeBookmark?.identity?.trim()
+        val isSelf = !localIdentity.isNullOrEmpty() && participant.id == localIdentity
+        if (isSelf || canModerateParticipants) {
+            return if (targetChannelId != null) {
+                channels.any { it.id == targetChannelId }
+            } else {
+                channels.any { it.id != sourceChannelId }
+            }
+        }
+        val sourcePerms = channels.firstOrNull { it.id == sourceChannelId }?.myPermissions
+        if (sourcePerms?.move != true) return false
+        return if (targetChannelId != null) {
+            val targetPerms = channels.firstOrNull { it.id == targetChannelId }?.myPermissions
+            targetPerms?.move == true
+        } else {
+            channels.any { candidate ->
+                val perms = candidate.myPermissions
+                candidate.id != sourceChannelId && perms?.move == true
+            }
+        }
     }
 }

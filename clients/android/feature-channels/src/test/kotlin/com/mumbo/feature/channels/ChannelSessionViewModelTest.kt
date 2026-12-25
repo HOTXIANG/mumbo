@@ -4,6 +4,7 @@ import com.mumbo.core.mcp.MediaConnectionQuality
 import com.mumbo.core.mcp.MediaICEState
 import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.mcp.MediaTransportType
+import com.mumbo.core.network.AdminMoveRequest
 import com.mumbo.core.network.AttachmentCache
 import com.mumbo.core.network.AttachmentDownloadResult
 import com.mumbo.core.network.AttachmentResponse
@@ -12,10 +13,14 @@ import com.mumbo.core.network.Channel
 import com.mumbo.core.network.CreateChannelRequest
 import com.mumbo.core.network.CreateMessageRequest
 import com.mumbo.core.network.CreateTokenRequest
+import com.mumbo.core.network.EffectivePermissions
 import com.mumbo.core.network.HealthResponse
 import com.mumbo.core.network.JoinTokenResponse
 import com.mumbo.core.network.MessageDto
 import com.mumbo.core.network.MessageMutationResponse
+import com.mumbo.core.network.MoveChannelParticipantRequest
+import com.mumbo.core.network.MoveChannelParticipantResponse
+import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.MumboControlPlaneClient
 import com.mumbo.core.network.PresenceParticipant
 import com.mumbo.core.network.PublicEvent
@@ -28,6 +33,7 @@ import com.mumbo.core.voice.E2EEKeySize
 import com.mumbo.core.voice.FakeVoiceTransport
 import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceConnectionState
+import com.mumbo.core.voice.VoiceParticipant
 import com.mumbo.feature.channels.ui.NeoMumbleTokens
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -573,6 +579,255 @@ class ChannelSessionViewModelTest {
         assertEquals(ChannelSwitchPhase.IDLE, viewModel.uiState.value.switchStatus.phase)
     }
 
+    @Test
+    fun `moveParticipant routes self move through joinChannel without calling move API`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        val root = viewModel.uiState.value.channels.first { it.id == "root" }
+        val general = viewModel.uiState.value.channels.first { it.id == "general" }
+        viewModel.joinChannel(root)
+        advanceUntilIdle()
+
+        viewModel.moveParticipant(
+            sourceChannelId = root.id,
+            targetChannelId = general.id,
+            identity = ServerBookmark.LOCAL_DEV_DEFAULT.identity,
+        )
+        advanceUntilIdle()
+
+        assertEquals(general.id, viewModel.uiState.value.activeChannelId)
+        assertEquals(0, fakeApi.moveCallCount)
+        assertEquals(0, fakeApi.adminMoveCallCount)
+    }
+
+    @Test
+    fun `moveParticipant moderator fallback succeeds with no error flash when join token absent`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        viewModel.setModeratorCredentials("mod-admin-token-xyz")
+        assertTrue(viewModel.uiState.value.canModerateParticipants)
+
+        viewModel.moveParticipant(
+            sourceChannelId = "root",
+            targetChannelId = "general",
+            identity = "alex",
+            reason = "rebalance",
+        )
+        advanceUntilIdle()
+
+        assertEquals(0, fakeApi.moveCallCount)
+        assertEquals(1, fakeApi.adminMoveCallCount)
+        assertEquals("mumbo-root", fakeApi.lastAdminMoveRoomName)
+        assertEquals("alex", fakeApi.lastAdminMoveIdentity)
+        assertEquals(FeedbackType.Success, viewModel.uiState.value.feedback?.type)
+        assertFalse(viewModel.uiState.value.isMovingParticipant)
+    }
+
+    @Test
+    fun `moveParticipant falls back to admin move on 403 move_permission_denied when moderator`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        val root = viewModel.uiState.value.channels.first { it.id == "root" }
+        viewModel.joinChannel(root)
+        advanceUntilIdle()
+        viewModel.setModeratorCredentials("mod-admin-token-xyz")
+        fakeApi.moveError = MumboApiException.HttpError(
+            statusCode = 403,
+            code = "move_permission_denied",
+            detailMessage = "missing move ACL",
+        )
+
+        viewModel.moveParticipant(
+            sourceChannelId = "root",
+            targetChannelId = "general",
+            identity = "alex",
+        )
+        advanceUntilIdle()
+
+        assertEquals(1, fakeApi.moveCallCount)
+        assertEquals(1, fakeApi.adminMoveCallCount)
+        assertEquals(FeedbackType.Success, viewModel.uiState.value.feedback?.type)
+        assertFalse(viewModel.uiState.value.isMovingParticipant)
+    }
+
+    @Test
+    fun `moveParticipant handles password prompt retry without storing password`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        val root = viewModel.uiState.value.channels.first { it.id == "root" }
+        viewModel.joinChannel(root)
+        advanceUntilIdle()
+
+        fakeApi.moveError = MumboApiException.HttpError(
+            statusCode = 403,
+            code = "channel_password_required",
+            detailMessage = "password required",
+        )
+        viewModel.moveParticipant(
+            sourceChannelId = "root",
+            targetChannelId = "general",
+            identity = "alex",
+        )
+        advanceUntilIdle()
+
+        val firstPrompt = viewModel.uiState.value.pendingMovePasswordPrompt
+        assertEquals("general", firstPrompt?.targetChannel?.id)
+        assertFalse(firstPrompt?.isRetry ?: true)
+
+        fakeApi.moveError = MumboApiException.HttpError(
+            statusCode = 403,
+            code = "invalid_channel_password",
+            detailMessage = "wrong password secret-attempt",
+        )
+        viewModel.submitMovePassword("secret-attempt")
+        advanceUntilIdle()
+
+        val retryPrompt = viewModel.uiState.value.pendingMovePasswordPrompt
+        assertTrue(retryPrompt?.isRetry == true)
+        assertFalse(retryPrompt.toString().contains("secret-attempt"))
+
+        fakeApi.moveError = null
+        viewModel.submitMovePassword("correct-password")
+        advanceUntilIdle()
+
+        assertNull(viewModel.uiState.value.pendingMovePasswordPrompt)
+        assertEquals("correct-password", fakeApi.lastMoveRequest?.password)
+        assertEquals(FeedbackType.Success, viewModel.uiState.value.feedback?.type)
+    }
+
+    @Test
+    fun `moveParticipant drops stale result when join token changes mid-flight`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        val root = viewModel.uiState.value.channels.first { it.id == "root" }
+        viewModel.joinChannel(root)
+        advanceUntilIdle()
+
+        val gate = CompletableDeferred<Unit>()
+        fakeApi.moveGate = gate
+        viewModel.moveParticipant(
+            sourceChannelId = "root",
+            targetChannelId = "general",
+            identity = "alex",
+        )
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.isMovingParticipant)
+
+        // Dismiss prior "Joined Root." toast before leaving mid-move so we assert strictly on move output.
+        viewModel.dismissFeedback()
+        // Leave channel (clears activeJoinToken and resets stale move state) before move finishes.
+        viewModel.leaveChannel()
+        advanceUntilIdle()
+        assertFalse(viewModel.uiState.value.isMovingParticipant)
+        assertNull(viewModel.uiState.value.pendingMovePasswordPrompt)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        // Stale move response must be ignored: no move toast, spinner stays false.
+        assertFalse(viewModel.uiState.value.isMovingParticipant)
+        assertNull(viewModel.uiState.value.feedback)
+        assertFalse(viewModel.uiState.value.feedback?.message?.contains("Moved") == true)
+    }
+
+    @Test
+    fun `canMoveParticipant checks self moderator and dual-channel move ACL`() {
+        val permMove = EffectivePermissions(move = true)
+        val permNoMove = EffectivePermissions(move = false)
+        val chA = Channel(id = "a", name = "A", roomName = "r-a", createdAt = "2026-12-25T00:00:00Z", myPermissions = permMove)
+        val chB = Channel(id = "b", name = "B", roomName = "r-b", createdAt = "2026-12-25T00:00:00Z", myPermissions = permMove)
+        val chC = Channel(id = "c", name = "C", roomName = "r-c", createdAt = "2026-12-25T00:00:00Z", myPermissions = permNoMove)
+        val self = VoiceParticipant(id = "me", displayName = "Me", channelId = "a")
+        val peer = VoiceParticipant(id = "alex", displayName = "Alex", channelId = "a")
+
+        val state = ChannelSessionUiState(
+            activeBookmark = ServerBookmark.LOCAL_DEV_DEFAULT.copy(identity = "me"),
+            channels = listOf(chA, chB, chC),
+            canModerateParticipants = false,
+        )
+        assertFalse(state.canMoveParticipant(self, "a", "a"))
+        assertTrue(state.canMoveParticipant(self, "a", "c"))
+        assertTrue(state.canMoveParticipant(peer, "a", "b"))
+        assertFalse(state.canMoveParticipant(peer, "a", "c"))
+        assertFalse(state.canMoveParticipant(peer, "c", "a"))
+
+        val modState = state.copy(canModerateParticipants = true)
+        assertTrue(modState.canMoveParticipant(peer, "a", "c"))
+        assertFalse(modState.canMoveParticipant(peer, "a", "a"))
+    }
+
+    @Test
+    fun `describeMoveError maps codes and scrubs secrets`() {
+        val secretPw = "hunter2-secret-pw"
+        val jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJtZSJ9.sig999"
+        val fullErr = MumboApiException.HttpError(409, "channel_full", "full")
+        assertEquals("Target channel is full.", ChannelSessionViewModel.describeMoveError(fullErr))
+        val deniedErr = MumboApiException.HttpError(403, "move_permission_denied", "no")
+        assertEquals(
+            "You need Move permission on both the source and target channels.",
+            ChannelSessionViewModel.describeMoveError(deniedErr),
+        )
+        val leakedErr = MumboApiException.HttpError(500, "internal", "boom $secretPw $jwt")
+        val formatted = ChannelSessionViewModel.describeMoveError(
+            error = leakedErr,
+            explicitSecret = secretPw,
+            joinToken = jwt,
+        )
+        assertFalse(formatted.contains(secretPw))
+        assertFalse(formatted.contains(jwt))
+        assertTrue(formatted.contains("<redacted>"))
+    }
+
+    @Test
+    fun `ConcentricPillMetrics keeps avatar strictly concentric across heights`() {
+        val heights = listOf(20f, 24f, 28f, 36f, 44f)
+        for (h in heights) {
+            val metrics = ConcentricPillMetrics.compute(contentHeightDp = h, paddingDp = 3f)
+            assertEquals(h, metrics.heightDp, 0.0001f)
+            assertEquals(h - 6f, metrics.avatarDiameterDp, 0.0001f)
+            assertEquals(metrics.outerRadiusDp, metrics.avatarCenterXDp, 0.0001f)
+            assertEquals(metrics.outerRadiusDp, metrics.avatarCenterYDp, 0.0001f)
+        }
+        val clamped = ConcentricPillMetrics.compute(contentHeightDp = 10f, paddingDp = 3f)
+        assertEquals(18f, clamped.heightDp, 0.0001f)
+        assertEquals(12f, clamped.avatarDiameterDp, 0.0001f)
+    }
+
+    @Test
+    fun `SidebarSearchState enforces pull threshold shortcut pinning and collapse`() {
+        var s = SidebarSearchState()
+        assertFalse(s.shouldShowBar)
+
+        s = s.onPullAtTop(20f)
+        assertFalse(s.shouldShowBar)
+        s = s.onPullRelease()
+        assertEquals(0f, s.pullOffsetDp, 0.0001f)
+
+        s = s.onPullAtTop(28f)
+        assertTrue(s.shouldShowBar)
+        assertFalse(s.isFocused)
+
+        s = s.onDismissIfEmpty()
+        assertFalse(s.shouldShowBar)
+
+        s = s.onFocusShortcut()
+        assertTrue(s.shouldShowBar)
+        assertTrue(s.isFocused)
+        assertEquals(1L, s.focusRequestToken)
+
+        s = s.onQueryChanged("ops")
+        s = s.onFocusChanged(false)
+        assertTrue(s.shouldShowBar)
+
+        s = s.onQueryChanged("")
+        assertFalse(s.shouldShowBar)
+
+        s = s.onFocusShortcut().onClearAndUnfocus()
+        assertFalse(s.shouldShowBar)
+        assertFalse(s.isFocused)
+        assertEquals("", s.query)
+    }
+
     private class FakeMumboApiClient : MumboControlPlaneClient {
         val sseEvents = MutableSharedFlow<PublicEvent>(extraBufferCapacity = 16)
         var failSseWith: Throwable? = null
@@ -580,6 +835,14 @@ class ChannelSessionViewModelTest {
         var lastSentMessage: CreateMessageRequest? = null
         var lastIfNoneMatch: String? = null
         var listChannelsGate: CompletableDeferred<Unit>? = null
+        var moveGate: CompletableDeferred<Unit>? = null
+        var moveError: Throwable? = null
+        var moveCallCount: Int = 0
+        var adminMoveCallCount: Int = 0
+        var lastMoveRequest: MoveChannelParticipantRequest? = null
+        var lastMoveJoinToken: String? = null
+        var lastAdminMoveRoomName: String? = null
+        var lastAdminMoveIdentity: String? = null
         val tokenGates = mutableMapOf<String, CompletableDeferred<Unit>>()
         var tokenOverride: String? = null
         private val testAttachmentId = "att_0123456789abcdef0123456789abcdef"
@@ -743,6 +1006,50 @@ class ChannelSessionViewModelTest {
                     createdAt = java.time.Instant.ofEpochMilli(System.currentTimeMillis() + 1_000L).toString(),
                 ),
                 deduplicated = false,
+            )
+        }
+
+        override suspend fun moveChannelParticipant(
+            sourceChannelId: String,
+            identity: String,
+            request: MoveChannelParticipantRequest,
+            joinJwt: String,
+        ): MoveChannelParticipantResponse {
+            moveCallCount += 1
+            lastMoveRequest = request
+            lastMoveJoinToken = joinJwt
+            moveGate?.await()
+            moveError?.let { throw it }
+            return MoveChannelParticipantResponse(
+                roomName = "mumbo-$sourceChannelId",
+                identity = identity,
+                action = "move",
+                reason = request.reason,
+                ok = true,
+                targetChannelId = request.targetChannelId,
+                destinationRoom = "mumbo-${request.targetChannelId}",
+                moveMode = "sfu_move",
+            )
+        }
+
+        override suspend fun adminMoveParticipant(
+            roomName: String,
+            identity: String,
+            request: AdminMoveRequest,
+            adminBearerToken: String,
+        ): MoveChannelParticipantResponse {
+            adminMoveCallCount += 1
+            lastAdminMoveRoomName = roomName
+            lastAdminMoveIdentity = identity
+            return MoveChannelParticipantResponse(
+                roomName = roomName,
+                identity = identity,
+                action = "move",
+                reason = request.reason,
+                ok = true,
+                targetChannelId = request.targetChannelId,
+                destinationRoom = "mumbo-${request.targetChannelId}",
+                moveMode = "sfu_move",
             )
         }
     }

@@ -9,8 +9,10 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -38,6 +40,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -86,13 +89,29 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -104,6 +123,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -119,6 +139,7 @@ import com.mumbo.feature.channels.ChannelSessionUiState
 import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.GoLiveTab
 import com.mumbo.feature.channels.ReadReceiptPolicy
+import com.mumbo.feature.channels.SidebarSearchState
 import com.mumbo.feature.channels.TransmitMode
 import com.mumbo.feature.channels.UserAudioOverride
 import com.mumbo.feature.channels.VadDetectionMode
@@ -188,6 +209,9 @@ fun ChannelTreeScreen(
     onResetUserAudio: (userId: String) -> Unit = {},
     onRetryChannelSwitch: () -> Unit = {},
     onDismissChannelSwitch: () -> Unit = {},
+    onMoveParticipant: (sourceChannelId: String, targetChannelId: String, identity: String) -> Unit = { _, _, _ -> },
+    onSubmitMovePassword: (String) -> Unit = {},
+    onDismissMovePasswordPrompt: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -580,6 +604,8 @@ fun ChannelTreeScreen(
     }
 
     selectedUserForAudio?.let { participant ->
+        val participantCounts = state.participantsByChannel.mapValues { it.value.size }
+        val canMoveAny = state.canMoveParticipant(participant)
         UserAudioSheet(
             participant = participant,
             override = state.userAudioOverride(participant.id),
@@ -587,6 +613,27 @@ fun ChannelTreeScreen(
             onLocalMuteChange = { onUserLocalMuteChange(participant.id, it) },
             onReset = { onResetUserAudio(participant.id) },
             onDismiss = { selectedUserForAudio = null },
+            channels = state.channels,
+            participantCountsByChannel = participantCounts,
+            canMoveParticipant = canMoveAny,
+            canSelectTargetChannel = { target ->
+                state.canMoveParticipant(
+                    participant = participant,
+                    sourceChannelId = participant.channelId,
+                    targetChannelId = target.id,
+                )
+            },
+            onMoveParticipant = { target ->
+                onMoveParticipant(participant.channelId, target.id, participant.id)
+            },
+        )
+    }
+
+    state.pendingMovePasswordPrompt?.let { prompt ->
+        MoveChannelPasswordDialog(
+            prompt = prompt,
+            onSubmit = onSubmitMovePassword,
+            onDismiss = onDismissMovePasswordPrompt,
         )
     }
 
@@ -759,21 +806,18 @@ private fun NeoChannelTopBar(
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .padding(horizontal = 2.dp)
-                                .height(28.dp)
-                                .width(36.dp)
+                                .size(38.dp)
                                 .clip(CircleShape)
-                                .background(palette.dangerRed)
                                 .clickable(onClick = onLeaveChannel)
                                 .semantics {
-                                    contentDescription = "Leave voice channel"
+                                    contentDescription = "Leave Voice Channel"
                                 },
                         ) {
                             Icon(
                                 imageVector = Icons.Default.CallEnd,
                                 contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp),
+                                tint = palette.dangerRed,
+                                modifier = Modifier.size(18.dp),
                             )
                         }
                     }
@@ -893,59 +937,181 @@ private fun ChannelListPane(
 ) {
     val palette = rememberNeoMumblePalette()
     val reducedMotion = rememberReducedMotionEnabled()
+    val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val listState = rememberLazyListState()
+    val searchFocusRequester = remember { FocusRequester() }
+    var searchState by remember { mutableStateOf(SidebarSearchState(query = state.searchQuery)) }
+    val currentSearchQuery by rememberUpdatedState(state.searchQuery)
+    val currentSearchState by rememberUpdatedState(searchState)
+    val currentOnSearchQueryChange by rememberUpdatedState(onSearchQueryChange)
+
+    LaunchedEffect(state.searchQuery) {
+        if (state.searchQuery != currentSearchState.query) {
+            searchState = currentSearchState.onQueryChanged(state.searchQuery)
+        }
+    }
+
+    LaunchedEffect(searchState.focusRequestToken) {
+        if (searchState.focusRequestToken > 0L) {
+            runCatching { searchFocusRequester.requestFocus() }
+            keyboardController?.show()
+        }
+    }
+
+    val nestedScrollConnection = remember(density, listState) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (source == NestedScrollSource.UserInput &&
+                    available.y > 0f &&
+                    listState.firstVisibleItemIndex == 0 &&
+                    listState.firstVisibleItemScrollOffset == 0
+                ) {
+                    val deltaDp = with(density) { available.y.toDp().value }
+                    val updated = currentSearchState.onPullAtTop(deltaDp)
+                    if (updated != currentSearchState) {
+                        searchState = updated
+                    }
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                val updated = currentSearchState.onPullRelease()
+                if (updated != currentSearchState) {
+                    searchState = updated
+                }
+                return Velocity.Zero
+            }
+        }
+    }
+
     val rootId = state.serverInfo?.rootChannelId ?: "root"
     val rows = state.visibleChannelRows
     val participantsMap = state.participantsByChannel
 
     Column(
-        modifier = modifier.pointerInput(Unit) {
-            detectTapGestures(
-                onTap = {
+        modifier = modifier
+            .onPreviewKeyEvent { keyEvent ->
+                if (keyEvent.type == KeyEventType.KeyDown &&
+                    keyEvent.isCtrlPressed &&
+                    keyEvent.key == Key.F
+                ) {
+                    searchState = currentSearchState.onFocusShortcut()
+                    true
+                } else if (keyEvent.type == KeyEventType.KeyDown &&
+                    keyEvent.key == Key.Escape &&
+                    currentSearchState.shouldShowBar
+                ) {
+                    if (currentSearchQuery.isNotEmpty()) {
+                        currentOnSearchQueryChange("")
+                    }
+                    searchState = currentSearchState.onClearAndUnfocus()
                     focusManager.clearFocus()
                     keyboardController?.hide()
-                },
-            )
-        },
+                    true
+                } else {
+                    false
+                }
+            }
+            .nestedScroll(nestedScrollConnection)
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = {
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                        searchState = currentSearchState.onDismissIfEmpty()
+                    },
+                )
+            },
     ) {
-        // Glass search field filtering channels & participants live
-        OutlinedTextField(
-            value = state.searchQuery,
-            onValueChange = onSearchQueryChange,
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = null,
-                    tint = palette.labelTertiary,
-                    modifier = Modifier.size(18.dp),
-                )
+        // Hidden-by-default pull-to-reveal capsule search bar (threshold >= 28dp or Ctrl+F)
+        AnimatedVisibility(
+            visible = searchState.shouldShowBar,
+            enter = if (reducedMotion) {
+                fadeIn(animationSpec = tween(durationMillis = 120))
+            } else {
+                expandVertically(
+                    animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                ) + fadeIn(animationSpec = tween(durationMillis = 160))
             },
-            placeholder = {
-                Text(
-                    text = "Search channels or participants",
-                    color = palette.labelTertiary,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            exit = if (reducedMotion) {
+                fadeOut(animationSpec = tween(durationMillis = 120))
+            } else {
+                shrinkVertically(
+                    animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                ) + fadeOut(animationSpec = tween(durationMillis = 120))
             },
-            singleLine = true,
-            shape = glassRoundedShape(metrics.rowCornerRadius),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = palette.glassSurface,
-                unfocusedContainerColor = palette.glassSurface,
-                focusedBorderColor = palette.accentBlue.copy(alpha = 0.5f),
-                unfocusedBorderColor = palette.glassBorder,
-                focusedTextColor = palette.labelPrimary,
-                unfocusedTextColor = palette.labelPrimary,
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = metrics.paneHorizontalPadding, vertical = 6.dp),
-        )
+        ) {
+            OutlinedTextField(
+                value = state.searchQuery,
+                onValueChange = { next ->
+                    searchState = currentSearchState.onQueryChanged(next)
+                    onSearchQueryChange(next)
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        tint = palette.labelTertiary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                trailingIcon = {
+                    if (state.searchQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                onSearchQueryChange("")
+                                searchState = currentSearchState.onClearAndUnfocus()
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Clear search",
+                                tint = palette.labelTertiary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                },
+                placeholder = {
+                    Text(
+                        text = "Filter channels or users",
+                        color = palette.labelTertiary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                singleLine = true,
+                shape = glassCapsuleShape(),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = palette.systemGray5,
+                    unfocusedContainerColor = palette.systemGray5,
+                    focusedBorderColor = palette.accentBlue.copy(alpha = 0.5f),
+                    unfocusedBorderColor = Color.Transparent,
+                    focusedTextColor = palette.labelPrimary,
+                    unfocusedTextColor = palette.labelPrimary,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = metrics.paneHorizontalPadding, vertical = 6.dp)
+                    .focusRequester(searchFocusRequester)
+                    .onFocusChanged { focusState ->
+                        searchState = currentSearchState.onFocusChanged(focusState.isFocused)
+                    },
+            )
+        }
 
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
@@ -1477,6 +1643,7 @@ private fun ChannelRowCard(
                     metrics = metrics,
                     audioOverride = audioOverrideLookup(participant.id),
                     onClick = { onTapParticipant(participant) },
+                    reducedMotion = reducedMotion,
                 )
             }
         }
@@ -1489,20 +1656,25 @@ private fun ParticipantRowCard(
     metrics: NeoMumbleMetrics,
     audioOverride: UserAudioOverride,
     onClick: () -> Unit,
+    reducedMotion: Boolean = false,
 ) {
     val palette = rememberNeoMumblePalette()
     val shape = glassRoundedShape(metrics.rowCornerRadius)
     val isTalking = participant.talkingState == TalkingState.Talking
-    val ringColor = if (isTalking) palette.activeGreen else Color.Transparent
     val volumePercent = (audioOverride.volume * 100).roundToInt()
     val showVolumeBadge = abs(audioOverride.volume - UserAudioOverride.DEFAULT_VOLUME) > 0.01f
+    val avatarUrl = participant.avatarUrl?.trim()?.takeIf { it.isNotEmpty() }
+    val glowAlpha by animateFloatAsState(
+        targetValue = if (isTalking) 1f else 0f,
+        animationSpec = if (reducedMotion) tween(durationMillis = 0) else tween(durationMillis = 100),
+        label = "participantTalkingGlow",
+    )
 
+    // NeoMumble v3: zero green speaking border or fill on the row Surface.
     Surface(
         shape = shape,
         color = palette.userRowTint,
-        border = palette.glassBorderStroke(
-            if (isTalking) palette.activeGreen else palette.userRowBorder,
-        ),
+        border = palette.glassBorderStroke(palette.userRowBorder),
         modifier = Modifier
             .fillMaxWidth()
             .padding(start = metrics.indentUnit)
@@ -1520,25 +1692,76 @@ private fun ParticipantRowCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Avatar with speaking ring
-            Box(
-                modifier = Modifier
-                    .size(24.dp)
-                    .clip(CircleShape)
-                    .background(if (isTalking) palette.activeGreen.copy(alpha = 0.22f) else palette.systemGray4)
-                    .border(
-                        width = if (isTalking) 2.dp else 0.dp,
-                        color = ringColor,
-                        shape = CircleShape,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Person,
-                    contentDescription = null,
-                    tint = if (isTalking) palette.activeGreen else palette.labelPrimary,
-                    modifier = Modifier.size(15.dp),
-                )
+            if (avatarUrl == null) {
+                // Missing avatar: bare Person silhouette with NO circle fill or border.
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .drawBehind {
+                            if (glowAlpha > 0.01f) {
+                                val radius = size.maxDimension * 0.78f
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(
+                                            palette.activeGreen.copy(alpha = 0.56f * glowAlpha),
+                                            Color.Transparent,
+                                        ),
+                                        center = center,
+                                        radius = radius,
+                                    ),
+                                    radius = radius,
+                                    center = center,
+                                )
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Person,
+                        contentDescription = null,
+                        tint = if (isTalking) palette.activeGreen else palette.labelSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            } else {
+                // Present avatar: circular avatar with green ring + soft green edge glow only when speaking.
+                val initial = participant.displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .drawBehind {
+                            if (glowAlpha > 0.01f) {
+                                val radius = size.maxDimension * 0.85f
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(
+                                            palette.activeGreen.copy(alpha = 0.62f * glowAlpha),
+                                            Color.Transparent,
+                                        ),
+                                        center = center,
+                                        radius = radius,
+                                    ),
+                                    radius = radius,
+                                    center = center,
+                                )
+                            }
+                        }
+                        .clip(CircleShape)
+                        .background(palette.accentBlue)
+                        .border(
+                            width = if (isTalking) 1.75.dp else 0.dp,
+                            color = if (isTalking) palette.activeGreen else Color.Transparent,
+                            shape = CircleShape,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = initial,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                }
             }
 
             Text(

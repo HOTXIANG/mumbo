@@ -421,6 +421,7 @@ data class VoiceParticipant(
     val isMuted: Boolean = false,
     val isDeafened: Boolean = false,
     val talkingState: TalkingState = TalkingState.Passive,
+    val avatarUrl: String? = null,
 )
 
 data class VoiceSessionSnapshot(
