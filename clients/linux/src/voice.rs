@@ -576,6 +576,23 @@ pub trait VoiceTransport: Send {
         0.0
     }
 
+    /// Returns the normalized uplink-gated local microphone level in `[0.0, 1.0]`.
+    /// Strictly `0.0` when muted, deafened, not speaking, or disconnected.
+    fn local_audio_level(&self) -> f32 {
+        0.0
+    }
+
+    /// Returns the pre-mute normalized local input monitor level in `[0.0, 1.0]`.
+    /// Stays live while muted or deafened; `0.0` when silent or disconnected.
+    fn local_input_monitor_level(&self) -> f32 {
+        0.0
+    }
+
+    /// Returns the calibrated pre-mute local input monitor level in dBFS (`[-60.0, 0.0]`).
+    fn local_input_monitor_dbfs(&self) -> f32 {
+        mumbo_voice::METER_FLOOR_DBFS
+    }
+
     /// Updates user-selectable audio quality options (`target_bitrate_bps`,
     /// `hi_res_audio`, and speech-only post-VAD `auto_gain_control`).
     fn set_audio_quality(
@@ -664,6 +681,8 @@ pub struct MockVoiceTransport {
     participants: Vec<ParticipantState>,
     loopback: mumbo_voice::LoopbackController,
     mic_preview: LocalMicPreviewController,
+    mock_audio_level: f32,
+    mock_input_monitor_level: f32,
     switch_coordinator: mumbo_voice::channel_switch::ChannelSwitchCoordinator,
     video_stage: mumbo_voice::VideoStageController,
     allow_screen_share: bool,
@@ -691,6 +710,8 @@ impl Default for MockVoiceTransport {
             participants: Vec::new(),
             loopback: mumbo_voice::LoopbackController::default(),
             mic_preview: LocalMicPreviewController::default(),
+            mock_audio_level: 0.0,
+            mock_input_monitor_level: 0.0,
             switch_coordinator: mumbo_voice::channel_switch::ChannelSwitchCoordinator::new(),
             video_stage: mumbo_voice::VideoStageController::new(),
             allow_screen_share: false,
@@ -790,6 +811,17 @@ impl MockVoiceTransport {
     /// Strictly ignored when no preview lease is active.
     pub fn inject_preview_level(&self, raw_level: f32, now_ms: u64) {
         self.mic_preview.observe_level(raw_level, now_ms);
+    }
+
+    /// Injects an uplink-gated mock audio level (`[0.0, 1.0]`) for unit tests.
+    pub fn set_mock_local_audio_level(&mut self, level: f32) {
+        self.mock_audio_level = mumbo_voice::sanitize_audio_level(level);
+    }
+
+    /// Injects a pre-mute local input monitor level (`[0.0, 1.0]`) for unit tests.
+    /// Remains visible while muted/deafened when connected; `0.0` when disconnected.
+    pub fn set_mock_input_monitor_level(&mut self, level: f32) {
+        self.mock_input_monitor_level = mumbo_voice::sanitize_audio_level(level);
     }
 
     /// Injects or updates a simulated remote participant for UI/test scenarios.
@@ -915,6 +947,8 @@ impl VoiceTransport for MockVoiceTransport {
         self.active_room_name = None;
         self.active_url = None;
         self.is_transmitting = false;
+        self.mock_audio_level = 0.0;
+        self.mock_input_monitor_level = 0.0;
         self.participants.clear();
         Ok(())
     }
@@ -1086,6 +1120,37 @@ impl VoiceTransport for MockVoiceTransport {
 
     fn local_mic_preview_level(&self) -> f32 {
         self.mic_preview.level()
+    }
+
+    fn local_audio_level(&self) -> f32 {
+        let connected = matches!(
+            self.connection_state,
+            VoiceConnectionState::Connected { .. }
+        );
+        if !connected
+            || self.is_muted
+            || self.is_deafened
+            || !self.is_transmitting
+            || self.loopback.is_uplink_paused()
+        {
+            return 0.0;
+        }
+        mumbo_voice::sanitize_audio_level(self.mock_audio_level)
+    }
+
+    fn local_input_monitor_level(&self) -> f32 {
+        let connected = matches!(
+            self.connection_state,
+            VoiceConnectionState::Connected { .. }
+        );
+        if !connected {
+            return 0.0;
+        }
+        mumbo_voice::sanitize_audio_level(self.mock_input_monitor_level)
+    }
+
+    fn local_input_monitor_dbfs(&self) -> f32 {
+        mumbo_voice::local_meter_dbfs(self.local_input_monitor_level())
     }
 
     fn set_audio_quality(
@@ -1714,6 +1779,42 @@ impl VoiceTransport for DesktopVoiceAdapter {
     fn local_mic_preview_level(&self) -> f32 {
         use mumbo_voice::VoiceTransport as _;
         self.inner.local_mic_preview_level()
+    }
+
+    fn local_audio_level(&self) -> f32 {
+        use mumbo_voice::VoiceTransport as _;
+        let connected = matches!(
+            self.connection_state,
+            VoiceConnectionState::Connected { .. }
+        );
+        let local_id = self.inner.active_join().map(|j| j.identity);
+        let participants = self.inner.participants();
+        mumbo_voice::compute_local_audio_level(
+            &participants,
+            local_id.as_deref(),
+            self.is_transmitting && !self.inner.loopback_state().uplink_paused,
+            self.is_muted,
+            self.is_deafened,
+            connected,
+        )
+    }
+
+    fn local_input_monitor_level(&self) -> f32 {
+        use mumbo_voice::VoiceTransport as _;
+        mumbo_voice::sanitize_audio_level(self.inner.local_input_monitor_level())
+    }
+
+    fn local_input_monitor_dbfs(&self) -> f32 {
+        use mumbo_voice::VoiceTransport as _;
+        let dbfs = self.inner.local_input_monitor_dbfs();
+        if dbfs.is_finite() {
+            dbfs.clamp(
+                mumbo_voice::METER_FLOOR_DBFS,
+                mumbo_voice::METER_CEILING_DBFS,
+            )
+        } else {
+            mumbo_voice::METER_FLOOR_DBFS
+        }
     }
 
     fn set_audio_quality(
@@ -2536,5 +2637,42 @@ mod tests {
         transport.disconnect().expect("disconnect");
         assert_eq!(transport.live_tracks_snapshot().video_tracks.len(), 0);
         assert!(!transport.live_tracks_snapshot().local_screen_share.enabled);
+    }
+
+    #[test]
+    fn muted_local_input_monitor_stays_live_while_audio_uplink_is_zero() {
+        let mut transport = MockVoiceTransport::new();
+        assert_eq!(transport.local_input_monitor_level(), 0.0);
+        assert_eq!(
+            transport.local_input_monitor_dbfs(),
+            mumbo_voice::METER_FLOOR_DBFS
+        );
+
+        // Disconnected always reports 0.0 / floor dBFS.
+        transport.set_mock_input_monitor_level(0.75);
+        assert_eq!(transport.local_input_monitor_level(), 0.0);
+        assert_eq!(transport.local_audio_level(), 0.0);
+
+        transport.connect(&sample_token()).expect("connect");
+        transport.set_mock_local_audio_level(0.6);
+        transport.set_mock_input_monitor_level(0.7);
+        transport.set_transmitting(true).expect("tx");
+        assert!(transport.local_audio_level() > 0.0);
+        assert!(transport.local_input_monitor_level() > 0.0);
+
+        // Muting forces uplink local_audio_level to 0.0 while keeping pre-mute monitor live!
+        transport.set_muted(true).expect("mute");
+        assert_eq!(transport.local_audio_level(), 0.0);
+        assert!((transport.local_input_monitor_level() - 0.7).abs() < 1e-6);
+        assert!(transport.local_input_monitor_dbfs() > mumbo_voice::METER_FLOOR_DBFS);
+
+        // Disconnect resets both levels strictly to 0.0 / floor dBFS.
+        transport.disconnect().expect("disconnect");
+        assert_eq!(transport.local_audio_level(), 0.0);
+        assert_eq!(transport.local_input_monitor_level(), 0.0);
+        assert_eq!(
+            transport.local_input_monitor_dbfs(),
+            mumbo_voice::METER_FLOOR_DBFS
+        );
     }
 }

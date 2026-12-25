@@ -138,58 +138,21 @@ pub struct CornerRadii {
 }
 
 impl CornerRadii {
-    /// Resolves grouped bubble corner radii mirroring horizontally when `is_rtl` is `true`.
-    pub const fn resolve(position: BubblePosition, side: BubbleSide, is_rtl: bool) -> Self {
-        let outer = OUTER_CORNER_RADIUS;
-        let grouped = GROUPED_CORNER_RADIUS;
-        let physical_right = matches!(
-            (side, is_rtl),
-            (BubbleSide::Trailing, false) | (BubbleSide::Leading, true)
-        );
-        match (physical_right, position) {
-            (_, BubblePosition::Single) => Self {
-                top_left: outer,
-                top_right: outer,
-                bottom_right: outer,
-                bottom_left: outer,
-            },
-            (true, BubblePosition::First) => Self {
-                top_left: outer,
-                top_right: outer,
-                bottom_right: grouped,
-                bottom_left: outer,
-            },
-            (true, BubblePosition::Middle) => Self {
-                top_left: outer,
-                top_right: grouped,
-                bottom_right: grouped,
-                bottom_left: outer,
-            },
-            (true, BubblePosition::Last) => Self {
-                top_left: outer,
-                top_right: grouped,
-                bottom_right: outer,
-                bottom_left: outer,
-            },
-            (false, BubblePosition::First) => Self {
-                top_left: outer,
-                top_right: outer,
-                bottom_right: outer,
-                bottom_left: grouped,
-            },
-            (false, BubblePosition::Middle) => Self {
-                top_left: grouped,
-                top_right: outer,
-                bottom_right: outer,
-                bottom_left: grouped,
-            },
-            (false, BubblePosition::Last) => Self {
-                top_left: grouped,
-                top_right: outer,
-                bottom_right: outer,
-                bottom_left: outer,
-            },
+    /// Resolves uniform bubble corner radii across all four corners matching
+    /// `docs/ui-reference/imessage-chat-v2/README.md` (zero inner-corner pinching).
+    pub const fn uniform(radius: i32) -> Self {
+        Self {
+            top_left: radius,
+            top_right: radius,
+            bottom_right: radius,
+            bottom_left: radius,
         }
+    }
+
+    /// Resolves bubble corner radii (uniform `18px` on all four corners across
+    /// every position and side in both LTR and RTL).
+    pub const fn resolve(_position: BubblePosition, _side: BubbleSide, _is_rtl: bool) -> Self {
+        Self::uniform(OUTER_CORNER_RADIUS)
     }
 
     /// Returns whether the tail renders on the physical right edge after RTL mirroring.
@@ -310,25 +273,29 @@ pub fn format_time_separator_label(timestamp_label: &str) -> String {
     }
 }
 
-/// Lightweight delivery status subtitle for outgoing messages.
+/// Lightweight delivery / read-receipt status subtitle for outgoing messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryCaption {
     None,
     Sending,
     Delivered,
+    Read,
+    ReadBy(usize),
     Failed(String),
 }
 
 impl DeliveryCaption {
-    pub fn label(&self) -> Option<&str> {
+    pub fn label(&self) -> Option<String> {
         match self {
             Self::None => None,
-            Self::Sending => Some("Sending…"),
-            Self::Delivered => Some("Delivered"),
+            Self::Sending => Some("Sending…".to_string()),
+            Self::Delivered => Some("Delivered".to_string()),
+            Self::Read => Some("Read".to_string()),
+            Self::ReadBy(n) => Some(format!("Read by {n}")),
             Self::Failed(reason) => Some(if reason.is_empty() {
-                "Not sent"
+                "Not sent".to_string()
             } else {
-                reason.as_str()
+                reason.clone()
             }),
         }
     }
@@ -337,6 +304,19 @@ impl DeliveryCaption {
 /// Resolves the delivery caption for `messages[index]` — renders `"Delivered"`
 /// solely beneath the latest outgoing non-system message.
 pub fn resolve_delivery_caption(messages: &[ChannelMessage], index: usize) -> DeliveryCaption {
+    resolve_delivery_caption_with_receipts(messages, index, false, 0)
+}
+
+/// Resolves the delivery / read-receipt caption for `messages[index]`:
+/// - Direct message covered by peer cursor -> `"Read"`
+/// - Channel message covered by `N >= 1` other readers -> `"Read by N"`
+/// - Otherwise latest outgoing non-system message -> `"Delivered"`
+pub fn resolve_delivery_caption_with_receipts(
+    messages: &[ChannelMessage],
+    index: usize,
+    is_direct_read: bool,
+    channel_reader_count: usize,
+) -> DeliveryCaption {
     let Some(msg) = messages.get(index) else {
         return DeliveryCaption::None;
     };
@@ -344,10 +324,67 @@ pub fn resolve_delivery_caption(messages: &[ChannelMessage], index: usize) -> De
         return DeliveryCaption::None;
     }
     let latest_outgoing = messages.iter().rposition(|m| !m.is_system && m.is_local);
-    if latest_outgoing == Some(index) {
-        DeliveryCaption::Delivered
+    if latest_outgoing != Some(index) {
+        return DeliveryCaption::None;
+    }
+    if msg.is_direct && is_direct_read {
+        DeliveryCaption::Read
+    } else if !msg.is_direct && channel_reader_count > 0 {
+        DeliveryCaption::ReadBy(channel_reader_count)
     } else {
-        DeliveryCaption::None
+        DeliveryCaption::Delivered
+    }
+}
+
+/// Formats a sidebar unread badge count capped at `"99+"`. Returns `None` when `count == 0`.
+pub fn format_unread_badge(count: u64) -> Option<String> {
+    if count == 0 {
+        None
+    } else if count > 99 {
+        Some("99+".to_string())
+    } else {
+        Some(count.to_string())
+    }
+}
+
+/// Returns `true` when the embedded composer `↑` send button should be visible
+/// (non-whitespace text or at least one pending attachment exists).
+pub fn should_show_send_button(draft_text: &str, pending_attachment_count: usize) -> bool {
+    !draft_text.trim().is_empty() || pending_attachment_count > 0
+}
+
+/// Returns `true` when the timeline container is allowed to trigger swipe-for-timestamp
+/// reveal (never while a Photo Stack drag or pointer interaction lock is active).
+pub const fn should_allow_timeline_timestamp_swipe(
+    photo_stack_pointer_inside: bool,
+    photo_stack_dragging: bool,
+) -> bool {
+    !photo_stack_pointer_inside && !photo_stack_dragging
+}
+
+/// Minimum drag distance (px) before Photo Stack locks drag direction.
+pub const PHOTO_STACK_DRAG_LOCK_DISTANCE_PX: f64 = 6.0;
+
+/// Drag direction classification for Photo Stack gesture deconfliction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhotoStackDragLock {
+    Undecided,
+    Horizontal,
+    Vertical,
+}
+
+/// Classifies a Photo Stack drag delta once `max(|dx|, |dy|) >= 6px`.
+pub fn classify_photo_stack_drag(dx: f64, dy: f64) -> PhotoStackDragLock {
+    if !dx.is_finite() || !dy.is_finite() {
+        return PhotoStackDragLock::Undecided;
+    }
+    if dx.abs().max(dy.abs()) < PHOTO_STACK_DRAG_LOCK_DISTANCE_PX {
+        return PhotoStackDragLock::Undecided;
+    }
+    if dx.abs() >= dy.abs() * 0.9 {
+        PhotoStackDragLock::Horizontal
+    } else {
+        PhotoStackDragLock::Vertical
     }
 }
 
@@ -788,6 +825,9 @@ mod tests {
     fn msg(id: u64, sender: &str, body: &str, ts: &str, is_local: bool) -> ChannelMessage {
         ChannelMessage {
             id,
+            server_id: None,
+            client_msg_id: None,
+            seq: None,
             channel_id: "ch-1".to_string(),
             sender_identity: sender.to_string(),
             sender_display_name: sender.to_string(),
@@ -804,6 +844,9 @@ mod tests {
     fn sys_msg(id: u64, body: &str) -> ChannelMessage {
         ChannelMessage {
             id,
+            server_id: None,
+            client_msg_id: None,
+            seq: None,
             channel_id: "ch-1".to_string(),
             sender_identity: "system".to_string(),
             sender_display_name: "System".to_string(),
@@ -852,39 +895,25 @@ mod tests {
     }
 
     #[test]
-    fn corner_radii_matrix_matches_apple_spec_and_mirrors_rtl() {
-        assert_eq!(
-            CornerRadii::resolve(BubblePosition::First, BubbleSide::Trailing, false),
-            CornerRadii {
-                top_left: 18,
-                top_right: 18,
-                bottom_right: 5,
-                bottom_left: 18
+    fn corner_radii_matrix_matches_apple_v2_uniform_spec_and_mirrors_rtl() {
+        let expected = CornerRadii {
+            top_left: 18,
+            top_right: 18,
+            bottom_right: 18,
+            bottom_left: 18,
+        };
+        for pos in [
+            BubblePosition::Single,
+            BubblePosition::First,
+            BubblePosition::Middle,
+            BubblePosition::Last,
+        ] {
+            for side in [BubbleSide::Leading, BubbleSide::Trailing] {
+                for rtl in [false, true] {
+                    assert_eq!(CornerRadii::resolve(pos, side, rtl), expected);
+                }
             }
-        );
-        assert_eq!(
-            CornerRadii::resolve(BubblePosition::Middle, BubbleSide::Trailing, false),
-            CornerRadii {
-                top_left: 18,
-                top_right: 5,
-                bottom_right: 5,
-                bottom_left: 18
-            }
-        );
-        assert_eq!(
-            CornerRadii::resolve(BubblePosition::Last, BubbleSide::Leading, false),
-            CornerRadii {
-                top_left: 5,
-                top_right: 18,
-                bottom_right: 18,
-                bottom_left: 18
-            }
-        );
-        // RTL swaps leading/trailing physical edges.
-        assert_eq!(
-            CornerRadii::resolve(BubblePosition::First, BubbleSide::Trailing, true),
-            CornerRadii::resolve(BubblePosition::First, BubbleSide::Leading, false)
-        );
+        }
         assert!(!CornerRadii::tail_on_physical_right(
             BubbleSide::Trailing,
             true
@@ -893,6 +922,53 @@ mod tests {
             BubbleSide::Leading,
             true
         ));
+    }
+
+    #[test]
+    fn v2_read_receipt_captions_badges_send_visibility_and_gesture_lock() {
+        let ch_msgs = vec![
+            msg(1, "maya", "hi", "01:52", false),
+            msg(2, "alex", "reply", "01:53", true),
+        ];
+        assert_eq!(
+            resolve_delivery_caption_with_receipts(&ch_msgs, 1, false, 2).label(),
+            Some("Read by 2".to_string())
+        );
+        assert_eq!(
+            resolve_delivery_caption_with_receipts(&ch_msgs, 1, false, 0).label(),
+            Some("Delivered".to_string())
+        );
+        let mut dm_msgs = ch_msgs;
+        dm_msgs[1].is_direct = true;
+        assert_eq!(
+            resolve_delivery_caption_with_receipts(&dm_msgs, 1, true, 0).label(),
+            Some("Read".to_string())
+        );
+        assert_eq!(format_unread_badge(0), None);
+        assert_eq!(format_unread_badge(3), Some("3".to_string()));
+        assert_eq!(format_unread_badge(99), Some("99".to_string()));
+        assert_eq!(format_unread_badge(100), Some("99+".to_string()));
+
+        assert!(!should_show_send_button("", 0));
+        assert!(!should_show_send_button("   \n\t ", 0));
+        assert!(should_show_send_button("hi", 0));
+        assert!(should_show_send_button("", 1));
+
+        assert!(should_allow_timeline_timestamp_swipe(false, false));
+        assert!(!should_allow_timeline_timestamp_swipe(true, false));
+        assert!(!should_allow_timeline_timestamp_swipe(false, true));
+        assert_eq!(
+            classify_photo_stack_drag(3.0, 2.0),
+            PhotoStackDragLock::Undecided
+        );
+        assert_eq!(
+            classify_photo_stack_drag(12.0, 4.0),
+            PhotoStackDragLock::Horizontal
+        );
+        assert_eq!(
+            classify_photo_stack_drag(2.0, 12.0),
+            PhotoStackDragLock::Vertical
+        );
     }
 
     #[test]

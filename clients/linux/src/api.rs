@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::attachments::{
     build_multipart_upload_body, generate_multipart_boundary, is_valid_attachment_id,
     normalize_image_mime_type, AttachmentDownloadResult, AttachmentResponse, AttachmentVariant,
-    CreateMessageRequest, MessageListResponse, MessageMutationResponse,
+    CreateMessageRequest, MessageDto, MessageListResponse, MessageMutationResponse,
     MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_DOWNLOAD_BYTES, MAX_UPLOAD_BYTES,
 };
 
@@ -112,11 +112,146 @@ const MAX_SSE_HEADER_BYTES: usize = 64 * 1024;
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SSE_DATA_BYTES: usize = 2 * 1024 * 1024;
 
+/// Optional per-channel read-receipt summary parsed from authenticated
+/// `GET /api/v1/channels` without modifying `mumbo_core::Channel`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelReadSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_message_id: Option<String>,
+}
+
+/// Request payload for `PUT /api/v1/channels/{id}/read-cursor` and
+/// `PUT /api/v1/direct-messages/{identity}/read-cursor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetReadCursorRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    pub last_read_message_id: String,
+}
+
+/// Channel read cursor DTO matching `protocol/openapi.yaml` (`ReadCursor`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadCursor {
+    pub identity: String,
+    pub channel_id: String,
+    pub last_read_message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_seq: Option<u64>,
+    #[serde(default)]
+    pub unread_count: u64,
+    pub updated_at: String,
+}
+
+/// Response payload for `GET /api/v1/channels/{id}/read-cursors`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelReadCursorsResponse {
+    pub channel_id: String,
+    #[serde(default)]
+    pub read_cursors: Vec<ReadCursor>,
+    #[serde(default)]
+    pub total_readers: usize,
+}
+
+/// Caller's own DM read cursor matching `protocol/openapi.yaml` (`DirectReadCursor`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectReadCursor {
+    pub identity: String,
+    pub peer_identity: String,
+    pub last_read_message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_seq: Option<u64>,
+    #[serde(default)]
+    pub unread_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Peer's DM read position matching `protocol/openapi.yaml` (`PeerReadReceipt`).
+/// Intentionally omits `unread_count` to preserve DM privacy isolation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerReadReceipt {
+    pub identity: String,
+    pub last_read_message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Response payload for `GET/PUT /api/v1/direct-messages/{identity}/read-cursor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectReadCursorResponse {
+    pub peer_identity: String,
+    pub self_cursor: DirectReadCursor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_cursor: Option<PeerReadReceipt>,
+}
+
+/// Response payload for `GET /api/v1/direct-messages/{identity}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectMessageListResponse {
+    #[serde(default)]
+    pub messages: Vec<MessageDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_cursor: Option<DirectReadCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_cursor: Option<PeerReadReceipt>,
+}
+
+/// Scope for `read_cursor_updated` SSE payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadCursorScope {
+    Channel,
+    Direct,
+}
+
+/// Payload inside `read_cursor_updated` SSE events.
+/// Intentionally omits `unread_count`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadCursorUpdatedPayload {
+    pub scope: ReadCursorScope,
+    pub identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_identity: Option<String>,
+    pub last_read_message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_seq: Option<u64>,
+    pub updated_at: String,
+}
+
+/// Wire-format `read_cursor_updated` SSE event (`protocol/openapi.yaml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadCursorUpdatedEvent {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    pub read_cursor: ReadCursorUpdatedPayload,
+}
+
 /// Public event types emitted by `GET /api/v1/events` (`server/internal/api/events_stream.go`).
 pub const SSE_EVENT_CHANNEL_CREATED: &str = "channel_created";
 pub const SSE_EVENT_CHANNEL_UPDATED: &str = "channel_updated";
 pub const SSE_EVENT_CHANNEL_DELETED: &str = "channel_deleted";
 pub const SSE_EVENT_PRESENCE_UPDATED: &str = "presence_updated";
+pub const SSE_EVENT_MESSAGE_CREATED: &str = "message_created";
+pub const SSE_EVENT_READ_CURSOR_UPDATED: &str = "read_cursor_updated";
 pub const SSE_EVENT_LIVE_STREAM_STARTED: &str = "live_stream_started";
 pub const SSE_EVENT_LIVE_STREAM_UPDATED: &str = "live_stream_updated";
 pub const SSE_EVENT_LIVE_STREAM_ENDED: &str = "live_stream_ended";
@@ -366,6 +501,14 @@ pub enum DecodedSseEvent {
         action: Option<String>,
         participants: Vec<PresenceParticipant>,
     },
+    MessageCreated {
+        id: u64,
+        channel_id: String,
+        message: MessageDto,
+    },
+    ReadCursorUpdated {
+        event: ReadCursorUpdatedEvent,
+    },
     LiveStreamStarted {
         live_stream: LiveStream,
     },
@@ -483,7 +626,7 @@ impl SseParser {
                 self.cur_data.push_str(raw_value);
                 self.has_data = true;
             }
-            "id" if !raw_value.contains('\0') => {
+            "id" if is_valid_numeric_event_id(raw_value) => {
                 self.last_event_id = Some(raw_value.to_string());
             }
             _ => {
@@ -599,6 +742,42 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
                 participants,
             })
         }
+        SSE_EVENT_MESSAGE_CREATED => {
+            let msg_val = payload.get("message")?;
+            let message: MessageDto = serde_json::from_value(msg_val.clone()).ok()?;
+            let channel_id = payload
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    message
+                        .channel_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })?
+                .to_string();
+            let id = payload
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    frame
+                        .id
+                        .as_deref()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(0);
+            Some(DecodedSseEvent::MessageCreated {
+                id,
+                channel_id,
+                message,
+            })
+        }
+        SSE_EVENT_READ_CURSOR_UPDATED => {
+            let event: ReadCursorUpdatedEvent = serde_json::from_value(payload).ok()?;
+            Some(DecodedSseEvent::ReadCursorUpdated { event })
+        }
         SSE_EVENT_LIVE_STREAM_STARTED
         | SSE_EVENT_LIVE_STREAM_UPDATED
         | SSE_EVENT_LIVE_STREAM_ENDED => {
@@ -640,6 +819,17 @@ pub trait SseTransport: Send + Sync {
         url: &str,
         last_event_id: Option<&str>,
     ) -> Result<SseStreamResponse, ApiError>;
+
+    /// Opens `GET /api/v1/events` with an optional `Authorization: Bearer <token>`
+    /// header (never appended to the URL query string).
+    fn open_events_stream_with_auth(
+        &self,
+        url: &str,
+        last_event_id: Option<&str>,
+        _bearer_token: Option<&str>,
+    ) -> Result<SseStreamResponse, ApiError> {
+        self.open_events_stream(url, last_event_id)
+    }
 }
 
 /// Zero-dependency HTTP/1.1 streaming SSE transport supporting `http://` URLs
@@ -674,6 +864,15 @@ impl SseTransport for StdSseTransport {
         url: &str,
         last_event_id: Option<&str>,
     ) -> Result<SseStreamResponse, ApiError> {
+        self.open_events_stream_with_auth(url, last_event_id, None)
+    }
+
+    fn open_events_stream_with_auth(
+        &self,
+        url: &str,
+        last_event_id: Option<&str>,
+        bearer_token: Option<&str>,
+    ) -> Result<SseStreamResponse, ApiError> {
         let parsed = ParsedUrl::parse(url)?;
         if let Some(id) = last_event_id {
             if has_ctl_or_whitespace(id) {
@@ -682,6 +881,10 @@ impl SseTransport for StdSseTransport {
                 ));
             }
         }
+        let auth_header = match bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => Some(build_bearer_header(tok)?),
+            None => None,
+        };
 
         let addr_str = format!("{}:{}", parsed.connect_host(), parsed.port);
         let mut addrs = addr_str
@@ -704,6 +907,9 @@ impl SseTransport for StdSseTransport {
         if let Some(id) = last_event_id.map(str::trim).filter(|s| !s.is_empty()) {
             raw.push_str(&format!("Last-Event-ID: {id}\r\n"));
         }
+        if let Some(ref auth) = auth_header {
+            raw.push_str(&format!("Authorization: {auth}\r\n"));
+        }
         raw.push_str("\r\n");
 
         stream
@@ -725,11 +931,14 @@ impl SseTransport for StdSseTransport {
                 Box::new(chained)
             };
             let _ = reader.take(64 * 1024).read_to_end(&mut err_body);
-            return Err(build_http_error(&HttpResponse {
-                status,
-                headers: Vec::new(),
-                body: err_body,
-            }));
+            return Err(build_http_error_redacted(
+                &HttpResponse {
+                    status,
+                    headers: Vec::new(),
+                    body: err_body,
+                },
+                bearer_token.map(str::trim).filter(|s| !s.is_empty()),
+            ));
         }
 
         let reader: Box<dyn Read + Send> = if is_chunked {
@@ -829,7 +1038,7 @@ impl SseEventReader {
 }
 
 fn is_valid_numeric_event_id(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|n| n > 0)
 }
 
 fn read_http_header_bytes<R: Read>(reader: &mut R) -> Result<(Vec<u8>, Vec<u8>), ApiError> {
@@ -1244,6 +1453,13 @@ pub struct MumboApiClient {
     transport: Arc<dyn HttpTransport>,
 }
 
+/// Bundled result returned by [`MumboApiClient::list_channels_with_metadata`].
+pub struct ChannelsWithMetadata {
+    pub channels: Vec<Channel>,
+    pub capabilities: HashMap<String, ChannelCapabilities>,
+    pub read_summaries: HashMap<String, ChannelReadSummary>,
+}
+
 impl MumboApiClient {
     /// Creates a client backed by [`StdHttpTransport`].
     pub fn new(base_url: &str) -> Result<Self, ApiError> {
@@ -1329,12 +1545,27 @@ impl MumboApiClient {
         Ok(resp.channels)
     }
 
-    /// `GET /api/v1/channels`, also parsing optional E2EE and media-ACL fields
-    /// into a per-channel capability map for backward-compatible badge display.
-    pub fn list_channels_with_capabilities(
+    /// `GET /api/v1/channels`, also parsing optional E2EE/media-ACL capabilities
+    /// and read-receipt summaries (`unread_count`, `last_read_message_id`) when
+    /// an optional Bearer join JWT is provided. Never sends `?identity=` or
+    /// `X-Mumbo-Identity`.
+    pub fn list_channels_with_metadata(
         &self,
-    ) -> Result<(Vec<Channel>, HashMap<String, ChannelCapabilities>), ApiError> {
-        let raw: serde_json::Value = self.get_json("/api/v1/channels")?;
+        bearer_token: Option<&str>,
+    ) -> Result<ChannelsWithMetadata, ApiError> {
+        let mut headers = Vec::new();
+        let secret = bearer_token.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(tok) = secret {
+            headers.push(("Authorization".to_string(), build_bearer_header(tok)?));
+        }
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url: format!("{}/api/v1/channels", self.base_url),
+            headers,
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        let raw: serde_json::Value = decode_json_response_with_secret(&resp, secret)?;
         let items = raw
             .get("channels")
             .and_then(|v| v.as_array())
@@ -1344,15 +1575,34 @@ impl MumboApiClient {
 
         let mut channels = Vec::with_capacity(items.len());
         let mut capabilities = HashMap::with_capacity(items.len());
+        let mut read_summaries = HashMap::with_capacity(items.len());
         for item in items {
             let channel: Channel = serde_json::from_value(item.clone())
                 .map_err(|err| ApiError::Json(format!("decode channel: {err}")))?;
             let caps: ChannelCapabilities =
                 serde_json::from_value(item.clone()).unwrap_or_default();
+            let summary: ChannelReadSummary =
+                serde_json::from_value(item.clone()).unwrap_or_default();
             capabilities.insert(channel.id.clone(), caps);
+            if summary.unread_count.is_some() || summary.last_read_message_id.is_some() {
+                read_summaries.insert(channel.id.clone(), summary);
+            }
             channels.push(channel);
         }
-        Ok((channels, capabilities))
+        Ok(ChannelsWithMetadata {
+            channels,
+            capabilities,
+            read_summaries,
+        })
+    }
+
+    /// `GET /api/v1/channels`, also parsing optional E2EE and media-ACL fields
+    /// into a per-channel capability map for backward-compatible badge display.
+    pub fn list_channels_with_capabilities(
+        &self,
+    ) -> Result<(Vec<Channel>, HashMap<String, ChannelCapabilities>), ApiError> {
+        let meta = self.list_channels_with_metadata(None)?;
+        Ok((meta.channels, meta.capabilities))
     }
 
     /// `POST /api/v1/channels`
@@ -1731,6 +1981,208 @@ impl MumboApiClient {
         )
     }
 
+    /// `GET /api/v1/channels/{id}/read-cursor` (requires Bearer join JWT).
+    pub fn get_channel_read_cursor(
+        &self,
+        channel_id: &str,
+        bearer_token: &str,
+    ) -> Result<ReadCursor, ApiError> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed);
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url: format!("{}/api/v1/channels/{encoded}/read-cursor", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `PUT /api/v1/channels/{id}/read-cursor` (requires Bearer join JWT).
+    pub fn put_channel_read_cursor(
+        &self,
+        channel_id: &str,
+        bearer_token: &str,
+        request: &SetReadCursorRequest,
+    ) -> Result<ReadCursor, ApiError> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        if request.last_read_message_id.trim().is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "last_read_message_id must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed);
+        let body = serde_json::to_vec(request)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "PUT".to_string(),
+            url: format!("{}/api/v1/channels/{encoded}/read-cursor", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `GET /api/v1/channels/{id}/read-cursors` (requires Bearer join JWT).
+    pub fn get_channel_read_cursors(
+        &self,
+        channel_id: &str,
+        bearer_token: &str,
+    ) -> Result<ChannelReadCursorsResponse, ApiError> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed);
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url: format!("{}/api/v1/channels/{encoded}/read-cursors", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `GET /api/v1/direct-messages/{identity}` (requires Bearer join JWT, `Cache-Control: no-store`).
+    pub fn list_direct_messages(
+        &self,
+        peer_identity: &str,
+        bearer_token: &str,
+        before: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<DirectMessageListResponse, ApiError> {
+        let trimmed_peer = peer_identity.trim();
+        if trimmed_peer.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "peer identity must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed_peer);
+        let mut query_parts = Vec::new();
+        if let Some(cursor) = before.map(str::trim).filter(|s| !s.is_empty()) {
+            query_parts.push(format!("before={}", percent_encode_path_segment(cursor)));
+        }
+        if let Some(lim) = limit {
+            query_parts.push(format!("limit={}", lim.clamp(1, 100)));
+        }
+        let url = if query_parts.is_empty() {
+            format!("{}/api/v1/direct-messages/{encoded}", self.base_url)
+        } else {
+            format!(
+                "{}/api/v1/direct-messages/{encoded}?{}",
+                self.base_url,
+                query_parts.join("&")
+            )
+        };
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url,
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `GET /api/v1/direct-messages/{identity}/read-cursor` (requires Bearer join JWT, `Cache-Control: no-store`).
+    pub fn get_direct_read_cursor(
+        &self,
+        peer_identity: &str,
+        bearer_token: &str,
+    ) -> Result<DirectReadCursorResponse, ApiError> {
+        let trimmed_peer = peer_identity.trim();
+        if trimmed_peer.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "peer identity must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed_peer);
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url: format!(
+                "{}/api/v1/direct-messages/{encoded}/read-cursor",
+                self.base_url
+            ),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `PUT /api/v1/direct-messages/{identity}/read-cursor` (requires Bearer join JWT, `Cache-Control: no-store`).
+    pub fn put_direct_read_cursor(
+        &self,
+        peer_identity: &str,
+        bearer_token: &str,
+        request: &SetReadCursorRequest,
+    ) -> Result<DirectReadCursorResponse, ApiError> {
+        let trimmed_peer = peer_identity.trim();
+        if trimmed_peer.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "peer identity must not be empty".to_string(),
+            ));
+        }
+        if request.last_read_message_id.trim().is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "last_read_message_id must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed_peer);
+        let body = serde_json::to_vec(request)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "PUT".to_string(),
+            url: format!(
+                "{}/api/v1/direct-messages/{encoded}/read-cursor",
+                self.base_url
+            ),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
     /// Returns the SSE event-stream URL (`GET /api/v1/events`).
     pub fn events_url(&self) -> String {
         format!("{}/api/v1/events", self.base_url)
@@ -1741,7 +2193,7 @@ impl MumboApiClient {
         &self,
         last_event_id: Option<&str>,
     ) -> Result<SseEventReader, ApiError> {
-        self.open_events_stream_with(&StdSseTransport::default(), last_event_id)
+        self.open_events_stream_with_auth(&StdSseTransport::default(), last_event_id, None)
     }
 
     /// Opens `GET /api/v1/events` using a pluggable [`SseTransport`].
@@ -1750,17 +2202,32 @@ impl MumboApiClient {
         transport: &dyn SseTransport,
         last_event_id: Option<&str>,
     ) -> Result<SseEventReader, ApiError> {
+        self.open_events_stream_with_auth(transport, last_event_id, None)
+    }
+
+    /// Opens `GET /api/v1/events` with an optional `Authorization: Bearer <token>`
+    /// header (never appended to the URL query string).
+    pub fn open_events_stream_with_auth(
+        &self,
+        transport: &dyn SseTransport,
+        last_event_id: Option<&str>,
+        bearer_token: Option<&str>,
+    ) -> Result<SseEventReader, ApiError> {
         let url = self.events_url();
-        let resp = transport.open_events_stream(&url, last_event_id)?;
+        let clean_token = bearer_token.map(str::trim).filter(|s| !s.is_empty());
+        let resp = transport.open_events_stream_with_auth(&url, last_event_id, clean_token)?;
         if !(200..300).contains(&resp.status) {
             let mut body = Vec::new();
             let reader = resp.reader;
             let _ = reader.take(64 * 1024).read_to_end(&mut body);
-            return Err(build_http_error(&HttpResponse {
-                status: resp.status,
-                headers: Vec::new(),
-                body,
-            }));
+            return Err(build_http_error_redacted(
+                &HttpResponse {
+                    status: resp.status,
+                    headers: Vec::new(),
+                    body,
+                },
+                clean_token,
+            ));
         }
         Ok(SseEventReader::from_reader(resp.reader, last_event_id))
     }
@@ -1814,6 +2281,7 @@ fn decode_json_response_with_secret<T: DeserializeOwned>(
         .map_err(|err| ApiError::Json(format!("decode response: {err}")))
 }
 
+#[allow(dead_code)]
 fn build_http_error(resp: &HttpResponse) -> ApiError {
     build_http_error_redacted(resp, None)
 }
@@ -3218,5 +3686,186 @@ mod tests {
         assert!(recorded[3]
             .url
             .ends_with("/api/v1/channels/studio/live/whip/IN_42"));
+    }
+
+    #[test]
+    fn read_receipts_http_contracts_and_dm_privacy_omit_unread_count() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"channels":[{"id":"root","parent_id":"","name":"Lobby","room_name":"mumbo-root","position":0,"max_users":0,"temporary":false,"has_password":false,"created_at":"2026-12-25T00:00:00Z","unread_count":3,"last_read_message_id":"msg-1"}]}"#,
+            ),
+            json_response(
+                200,
+                r#"{"identity":"alice","channel_id":"root","last_read_message_id":"msg-2","last_read_seq":2,"unread_count":0,"updated_at":"2026-12-25T00:00:02Z"}"#,
+            ),
+            json_response(
+                200,
+                r#"{"identity":"alice","channel_id":"root","last_read_message_id":"msg-3","last_read_seq":3,"unread_count":0,"updated_at":"2026-12-25T00:00:03Z"}"#,
+            ),
+            json_response(
+                200,
+                r#"{"channel_id":"root","read_cursors":[{"identity":"bob","channel_id":"root","last_read_message_id":"msg-3","last_read_seq":3,"unread_count":0,"updated_at":"2026-12-25T00:00:04Z"}],"total_readers":1}"#,
+            ),
+            json_response(
+                200,
+                r#"{"peer_identity":"bob","self_cursor":{"identity":"alice","peer_identity":"bob","last_read_message_id":"dm-1","last_read_seq":1,"unread_count":2,"updated_at":"2026-12-25T00:00:05Z"},"peer_cursor":{"identity":"bob","last_read_message_id":"dm-2","last_read_seq":2,"updated_at":"2026-12-25T00:00:06Z"}}"#,
+            ),
+            json_response(
+                200,
+                r#"{"peer_identity":"bob","self_cursor":{"identity":"alice","peer_identity":"bob","last_read_message_id":"dm-3","last_read_seq":3,"unread_count":0,"updated_at":"2026-12-25T00:00:07Z"},"peer_cursor":{"identity":"bob","last_read_message_id":"dm-2","last_read_seq":2,"updated_at":"2026-12-25T00:00:06Z"}}"#,
+            ),
+            json_response(
+                200,
+                r#"{"messages":[],"has_more":false,"self_cursor":{"identity":"alice","peer_identity":"bob","last_read_message_id":"dm-3","last_read_seq":3,"unread_count":0,"updated_at":"2026-12-25T00:00:07Z"},"peer_cursor":{"identity":"bob","last_read_message_id":"dm-2","last_read_seq":2,"updated_at":"2026-12-25T00:00:06Z"}}"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock.clone()).unwrap();
+
+        let meta = client
+            .list_channels_with_metadata(Some("join-jwt-1"))
+            .expect("channels with metadata");
+        assert_eq!(meta.channels.len(), 1);
+        assert_eq!(meta.read_summaries["root"].unread_count, Some(3));
+        assert_eq!(
+            meta.read_summaries["root"].last_read_message_id.as_deref(),
+            Some("msg-1")
+        );
+
+        let cur = client
+            .get_channel_read_cursor("root", "join-jwt-1")
+            .expect("get cursor");
+        assert_eq!(cur.last_read_seq, Some(2));
+        let put = client
+            .put_channel_read_cursor(
+                "root",
+                "join-jwt-1",
+                &SetReadCursorRequest {
+                    identity: None,
+                    last_read_message_id: "msg-3".to_string(),
+                },
+            )
+            .expect("put cursor");
+        assert_eq!(put.last_read_message_id, "msg-3");
+        let list = client
+            .get_channel_read_cursors("root", "join-jwt-1")
+            .expect("list cursors");
+        assert_eq!(list.total_readers, 1);
+
+        let dm_get = client
+            .get_direct_read_cursor("bob", "join-jwt-1")
+            .expect("dm get");
+        assert_eq!(dm_get.self_cursor.unread_count, 2);
+        let peer_json = serde_json::to_string(&dm_get.peer_cursor).expect("serialize peer");
+        assert!(!peer_json.contains("unread_count"));
+
+        let dm_put = client
+            .put_direct_read_cursor(
+                "bob",
+                "join-jwt-1",
+                &SetReadCursorRequest {
+                    identity: None,
+                    last_read_message_id: "dm-3".to_string(),
+                },
+            )
+            .expect("dm put");
+        assert_eq!(dm_put.self_cursor.unread_count, 0);
+
+        let dm_hist = client
+            .list_direct_messages("bob", "join-jwt-1", None, Some(20))
+            .expect("dm hist");
+        assert!(!dm_hist.has_more);
+        assert!(dm_hist.peer_cursor.is_some());
+
+        let recorded = mock.recorded();
+        assert!(!recorded[0].url.contains("identity="));
+        assert!(!recorded[0]
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-mumbo-identity")));
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "Bearer join-jwt-1"));
+        assert!(recorded[4]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Cache-Control" && v == "no-store"));
+        assert!(recorded[5]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Cache-Control" && v == "no-store"));
+        assert!(recorded[6]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Cache-Control" && v == "no-store"));
+    }
+
+    #[test]
+    fn sse_bearer_header_only_message_created_and_dm_missing_id_preserves_cursor() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut req = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                req.push_str(&line);
+            }
+            assert!(req.starts_with("GET /api/v1/events HTTP/1.1\r\n"));
+            assert!(!req.contains("token="));
+            assert!(req.contains("Authorization: Bearer secret-sse-jwt\r\n"));
+            assert!(req.contains("Last-Event-ID: 10\r\n"));
+
+            let body = concat!(
+                "id: 11\n",
+                "event: message_created\n",
+                "data: {\"id\":11,\"timestamp\":\"2026-12-25T00:00:01Z\",\"type\":\"message_created\",\"channel_id\":\"root\",\"message\":{\"id\":\"m-11\",\"seq\":11,\"client_msg_id\":\"c-11\",\"scope\":\"channel\",\"channel_id\":\"root\",\"sender_identity\":\"maya\",\"sender_display_name\":\"Maya\",\"body\":\"hi from macOS\",\"format\":\"plain\",\"attachment_ids\":[],\"created_at\":\"2026-12-25T00:00:01Z\"}}\n\n",
+                "event: read_cursor_updated\n",
+                "data: {\"timestamp\":\"2026-12-25T00:00:02Z\",\"type\":\"read_cursor_updated\",\"identity\":\"bob\",\"read_cursor\":{\"scope\":\"direct\",\"identity\":\"bob\",\"peer_identity\":\"alice\",\"last_read_message_id\":\"dm-5\",\"last_read_seq\":5,\"updated_at\":\"2026-12-25T00:00:02Z\"}}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = MumboApiClient::new(&format!("http://{addr}")).unwrap();
+        let transport = StdSseTransport::new(Duration::from_secs(2), Duration::from_secs(2));
+        let mut reader = client
+            .open_events_stream_with_auth(&transport, Some("10"), Some("secret-sse-jwt"))
+            .expect("open sse");
+        match reader.next_event().expect("ev1") {
+            Some(DecodedSseEvent::MessageCreated {
+                id,
+                channel_id,
+                message,
+            }) => {
+                assert_eq!(id, 11);
+                assert_eq!(channel_id, "root");
+                assert_eq!(message.body, "hi from macOS");
+            }
+            other => panic!("expected MessageCreated, got {other:?}"),
+        }
+        assert_eq!(reader.last_event_id(), Some("11"));
+
+        match reader.next_event().expect("ev2") {
+            Some(DecodedSseEvent::ReadCursorUpdated { event }) => {
+                assert_eq!(event.read_cursor.scope, ReadCursorScope::Direct);
+                let serialized = serde_json::to_string(&event.read_cursor).unwrap();
+                assert!(!serialized.contains("unread_count"));
+            }
+            other => panic!("expected ReadCursorUpdated, got {other:?}"),
+        }
+        // DM frame omitted `id:` line, so last_event_id MUST remain "11"!
+        assert_eq!(reader.last_event_id(), Some("11"));
+        assert!(reader.next_event().expect("eof").is_none());
+        server.join().unwrap();
     }
 }

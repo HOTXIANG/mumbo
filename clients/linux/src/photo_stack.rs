@@ -27,12 +27,13 @@ use crate::attachments::{
     IMAGE_MIN_TAP_SIZE, INLINE_IMAGE_MAX_HEIGHT, INLINE_IMAGE_MAX_WIDTH,
 };
 use crate::chat_presentation::{
-    decide_quick_look_key_action, PhotoStackMode, PhotoStackState, QuickLookKeyAction,
-    PHOTO_STACK_CARD_MAX_HEIGHT, PHOTO_STACK_CARD_MAX_WIDTH, PHOTO_STACK_GRID_SPACING,
-    PHOTO_STACK_GRID_TILE_HEIGHT, PHOTO_STACK_GRID_TILE_WIDTH, PHOTO_STACK_H_MARGIN,
-    PHOTO_STACK_MAX_VISIBLE_LAYERS, PHOTO_STACK_SWIPE_THRESHOLD_PX, PHOTO_STACK_V_MARGIN,
+    classify_photo_stack_drag, decide_quick_look_key_action, PhotoStackDragLock, PhotoStackMode,
+    PhotoStackState, QuickLookKeyAction, PHOTO_STACK_CARD_MAX_HEIGHT, PHOTO_STACK_CARD_MAX_WIDTH,
+    PHOTO_STACK_GRID_SPACING, PHOTO_STACK_GRID_TILE_HEIGHT, PHOTO_STACK_GRID_TILE_WIDTH,
+    PHOTO_STACK_H_MARGIN, PHOTO_STACK_MAX_VISIBLE_LAYERS, PHOTO_STACK_SWIPE_THRESHOLD_PX,
+    PHOTO_STACK_V_MARGIN,
 };
-use crate::image_gallery::{fetch_attachment_async, texture_from_bytes};
+use crate::image_gallery::{fetch_attachment_async, prefetch_original_async, texture_from_bytes};
 
 /// Inputs needed to build an inline single-image card or multi-image Photo Stack.
 pub struct PhotoStackOptions {
@@ -45,6 +46,9 @@ pub struct PhotoStackOptions {
     pub bearer_token: Option<String>,
     pub is_outgoing: bool,
     pub reduced_motion: bool,
+    /// Notified (`true` / `false`) during pointer hover or horizontal deck drag
+    /// so the parent timeline suppresses swipe-for-timestamp reveal.
+    pub on_drag_active: Option<Rc<dyn Fn(bool)>>,
 }
 
 /// Callback invoked when the user clicks or presses `Space` to open Quick Look.
@@ -249,6 +253,36 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     });
     button.add_controller(key_ctrl);
 
+    // Prefetch `Original` on hover and propagate interaction lock to timeline.
+    let single_motion = gtk::EventControllerMotion::new();
+    let pf_url = opts.server_url.clone();
+    let pf_id = opts.identity.clone();
+    let pf_att = opts.attachment_ids[0].clone();
+    let pf_cache = Arc::clone(&opts.cache);
+    let pf_client = opts.api_client.clone();
+    let pf_token = opts.bearer_token.clone();
+    let lock_enter = opts.on_drag_active.clone();
+    single_motion.connect_enter(move |_, _, _| {
+        if let Some(ref cb) = lock_enter {
+            cb(true);
+        }
+        prefetch_original_async(
+            pf_url.clone(),
+            pf_id.clone(),
+            pf_att.clone(),
+            Arc::clone(&pf_cache),
+            pf_client.clone(),
+            pf_token.clone(),
+        );
+    });
+    let lock_leave = opts.on_drag_active.clone();
+    single_motion.connect_leave(move |_| {
+        if let Some(ref cb) = lock_leave {
+            cb(false);
+        }
+    });
+    button.add_controller(single_motion);
+
     button
 }
 
@@ -268,9 +302,16 @@ struct DeckRuntime {
     textures: RefCell<HashMap<String, gdk::Texture>>,
     failed_ids: RefCell<HashMap<String, bool>>,
     drag_dx: Cell<f64>,
+    drag_lock: Cell<PhotoStackDragLock>,
     card_w: i32,
     card_h: i32,
     reduced_motion: bool,
+    server_url: String,
+    identity: String,
+    cache: Arc<AttachmentCache>,
+    api_client: Option<MumboApiClient>,
+    bearer_token: Option<String>,
+    on_drag_active: Option<Rc<dyn Fn(bool)>>,
     deck_fixed_weak: glib::WeakRef<gtk::Fixed>,
     badge_label_weak: glib::WeakRef<gtk::Label>,
     mode_stack_weak: glib::WeakRef<gtk::Stack>,
@@ -369,9 +410,16 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         textures: RefCell::new(HashMap::new()),
         failed_ids: RefCell::new(HashMap::new()),
         drag_dx: Cell::new(0.0),
+        drag_lock: Cell::new(PhotoStackDragLock::Undecided),
         card_w,
         card_h,
         reduced_motion,
+        server_url: opts.server_url.clone(),
+        identity: opts.identity.clone(),
+        cache: Arc::clone(&opts.cache),
+        api_client: opts.api_client.clone(),
+        bearer_token: opts.bearer_token.clone(),
+        on_drag_active: opts.on_drag_active.clone(),
         deck_fixed_weak: deck_fixed.downgrade(),
         badge_label_weak: badge_label.downgrade(),
         mode_stack_weak: mode_stack.downgrade(),
@@ -554,10 +602,12 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         step_deck(&rt_next, 1);
     });
 
-    // Hover chevrons reveal smoothly on pointer enter/leave.
+    // Hover chevrons reveal smoothly on pointer enter/leave, prefetch top card
+    // `Original`, and notify the timeline to suppress swipe-for-timestamp.
     let motion = gtk::EventControllerMotion::new();
     let prev_enter = prev_chevron.downgrade();
     let next_enter = next_chevron.downgrade();
+    let rt_enter = Rc::clone(&runtime);
     motion.connect_enter(move |_, _, _| {
         if let Some(p) = prev_enter.upgrade() {
             p.set_visible(true);
@@ -565,9 +615,28 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         if let Some(n) = next_enter.upgrade() {
             n.set_visible(true);
         }
+        if let Some(ref cb) = rt_enter.on_drag_active {
+            cb(true);
+        }
+        let active_att = {
+            let mut st = rt_enter.state.borrow_mut();
+            st.clamp_to(rt_enter.attachment_ids.len());
+            rt_enter.attachment_ids.get(st.active_index()).cloned()
+        };
+        if let Some(att_id) = active_att {
+            prefetch_original_async(
+                rt_enter.server_url.clone(),
+                rt_enter.identity.clone(),
+                att_id,
+                Arc::clone(&rt_enter.cache),
+                rt_enter.api_client.clone(),
+                rt_enter.bearer_token.clone(),
+            );
+        }
     });
     let prev_leave = prev_chevron.downgrade();
     let next_leave = next_chevron.downgrade();
+    let rt_leave = Rc::clone(&runtime);
     motion.connect_leave(move |_| {
         if let Some(p) = prev_leave.upgrade() {
             p.set_visible(false);
@@ -575,27 +644,58 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         if let Some(n) = next_leave.upgrade() {
             n.set_visible(false);
         }
+        if let Some(ref cb) = rt_leave.on_drag_active {
+            cb(false);
+        }
     });
     stack_overlay.add_controller(motion);
 
-    // Drag-to-cycle gesture on the fanned deck.
+    // Drag-to-cycle gesture on the fanned deck with direction lock and timeline
+    // swipe-for-timestamp deconfliction.
     let drag = gtk::GestureDrag::new();
+    let rt_drag_begin = Rc::clone(&runtime);
+    drag.connect_drag_begin(move |_, _, _| {
+        rt_drag_begin.drag_lock.set(PhotoStackDragLock::Undecided);
+        if let Some(ref cb) = rt_drag_begin.on_drag_active {
+            cb(true);
+        }
+    });
     let rt_drag_upd = Rc::clone(&runtime);
     drag.connect_drag_update(move |_, offset_x, offset_y| {
-        if offset_x.abs() > offset_y.abs() * 0.9 {
+        let mut lock = rt_drag_upd.drag_lock.get();
+        if lock == PhotoStackDragLock::Undecided {
+            lock = classify_photo_stack_drag(offset_x, offset_y);
+            rt_drag_upd.drag_lock.set(lock);
+        }
+        if lock == PhotoStackDragLock::Horizontal {
             rt_drag_upd.drag_dx.set(offset_x);
             render_deck(&rt_drag_upd);
         }
     });
     let rt_drag_end = Rc::clone(&runtime);
     drag.connect_drag_end(move |_, offset_x, offset_y| {
+        let lock = rt_drag_end.drag_lock.replace(PhotoStackDragLock::Undecided);
         rt_drag_end.drag_dx.set(0.0);
-        if offset_x.abs() > offset_y.abs() * 0.9 {
+        if lock == PhotoStackDragLock::Horizontal
+            || (lock == PhotoStackDragLock::Undecided && offset_x.abs() > offset_y.abs() * 0.9)
+        {
             let mut st = rt_drag_end.state.borrow_mut();
             st.clamp_to(rt_drag_end.attachment_ids.len());
             let _ = st.apply_swipe(offset_x, PHOTO_STACK_SWIPE_THRESHOLD_PX);
         }
+        if let Some(ref cb) = rt_drag_end.on_drag_active {
+            cb(false);
+        }
         render_deck(&rt_drag_end);
+    });
+    let rt_drag_cancel = Rc::clone(&runtime);
+    drag.connect_cancel(move |_, _| {
+        rt_drag_cancel.drag_lock.set(PhotoStackDragLock::Undecided);
+        rt_drag_cancel.drag_dx.set(0.0);
+        if let Some(ref cb) = rt_drag_cancel.on_drag_active {
+            cb(false);
+        }
+        render_deck(&rt_drag_cancel);
     });
     stack_overlay.add_controller(drag);
 

@@ -21,10 +21,11 @@ use gtk4::{gdk, gdk_pixbuf, glib};
 
 use crate::api::MumboApiClient;
 use crate::attachments::{
-    compute_scaled_dimensions, fetch_attachment_with_cache, format_byte_size, is_animated_gif,
-    is_valid_attachment_id, sanitize_filename_with_ext, sniff_image_mime, AttachmentCache,
-    AttachmentResponse, AttachmentVariant, CompressedImage, DEFAULT_JPEG_QUALITY,
-    MAX_IMAGE_DIMENSION, MAX_UPLOAD_BYTES, MIN_JPEG_QUALITY,
+    compute_gallery_window_size, compute_scaled_dimensions, fetch_attachment_with_cache,
+    format_byte_size, is_animated_gif, is_valid_attachment_id, resolve_image_dimensions_from_bytes,
+    sanitize_filename_with_ext, sniff_image_mime, AttachmentCache, AttachmentResponse,
+    AttachmentVariant, CompressedImage, DEFAULT_JPEG_QUALITY, MAX_IMAGE_DIMENSION,
+    MAX_UPLOAD_BYTES, MIN_JPEG_QUALITY,
 };
 use crate::chat_presentation::{
     decide_quick_look_key_action, gallery_transition_frame, QuickLookKeyAction,
@@ -292,11 +293,112 @@ struct GalleryState {
     next_button: gtk::Button,
 }
 
+/// Prefetches `AttachmentVariant::Original` into the bounded `AttachmentCache`
+/// without mutating any UI widget, so opening Quick Look is instantaneous.
+#[allow(clippy::too_many_arguments)]
+pub fn prefetch_original_async(
+    server_url: String,
+    identity: String,
+    attachment_id: String,
+    cache: Arc<AttachmentCache>,
+    api_client: Option<MumboApiClient>,
+    bearer_token: Option<String>,
+) {
+    if !is_valid_attachment_id(&attachment_id)
+        || cache.contains(
+            &server_url,
+            &identity,
+            &attachment_id,
+            AttachmentVariant::Original,
+        )
+    {
+        return;
+    }
+    fetch_attachment_async(
+        server_url,
+        identity,
+        attachment_id,
+        AttachmentVariant::Original,
+        cache,
+        api_client,
+        bearer_token,
+        |_| {},
+    );
+}
+
 /// Opens a modal lightbox gallery window replicating Apple's
 /// `FullScreenImageGalleryView` (`macos-image-gallery-{light,dark}.png`).
+///
+/// Prefetches `AttachmentVariant::Original` and resolves true pixel dimensions
+/// before calling `window.present()` so opening produces zero reload flicker
+/// and zero resize jump.
 pub fn present_gallery<W, F>(parent: &W, opts: GalleryOptions, on_cleanup: F)
 where
     W: IsA<gtk::Window>,
+    F: Fn() + 'static,
+{
+    let valid_ids: Vec<String> = opts
+        .attachment_ids
+        .iter()
+        .filter(|id| is_valid_attachment_id(id))
+        .cloned()
+        .collect();
+    if valid_ids.is_empty() {
+        return;
+    }
+    let start_index = opts.initial_index.min(valid_ids.len() - 1);
+    let initial_id = valid_ids[start_index].clone();
+
+    if let Some(cached) = opts.cache.get(
+        &opts.server_url,
+        &opts.identity,
+        &initial_id,
+        AttachmentVariant::Original,
+    ) {
+        let parent_win = parent.clone().upcast::<gtk::Window>();
+        present_gallery_with_preloaded(
+            &parent_win,
+            opts,
+            Some((cached.bytes, cached.mime_type)),
+            on_cleanup,
+        );
+        return;
+    }
+
+    let expected_gen = opts.cache.generation();
+    let cache_cb = Arc::clone(&opts.cache);
+    let parent_weak = parent.upcast_ref::<gtk::Window>().downgrade();
+    let server_url = opts.server_url.clone();
+    let identity = opts.identity.clone();
+    let api_client = opts.api_client.clone();
+    let bearer_token = opts.bearer_token.clone();
+
+    fetch_attachment_async(
+        server_url,
+        identity,
+        initial_id,
+        AttachmentVariant::Original,
+        Arc::clone(&opts.cache),
+        api_client,
+        bearer_token,
+        move |res| {
+            if cache_cb.generation() != expected_gen {
+                return;
+            }
+            let Some(parent_win) = parent_weak.upgrade() else {
+                return;
+            };
+            present_gallery_with_preloaded(&parent_win, opts, res.ok(), on_cleanup);
+        },
+    );
+}
+
+fn present_gallery_with_preloaded<F>(
+    parent: &gtk::Window,
+    opts: GalleryOptions,
+    initial_preload: Option<(Vec<u8>, String)>,
+    on_cleanup: F,
+) where
     F: Fn() + 'static,
 {
     let valid_ids: Vec<String> = opts
@@ -308,12 +410,29 @@ where
         return;
     }
     let start_index = opts.initial_index.min(valid_ids.len() - 1);
+    let initial_id = valid_ids[start_index].clone();
+    let preloaded_dims = initial_preload
+        .as_ref()
+        .and_then(|(bytes, _)| resolve_image_dimensions_from_bytes(bytes))
+        .or_else(|| opts.metadata.get(&initial_id).map(|m| (m.width, m.height)));
+    let (init_win_w, init_win_h) = preloaded_dims
+        .map(|(w, h)| {
+            compute_gallery_window_size(
+                w,
+                h,
+                MIN_GALLERY_WIDTH,
+                MIN_GALLERY_HEIGHT,
+                DEFAULT_GALLERY_WIDTH,
+                DEFAULT_GALLERY_HEIGHT,
+            )
+        })
+        .unwrap_or((DEFAULT_GALLERY_WIDTH, DEFAULT_GALLERY_HEIGHT));
 
     let window = gtk::Window::new();
     window.set_title(Some("Image Gallery"));
     window.set_modal(true);
     window.set_transient_for(Some(parent));
-    window.set_default_size(DEFAULT_GALLERY_WIDTH, DEFAULT_GALLERY_HEIGHT);
+    window.set_default_size(init_win_w, init_win_h);
     window.set_size_request(MIN_GALLERY_WIDTH, MIN_GALLERY_HEIGHT);
     window.add_css_class("mumbo-gallery-backdrop");
 
@@ -615,8 +734,23 @@ where
     });
     window.add_controller(key_ctrl);
 
+    if let Some((bytes, mime)) = initial_preload {
+        if let Some(tex) = texture_from_bytes(&bytes, Some(&mime)) {
+            state.textures.borrow_mut().insert(initial_id.clone(), tex);
+        } else {
+            state.failed_ids.borrow_mut().insert(initial_id.clone());
+        }
+    }
+
     refresh_gallery_view(&state);
-    ensure_current_loaded(&state);
+    let initial_settled = {
+        let loaded = state.textures.borrow().contains_key(&initial_id);
+        let failed = state.failed_ids.borrow().contains(&initial_id);
+        loaded || failed
+    };
+    if !initial_settled {
+        ensure_current_loaded(&state);
+    }
     window.present();
     run_gallery_transition(&state, false);
 }
@@ -632,6 +766,7 @@ fn cleanup_gallery_resources(state: &GalleryState) {
     state.textures.borrow_mut().clear();
     state.loading_ids.borrow_mut().clear();
     state.failed_ids.borrow_mut().clear();
+    state.cache.cleanup_temp_files();
     let maybe_provider = state.anim_provider.borrow_mut().take();
     if let (Some(provider), Some(display)) = (maybe_provider, gdk::Display::default()) {
         gtk::style_context_remove_provider_for_display(&display, &provider);
