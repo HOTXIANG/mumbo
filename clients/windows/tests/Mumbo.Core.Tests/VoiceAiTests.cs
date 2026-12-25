@@ -117,6 +117,7 @@ public sealed class VoiceAiTests
     [InlineData("https://models.example.invalid:65536/v1/model.onnx", false)]
     [InlineData("https://models.example.invalid:99999/v1/model.onnx", false)]
     [InlineData("https://models.example.invalid/has space.onnx", false)]
+    [InlineData("https://models.example.invalid/\n", false)]
     [InlineData("ftp://models.example.invalid/v1/model.onnx", false)]
     public void ManifestValidatorEnforcesMirrorUrlRules(string url, bool expectedValid)
     {
@@ -134,9 +135,23 @@ public sealed class VoiceAiTests
     [InlineData(".hidden", false)]
     [InlineData("UpperCase", false)]
     [InlineData("ab", false)]
+    [InlineData("abc\n", false)]
     public void ManifestValidatorEnforcesModelIdSlugRules(string id, bool expectedValid)
     {
         Assert.Equal(expectedValid, VoiceModelManifestValidator.IsValidModelId(id));
+    }
+
+    [Fact]
+    public void ManifestValidatorRejectsTrailingNewlinesAndUnicodeDigits()
+    {
+        Assert.False(VoiceModelManifestValidator.IsValidFamily("ab\n"));
+        Assert.False(VoiceModelManifestValidator.IsValidSemver("0.1.0\n"));
+        Assert.False(VoiceModelManifestValidator.IsValidSemver("٠.١.٠"));
+        Assert.False(VoiceModelManifestValidator.IsValidRfc3339DateTime("2026-12-25T00:00:00Z\n", out _));
+        Assert.False(VoiceModelManifestValidator.IsValidRfc3339DateTime("٢٠٢٦-12-25T00:00:00Z", out _));
+        Assert.False(VoiceModelManifestValidator.IsValidSha256(new string('a', 64) + "\n"));
+        Assert.True(VoiceModelManifestValidator.IsValidSemver("0.1.0"));
+        Assert.True(VoiceModelManifestValidator.IsValidRfc3339DateTime("2026-12-25T00:00:00Z", out _));
     }
 
     [Fact]
@@ -329,11 +344,16 @@ public sealed class VoiceAiTests
             Assert.Equal(VoiceEnhancementTier.Standard, clamped.RequestedTier);
             Assert.Equal(1.0f, clamped.L1NearFieldThreshold);
 
-            // Reject insecure mirror URL with redacted exception
+            // Reject insecure mirror URL with redacted exception (disk and in-memory stores match)
             const string token = "MIRROR_TOKEN_SECRET_789";
             var ex = Assert.Throws<ArgumentException>(() =>
                 store.Save(saved with { MirrorUrls = [$"http://models.example.invalid/m?token={token}"] }));
             Assert.DoesNotContain(token, ex.Message, StringComparison.Ordinal);
+
+            var memStore = new InMemoryVoiceAiPreferenceStore();
+            var memEx = Assert.Throws<ArgumentException>(() =>
+                memStore.Save(saved with { MirrorUrls = [$"http://models.example.invalid/m?token={token}"] }));
+            Assert.DoesNotContain(token, memEx.Message, StringComparison.Ordinal);
         }
         finally
         {
@@ -387,19 +407,31 @@ public sealed class VoiceAiTests
         VoiceModelDownloadState cancelled = await backend.StartDownloadAsync(VoiceModelIds.DeepFilterNet3LowLatency48k, cancellationToken: cts.Token);
         Assert.Equal(VoiceModelDownloadPhase.Cancelled, cancelled.Phase);
 
-        // Cancellation via CancelDownload API while in flight
+        // Cancellation via CancelDownload API while in flight (single-shot true, no ObjectDisposedException)
         backend.ConfigureDownloadSimulation(steps: 10, stepDelay: TimeSpan.FromMilliseconds(25));
         Task<VoiceModelDownloadState> inFlight = backend.StartDownloadAsync(VoiceModelIds.BvcSpeakerCampplusV1);
         Assert.True(backend.CancelDownload(VoiceModelIds.BvcSpeakerCampplusV1));
+        Assert.False(backend.CancelDownload(VoiceModelIds.BvcSpeakerCampplusV1));
         VoiceModelDownloadState cancelledByApi = await inFlight;
         Assert.Equal(VoiceModelDownloadPhase.Cancelled, cancelledByApi.Phase);
         Assert.False(backend.CancelDownload(VoiceModelIds.BvcSpeakerCampplusV1));
 
-        // Redaction helper covers Windows paths, Unix paths, userinfo, and query tokens
+        // Replacing an active download cancels the prior one cleanly without ObjectDisposedException
+        Task<VoiceModelDownloadState> first = backend.StartDownloadAsync(VoiceModelIds.BvcTseStreamingV1);
+        Task<VoiceModelDownloadState> second = backend.StartDownloadAsync(VoiceModelIds.BvcTseStreamingV1);
+        VoiceModelDownloadState firstResult = await first;
+        Assert.Equal(VoiceModelDownloadPhase.Cancelled, firstResult.Phase);
+        backend.CancelDownload(VoiceModelIds.BvcTseStreamingV1);
+        VoiceModelDownloadState secondResult = await second;
+        Assert.Equal(VoiceModelDownloadPhase.Cancelled, secondResult.Phase);
+
+        // Redaction helper covers Windows paths, Unix paths, http/ftp userinfo, and query tokens
         string sanitized = VoiceAiRedaction.SanitizeMessage(
-            @"Error downloading https://u:pw@models.example.invalid/m.bin?token=ABC from C:\Users\alice\m.bin or /home/alice/m.bin");
+            @"Error downloading https://u:pw@models.example.invalid/m.bin?token=ABC and ftp://u2:pw2@files.example.invalid/x.bin?sig=XYZ from C:\Users\alice\m.bin or /home/alice/m.bin");
         Assert.DoesNotContain("pw@", sanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain("pw2@", sanitized, StringComparison.Ordinal);
         Assert.DoesNotContain("ABC", sanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain("XYZ", sanitized, StringComparison.Ordinal);
         Assert.DoesNotContain(@"C:\Users\alice", sanitized, StringComparison.Ordinal);
         Assert.DoesNotContain("/home/alice", sanitized, StringComparison.Ordinal);
 
@@ -511,7 +543,7 @@ public sealed class VoiceAiTests
         Assert.Equal(VoiceAiFallbackReason.None, retried.FallbackReason);
         Assert.Null(retried.DegradationBanner);
 
-        // Non-finite RTF counts as over-budget safety violation
+        // Non-finite RTF (NaN and NegativeInfinity) counts as over-budget safety violation
         for (int i = 0; i < 5; i++)
         {
             controller.ReportInferenceHop(double.NaN);
@@ -519,9 +551,14 @@ public sealed class VoiceAiTests
 
         Assert.Equal(VoiceEnhancementTier.VoiceLockBvc, controller.ActiveTier);
 
-        // Ladder continues all the way to Off
-        for (int i = 0; i < 5; i++) { controller.ReportInferenceHop(0.9); }
+        for (int i = 0; i < 5; i++)
+        {
+            controller.ReportInferenceHop(double.NegativeInfinity);
+        }
+
         Assert.Equal(VoiceEnhancementTier.StudioAi, controller.ActiveTier);
+
+        // Ladder continues all the way to Off
         for (int i = 0; i < 5; i++) { controller.ReportInferenceHop(0.9); }
         Assert.Equal(VoiceEnhancementTier.Standard, controller.ActiveTier);
         for (int i = 0; i < 5; i++) { controller.ReportInferenceHop(0.9); }
@@ -580,12 +617,25 @@ public sealed class VoiceAiTests
         Assert.Equal(VoiceEnhancementTier.VoiceLockBvc, controller.ActiveTier);
         Assert.Equal(VoiceAiFallbackReason.None, controller.GetStatus().FallbackReason);
 
-        // Re-enrollment cancel preserves existing enrollment
+        // Re-enrollment duplicate Start + cancel preserves existing enrollment
         controller.StartEnrollment();
         controller.PushEnrollmentFrame(CreateSilentFrames(48_000 * 2), snrDb: 19f, isClipped: false);
+        controller.StartEnrollment();
         VoiceprintStatus reEnrollCancelled = controller.CancelEnrollment();
         Assert.True(reEnrollCancelled.IsEnrolled);
         Assert.Equal(VoiceprintEnrollmentPhase.Enrolled, reEnrollCancelled.Phase);
+        Assert.Equal(VoiceEnhancementTier.VoiceLockBvc, controller.ActiveTier);
+
+        // Re-enrollment failure (too short) + cancel must NOT wipe previously enrolled voiceprint
+        controller.StartEnrollment();
+        controller.PushEnrollmentFrame(CreateSilentFrames(48_000 * 1), snrDb: 21f, isClipped: false);
+        VoiceprintStatus reEnrollTooShort = controller.FinalizeEnrollment();
+        Assert.Equal(VoiceprintEnrollmentPhase.Failed, reEnrollTooShort.Phase);
+        Assert.Equal("duration_too_short", reEnrollTooShort.ErrorCode);
+        VoiceprintStatus restoredAfterFail = controller.CancelEnrollment();
+        Assert.True(restoredAfterFail.IsEnrolled);
+        Assert.Equal(VoiceprintEnrollmentPhase.Enrolled, restoredAfterFail.Phase);
+        Assert.Equal(6.0, restoredAfterFail.CapturedDurationSeconds, 3);
         Assert.Equal(VoiceEnhancementTier.VoiceLockBvc, controller.ActiveTier);
 
         // Delete voiceprint immediately drops active tier back to StudioAi

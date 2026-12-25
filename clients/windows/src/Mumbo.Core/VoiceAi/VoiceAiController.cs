@@ -153,7 +153,7 @@ public sealed class VoiceAiController
     /// </summary>
     public VoiceAiRuntimeStatus ReportInferenceHop(double rtf, float targetSpeechProbability = 0.5f)
     {
-        bool isOverBudget = double.IsNaN(rtf) || double.IsPositiveInfinity(rtf) || rtf > RtfDowngradeThreshold;
+        bool isOverBudget = !double.IsFinite(rtf) || rtf > RtfDowngradeThreshold;
         double safeRtf = double.IsFinite(rtf) ? Math.Max(0.0, rtf) : RtfDowngradeThreshold * 2.0;
         float safeProb = float.IsFinite(targetSpeechProbability) ? Math.Clamp(targetSpeechProbability, 0f, 1f) : 0f;
 

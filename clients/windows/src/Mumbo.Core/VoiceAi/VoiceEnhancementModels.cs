@@ -125,7 +125,7 @@ public static partial class VoiceAiRedaction
 {
     private const string RedactedPlaceholder = "[REDACTED]";
 
-    [GeneratedRegex(@"https?://[^\s'""<>]+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"[a-z][a-z0-9+.-]*://[^\s'""<>]+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex UrlRegex();
 
     [GeneratedRegex(@"(?:[A-Za-z]:\\|\\\\)[^\s'""<>|,;)]+", RegexOptions.CultureInvariant)]

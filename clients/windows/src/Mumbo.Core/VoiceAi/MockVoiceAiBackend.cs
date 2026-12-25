@@ -152,6 +152,7 @@ public sealed class MockVoiceAiBackend : IVoiceAiBackend
 
         VoiceModelEntry entry;
         CancellationTokenSource linkedCts;
+        CancellationTokenSource? replacedCts = null;
         int steps;
         TimeSpan stepDelay;
         (string Code, string Message)? injectedFailure = null;
@@ -183,10 +184,9 @@ public sealed class MockVoiceAiBackend : IVoiceAiBackend
                 return installed;
             }
 
-            if (_activeDownloads.TryGetValue(modelId, out CancellationTokenSource? existing))
+            if (_activeDownloads.Remove(modelId, out CancellationTokenSource? existing))
             {
-                existing.Cancel();
-                existing.Dispose();
+                replacedCts = existing;
             }
 
             linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -207,6 +207,11 @@ public sealed class MockVoiceAiBackend : IVoiceAiBackend
                 Progress: 0.0);
             _downloads[modelId] = queued;
             progress?.Report(queued);
+        }
+
+        if (replacedCts is not null)
+        {
+            TryCancelSafely(replacedCts);
         }
 
         try
@@ -326,7 +331,7 @@ public sealed class MockVoiceAiBackend : IVoiceAiBackend
         CancellationTokenSource? cts;
         lock (_sync)
         {
-            if (!_activeDownloads.TryGetValue(modelId, out cts))
+            if (!_activeDownloads.Remove(modelId, out cts))
             {
                 return false;
             }
@@ -342,7 +347,7 @@ public sealed class MockVoiceAiBackend : IVoiceAiBackend
                 ErrorMessage: "Model download cancelled.");
         }
 
-        cts.Cancel();
+        TryCancelSafely(cts);
         return true;
     }
 
@@ -353,6 +358,7 @@ public sealed class MockVoiceAiBackend : IVoiceAiBackend
             return false;
         }
 
+        CancellationTokenSource? cts;
         lock (_sync)
         {
             if (!_models.TryGetValue(modelId, out VoiceModelEntry? entry) || entry.Capabilities.BundledBuiltin)
@@ -360,14 +366,27 @@ public sealed class MockVoiceAiBackend : IVoiceAiBackend
                 return false;
             }
 
-            if (_activeDownloads.Remove(modelId, out CancellationTokenSource? cts))
-            {
-                cts.Cancel();
-                cts.Dispose();
-            }
-
+            _activeDownloads.Remove(modelId, out cts);
             _downloads[modelId] = VoiceModelDownloadState.NotInstalled(modelId, entry.SizeBytes);
-            return true;
+        }
+
+        if (cts is not null)
+        {
+            TryCancelSafely(cts);
+        }
+
+        return true;
+    }
+
+    private static void TryCancelSafely(CancellationTokenSource cts)
+    {
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Download task already completed and disposed its linked CTS.
         }
     }
 
@@ -383,7 +402,13 @@ public sealed class MockVoiceAiBackend : IVoiceAiBackend
     {
         lock (_sync)
         {
-            _previousEnrolledVoiceprint = _voiceprint.IsEnrolled ? _voiceprint : null;
+            if (_voiceprint.Phase != VoiceprintEnrollmentPhase.Capturing)
+            {
+                _previousEnrolledVoiceprint = _voiceprint.IsEnrolled
+                    ? _voiceprint with { Phase = VoiceprintEnrollmentPhase.Enrolled, ErrorCode = null, ErrorMessage = null }
+                    : _previousEnrolledVoiceprint;
+            }
+
             _voiceprint = new VoiceprintStatus(
                 IsEnrolled: _voiceprint.IsEnrolled,
                 Phase: VoiceprintEnrollmentPhase.Capturing,
@@ -461,7 +486,6 @@ public sealed class MockVoiceAiBackend : IVoiceAiBackend
                     ErrorCode = "duration_too_short",
                     ErrorMessage = $"Captured audio ({duration:F1} s) is below the required {_voiceprint.MinDurationSeconds:F0} s minimum.",
                 };
-                _previousEnrolledVoiceprint = null;
                 return _voiceprint;
             }
 
@@ -473,7 +497,6 @@ public sealed class MockVoiceAiBackend : IVoiceAiBackend
                     ErrorCode = "duration_too_long",
                     ErrorMessage = $"Captured audio ({duration:F1} s) exceeds the allowed {_voiceprint.MaxDurationSeconds:F0} s maximum.",
                 };
-                _previousEnrolledVoiceprint = null;
                 return _voiceprint;
             }
 

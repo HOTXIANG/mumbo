@@ -146,28 +146,7 @@ public sealed class VoiceAiPreferenceStore : IVoiceAiPreferenceStore
     {
         ArgumentNullException.ThrowIfNull(preferences);
 
-        var validatedMirrors = new List<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        if (preferences.MirrorUrls is not null)
-        {
-            for (int i = 0; i < preferences.MirrorUrls.Count; i++)
-            {
-                string? rawUrl = preferences.MirrorUrls[i];
-                if (!VoiceModelManifestValidator.IsValidHttpsMirrorUrl(rawUrl))
-                {
-                    string safeUrl = VoiceAiRedaction.RedactUrl(rawUrl);
-                    throw new ArgumentException(
-                        $"Mirror URL '{safeUrl}' must be an absolute HTTPS URL without userinfo and with port in 1..65535.",
-                        nameof(preferences));
-                }
-
-                if (seen.Add(rawUrl!))
-                {
-                    validatedMirrors.Add(rawUrl!);
-                }
-            }
-        }
-
+        List<string> validatedMirrors = ValidateMirrorUrls(preferences.MirrorUrls);
         VoiceAiPreferences normalized = (preferences with { MirrorUrls = validatedMirrors }).Normalize();
 
         var dto = new PersistedDto
@@ -215,6 +194,35 @@ public sealed class VoiceAiPreferenceStore : IVoiceAiPreferenceStore
         }
     }
 
+    internal static List<string> ValidateMirrorUrls(IReadOnlyList<string>? mirrorUrls)
+    {
+        var validatedMirrors = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        if (mirrorUrls is null)
+        {
+            return validatedMirrors;
+        }
+
+        for (int i = 0; i < mirrorUrls.Count; i++)
+        {
+            string? rawUrl = mirrorUrls[i];
+            if (!VoiceModelManifestValidator.IsValidHttpsMirrorUrl(rawUrl))
+            {
+                string safeUrl = VoiceAiRedaction.RedactUrl(rawUrl);
+                throw new ArgumentException(
+                    $"Mirror URL '{safeUrl}' must be an absolute HTTPS URL without userinfo and with port in 1..65535.",
+                    "preferences");
+            }
+
+            if (seen.Add(rawUrl!))
+            {
+                validatedMirrors.Add(rawUrl!);
+            }
+        }
+
+        return validatedMirrors;
+    }
+
     private sealed class PersistedDto
     {
         [JsonPropertyName("schema_version")]
@@ -254,6 +262,7 @@ public sealed class InMemoryVoiceAiPreferenceStore : IVoiceAiPreferenceStore
     public void Save(VoiceAiPreferences preferences)
     {
         ArgumentNullException.ThrowIfNull(preferences);
-        _current = preferences.Normalize();
+        List<string> validatedMirrors = VoiceAiPreferenceStore.ValidateMirrorUrls(preferences.MirrorUrls);
+        _current = (preferences with { MirrorUrls = validatedMirrors }).Normalize();
     }
 }
