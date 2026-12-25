@@ -287,7 +287,7 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-light .mumbo-badge-e2ee {
     background-color: rgba(0, 102, 204, 0.14);
-    color: #0066cc;
+    color: #0059b3;
 }
 .mumbo-badge-warn {
     background-color: rgba(255, 149, 0, 0.18);
