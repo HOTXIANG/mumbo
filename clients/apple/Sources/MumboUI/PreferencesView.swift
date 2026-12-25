@@ -558,7 +558,7 @@ public struct PreferencesView: View {
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     AudioBarView(
-                        level: store.localAudioLevel,
+                        level: store.localInputMonitorLevel,
                         lower: preferences.vadLowerThreshold,
                         upper: preferences.vadUpperThreshold,
                         height: 20
@@ -568,7 +568,7 @@ public struct PreferencesView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: store.localAudioLevel, showInfinityAtFloor: true)) (\(Int((Double(store.localAudioLevel) * 100).rounded()))%)")
+                        Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: store.localInputMonitorLevel, showInfinityAtFloor: true)) (\(Int((Double(store.localInputMonitorLevel) * 100).rounded()))%)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -829,10 +829,27 @@ public struct PreferencesView: View {
     }
 
     private var microphoneMeterStatusLabel: String {
-        if store.audioSessionCoordinator.currentMode == .localMonitor {
+        Self.microphoneMeterStatusLabel(
+            isLocalMonitorMode: store.audioSessionCoordinator.currentMode == .localMonitor,
+            isSuppressed: store.isMuted || store.isDeafened || store.isServerMuted || store.isServerDeafened,
+            isInputCaptureActive: store.isLocalInputCaptureActive
+        )
+    }
+
+    static func microphoneMeterStatusLabel(
+        isLocalMonitorMode: Bool,
+        isSuppressed: Bool,
+        isInputCaptureActive: Bool
+    ) -> String {
+        if isLocalMonitorMode {
             return "Local monitor (no uplink)"
         }
-        return store.isMuted ? "Muted" : "Live input"
+        if isSuppressed {
+            return isInputCaptureActive
+                ? "Muted · Local monitor (not sent)"
+                : "Muted · Hardware mic stopped"
+        }
+        return "Live input"
     }
 
     private func activateInputSettingsLease() {

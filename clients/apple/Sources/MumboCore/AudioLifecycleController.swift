@@ -210,6 +210,8 @@ public struct MumboPostVADAGCConfig: Equatable, Sendable {
 public struct MumboAudioGateMeterSnapshot: Equatable, Sendable {
     public let rawInputRMS: Float
     public let rawInputPeak: Float
+    public let preMuteInputRMS: Float
+    public let preMuteInputPeak: Float
     public let outputRMS: Float
     public let outputPeak: Float
     public let isGateOpen: Bool
@@ -221,6 +223,8 @@ public struct MumboAudioGateMeterSnapshot: Equatable, Sendable {
     public init(
         rawInputRMS: Float = 0.0,
         rawInputPeak: Float = 0.0,
+        preMuteInputRMS: Float = 0.0,
+        preMuteInputPeak: Float = 0.0,
         outputRMS: Float = 0.0,
         outputPeak: Float = 0.0,
         isGateOpen: Bool = false,
@@ -231,6 +235,8 @@ public struct MumboAudioGateMeterSnapshot: Equatable, Sendable {
     ) {
         self.rawInputRMS = rawInputRMS
         self.rawInputPeak = rawInputPeak
+        self.preMuteInputRMS = preMuteInputRMS
+        self.preMuteInputPeak = preMuteInputPeak
         self.outputRMS = outputRMS
         self.outputPeak = outputPeak
         self.isGateOpen = isGateOpen
@@ -272,6 +278,8 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
     // RT thread -> Control-plane telemetry atomics.
     private let rawInputRMSBits = MumboAtomicU32(Float(0.0).bitPattern)
     private let rawInputPeakBits = MumboAtomicU32(Float(0.0).bitPattern)
+    private let preMuteInputRMSBits = MumboAtomicU32(Float(0.0).bitPattern)
+    private let preMuteInputPeakBits = MumboAtomicU32(Float(0.0).bitPattern)
     private let outputRMSBits = MumboAtomicU32(Float(0.0).bitPattern)
     private let outputPeakBits = MumboAtomicU32(Float(0.0).bitPattern)
     private let isGateOpenAtomic = MumboAtomicU32(0)
@@ -388,6 +396,8 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
     public func meterSnapshot() -> MumboAudioGateMeterSnapshot {
         let rawRMS = Float(bitPattern: rawInputRMSBits.loadRelaxed())
         let rawPeak = Float(bitPattern: rawInputPeakBits.loadRelaxed())
+        let preMuteRMS = Float(bitPattern: preMuteInputRMSBits.loadRelaxed())
+        let preMutePeak = Float(bitPattern: preMuteInputPeakBits.loadRelaxed())
         let outRMS = Float(bitPattern: outputRMSBits.loadRelaxed())
         let outPeak = Float(bitPattern: outputPeakBits.loadRelaxed())
         let open = isGateOpenAtomic.loadAcquire() != 0
@@ -398,6 +408,8 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
         return MumboAudioGateMeterSnapshot(
             rawInputRMS: rawRMS.isFinite ? rawRMS : 0.0,
             rawInputPeak: rawPeak.isFinite ? rawPeak : 0.0,
+            preMuteInputRMS: preMuteRMS.isFinite ? preMuteRMS : 0.0,
+            preMuteInputPeak: preMutePeak.isFinite ? preMutePeak : 0.0,
             outputRMS: outRMS.isFinite ? outRMS : 0.0,
             outputPeak: outPeak.isFinite ? outPeak : 0.0,
             isGateOpen: open,
@@ -497,6 +509,11 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
         let rms = Float((sumSquares / totalSamples).squareRoot())
         let safeRMS = rms.isFinite ? rms : 0.0
         let safePeak = peak.isFinite ? peak : 0.0
+
+        // Always record pre-mute local input monitor levels before gating/zeroing outgoing PCM.
+        // Strictly local UI metering; never transmitted over LiveKit or control plane.
+        preMuteInputRMSBits.storeRelaxed(safeRMS.bitPattern)
+        preMuteInputPeakBits.storeRelaxed(safePeak.bitPattern)
 
         let mutedFlag = selfMuted.loadAcquire() != 0
         let deafenedFlag = deafened.loadAcquire() != 0
