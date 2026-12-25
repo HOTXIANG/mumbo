@@ -152,16 +152,18 @@ final class AudioLifecycleControllerTests: XCTestCase {
     }
 
     func testInStreamAudioGateVADHysteresisHoldAndInt16Scale() {
+        // lower = 0.25 (-45 dBFS), upper = 0.50 (-30 dBFS)
         let config = MumboVADConfiguration(
-            lowerThreshold: 0.10,
-            upperThreshold: 0.30,
+            lowerThreshold: 0.25,
+            upperThreshold: 0.50,
             holdDurationSeconds: 0.02, // 960 frames @ 48kHz
             minAttackSamples: 2
         )
         let gate = MumboInStreamAudioGate(mode: .vad, vadConfiguration: config, blankingSeconds: 0.0)
         let scale: Float = 1.0 / 32_768.0
+        let subLower = powf(10.0, -50.0 / 20.0) * 32_768.0 // -50 dBFS (< -45 dBFS lower)
 
-        // First loud frame -> attacking (still closed)
+        // First loud frame (-6 dBFS -> 0.90 >= 0.50) -> attacking (still closed)
         withBuffer(frames: 480, fill: 16_384.0) { base, ptrs in
             XCTAssertFalse(gate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000, sampleScale: scale))
             XCTAssertEqual(ptrs[0][0], 0.0)
@@ -173,16 +175,63 @@ final class AudioLifecycleControllerTests: XCTestCase {
             XCTAssertEqual(ptrs[0][0], 16_384.0, accuracy: 1e-4)
         }
 
-        // Drop below lower (0.05) -> first 480 frames remain open in hold
-        withBuffer(frames: 480, fill: 1_000.0) { base, _ in
+        // Drop below lower (-50 dBFS -> 0.167 < 0.25) -> first 480 frames remain open in hold
+        withBuffer(frames: 480, fill: subLower) { base, _ in
             XCTAssertTrue(gate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000, sampleScale: scale))
         }
 
         // Second 480 frames exhaust 960-frame hold -> closed & zeroed
-        withBuffer(frames: 480, fill: 1_000.0) { base, ptrs in
+        withBuffer(frames: 480, fill: subLower) { base, ptrs in
             XCTAssertFalse(gate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000, sampleScale: scale))
             XCTAssertEqual(ptrs[0][0], 0.0)
         }
+    }
+
+    func testInStreamAudioGateMatchesDisplayMeterLevelOneToOne() {
+        let lowerDB: Float = -42.0
+        let upperDB: Float = -24.0
+        let lowerNorm = MumboAudioDSPHelpers.dbfsToNormalized(lowerDB) // 0.30
+        let upperNorm = MumboAudioDSPHelpers.dbfsToNormalized(upperDB) // 0.60
+        let gate = MumboInStreamAudioGate(
+            mode: .vad,
+            vadConfiguration: MumboVADConfiguration(
+                lowerThreshold: lowerNorm,
+                upperThreshold: upperNorm,
+                holdDurationSeconds: 0.0,
+                minAttackSamples: 1
+            ),
+            blankingSeconds: 0.0
+        )
+
+        func sendConstant(_ amplitude: Float) -> (opened: Bool, meter: Float) {
+            var passed = false
+            withBuffer(frames: 480, fill: amplitude) { base, _ in
+                passed = gate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000)
+            }
+            let snap = gate.meterSnapshot()
+            return (passed, MumboAudioDSPHelpers.displayMeterLevel(rms: snap.rawInputRMS, peak: snap.rawInputPeak))
+        }
+
+        // Just below upper (-25 dBFS): meter < upperNorm and gate stays closed.
+        let belowUpper = sendConstant(powf(10.0, -25.0 / 20.0))
+        XCTAssertLessThan(belowUpper.meter, upperNorm)
+        XCTAssertFalse(belowUpper.opened)
+
+        // Just above upper (-23 dBFS): meter >= upperNorm and gate opens immediately.
+        let aboveUpper = sendConstant(powf(10.0, -23.0 / 20.0))
+        XCTAssertGreaterThanOrEqual(aboveUpper.meter, upperNorm)
+        XCTAssertTrue(aboveUpper.opened)
+
+        // Hysteresis band (-30 dBFS): lowerNorm < meter < upperNorm, gate stays open.
+        let inBand = sendConstant(powf(10.0, -30.0 / 20.0))
+        XCTAssertGreaterThan(inBand.meter, lowerNorm)
+        XCTAssertLessThan(inBand.meter, upperNorm)
+        XCTAssertTrue(inBand.opened)
+
+        // Just below lower (-43 dBFS): meter <= lowerNorm, gate closes (0 ms hold).
+        let belowLower = sendConstant(powf(10.0, -43.0 / 20.0))
+        XCTAssertLessThanOrEqual(belowLower.meter, lowerNorm)
+        XCTAssertFalse(belowLower.opened)
     }
 
     func testInStreamAudioGateModeSwitchBlankingWindow() {
@@ -1079,21 +1128,24 @@ final class AudioLifecycleControllerTests: XCTestCase {
     }
 
     func testInStreamAudioGateSilenceHold0msAnd300msBoundaries() {
+        let belowLowerAmp = powf(10.0, -50.0 / 20.0) // -50 dBFS (0.167 < 0.25)
+        let aboveUpperAmp = powf(10.0, -18.0 / 20.0) // -18 dBFS (0.700 >= 0.50)
+
         // 0ms hold closes immediately on drop below lower threshold
         let zeroHoldGate = MumboInStreamAudioGate(
             mode: .vad,
             vadConfiguration: MumboVADConfiguration(
-                lowerThreshold: 0.10,
-                upperThreshold: 0.25,
+                lowerThreshold: 0.25,
+                upperThreshold: 0.50,
                 holdDurationSeconds: 0.0,
                 minAttackSamples: 1
             ),
             blankingSeconds: 0.0
         )
-        withBuffer(frames: 480, fill: 0.4) { base, _ in
+        withBuffer(frames: 480, fill: aboveUpperAmp) { base, _ in
             XCTAssertTrue(zeroHoldGate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000))
         }
-        withBuffer(frames: 480, fill: 0.05) { base, ptrs in
+        withBuffer(frames: 480, fill: belowLowerAmp) { base, ptrs in
             XCTAssertFalse(zeroHoldGate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000))
             XCTAssertEqual(ptrs[0][0], 0.0)
         }
@@ -1102,25 +1154,25 @@ final class AudioLifecycleControllerTests: XCTestCase {
         let maxHoldGate = MumboInStreamAudioGate(
             mode: .vad,
             vadConfiguration: MumboVADConfiguration(
-                lowerThreshold: 0.10,
-                upperThreshold: 0.25,
+                lowerThreshold: 0.25,
+                upperThreshold: 0.50,
                 holdDurationSeconds: 0.30,
                 minAttackSamples: 1
             ),
             blankingSeconds: 0.0
         )
-        withBuffer(frames: 480, fill: 0.4) { base, _ in
+        withBuffer(frames: 480, fill: aboveUpperAmp) { base, _ in
             XCTAssertTrue(maxHoldGate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000))
         }
         for frame in 0..<29 {
-            withBuffer(frames: 480, fill: 0.05) { base, _ in
+            withBuffer(frames: 480, fill: belowLowerAmp) { base, _ in
                 XCTAssertTrue(
                     maxHoldGate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000),
                     "Expected gate open during hold buffer \(frame)"
                 )
             }
         }
-        withBuffer(frames: 480, fill: 0.05) { base, ptrs in
+        withBuffer(frames: 480, fill: belowLowerAmp) { base, ptrs in
             XCTAssertFalse(maxHoldGate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000))
             XCTAssertEqual(ptrs[0][0], 0.0)
         }

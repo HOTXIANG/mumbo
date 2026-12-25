@@ -851,6 +851,22 @@ final class MumboCoreTests: XCTestCase {
 
     @MainActor
     func testPreferencesStorePersistenceAndClamping() {
+        // Fresh store uses log-dBFS defaults (-45 dBFS / -30 dBFS).
+        let fresh = MumboPreferencesStore(userDefaults: testDefaults)
+        XCTAssertEqual(fresh.vadLowerThreshold, 0.25, accuracy: 0.001)
+        XCTAssertEqual(fresh.vadUpperThreshold, 0.50, accuracy: 0.001)
+
+        // Legacy unversioned linear VAD thresholds migrate cleanly to log-dBFS defaults.
+        testDefaults.set(Float(0.08), forKey: "mumbo.prefs.vadLowerThreshold")
+        testDefaults.set(Float(0.25), forKey: "mumbo.prefs.vadUpperThreshold")
+        let migrated = MumboPreferencesStore(userDefaults: testDefaults)
+        XCTAssertEqual(migrated.vadLowerThreshold, 0.25, accuracy: 0.001)
+        XCTAssertEqual(migrated.vadUpperThreshold, 0.50, accuracy: 0.001)
+        XCTAssertEqual(
+            testDefaults.integer(forKey: "mumbo.prefs.vadThresholdScaleVersion"),
+            MumboPreferencesStore.currentVADThresholdScaleVersion
+        )
+
         let prefs1 = MumboPreferencesStore(userDefaults: testDefaults)
         prefs1.colorSchemeOption = .dark
         prefs1.pttHotkeyCode = MumboPTTHotkeyOption.leftShift.rawValue
@@ -870,6 +886,13 @@ final class MumboCoreTests: XCTestCase {
         XCTAssertFalse(prefs2.voiceProcessingEnabled)
         XCTAssertTrue(prefs2.showPTTButton)
         XCTAssertEqual(prefs2.transmitMode, .ptt)
+
+        // Non-finite persisted v2 values sanitize safely.
+        testDefaults.set(Float.nan, forKey: "mumbo.prefs.vadLowerThreshold")
+        testDefaults.set(Float.infinity, forKey: "mumbo.prefs.vadUpperThreshold")
+        let sanitized = MumboPreferencesStore(userDefaults: testDefaults)
+        XCTAssertEqual(sanitized.vadLowerThreshold, 0.0, accuracy: 0.001)
+        XCTAssertEqual(sanitized.vadUpperThreshold, 1.0, accuracy: 0.001)
     }
 
     @MainActor

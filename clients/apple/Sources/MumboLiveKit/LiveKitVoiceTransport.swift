@@ -2991,7 +2991,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 case .off:
                     rawLevel = 0.0
                 case .local:
-                    rawLevel = LiveKitAudioRackBridge.shared.localLoopbackRingBuffer.meterLevels().rms
+                    let loopLevels = LiveKitAudioRackBridge.shared.localLoopbackRingBuffer.meterLevels()
+                    rawLevel = MumboAudioDSPHelpers.displayMeterLevel(rms: loopLevels.rms, peak: loopLevels.peak)
                 case .server:
                     var maxRemoteLevel: Float = 0.0
                     if let subRoom = self.loopbackSubscriberRoom {
@@ -2999,7 +3000,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                             maxRemoteLevel = max(maxRemoteLevel, remote.audioLevel)
                         }
                     }
-                    rawLevel = maxRemoteLevel
+                    rawLevel = MumboAudioDSPHelpers.amplitudeToNormalizedDBFS(maxRemoteLevel)
                 }
 
                 let smoothed = self.loopbackLevelSmoother.update(
@@ -3698,7 +3699,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         } else if useProcessorInput {
             rawLocal = MumboAudioDSPHelpers.displayMeterLevel(rms: inputSnap.rms, peak: inputSnap.peak)
         } else {
-            rawLocal = max(0.0, min(1.0, room.localParticipant.audioLevel))
+            rawLocal = MumboAudioDSPHelpers.amplitudeToNormalizedDBFS(room.localParticipant.audioLevel)
         }
 
         // Preserve pre-VAD live input meter level for calibration UIs; gate talkingState strictly post-VAD.
@@ -4593,7 +4594,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             let bridge = LiveKitAudioRackBridge.shared
             let inputSnap = bridge.inputLevelSnapshot()
             let useProcessorInput = !bridge.isSafeModeEnabled && inputSnap.hasProcessedFrames
-            let fallbackLocal = max(0.0, min(1.0, room.localParticipant.audioLevel))
+            let fallbackLocal = MumboAudioDSPHelpers.amplitudeToNormalizedDBFS(room.localParticipant.audioLevel)
             let rawLocal: Float
             if localHardMuted {
                 localLevelSmoother.reset()

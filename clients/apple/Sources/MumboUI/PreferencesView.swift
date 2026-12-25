@@ -558,7 +558,7 @@ public struct PreferencesView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("\(Int((Double(store.localAudioLevel) * 100).rounded()))%")
+                        Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: store.localAudioLevel, showInfinityAtFloor: true)) (\(Int((Double(store.localAudioLevel) * 100).rounded()))%)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -591,17 +591,17 @@ public struct PreferencesView: View {
                     Text(l10n("Silence Below"))
                         .font(.caption)
                     Slider(value: $preferences.vadLowerThreshold, in: 0.0...0.95)
-                    Text("\(Int((preferences.vadLowerThreshold * 100).rounded()))%")
+                    Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: preferences.vadLowerThreshold)) (\(Int((preferences.vadLowerThreshold * 100).rounded()))%)")
                         .font(.caption.monospacedDigit())
-                        .frame(width: 40, alignment: .trailing)
+                        .frame(minWidth: 96, alignment: .trailing)
                 }
                 HStack {
                     Text(l10n("Speech Above"))
                         .font(.caption)
                     Slider(value: $preferences.vadUpperThreshold, in: 0.05...1.0)
-                    Text("\(Int((preferences.vadUpperThreshold * 100).rounded()))%")
+                    Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: preferences.vadUpperThreshold)) (\(Int((preferences.vadUpperThreshold * 100).rounded()))%)")
                         .font(.caption.monospacedDigit())
-                        .frame(width: 40, alignment: .trailing)
+                        .frame(minWidth: 96, alignment: .trailing)
                 }
                 HStack {
                     Text("Silence Hold")

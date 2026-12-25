@@ -222,7 +222,7 @@ public struct AudioLoopbackSectionView: View {
                         .foregroundStyle(store.isLoopbackOutputMuted && store.loopbackMode.isActive ? .red : .secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
-                    Text("\(Int((Double(effectiveMeterLevel) * 100).rounded()))%")
+                    Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: effectiveMeterLevel, showInfinityAtFloor: true)) (\(Int((Double(effectiveMeterLevel) * 100).rounded()))%)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }

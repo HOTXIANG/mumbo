@@ -885,12 +885,58 @@ public enum MumboAudioDSPHelpers {
         return (Float((sumSquares / Double(denom)).squareRoot()), peak)
     }
 
-    /// Combines sanitized RMS and peak levels into a responsive display meter value in `[0.0, 1.0]`.
+    /// Minimum decibel floor for normalized dBFS meter and VAD scaling (`-60.0 dBFS` -> `0.0`).
+    public static let meterFloorDBFS: Float = -60.0
+    /// Maximum decibel ceiling for normalized dBFS meter and VAD scaling (`0.0 dBFS` -> `1.0`).
+    public static let meterCeilingDBFS: Float = 0.0
+    /// Minimum linear amplitude clamped before `log10` so silence and denormals stay finite (`-120 dBFS`).
+    public static let minimumLogAmplitude: Float = 1e-6
+
+    /// Converts a normalized `[0.0, 1.0]` meter or VAD level to decibels relative to full scale (`[-60.0, 0.0] dBFS`).
+    /// Non-finite inputs sanitize safely to `meterFloorDBFS` (`-60.0 dBFS`).
+    @inline(__always)
+    public static func normalizedToDBFS(_ normalized: Float) -> Float {
+        guard normalized.isFinite else { return meterFloorDBFS }
+        let clamped = max(0.0, min(1.0, normalized))
+        return meterFloorDBFS + clamped * (meterCeilingDBFS - meterFloorDBFS)
+    }
+
+    /// Converts a decibel value in `[-60.0, 0.0] dBFS` to the normalized meter/VAD scale `[0.0, 1.0]`.
+    /// Non-finite inputs sanitize safely to `0.0`.
+    @inline(__always)
+    public static func dbfsToNormalized(_ dbfs: Float) -> Float {
+        guard dbfs.isFinite else { return 0.0 }
+        return max(0.0, min(1.0, (dbfs - meterFloorDBFS) / (meterCeilingDBFS - meterFloorDBFS)))
+    }
+
+    /// Converts a linear amplitude (`[0.0, 1.0]`) onto the normalized logarithmic dBFS scale (`[0.0, 1.0]`)
+    /// covering `[-60.0 dBFS, 0.0 dBFS]`.
+    /// Zero, negative, and non-finite (`NaN`, `±Infinity`) inputs sanitize fail-safe to `0.0`.
+    @inline(__always)
+    public static func amplitudeToNormalizedDBFS(_ amplitude: Float) -> Float {
+        guard amplitude.isFinite, amplitude > 0.0 else { return 0.0 }
+        let clamped = max(minimumLogAmplitude, min(1.0, amplitude))
+        let dbfs = 20.0 * log10f(clamped)
+        return dbfsToNormalized(dbfs)
+    }
+
+    /// Formats a normalized `[0.0, 1.0]` meter or VAD threshold level as a human-readable dBFS label.
+    public static func formattedDBFS(fromNormalized normalized: Float, showInfinityAtFloor: Bool = false) -> String {
+        let clamped = normalized.isFinite ? max(0.0, min(1.0, normalized)) : 0.0
+        if showInfinityAtFloor && clamped <= 0.0 {
+            return "-∞ dBFS"
+        }
+        let db = Int(normalizedToDBFS(clamped).rounded())
+        return "\(db == 0 ? 0 : db) dBFS"
+    }
+
+    /// Combines sanitized RMS and peak linear amplitudes into a responsive logarithmic dBFS
+    /// display meter value in `[0.0, 1.0]` mapped over `[-60.0 dBFS, 0.0 dBFS]`.
     @inline(__always)
     public static func displayMeterLevel(rms: Float, peak: Float) -> Float {
         let safeRMS = rms.isFinite ? max(0.0, min(1.0, rms)) : 0.0
         let safePeak = peak.isFinite ? max(0.0, min(1.0, peak)) : 0.0
-        return max(safeRMS, min(1.0, safePeak * 0.6))
+        return amplitudeToNormalizedDBFS(max(safeRMS, safePeak))
     }
 
     /// Computes sanitized RMS & peak levels from non-interleaved buffers.
