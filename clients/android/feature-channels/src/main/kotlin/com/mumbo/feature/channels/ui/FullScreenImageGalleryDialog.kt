@@ -142,6 +142,10 @@ fun FullScreenImageGalleryDialog(
     var dismissDragY by remember { mutableFloatStateOf(0f) }
     var isClosing by remember { mutableStateOf(false) }
 
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val currentOnCleanup by rememberUpdatedState(onCleanup)
+    val currentLoadBytes by rememberUpdatedState(loadAttachmentBytes)
+
     // Preload ORIGINAL image and real pixel dimensions BEFORE running the open animation so
     // gallery presentation is single-phase with zero two-stage flicker and zero size jump.
     val initialAttachmentId = attachmentIds.getOrNull(safeInitialIndex)
@@ -200,9 +204,6 @@ fun FullScreenImageGalleryDialog(
         label = "galleryDismissY",
     )
 
-    val currentOnDismiss by rememberUpdatedState(onDismiss)
-    val currentOnCleanup by rememberUpdatedState(onCleanup)
-    val currentLoadBytes by rememberUpdatedState(loadAttachmentBytes)
     var cleanupInvoked by remember { mutableStateOf(false) }
     val invokeCleanupOnce: () -> Unit = {
         if (!cleanupInvoked) {

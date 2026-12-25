@@ -372,7 +372,7 @@ class ChannelSessionViewModel(
                 val presence = runCatching { client.listPresence() }.getOrDefault(emptyList())
                 channels to presence
             }.onSuccess { (channels, presence) ->
-                if (!isScopeValid(scope)) return@onSuccess
+                if (!isScopeValid(scope, matchJoinToken = true)) return@onSuccess
                 val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
                 _uiState.update { current ->
                     current.copy(
@@ -387,7 +387,7 @@ class ChannelSessionViewModel(
                     )
                 }
             }.onFailure { err ->
-                if (!isScopeValid(scope)) return@onFailure
+                if (!isScopeValid(scope, matchJoinToken = true)) return@onFailure
                 _uiState.update { it.copy(isRefreshingChannels = false) }
                 showFeedback(
                     FeedbackType.Error,
@@ -937,10 +937,16 @@ class ChannelSessionViewModel(
                     joinToken = scope.joinToken,
                 )
             }.onSuccess { response ->
-                if (!isScopeValid(scope)) return@onSuccess
+                if (!isScopeValid(scope, matchJoinToken = true)) return@onSuccess
                 val converted = response.messages.map { dto ->
                     messageDtoToUi(dto, defaultChannelId = channelId, localIdentity = scope.identity)
                 }
+                val selfCursor = response.readCursor
+                val incomingCursors = buildList {
+                    if (selfCursor != null) add(selfCursor)
+                    response.readCursors?.let { addAll(it) }
+                }
+                recordReportedChannelCursor(channelId, incomingCursors, scope.identity)
                 val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
                 _uiState.update { current ->
                     val existing = current.chatMessagesByChannel[channelId].orEmpty()
@@ -948,13 +954,10 @@ class ChannelSessionViewModel(
                     val nextCursors = mergeChannelReadCursorsMap(
                         existing = current.channelReadCursorsByChannel,
                         channelId = channelId,
-                        incoming = buildList {
-                            response.readCursor?.let { add(it) }
-                            response.readCursors?.let { addAll(it) }
-                        },
+                        incoming = incomingCursors,
                     )
-                    val nextUnread = if (canOverwriteUnread && response.readCursor != null) {
-                        current.unreadCountsByChannel + (channelId to response.readCursor.unreadCount.coerceAtLeast(0))
+                    val nextUnread = if (canOverwriteUnread && selfCursor != null) {
+                        current.unreadCountsByChannel + (channelId to selfCursor.unreadCount.coerceAtLeast(0))
                     } else {
                         current.unreadCountsByChannel
                     }
@@ -990,6 +993,7 @@ class ChannelSessionViewModel(
                 client.getChannelReadCursors(channelId = channelId, bearerToken = token)
             }.onSuccess { response ->
                 if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
+                recordReportedChannelCursor(channelId, response.readCursors, scope.identity)
                 _uiState.update { current ->
                     current.copy(
                         channelReadCursorsByChannel = mergeChannelReadCursorsMap(
@@ -1031,8 +1035,14 @@ class ChannelSessionViewModel(
                 )
             }.onSuccess { cursor ->
                 if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
-                lastReportedChannelCursorByChannel[channelId] = cursor.lastReadMessageId to cursor.lastReadSeq
                 val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
+                // Advance eventSequenceApplied so earlier in-flight history/channel refreshes
+                // cannot revert this acknowledged unread count back to a stale value.
+                eventSequenceApplied += 1L
+                val curReported = lastReportedChannelCursorByChannel[channelId]
+                if (ReadReceiptPolicy.shouldAdvance(curReported?.first, curReported?.second, cursor.lastReadMessageId, cursor.lastReadSeq)) {
+                    lastReportedChannelCursorByChannel[channelId] = cursor.lastReadMessageId to cursor.lastReadSeq
+                }
                 _uiState.update { current ->
                     current.copy(
                         channelReadCursorsByChannel = mergeChannelReadCursorsMap(
@@ -1070,11 +1080,15 @@ class ChannelSessionViewModel(
                 )
             }.onSuccess { response ->
                 if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
+                val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
+                if (canOverwriteUnread) {
+                    eventSequenceApplied += 1L
+                }
                 applyDirectCursorState(
                     peerIdentity = cleanPeer,
                     selfCursor = response.selfCursor,
                     peerCursor = response.peerCursor,
-                    canOverwriteUnread = eventSequenceApplied == eventSeqAtStart,
+                    canOverwriteUnread = canOverwriteUnread,
                 )
             }.onFailure {
                 // Silent fail-safe; never log DM cursors or receipts.
@@ -1094,11 +1108,15 @@ class ChannelSessionViewModel(
                 client.getDirectReadCursor(peerIdentity = cleanPeer, bearerToken = token)
             }.onSuccess { response ->
                 if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
+                val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
+                if (canOverwriteUnread) {
+                    eventSequenceApplied += 1L
+                }
                 applyDirectCursorState(
                     peerIdentity = cleanPeer,
                     selfCursor = response.selfCursor,
                     peerCursor = response.peerCursor,
-                    canOverwriteUnread = eventSequenceApplied == eventSeqAtStart,
+                    canOverwriteUnread = canOverwriteUnread,
                 )
             }.onFailure {
                 // Silent fail-safe; never log DM cursors or receipts.
@@ -1133,11 +1151,15 @@ class ChannelSessionViewModel(
                 )
             }.onSuccess { response ->
                 if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
+                val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
+                if (canOverwriteUnread) {
+                    eventSequenceApplied += 1L
+                }
                 applyDirectCursorState(
                     peerIdentity = cleanPeer,
                     selfCursor = response.selfCursor,
                     peerCursor = response.peerCursor,
-                    canOverwriteUnread = eventSequenceApplied == eventSeqAtStart,
+                    canOverwriteUnread = canOverwriteUnread,
                 )
             }.onFailure {
                 // Silent fail-safe; never log DM cursors or receipts.
@@ -2188,7 +2210,11 @@ class ChannelSessionViewModel(
         )
     }
 
-    private fun isScopeValid(scope: SessionScope, requireJoinToken: Boolean = false): Boolean {
+    private fun isScopeValid(
+        scope: SessionScope,
+        requireJoinToken: Boolean = false,
+        matchJoinToken: Boolean = false,
+    ): Boolean {
         if (sessionScopeGeneration != scope.generation) return false
         val bookmark = _uiState.value.activeBookmark ?: return false
         val currentServerKey = bookmark.baseUrl.trim().trimEnd('/').lowercase(Locale.US)
@@ -2196,6 +2222,9 @@ class ChannelSessionViewModel(
         if (currentServerKey != scope.serverKey || currentIdentity != scope.identity) return false
         if (requireJoinToken) {
             val currentToken = activeJoinToken?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            if (currentToken != scope.joinToken) return false
+        } else if (matchJoinToken) {
+            val currentToken = activeJoinToken?.trim()?.takeIf { it.isNotEmpty() }
             if (currentToken != scope.joinToken) return false
         }
         return true
@@ -2225,6 +2254,20 @@ class ChannelSessionViewModel(
             map[channel.id] = count.coerceAtLeast(0)
         }
         return next ?: existing
+    }
+
+    private fun recordReportedChannelCursor(
+        channelId: String,
+        incoming: List<ReadCursorDto>,
+        localIdentity: String?,
+    ) {
+        val selfId = localIdentity?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val selfCursor = incoming.firstOrNull { it.identity.trim() == selfId } ?: return
+        if (selfCursor.lastReadMessageId.isBlank()) return
+        val cur = lastReportedChannelCursorByChannel[channelId]
+        if (ReadReceiptPolicy.shouldAdvance(cur?.first, cur?.second, selfCursor.lastReadMessageId, selfCursor.lastReadSeq)) {
+            lastReportedChannelCursorByChannel[channelId] = selfCursor.lastReadMessageId to selfCursor.lastReadSeq
+        }
     }
 
     private fun mergeChannelReadCursorsMap(
@@ -2260,15 +2303,6 @@ class ChannelSessionViewModel(
             compareByDescending<ReadCursorDto> { it.updatedAt }
                 .thenBy { it.identity },
         )
-        val localIdentity = _uiState.value.activeBookmark?.identity
-        if (!localIdentity.isNullOrBlank()) {
-            byReader[localIdentity]?.let { selfCursor ->
-                val cur = lastReportedChannelCursorByChannel[channelId]
-                if (ReadReceiptPolicy.shouldAdvance(cur?.first, cur?.second, selfCursor.lastReadMessageId, selfCursor.lastReadSeq)) {
-                    lastReportedChannelCursorByChannel[channelId] = selfCursor.lastReadMessageId to selfCursor.lastReadSeq
-                }
-            }
-        }
         return existing + (channelId to sorted)
     }
 
@@ -2278,6 +2312,12 @@ class ChannelSessionViewModel(
         peerCursor: PeerReadReceipt?,
         canOverwriteUnread: Boolean,
     ) {
+        if (selfCursor != null && selfCursor.lastReadMessageId.isNotBlank()) {
+            val cur = lastReportedDirectCursorByPeer[peerIdentity]
+            if (ReadReceiptPolicy.shouldAdvance(cur?.first, cur?.second, selfCursor.lastReadMessageId, selfCursor.lastReadSeq)) {
+                lastReportedDirectCursorByPeer[peerIdentity] = selfCursor.lastReadMessageId to selfCursor.lastReadSeq
+            }
+        }
         _uiState.update { current ->
             var nextSelfMap = current.directSelfCursorsByPeer
             var nextUnreadMap = current.directUnreadCountsByPeer
@@ -2285,23 +2325,25 @@ class ChannelSessionViewModel(
 
             if (selfCursor != null) {
                 val existingSelf = current.directSelfCursorsByPeer[peerIdentity]
-                val shouldUpdateSelf = existingSelf == null || ReadReceiptPolicy.shouldAdvance(
+                val shouldAdvanceSelf = existingSelf == null || ReadReceiptPolicy.shouldAdvance(
                     currentMessageId = existingSelf.lastReadMessageId,
                     currentSeq = existingSelf.lastReadSeq,
                     candidateMessageId = selfCursor.lastReadMessageId,
                     candidateSeq = selfCursor.lastReadSeq,
                 )
-                if (shouldUpdateSelf) {
+                val unreadChangedSameCursor = existingSelf != null &&
+                    existingSelf.lastReadMessageId == selfCursor.lastReadMessageId &&
+                    existingSelf.unreadCount != selfCursor.unreadCount
+                if (shouldAdvanceSelf) {
                     nextSelfMap = current.directSelfCursorsByPeer + (peerIdentity to selfCursor)
                     if (canOverwriteUnread) {
                         nextUnreadMap = current.directUnreadCountsByPeer + (peerIdentity to selfCursor.unreadCount.coerceAtLeast(0))
                     }
-                }
-                if (selfCursor.lastReadMessageId.isNotBlank()) {
-                    val cur = lastReportedDirectCursorByPeer[peerIdentity]
-                    if (ReadReceiptPolicy.shouldAdvance(cur?.first, cur?.second, selfCursor.lastReadMessageId, selfCursor.lastReadSeq)) {
-                        lastReportedDirectCursorByPeer[peerIdentity] = selfCursor.lastReadMessageId to selfCursor.lastReadSeq
-                    }
+                } else if (canOverwriteUnread && unreadChangedSameCursor) {
+                    // Authoritative server unread_count may increase when new incoming DMs arrive
+                    // without advancing self_cursor.last_read_message_id.
+                    nextSelfMap = current.directSelfCursorsByPeer + (peerIdentity to selfCursor)
+                    nextUnreadMap = current.directUnreadCountsByPeer + (peerIdentity to selfCursor.unreadCount.coerceAtLeast(0))
                 }
             }
 
@@ -2343,6 +2385,7 @@ class ChannelSessionViewModel(
                     unreadCount = existingUnread,
                     updatedAt = payload.updatedAt,
                 )
+                recordReportedChannelCursor(channelId, listOf(cursor), _uiState.value.activeBookmark?.identity)
                 _uiState.update { current ->
                     current.copy(
                         channelReadCursorsByChannel = mergeChannelReadCursorsMap(

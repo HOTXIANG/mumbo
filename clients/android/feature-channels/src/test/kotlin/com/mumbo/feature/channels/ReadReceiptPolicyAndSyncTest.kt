@@ -373,11 +373,90 @@ class ReadReceiptPolicyAndSyncTest {
         assertFalse(fakeVoice.localInputMonitorEnabled)
     }
 
+    @Test
+    fun `dm unread count updates when self_cursor unreadCount increases without advancing message id`() = runTest {
+        val fakeApi = FakeSyncApiClient()
+        val fakeVoice = FakeVoiceTransport()
+        val vm = ChannelSessionViewModel(
+            voiceTransport = fakeVoice,
+            apiClientFactory = { fakeApi },
+        )
+        val bookmark = ServerBookmark("srv-1", "Demo", "http://10.0.2.2:8080", "maya", "Maya")
+        vm.connectToServer(bookmark)
+        advanceUntilIdle()
+        val lobby = vm.uiState.value.channels.first { it.id == "lobby" }
+        vm.joinChannel(lobby)
+        advanceUntilIdle()
+
+        fakeApi.directCursorResponse = DirectReadCursorResponse(
+            peerIdentity = "alex",
+            selfCursor = DirectReadCursor("maya", "alex", "dm_1", 1L, unreadCount = 1),
+            peerCursor = PeerReadReceipt("alex", "dm_1", 1L),
+        )
+        vm.refreshDirectReadCursor("alex")
+        advanceUntilIdle()
+        assertEquals(1, vm.uiState.value.unreadCountForDirectPeer("alex"))
+
+        // New incoming DM arrives on server: last_read_message_id stays "dm_1", unread_count rises to 3.
+        fakeApi.directCursorResponse = DirectReadCursorResponse(
+            peerIdentity = "alex",
+            selfCursor = DirectReadCursor("maya", "alex", "dm_1", 1L, unreadCount = 3),
+            peerCursor = PeerReadReceipt("alex", "dm_1", 1L),
+        )
+        vm.refreshDirectReadCursor("alex")
+        advanceUntilIdle()
+        assertEquals(3, vm.uiState.value.unreadCountForDirectPeer("alex"))
+    }
+
+    @Test
+    fun `stale loadChannelHistory does not overwrite unread count after read cursor PUT or token rotation`() = runTest {
+        val fakeApi = FakeSyncApiClient()
+        val fakeVoice = FakeVoiceTransport()
+        val vm = ChannelSessionViewModel(
+            voiceTransport = fakeVoice,
+            apiClientFactory = { fakeApi },
+        )
+        val bookmark = ServerBookmark("srv-1", "Demo", "http://10.0.2.2:8080", "maya", "Maya")
+        vm.connectToServer(bookmark)
+        advanceUntilIdle()
+        val lobby = vm.uiState.value.channels.first { it.id == "lobby" }
+        vm.joinChannel(lobby)
+        advanceUntilIdle()
+
+        // Start a slow history load returning stale unread_count = 5.
+        val historyGate = CompletableDeferred<MessageListResponse>()
+        fakeApi.pendingHistoryGate = historyGate
+        vm.loadChannelHistory("lobby")
+        testScheduler.runCurrent()
+
+        // Meanwhile PUT read-cursor succeeds with unread_count = 0.
+        vm.scheduleChannelReadCursor("lobby", "msg_10", 10L)
+        advanceTimeBy(ReadReceiptPolicy.READ_CURSOR_DEBOUNCE_MS + 50L)
+        advanceUntilIdle()
+        assertEquals(0, vm.uiState.value.unreadCountForChannel("lobby"))
+
+        // Slow stale history finishes afterwards -> must NOT revert unread count back to 5.
+        historyGate.complete(
+            MessageListResponse(
+                messages = emptyList(),
+                readCursor = ReadCursorDto("maya", "lobby", "msg_1", 1L, unreadCount = 5),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(0, vm.uiState.value.unreadCountForChannel("lobby"))
+    }
+
     private class FakeSyncApiClient : MumboControlPlaneClient {
         val sseEvents = MutableSharedFlow<PublicEvent>(extraBufferCapacity = 32)
         val sseTokensSeen = mutableListOf<String?>()
         val historyCalls = mutableListOf<String>()
         var pendingChannelsGate: CompletableDeferred<List<Channel>>? = null
+        var pendingHistoryGate: CompletableDeferred<MessageListResponse>? = null
+        var directCursorResponse: DirectReadCursorResponse = DirectReadCursorResponse(
+            peerIdentity = "alex",
+            selfCursor = DirectReadCursor("maya", "alex", "dm_1", 1L, 0),
+            peerCursor = PeerReadReceipt("alex", "dm_1", 1L),
+        )
 
         private val baseChannels = listOf(
             Channel(
@@ -435,6 +514,11 @@ class ReadReceiptPolicyAndSyncTest {
             joinToken: String?,
         ): MessageListResponse {
             historyCalls.add(channelId)
+            val gate = pendingHistoryGate
+            if (gate != null) {
+                pendingHistoryGate = null
+                return gate.await()
+            }
             return MessageListResponse(
                 messages = listOf(
                     MessageDto(
@@ -488,16 +572,12 @@ class ReadReceiptPolicyAndSyncTest {
         ): DirectMessageListResponse = DirectMessageListResponse(emptyList(), hasMore = false)
 
         override suspend fun getDirectReadCursor(peerIdentity: String, bearerToken: String): DirectReadCursorResponse =
-            DirectReadCursorResponse(
-                peerIdentity = peerIdentity,
-                selfCursor = DirectReadCursor("maya", peerIdentity, "dm_1", 1L, 0),
-                peerCursor = PeerReadReceipt(peerIdentity, "dm_1", 1L),
-            )
+            directCursorResponse
 
         override suspend fun putDirectReadCursor(
             peerIdentity: String,
             request: SetReadCursorRequest,
             bearerToken: String,
-        ): DirectReadCursorResponse = getDirectReadCursor(peerIdentity, bearerToken)
+        ): DirectReadCursorResponse = directCursorResponse
     }
 }
