@@ -20,6 +20,9 @@ typedef struct MumboVoiceHandle MumboVoiceHandle;
 #define MUMBO_VOICE_ERR_INTERNAL (-5)
 #define MUMBO_VOICE_ERR_INVALID_ARG (-6)
 #define MUMBO_VOICE_ERR_RPC_REJECTED (-7)
+#define MUMBO_VOICE_NO_FRAME             1
+#define MUMBO_VOICE_ERR_LIMIT           (-8)
+#define MUMBO_VOICE_ERR_BUFFER_TOO_SMALL (-9)
 
 /** SFrame E2EE key input modes aligned across SDKs. */
 #define MUMBO_VOICE_E2EE_INPUT_PASSPHRASE 0 /* PBKDF2 */
@@ -307,10 +310,82 @@ bool mumbo_voice_is_local_mic_preview_active(MumboVoiceHandle *handle);
 float mumbo_voice_local_mic_preview_level(MumboVoiceHandle *handle);
 
 /**
+ * Returns a heap-allocated NUL-terminated JSON snapshot matching LiveTracksSnapshot.
+ * Never contains JWTs, room join tokens, or WHIP stream keys.
+ * Caller must release the returned pointer with mumbo_voice_free_string.
+ * Returns NULL if handle is NULL or serialization fails.
+ */
+char *mumbo_voice_live_tracks_json(MumboVoiceHandle *handle);
+
+/**
+ * Explicitly subscribes or unsubscribes a remote video track by TrackSid
+ * (on-demand viewing). Enforces a maximum of 2 concurrently subscribed remote
+ * video tracks; attempting a 3rd returns MUMBO_VOICE_ERR_LIMIT (-8).
+ * Returns MUMBO_VOICE_OK (0) on success, negative error code on failure.
+ */
+int32_t mumbo_voice_set_video_track_subscribed(
+    MumboVoiceHandle *handle,
+    const char *track_sid,
+    bool subscribed
+);
+
+/**
+ * Polls the latest decoded frame for a subscribed remote video track into a
+ * caller-owned tightly-packed RGBA8888 (byte order [R, G, B, A]) buffer.
+ * Returns:
+ *   MUMBO_VOICE_OK (0)                    when a new frame was copied;
+ *   MUMBO_VOICE_NO_FRAME (1)              when no new frame is available;
+ *   MUMBO_VOICE_ERR_BUFFER_TOO_SMALL (-9) when dst_len < height * stride
+ *                                         (out_width/out_height/out_stride populated);
+ *   negative MUMBO_VOICE_ERR_*            on NULL/UTF-8/invalid-arg/internal error.
+ * out_width, out_height, out_stride, and out_timestamp_us may be NULL.
+ */
+int32_t mumbo_voice_poll_video_frame_rgba(
+    MumboVoiceHandle *handle,
+    const char *track_sid,
+    uint8_t *dst_ptr,
+    size_t dst_len,
+    uint32_t *out_width,
+    uint32_t *out_height,
+    uint32_t *out_stride,
+    int64_t *out_timestamp_us
+);
+
+/**
+ * Sets independent playback gain for a screen_share_audio / WHIP audio track
+ * without altering remote microphone volume or global deafen state.
+ * - track_sid == NULL or "" updates default_screen_audio_volume for all
+ *   current and future screen_share_audio / WHIP audio tracks.
+ * - volume is clamped to [0.0, 1.0]; NaN/non-finite falls back to 1.0.
+ * - volume <= 0.001 hard-mutes the underlying RemoteAudioTrack (disable()).
+ * Returns MUMBO_VOICE_OK (0) on success, negative error code on failure.
+ */
+int32_t mumbo_voice_set_screen_audio_volume(
+    MumboVoiceHandle *handle,
+    const char *track_sid,
+    float volume
+);
+
+/**
+ * Enables or disables local screen-share video publishing (track 1).
+ * preset_json: optional UTF-8 JSON matching ScreenSharePublishConfig:
+ *   { "preset": "720p30" | "1080p60", "include_cursor": bool, "source_id": u64|null }
+ * Pass NULL or "" to use default "720p30" (or when enabled == false).
+ * Fails closed when VoiceMediaOptions.allow_screen_share is false, disconnected,
+ * or platform DesktopCapturer is unavailable.
+ * Returns MUMBO_VOICE_OK (0) on success, negative error code on failure.
+ */
+int32_t mumbo_voice_set_screen_share_enabled(
+    MumboVoiceHandle *handle,
+    bool enabled,
+    const char *preset_json
+);
+
+/**
  * Frees a string returned by mumbo_voice_state_json, mumbo_voice_qos_json,
  * mumbo_voice_list_audio_devices_json, mumbo_voice_poll_channel_switch_json,
  * mumbo_voice_switch_status_json, mumbo_voice_handle_channel_switch_rpc,
- * mumbo_voice_bvc_voiceprint_status_json, or
+ * mumbo_voice_live_tracks_json, mumbo_voice_bvc_voiceprint_status_json, or
  * mumbo_voice_bvc_runtime_status_json.
  * Safe to call with NULL.
  */
