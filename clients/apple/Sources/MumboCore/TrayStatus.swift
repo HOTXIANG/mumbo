@@ -9,6 +9,11 @@ public extension Notification.Name {
     static let mumboOpenAudioMixer = Notification.Name("com.mumbo.apple.openAudioMixer")
 }
 
+/// Stable SwiftUI scene window identifiers shared across `MumboApp` and `MumboUI`.
+public enum MumboWindowID {
+    public static let audioMixer = "audio-mixer"
+}
+
 // MARK: - macOS 5-State Menu Bar Tray Model & Reducer
 
 /// Semantic tint color for the 5-state macOS menu bar icon.

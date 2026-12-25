@@ -328,6 +328,7 @@ public protocol VoiceTransport: AnyObject {
     func setRemoteVideoTrackSubscribed(trackID: String, subscribed: Bool) async throws
     func selectInputDevice(id: String) async throws
     func selectOutputDevice(id: String) async throws
+    func refreshAudioDevices()
     func setParticipantVolume(id: String, volume: Double) async
     func setParticipantLocalMuted(id: String, muted: Bool) async
     func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig)
@@ -404,6 +405,8 @@ public extension VoiceTransport {
     func setInputMicGain(_ gain: Float) {}
 
     func setInputChannelMapping(_ mapping: MumboInputChannelMapping) {}
+
+    func refreshAudioDevices() {}
 
     var isCustomRendererEnabled: Bool { MumboCustomAudioIOGate.defaultCustomRendererEnabled }
 
@@ -1342,12 +1345,20 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func selectInputDevice(id: String) async throws {
-        selectedInputDeviceID = id
+        selectedInputDeviceID = MumboAudioDevice.isSystemDefaultSelection(id) ? nil : id
         onStateChange?()
     }
 
     public func selectOutputDevice(id: String) async throws {
-        selectedOutputDeviceID = id
+        selectedOutputDeviceID = MumboAudioDevice.isSystemDefaultSelection(id) ? nil : id
+        onStateChange?()
+    }
+
+    public var refreshAudioDevicesCallCount: Int = 0
+    public func refreshAudioDevices() {
+        refreshAudioDevicesCallCount += 1
+        selectedInputDeviceID = MumboAudioDevice.resolveSelectedDeviceID(selectedInputDeviceID, in: inputDevices)
+        selectedOutputDeviceID = MumboAudioDevice.resolveSelectedDeviceID(selectedOutputDeviceID, in: outputDevices)
         onStateChange?()
     }
 

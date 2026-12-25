@@ -1,6 +1,9 @@
 import MumboCore
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(macOS)
+import AppKit
+#endif
 
 private struct MumboPresetDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.json] }
@@ -28,6 +31,7 @@ public struct AudioPluginMixerView: View {
     @ObservedObject var rackManager: AudioPluginRackManager
     @ObservedObject var store: MumboSessionStore
     public let backTitle: String
+    public let showsBackButton: Bool
     public let onBack: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
 
@@ -35,6 +39,9 @@ public struct AudioPluginMixerView: View {
     @State private var meterSnapshot: MumboAudioRackMeterSnapshot = .empty
     @State private var audioMode: MumboAudioSessionCategoryMode = .idleAmbient
     @State private var isMixerVisible = false
+    #if os(macOS)
+    @State private var hostingWindow: NSWindow?
+    #endif
     @State private var permissionErrorMessage: String?
     @State private var showingPicker = false
     @State private var editingPlugin: MumboTrackPlugin?
@@ -51,11 +58,13 @@ public struct AudioPluginMixerView: View {
         rackManager: AudioPluginRackManager,
         store: MumboSessionStore,
         backTitle: String = "Channels",
+        showsBackButton: Bool = true,
         onBack: (() -> Void)? = nil
     ) {
         self.rackManager = rackManager
         self.store = store
         self.backTitle = backTitle
+        self.showsBackButton = showsBackButton
         self.onBack = onBack
     }
 
@@ -170,6 +179,22 @@ public struct AudioPluginMixerView: View {
             isMixerVisible = false
             store.releaseAudioLease(.audioMixer)
         }
+        #if os(macOS)
+        .background(
+            MumboMixerWindowObserver { window in
+                hostingWindow = window
+            }
+        )
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
+            guard let closingWindow = notification.object as? NSWindow,
+                  let hostingWindow,
+                  closingWindow === hostingWindow else {
+                return
+            }
+            isMixerVisible = false
+            store.releaseAudioLease(.audioMixer)
+        }
+        #endif
     }
 
     // MARK: - Standalone Page Header & Permission Guidance
@@ -191,20 +216,22 @@ public struct AudioPluginMixerView: View {
 
     private var standaloneHeader: some View {
         HStack(spacing: 12) {
-            Button {
-                InteractionFeedback.action()
-                if let onBack {
-                    onBack()
-                } else {
-                    dismiss()
+            if showsBackButton {
+                Button {
+                    InteractionFeedback.action()
+                    if let onBack {
+                        onBack()
+                    } else {
+                        dismiss()
+                    }
+                } label: {
+                    Label(backTitle, systemImage: "chevron.left")
+                        .font(.subheadline.weight(.medium))
                 }
-            } label: {
-                Label(backTitle, systemImage: "chevron.left")
-                    .font(.subheadline.weight(.medium))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel(backTitle == "Back" ? "Back" : "Back to \(backTitle)")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .accessibilityLabel(backTitle == "Back" ? "Back" : "Back to \(backTitle)")
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Audio Plugin Mixer")
@@ -1133,3 +1160,33 @@ public struct AudioPluginMixerView: View {
         }
     }
 }
+
+#if os(macOS)
+private struct MumboMixerWindowObserver: NSViewRepresentable {
+    let onWindowResolved: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.onWindowResolved = onWindowResolved
+        return view
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) {
+        nsView.onWindowResolved = onWindowResolved
+        if let window = nsView.window {
+            onWindowResolved(window)
+        }
+    }
+
+    final class ObserverView: NSView {
+        var onWindowResolved: ((NSWindow) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window {
+                onWindowResolved?(window)
+            }
+        }
+    }
+}
+#endif

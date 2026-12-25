@@ -57,4 +57,59 @@ final class StandaloneAudioMixerTests: XCTestCase {
         )
         XCTAssertNotNil(workspace.body)
     }
+
+    func testAudioMixerWindowIDAndBackButtonVisibility() {
+        XCTAssertEqual(MumboWindowID.audioMixer, "audio-mixer")
+
+        let suiteName = "com.mumbo.ui-window-mixer.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults
+        )
+        let rack = AudioPluginRackManager(userDefaults: defaults)
+
+        let windowMixer = AudioPluginMixerView(
+            rackManager: rack,
+            store: store,
+            showsBackButton: false
+        )
+        XCTAssertFalse(windowMixer.showsBackButton)
+        XCTAssertNotNil(windowMixer.body)
+
+        let pageMixer = AudioPluginMixerView(
+            rackManager: rack,
+            store: store
+        )
+        XCTAssertTrue(pageMixer.showsBackButton)
+    }
+
+    func testMacToolbarLayoutIsDeclutteredAndHousesOverflowItemsInMoreMenu() {
+        XCTAssertEqual(
+            MumboMacToolbarLayout.primaryItems,
+            [.mute, .deafen, .leave, .audioMixer, .preferences, .more]
+        )
+        XCTAssertEqual(
+            MumboMacToolbarLayout.moreMenuItems,
+            [
+                .connectionStats,
+                .moderationConsole,
+                .toggleHiddenChannels,
+                .createChannel,
+                .refresh,
+                .disconnectFromServer
+            ]
+        )
+
+        XCTAssertEqual(
+            MumboMacToolbarLayout.visiblePrimaryItems(isVoiceActive: false),
+            [.mute, .deafen, .audioMixer, .preferences, .more]
+        )
+        XCTAssertEqual(
+            MumboMacToolbarLayout.visiblePrimaryItems(isVoiceActive: true),
+            [.mute, .deafen, .leave, .audioMixer, .preferences, .more]
+        )
+    }
 }

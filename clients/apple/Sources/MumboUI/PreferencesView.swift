@@ -87,6 +87,9 @@ public struct PreferencesView: View {
     private let onOpenAudioMixer: (() -> Void)?
 
     @Environment(\.openURL) private var openURL
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
 
     @State private var internalSelectedTab: MumboPreferencesTab
     @State private var iosNavigationPath: [MumboPreferencesTab]
@@ -297,6 +300,7 @@ public struct PreferencesView: View {
         }
         .onAppear {
             store.bindPreferences(preferences)
+            store.refreshAudioDevices()
             syncLoggingPolicyToBuffer()
             refreshLogEntries()
         }
@@ -386,21 +390,24 @@ public struct PreferencesView: View {
     private var audioTab: some View {
         Form {
             Section("Audio Devices") {
-                if store.inputDevices.isEmpty {
-                    LabeledContent("Input (Microphone)") {
-                        Text("System Default")
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    Picker(
-                        "Input (Microphone)",
-                        selection: Binding(
-                            get: { store.selectedInputDeviceID ?? store.inputDevices.first?.id ?? "" },
-                            set: { newID in
-                                Task { await store.selectInputDevice(id: newID) }
-                            }
-                        )
-                    ) {
+                Picker(
+                    "Input (Microphone)",
+                    selection: Binding(
+                        get: {
+                            MumboAudioDevice.pickerSelection(
+                                selectedID: store.selectedInputDeviceID,
+                                in: store.inputDevices
+                            )
+                        },
+                        set: { newID in
+                            Task { await store.selectInputDevice(id: newID) }
+                        }
+                    )
+                ) {
+                    Text(MumboAudioDevice.systemDefaultDisplayLabel(devices: store.inputDevices))
+                        .tag(MumboAudioDevice.systemDefaultID)
+                    if !store.inputDevices.isEmpty {
+                        Divider()
                         ForEach(store.inputDevices) { device in
                             Text(device.isDefault ? "\(device.name) (Default)" : device.name)
                                 .tag(device.id)
@@ -408,21 +415,24 @@ public struct PreferencesView: View {
                     }
                 }
 
-                if store.outputDevices.isEmpty {
-                    LabeledContent("Output (Speaker)") {
-                        Text("System Default")
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    Picker(
-                        "Output (Speaker)",
-                        selection: Binding(
-                            get: { store.selectedOutputDeviceID ?? store.outputDevices.first?.id ?? "" },
-                            set: { newID in
-                                Task { await store.selectOutputDevice(id: newID) }
-                            }
-                        )
-                    ) {
+                Picker(
+                    "Output (Speaker)",
+                    selection: Binding(
+                        get: {
+                            MumboAudioDevice.pickerSelection(
+                                selectedID: store.selectedOutputDeviceID,
+                                in: store.outputDevices
+                            )
+                        },
+                        set: { newID in
+                            Task { await store.selectOutputDevice(id: newID) }
+                        }
+                    )
+                ) {
+                    Text(MumboAudioDevice.systemDefaultDisplayLabel(devices: store.outputDevices))
+                        .tag(MumboAudioDevice.systemDefaultID)
+                    if !store.outputDevices.isEmpty {
+                        Divider()
                         ForEach(store.outputDevices) { device in
                             Text(device.isDefault ? "\(device.name) (Default)" : device.name)
                                 .tag(device.id)
@@ -430,8 +440,8 @@ public struct PreferencesView: View {
                     }
                 }
 
-                if store.activeChannelID == nil && store.inputDevices.isEmpty {
-                    Text("Join a voice channel to populate LiveKit audio devices.")
+                if store.inputDevices.isEmpty && store.outputDevices.isEmpty {
+                    Text("No hardware audio devices detected. Following System Default automatically.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -759,6 +769,7 @@ public struct PreferencesView: View {
         #endif
         .onAppear {
             isAudioTabVisible = true
+            store.refreshAudioDevices()
             if store.selectedInputDeviceChannelCount > 0 {
                 preferences.clampInputChannelMapping(forDeviceChannelCount: store.selectedInputDeviceChannelCount)
             }
@@ -824,12 +835,16 @@ public struct PreferencesView: View {
 
     private func openStandaloneAudioMixer() {
         InteractionFeedback.action()
+        #if os(macOS)
+        openWindow(id: MumboWindowID.audioMixer)
+        #else
         if let onOpenAudioMixer {
             onOpenAudioMixer()
         } else {
             NotificationCenter.default.post(name: .mumboOpenAudioMixer, object: nil)
             NotificationCenter.default.post(name: .mumboFocusMainWindow, object: nil)
         }
+        #endif
     }
 
     // MARK: - Audio Rack
