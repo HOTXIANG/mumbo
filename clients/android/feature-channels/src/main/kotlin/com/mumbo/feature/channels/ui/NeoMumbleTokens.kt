@@ -291,7 +291,7 @@ object NeoMumbleTokens {
         chatBubbleFailedBorder = Color(0xFFFF3B30).copy(alpha = 0.48f),
         chatGlassPillBackground = Color.White.copy(alpha = 0.86f),
         chatGlassPillBorder = Color.Black.copy(alpha = 0.08f),
-        imessagePhotoBadgeBg = Color.Black.copy(alpha = 0.42f),
+        imessagePhotoBadgeBg = Color.Black.copy(alpha = 0.58f),
         imessagePhotoBadgeBorder = Color.White.copy(alpha = 0.24f),
         imessagePhotoStackShadow = Color.Black.copy(alpha = 0.14f),
         imessageSingleImageBorder = Color.Black.copy(alpha = 0.08f),

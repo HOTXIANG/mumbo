@@ -177,6 +177,13 @@ fun FullScreenImageGalleryDialog(
     val currentOnDismiss by rememberUpdatedState(onDismiss)
     val currentOnCleanup by rememberUpdatedState(onCleanup)
     val currentLoadBytes by rememberUpdatedState(loadAttachmentBytes)
+    var cleanupInvoked by remember { mutableStateOf(false) }
+    val invokeCleanupOnce: () -> Unit = {
+        if (!cleanupInvoked) {
+            cleanupInvoked = true
+            currentOnCleanup()
+        }
+    }
 
     val closeGallery: () -> Unit = {
         if (!isClosing) {
@@ -194,7 +201,7 @@ fun FullScreenImageGalleryDialog(
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } finally {
-                    currentOnCleanup()
+                    invokeCleanupOnce()
                     currentOnDismiss()
                 }
             }
@@ -231,7 +238,7 @@ fun FullScreenImageGalleryDialog(
         onDispose {
             loadedImages.clear()
             failedIds.clear()
-            currentOnCleanup()
+            invokeCleanupOnce()
         }
     }
 

@@ -7,6 +7,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -56,7 +57,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.clearText
@@ -665,7 +665,6 @@ fun RoomChatPane(
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
-    val context = LocalContext.current
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -682,40 +681,26 @@ fun RoomChatPane(
     val swipeRevealOffset = remember { Animatable(0f) }
 
     val currentOnPasteImage by rememberUpdatedState(onPasteImage)
-    val currentOnPasteError by rememberUpdatedState(onPasteError)
 
-    // Direct rich-content paste (Gboard / Android system clipboard images) with MIME & scheme guard.
-    val receiveContentListener = remember(context) {
+    // Direct rich-content paste (Gboard / Android system clipboard images).
+    // Strictly avoids synchronous `contentResolver.getType` IPC on the UI thread and leaves
+    // non-image items (plain text, https:// links, etc.) unconsumed for BasicTextField.
+    // MIME allowlist & bounded `<= 20 MiB` reads run off-main on `Dispatchers.IO` in `onPasteImage`.
+    val receiveContentListener = remember {
         object : ReceiveContentListener {
             override fun onReceive(transferableContent: TransferableContent): TransferableContent? {
-                if (currentOnPasteImage == null && currentOnPasteError == null) {
-                    return transferableContent
-                }
+                val handler = currentOnPasteImage ?: return transferableContent
                 if (!transferableContent.hasMediaType(MediaType.Image)) {
                     return transferableContent
                 }
-                val resolver = context.contentResolver
                 return transferableContent.consume { item ->
                     val uri = item.uri ?: return@consume false
-                    val mimeType = runCatching { resolver.getType(uri) }.getOrNull()
-                    when (IMessageChatPresentation.classifyPasteContent(uri.scheme, mimeType)) {
-                        PasteClassification.ALLOW_IMAGE -> {
-                            currentOnPasteImage?.invoke(uri)
-                            true
-                        }
-
-                        PasteClassification.REJECT_SCHEME -> {
-                            currentOnPasteError?.invoke("Only content:// image pastes are supported.")
-                            true
-                        }
-
-                        PasteClassification.REJECT_UNSUPPORTED_MIME -> {
-                            currentOnPasteError?.invoke(
-                                "Unsupported image format. Paste PNG, JPEG, WebP, or GIF.",
-                            )
-                            true
-                        }
+                    val isContentUri = uri.scheme?.lowercase(Locale.US) == "content"
+                    if (!isContentUri) {
+                        return@consume false
                     }
+                    handler(uri)
+                    true
                 }
             }
         }
@@ -736,7 +721,7 @@ fun RoomChatPane(
     val initialMessageIds = remember(channelName) { messages.mapTo(HashSet()) { it.id } }
 
     // Scroll-to-bottom tracking & unseen counter for floating glass jump button.
-    val isAtBottom by remember(messages.size, typingUsers.size) {
+    val isAtBottom by remember {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
             val totalItems = layoutInfo.totalItemsCount
@@ -745,8 +730,8 @@ fun RoomChatPane(
             lastVisible.index >= totalItems - 1
         }
     }
-    var lastSeenMessageCount by remember { mutableIntStateOf(messages.size) }
-    var unseenBelowCount by remember { mutableIntStateOf(0) }
+    var lastSeenMessageCount by remember(channelName) { mutableIntStateOf(messages.size) }
+    var unseenBelowCount by remember(channelName) { mutableIntStateOf(0) }
 
     LaunchedEffect(isAtBottom, messages.size) {
         if (isAtBottom) {
@@ -842,12 +827,11 @@ fun RoomChatPane(
 
                         while (true) {
                             val event = awaitPointerEvent()
-                            if (currentPhotoStackDragging) {
+                            val change = event.changes.firstOrNull() ?: break
+                            if (!change.pressed || change.isConsumed || currentPhotoStackDragging) {
                                 swipeActive = false
                                 break
                             }
-                            val change = event.changes.firstOrNull() ?: break
-                            if (!change.pressed) break
                             val delta = change.position - change.previousPosition
                             totalDx += delta.x
                             totalDy += delta.y
