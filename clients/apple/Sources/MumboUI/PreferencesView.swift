@@ -1333,6 +1333,19 @@ public struct PreferencesView: View {
                 }
             }
 
+            Section(l10n("LiveStage & Screen Sharing")) {
+                Toggle(l10n("Auto-watch live streams"), isOn: $preferences.autoWatchLiveStreams)
+                Text(l10n("When disabled (default), entering a channel shows lightweight watch cards and does not download video until you click Watch."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Picker(l10n("Default Screen Share Preset"), selection: $preferences.defaultScreenSharePreset) {
+                    ForEach(ScreenShareQualityPreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset)
+                    }
+                }
+            }
+
             Section(l10n("Diagnostics")) {
                 Toggle(l10n("Force TURN Relay"), isOn: $preferences.forceRelayEnabled)
                 Text(l10n("Routes WebRTC media exclusively through TURN/TCP(TLS) relay (iceTransportPolicy: .relay). Takes effect on the next connection or reconnect."))

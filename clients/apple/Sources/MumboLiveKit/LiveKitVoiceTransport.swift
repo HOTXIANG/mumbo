@@ -179,6 +179,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var screenShareCaptureBackend: ScreenShareCaptureBackend?
     public private(set) var remoteVideoTracks: [RemoteVideoTrackInfo] = []
     public private(set) var currentMediaQoS: MediaQoSSnapshot?
+    private var remoteStreamAudioVolumes: [String: Double] = [:]
+    private var remoteStreamAudioMutedIDs: Set<String> = []
+    private var videoQoSSnapshotsByTrackID: [String: VideoQoSSnapshot] = [:]
+    #if os(macOS)
+    private var screenShareCaptureControllerStorage: AnyObject?
+    #endif
     public var rackMeterSnapshot: MumboAudioRackMeterSnapshot {
         let base = LiveKitAudioRackBridge.shared.meterSnapshot()
         #if os(macOS) || os(iOS)
@@ -450,9 +456,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
     }
 
-    public static func makeConnectOptions(from options: VoiceConnectionOptions) -> ConnectOptions {
+    public static func makeConnectOptions(
+        from options: VoiceConnectionOptions,
+        autoSubscribe: Bool = false
+    ) -> ConnectOptions {
         ConnectOptions(
-            autoSubscribe: true,
+            autoSubscribe: autoSubscribe,
             reconnectAttempts: options.autoReconnect ? 10 : 0,
             iceTransportPolicy: options.forceRelay ? .relay : .all
         )
@@ -852,6 +861,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 return
             }
 
+            // Enforce on-demand video subscription: auto-subscribe audio tracks only.
+            await subscribeExistingAudioTracks(in: newRoom)
+
             try await registerStructuredHandlers(on: newRoom)
             LiveKitAudioRackBridge.shared.attachProcessors()
             syncInputGateState()
@@ -1016,8 +1028,18 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         isScreenShareEnabled = false
         isCameraEnabled = false
         setRecordingState(false)
+        #if os(macOS)
+        if #available(macOS 13.0, *),
+           let controller = screenShareCaptureControllerStorage as? ScreenShareCaptureController {
+            await controller.stopCapture(in: room)
+            screenShareCaptureControllerStorage = nil
+        }
+        #endif
         screenShareCaptureBackend = nil
         remoteVideoTracks = []
+        remoteStreamAudioVolumes.removeAll()
+        remoteStreamAudioMutedIDs.removeAll()
+        videoQoSSnapshotsByTrackID.removeAll()
         activeChannelID = ""
         activeRoomName = ""
         activeServerURL = ""
@@ -2054,7 +2076,27 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func setScreenShareEnabled(_ enabled: Bool, includeAppAudio: Bool = false) async throws {
+        let preset: ScreenShareQualityPreset = videoPublishDefaults.screenShareFPS <= 30 ? .p720_30 : .p1080_60
+        try await setScreenShareEnabled(
+            enabled,
+            config: ScreenShareCaptureOptionsConfig(
+                preset: preset,
+                showCursor: true,
+                includeSystemAudio: includeAppAudio,
+                excludeCurrentProcessAudio: true
+            )
+        )
+    }
+
+    public func setScreenShareEnabled(_ enabled: Bool, config: ScreenShareCaptureOptionsConfig) async throws {
         guard enabled else {
+            #if os(macOS)
+            if #available(macOS 13.0, *),
+               let controller = screenShareCaptureControllerStorage as? ScreenShareCaptureController {
+                await controller.stopCapture(in: room)
+                screenShareCaptureControllerStorage = nil
+            }
+            #endif
             if let room, case .connected = connectionState {
                 _ = try? await room.localParticipant.set(
                     source: .screenShareVideo,
@@ -2080,28 +2122,59 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             throw MediaPublishError.sfuPermissionDenied(source: .screenShare)
         }
 
-        let captureOptions = Self.makeScreenShareCaptureOptions(
-            from: videoPublishDefaults,
-            includeAppAudio: includeAppAudio
-        )
-        let publishOptions = Self.makeVideoPublishOptions(from: videoPublishDefaults)
+        var updatedDefaults = videoPublishDefaults
+        updatedDefaults.screenShareFPS = config.preset.targetFPS
+        updatedDefaults.screenShareMaxBitrateBps = config.preset.maxBitrateBps
+        updatedDefaults.screenShareIncludeAppAudio = config.includeSystemAudio
+        videoPublishDefaults = updatedDefaults
+
+        let publishOptions = Self.makeVideoPublishOptions(from: updatedDefaults)
 
         #if os(macOS)
         guard #available(macOS 12.3, *) else {
             throw MediaPublishError.unsupportedPlatform("ScreenCaptureKit requires macOS 12.3 or later.")
         }
+        if #available(macOS 13.0, *), config.includeSystemAudio {
+            // Route through custom ScreenCaptureKit controller to enforce
+            // `SCStreamConfiguration.excludesCurrentProcessAudio = true` (echo prevention).
+            let controller = (screenShareCaptureControllerStorage as? ScreenShareCaptureController)
+                ?? ScreenShareCaptureController()
+            screenShareCaptureControllerStorage = controller
+            _ = try await controller.startCapture(
+                in: room,
+                config: config,
+                publishOptions: publishOptions
+            )
+            isScreenShareEnabled = true
+            screenShareCaptureBackend = .screenCaptureKit
+            onMediaStateChange?()
+            rebuildParticipants()
+            return
+        }
         let backend: ScreenShareCaptureBackend = .screenCaptureKit
         #elseif os(iOS)
+        let captureOptionsPreview = Self.makeScreenShareCaptureOptions(
+            from: updatedDefaults,
+            preset: config.preset,
+            includeAppAudio: config.includeSystemAudio,
+            showCursor: config.showCursor
+        )
         let backend: ScreenShareCaptureBackend = {
-            if #available(iOS 27.0, *), captureOptions.useScreenCaptureKit {
+            if #available(iOS 27.0, *), captureOptionsPreview.useScreenCaptureKit {
                 return .screenCaptureKit
             }
-            return captureOptions.useBroadcastExtension ? .replayKitBroadcast : .replayKitInApp
+            return captureOptionsPreview.useBroadcastExtension ? .replayKitBroadcast : .replayKitInApp
         }()
         #else
         throw MediaPublishError.unsupportedPlatform("Screen capture is supported on macOS and iOS only.")
         #endif
 
+        let captureOptions = Self.makeScreenShareCaptureOptions(
+            from: updatedDefaults,
+            preset: config.preset,
+            includeAppAudio: config.includeSystemAudio,
+            showCursor: config.showCursor
+        )
         let publication = try await room.localParticipant.set(
             source: .screenShareVideo,
             enabled: true,
@@ -2113,6 +2186,122 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         screenShareCaptureBackend = active ? backend : nil
         onMediaStateChange?()
         rebuildParticipants()
+    }
+
+    /// Sets independent remote stream audio volume (`0.0...2.0` UI mapped within LiveKit `0.0...10.0`),
+    /// kept separate from `Track.Source.microphone` voice playout and priority speaker ducking.
+    public func setRemoteStreamAudioVolume(trackID: String, volume: Double) async {
+        let clamped = max(0.0, min(2.0, volume.isFinite ? volume : 1.0))
+        remoteStreamAudioVolumes[trackID] = clamped
+        applyRemoteStreamAudioState(trackID: trackID)
+    }
+
+    /// Independently mutes/unmutes a remote stream's audio track (`screenShareAudio` or WHIP audio).
+    public func setRemoteStreamAudioMuted(trackID: String, muted: Bool) async {
+        if muted {
+            remoteStreamAudioMutedIDs.insert(trackID)
+        } else {
+            remoteStreamAudioMutedIDs.remove(trackID)
+        }
+        applyRemoteStreamAudioState(trackID: trackID)
+    }
+
+    public func videoQoSSnapshot(for trackID: String) -> VideoQoSSnapshot? {
+        videoQoSSnapshotsByTrackID[trackID]
+    }
+
+    public func hasRenderableVideoTrack(trackID: String) -> Bool {
+        videoTrack(for: trackID) != nil
+    }
+
+    /// Resolves the live `VideoTrack` for `LiveKitVideoViewFactory` without exposing LiveKit in `MumboUI`.
+    public func videoTrack(for trackID: String) -> VideoTrack? {
+        guard let room else { return nil }
+        for pub in room.localParticipant.trackPublications.values {
+            if pub.kind == .video, pub.sid.stringValue == trackID, let track = pub.track as? VideoTrack {
+                return track
+            }
+        }
+        for remote in room.remoteParticipants.values {
+            for pub in remote.trackPublications.values {
+                if pub.kind == .video, pub.sid.stringValue == trackID, let track = pub.track as? VideoTrack {
+                    return track
+                }
+            }
+        }
+        return nil
+    }
+
+    private func applyRemoteStreamAudioState(trackID: String) {
+        guard let room else { return }
+        var updates: [(RemoteAudioTrack, Double)] = []
+        for remote in room.remoteParticipants.values {
+            let matchedVideo = remote.trackPublications.values.first {
+                $0.kind == .video && $0.sid.stringValue == trackID
+            }
+            for pub in remote.trackPublications.values where pub.kind == .audio {
+                let isDirectAudioMatch = pub.sid.stringValue == trackID
+                let isStreamAudioForVideo = (matchedVideo != nil) && Self.isStreamAudioPublication(pub, on: remote)
+                guard isDirectAudioMatch || isStreamAudioForVideo else { continue }
+                if let audioTrack = pub.track as? RemoteAudioTrack {
+                    let volume = effectiveStreamAudioVolume(for: pub, on: remote)
+                    updates.append((audioTrack, volume))
+                }
+            }
+        }
+        // Route through the serial volume update queue so there is zero race with voice/ducking updates.
+        enqueueRemoteVolumeUpdates(updates)
+    }
+
+    private func subscribeExistingAudioTracks(in room: Room) async {
+        for remote in room.remoteParticipants.values {
+            for publication in remote.trackPublications.values {
+                guard publication.kind == .audio, !publication.isSubscribed else { continue }
+                if let remotePub = publication as? RemoteTrackPublication {
+                    try? await remotePub.set(subscribed: true)
+                }
+            }
+        }
+    }
+
+    private static func isStreamAudioPublication(_ publication: TrackPublication, on participant: RemoteParticipant) -> Bool {
+        publication.source == .screenShareAudio || isWhipParticipant(participant)
+    }
+
+    private func effectiveStreamAudioVolume(for publication: TrackPublication, on participant: RemoteParticipant) -> Double {
+        if isDeafened {
+            return 0.0
+        }
+        let audioSID = publication.sid.stringValue
+        let associatedVideoSID: String? = {
+            if publication.source == .screenShareAudio,
+               let screenPub = participant.trackPublications.values.first(where: { $0.kind == .video && $0.source == .screenShareVideo }) {
+                return screenPub.sid.stringValue
+            }
+            return participant.trackPublications.values.first { $0.kind == .video }?.sid.stringValue
+        }()
+        let isMuted = remoteStreamAudioMutedIDs.contains(audioSID)
+            || (associatedVideoSID.map { remoteStreamAudioMutedIDs.contains($0) } ?? false)
+        if isMuted {
+            return 0.0
+        }
+        let uiVolume = remoteStreamAudioVolumes[audioSID]
+            ?? associatedVideoSID.flatMap { remoteStreamAudioVolumes[$0] }
+            ?? 1.0
+        return min(10.0, max(0.0, uiVolume.isFinite ? uiVolume : 1.0))
+    }
+
+    private static func isWhipParticipant(_ participant: RemoteParticipant) -> Bool {
+        if let id = participant.identity?.stringValue.lowercased(), id.hasPrefix("whip-") || id.hasPrefix("ingress-") {
+            return true
+        }
+        if participant.attributes["mumbo.source"] == "whip" {
+            return true
+        }
+        if let meta = participant.metadata?.lowercased(), meta.contains("\"whip\"") {
+            return true
+        }
+        return false
     }
 
     public func setCameraEnabled(_ enabled: Bool) async throws {
@@ -2186,15 +2375,27 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     private static func makeScreenShareCaptureOptions(
         from defaults: VideoPublishDefaults,
-        includeAppAudio: Bool
+        preset: ScreenShareQualityPreset = .p1080_60,
+        includeAppAudio: Bool,
+        showCursor: Bool = true
     ) -> ScreenShareCaptureOptions {
-        ScreenShareCaptureOptions(
-            dimensions: .h1080_169,
-            fps: defaults.screenShareFPS,
-            showCursor: true,
+        let dimensions: Dimensions
+        switch preset {
+        case .p720_30:
+            dimensions = .h720_169
+        case .p1080_60:
+            dimensions = .h1080_169
+        case .source:
+            dimensions = Dimensions(width: Int32(preset.targetWidth), height: Int32(preset.targetHeight))
+        }
+        return ScreenShareCaptureOptions(
+            dimensions: dimensions,
+            fps: max(1, min(preset.targetFPS, defaults.screenShareFPS)),
+            showCursor: showCursor,
             appAudio: includeAppAudio,
             useBroadcastExtension: ScreenShareCaptureOptions.defaultToBroadcastExtension,
-            useScreenCaptureKit: true
+            useScreenCaptureKit: true,
+            includeCurrentApplication: false
         )
     }
 
@@ -2937,16 +3138,17 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         loopbackLevelSmoother.reset()
 
         do {
-            // Connect subscriber (receive-only) and publisher (publish-only) into the isolated loopback room.
-            let loopbackConnectOptions = Self.makeConnectOptions(from: connectionOptions)
-            try await subRoom.connect(url: session.url, token: session.subscriberToken, connectOptions: loopbackConnectOptions)
+            // Connect subscriber (receive-only; must auto-subscribe audio) and publisher (publish-only).
+            let subConnectOptions = Self.makeConnectOptions(from: connectionOptions, autoSubscribe: true)
+            let pubConnectOptions = Self.makeConnectOptions(from: connectionOptions, autoSubscribe: false)
+            try await subRoom.connect(url: session.url, token: session.subscriberToken, connectOptions: subConnectOptions)
             guard expectedGen == loopbackGeneration else {
                 await cleanupLoopbackRooms(pubRoom: pubRoom, pubProxy: pubProxy, subRoom: subRoom, subProxy: subProxy)
                 return
             }
             applyServerLoopbackPlayoutGain(in: subRoom)
 
-            try await pubRoom.connect(url: session.url, token: session.publisherToken, connectOptions: loopbackConnectOptions)
+            try await pubRoom.connect(url: session.url, token: session.publisherToken, connectOptions: pubConnectOptions)
             guard expectedGen == loopbackGeneration else {
                 await cleanupLoopbackRooms(pubRoom: pubRoom, pubProxy: pubProxy, subRoom: subRoom, subProxy: subProxy)
                 return
@@ -3495,6 +3697,36 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             iceState: iceState
         )
         currentMediaQoS = snapshot
+
+        var nextVideoQoS: [String: VideoQoSSnapshot] = [:]
+        for remote in room.remoteParticipants.values {
+            for pub in remote.videoTracks {
+                guard let stats = pub.track?.statistics else { continue }
+                let inbound = stats.inboundRtpStream.first
+                let codec = stats.codec.first?.mimeType
+                let loss = MediaQoSSnapshot.computePacketLossRatio(
+                    packetsLost: max(Int64(0), inbound?.packetsLost ?? 0),
+                    packetsReceived: inbound?.packetsReceived ?? 0
+                )
+                let widthInt: Int? = inbound?.frameWidth.map { Int($0) }
+                let heightInt: Int? = inbound?.frameHeight.map { Int($0) }
+                let bitrateKbpsVal: Double? = inbound.map { Double($0.bps) / 1000.0 }
+                let jitterMsVal: Double? = inbound?.jitter.map { $0 * 1000.0 }
+                nextVideoQoS[pub.sid.stringValue] = VideoQoSSnapshot(
+                    width: widthInt,
+                    height: heightInt,
+                    fps: inbound?.framesPerSecond,
+                    bitrateKbps: bitrateKbpsVal,
+                    packetLossRatio: loss,
+                    jitterMs: jitterMsVal,
+                    rttMs: rttMs,
+                    codec: codec,
+                    simulcastLayer: inbound?.mid
+                )
+            }
+        }
+        videoQoSSnapshotsByTrackID = nextVideoQoS
+
         lastQoSSampleUptime = DispatchTime.now().uptimeNanoseconds
         return snapshot
     }
@@ -4334,6 +4566,26 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         updateDuckingAndPlayoutVolumes(in: room)
     }
 
+    fileprivate func handleRoomDidPublishRemoteTrack(
+        sourceRoom: Room?,
+        participant: RemoteParticipant,
+        publication: RemoteTrackPublication
+    ) {
+        guard let room, let sourceRoom, sourceRoom === room else { return }
+        if publication.kind == .audio && !publication.isSubscribed {
+            // Auto-subscribe audio tracks only; video tracks remain on-demand.
+            Task { @MainActor [weak self, weak sourceRoom] in
+                try? await publication.set(subscribed: true)
+                guard let self, let activeRoom = self.room, let sourceRoom, sourceRoom === activeRoom else { return }
+                self.rebuildParticipants()
+                self.updateDuckingAndPlayoutVolumes(in: activeRoom)
+            }
+            return
+        }
+        rebuildParticipants()
+        updateDuckingAndPlayoutVolumes(in: room)
+    }
+
     fileprivate func handleRoomDidSubscribeRemoteTrack(
         sourceRoom: Room?,
         participant: RemoteParticipant,
@@ -4572,8 +4824,20 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         isScreenShareEnabled = false
         isCameraEnabled = false
         setRecordingState(false)
+        #if os(macOS)
+        if #available(macOS 13.0, *),
+           let controller = screenShareCaptureControllerStorage as? ScreenShareCaptureController {
+            screenShareCaptureControllerStorage = nil
+            Task { @MainActor in
+                await controller.stopCapture(in: nil)
+            }
+        }
+        #endif
         screenShareCaptureBackend = nil
         remoteVideoTracks = []
+        remoteStreamAudioVolumes.removeAll()
+        remoteStreamAudioMutedIDs.removeAll()
+        videoQoSSnapshotsByTrackID.removeAll()
         participants = []
         localAudioLevel = 0.0
         activeChannelID = ""
@@ -5093,15 +5357,29 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         var nextRemoteTracks: [RemoteVideoTrackInfo] = []
         for remote in room.remoteParticipants.values {
             guard let remoteID = remote.identity?.stringValue, !remoteID.isEmpty else { continue }
+            let isWhip = Self.isWhipParticipant(remote)
+            let associatedAudioPub = remote.trackPublications.values.first { pub in
+                pub.kind == .audio && (pub.source == .screenShareAudio || isWhip)
+            }
             for publication in remote.trackPublications.values where publication.kind == .video {
-                let source: MediaPublishSource = (publication.source == .screenShareVideo) ? .screenShare : .camera
+                let source: MediaPublishSource = (publication.source == .screenShareVideo || isWhip) ? .screenShare : .camera
+                let kind: LiveStreamKind = isWhip ? .whipIngress : (source == .screenShare ? .screenShare : .camera)
+                let videoQoS = videoQoSSnapshotsByTrackID[publication.sid.stringValue]
                 nextRemoteTracks.append(
                     RemoteVideoTrackInfo(
                         id: publication.sid.stringValue,
                         participantID: remoteID,
                         source: source,
                         isSubscribed: publication.isSubscribed,
-                        isMuted: publication.isMuted
+                        isMuted: publication.isMuted,
+                        trackName: publication.name,
+                        streamKind: kind,
+                        width: videoQoS?.width ?? publication.dimensions.map { Int($0.width) },
+                        height: videoQoS?.height ?? publication.dimensions.map { Int($0.height) },
+                        fps: videoQoS?.fps,
+                        hasAudioTrack: associatedAudioPub != nil,
+                        audioTrackID: associatedAudioPub?.sid.stringValue,
+                        codec: videoQoS?.codec
                     )
                 )
             }
@@ -5317,6 +5595,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             return participant.trackPublications.values.compactMap { publication -> (RemoteAudioTrack, Double)? in
                 guard publication.kind == .audio,
                       let track = publication.track as? RemoteAudioTrack else { return nil }
+                // Keep stream audio (screenShareAudio / WHIP) independent from voice playout & priority ducking.
+                if Self.isStreamAudioPublication(publication, on: participant) {
+                    return (track, effectiveStreamAudioVolume(for: publication, on: participant))
+                }
                 return (track, volume)
             }
         }
@@ -5535,7 +5817,9 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     }
 
     func room(_ room: Room, participant: RemoteParticipant, didPublishTrack publication: RemoteTrackPublication) {
-        notifyParticipantsChanged(from: room)
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidPublishRemoteTrack(sourceRoom: sourceRoom, participant: participant, publication: publication)
+        }
     }
 
     func room(_ room: Room, participant: RemoteParticipant, didUnpublishTrack publication: RemoteTrackPublication) {

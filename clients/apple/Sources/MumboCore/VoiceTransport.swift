@@ -105,19 +105,56 @@ public struct RemoteVideoTrackInfo: Identifiable, Equatable, Hashable, Sendable 
     public let source: MediaPublishSource
     public var isSubscribed: Bool
     public var isMuted: Bool
+    public var trackName: String?
+    public var streamKind: LiveStreamKind?
+    public var width: Int?
+    public var height: Int?
+    public var fps: Double?
+    public var hasAudioTrack: Bool
+    public var audioTrackID: String?
+    public var codec: String?
 
     public init(
         id: String,
         participantID: String,
         source: MediaPublishSource,
         isSubscribed: Bool = true,
-        isMuted: Bool = false
+        isMuted: Bool = false,
+        trackName: String? = nil,
+        streamKind: LiveStreamKind? = nil,
+        width: Int? = nil,
+        height: Int? = nil,
+        fps: Double? = nil,
+        hasAudioTrack: Bool = false,
+        audioTrackID: String? = nil,
+        codec: String? = nil
     ) {
         self.id = id
         self.participantID = participantID
         self.source = source
         self.isSubscribed = isSubscribed
         self.isMuted = isMuted
+        self.trackName = trackName
+        self.streamKind = streamKind
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.hasAudioTrack = hasAudioTrack
+        self.audioTrackID = audioTrackID
+        self.codec = codec
+    }
+
+    public var resolvedStreamKind: LiveStreamKind {
+        if let streamKind { return streamKind }
+        return source == .screenShare ? .screenShare : .camera
+    }
+
+    public var resolutionBadge: String? {
+        guard let width, let height, width > 0, height > 0 else { return nil }
+        if let fps, fps >= 1 {
+            return "\(height)p\(Int(fps.rounded()))"
+        }
+        return "\(width)×\(height)"
     }
 }
 
@@ -331,8 +368,13 @@ public protocol VoiceTransport: AnyObject {
     var isCustomRendererEnabled: Bool { get }
     func setChannelMediaACL(_ acl: ChannelMediaACL)
     func setScreenShareEnabled(_ enabled: Bool, includeAppAudio: Bool) async throws
+    func setScreenShareEnabled(_ enabled: Bool, config: ScreenShareCaptureOptionsConfig) async throws
     func setCameraEnabled(_ enabled: Bool) async throws
     func setRemoteVideoTrackSubscribed(trackID: String, subscribed: Bool) async throws
+    func setRemoteStreamAudioVolume(trackID: String, volume: Double) async
+    func setRemoteStreamAudioMuted(trackID: String, muted: Bool) async
+    func videoQoSSnapshot(for trackID: String) -> VideoQoSSnapshot?
+    func hasRenderableVideoTrack(trackID: String) -> Bool
     func selectInputDevice(id: String) async throws
     func selectOutputDevice(id: String) async throws
     func refreshAudioDevices()
@@ -476,6 +518,23 @@ public extension VoiceTransport {
         try await setScreenShareEnabled(enabled, includeAppAudio: videoPublishDefaults.screenShareIncludeAppAudio)
     }
 
+    func setScreenShareEnabled(_ enabled: Bool, config: ScreenShareCaptureOptionsConfig) async throws {
+        var updated = videoPublishDefaults
+        updated.screenShareFPS = config.preset.targetFPS
+        updated.screenShareMaxBitrateBps = config.preset.maxBitrateBps
+        updated.screenShareIncludeAppAudio = config.includeSystemAudio
+        videoPublishDefaults = updated
+        try await setScreenShareEnabled(enabled, includeAppAudio: config.includeSystemAudio)
+    }
+
+    func setRemoteStreamAudioVolume(trackID: String, volume: Double) async {}
+
+    func setRemoteStreamAudioMuted(trackID: String, muted: Bool) async {}
+
+    func videoQoSSnapshot(for trackID: String) -> VideoQoSSnapshot? { nil }
+
+    func hasRenderableVideoTrack(trackID: String) -> Bool { false }
+
     func connect(using joinToken: JoinTokenResponse, mediaACL: ChannelMediaACL) async throws {
         try await connect(using: joinToken)
         setChannelMediaACL(mediaACL)
@@ -584,6 +643,11 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var screenShareActivationCount: Int = 0
     public private(set) var cameraActivationCount: Int = 0
     public private(set) var lastScreenShareIncludeAppAudio: Bool = false
+    public private(set) var lastScreenShareConfig: ScreenShareCaptureOptionsConfig?
+    public private(set) var remoteStreamAudioVolumes: [String: Double] = [:]
+    public private(set) var remoteStreamAudioMutedIDs: Set<String> = []
+    public var mockVideoQoSSnapshots: [String: VideoQoSSnapshot] = [:]
+    public var mockRenderableVideoTrackIDs: Set<String> = []
     public var mockConnectionStats: MumboConnectionStats?
     public var mockMediaQoS: MediaQoSSnapshot?
     public var mockAudioHealth: MumboAudioHealthSnapshot?
@@ -1335,6 +1399,7 @@ public final class MockVoiceTransport: VoiceTransport {
             isScreenShareEnabled = false
             screenShareCaptureBackend = nil
             lastScreenShareIncludeAppAudio = false
+            lastScreenShareConfig = nil
             onMediaStateChange?()
             onStateChange?()
             return
@@ -1354,6 +1419,41 @@ public final class MockVoiceTransport: VoiceTransport {
         screenShareActivationCount += 1
         onMediaStateChange?()
         onStateChange?()
+    }
+
+    public func setScreenShareEnabled(_ enabled: Bool, config: ScreenShareCaptureOptionsConfig) async throws {
+        lastScreenShareConfig = enabled ? config : nil
+        var updated = videoPublishDefaults
+        updated.screenShareFPS = config.preset.targetFPS
+        updated.screenShareMaxBitrateBps = config.preset.maxBitrateBps
+        updated.screenShareIncludeAppAudio = config.includeSystemAudio
+        videoPublishDefaults = updated
+        try await setScreenShareEnabled(enabled, includeAppAudio: config.includeSystemAudio)
+    }
+
+    public func setRemoteStreamAudioVolume(trackID: String, volume: Double) async {
+        let clamped = max(0.0, min(2.0, volume.isFinite ? volume : 1.0))
+        remoteStreamAudioVolumes[trackID] = clamped
+        onMediaStateChange?()
+        onStateChange?()
+    }
+
+    public func setRemoteStreamAudioMuted(trackID: String, muted: Bool) async {
+        if muted {
+            remoteStreamAudioMutedIDs.insert(trackID)
+        } else {
+            remoteStreamAudioMutedIDs.remove(trackID)
+        }
+        onMediaStateChange?()
+        onStateChange?()
+    }
+
+    public func videoQoSSnapshot(for trackID: String) -> VideoQoSSnapshot? {
+        mockVideoQoSSnapshots[trackID]
+    }
+
+    public func hasRenderableVideoTrack(trackID: String) -> Bool {
+        mockRenderableVideoTrackIDs.contains(trackID)
     }
 
     public func setCameraEnabled(_ enabled: Bool) async throws {

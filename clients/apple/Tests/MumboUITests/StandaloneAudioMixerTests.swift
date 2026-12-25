@@ -98,6 +98,7 @@ final class StandaloneAudioMixerTests: XCTestCase {
         XCTAssertEqual(
             MumboMacToolbarLayout.moreMenuItems,
             [
+                .goLive,
                 .audioMixer,
                 .preferences,
                 .connectionStats,

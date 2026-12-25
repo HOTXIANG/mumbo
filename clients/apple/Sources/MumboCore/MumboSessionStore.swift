@@ -269,6 +269,21 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var screenShareCaptureBackend: ScreenShareCaptureBackend?
     @Published public private(set) var remoteVideoTracks: [RemoteVideoTrackInfo] = []
     @Published public private(set) var mediaError: String?
+    // MARK: LiveStage & WHIP State (#486)
+    @Published public private(set) var liveStreamsByChannel: [String: [LiveStream]] = [:]
+    @Published public private(set) var channelLiveMetaByChannel: [String: ChannelLiveMeta] = [:]
+    @Published public private(set) var activeWatchedTrackIDs: Set<String> = []
+    @Published public private(set) var focusedStageTrackID: String?
+    @Published public private(set) var streamAudioVolumes: [String: Double] = [:]
+    @Published public private(set) var streamAudioMutedIDs: Set<String> = []
+    @Published public var stageLayoutMode: LiveStageLayoutMode = .hidden
+    @Published public var isGoLiveSheetPresented: Bool = false
+    /// Volatile in-memory WHIP session holding the one-time `stream_key`.
+    /// Never persisted, logged, toasted, or exposed via MCP.
+    @Published public private(set) var activeWhipSession: ActiveWhipSession?
+    @Published public private(set) var whipError: String?
+    @Published public private(set) var isWhipOperationInFlight: Bool = false
+    @Published public private(set) var whipPasswordRequiredChannelID: String?
     @Published public private(set) var isRecording: Bool = false
     @Published public private(set) var loopbackMode: MumboLoopbackMode = .off
     @Published public var loopbackGain: Double = MumboLoopbackDefaults.defaultGain {
@@ -1663,6 +1678,7 @@ public final class MumboSessionStore: ObservableObject {
             }
             if activeChannelID != nil || connectionState != .disconnected || isSwitchingServerOrIdentity {
                 cancelActiveChannelSwitch()
+                resetLiveStageSessionState()
                 await voiceTransport.disconnect()
                 activeChannelID = nil
             }
@@ -1826,6 +1842,19 @@ public final class MumboSessionStore: ObservableObject {
         screenShareCaptureBackend = nil
         remoteVideoTracks = []
         mediaError = nil
+        wipeActiveWhipSecret()
+        activeWhipSession = nil
+        liveStreamsByChannel = [:]
+        channelLiveMetaByChannel = [:]
+        activeWatchedTrackIDs = []
+        focusedStageTrackID = nil
+        streamAudioVolumes = [:]
+        streamAudioMutedIDs = []
+        stageLayoutMode = .hidden
+        isGoLiveSheetPresented = false
+        whipError = nil
+        isWhipOperationInFlight = false
+        whipPasswordRequiredChannelID = nil
         isRecording = false
         e2eeStatus = .disabled
         adminSession = nil
@@ -2090,6 +2119,10 @@ public final class MumboSessionStore: ObservableObject {
                     generation: generation
                 )
 
+                let previousChannelID = self.activeChannelID
+                if previousChannelID != channel.id {
+                    self.resetLiveStageSessionState()
+                }
                 self.activeChannelID = channel.id
                 self.activeJoinToken = tokenResponse.token
                 self.voiceTransport.setChannelMediaACL(channel.mediaACL)
@@ -2124,6 +2157,8 @@ public final class MumboSessionStore: ObservableObject {
                 self.activeBackgroundRefreshTask = Task { @MainActor [weak self] in
                     guard let self else { return }
                     await self.refreshChannelsAndPresence(silent: true, expectedSwitchGeneration: generation)
+                    guard !Task.isCancelled, self.channelSwitchGeneration == generation else { return }
+                    await self.refreshChannelLiveStreams(channelID: channel.id, expectedSwitchGeneration: generation)
                 }
 
                 self.ttsAnnouncer.announce(.channelJoined, text: "Joined \(channel.name)")
@@ -2207,6 +2242,7 @@ public final class MumboSessionStore: ObservableObject {
     public func leaveChannel() async {
         cancelActiveChannelSwitch()
         guard activeChannelID != nil || connectionState != .disconnected else { return }
+        resetLiveStageSessionState()
         if loopbackMode.isActive {
             await stopLoopback(silent: true)
         }
@@ -2403,6 +2439,8 @@ public final class MumboSessionStore: ObservableObject {
 
     /// Best-effort async teardown hook invoked on app termination or terminal scene loss.
     public func handleApplicationWillTerminate() async {
+        wipeActiveWhipSecret()
+        activeWhipSession = nil
         await stopLoopback(silent: true)
     }
 
@@ -2569,6 +2607,7 @@ public final class MumboSessionStore: ObservableObject {
         defer { isLoading = false }
 
         if activeChannelID == id {
+            resetLiveStageSessionState()
             await voiceTransport.disconnect()
             activeChannelID = nil
             syncFromTransport()
@@ -3804,6 +3843,378 @@ public final class MumboSessionStore: ObservableObject {
         isCameraEnabled = voiceTransport.isCameraEnabled
         screenShareCaptureBackend = voiceTransport.screenShareCaptureBackend
         remoteVideoTracks = voiceTransport.remoteVideoTracks
+        let presentIDs = Set(remoteVideoTracks.map(\.id))
+        // Do NOT union transport-side `isSubscribed` unconditionally into `activeWatchedTrackIDs`;
+        // keep watch intent strictly controlled by explicit `watchLiveTrack` / capped `autoWatchLiveStreams`.
+        activeWatchedTrackIDs = activeWatchedTrackIDs.intersection(presentIDs)
+        if let focused = focusedStageTrackID, !presentIDs.contains(focused) {
+            focusedStageTrackID = activeWatchedTrackIDs.first ?? remoteVideoTracks.first?.id
+        }
+        if !remoteVideoTracks.isEmpty && stageLayoutMode == .hidden {
+            stageLayoutMode = .inline
+        }
+    }
+
+    private func resetLiveStageSessionState() {
+        wipeActiveWhipSecret()
+        activeWhipSession = nil
+        whipError = nil
+        whipPasswordRequiredChannelID = nil
+        isGoLiveSheetPresented = false
+        activeWatchedTrackIDs = []
+        focusedStageTrackID = nil
+        stageLayoutMode = .hidden
+    }
+
+    // MARK: - LiveStage & WHIP Controls (#486)
+
+    /// Number of active live streams per channel for `ChannelTreeView` `LIVE` badges.
+    public var liveStreamCountByChannel: [String: Int] {
+        var counts: [String: Int] = [:]
+        for (channelID, streams) in liveStreamsByChannel {
+            let active = streams.filter(\.isActive).count
+            if active > 0 {
+                counts[channelID] = active
+            }
+        }
+        return counts
+    }
+
+    /// Active live streams for a given channel.
+    public func activeLiveStreams(for channelID: String) -> [LiveStream] {
+        (liveStreamsByChannel[channelID] ?? []).filter(\.isActive)
+    }
+
+    /// Returns the pure LiveStage snapshot for the specified channel.
+    public func liveStageState(for channelID: String) -> LiveStageState {
+        LiveStageState(
+            channelID: channelID,
+            streams: activeLiveStreams(for: channelID),
+            meta: channelLiveMetaByChannel[channelID],
+            watchedTrackIDs: activeWatchedTrackIDs,
+            focusedTrackID: focusedStageTrackID,
+            layoutMode: stageLayoutMode,
+            streamVolumes: streamAudioVolumes,
+            mutedTrackIDs: streamAudioMutedIDs
+        )
+    }
+
+    /// Fetches sanitized channel live stream metadata and applies on-demand subscription gating.
+    public func refreshChannelLiveStreams(
+        channelID: String,
+        expectedSwitchGeneration: UInt64? = nil
+    ) async {
+        guard let apiClient else { return }
+        let token = (channelID == activeChannelID) ? activeJoinToken : nil
+        do {
+            let response = try await apiClient.fetchChannelLiveStreams(channelID: channelID, bearerToken: token)
+            if let expectedSwitchGeneration, expectedSwitchGeneration != channelSwitchGeneration {
+                return
+            }
+            liveStreamsByChannel[channelID] = response.streams
+            channelLiveMetaByChannel[channelID] = response.meta
+            if channelID == activeChannelID {
+                applyAutoWatchPolicyIfNeeded(for: channelID, maxConcurrent: response.maxConcurrentStreams)
+                if response.streams.contains(where: \.isActive) && stageLayoutMode == .hidden {
+                    stageLayoutMode = .inline
+                }
+            }
+        } catch {
+            // Silently ignore transient live metadata fetch errors during channel switch.
+        }
+    }
+
+    private func applyAutoWatchPolicyIfNeeded(for channelID: String, maxConcurrent: Int) {
+        guard channelID == activeChannelID, preferences.autoWatchLiveStreams else {
+            return
+        }
+        let cap = max(1, maxConcurrent)
+        var scheduledCount = activeWatchedTrackIDs.count
+        var toWatch: [String] = []
+        for trackID in remoteVideoTracks.map(\.id) {
+            if scheduledCount >= cap { break }
+            guard !activeWatchedTrackIDs.contains(trackID) else { continue }
+            toWatch.append(trackID)
+            scheduledCount += 1
+        }
+        guard !toWatch.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            for trackID in toWatch {
+                await self.watchLiveTrack(trackID: trackID)
+            }
+        }
+    }
+
+    /// Explicitly subscribes to a remote video track (on-demand watch).
+    @discardableResult
+    public func watchLiveTrack(trackID: String) async -> Bool {
+        let ok = await setRemoteVideoTrackSubscribed(trackID: trackID, subscribed: true)
+        if ok {
+            activeWatchedTrackIDs.insert(trackID)
+            if focusedStageTrackID == nil {
+                focusedStageTrackID = trackID
+            }
+            if stageLayoutMode == .hidden {
+                stageLayoutMode = .inline
+            }
+        }
+        return ok
+    }
+
+    /// Unsubscribes from a remote video track and releases bandwidth.
+    @discardableResult
+    public func stopWatchingLiveTrack(trackID: String) async -> Bool {
+        let ok = await setRemoteVideoTrackSubscribed(trackID: trackID, subscribed: false)
+        activeWatchedTrackIDs.remove(trackID)
+        if focusedStageTrackID == trackID {
+            focusedStageTrackID = activeWatchedTrackIDs.first
+        }
+        return ok
+    }
+
+    public func focusStageTrack(trackID: String?) {
+        focusedStageTrackID = trackID
+        if trackID != nil, stageLayoutMode == .hidden {
+            stageLayoutMode = .inline
+        }
+        if let trackID, !activeWatchedTrackIDs.contains(trackID) {
+            Task { @MainActor [weak self] in
+                await self?.watchLiveTrack(trackID: trackID)
+            }
+        }
+    }
+
+    public func setStreamAudioVolume(trackID: String, volume: Double) async {
+        let clamped = max(0.0, min(2.0, volume.isFinite ? volume : 1.0))
+        streamAudioVolumes[trackID] = clamped
+        await voiceTransport.setRemoteStreamAudioVolume(trackID: trackID, volume: clamped)
+    }
+
+    public func toggleStreamAudioMute(trackID: String) async {
+        let willMute = !streamAudioMutedIDs.contains(trackID)
+        if willMute {
+            streamAudioMutedIDs.insert(trackID)
+        } else {
+            streamAudioMutedIDs.remove(trackID)
+        }
+        await voiceTransport.setRemoteStreamAudioMuted(trackID: trackID, muted: willMute)
+    }
+
+    public func streamAudioVolume(for trackID: String) -> Double {
+        streamAudioVolumes[trackID] ?? 1.0
+    }
+
+    public func isStreamAudioMuted(trackID: String) -> Bool {
+        streamAudioMutedIDs.contains(trackID)
+    }
+
+    public func videoQoSSnapshot(for trackID: String) -> VideoQoSSnapshot? {
+        voiceTransport.videoQoSSnapshot(for: trackID)
+    }
+
+    public func setStageLayoutMode(_ mode: LiveStageLayoutMode) {
+        stageLayoutMode = mode
+    }
+
+    /// Starts Track 1 Direct Screen Share using quality preset and echo-preventing audio config.
+    @discardableResult
+    public func startDirectScreenShare(config: ScreenShareCaptureOptionsConfig) async -> Bool {
+        let previousEnabled = isScreenShareEnabled
+        let previousBackend = screenShareCaptureBackend
+        guard case .connected = connectionState, activeChannelID != nil else {
+            mediaError = MediaPublishError.notConnected.errorDescription
+            showToast(MediaPublishError.notConnected.errorDescription ?? "Not connected.", type: .error)
+            return false
+        }
+        guard voiceTransport.channelMediaACL.allowScreenShare else {
+            mediaError = MediaPublishError.screenShareNotAllowed.errorDescription
+            showToast(MediaPublishError.screenShareNotAllowed.errorDescription ?? "Screen share disabled.", type: .error)
+            return false
+        }
+        mediaOperationGeneration &+= 1
+        let expectedGeneration = mediaOperationGeneration
+        isScreenShareEnabled = true
+        do {
+            var safeConfig = config
+            safeConfig.excludeCurrentProcessAudio = true
+            try await voiceTransport.setScreenShareEnabled(true, config: safeConfig)
+            guard expectedGeneration == mediaOperationGeneration else { return false }
+            mediaError = nil
+            syncMediaFromTransport()
+            return true
+        } catch {
+            guard expectedGeneration == mediaOperationGeneration else { return false }
+            isScreenShareEnabled = previousEnabled && voiceTransport.isScreenShareEnabled
+            screenShareCaptureBackend = isScreenShareEnabled ? (voiceTransport.screenShareCaptureBackend ?? previousBackend) : nil
+            syncMediaFromTransport()
+            mediaError = error.localizedDescription
+            showToast("Screen share failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func stopDirectScreenShare() async -> Bool {
+        await setScreenShareEnabled(false, includeAppAudio: false)
+    }
+
+    /// Starts Track 2 WHIP Ingress. Fails closed on E2EE channels and never persists/logs `stream_key`.
+    @discardableResult
+    public func startWhipIngress(
+        title: String? = nil,
+        preset: LiveWhipPreset = .bypass,
+        password: String? = nil
+    ) async -> Bool {
+        guard let apiClient, let channelID = activeChannelID, let bearerToken = activeJoinToken else {
+            whipError = "Join a voice channel before creating a WHIP stream key."
+            return false
+        }
+        if let channel = channels.first(where: { $0.id == channelID }), channel.isE2EEEnabled {
+            whipError = "WHIP ingest is unavailable in end-to-end encrypted channels. Use Quick Share instead."
+            return false
+        }
+        if let meta = channelLiveMetaByChannel[channelID], meta.e2eeEnabled {
+            whipError = "WHIP ingest is unavailable in end-to-end encrypted channels. Use Quick Share instead."
+            return false
+        }
+        isWhipOperationInFlight = true
+        whipError = nil
+        whipPasswordRequiredChannelID = nil
+        defer { isWhipOperationInFlight = false }
+        do {
+            let request = CreateWhipIngressRequest(title: title, preset: preset, password: password)
+            let response = try await apiClient.createWhipIngress(
+                channelID: channelID,
+                request: request,
+                bearerToken: bearerToken
+            )
+            wipeActiveWhipSecret()
+            activeWhipSession = ActiveWhipSession(response: response)
+            await refreshChannelLiveStreams(channelID: channelID)
+            return true
+        } catch let MumboAPIError.httpError(statusCode, code, _) where statusCode == 403 && (code == "channel_password_required" || code == "invalid_channel_password") {
+            whipPasswordRequiredChannelID = channelID
+            whipError = LiveStageErrorMapper.message(for: MumboAPIError.httpError(statusCode: statusCode, code: code, message: ""))
+            return false
+        } catch {
+            wipeActiveWhipSecret()
+            activeWhipSession = nil
+            whipError = LiveStageErrorMapper.message(for: error)
+            return false
+        }
+    }
+
+    /// Rotates the WHIP stream key by deleting the existing ingress and creating a new one.
+    @discardableResult
+    public func resetWhipIngress(
+        title: String? = nil,
+        preset: LiveWhipPreset = .bypass,
+        password: String? = nil
+    ) async -> Bool {
+        let existingTitle = title ?? activeWhipSession?.title
+        let existingPreset = activeWhipSession?.preset ?? preset
+        wipeActiveWhipSecret()
+        if let apiClient, let session = activeWhipSession, let bearerToken = activeJoinToken {
+            _ = try? await apiClient.deleteWhipIngress(
+                channelID: session.channelID,
+                ingressID: session.ingressID,
+                bearerToken: bearerToken
+            )
+        }
+        activeWhipSession = nil
+        return await startWhipIngress(title: existingTitle, preset: existingPreset, password: password)
+    }
+
+    /// Stops and deletes the active WHIP ingress and immediately wipes the in-memory `stream_key`.
+    @discardableResult
+    public func stopWhipIngress() async -> Bool {
+        let session = activeWhipSession
+        wipeActiveWhipSecret()
+        activeWhipSession = nil
+        whipError = nil
+        whipPasswordRequiredChannelID = nil
+        guard let apiClient, let session, let bearerToken = activeJoinToken else {
+            return true
+        }
+        isWhipOperationInFlight = true
+        defer { isWhipOperationInFlight = false }
+        do {
+            _ = try await apiClient.deleteWhipIngress(
+                channelID: session.channelID,
+                ingressID: session.ingressID,
+                bearerToken: bearerToken
+            )
+            await refreshChannelLiveStreams(channelID: session.channelID)
+            return true
+        } catch let MumboAPIError.httpError(statusCode, code, _) where statusCode == 404 && code == "ingress_not_found" {
+            await refreshChannelLiveStreams(channelID: session.channelID)
+            return true
+        } catch {
+            whipError = LiveStageErrorMapper.message(for: error)
+            return false
+        }
+    }
+
+    /// Marks that the user explicitly copied the one-time stream key in the current modal session.
+    public func markWhipStreamKeyCopied() {
+        activeWhipSession?.hasCopiedStreamKey = true
+    }
+
+    /// Zeroizes the in-memory WHIP `stream_key` bytes immediately without stopping a live remote stream.
+    public func wipeActiveWhipSecret() {
+        activeWhipSession?.wipeSecret()
+    }
+
+    /// Closes the Go Live sheet and immediately wipes any in-memory `stream_key`.
+    public func dismissGoLiveSheet() {
+        wipeActiveWhipSecret()
+        isGoLiveSheetPresented = false
+        whipError = nil
+        whipPasswordRequiredChannelID = nil
+    }
+
+    private func applyLiveStreamEvent(_ event: MumboServerEvent) {
+        guard let stream = event.liveStream else { return }
+        let channelID = stream.channelID.isEmpty ? (event.channelID ?? "") : stream.channelID
+        guard !channelID.isEmpty else { return }
+        var list = liveStreamsByChannel[channelID] ?? []
+        switch event.type {
+        case "live_stream_started", "live_stream_updated":
+            if let idx = list.firstIndex(where: { $0.streamID == stream.streamID }) {
+                list[idx] = stream
+            } else {
+                list.append(stream)
+            }
+            if !stream.isActive {
+                list.removeAll { $0.streamID == stream.streamID }
+            }
+        case "live_stream_ended":
+            list.removeAll { $0.streamID == stream.streamID }
+            if let trackSID = stream.trackSID {
+                activeWatchedTrackIDs.remove(trackSID)
+                if focusedStageTrackID == trackSID {
+                    focusedStageTrackID = activeWatchedTrackIDs.first
+                }
+            }
+        default:
+            break
+        }
+        if list.isEmpty {
+            liveStreamsByChannel.removeValue(forKey: channelID)
+        } else {
+            liveStreamsByChannel[channelID] = list
+        }
+        if let existingMeta = channelLiveMetaByChannel[channelID] {
+            channelLiveMetaByChannel[channelID] = ChannelLiveMeta(
+                channelID: existingMeta.channelID,
+                roomName: existingMeta.roomName,
+                e2eeEnabled: existingMeta.e2eeEnabled,
+                whipAvailable: existingMeta.whipAvailable,
+                maxConcurrentStreams: existingMeta.maxConcurrentStreams,
+                activeCount: list.filter(\.isActive).count
+            )
+        }
     }
 
     // MARK: - Text & Byte Streams (with #216-Aligned Deduplication Key)
@@ -4345,6 +4756,7 @@ public final class MumboSessionStore: ObservableObject {
            voiceTransport.mediaPlaneState == .disconnected {
             // Retain activeChannelID continuity during an in-flight warm switch so the UI never flashes disconnected.
             if activeChannelID != nil, !channelSwitchTransition.isSwitching {
+                resetLiveStageSessionState()
                 activeChannelID = nil
             }
             if isRecording {
@@ -5019,6 +5431,7 @@ public final class MumboSessionStore: ObservableObject {
             if let targetID, !targetID.isEmpty {
                 channels.removeAll { $0.id == targetID }
                 if activeChannelID == targetID {
+                    resetLiveStageSessionState()
                     await voiceTransport.disconnect()
                     activeChannelID = nil
                     syncFromTransport()
@@ -5036,6 +5449,8 @@ public final class MumboSessionStore: ObservableObject {
                 let converted = MumboChatMessage.fromServerMessage(message, defaultChannelID: targetChannelID)
                 upsertChannelMessage(converted, fromHistory: false)
             }
+        case "live_stream_started", "live_stream_updated", "live_stream_ended":
+            applyLiveStreamEvent(event)
         default:
             break
         }

@@ -15,13 +15,8 @@ struct MumboApp: App {
     #if os(macOS)
     @NSApplicationDelegateAdaptor(MumboMacAppDelegate.self) private var appDelegate
     #endif
-    @StateObject private var store: MumboSessionStore = {
-        let transport = LiveKitVoiceTransport()
-        return MumboSessionStore(
-            voiceTransport: transport,
-            audioSessionCoordinator: transport.audioSessionCoordinator
-        )
-    }()
+    @StateObject private var store: MumboSessionStore
+    private let videoViewProvider: LiveKitVideoViewFactory
     @StateObject private var preferences = MumboPreferencesStore()
     @StateObject private var rackManager = AudioPluginRackManager.shared
 
@@ -32,6 +27,13 @@ struct MumboApp: App {
     #endif
 
     init() {
+        let transport = LiveKitVoiceTransport()
+        let sessionStore = MumboSessionStore(
+            voiceTransport: transport,
+            audioSessionCoordinator: transport.audioSessionCoordinator
+        )
+        _store = StateObject(wrappedValue: sessionStore)
+        self.videoViewProvider = LiveKitVideoViewFactory(transport: transport)
         #if os(macOS)
         NSApplication.shared.setActivationPolicy(.regular)
         NSWindow.allowsAutomaticWindowTabbing = MumboWindowClosePolicy.allowsAutomaticWindowTabbing
@@ -40,7 +42,12 @@ struct MumboApp: App {
 
     var body: some Scene {
         WindowGroup("Mumbo") {
-            MumboWorkspaceView(store: store, preferences: preferences, rackManager: rackManager)
+            MumboWorkspaceView(
+                store: store,
+                preferences: preferences,
+                rackManager: rackManager,
+                videoViewProvider: videoViewProvider
+            )
                 .preferredColorScheme(preferences.colorSchemeOption.preferredColorScheme)
                 .onOpenURL { url in
                     store.handleDeepLink(url)
@@ -309,6 +316,18 @@ private struct MumboAppCommands: Commands {
 
             Divider()
 
+            Button("Go Live…") {
+                appDelegate.reopenMainWindow()
+                NotificationCenter.default.post(name: .mumboOpenGoLive, object: nil)
+            }
+            .keyboardShortcut("g", modifiers: [.command, .shift])
+            .disabled(
+                !store.isVoiceActive ||
+                    !(store.channelMediaACL.allowScreenShare || store.isScreenShareEnabled || store.activeWhipSession != nil)
+            )
+
+            Divider()
+
             Button("Leave Voice Channel") {
                 Task { await store.leaveChannel() }
             }
@@ -325,6 +344,8 @@ private struct MumboAppCommands: Commands {
         }
     }
 }
+
+extension LiveKitVideoViewFactory: LiveVideoViewProviding {}
 
 @MainActor
 private final class MumboMainWindowDelegateProxy: NSObject, NSWindowDelegate {
