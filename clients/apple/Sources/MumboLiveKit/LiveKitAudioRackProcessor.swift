@@ -169,6 +169,7 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
     public let healthTracker: MumboAudioCallbackHealthTracker?
     public let inputChannelMapping: MumboAtomicInputChannelMapping?
     public let perRemoteDSPPool: MumboPerRemoteDSPTrackPool?
+    public let voiceEnhancementSlot: MumboVoiceEnhancementSlot?
 
     private let isInputTrack: Bool
     private let cachedName: String
@@ -201,7 +202,8 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         audioGate: MumboInStreamAudioGate? = nil,
         healthTracker: MumboAudioCallbackHealthTracker? = nil,
         inputChannelMapping: MumboAtomicInputChannelMapping? = nil,
-        perRemoteDSPPool: MumboPerRemoteDSPTrackPool? = nil
+        perRemoteDSPPool: MumboPerRemoteDSPTrackPool? = nil,
+        voiceEnhancementSlot: MumboVoiceEnhancementSlot? = nil
     ) {
         self.trackKey = trackKey
         self.chain = chain
@@ -216,6 +218,7 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         self.healthTracker = healthTracker
         self.inputChannelMapping = inputChannelMapping
         self.perRemoteDSPPool = perRemoteDSPPool
+        self.voiceEnhancementSlot = voiceEnhancementSlot
         self.isInputTrack = (trackKey == MumboTrackKey.input.rawKey)
         self.cachedName = "mumbo_au_rack_\(trackKey)"
 
@@ -479,6 +482,16 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
             )
             // Reuse the gate's single-pass atomic RMS/peak computation (zero double-scan, zero lock/alloc/ObjC).
             let gateSnap = audioGate.meterSnapshot()
+            if let voiceEnhancementSlot {
+                voiceEnhancementSlot.processInPlace(
+                    channels: channelPointerStorage,
+                    channelCount: safeChannels,
+                    frameCount: frames,
+                    sampleRateHz: currentRate,
+                    targetSpeechProbability: gateSnap.isGateOpen ? 1.0 : 0.0,
+                    sampleScale: MumboAudioDSPHelpers.int16ToUnit
+                )
+            }
             MumboLockFreeAtomics.storeFloat(max(0.0, min(1.0, gateSnap.rawInputRMS)), to: meterRMSBits)
             MumboLockFreeAtomics.storeFloat(max(0.0, min(1.0, gateSnap.rawInputPeak)), to: meterPeakBits)
             MumboLockFreeAtomics.storeInt32(clampedFrames, to: meterFrameCount)
@@ -592,6 +605,8 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     /// Fixed-capacity (`<= 8` tracks) built-in per-remote pre-mix DSP pool (macOS desktop only,
     /// gated off by default until physical loudspeaker AEC/ERLE gate passes per ADR 0005).
     public let perRemoteDSPPool = MumboPerRemoteDSPTrackPool(maxTracks: MumboPerRemoteDSPTrackPool.defaultMaxTracks)
+    /// Optional lock-free neural 3A / BVC capture extension slot (zero-overhead pass-through when unconfigured).
+    public let voiceEnhancementSlot = MumboVoiceEnhancementSlot()
 
     /// Backwards-compatible alias for the primary master bus (`masterBus1`).
     public var masterBusChain: MumboAudioUnitDSPChain { masterBus1Chain }
@@ -607,7 +622,8 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         audioGate: inputGate,
         healthTracker: healthTracker,
         inputChannelMapping: inputChannelMapping,
-        perRemoteDSPPool: perRemoteDSPPool
+        perRemoteDSPPool: perRemoteDSPPool,
+        voiceEnhancementSlot: voiceEnhancementSlot
     )
     private lazy var masterBusProcessor = LiveKitAudioRackProcessor(
         trackKey: MumboTrackKey.masterBus1.rawKey,
