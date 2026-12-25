@@ -34,8 +34,12 @@ def build_markdown_report(snapshot: dict[str, Any]) -> str:
     scope = "仅本仓库" if meta.get("scope_mode") == "repo_only" else "全部工作区"
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    closed_n = meta.get("closed_issues_count", 0)
+    all_n = meta.get("all_issues_count", 0)
+    overall_pct = kpis.get("overall_issue_percent", 0)
+
     lines: list[str] = [
-        f"# {repo} · 开发进度与 Agent 简报",
+        f"# {repo} · 开发进度与发版简报",
         "",
         f"> 生成时间：{now_str} · 视角用户：`{me}` · 会话范围：{scope} · LS API：{'在线' if meta.get('ls_api_online') else '离线回退'}",
         "",
@@ -43,14 +47,57 @@ def build_markdown_report(snapshot: dict[str, Any]) -> str:
         "",
         "| 指标 | 当前数值 | 说明 |",
         "| --- | --- | --- |",
-        f"| 运行中 / 活跃 Agent | {kpis.get('running_agents', 0)} 运行 / {kpis.get('active_agents', 0)} 活跃 | Swarm {kpis.get('active_swarms', 0)} · Worker {kpis.get('running_workers', 0)}运行/{kpis.get('bg_running_workers', 0)}后台 · 子Agent {kpis.get('subagents_alive', 0)} |",
+        f"| 活跃 Agent / 众包站 | {kpis.get('running_agents', 0)} 运行 / {kpis.get('active_agents', 0)} 活跃 | Swarm {kpis.get('active_swarms', 0)} · 有效 Worker {kpis.get('active_workers', 0)}（运行 {kpis.get('running_workers', 0)}） |",
+        f"| 总体 Issue 进度 | {closed_n}/{all_n} ({overall_pct}%) | 里程碑均进度 {kpis.get('milestone_avg_percent', 0)}% · Epics 进行 {kpis.get('epics_open_count', 0)} / 完成 {kpis.get('epics_closed_count', 0)} |",
         f"| 我方进行中 | {kpis.get('my_issues', 0)} 单 / {kpis.get('my_prs', 0)} PR | CI：✅ {kpis.get('my_ci_ok', 0)} / ❌ {kpis.get('my_ci_fail', 0)} / ⏳ {kpis.get('my_ci_pending', 0)} · Auto-Merge {kpis.get('my_auto_merge', 0)} |",
-        f"| 里程碑总进度 | {kpis.get('milestone_avg_percent', 0)}% | 共 {kpis.get('epics_count', 0)} 个 Tracking Epic（均进度 {kpis.get('epic_avg_percent', 0)}%） |",
+        f"| 24h 合入吞吐 | {kpis.get('merged_24h_total', 0)} PR | 我方 {kpis.get('merged_24h_mine', 0)} / 他人 {kpis.get('merged_24h_others', 0)} · 近 1h {kpis.get('merged_1h_total', 0)} |",
         f"| 未认领任务池 | {kpis.get('remaining_total', 0)} 单 | 可认领 {kpis.get('remaining_claimable', 0)} / 等依赖 {kpis.get('remaining_waiting_dep', 0)} / 待补规范 {kpis.get('remaining_needs_spec', 0)} / 阻塞 {kpis.get('remaining_blocked', 0)} |",
-        f"| 他人进行中 | {kpis.get('others_issues', 0)} 单 / {kpis.get('others_prs', 0)} PR | 严格避开他人 ID 标签 |",
-        f"| 24h 内合入 PR | {kpis.get('merged_24h_total', 0)} 个 | 我方 {kpis.get('merged_24h_mine', 0)} / 他人 {kpis.get('merged_24h_others', 0)} |",
+        f"| 发版与 UI 参考库 | Preview 资产 {kpis.get('preview_assets_count', 0)} 个 | UI 参考 {kpis.get('ui_ref_kits_count', 0)} 套（{kpis.get('ui_ref_screenshots_count', 0)} 张截图） · 孤儿 WT {kpis.get('orphan_worktrees', 0)} 个 |",
         "",
     ]
+
+    # Rolling Preview & Release status
+    rel = snapshot.get("release_status") or {}
+    pv = rel.get("preview") or {}
+    rq = snapshot.get("repo_quality") or {}
+    git_info = rq.get("git") or {}
+    lines.extend(["## Rolling Preview 发版态势", ""])
+    if pv.get("exists"):
+        behind = git_info.get("commits_since_preview")
+        drift = f" · 落后 main `{behind}` 个提交" if behind is not None else ""
+        plats = ", ".join(pv.get("platforms_present") or []) or "-"
+        lines.append(
+            f"- Tag `{pv.get('tag', 'preview')}` · 资产 {pv.get('asset_count', 0)} 个（{plats}）{drift}"
+        )
+        if git_info.get("head_sha"):
+            lines.append(
+                f"- 当前 `main`: `{git_info['head_sha']}` — {git_info.get('head_subject', '')}（24h 提交 {git_info.get('commits_24h', 0)} / 7d 提交 {git_info.get('commits_7d', 0)}）"
+            )
+        for a in (pv.get("assets") or [])[:8]:
+            lines.append(f"  - `{a['name']}` ({a['platform']} · {a['size_mb']} MB)")
+    else:
+        lines.append("- 暂未检测到 `preview` Release。")
+    rel_runs = rel.get("release_runs") or []
+    if rel_runs:
+        r0 = rel_runs[0]
+        st_lbl = r0.get("conclusion") or r0.get("status")
+        lines.append(f"- 最新发版工作流：{r0.get('workflow', '')} — `{st_lbl}`")
+    lines.append("")
+
+    # 24h velocity breakdown
+    vel = snapshot.get("velocity_24h") or {}
+    if vel.get("total"):
+        authors = " · ".join(f"{k}: {v}" for k, v in list((vel.get("by_author") or {}).items())[:8])
+        scopes = " · ".join(f"{k}: {v}" for k, v in list((vel.get("by_scope") or {}).items())[:10])
+        lines.extend(
+            [
+                "## 24h 交付吞吐分析",
+                "",
+                f"- 贡献者：{authors or '-'}",
+                f"- 热门模块 Scope：{scopes or '-'}",
+                "",
+            ]
+        )
 
     conflicts = snapshot.get("conflicts") or []
     if conflicts:
@@ -77,37 +124,55 @@ def build_markdown_report(snapshot: dict[str, Any]) -> str:
             )
         lines.append("")
 
-    # 9-Module matrix
+    # 10-Module matrix
     modules = snapshot.get("modules") or []
     if modules:
         lines.extend(
             [
-                "## 9 大模块矩阵（`area:*`）",
+                "## 10 大模块矩阵（含 `admin/`）",
                 "",
-                "| 模块 | 技术栈 | 完成度 | 已关/总单 | 进行中 | 可认领 | 等依赖 | Open PR |",
-                "| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |",
+                "| 模块 | 技术栈 | 完成度 | 已关/总单 | 进行中 | 可认领 | Open PR |",
+                "| --- | --- | :---: | :---: | :---: | :---: | :---: |",
             ]
         )
         for mod in modules:
             lines.append(
-                f"| `{mod['label']}` ({mod['name']}) | {mod['stack']} | {mod['percent']}% | {mod['closed']}/{mod['total']} | {mod['in_progress']} | {mod['claimable']} | {mod['waiting_dep']} | {mod['open_prs']} |"
+                f"| `{mod['label']}` ({mod['name']}) | {mod['stack']} | {mod['percent']}% | {mod['closed']}/{mod['total']} | {mod['in_progress']} | {mod['claimable']} | {mod['open_prs']} |"
             )
         lines.append("")
 
-    # Tracking Epics
-    epics = [e for e in (snapshot.get("epics") or []) if e.get("total", 0) > 0]
+    # Tracking Epics (open + closed)
+    epics = snapshot.get("epics") or []
     if epics:
         lines.extend(
             [
-                "## Tracking Epics 进度",
+                "## Tracking Epics 进度（进行中 + 已完成）",
                 "",
-                "| 总览单 | 标题 | 进度 | 已完成 | 我方 | 他人 | 依赖/阻塞 |",
-                "| --- | --- | :---: | :---: | :---: | :---: | :---: |",
+                "| 总览单 | 状态 | 标题 | 进度 | 已完成 |",
+                "| --- | :---: | --- | :---: | :---: |",
             ]
         )
-        for e in epics:
+        for e in epics[:12]:
             lines.append(
-                f"| #{e['number']} | {e['title'][:48]} | {e['percent']}% | {e['done']}/{e['total']} | {e['in_progress_me']} | {e['in_progress_other']} | {e['blocked']} |"
+                f"| #{e['number']} | {e.get('state', 'OPEN')} | {e['title'][:48]} | {e['percent']}% | {e['done']}/{e['total']} |"
+            )
+        lines.append("")
+
+    # UI Reference Kits & QA Suites
+    ui_ref = rq.get("ui_reference") or {}
+    kits = ui_ref.get("kits") or []
+    if kits:
+        lines.extend(
+            [
+                f"## Apple-First UI 参考库（{ui_ref.get('kit_count', 0)} 套 / {ui_ref.get('total_screenshots', 0)} 张截图）",
+                "",
+                "| Kit | 规范文档 | 截图 (Light/Dark) | README |",
+                "| --- | :---: | :---: | :---: |",
+            ]
+        )
+        for k in kits:
+            lines.append(
+                f"| `{k['slug']}` | {k['spec_docs']} | {k['screenshots_total']} ({k['screenshots_light']}/{k['screenshots_dark']}) | {'✅' if k['has_readme'] else '—'} |"
             )
         lines.append("")
 
@@ -155,43 +220,26 @@ def build_markdown_report(snapshot: dict[str, Any]) -> str:
         else:
             sev_icon = {"critical": "🔴", "high": "🟠", "medium": "🟡"}
             for it in rca_items[:12]:
-                chain_s = " → ".join(it.get("chain") or [])
                 lines.append(
                     f"- {sev_icon.get(it.get('severity', ''), '•')} **{it.get('title', '')}**（{_fmt_dur(it.get('elapsed_sec'))}）"
                 )
-                if chain_s:
-                    lines.append(f"  - 因果链：{chain_s}")
         lines.append("")
 
     # Active Agents
     active_agents = [a for a in (snapshot.get("agents") or []) if a.get("is_active")]
-    lines.extend(["## 进行中 Agent / Swarm（Mumbo 作用域）", ""])
+    lines.extend(["## 活跃 Agent / 众包站（Mumbo 作用域）", ""])
     if not active_agents:
         lines.append("- 当前无活跃 Mumbo Agent。")
     else:
         for a in active_agents:
             tag = "（当前看板）" if a.get("is_self") else ""
-            st_lbl = "运行中" if a.get("is_running") else "Swarm 待命"
+            st_lbl = "运行中" if a.get("is_running") else "Swarm 活跃"
             bn = a.get("bottleneck") or {}
             bn_lbl = STAGE_LABEL.get(bn.get("stage", "waiting"), "等待交接")
             iss_str = " ".join(f"#{n}" for n in (a.get("issues") or [])[:6])
             lines.append(
                 f"- **[{st_lbl}] {a['title']}** {tag} · `{a['short_id']}` · 卡点:{bn_lbl}({_fmt_dur(bn.get('elapsed_sec'))}) {iss_str}"
             )
-    lines.append("")
-
-    # My Open PRs
-    my_prs = (snapshot.get("mine") or {}).get("open_prs") or []
-    lines.extend([f"## 我方 Open PR（{len(my_prs)}）", ""])
-    if not my_prs:
-        lines.append("- 暂无。")
-    else:
-        for pr in my_prs:
-            ci = pr.get("ci") or {}
-            icon = {"success": "✅", "failure": "❌", "pending": "⏳"}.get(ci.get("state"), "⚪")
-            am = "Auto-Merge ON" if pr.get("auto_merge_enabled") else ("do-not-merge" if pr.get("do_not_merge") else "Auto-Merge OFF")
-            ms = pr.get("merge_state") or "-"
-            lines.append(f"- {icon} **#{pr['number']}** `{pr['head_branch']}` [{am} · {ms}] — {pr['title']}")
     lines.append("")
 
     # Orphan worktrees
@@ -214,24 +262,5 @@ def build_markdown_report(snapshot: dict[str, Any]) -> str:
             areas = ", ".join(i.get("areas") or []) or "-"
             lines.append(f"- **#{i['number']}** `[{p}]` `[{areas}]` {i['title']}")
     lines.append("")
-
-    # Others
-    contribs = (snapshot.get("others") or {}).get("contributors") or []
-    lines.extend(["## 他人正在进行", ""])
-    if not contribs:
-        lines.append("- 暂无他人活跃认领或 PR。")
-    else:
-        for c in contribs:
-            lines.append(
-                f"### {c['name']}（Issue {len(c['issues'])} / Open PR {len(c['open_prs'])} / 近期合入 {len(c['merged_prs'])}）"
-            )
-            for pr in c["open_prs"][:8]:
-                ci_icon = {"success": "✅", "failure": "❌", "pending": "⏳"}.get(
-                    pr["ci"]["state"], "⚪"
-                )
-                lines.append(f"- PR {ci_icon} **#{pr['number']}** {pr['title']}")
-            for i in c["issues"][:10]:
-                lines.append(f"- Issue **#{i['number']}** {i['title']}")
-            lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"

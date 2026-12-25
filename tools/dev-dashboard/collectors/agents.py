@@ -38,12 +38,16 @@ PR_CI_RE = re.compile(
 )
 TEST_RE = re.compile(
     r"(?:go\s+test|swift\s+test|cargo\s+test|nextest|node\s+--test|\bunittest\b|"
-    r"test_governance|test_dev_dashboard|make\s+test-|gradle\w*\s+.*test|"
-    r"\bctest\b|\bpytest\b|test result:|running\s+\d+\s+test)",
+    r"test_governance|test_dev_dashboard|test_qa_real_user_gate|"
+    r"qa_real_user_gate\.py|qa_win_real_user\.py|mcp_agent_e2e\.py|"
+    r"make\s+test-(?:mcp-agent|real-user-gate|admin|server|apple|core|governance|all)|"
+    r"dotnet\s+test|xcodebuild\s+.*test|"
+    r"gradle\w*\s+.*test|\bctest\b|\bpytest\b|test result:|running\s+\d+\s+test)",
     re.IGNORECASE,
 )
 COMPILE_RE = re.compile(
     r"(?:go\s+(?:build|vet)|golangci-lint|swift\s+build|\bswiftc\b|xcodebuild|"
+    r"dotnet\s+(?:build|publish)|package-macos-dmg\.sh|make\s+build-admin-embedded|"
     r"cargo\s+(?:build|check|clippy|fmt)|\brustc\b|\btsc\b|vite\s+build|"
     r"gradle\w*\s+.*assemble|validate_governance|make\s+lint|py_compile|"
     r"node\s+--check|compiling\s+|checking\s+)",
@@ -1570,6 +1574,62 @@ def _fetch_children_map(parent_ids: list[str]) -> dict[str, list[dict[str, Any]]
     return result
 
 
+def read_station_ledger(conv_id: str) -> dict[str, Any] | None:
+    """Optionally read a Zhongbao station ledger JSON in the conversation scratch dir."""
+    scratch_dir = BRAIN_DIR / conv_id / "scratch"
+    if not scratch_dir.is_dir():
+        return None
+    for p in sorted(scratch_dir.glob("*.json")):
+        data = _read_json(p)
+        if not isinstance(data, dict):
+            continue
+        orders = data.get("orders")
+        if not isinstance(orders, dict) or not isinstance(data.get("max_riders"), int):
+            continue
+        active_statuses = {"ASSIGNED", "DEVELOPING", "REWORK", "REVIEWING", "WAITING_CI", "READY_MERGE"}
+        vals = list(orders.values())
+        return {
+            "file": p.name,
+            "max_riders": int(data.get("max_riders") or 0),
+            "claim_label": str(data.get("claim_label") or ""),
+            "paused": bool(data.get("paused")),
+            "active_count": sum(1 for o in vals if isinstance(o, dict) and o.get("status") in active_statuses),
+            "merged_count": sum(1 for o in vals if isinstance(o, dict) and o.get("status") == "MERGED"),
+            "special_count": sum(1 for o in vals if isinstance(o, dict) and o.get("status") == "SPECIAL"),
+            "updated_at": str(data.get("updated_at") or ""),
+        }
+    return None
+
+
+def classify_activity_state(
+    parent_running: bool,
+    child_running: bool,
+    is_swarm: bool,
+    alive_workers: list[dict[str, Any]],
+    alive_subs: list[dict[str, Any]],
+    last_activity_ts: float,
+    now_ts: float,
+) -> str:
+    """Classify top-level agent state, ignoring stale monitor-only swarms (>2h old)."""
+    if parent_running or child_running:
+        return "running"
+    non_monitor_alive = [w for w in alive_workers if w.get("name") != "monitor"]
+    recent_2h = (now_ts - last_activity_ts) <= 7200
+    has_active_swarm_phase = (
+        is_swarm
+        and recent_2h
+        and any(w.get("phase") == "RUNNING" for w in non_monitor_alive)
+    )
+    has_recent_alive_sub = any(
+        (now_ts - _parse_iso(s.get("update_time"))) <= 7200 for s in alive_subs
+    )
+    if has_active_swarm_phase or has_recent_alive_sub:
+        return "swarm_active"
+    if (now_ts - last_activity_ts) <= 86400:
+        return "recent"
+    return "idle"
+
+
 def collect_agents(repo_dir: str, all_projects: bool = False) -> dict[str, Any]:
     now = time.time()
     repo_norm = os.path.normpath(repo_dir)
@@ -1665,6 +1725,8 @@ def collect_agents(repo_dir: str, all_projects: bool = False) -> dict[str, Any]:
 
             swarm_obj = info["swarm"]
             alive_workers = info["alive_workers"]
+            non_monitor_workers = [w for w in alive_workers if w.get("name") != "monitor"]
+            monitor_alive = any(w.get("name") == "monitor" for w in alive_workers)
             subagents = info["subagents"]
             alive_subs = [s for s in subagents if not s["killed"]]
             parent_stage = info["parent_stage"]
@@ -1678,8 +1740,8 @@ def collect_agents(repo_dir: str, all_projects: bool = False) -> dict[str, Any]:
             for s in alive_subs:
                 last_activity_ts = max(last_activity_ts, _parse_iso(s.get("update_time")))
 
-            w_running = sum(1 for w in alive_workers if w["status"] == "running")
-            w_bg = sum(1 for w in alive_workers if w["status"] == "bg_running")
+            w_running = sum(1 for w in non_monitor_workers if w["status"] == "running")
+            w_bg = sum(1 for w in non_monitor_workers if w["status"] == "bg_running")
             w_killed = sum(1 for w in info["workers"] if w["killed"])
             s_running = sum(1 for s in alive_subs if s["status"] == "running")
             s_bg = sum(1 for s in alive_subs if s["status"] == "bg_running")
@@ -1701,21 +1763,16 @@ def collect_agents(repo_dir: str, all_projects: bool = False) -> dict[str, Any]:
             child_running = (w_running + w_bg + s_running + s_bg + extra_running) > 0
 
             recent_24h = (now - last_activity_ts) <= 86400
-            has_active_swarm_phase = info["is_swarm"] and any(
-                w["phase"] == "RUNNING" for w in alive_workers
+            activity_state = classify_activity_state(
+                parent_running=parent_running,
+                child_running=child_running,
+                is_swarm=info["is_swarm"],
+                alive_workers=alive_workers,
+                alive_subs=alive_subs,
+                last_activity_ts=last_activity_ts,
+                now_ts=now,
             )
-            has_recent_alive_sub = any(
-                (now - _parse_iso(s.get("update_time"))) <= 7200 for s in alive_subs
-            )
-
-            if parent_running or child_running:
-                activity_state = "running"
-            elif has_active_swarm_phase or has_recent_alive_sub:
-                activity_state = "swarm_active"
-            elif recent_24h:
-                activity_state = "recent"
-            else:
-                activity_state = "idle"
+            station_ledger = read_station_ledger(cid) if info["is_swarm"] else None
 
             title = (
                 str(ann.get("title") or "").strip()
@@ -1781,7 +1838,9 @@ def collect_agents(repo_dir: str, all_projects: bool = False) -> dict[str, Any]:
                     "step_count": int(transcript.get("step_count") or 0),
                     "steps_done": transcript["steps_done"],
                     "steps_total": transcript["steps_total"],
-                    "active_workers": len(alive_workers),
+                    "active_workers": len(non_monitor_workers),
+                    "monitor_alive": monitor_alive,
+                    "station_ledger": station_ledger,
                     "running_workers": w_running + s_running + extra_running,
                     "bg_running_workers": w_bg + s_bg,
                     "killed_workers": w_killed,
@@ -1849,10 +1908,10 @@ def collect_agents(repo_dir: str, all_projects: bool = False) -> dict[str, Any]:
             "recent_24h": sum(1 for a in agents if a["recent_24h"]),
             "swarms": sum(1 for a in agents if a["is_swarm"]),
             "active_workers": sum(
-                a["active_workers"] for a in agents if a["is_active"] or a["recent_24h"]
+                a["active_workers"] for a in agents if a["is_active"]
             ),
             "running_workers": sum(
-                (a["swarm"]["running_count"] if a["swarm"] else 0) for a in agents
+                a["running_workers"] for a in agents if a["is_active"]
             ),
             "bg_running_workers": sum(a["bg_running_workers"] for a in agents),
             "subagents_alive": sum(

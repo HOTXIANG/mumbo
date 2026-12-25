@@ -127,6 +127,16 @@ def classify_build_process(args: str) -> tuple[str, str] | None:
     if re.search(r"(?:gradlew|gradle)\b", cmd):
         return "android", "gradle"
 
+    m = re.search(r"(?:^|/)dotnet\s+(build|test|publish|run)\b", cmd)
+    if m:
+        return "windows", m.group(1)
+
+    if re.search(r"(?:qa_real_user_gate\.py|qa_win_real_user\.py|mcp_agent_e2e\.py)\b", cmd):
+        return "qa", "gate"
+
+    if "package-macos-dmg.sh" in cmd:
+        return "release", "dmg"
+
     if re.search(r"(?:^|/)node\s+--test\b", cmd):
         return "web", "test"
     if re.search(r"\b(?:tsc|vite)\b", cmd) and ("mumbo" in cmd or "web" in cmd or "admin" in cmd):
@@ -599,6 +609,151 @@ def _match_agents_for_pr(pr: dict[str, Any], agents: list[dict[str, Any]]) -> li
     return matched
 
 
+def collect_repo_quality(repo_dir: str, preview_asset_iso: str = "") -> dict[str, Any]:
+    """Read-only scan of git velocity, Apple-First UI reference kits, and QA/E2E suites."""
+    root = Path(repo_dir)
+    head_sha = ""
+    head_subject = ""
+    head_at = ""
+    commits_24h = 0
+    commits_7d = 0
+    commits_since_preview: int | None = None
+
+    if (root / ".git").exists():
+        try:
+            out = subprocess.check_output(
+                ["git", "-C", str(root), "log", "-1", "--format=%h|%cI|%s"],
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                text=True,
+            ).strip()
+            parts = out.split("|", 2)
+            if len(parts) == 3:
+                head_sha, head_at, head_subject = parts[0], parts[1], _shorten(parts[2], 120)
+        except Exception:
+            pass
+        for label, since in (("24h", "24 hours ago"), ("7d", "7 days ago")):
+            try:
+                cnt = subprocess.check_output(
+                    ["git", "-C", str(root), "rev-list", "--count", f"--since={since}", "HEAD"],
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    text=True,
+                ).strip()
+                if label == "24h":
+                    commits_24h = int(cnt or 0)
+                else:
+                    commits_7d = int(cnt or 0)
+            except Exception:
+                pass
+        if preview_asset_iso:
+            try:
+                cnt = subprocess.check_output(
+                    ["git", "-C", str(root), "rev-list", "--count", f"--since={preview_asset_iso}", "HEAD"],
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    text=True,
+                ).strip()
+                commits_since_preview = int(cnt or 0)
+            except Exception:
+                commits_since_preview = None
+
+    # UI reference kits (docs/ui-reference/*)
+    ui_root = root / "docs" / "ui-reference"
+    kits: list[dict[str, Any]] = []
+    total_shots = 0
+    if ui_root.is_dir():
+        for entry in sorted(ui_root.iterdir()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            shots_dir = entry / "screenshots"
+            pngs = sorted(shots_dir.rglob("*.png")) if shots_dir.is_dir() else []
+            light_n = sum(1 for p in pngs if "light" in p.name.lower())
+            dark_n = sum(1 for p in pngs if "dark" in p.name.lower())
+            spec_docs = len(list(entry.glob("*.md")))
+            latest_mtime = 0.0
+            for candidate in list(entry.glob("*.md")) + pngs:
+                try:
+                    latest_mtime = max(latest_mtime, candidate.stat().st_mtime)
+                except OSError:
+                    pass
+            total_shots += len(pngs)
+            kits.append(
+                {
+                    "slug": entry.name,
+                    "has_readme": (entry / "README.md").is_file(),
+                    "spec_docs": spec_docs,
+                    "screenshots_total": len(pngs),
+                    "screenshots_light": light_n,
+                    "screenshots_dark": dark_n,
+                    "updated_at": _iso_from_ts(latest_mtime) if latest_mtime else "",
+                }
+            )
+    kits.sort(key=lambda k: (-k["screenshots_total"], k["slug"]))
+
+    # QA & MCP verification suites inventory
+    suite_defs = [
+        {
+            "key": "real_user_gate",
+            "name": "5-Gate 真人发布门禁 (Offline)",
+            "file": "scripts/test_qa_real_user_gate.py",
+            "cmd": "make test-real-user-gate",
+            "desc": "校验 Launch / SSE / Presence / Audio / LiveKit 门禁逻辑",
+        },
+        {
+            "key": "real_user_live",
+            "name": "5-Gate 真人发布门禁 (Local Stack)",
+            "file": "scripts/qa_real_user_gate.py",
+            "cmd": "python3 -B scripts/qa_real_user_gate.py --server-url http://127.0.0.1:8080 --livekit-url http://127.0.0.1:7880 --skip-release-binaries",
+            "desc": "对运行中控制面与 LiveKit SFU 执行 Tier A/B 实时门禁",
+        },
+        {
+            "key": "win_qa",
+            "name": "Windows 双客户端真人探测",
+            "file": "scripts/qa_win_real_user.py",
+            "cmd": "python3 -B scripts/qa_win_real_user.py --help",
+            "desc": "W-U0..W-U3 & W-M1 远端 WinUI 3 双端实时探测",
+        },
+        {
+            "key": "mcp_e2e",
+            "name": "AI-Agent MCP E2E 全功能测试",
+            "file": "scripts/mcp_agent_e2e.py",
+            "cmd": "make test-mcp-agent",
+            "desc": "验证控制面与多端 MCP 契约与核心调用链路",
+        },
+        {
+            "key": "all_tests",
+            "name": "全栈联合测试",
+            "file": "Makefile",
+            "cmd": "make test-all",
+            "desc": "server + admin + apple + core + governance + mcp-agent",
+        },
+    ]
+    qa_suites = [
+        {**s, "present": (root / s["file"]).is_file()}
+        for s in suite_defs
+    ]
+
+    return {
+        "collected_at": _iso_from_ts(time.time()),
+        "git": {
+            "head_sha": head_sha,
+            "head_subject": head_subject,
+            "head_at": head_at,
+            "commits_24h": commits_24h,
+            "commits_7d": commits_7d,
+            "commits_since_preview": commits_since_preview,
+        },
+        "ui_reference": {
+            "kit_count": len(kits),
+            "kits_with_screenshots": sum(1 for k in kits if k["screenshots_total"] > 0),
+            "total_screenshots": total_shots,
+            "kits": kits,
+        },
+        "qa_suites": qa_suites,
+    }
+
+
 def analyze_root_causes(
     agents: list[dict[str, Any]],
     open_prs: list[dict[str, Any]],
@@ -609,6 +764,9 @@ def analyze_root_causes(
     remaining_issues: list[dict[str, Any]] | None = None,
     me: str = "HOTXIANG",
     now_ts: float | None = None,
+    release_status: dict[str, Any] | None = None,
+    repo_quality: dict[str, Any] | None = None,
+    remaining_claimable: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     now = now_ts if now_ts is not None else time.time()
     items: list[dict[str, Any]] = []
@@ -646,13 +804,13 @@ def analyze_root_causes(
         if st.get("substage") == "bg_task" and st.get("stage") in ("compile", "test", "pr_ci_merge"):
             build_storm_agents[parent["id"]] = parent
 
-    # 1. Disk low
-    if disk_free_gb < 50:
+    # 1. Disk low (tuned thresholds for modern macOS SSDs)
+    if disk_free_gb < 30:
         items.append(
             {
                 "id": "disk_low",
                 "category": "disk_low",
-                "severity": "critical" if disk_free_gb < 20 else "high",
+                "severity": "critical" if disk_free_gb < 15 else "high",
                 "title": f"本机磁盘剩余空间偏低（仅 {disk_free_gb:.1f} GB）",
                 "summary": f"已用 {sys_queue.get('disk_used_pct', 0)}%，Go/Rust/Swift 多端构建缓存易触发写入失败。",
                 "evidence": f"可用 {disk_free_gb:.1f} GB / 总计 {sys_queue.get('disk_total_gb', 0):.1f} GB",
@@ -941,10 +1099,52 @@ def analyze_root_causes(
             }
         )
 
+    # 8b. Rolling Preview release drift / failure
+    rel_runs = (release_status or {}).get("release_runs") or []
+    rel_in_flight = any(r.get("status") in ("in_progress", "queued") for r in rel_runs)
+    if rel_runs and rel_runs[0].get("status") == "completed" and rel_runs[0].get("conclusion") == "failure":
+        fr = rel_runs[0]
+        items.append(
+            {
+                "id": f"release_failed:{fr.get('id', '')}",
+                "category": "release_workflow_failed",
+                "severity": "high",
+                "title": f"发版流水线失败：{fr.get('workflow', 'Release')}",
+                "summary": f"分支 {fr.get('branch', 'main')} 最新发版运行失败，preview 产物可能未更新。",
+                "evidence": f"workflow={fr.get('workflow', '')} · conclusion=failure",
+                "chain": ["触发 Rolling Preview / Release", "构建或上传阶段失败", "需修复后重新发布"],
+                "elapsed_sec": 0,
+                "started_at": fr.get("updated_at", ""),
+                "affected_agents": [],
+                "actions": [_url_action(fr.get("url", ""), "打开失败 Run")] if fr.get("url") else [],
+            }
+        )
+    behind = ((repo_quality or {}).get("git") or {}).get("commits_since_preview")
+    if behind is not None and behind >= 10 and not rel_in_flight:
+        items.append(
+            {
+                "id": "preview_release_stale",
+                "category": "preview_release_stale",
+                "severity": "medium",
+                "title": f"Rolling Preview 产物落后 main {behind} 个提交",
+                "summary": "建议在关键修复合入后手动触发 Rolling Preview Release，供真人测试使用最新产物。",
+                "evidence": f"commits_since_preview={behind}",
+                "chain": [f"main 已合入 {behind} 个新提交", "无运行中的发版流水线", "preview 资产待刷新"],
+                "elapsed_sec": 0,
+                "started_at": "",
+                "affected_agents": [],
+                "actions": [_tab_action("projects", "查看发版产物", "releasePanel")],
+            }
+        )
+
     # 9. Swarm handoff stalls & slow AI thinking
     for a in active_agents:
         sw = a.get("swarm")
         if not sw:
+            continue
+        non_mon_alive = [w for w in (sw.get("workers") or []) if not w.get("killed") and w.get("name") != "monitor"]
+        last_act_ts = _parse_iso(a.get("last_activity_iso"))
+        if not non_mon_alive and last_act_ts and (now - last_act_ts) > 1800:
             continue
         stall = sw.get("stall_info") or {}
         target_name = ""
@@ -965,6 +1165,11 @@ def analyze_root_causes(
                 evidence = f"#{um.get('seq')} {from_name} → @{target_name}: {um.get('text','')}"
                 elapsed = int(um.get("elapsed_sec") or 0)
         if evidence and elapsed >= 180:
+            # Avoid noisy high alerts when an idle coordinator simply has 0 claimable tasks left
+            if not non_mon_alive and target_name == "coordinator" and remaining_claimable == 0:
+                sev = "medium"
+            else:
+                sev = "high" if elapsed >= 600 else "medium"
             target_cid = a["id"]
             if target_name and target_name != "coordinator":
                 tw = next((w for w in (sw.get("workers") or []) if w.get("name") == target_name), None)
@@ -974,7 +1179,7 @@ def analyze_root_causes(
                 {
                     "id": f"swarm_stall:{a['id']}",
                     "category": "swarm_stall",
-                    "severity": "high" if elapsed >= 600 else "medium",
+                    "severity": sev,
                     "title": f"Swarm 交接停滞：{a['title']}（等 @{target_name or '成员'}）",
                     "summary": f"超过 {_fmt_dur(elapsed)} 未在 Board 看到响应。",
                     "evidence": evidence,

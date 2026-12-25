@@ -174,7 +174,8 @@ class TestGitHubData(unittest.TestCase):
             repo_dir=str(REPO_ROOT),
             now_ts=1798127000.0,
         )
-        self.assertEqual(len(snap["modules"]), 9)
+        self.assertEqual(len(snap["modules"]), 10)
+        self.assertIn("admin", [m["key"] for m in snap["modules"]])
         self.assertGreaterEqual(len(snap["milestones"]), 6)
         m1 = next(m for m in snap["milestones"] if m["key"] == "M1")
         self.assertEqual(m1["closed_issues"], 1)
@@ -198,6 +199,122 @@ class TestGitHubData(unittest.TestCase):
         self.assertTrue(pr70["ci"]["governance_failed"])
         self.assertEqual(pr70["ci"]["ci_gate_state"], "failure")
 
+    def test_closed_epics_admin_module_velocity_and_release(self) -> None:
+        now = 1798127000.0
+        raw_issues = [
+            {
+                "number": 10,
+                "title": "feat(server): add admin RBAC",
+                "state": "CLOSED",
+                "body": "",
+                "labels": [{"name": "area:server"}],
+                "assignees": [],
+                "milestone": None,
+                "updatedAt": "2026-12-24T15:00:00Z",
+                "createdAt": "2026-12-24T14:00:00Z",
+                "closedAt": "2026-12-24T15:00:00Z",
+                "url": "https://github.com/HOTXIANG/mumbo/issues/10",
+            },
+            {
+                "number": 11,
+                "title": "feat(web): admin ops panel",
+                "state": "CLOSED",
+                "body": "",
+                "labels": [{"name": "area:web"}],
+                "assignees": [],
+                "milestone": None,
+                "updatedAt": "2026-12-24T15:00:00Z",
+                "createdAt": "2026-12-24T14:00:00Z",
+                "closedAt": "2026-12-24T15:00:00Z",
+                "url": "https://github.com/HOTXIANG/mumbo/issues/11",
+            },
+            {
+                "number": 12,
+                "title": "feat(ci): release check",
+                "state": "CLOSED",
+                "body": "",
+                "labels": [{"name": "area:ci"}],
+                "assignees": [],
+                "milestone": None,
+                "updatedAt": "2026-12-24T15:00:00Z",
+                "createdAt": "2026-12-24T14:00:00Z",
+                "closedAt": "2026-12-24T15:00:00Z",
+                "url": "https://github.com/HOTXIANG/mumbo/issues/12",
+            },
+            {
+                "number": 48,
+                "title": "feat(ops): web operations panel tracking epic",
+                "state": "CLOSED",
+                "body": "- [x] #10 RBAC\n- [x] #11 Ops UI\n- [x] #12 Release\n",
+                "labels": [{"name": "area:web"}],
+                "assignees": [],
+                "milestone": None,
+                "updatedAt": "2026-12-24T15:10:00Z",
+                "createdAt": "2026-12-24T14:00:00Z",
+                "closedAt": "2026-12-24T15:10:00Z",
+                "url": "https://github.com/HOTXIANG/mumbo/issues/48",
+            },
+        ]
+        # 24h merged PRs
+        from datetime import datetime, timezone
+        iso_recent = datetime.fromtimestamp(now - 600, tz=timezone.utc).isoformat()
+        iso_older = datetime.fromtimestamp(now - 7200, tz=timezone.utc).isoformat()
+        raw_merged = [
+            {"number": 201, "title": "feat(apple): audio prefs", "author": {"login": "HOTXIANG"}, "headRefName": "feat/1", "mergedAt": iso_recent, "url": "https://example.com/201"},
+            {"number": 202, "title": "fix(windows/voice): crash", "author": {"login": "kalijerry"}, "headRefName": "fix/2", "mergedAt": iso_older, "url": "https://example.com/202"},
+        ]
+        raw_preview = {
+            "tagName": "preview",
+            "name": "Rolling Preview",
+            "publishedAt": iso_older,
+            "url": "https://example.com/release/preview",
+            "assets": [
+                {"name": "mumbo-linux-x64.tar.gz", "size": 10 * 1024 * 1024, "updatedAt": iso_recent, "url": "https://example.com/a1"},
+                {"name": "mumbo-server-darwin-arm64", "size": 20 * 1024 * 1024, "updatedAt": iso_recent, "url": "https://example.com/a2"},
+                {"name": "SHA256SUMS", "size": 512, "updatedAt": iso_recent, "url": "https://example.com/a3"},
+            ],
+        }
+        raw_runs = [
+            {"databaseId": 99, "workflowName": "Rolling Preview Release", "status": "completed", "conclusion": "failure", "headBranch": "main", "event": "workflow_dispatch", "createdAt": iso_older, "updatedAt": iso_recent, "url": "https://example.com/run/99"},
+        ]
+        snap = github_data.assemble_github_snapshot(
+            raw_issues=raw_issues,
+            raw_open_prs=[],
+            raw_merged_prs=raw_merged,
+            raw_milestones=[],
+            raw_gh_runs=raw_runs,
+            roadmap_sections=[],
+            me="HOTXIANG",
+            repo_slug="HOTXIANG/mumbo",
+            repo_dir=str(REPO_ROOT),
+            now_ts=now,
+            raw_releases=[],
+            raw_preview=raw_preview,
+        )
+        self.assertEqual(snap["epics_closed_count"], 1)
+        self.assertEqual(snap["epics_open_count"], 0)
+        self.assertEqual(snap["epics"][0]["state"], "CLOSED")
+        self.assertEqual(snap["epics"][0]["percent"], 100)
+        self.assertEqual(snap["overall_issue_percent"], 100)
+
+        admin_mod = next(m for m in snap["modules"] if m["key"] == "admin")
+        self.assertEqual(admin_mod["total"], 3)
+        self.assertEqual(admin_mod["closed"], 3)
+
+        self.assertEqual(snap["velocity_24h"]["total"], 2)
+        self.assertEqual(snap["velocity_24h"]["by_author"], {"HOTXIANG": 1, "kalijerry": 1})
+        self.assertEqual(snap["merged_1h"]["mine"], 1)
+        self.assertEqual(snap["release_status"]["preview"]["asset_count"], 3)
+        self.assertIn("Linux", snap["release_status"]["preview"]["platforms_present"])
+        self.assertIn("macOS", snap["release_status"]["preview"]["platforms_present"])
+        self.assertEqual(len(snap["release_status"]["release_runs"]), 1)
+
+        # CI Gate recognizes admin check
+        ci = github_data.summarize_ci(
+            [{"__typename": "CheckRun", "name": "admin", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": iso_older, "completedAt": iso_recent}]
+        )
+        self.assertEqual([c["name"] for c in ci["module_checks"]], ["admin"])
+
 
 class TestAgentsAndDiagnostics(unittest.TestCase):
     def test_multi_toolchain_stage_classification(self) -> None:
@@ -206,7 +323,36 @@ class TestAgentsAndDiagnostics(unittest.TestCase):
         self.assertEqual(agents.classify_stage("cargo clippy -- -D warnings"), "compile")
         self.assertEqual(agents.classify_stage("node --test clients/web/test/mcp.test.ts"), "test")
         self.assertEqual(agents.classify_stage("scripts/agent-flow.sh pr-submit --issue 85"), "pr_ci_merge")
+        self.assertEqual(agents.classify_stage("python3 -B scripts/qa_real_user_gate.py"), "test")
+        self.assertEqual(agents.classify_stage("make test-mcp-agent"), "test")
+        self.assertEqual(agents.classify_stage("dotnet build clients/windows"), "compile")
+        self.assertEqual(agents.classify_stage("./scripts/package-macos-dmg.sh"), "compile")
         self.assertEqual(agents.classify_stage("waiting for a message"), "waiting")
+
+    def test_stale_monitor_only_swarm_is_recent_not_active(self) -> None:
+        now = 1798127000.0
+        # Monitor-only swarm idle for 3h -> recent
+        st_stale = agents.classify_activity_state(
+            parent_running=False,
+            child_running=False,
+            is_swarm=True,
+            alive_workers=[{"name": "monitor", "phase": "RUNNING"}],
+            alive_subs=[],
+            last_activity_ts=now - 10800,
+            now_ts=now,
+        )
+        self.assertEqual(st_stale, "recent")
+        # Swarm with non-monitor rider within 2h -> swarm_active
+        st_active = agents.classify_activity_state(
+            parent_running=False,
+            child_running=False,
+            is_swarm=True,
+            alive_workers=[{"name": "monitor", "phase": "RUNNING"}, {"name": "rider-376", "phase": "RUNNING"}],
+            alive_subs=[],
+            last_activity_ts=now - 300,
+            now_ts=now,
+        )
+        self.assertEqual(st_active, "swarm_active")
 
     def test_filter_conversations_for_repo(self) -> None:
         convs = [
@@ -267,12 +413,57 @@ class TestAgentsAndDiagnostics(unittest.TestCase):
                 " 1003 12.0  0.8   02:00 /opt/cargo/bin/cargo clippy --all",
                 " 1004 99.0  3.0   00:20 /opt/cargo/bin/rustc --crate-name mumbo_core",
                 " 1005  1.0  0.2   00:10 bash scripts/agent-flow.sh inspect 66",
+                " 1006 25.0  1.0   00:15 dotnet build Mumbo.sln",
+                " 1007 10.0  0.5   00:08 python3 -B scripts/qa_real_user_gate.py",
+                " 1008  8.0  0.4   00:05 bash scripts/package-macos-dmg.sh",
             ]
         )
         parsed = diagnostics.parse_ps_output(ps)
         self.assertEqual(parsed["rustc_count"], 1)
-        self.assertEqual(parsed["by_toolchain"], {"go": 1, "swift": 1, "rust": 1, "governance": 1})
-        self.assertEqual(len(parsed["build_procs"]), 4)
+        self.assertEqual(
+            parsed["by_toolchain"],
+            {"go": 1, "swift": 1, "rust": 1, "governance": 1, "windows": 1, "qa": 1, "release": 1},
+        )
+        self.assertEqual(len(parsed["build_procs"]), 7)
+
+    def test_collect_repo_quality_and_release_rca(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            kit_dir = root / "docs" / "ui-reference" / "audio-prefs"
+            shots_dir = kit_dir / "screenshots"
+            shots_dir.mkdir(parents=True)
+            (kit_dir / "README.md").write_text("# Spec\n", encoding="utf-8")
+            (shots_dir / "prefs-light.png").write_bytes(b"png")
+            (shots_dir / "prefs-dark.png").write_bytes(b"png")
+            (root / "scripts").mkdir(parents=True)
+            (root / "scripts" / "mcp_agent_e2e.py").write_text("", encoding="utf-8")
+
+            rq = diagnostics.collect_repo_quality(str(root))
+            self.assertEqual(rq["ui_reference"]["kit_count"], 1)
+            self.assertEqual(rq["ui_reference"]["total_screenshots"], 2)
+            self.assertEqual(rq["ui_reference"]["kits"][0]["screenshots_light"], 1)
+            self.assertEqual(rq["ui_reference"]["kits"][0]["screenshots_dark"], 1)
+            mcp_suite = next(s for s in rq["qa_suites"] if s["key"] == "mcp_e2e")
+            self.assertTrue(mcp_suite["present"])
+
+        # Release stale + release failed + tuned disk threshold (40 GB should NOT alert)
+        rca, _ = diagnostics.analyze_root_causes(
+            agents=[],
+            open_prs=[],
+            gh_runs=[],
+            sys_queue={"cpu_cores": 8, "load_1m": 1.0, "load_ratio": 0.12, "disk_free_gb": 40.0, "build_procs": []},
+            release_status={
+                "release_runs": [
+                    {"id": 1, "workflow": "Rolling Preview Release", "status": "completed", "conclusion": "failure", "branch": "main", "url": "https://example.com/r1"}
+                ]
+            },
+            repo_quality={"git": {"commits_since_preview": 15}},
+            remaining_claimable=0,
+        )
+        cats = {it["category"] for it in rca["items"]}
+        self.assertNotIn("disk_low", cats)
+        self.assertIn("release_workflow_failed", cats)
+        self.assertIn("preview_release_stale", cats)
 
     def test_stall_orphan_and_rca(self) -> None:
         now = 1798127000.0
@@ -355,7 +546,8 @@ class TestServerAndReport(unittest.TestCase):
             store = dashboard_server.DashboardStore(repo_dir=tmpdir, start_with_defaults=False)
             snap = store.get_snapshot()
             md = report.build_markdown_report(snap)
-            self.assertIn("开发进度与 Agent 简报", md)
+            self.assertIn("开发进度与发版简报", md)
+            self.assertIn("Rolling Preview 发版态势", md)
             self.assertIn("可直接认领任务", md)
 
             httpd = dashboard_server.ReuseThreadingHTTPServer(
@@ -375,14 +567,17 @@ class TestServerAndReport(unittest.TestCase):
                     self.assertIn("milestones", data)
                     self.assertIn("modules", data)
                     self.assertIn("local_stack", data)
+                    self.assertIn("release_status", data)
+                    self.assertIn("repo_quality", data)
+                    self.assertIn("velocity_24h", data)
 
                 with urlopen(f"http://127.0.0.1:{port}/api/report.md", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)
-                    self.assertIn("开发进度与 Agent 简报", resp.read().decode("utf-8"))
+                    self.assertIn("开发进度与发版简报", resp.read().decode("utf-8"))
 
                 with urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
                     self.assertEqual(resp.status, 200)
-                    self.assertIn("Mumbo · 开发进度与 Agent 看板", resp.read().decode("utf-8"))
+                    self.assertIn("Mumbo · 开发进度与发版看板", resp.read().decode("utf-8"))
 
                 with self.assertRaises(HTTPError) as ctx:
                     urlopen(f"http://127.0.0.1:{port}/static/../server.py", timeout=3)

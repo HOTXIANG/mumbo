@@ -18,6 +18,8 @@
     pr_conflict_dirty: "PR 代码冲突",
     pr_ready_no_automerge: "全绿未自动合入",
     ci_queue: "CI 排队/长耗时",
+    release_workflow_failed: "发版流水线失败",
+    preview_release_stale: "Preview 产物落后",
     stalled_self_issue: "认领单疑似卡死",
     orphan_worktree: "待清理 Worktree",
     needs_spec_backlog: "待补规范积压",
@@ -44,6 +46,7 @@
     agentStageFilter: "",
     showKilledChildren: false,
     agentSearch: "",
+    epicFilter: "all",
     mergedFilter: "all",
     remBucket: "all",
     remPrio: "",
@@ -128,6 +131,13 @@
     if (!iso) return "—";
     const d = new Date(iso);
     return Number.isNaN(d.getTime()) ? "—" : d.toLocaleTimeString("zh-CN", { hour12: false });
+  }
+
+  function localHourLabel(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    return `${String(d.getHours()).padStart(2, "0")}h`;
   }
 
   function stagePillHtml(stageObj, opts = {}) {
@@ -248,7 +258,7 @@
   function parentStatusMeta(a) {
     const st = a.activity_state || (a.is_running ? "running" : a.recent_24h ? "recent" : "idle");
     if (st === "running") return ["dot-pulse", "chip-green", "运行中"];
-    if (st === "swarm_active") return ["dot-amber", "chip-amber", a.is_swarm ? "Swarm 待命" : "子Agent 活跃"];
+    if (st === "swarm_active") return ["dot-amber", "chip-amber", a.is_swarm ? "Swarm 活跃" : "子Agent 活跃"];
     if (st === "recent") return ["dot-blue", "chip-muted", "近 24h"];
     return ["dot-idle", "chip-muted", "空闲"];
   }
@@ -298,6 +308,7 @@
     renderBanners(d);
     renderKpis(d);
     renderBottleneckRadar(d);
+    renderDeliveryStrip(d);
     renderLocalStack(d);
     renderOverview(d);
     renderRcaTab(d);
@@ -309,11 +320,20 @@
 
   function renderHeader(d) {
     const m = d.meta || {};
+    const git = ((d.repo_quality || {}).git) || {};
     $("#repoBadge").textContent = `${m.repo || "HOTXIANG/mumbo"} · ${m.me || "HOTXIANG"}`;
     const scopeText = m.scope_mode === "all_projects"
       ? "全部工作区"
       : `仅 Mumbo${m.filtered_out_count ? ` (已滤 ${m.filtered_out_count})` : ""}`;
     $("#scopeBadge").textContent = scopeText;
+    const hb = $("#headBadge");
+    if (git.head_sha) {
+      hb.classList.remove("hidden");
+      hb.textContent = `main@${git.head_sha}`;
+      hb.title = git.head_subject || "";
+    } else {
+      hb.classList.add("hidden");
+    }
     $("#lsDot").className = `dot ${m.ls_api_online ? "dot-on" : "dot-off"}`;
     $("#lsText").textContent = m.ls_api_online ? "LS API 在线" : "LS API 离线（本地回退）";
     $("#ghUpdated").textContent = `GitHub: ${fmtClock(m.github_collected_at)} (${relTime(m.github_collected_at)})`;
@@ -344,32 +364,50 @@
 
   function renderKpis(d) {
     const k = d.kpis || {};
+    const m = d.meta || {};
+    const rel = d.release_status || {};
+    const pv = rel.preview || {};
+    const relRuns = rel.release_runs || [];
+    const runInFlight = relRuns.some((r) => r.status === "in_progress" || r.status === "queued");
+
     const runN = k.running_agents ?? 0;
     const waitN = Math.max(0, (k.active_agents ?? 0) - runN);
     $("#kpiRunning").textContent = `${runN} / ${k.active_agents ?? runN}`;
-    $("#kpiRunningSub").textContent = `执行 ${runN} · 待命 ${waitN} · Worker ${k.running_workers ?? 0}/${k.bg_running_workers ?? 0} · 子Agent ${k.subagents_alive ?? 0}`;
+    $("#kpiRunningSub").textContent = `Swarm ${k.active_swarms ?? 0} · 有效 Worker ${k.active_workers ?? 0} (运行 ${k.running_workers ?? 0}) · 待命 ${waitN}`;
 
-    $("#kpiMine").textContent = `${k.my_issues ?? 0} 单 / ${k.my_prs ?? 0} PR`;
-    $("#kpiMineSub").textContent = `CI ✅${k.my_ci_ok ?? 0} ❌${k.my_ci_fail ?? 0} ⏳${k.my_ci_pending ?? 0} · AM ${k.my_auto_merge ?? 0}`;
+    $("#kpiOverall").textContent = `${m.closed_issues_count ?? 0}/${m.all_issues_count ?? 0} (${k.overall_issue_percent ?? 0}%)`;
+    $("#kpiOverallSub").textContent = `里程碑 ${k.milestone_avg_percent ?? 0}% · 可认领 ${k.remaining_claimable ?? 0} · 进行 ${m.open_issues_count ?? 0}`;
 
-    $("#kpiMilestone").textContent = `${k.milestone_avg_percent ?? 0}%`;
-    $("#kpiMilestoneSub").textContent = `Epics ${k.epics_count ?? 0} 个 · 均进度 ${k.epic_avg_percent ?? 0}%`;
-
-    $("#kpiRemaining").textContent = `${k.remaining_claimable ?? 0}`;
-    $("#kpiRemainingSub").textContent = `等依赖 ${k.remaining_waiting_dep ?? 0} / 待补 ${k.remaining_needs_spec ?? 0} / 阻塞 ${k.remaining_blocked ?? 0}`;
-
-    $("#kpiOthers").textContent = `${k.others_issues ?? 0} / ${k.others_prs ?? 0}`;
-    $("#kpiOthersSub").textContent = `他人认领 Issue / Open PR`;
+    if ((k.my_prs ?? 0) > 0) {
+      $("#kpiMine").textContent = `${k.my_issues ?? 0} 单 / ${k.my_prs ?? 0} PR`;
+      $("#kpiMineSub").textContent = `CI ✅${k.my_ci_ok ?? 0} ❌${k.my_ci_fail ?? 0} ⏳${k.my_ci_pending ?? 0} · AM ${k.my_auto_merge ?? 0}`;
+    } else {
+      $("#kpiMine").textContent = `0 Open · 畅通`;
+      $("#kpiMineSub").textContent = `认领中 ${k.my_issues ?? 0} 单 · 24h 已合 ${k.merged_24h_mine ?? 0} PR`;
+    }
 
     $("#kpiMerged").textContent = `${k.merged_24h_total ?? 0}`;
-    $("#kpiMergedSub").textContent = `我方 ${k.merged_24h_mine ?? 0} / 他人 ${k.merged_24h_others ?? 0}`;
+    $("#kpiMergedSub").textContent = `我方 ${k.merged_24h_mine ?? 0} / 他人 ${k.merged_24h_others ?? 0} · 近1h ${k.merged_1h_total ?? 0}`;
+
+    if (pv.exists) {
+      const behind = k.commits_since_preview;
+      const stTxt = runInFlight ? "构建中" : (behind === 0 ? "同步" : (behind != null ? `差 ${behind} 提交` : "已发布"));
+      $("#kpiPreview").textContent = `${pv.asset_count ?? 0} 产物`;
+      $("#kpiPreviewSub").textContent = `${pv.tag || "preview"} · ${stTxt}`;
+    } else {
+      $("#kpiPreview").textContent = "未发布";
+      $("#kpiPreviewSub").textContent = runInFlight ? "发版流水线运行中…" : "暂无 preview Release";
+    }
+
+    $("#kpiQuality").textContent = `UI ${k.ui_ref_kits_count ?? 0} 套`;
+    $("#kpiQualitySub").textContent = `截图 ${k.ui_ref_screenshots_count ?? 0} · 孤儿WT ${k.orphan_worktrees ?? 0} · 告警 ${k.rca_critical_high ?? 0}`;
 
     const rcaN = k.rca_critical_high ?? 0;
     const rcaBadge = $("#tabCountRca");
     rcaBadge.textContent = rcaN;
     rcaBadge.classList.toggle("alert", rcaN > 0);
     $("#tabCountAgents").textContent = k.active_agents ?? runN;
-    $("#tabCountProjects").textContent = (d.milestones || []).length;
+    $("#tabCountProjects").textContent = (d.modules || []).length;
     $("#tabCountRemaining").textContent = k.remaining_total ?? 0;
     $("#tabCountOthers").textContent = (k.others_issues ?? 0) + (k.others_prs ?? 0);
   }
@@ -436,11 +474,46 @@
       : `<div class="muted">当前无活跃 Mumbo 卡点。</div>`;
   }
 
+  function renderDeliveryStrip(d) {
+    const rel = d.release_status || {};
+    const pv = rel.preview || {};
+    const relRuns = rel.release_runs || [];
+    const rq = d.repo_quality || {};
+    const git = rq.git || {};
+    const uiRef = rq.ui_reference || {};
+    const pills = [];
+
+    if (pv.exists) {
+      const behind = git.commits_since_preview;
+      const cls = behind != null && behind >= 10 ? "chip-amber" : "chip-green";
+      pills.push(`<a class="svc-pill up" href="${esc(pv.url)}" target="_blank" rel="noreferrer"><span class="dot dot-on"></span><span><strong>${esc(pv.tag)}</strong></span><span class="port">${pv.asset_count} 资产 · ${esc(relTime(pv.latest_asset_at || pv.published_at))}</span></a>`);
+      if (behind != null) {
+        pills.push(`<span class="chip ${cls} chip-mono">${behind === 0 ? "与 main 同步" : `落后 main ${behind} 提交`}</span>`);
+      }
+      (pv.platforms_present || []).forEach((p) => pills.push(`<span class="chip chip-cyan">${esc(p)}</span>`));
+    } else {
+      pills.push(`<span class="svc-pill"><span class="dot dot-idle"></span><span>preview Release 暂无</span></span>`);
+    }
+
+    if (relRuns.length) {
+      const r0 = relRuns[0];
+      const isRun = r0.status === "in_progress" || r0.status === "queued";
+      const cls = isRun ? "chip-amber" : (r0.conclusion === "failure" ? "chip-red" : "chip-green");
+      const lbl = isRun ? `构建中 (${r0.status})` : (r0.conclusion || r0.status);
+      pills.push(`<a class="chip ${cls}" href="${esc(r0.url)}" target="_blank" rel="noreferrer">${esc(r0.workflow)}: ${esc(lbl)}</a>`);
+    }
+
+    pills.push(`<span class="chip chip-indigo">UI 参考 ${uiRef.kit_count ?? 0} 套 / ${uiRef.total_screenshots ?? 0} 图</span>`);
+    pills.push(`<span class="chip chip-muted chip-mono">24h ${git.commits_24h ?? 0} commit · 7d ${git.commits_7d ?? 0}</span>`);
+    $("#ovReleaseStrip").innerHTML = pills.join("");
+  }
+
   function renderLocalStack(d) {
     const ls = d.local_stack || {};
     const svcs = ls.services || [];
     const fk = ls.livekit_fork || {};
-    $("#ovStackMeta").textContent = `${ls.up_count ?? 0}/${ls.total_count ?? svcs.length} 服务在线 · 探测于 ${fmtClock(ls.collected_at)}`;
+    const upN = ls.up_count ?? 0;
+    $("#ovStackMeta").textContent = `${upN}/${ls.total_count ?? svcs.length} 服务在线 · 探测于 ${fmtClock(ls.collected_at)}`;
 
     const fkBadge = fk.exists
       ? `<span class="svc-pill ${fk.clean ? "up" : ""}" title="相邻 LiveKit Fork 仓库状态">
@@ -450,14 +523,21 @@
         </span>`
       : `<span class="svc-pill"><span class="dot dot-idle"></span><span>livekit fork</span><span class="port">未检测到</span></span>`;
 
-    $("#ovLocalStack").innerHTML = svcs.map((s) => `
-      <span class="svc-pill ${s.up ? "up" : ""}" title="${esc(s.desc)} (${esc(s.detail)})">
-        <span class="dot ${s.up ? "dot-on" : "dot-idle"}"></span>
-        <span>${esc(s.name)}</span>
-        <span class="port">:${s.port}</span>
-      </span>`).join("") + fkBadge;
+    // Compact summary when all loopback services are offline
+    if (upN === 0) {
+      $("#ovLocalStack").innerHTML = fkBadge +
+        `<span class="chip chip-muted">本机 loopback 服务当前全部离线（:8080 / :7880 / :6379 / :8090 / MCP :8081–8083）</span>` +
+        `<button type="button" class="link-btn" data-jump-tab="rca">查看明细 →</button>`;
+    } else {
+      $("#ovLocalStack").innerHTML = svcs.map((s) => `
+        <span class="svc-pill ${s.up ? "up" : ""}" title="${esc(s.desc)} (${esc(s.detail)})">
+          <span class="dot ${s.up ? "dot-on" : "dot-idle"}"></span>
+          <span>${esc(s.name)}</span>
+          <span class="port">:${s.port}</span>
+        </span>`).join("") + fkBadge;
+    }
 
-    $("#stackDetailMeta").textContent = `${ls.up_count ?? 0}/${ls.total_count ?? svcs.length} 在线`;
+    $("#stackDetailMeta").textContent = `${upN}/${ls.total_count ?? svcs.length} 在线`;
     $("#stackDetailTable").innerHTML = `<table><thead><tr><th>服务</th><th>端口</th><th>状态</th><th>用途</th><th>探测结果</th></tr></thead><tbody>` +
       svcs.map((s) => `<tr>
         <td><strong>${esc(s.name)}</strong></td>
@@ -478,9 +558,11 @@
   function compactAgentTreeCard(a) {
     const [dotCls, chipCls, label] = parentStatusMeta(a);
     const selfChip = a.is_self ? `<span class="chip chip-purple">当前看板</span>` : "";
+    const led = a.station_ledger;
+    const ledChip = led ? `<span class="chip chip-indigo chip-mono">在跑 ${led.active_count}/${led.max_riders} · 完单 ${led.merged_count}</span>` : "";
     const bn = a.bottleneck || {};
     const goalText = (a.goal && a.goal.title) || a.last_action || a.focus || a.summary || "";
-    const aliveWorkers = (a.swarm ? a.swarm.workers : a.workers || []).filter((w) => !w.killed);
+    const aliveWorkers = (a.swarm ? a.swarm.workers : a.workers || []).filter((w) => !w.killed && w.name !== "monitor");
     const aliveSubs = (a.subagents || []).filter((s) => !s.killed);
     const children = [
       ...aliveWorkers.map((w) => ({ id: w.conversation_id, kind: "W", name: w.name, status: w.status, stage: w.stage, text: (w.stage && w.stage.detail) || w.last_action || w.task || "" })),
@@ -493,7 +575,7 @@
       <div class="card card-compact ${a.is_running ? "card-running" : a.is_active ? "card-active" : ""} card-clickable" data-agent-id="${esc(a.id)}">
         <div class="card-title-row">
           <div class="card-title"><span class="dot ${dotCls}"></span><span>${esc(a.title)}</span></div>
-          <div class="row gap-sm wrap">${selfChip}${bn.stage ? stagePillHtml(bn, { compact: true }) : `<span class="chip ${chipCls}">${esc(label)}</span>`}</div>
+          <div class="row gap-sm wrap">${selfChip}${ledChip}${bn.stage ? stagePillHtml(bn, { compact: true }) : `<span class="chip ${chipCls}">${esc(label)}</span>`}</div>
         </div>
         ${goalText ? `<div class="card-goal">${esc(goalText)}</div>` : ""}
         ${shown.length ? `<div class="compact-tree">
@@ -521,7 +603,7 @@
       : `<div class="muted">当前无活跃 Mumbo Agent 或 Swarm。</div>`;
 
     const ms = (d.milestones || []).slice(0, 6);
-    const eps = (d.epics || []).filter((e) => e.total > 0).slice(0, 4);
+    const eps = (d.epics || []).slice(0, 4);
     $("#ovMilestones").innerHTML = ms.map((m) => `
       <div class="card card-compact">
         <div class="card-title-row">
@@ -540,23 +622,37 @@
         </div>
         <div class="progress-track"><div class="prog-done" style="width:${m.percent}%"></div></div>
         <div class="mod-stats">
-          <span>单 ${m.closed}/${m.total}</span>
-          ${m.in_progress ? `<span style="color:var(--amber)">在跑 ${m.in_progress}</span>` : ""}
+          <span>${m.closed}/${m.total}</span>
+          ${m.in_progress ? `<span style="color:var(--amber)">跑 ${m.in_progress}</span>` : ""}
           ${m.open_prs ? `<span style="color:var(--cyan)">PR ${m.open_prs}</span>` : ""}
         </div>
       </div>`).join("");
 
-    const myPrs = ((d.mine || {}).open_prs || []).slice(0, 8);
-    $("#ovMyPrs").innerHTML = myPrs.length
-      ? myPrs.map((pr) => `
-          <div class="card card-compact">
-            <div class="card-title-row">
-              <div style="font-weight:550"><a href="${esc(pr.url)}" target="_blank" rel="noreferrer">#${pr.number}</a> ${esc(pr.title)}</div>
-              ${ciBadge(pr.ci)}
-            </div>
-            <div class="chip-row">${autoMergeBadge(pr)}${mergeStateBadge(pr.merge_state)}<span class="chip chip-muted chip-mono">${esc(pr.head_branch)}</span></div>
-          </div>`).join("")
-      : `<div class="muted">我方当前无 Open PR。</div>`;
+    const myPrs = (d.mine && d.mine.open_prs) || [];
+    if (myPrs.length > 0) {
+      $("#ovPrTitle").textContent = `我方 Open PR 流水线（${myPrs.length}）`;
+      $("#ovMyPrs").innerHTML = myPrs.slice(0, 8).map((pr) => `
+        <div class="card card-compact">
+          <div class="card-title-row">
+            <div style="font-weight:550"><a href="${esc(pr.url)}" target="_blank" rel="noreferrer">#${pr.number}</a> ${esc(pr.title)}</div>
+            ${ciBadge(pr.ci)}
+          </div>
+          <div class="chip-row">${autoMergeBadge(pr)}${mergeStateBadge(pr.merge_state)}<span class="chip chip-muted chip-mono">${esc(pr.head_branch)}</span></div>
+        </div>`).join("");
+    } else {
+      const recentMerged = (d.merged_prs || []).slice(0, 8);
+      $("#ovPrTitle").innerHTML = `交付动态 <span class="chip chip-green" style="margin-left:6px">无积压 Open PR · 最新合入</span>`;
+      $("#ovMyPrs").innerHTML = recentMerged.length
+        ? recentMerged.map((p) => `
+            <div class="card card-compact">
+              <div class="card-title-row">
+                <div style="font-weight:550"><a href="${esc(p.url)}" target="_blank" rel="noreferrer">#${p.number}</a> ${esc(p.title)}</div>
+                <span class="chip ${p.is_mine ? "chip-cyan" : "chip-indigo"}">${esc(p.author)}</span>
+              </div>
+              <div class="muted mono">${esc(relTime(p.merged_at))} · ${esc(p.head_branch)}</div>
+            </div>`).join("")
+        : `<div class="muted">暂无合入记录。</div>`;
+    }
   }
 
   function renderRcaTab(d) {
@@ -582,7 +678,7 @@
     $("#hcGhSub").textContent = `近期采集 ${ghs.total ?? 0} 个 Workflow Run`;
 
     const freeGb = Number(sq.disk_free_gb || 0);
-    $("#hcDisk").closest(".health-card").className = `health-card ${freeGb > 0 && freeGb < 20 ? "crit" : freeGb > 0 && freeGb < 50 ? "warn" : ""}`;
+    $("#hcDisk").closest(".health-card").className = `health-card ${freeGb > 0 && freeGb < 15 ? "crit" : freeGb > 0 && freeGb < 30 ? "warn" : ""}`;
     $("#hcDisk").textContent = `${freeGb.toFixed(1)} GB`;
     $("#hcDiskSub").textContent = `已用 ${sq.disk_used_pct ?? 0}% / 总计 ${sq.disk_total_gb ?? 0} GB`;
 
@@ -591,7 +687,7 @@
     $("#rcaSummaryMeta").textContent = `共 ${list.length} 条（严重 ${sevC.critical || 0} / 高优 ${sevC.high || 0} / 关注 ${sevC.medium || 0}）`;
 
     if (state.rcaFilter === "crit_high") list = list.filter((it) => it.severity === "critical" || it.severity === "high");
-    else if (state.rcaFilter === "ci_gov") list = list.filter((it) => ["pr_governance_failed", "ci_failed", "pr_conflict_dirty", "pr_ready_no_automerge", "ci_queue"].includes(it.category));
+    else if (state.rcaFilter === "ci_gov") list = list.filter((it) => ["pr_governance_failed", "ci_failed", "pr_conflict_dirty", "pr_ready_no_automerge", "ci_queue", "release_workflow_failed", "preview_release_stale"].includes(it.category));
     else if (state.rcaFilter === "stall_clean") list = list.filter((it) => ["stalled_self_issue", "orphan_worktree", "needs_spec_backlog"].includes(it.category));
     else if (state.rcaFilter === "build") list = list.filter((it) => ["cpu_build_storm", "cargo_file_lock", "build_test_error", "hung_test", "disk_low"].includes(it.category));
     else if (state.rcaFilter === "swarm_ai") list = list.filter((it) => ["swarm_stall", "ai_thinking_slow"].includes(it.category));
@@ -635,7 +731,7 @@
           <td class="mono">${esc(p.worktree_hint || "—")}</td>
           <td class="mono muted" style="word-break:break-all">${esc(p.cmd)}</td>
         </tr>`).join("") + `</tbody></table>`
-      : `<div class="muted">当前无活跃构建 / 测试 / 治理进程。</div>`;
+      : `<div class="muted">当前无活跃构建 / 测试 / QA / 发版进程。</div>`;
 
     const runs = ghs.runs || [];
     $("#queueGhTable").innerHTML = runs.length
@@ -695,6 +791,8 @@
           const bn = a.bottleneck || {};
           const rc = a.root_cause;
           const sw = a.swarm;
+          const led = a.station_ledger;
+          const ledChip = led ? `<span class="chip chip-indigo chip-mono">众包台账: ${led.active_count}/${led.max_riders} · 已合 ${led.merged_count}${led.paused ? " (暂停)" : ""}</span>` : "";
           const subs = a.subagents || [];
           const aliveW = sw ? (sw.workers || []).filter((w) => !w.killed) : [];
           const killedW = sw ? (sw.workers || []).filter((w) => w.killed) : [];
@@ -715,6 +813,7 @@
                     <span>${esc(a.title)}</span>
                     ${a.is_self ? `<span class="chip chip-purple">当前看板</span>` : ""}
                     <span class="chip ${chipCls}">${esc(label)}</span>
+                    ${ledChip}
                     ${bn.stage ? stagePillHtml(bn) : ""}
                     <span class="chip chip-muted chip-mono">${esc(a.short_id)}</span>
                   </div>
@@ -722,7 +821,7 @@
                   ${bn.total_active_sec ? breakdownBarHtml(bn.stats, bn.total_active_sec) : ""}
                   <div class="chip-row">
                     <span class="chip chip-muted">更新 ${esc(relTime(a.last_activity_iso))}</span>
-                    ${(a.issue_details || []).slice(0, 8).map((it) => `<a class="chip chip-cyan chip-mono" href="${esc(it.url)}" target="_blank" rel="noreferrer">#${it.number}</a>`).join("")}
+                    ${(a.issue_details || []).slice(0, 8).map((it) => `<a class="chip ${it.state === "OPEN" ? "chip-amber" : "chip-cyan"} chip-mono" href="${esc(it.url)}" target="_blank" rel="noreferrer">#${it.number}</a>`).join("")}
                     ${(a.worktrees || []).slice(0, 4).map((w) => `<span class="chip chip-muted chip-mono">wt:${esc(w.branch)}${w.dirty_count ? ` (+${w.dirty_count})` : ""}</span>`).join("")}
                   </div>
                 </div>
@@ -771,12 +870,13 @@
   function epicCardHtml(e, expanded = false) {
     const t = Math.max(e.total, 1);
     const agBadges = (e.local_agents || []).map((ag) => `<span class="chip ${ag.is_running ? "chip-green" : "chip-muted"}">${ag.is_running ? "● " : ""}${esc(ag.short_id)}</span>`).join("");
+    const stChip = e.state === "CLOSED" ? `<span class="chip chip-green">已完成</span>` : `<span class="chip chip-amber">进行中</span>`;
     return `
       <details class="epic-card" ${expanded ? "open" : ""}>
         <summary class="epic-summary">
           <div class="epic-head">
-            <div class="epic-title"><a href="${esc(e.url)}" target="_blank" rel="noreferrer" onclick="event.stopPropagation()">#${e.number}</a> ${esc(e.title)}</div>
-            <div class="row gap-sm wrap">${agBadges}<span class="epic-pct">${e.total ? `${e.done}/${e.total} (${e.percent}%)` : "无清单"}</span></div>
+            <div class="epic-title">${stChip} <a href="${esc(e.url)}" target="_blank" rel="noreferrer" onclick="event.stopPropagation()">#${e.number}</a> ${esc(e.title)}</div>
+            <div class="row gap-sm wrap">${agBadges}<span class="epic-pct">${e.total ? `${e.done}/${e.total} (${e.percent}%)` : `${e.percent}%`}</span></div>
           </div>
           ${e.total ? `<div class="progress-track">
             <div class="prog-done" style="width:${((e.done / t) * 100).toFixed(1)}%"></div>
@@ -792,25 +892,60 @@
   }
 
   function renderProjects(d) {
-    const ms = d.milestones || [];
-    $("#milestonesList").innerHTML = ms.length
-      ? ms.map((m, idx) => `
-          <details class="epic-card" ${idx === 1 ? "open" : ""}>
-            <summary class="epic-summary">
-              <div class="epic-head">
-                <div class="epic-title">${m.url ? `<a href="${esc(m.url)}" target="_blank" rel="noreferrer" onclick="event.stopPropagation()">${esc(m.title)}</a>` : esc(m.title)} <span class="chip chip-muted">${esc(m.state)}</span></div>
-                <span class="epic-pct">${m.total_issues ? `${m.closed_issues}/${m.total_issues} (${m.percent}%)` : `ROADMAP ${m.percent}%`}</span>
-              </div>
-              <div class="progress-track"><div class="prog-done" style="width:${m.percent}%"></div></div>
-              ${m.acceptance ? `<div class="muted mt-sm"><strong>验收：</strong>${esc(m.acceptance)}</div>` : ""}
-            </summary>
-            <div class="epic-items">
-              ${(m.issues || []).map((i) => `<div class="epic-item">${statusBadge(i.state === "CLOSED" ? "done" : (i.backlog_bucket || "open"))}<a class="mono" href="${esc(i.url)}" target="_blank" rel="noreferrer">#${i.number}</a><span>${esc(i.title)}</span>${i.priority ? `<span class="chip chip-muted">${esc(i.priority)}</span>` : ""}</div>`).join("")}
-              ${!m.issues.length && (m.roadmap_items || []).length ? m.roadmap_items.map((r) => `<div class="epic-item">${statusBadge(r.checked ? "done" : "todo")}<span>${esc(r.text)}</span></div>`).join("") : ""}
-            </div>
-          </details>`).join("")
-      : `<div class="muted">暂无里程碑数据。</div>`;
+    // 1. Rolling Preview & Release panel
+    const rel = d.release_status || {};
+    const pv = rel.preview || {};
+    const rq = d.repo_quality || {};
+    const git = rq.git || {};
+    if (pv.exists) {
+      const behind = git.commits_since_preview;
+      $("#releasePanelMeta").textContent = `${pv.tag} · ${pv.asset_count} 个资产 · ${behind != null ? `落后 main ${behind} 提交` : ""} · 更新于 ${relTime(pv.latest_asset_at || pv.published_at)}`;
+      $("#releaseAssetsTable").innerHTML = (pv.assets || []).length
+        ? `<table><thead><tr><th>资产</th><th>平台</th><th>大小</th><th>更新时间</th></tr></thead><tbody>` +
+          pv.assets.map((a) => `<tr>
+            <td class="mono"><a href="${esc(a.url)}" target="_blank" rel="noreferrer">${esc(a.name)}</a></td>
+            <td><span class="chip chip-cyan">${esc(a.platform)}</span></td>
+            <td class="mono">${a.size_mb} MB</td>
+            <td class="muted">${relTime(a.updated_at)}</td>
+          </tr>`).join("") + `</tbody></table>`
+        : `<div class="muted">暂无资产。</div>`;
+    } else {
+      $("#releasePanelMeta").textContent = "未检测到 preview Release";
+      $("#releaseAssetsTable").innerHTML = `<div class="muted">暂无 Rolling Preview 产物。</div>`;
+    }
 
+    const rRuns = rel.release_runs || [];
+    $("#releaseRunsTable").innerHTML = rRuns.length
+      ? `<table><thead><tr><th>状态</th><th>Workflow</th><th>触发</th><th>更新</th></tr></thead><tbody>` +
+        rRuns.map((r) => {
+          const isRun = r.status === "in_progress" || r.status === "queued";
+          const cls = isRun ? "chip-amber" : (r.conclusion === "failure" ? "chip-red" : "chip-green");
+          const lbl = isRun ? r.status : (r.conclusion || r.status);
+          return `<tr>
+            <td><span class="chip ${cls}">${esc(lbl)}</span></td>
+            <td><a href="${esc(r.url)}" target="_blank" rel="noreferrer">${esc(r.workflow)}</a></td>
+            <td class="muted mono">${esc(r.event || "-")}</td>
+            <td class="muted">${relTime(r.updated_at || r.created_at)}</td>
+          </tr>`;
+        }).join("") + `</tbody></table>`
+      : `<div class="muted">暂无近期发版 Run。</div>`;
+
+    // 2. 24h velocity charts
+    const vel = d.velocity_24h || {};
+    $("#velocityMeta").textContent = `24h 合入 ${vel.total ?? 0} PR · 24h 提交 ${git.commits_24h ?? 0} · 7d 提交 ${git.commits_7d ?? 0}`;
+    renderBarChart($("#velByAuthor"), vel.by_author, "var(--cyan)", 8);
+    renderBarChart($("#velByScope"), vel.by_scope, "var(--indigo)", 10);
+    const hrs = vel.by_hour || [];
+    const maxH = Math.max(...hrs.map((b) => b.count), 1);
+    $("#velByHour").innerHTML = hrs.length
+      ? hrs.map((b) => {
+          const pct = Math.max(4, Math.round((b.count / maxH) * 100));
+          const lbl = localHourLabel(b.iso) || b.label.slice(0, 2) + "h";
+          return `<div class="spark-col" title="${esc(lbl)}: ${b.count} PR"><span class="spark-val">${b.count || ""}</span><div class="spark-bar" style="height:${b.count ? pct : 3}%;opacity:${b.count ? 1 : 0.25}"></div><span class="spark-lbl">${esc(lbl)}</span></div>`;
+        }).join("")
+      : `<div class="muted">暂无小时分布</div>`;
+
+    // 3. 10-Module Matrix
     const mods = d.modules || [];
     $("#modulesMatrix").innerHTML = mods.map((m) => `
       <div class="mod-card" data-jump-area="${esc(m.label)}">
@@ -830,11 +965,58 @@
         </div>
       </div>`).join("");
 
-    const eps = d.epics || [];
+    // 4. Milestones
+    const ms = d.milestones || [];
+    $("#milestonesList").innerHTML = ms.length
+      ? ms.map((m) => `
+          <details class="epic-card">
+            <summary class="epic-summary">
+              <div class="epic-head">
+                <div class="epic-title">${m.url ? `<a href="${esc(m.url)}" target="_blank" rel="noreferrer" onclick="event.stopPropagation()">${esc(m.title)}</a>` : esc(m.title)} <span class="chip chip-muted">${esc(m.state)}</span></div>
+                <span class="epic-pct">${m.total_issues ? `${m.closed_issues}/${m.total_issues} (${m.percent}%)` : `ROADMAP ${m.percent}%`}</span>
+              </div>
+              <div class="progress-track"><div class="prog-done" style="width:${m.percent}%"></div></div>
+              ${m.acceptance ? `<div class="muted mt-sm"><strong>验收：</strong>${esc(m.acceptance)}</div>` : ""}
+            </summary>
+            <div class="epic-items">
+              ${(m.issues || []).map((i) => `<div class="epic-item">${statusBadge(i.state === "CLOSED" ? "done" : (i.backlog_bucket || "open"))}<a class="mono" href="${esc(i.url)}" target="_blank" rel="noreferrer">#${i.number}</a><span>${esc(i.title)}</span>${i.priority ? `<span class="chip chip-muted">${esc(i.priority)}</span>` : ""}</div>`).join("")}
+              ${!m.issues.length && (m.roadmap_items || []).length ? m.roadmap_items.map((r) => `<div class="epic-item">${statusBadge(r.checked ? "done" : "todo")}<span>${esc(r.text)}</span></div>`).join("") : ""}
+            </div>
+          </details>`).join("")
+      : `<div class="muted">暂无里程碑数据。</div>`;
+
+    // 5. Tracking Epics (open + closed)
+    let eps = d.epics || [];
+    if (state.epicFilter !== "all") eps = eps.filter((e) => e.state === state.epicFilter);
     $("#epicsList").innerHTML = eps.length
       ? eps.map((e, idx) => epicCardHtml(e, idx === 0)).join("")
-      : `<div class="muted">暂无 Tracking Epic。</div>`;
+      : `<div class="muted">当前筛选下暂无 Tracking Epic。</div>`;
 
+    // 6. UI Reference Kits & QA Suites
+    const uiRef = rq.ui_reference || {};
+    const kits = uiRef.kits || [];
+    $("#uiRefMeta").textContent = `${uiRef.kit_count ?? 0} 套 · ${uiRef.total_screenshots ?? 0} 张截图`;
+    $("#uiRefTable").innerHTML = kits.length
+      ? `<table><thead><tr><th>Kit</th><th>规范</th><th>截图 (Light/Dark)</th><th>更新</th></tr></thead><tbody>` +
+        kits.map((k) => `<tr>
+          <td class="mono"><strong>${esc(k.slug)}</strong>${k.has_readme ? "" : ` <span class="chip chip-amber">无 README</span>`}</td>
+          <td class="mono">${k.spec_docs} md</td>
+          <td class="mono">${k.screenshots_total} <span class="muted">(${k.screenshots_light}L/${k.screenshots_dark}D)</span></td>
+          <td class="muted">${relTime(k.updated_at)}</td>
+        </tr>`).join("") + `</tbody></table>`
+      : `<div class="muted">未检测到 docs/ui-reference/ 归档。</div>`;
+
+    const suites = rq.qa_suites || [];
+    $("#qaSuitesList").innerHTML = suites.map((s) => `
+      <div class="qa-card">
+        <div>
+          <div style="font-weight:600;font-size:12.5px">${s.present ? "🟢" : "⚪"} ${esc(s.name)}</div>
+          <div class="muted">${esc(s.desc)} · <code>${esc(s.file)}</code></div>
+        </div>
+        <button type="button" class="act-btn act-btn-xs primary" data-copy-cmd="${esc(s.cmd)}">📋 复制</button>
+      </div>`).join("");
+
+    // 7. My Open PRs & Issues
     const myPrs = (d.mine && d.mine.open_prs) || [];
     const ciSum = (d.mine && d.mine.ci_summary) || {};
     $("#myPrsSummary").textContent = `共 ${myPrs.length} 个（✅ ${ciSum.success || 0} / ❌ ${ciSum.failure || 0} / ⏳ ${ciSum.pending || 0} · AM ${ciSum.auto_merge || 0}）`;
@@ -863,12 +1045,14 @@
         }).join("") + `</tbody></table>`
       : `<div class="muted">暂无已认领 Issue。</div>`;
 
+    // 8. Recent merged PRs
     let merged = d.merged_prs || [];
-    if (state.mergedFilter === "mine") merged = merged.filter((p) => p.is_mine);
+    if (state.mergedFilter === "24h") merged = merged.filter((p) => p.merged_24h);
+    else if (state.mergedFilter === "mine") merged = merged.filter((p) => p.is_mine);
     else if (state.mergedFilter === "others") merged = merged.filter((p) => !p.is_mine);
     $("#mergedList").innerHTML = merged.length
       ? `<table><thead><tr><th>PR</th><th>作者</th><th>合入时间</th></tr></thead><tbody>` +
-        merged.map((p) => `<tr>
+        merged.slice(0, 60).map((p) => `<tr>
           <td><a class="mono" href="${esc(p.url)}" target="_blank" rel="noreferrer">#${p.number}</a> ${esc(p.title)}</td>
           <td><span class="chip ${p.is_mine ? "chip-cyan" : "chip-indigo"}">${esc(p.author)}</span></td>
           <td class="muted">${relTime(p.merged_at)}</td>
@@ -947,7 +1131,7 @@
           </div>
           ${openPrs.length ? `<h3>Open PR</h3><div class="table-wrap mb-sm"><table><tbody>${openPrs.map((p) => `<tr><td><a class="mono" href="${esc(p.url)}" target="_blank" rel="noreferrer">#${p.number}</a> ${esc(p.title)}</td><td class="mono muted">${esc(p.head_branch)}</td><td>${ciBadge(p.ci)} ${autoMergeBadge(p)}</td></tr>`).join("")}</tbody></table></div>` : ""}
           ${issues.length ? `<h3>已认领 Issue（请避开重复开发）</h3><div class="table-wrap mb-sm"><table><tbody>${issues.map((i) => `<tr><td><a class="mono" href="${esc(i.url)}" target="_blank" rel="noreferrer">#${i.number}</a> ${esc(i.title)}</td><td class="muted">${(i.areas || []).join(", ")}</td><td class="muted">${relTime(i.updated_at)}</td></tr>`).join("")}</tbody></table></div>` : ""}
-          ${mergedPrs.length ? `<h3>近期已合入</h3><div class="muted">${mergedPrs.slice(0, 6).map((p) => `<a href="${esc(p.url)}" target="_blank" rel="noreferrer">#${p.number}</a> ${esc(p.title.slice(0, 46))}`).join(" · ")}</div>` : ""}
+          ${mergedPrs.length ? `<h3>近期已合入</h3><div class="muted">${mergedPrs.slice(0, 8).map((p) => `<a href="${esc(p.url)}" target="_blank" rel="noreferrer">#${p.number}</a> ${esc(p.title.slice(0, 46))}`).join(" · ")}</div>` : ""}
         </div>`;
     }).join("");
     $("#othersContainer").innerHTML = html || `<div class="panel muted">暂无他人活跃记录。</div>`;
@@ -1077,6 +1261,7 @@
   }
   bindPills("#rcaFilters", "rcaFilter", renderRcaTab);
   bindPills("#agentFilters", "agentFilter", renderAgents);
+  bindPills("#epicFilters", "epicFilter", renderProjects);
   bindPills("#mergedFilters", "mergedFilter", renderProjects);
   bindPills("#remBucketFilter", "remBucket", renderRemaining);
 

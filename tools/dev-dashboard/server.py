@@ -23,6 +23,7 @@ from collectors.agents import collect_agents, get_agent_detail
 from collectors.diagnostics import (
     analyze_root_causes,
     collect_local_stack,
+    collect_repo_quality,
     collect_system_queue,
     detect_orphan_worktrees,
     evaluate_self_issues_stall,
@@ -98,12 +99,15 @@ class DashboardStore:
             "all_issues_count": 0,
             "open_issues_count": 0,
             "closed_issues_count": 0,
+            "overall_issue_percent": 0,
             "issues_by_num": {},
             "milestones": [],
             "milestone_avg_percent": 0,
             "modules": [],
             "epics": [],
             "epic_avg_percent": 0,
+            "epics_open_count": 0,
+            "epics_closed_count": 0,
             "mine": {
                 "issues": [],
                 "open_prs": [],
@@ -125,8 +129,43 @@ class DashboardStore:
             "others": {"issue_count": 0, "pr_count": 0, "contributors": []},
             "merged_prs": [],
             "gh_runs": [],
+            "velocity_24h": {"total": 0, "by_author": {}, "by_scope": {}, "by_hour": []},
+            "release_status": {
+                "latest_release": None,
+                "preview": {
+                    "exists": False,
+                    "tag": "preview",
+                    "name": "",
+                    "url": "",
+                    "published_at": "",
+                    "latest_asset_at": "",
+                    "asset_count": 0,
+                    "platforms_present": [],
+                    "assets": [],
+                },
+                "release_runs": [],
+            },
+            "merged_1h": {"mine": 0, "others": 0},
             "merged_24h": {"mine": 0, "others": 0},
             "conflicts": [],
+        }
+        self._repo_quality: dict[str, Any] = {
+            "collected_at": "",
+            "git": {
+                "head_sha": "",
+                "head_subject": "",
+                "head_at": "",
+                "commits_24h": 0,
+                "commits_7d": 0,
+                "commits_since_preview": None,
+            },
+            "ui_reference": {
+                "kit_count": 0,
+                "kits_with_screenshots": 0,
+                "total_screenshots": 0,
+                "kits": [],
+            },
+            "qa_suites": [],
         }
         self._sys_queue: dict[str, Any] = {
             "collected_at": "",
@@ -154,6 +193,19 @@ class DashboardStore:
         self._stop_event = threading.Event()
         self._last_manual_refresh_ts = 0.0
 
+    def _refresh_repo_quality(self) -> None:
+        with self._lock:
+            prev_asset = (
+                ((self._gh_data.get("release_status") or {}).get("preview") or {}).get("latest_asset_at")
+                or ""
+            )
+        try:
+            rq = collect_repo_quality(self.repo_dir, preview_asset_iso=prev_asset)
+            with self._lock:
+                self._repo_quality = rq
+        except Exception:
+            pass
+
     def refresh_agents(self) -> None:
         try:
             sq = collect_system_queue(self.repo_dir)
@@ -167,6 +219,7 @@ class DashboardStore:
                 self._local_stack = ls
         except Exception:
             pass
+        self._refresh_repo_quality()
         try:
             data = collect_agents(self.repo_dir, all_projects=self.all_projects)
         except Exception as exc:
@@ -186,6 +239,7 @@ class DashboardStore:
             return
         with self._lock:
             self._gh_data = data
+        self._refresh_repo_quality()
 
     def refresh_all_now(self, force: bool = False) -> dict[str, Any]:
         with self._refresh_lock:
@@ -224,6 +278,7 @@ class DashboardStore:
             gh_data = deepcopy(self._gh_data)
             sys_queue = deepcopy(self._sys_queue)
             local_stack = deepcopy(self._local_stack)
+            repo_quality = deepcopy(self._repo_quality)
 
         agents = agent_data.get("agents") or []
         mumbo_wts = agent_data.get("mumbo_worktrees") or []
@@ -431,6 +486,8 @@ class DashboardStore:
                             "activity_state": a.get("activity_state", "recent"),
                         }
                     )
+            # Prioritize OPEN issues before CLOSED issues on agent chips
+            enriched_refs.sort(key=lambda r: (r.get("state") != "OPEN", -int(r.get("number") or 0)))
             a["issue_details"] = enriched_refs
 
         # Bottlenecks rollup
@@ -510,6 +567,8 @@ class DashboardStore:
         conflicts = detect_conflicts(all_issues, all_open_prs, me, agents)
         gh_runs = gh_data.get("gh_runs") or []
         rem = gh_data.get("remaining") or {}
+        release_status = gh_data.get("release_status") or {}
+        velocity_24h = gh_data.get("velocity_24h") or {"total": 0, "by_author": {}, "by_scope": {}, "by_hour": []}
         global_rca, per_agent_rca = analyze_root_causes(
             agents,
             all_open_prs,
@@ -520,14 +579,20 @@ class DashboardStore:
             remaining_issues=rem.get("issues") or [],
             me=me,
             now_ts=now_ts,
+            release_status=release_status,
+            repo_quality=repo_quality,
+            remaining_claimable=rem.get("claimable", 0),
         )
         for a in agents:
             a["root_cause"] = per_agent_rca.get(a["id"])
 
         ag_sum = agent_data.get("summary") or {}
         ci_sum = (gh_data.get("mine") or {}).get("ci_summary") or {}
+        merged_1h = gh_data.get("merged_1h") or {"mine": 0, "others": 0}
         merged_24h = gh_data.get("merged_24h") or {"mine": 0, "others": 0}
         stalled_count = sum(1 for i in my_issues if i.get("stall_verdict") == "STALLED")
+        preview = release_status.get("preview") or {}
+        ui_ref = repo_quality.get("ui_reference") or {}
 
         kpis = {
             "running_agents": ag_sum.get("running_top", 0),
@@ -548,8 +613,11 @@ class DashboardStore:
             "my_ci_fail": ci_sum.get("failure", 0),
             "my_ci_pending": ci_sum.get("pending", 0),
             "my_auto_merge": ci_sum.get("auto_merge", 0),
+            "overall_issue_percent": gh_data.get("overall_issue_percent", 0),
             "milestone_avg_percent": gh_data.get("milestone_avg_percent", 0),
             "epics_count": len([e for e in epics if e.get("total", 0) > 0]),
+            "epics_open_count": gh_data.get("epics_open_count", 0),
+            "epics_closed_count": gh_data.get("epics_closed_count", 0),
             "epic_avg_percent": gh_data.get("epic_avg_percent", 0),
             "remaining_total": rem.get("total", 0),
             "remaining_claimable": rem.get("claimable", 0),
@@ -559,9 +627,14 @@ class DashboardStore:
             "remaining_blocked": rem.get("blocked", 0),
             "others_issues": (gh_data.get("others") or {}).get("issue_count", 0),
             "others_prs": (gh_data.get("others") or {}).get("pr_count", 0),
+            "merged_1h_total": merged_1h.get("mine", 0) + merged_1h.get("others", 0),
             "merged_24h_mine": merged_24h.get("mine", 0),
             "merged_24h_others": merged_24h.get("others", 0),
             "merged_24h_total": merged_24h.get("mine", 0) + merged_24h.get("others", 0),
+            "preview_assets_count": preview.get("asset_count", 0),
+            "commits_since_preview": (repo_quality.get("git") or {}).get("commits_since_preview"),
+            "ui_ref_kits_count": ui_ref.get("kit_count", 0),
+            "ui_ref_screenshots_count": ui_ref.get("total_screenshots", 0),
             "orphan_worktrees": len(orphan_wts),
             "conflicts": len(conflicts),
         }
@@ -587,6 +660,9 @@ class DashboardStore:
             "kpis": kpis,
             "bottlenecks": bottlenecks_summary,
             "local_stack": local_stack,
+            "repo_quality": repo_quality,
+            "release_status": release_status,
+            "velocity_24h": velocity_24h,
             "root_causes": global_rca,
             "conflicts": conflicts,
             "agents_summary": ag_sum,
