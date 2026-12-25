@@ -814,3 +814,76 @@ func TestEncryptedBlobUploadDownloadBindAndGuards(t *testing.T) {
 	env.handler.ServeHTTP(rec, req)
 	assertAPIErrorCode(t, rec, http.StatusForbidden, "forbidden")
 }
+
+func TestAttachmentDefaultThumbMaxDim1024RoundTrip(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	attStore, err := attachments.NewLocalDiskStore(t.TempDir(), attachments.StoreOptions{
+		OrphanTTL: time.Hour,
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewLocalDiskStore: %v", err)
+	}
+	cfg := config.Config{
+		ListenAddr:            ":0",
+		LiveKitURL:            "ws://localhost:7880",
+		LiveKitAPIKey:         "devkey",
+		LiveKitAPISecret:      "secret-test-key",
+		ServerName:            "Mumbo",
+		ServerVersion:         "0.1.0",
+		ProtocolVersion:       "1",
+		TokenTTL:              time.Hour,
+		AttachmentMaxBytes:    10 << 20,
+		AttachmentThumbMaxDim: 0, // falls back to 1024 default
+	}
+	chStore := channel.NewStore()
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	h := NewHandlerWithOptions(
+		cfg,
+		chStore,
+		minter,
+		minter,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		WithMessageStore(message.NewMemoryStore()),
+		WithAttachmentStore(attStore),
+	)
+	aliceAuth := mintBearerForTest(t, minter, "alice", "mumbo-root")
+
+	rec := uploadMultipartAttachment(t, h, aliceAuth, "wide.png", makeSamplePNG(t, 1600, 800), nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload 1600x800 png: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var uploaded attachmentResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &uploaded); err != nil {
+		t.Fatalf("decode upload response: %v", err)
+	}
+	dlReq := httptest.NewRequest(http.MethodGet, uploaded.ThumbURL, nil)
+	dlReq.Header.Set("Authorization", aliceAuth)
+	dlRec := httptest.NewRecorder()
+	h.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("download thumb: got %d (%s)", dlRec.Code, dlRec.Body.String())
+	}
+	etag := dlRec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("expected non-empty ETag header")
+	}
+	thumbCfg, err := png.DecodeConfig(bytes.NewReader(dlRec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("decode thumb png: %v", err)
+	}
+	if thumbCfg.Width != 1024 || thumbCfg.Height != 512 {
+		t.Fatalf("default thumb dims = %dx%d, want 1024x512", thumbCfg.Width, thumbCfg.Height)
+	}
+	condReq := httptest.NewRequest(http.MethodGet, uploaded.ThumbURL, nil)
+	condReq.Header.Set("Authorization", aliceAuth)
+	condReq.Header.Set("If-None-Match", etag)
+	condRec := httptest.NewRecorder()
+	h.ServeHTTP(condRec, condReq)
+	if condRec.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET ETag: got %d, want 304", condRec.Code)
+	}
+}

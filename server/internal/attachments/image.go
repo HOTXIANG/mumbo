@@ -209,7 +209,7 @@ func processJPEG(raw []byte, opts ProcessOptions) (ProcessedImage, error) {
 
 	thumbImg := resizeImage(img, opts.ThumbMaxDimension)
 	var thumbBuf bytes.Buffer
-	if err := jpeg.Encode(&thumbBuf, thumbImg, &jpeg.Options{Quality: 82}); err != nil {
+	if err := jpeg.Encode(&thumbBuf, thumbImg, &jpeg.Options{Quality: DefaultThumbJPEGQuality}); err != nil {
 		return ProcessedImage{}, fmt.Errorf("%w: failed to encode jpeg thumbnail: %v", ErrInvalidImage, err)
 	}
 	thumbBytes := thumbBuf.Bytes()

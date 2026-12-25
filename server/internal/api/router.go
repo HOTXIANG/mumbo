@@ -427,8 +427,11 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("POST /api/v1/channels/{id}/messages/tree", s.rateLimitMiddleware("message_tree_broadcast", s.treeBroadcastLimiter, s.handleCreateTreeBroadcastMessage))
 	mux.HandleFunc("GET /api/v1/channels/{id}/read-cursor", s.handleGetReadCursor)
 	mux.HandleFunc("PUT /api/v1/channels/{id}/read-cursor", s.handleSetReadCursor)
+	mux.HandleFunc("GET /api/v1/channels/{id}/read-cursors", s.handleListChannelReadCursors)
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}", s.handleListDirectMessages)
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}", s.rateLimitMiddleware("direct_message_send", s.messageLimiter, s.handleCreateDirectMessage))
+	mux.HandleFunc("GET /api/v1/direct-messages/{identity}/read-cursor", s.handleGetDirectReadCursor)
+	mux.HandleFunc("PUT /api/v1/direct-messages/{identity}/read-cursor", s.handleSetDirectReadCursor)
 	mux.HandleFunc("POST /api/v1/attachments", s.rateLimitMiddleware("attachment_upload", s.attachmentUploadLimiter, s.handleUploadAttachment))
 	mux.HandleFunc("GET /api/v1/attachments/{id}", s.handleDownloadAttachment)
 	mux.HandleFunc("POST /api/v1/loopback/session", s.rateLimitMiddleware("loopback_session", s.loopbackLimiter, s.handleCreateLoopbackSession))
@@ -719,6 +722,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
+	// Strictly derive unread counts only from a verified Bearer join JWT.
+	authIdentity, hasAuth, ok := s.optionalJoinTokenIdentity(w, r)
+	if !ok {
+		return
+	}
 	list := s.channels.List()
 	out := make([]channelWithPermissions, len(list))
 	identity := callerIdentityFromPublicRequest(r)
@@ -735,6 +743,13 @@ func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
 		}
 		perms := rbac.Evaluate(path, rolesMap, overridesMap, allACLs, rbacSubj)
 		item.MyPermissions = &perms
+		if hasAuth && s.messages != nil {
+			if cur, err := s.messages.GetReadCursor(authIdentity, ch.ID); err == nil {
+				unread := cur.UnreadCount
+				item.UnreadCount = &unread
+				item.LastReadMessageID = cur.LastReadMessageID
+			}
+		}
 		out[i] = item
 	}
 	writeJSON(w, http.StatusOK, channelListResponse{Channels: out})

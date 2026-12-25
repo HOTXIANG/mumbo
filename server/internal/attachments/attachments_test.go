@@ -1042,3 +1042,98 @@ func TestStoreQuotasReloadAndConcurrency(t *testing.T) {
 		})
 	}
 }
+
+func TestHighResThumbnailDefaultsAndBackwardCompat320px(t *testing.T) {
+	if DefaultThumbMaxDimension != 1024 {
+		t.Fatalf("DefaultThumbMaxDimension = %d, want 1024", DefaultThumbMaxDimension)
+	}
+	if MinThumbMaxDimension != 128 || MaxThumbMaxDimension != 2048 {
+		t.Fatalf("unexpected thumb bounds: min=%d max=%d", MinThumbMaxDimension, MaxThumbMaxDimension)
+	}
+	if DefaultThumbJPEGQuality < 88 {
+		t.Fatalf("DefaultThumbJPEGQuality = %d, want >= 88", DefaultThumbJPEGQuality)
+	}
+
+	// Default options downscale 2048x1024 JPEG -> 1024x512 cleanly at high quality.
+	large := makeTestJPEG(t, 2048, 1024)
+	proc, err := ProcessImage(large, ProcessOptions{})
+	if err != nil {
+		t.Fatalf("ProcessImage(2048x1024): %v", err)
+	}
+	if proc.ThumbWidth != 1024 || proc.ThumbHeight != 512 {
+		t.Fatalf("thumb dims = %dx%d, want 1024x512", proc.ThumbWidth, proc.ThumbHeight)
+	}
+	decodedThumb, err := jpeg.Decode(bytes.NewReader(proc.Thumb))
+	if err != nil {
+		t.Fatalf("decode jpeg thumb: %v", err)
+	}
+	if b := decodedThumb.Bounds(); b.Dx() != 1024 || b.Dy() != 512 {
+		t.Fatalf("decoded thumb bounds = %dx%d, want 1024x512", b.Dx(), b.Dy())
+	}
+
+	// Verify high-quality encode is strictly larger/higher fidelity than a low-quality (q=50) reference.
+	var lowQ bytes.Buffer
+	if err := jpeg.Encode(&lowQ, decodedThumb, &jpeg.Options{Quality: 50}); err != nil {
+		t.Fatalf("encode lowQ jpeg: %v", err)
+	}
+	if len(proc.Thumb) <= lowQ.Len() {
+		t.Fatalf("expected q=%d thumb (%d bytes) > q=50 (%d bytes)", DefaultThumbJPEGQuality, len(proc.Thumb), lowQ.Len())
+	}
+
+	// Images within 1024px are never upscaled.
+	small := makeTestJPEG(t, 640, 480)
+	smallProc, err := ProcessImage(small, ProcessOptions{})
+	if err != nil {
+		t.Fatalf("ProcessImage(640x480): %v", err)
+	}
+	if smallProc.ThumbWidth != 640 || smallProc.ThumbHeight != 480 {
+		t.Fatalf("640x480 should not upscale: got %dx%d", smallProc.ThumbWidth, smallProc.ThumbHeight)
+	}
+
+	// Pre-existing 320x160 cached disk thumbnail continues serving intact with original ThumbETag.
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	store, err := NewLocalDiskStore(dir, StoreOptions{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewLocalDiskStore: %v", err)
+	}
+	legacyProc, err := ProcessImage(makeTestJPEG(t, 800, 400), ProcessOptions{ThumbMaxDimension: 320})
+	if err != nil {
+		t.Fatalf("ProcessImage legacy 320: %v", err)
+	}
+	id := NewID()
+	meta := Metadata{
+		ID:               id,
+		MIMEType:         legacyProc.MIMEType,
+		ThumbMIMEType:    legacyProc.ThumbMIMEType,
+		Width:            legacyProc.Width,
+		Height:           legacyProc.Height,
+		ThumbWidth:       legacyProc.ThumbWidth,
+		ThumbHeight:      legacyProc.ThumbHeight,
+		SizeBytes:        int64(len(legacyProc.Original)),
+		ThumbSizeBytes:   int64(len(legacyProc.Thumb)),
+		ETag:             legacyProc.ETag,
+		ThumbETag:        legacyProc.ThumbETag,
+		UploaderIdentity: "alice",
+		CreatedAt:        now,
+		ExpiresAt:        now.Add(time.Hour),
+	}
+	if _, err := store.Put(context.Background(), meta, legacyProc.Original, legacyProc.Thumb); err != nil {
+		t.Fatalf("store.Put legacy: %v", err)
+	}
+	gotMeta, rc, err := store.Open(context.Background(), id, VariantThumb)
+	if err != nil {
+		t.Fatalf("store.Open legacy thumb: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+	gotBytes, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("read legacy thumb: %v", err)
+	}
+	if gotMeta.ThumbWidth != 320 || gotMeta.ThumbHeight != 160 || gotMeta.ThumbETag != legacyProc.ThumbETag {
+		t.Fatalf("legacy thumb metadata altered: %+v", gotMeta)
+	}
+	if !bytes.Equal(gotBytes, legacyProc.Thumb) {
+		t.Fatal("legacy 320px thumb bytes altered on read")
+	}
+}

@@ -34,34 +34,50 @@ const (
 	PublicEventLiveStreamStarted = "live_stream_started"
 	PublicEventLiveStreamUpdated = "live_stream_updated"
 	PublicEventLiveStreamEnded   = "live_stream_ended"
+	PublicEventReadCursorUpdated = "read_cursor_updated"
 )
+
+// ReadCursorUpdatedPayload is emitted inside read_cursor_updated SSE events.
+// It intentionally omits unread_count so private badge counts are never broadcast.
+type ReadCursorUpdatedPayload struct {
+	Scope             string    `json:"scope"` // "channel" | "direct"
+	Identity          string    `json:"identity"`
+	ChannelID         string    `json:"channel_id,omitempty"`
+	PeerIdentity      string    `json:"peer_identity,omitempty"`
+	LastReadMessageID string    `json:"last_read_message_id"`
+	LastReadSeq       uint64    `json:"last_read_seq,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
 
 // PublicEvent is the JSON payload emitted for each Server-Sent Event frame on
 // GET /api/v1/events. It intentionally contains only public channel metadata,
-// public channel/tree messages, participant presence snapshots, and sanitized
-// live stream metadata (never direct messages, stream keys, WHIP URLs, secrets,
-// JWTs, or admin telemetry).
+// public channel/tree messages, participant presence snapshots, sanitized
+// live stream metadata, and read cursor updates (direct read cursors are only
+// delivered privately to authenticated DM participants and never enter the ring
+// buffer; never secrets, JWTs, stream keys, WHIP URLs, or admin telemetry).
 type PublicEvent struct {
-	ID           uint64                  `json:"id"`
-	Timestamp    time.Time               `json:"timestamp"`
-	Type         string                  `json:"type"`
-	ChannelID    string                  `json:"channel_id,omitempty"`
-	RoomName     string                  `json:"room_name,omitempty"`
-	Identity     string                  `json:"identity,omitempty"`
-	Action       string                  `json:"action,omitempty"`
-	Channel      *channel.Channel        `json:"channel,omitempty"`
-	Participants *[]presence.Participant `json:"participants,omitempty"`
-	Message      *message.Message        `json:"message,omitempty"`
-	LiveStream   *presence.LiveStream    `json:"live_stream,omitempty"`
+	ID           uint64                    `json:"id"`
+	Timestamp    time.Time                 `json:"timestamp"`
+	Type         string                    `json:"type"`
+	ChannelID    string                    `json:"channel_id,omitempty"`
+	RoomName     string                    `json:"room_name,omitempty"`
+	Identity     string                    `json:"identity,omitempty"`
+	Action       string                    `json:"action,omitempty"`
+	Channel      *channel.Channel          `json:"channel,omitempty"`
+	Participants *[]presence.Participant   `json:"participants,omitempty"`
+	Message      *message.Message          `json:"message,omitempty"`
+	LiveStream   *presence.LiveStream      `json:"live_stream,omitempty"`
+	ReadCursor   *ReadCursorUpdatedPayload `json:"read_cursor,omitempty"`
 }
 
 type publicEventSub struct {
-	events    <-chan PublicEvent
-	hub       *PublicEventHub
-	ch        chan PublicEvent
-	types     map[string]struct{}
-	dropped   atomic.Uint64
-	closeOnce sync.Once
+	events       <-chan PublicEvent
+	hub          *PublicEventHub
+	ch           chan PublicEvent
+	types        map[string]struct{}
+	authIdentity string
+	dropped      atomic.Uint64
+	closeOnce    sync.Once
 }
 
 func (sub *publicEventSub) takeDropped() uint64 {
@@ -136,8 +152,11 @@ func (h *PublicEventHub) Publish(ev PublicEvent) PublicEvent {
 	if !isAllowedPublicEventType(ev.Type) {
 		return PublicEvent{}
 	}
-	// Fail closed: private direct messages must never enter the public SSE hub.
+	// Fail closed: private direct messages and direct read cursors must never enter the public SSE hub.
 	if ev.Message != nil && (ev.Message.Scope == message.ScopeDirect || ev.Message.RecipientIdentity != "") {
+		return PublicEvent{}
+	}
+	if ev.ReadCursor != nil && (ev.ReadCursor.Scope == "direct" || ev.ReadCursor.PeerIdentity != "") {
 		return PublicEvent{}
 	}
 
@@ -180,16 +199,21 @@ func (h *PublicEventHub) Publish(ev PublicEvent) PublicEvent {
 }
 
 func (h *PublicEventHub) subscribeWithReplay(afterID uint64, bufferSize int, types []string) ([]PublicEvent, bool, *publicEventSub) {
+	return h.subscribeWithReplayForIdentity(afterID, bufferSize, types, "")
+}
+
+func (h *PublicEventHub) subscribeWithReplayForIdentity(afterID uint64, bufferSize int, types []string, authIdentity string) ([]PublicEvent, bool, *publicEventSub) {
 	if bufferSize <= 0 {
 		bufferSize = defaultPublicSubscriberQueue
 	}
 	typeSet := makePublicEventFilter(types)
 	ch := make(chan PublicEvent, bufferSize)
 	sub := &publicEventSub{
-		events: ch,
-		hub:    h,
-		ch:     ch,
-		types:  typeSet,
+		events:       ch,
+		hub:          h,
+		ch:           ch,
+		types:        typeSet,
+		authIdentity: strings.TrimSpace(authIdentity),
 	}
 
 	h.mu.Lock()
@@ -297,6 +321,88 @@ func (h *PublicEventHub) PublishMessageCreated(msg message.Message, roomName str
 	})
 }
 
+// PublishChannelReadCursorUpdated broadcasts a public channel read cursor update
+// on GET /api/v1/events without exposing unread_count.
+func (h *PublicEventHub) PublishChannelReadCursorUpdated(cur message.ReadCursor, roomName string) {
+	if h == nil || cur.ChannelID == "" || cur.Identity == "" || cur.LastReadMessageID == "" {
+		return
+	}
+	updatedAt := cur.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = h.now()
+	}
+	h.Publish(PublicEvent{
+		Type:      PublicEventReadCursorUpdated,
+		ChannelID: cur.ChannelID,
+		RoomName:  roomName,
+		Identity:  cur.Identity,
+		ReadCursor: &ReadCursorUpdatedPayload{
+			Scope:             "channel",
+			Identity:          cur.Identity,
+			ChannelID:         cur.ChannelID,
+			LastReadMessageID: cur.LastReadMessageID,
+			LastReadSeq:       cur.LastReadSeq,
+			UpdatedAt:         updatedAt.UTC(),
+		},
+	})
+}
+
+// PublishDirectReadCursorUpdated delivers an ephemeral read_cursor_updated event
+// exclusively to authenticated SSE subscribers of readerIdentity and peerIdentity.
+// It never writes to the ring buffer, never increments nextID, and never logs.
+func (h *PublicEventHub) PublishDirectReadCursorUpdated(readerIdentity, peerIdentity string, cur message.DirectReadCursor) {
+	if h == nil || readerIdentity == "" || peerIdentity == "" || cur.LastReadMessageID == "" {
+		return
+	}
+	updatedAt := cur.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = h.now()
+	}
+	ev := PublicEvent{
+		ID:        0,
+		Timestamp: h.now(),
+		Type:      PublicEventReadCursorUpdated,
+		Identity:  readerIdentity,
+		ReadCursor: &ReadCursorUpdatedPayload{
+			Scope:             "direct",
+			Identity:          readerIdentity,
+			PeerIdentity:      peerIdentity,
+			LastReadMessageID: cur.LastReadMessageID,
+			LastReadSeq:       cur.LastReadSeq,
+			UpdatedAt:         updatedAt.UTC(),
+		},
+	}
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	for sub := range h.subs {
+		if sub.authIdentity == "" {
+			continue
+		}
+		if sub.authIdentity != readerIdentity && sub.authIdentity != peerIdentity {
+			continue
+		}
+		if !sub.matches(PublicEventReadCursorUpdated) {
+			continue
+		}
+		select {
+		case sub.ch <- clonePublicEvent(ev):
+		default:
+			select {
+			case <-sub.ch:
+				sub.dropped.Add(1)
+			default:
+			}
+			select {
+			case sub.ch <- clonePublicEvent(ev):
+			default:
+				sub.dropped.Add(1)
+			}
+		}
+	}
+}
+
 // PublishLiveStreamChange converts a presence.LiveStreamChangeEvent into a
 // sanitized PublicEvent and broadcasts it over GET /api/v1/events.
 // Private loopback rooms are strictly dropped.
@@ -337,6 +443,12 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Authenticate optional Bearer join JWT via Authorization header ONLY (never query string).
+	authIdentity, _, ok := s.optionalJoinTokenIdentity(w, r)
+	if !ok {
+		return
+	}
+
 	var afterID uint64
 	if rawLastID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); rawLastID != "" {
 		parsed, err := strconv.ParseUint(rawLastID, 10, 64)
@@ -371,7 +483,7 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	replayed, gap, sub := s.publicEvents.subscribeWithReplay(afterID, s.publicSubBuffer(), types)
+	replayed, gap, sub := s.publicEvents.subscribeWithReplayForIdentity(afterID, s.publicSubBuffer(), types, authIdentity)
 	defer sub.close()
 
 	if gap {
@@ -455,6 +567,10 @@ func writePublicSSEEvent(w io.Writer, ev PublicEvent) error {
 	if evType == "" {
 		evType = "message"
 	}
+	if ev.ID == 0 {
+		_, err = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evType, payload)
+		return err
+	}
 	_, err = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.ID, evType, payload)
 	return err
 }
@@ -468,7 +584,8 @@ func isAllowedPublicEventType(evType string) bool {
 		PublicEventMessageCreated,
 		PublicEventLiveStreamStarted,
 		PublicEventLiveStreamUpdated,
-		PublicEventLiveStreamEnded:
+		PublicEventLiveStreamEnded,
+		PublicEventReadCursorUpdated:
 		return true
 	default:
 		return false
@@ -510,6 +627,10 @@ func clonePublicEvent(ev PublicEvent) PublicEvent {
 	if ev.LiveStream != nil {
 		s := clonePublicLiveStream(*ev.LiveStream)
 		ev.LiveStream = &s
+	}
+	if ev.ReadCursor != nil {
+		rc := *ev.ReadCursor
+		ev.ReadCursor = &rc
 	}
 	return ev
 }

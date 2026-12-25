@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,7 +17,9 @@ import (
 
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
+	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/message"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
@@ -597,7 +600,6 @@ func TestEventsSSE_ReconcilerDiffOnlyPerChannelAndCapacityRecovery(t *testing.T)
 	_ = sseResp.Body.Close()
 	<-done
 }
-
 func TestEventsSSE_LiveStreamLifecycleAndZeroSecretLeak(t *testing.T) {
 	cfg := config.Config{
 		ListenAddr:       ":0",
@@ -758,4 +760,286 @@ func TestEventsSSE_LiveStreamLifecycleAndZeroSecretLeak(t *testing.T) {
 	cancel()
 	_ = sseResp.Body.Close()
 	<-done
+}
+
+func startSSEReaderWithAuth(ctx context.Context, t *testing.T, url, lastEventID, authHeader string) (<-chan parsedSSEFrame, <-chan string, <-chan struct{}, *http.Response) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext: %v", err)
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if lastEventID != "" {
+		req.Header.Set("Last-Event-ID", lastEventID)
+	}
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		t.Fatalf("SSE GET %s: %v", url, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		t.Fatalf("SSE status: want 200, got %d (%s)", resp.StatusCode, string(body))
+	}
+	frames := make(chan parsedSSEFrame, 128)
+	comments := make(chan string, 128)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scanner := bufio.NewScanner(resp.Body)
+		var cur parsedSSEFrame
+		var dataLines []string
+		flush := func() {
+			if cur.id == "" && cur.event == "" && len(dataLines) == 0 {
+				return
+			}
+			cur.data = strings.Join(dataLines, "\n")
+			select {
+			case frames <- cur:
+			default:
+			}
+			cur = parsedSSEFrame{}
+			dataLines = nil
+		}
+		for scanner.Scan() {
+			line := scanner.Text()
+			if line == "" {
+				flush()
+				continue
+			}
+			if strings.HasPrefix(line, ":") {
+				select {
+				case comments <- line:
+				default:
+				}
+				continue
+			}
+			if val, ok := strings.CutPrefix(line, "id:"); ok {
+				cur.id = strings.TrimSpace(val)
+			} else if val, ok := strings.CutPrefix(line, "event:"); ok {
+				cur.event = strings.TrimSpace(val)
+			} else if val, ok := strings.CutPrefix(line, "data:"); ok {
+				dataLines = append(dataLines, strings.TrimPrefix(val, " "))
+			}
+		}
+		flush()
+	}()
+	return frames, comments, done, resp
+}
+
+func TestEventsSSE_ReadCursorUpdatedChannelAndPrivateDM(t *testing.T) {
+	cfg := config.Config{
+		ListenAddr:       ":0",
+		LiveKitURL:       "ws://localhost:7880",
+		LiveKitAPIKey:    testAPIKey,
+		LiveKitAPISecret: testAPISecret,
+		ServerName:       "Mumbo SSE Read Receipt Test",
+		ServerVersion:    "0.1.0",
+		ProtocolVersion:  "1",
+		TokenTTL:         time.Hour,
+	}
+	store := channel.NewStore()
+	ch, err := store.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "Chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgStore := message.NewMemoryStore()
+	hub := NewPublicEventHub(64)
+	evLog := events.NewLog(128)
+	var logBuf lockedBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewHandlerWithOptions(cfg, store, minter, minter, logger,
+		WithMessageStore(msgStore),
+		WithPublicEventHub(hub),
+		WithEventLog(evLog),
+		WithSSEHeartbeat(50*time.Millisecond),
+	)
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	aliceAuth := mintBearerForTest(t, minter, "alice", ch.RoomName())
+	bobAuth := mintBearerForTest(t, minter, "bob", ch.RoomName())
+	charlieAuth := mintBearerForTest(t, minter, "charlie", ch.RoomName())
+
+	// Seed channel message and DM message.
+	chMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:    "11111111-1111-4111-8111-111111111901",
+		Scope:          message.ScopeChannel,
+		ChannelID:      ch.ID,
+		SenderIdentity: "alice",
+		Body:           "public hi",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dmMsg, _, err := msgStore.Create(message.CreateInput{
+		ClientMsgID:       "11111111-1111-4111-8111-111111111902",
+		Scope:             message.ScopeDirect,
+		SenderIdentity:    "bob",
+		RecipientIdentity: "alice",
+		Body:              "private hi",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Connect 4 SSE streams: unauth, alice, bob, charlie (filtered to read_cursor_updated).
+	unauthFrames, unauthComments, unauthDone, unauthResp := startSSEReaderWithAuth(ctx, t, ts.URL+"/api/v1/events?types=read_cursor_updated", "", "")
+	defer func() { _ = unauthResp.Body.Close() }()
+	aliceFrames, aliceComments, aliceDone, aliceResp := startSSEReaderWithAuth(ctx, t, ts.URL+"/api/v1/events?types=read_cursor_updated", "", aliceAuth)
+	defer func() { _ = aliceResp.Body.Close() }()
+	bobFrames, bobComments, bobDone, bobResp := startSSEReaderWithAuth(ctx, t, ts.URL+"/api/v1/events?types=read_cursor_updated", "", bobAuth)
+	defer func() { _ = bobResp.Body.Close() }()
+	charlieFrames, charlieComments, charlieDone, charlieResp := startSSEReaderWithAuth(ctx, t, ts.URL+"/api/v1/events?types=read_cursor_updated", "", charlieAuth)
+	defer func() { _ = charlieResp.Body.Close() }()
+
+	waitForSSEComment(t, unauthComments, ": connected")
+	waitForSSEComment(t, aliceComments, ": connected")
+	waitForSSEComment(t, bobComments, ": connected")
+	waitForSSEComment(t, charlieComments, ": connected")
+
+	// 1. Public channel read cursor update -> broadcast to ALL subscribers with numeric id and no unread_count.
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/channels/"+ch.ID+"/read-cursor", strings.NewReader(`{"last_read_message_id":"`+chMsg.ID+`"}`))
+	putReq.Header.Set("Authorization", aliceAuth)
+	resp, err := http.DefaultClient.Do(putReq)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT channel read-cursor failed: resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+
+	chFrame := waitForSSEFrame(t, unauthFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventReadCursorUpdated && strings.Contains(f.data, `"scope":"channel"`)
+	}, "channel read_cursor_updated")
+	if chFrame.id == "" || strings.Contains(chFrame.data, `"unread_count"`) {
+		t.Fatalf("unexpected channel read_cursor_updated frame: %+v", chFrame)
+	}
+	firstPublicID := chFrame.id
+
+	// 2. Fail-closed guard: Publish() strictly refuses direct read_cursor_updated events.
+	beforeDirect := hub.nextID
+	if rejected := hub.Publish(PublicEvent{
+		Type: PublicEventReadCursorUpdated,
+		ReadCursor: &ReadCursorUpdatedPayload{
+			Scope:             "direct",
+			Identity:          "alice",
+			PeerIdentity:      "bob",
+			LastReadMessageID: dmMsg.ID,
+		},
+	}); rejected.ID != 0 {
+		t.Fatalf("PublicEventHub.Publish failed to drop direct read cursor event: %+v", rejected)
+	}
+	if hub.nextID != beforeDirect {
+		t.Fatalf("Publish incremented nextID on rejected direct event")
+	}
+
+	// 3. Direct read cursor update by alice -> ONLY alice and bob receive it, with NO id: line and NO nextID gap.
+	dmPutReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/direct-messages/bob/read-cursor", strings.NewReader(`{"last_read_message_id":"`+dmMsg.ID+`"}`))
+	dmPutReq.Header.Set("Authorization", aliceAuth)
+	dmResp, err := http.DefaultClient.Do(dmPutReq)
+	if err != nil || dmResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT DM read-cursor failed: resp=%v err=%v", dmResp, err)
+	}
+	_ = dmResp.Body.Close()
+
+	aliceDMFrame := waitForSSEFrame(t, aliceFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventReadCursorUpdated && strings.Contains(f.data, `"scope":"direct"`)
+	}, "alice DM read_cursor_updated")
+	bobDMFrame := waitForSSEFrame(t, bobFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventReadCursorUpdated && strings.Contains(f.data, `"scope":"direct"`)
+	}, "bob DM read_cursor_updated")
+	if aliceDMFrame.id != "" || bobDMFrame.id != "" {
+		t.Fatalf("DM read_cursor_updated must omit SSE id: line: alice=%q bob=%q", aliceDMFrame.id, bobDMFrame.id)
+	}
+	if strings.Contains(aliceDMFrame.data, `"unread_count"`) || strings.Contains(bobDMFrame.data, `"unread_count"`) {
+		t.Fatalf("DM read_cursor_updated leaked unread_count: %s", aliceDMFrame.data)
+	}
+
+	// Confirm unauth and charlie receive NO DM read_cursor_updated event.
+	drainNoDM := func(name string, ch <-chan parsedSSEFrame) {
+		timer := time.NewTimer(150 * time.Millisecond)
+		defer timer.Stop()
+		for {
+			select {
+			case f := <-ch:
+				if strings.Contains(f.data, `"scope":"direct"`) || strings.Contains(f.data, dmMsg.ID) {
+					t.Fatalf("%s SSE leaked DM read_cursor_updated: %+v", name, f)
+				}
+			case <-timer.C:
+				return
+			}
+		}
+	}
+	drainNoDM("unauth", unauthFrames)
+	drainNoDM("charlie", charlieFrames)
+
+	// Confirm zero nextID gap and zero replay of DM read cursor via Last-Event-ID.
+	if hub.nextID != beforeDirect {
+		t.Fatalf("DM read cursor incremented public hub.nextID: before=%d after=%d", beforeDirect, hub.nextID)
+	}
+	replayed, _, replaySub := hub.subscribeWithReplay(0, 16, nil)
+	replaySub.close()
+	_ = replayed
+	afterChannelReplay, _, replaySub2 := hub.subscribeWithReplay(1, 16, []string{PublicEventReadCursorUpdated})
+	replaySub2.close()
+	if len(afterChannelReplay) != 0 {
+		t.Fatalf("Last-Event-ID replay leaked events after channel cursor: %+v", afterChannelReplay)
+	}
+	// Verify channel read cursor IS replayable from Last-Event-ID: 0 (via direct ring buffer check after explicit event).
+	var firstIDUint uint64
+	_, _ = fmt.Sscanf(firstPublicID, "%d", &firstIDUint)
+	if firstIDUint > 1 {
+		chReplay, _, rSub := hub.subscribeWithReplay(firstIDUint-1, 16, []string{PublicEventReadCursorUpdated})
+		rSub.close()
+		if len(chReplay) != 1 || chReplay[0].ReadCursor == nil || chReplay[0].ReadCursor.Scope != "channel" {
+			t.Fatalf("expected channel read_cursor_updated replayable, got %+v", chReplay)
+		}
+	}
+
+	cancel()
+	_ = unauthResp.Body.Close()
+	_ = aliceResp.Body.Close()
+	_ = bobResp.Body.Close()
+	_ = charlieResp.Body.Close()
+	<-unauthDone
+	<-aliceDone
+	<-bobDone
+	<-charlieDone
+
+	// Confirm zero leakage in eventLog and slog after all SSE handlers finish.
+	if strings.Contains(logBuf.String(), dmMsg.ID) {
+		t.Fatalf("slog leaked DM read cursor message ID")
+	}
+	for _, entry := range evLog.List("", 100) {
+		raw, _ := json.Marshal(entry)
+		if strings.Contains(string(raw), dmMsg.ID) || strings.Contains(string(raw), "read_cursor") {
+			t.Fatalf("eventLog leaked DM read cursor: %s", raw)
+		}
+	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

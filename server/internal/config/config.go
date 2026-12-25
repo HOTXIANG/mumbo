@@ -92,7 +92,7 @@ const (
 	// DefaultAttachmentUploadRateLimitPerMin is the default per-IP rate limit for attachment uploads.
 	DefaultAttachmentUploadRateLimitPerMin = 20
 	// DefaultAttachmentThumbMaxDim is the default maximum width/height for generated thumbnails.
-	DefaultAttachmentThumbMaxDim = 320
+	DefaultAttachmentThumbMaxDim = attachments.DefaultThumbMaxDimension
 	// DefaultLiveKitRPCTimeout is the default HTTP timeout per LiveKit Twirp RPC call.
 	DefaultLiveKitRPCTimeout = 5 * time.Second
 	// DefaultLiveKitRPCMaxAttempts is the default maximum attempts per LiveKit Twirp RPC call.
@@ -1121,8 +1121,13 @@ func (c Config) Validate() error {
 	if c.AttachmentUploadRateLimitPerMin < 0 {
 		return errors.New("MUMBO_ATTACHMENT_UPLOAD_RATE_LIMIT_PER_MIN must be non-negative")
 	}
-	if c.AttachmentThumbMaxDim < 0 {
-		return errors.New("MUMBO_ATTACHMENT_THUMB_MAX_DIM must be non-negative")
+	if c.AttachmentThumbMaxDim != 0 && (c.AttachmentThumbMaxDim < attachments.MinThumbMaxDimension || c.AttachmentThumbMaxDim > attachments.MaxThumbMaxDimension) {
+		return fmt.Errorf(
+			"MUMBO_ATTACHMENT_THUMB_MAX_DIM must be 0 (default %d) or between %d and %d",
+			attachments.DefaultThumbMaxDimension,
+			attachments.MinThumbMaxDimension,
+			attachments.MaxThumbMaxDimension,
+		)
 	}
 	if c.StatusRateLimitPerMin < 0 {
 		return errors.New("MUMBO_STATUS_RATE_LIMIT_PER_MIN must be non-negative")

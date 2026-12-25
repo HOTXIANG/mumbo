@@ -1023,3 +1023,35 @@ func TestLoadFromEnvLiveWHIPConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestAttachmentThumbMaxDimValidation(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv default: %v", err)
+	}
+	if cfg.AttachmentThumbMaxDim != 1024 || DefaultAttachmentThumbMaxDim != 1024 {
+		t.Fatalf("expected default AttachmentThumbMaxDim=1024, got cfg=%d const=%d", cfg.AttachmentThumbMaxDim, DefaultAttachmentThumbMaxDim)
+	}
+
+	for _, valid := range []string{"0", "128", "1024", "2048"} {
+		t.Setenv("MUMBO_ATTACHMENT_THUMB_MAX_DIM", valid)
+		if _, err := LoadFromEnv(); err != nil {
+			t.Fatalf("expected MUMBO_ATTACHMENT_THUMB_MAX_DIM=%q to be valid, got %v", valid, err)
+		}
+	}
+
+	for _, invalid := range []string{"-1", "64", "127", "2049", "4096"} {
+		t.Setenv("MUMBO_ATTACHMENT_THUMB_MAX_DIM", invalid)
+		_, err := LoadFromEnv()
+		if err == nil {
+			t.Fatalf("expected error for MUMBO_ATTACHMENT_THUMB_MAX_DIM=%q", invalid)
+		}
+		if !strings.Contains(err.Error(), "MUMBO_ATTACHMENT_THUMB_MAX_DIM") {
+			t.Fatalf("expected error to mention MUMBO_ATTACHMENT_THUMB_MAX_DIM, got %v", err)
+		}
+	}
+}

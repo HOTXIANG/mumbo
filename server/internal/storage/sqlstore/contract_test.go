@@ -406,22 +406,38 @@ func runStoreContractSuite(t *testing.T, s storeSuite) {
 			t.Fatalf("CreateTreeBroadcast failed: len=%d dedup=%v err=%v", len(treeMsgs), dedup, err)
 		}
 
-		// Pagination + read cursor.
+		// Pagination + read cursor + monotonic non-regression + list cursors.
 		list, err := s.messages.ListChannelMessages("root", message.ListOptions{Limit: 1})
 		if err != nil || len(list.Messages) != 1 || !list.HasMore {
 			t.Fatalf("ListChannelMessages failed: %+v err=%v", list, err)
 		}
 		rc, err := s.messages.SetReadCursor("bob", "root", m1.ID)
-		if err != nil || rc.UnreadCount != 1 {
+		if err != nil || rc.UnreadCount != 1 || rc.LastReadSeq != m1.Seq {
 			t.Fatalf("SetReadCursor failed: rc=%+v err=%v", rc, err)
 		}
 		gotRC, err := s.messages.GetReadCursor("bob", "root")
-		if err != nil || gotRC.LastReadMessageID != m1.ID || gotRC.UnreadCount != 1 {
+		if err != nil || gotRC.LastReadMessageID != m1.ID || gotRC.LastReadSeq != m1.Seq || gotRC.UnreadCount != 1 {
 			t.Fatalf("GetReadCursor failed: rc=%+v err=%v", gotRC, err)
 		}
+		rc2, err := s.messages.SetReadCursor("bob", "root", treeMsgs[0].ID)
+		if err != nil || rc2.LastReadMessageID != treeMsgs[0].ID || rc2.UnreadCount != 0 {
+			t.Fatalf("SetReadCursor advance failed: rc=%+v err=%v", rc2, err)
+		}
+		rcReg, err := s.messages.SetReadCursor("bob", "root", m1.ID)
+		if err != nil || rcReg.LastReadMessageID != treeMsgs[0].ID || rcReg.LastReadSeq != treeMsgs[0].Seq {
+			t.Fatalf("SetReadCursor regressed: rc=%+v err=%v", rcReg, err)
+		}
+		s.advanceClock(time.Second)
+		if _, err := s.messages.SetReadCursor("alice", "root", m1.ID); err != nil {
+			t.Fatalf("alice SetReadCursor failed: %v", err)
+		}
+		cursors, err := s.messages.ListChannelReadCursors("root")
+		if err != nil || len(cursors) != 2 || cursors[0].Identity != "alice" || cursors[1].Identity != "bob" {
+			t.Fatalf("ListChannelReadCursors unexpected: %+v err=%v", cursors, err)
+		}
 
-		// Direct message symmetry.
-		_, _, err = s.messages.Create(message.CreateInput{
+		// Direct message symmetry + DM read cursors (incoming-only unread + monotonic + pair isolation).
+		dm1, _, err := s.messages.Create(message.CreateInput{
 			ClientMsgID:       "33333333-3333-4333-8333-333333333333",
 			Scope:             message.ScopeDirect,
 			SenderIdentity:    "alice",
@@ -431,9 +447,45 @@ func runStoreContractSuite(t *testing.T, s storeSuite) {
 		if err != nil {
 			t.Fatalf("Create DM: %v", err)
 		}
+		dm2, _, err := s.messages.Create(message.CreateInput{
+			ClientMsgID:       "44444444-4444-4444-8444-444444444444",
+			Scope:             message.ScopeDirect,
+			SenderIdentity:    "alice",
+			RecipientIdentity: "bob",
+			Body:              "secret follow up",
+		})
+		if err != nil {
+			t.Fatalf("Create DM2: %v", err)
+		}
 		dmList, err := s.messages.ListDirectMessages("bob", "alice", message.ListOptions{})
-		if err != nil || len(dmList.Messages) != 1 || dmList.Messages[0].Body != "secret hi" {
+		if err != nil || len(dmList.Messages) != 2 || dmList.Messages[1].Body != "secret hi" {
 			t.Fatalf("ListDirectMessages symmetric failed: %+v err=%v", dmList, err)
+		}
+		aliceDM, err := s.messages.GetDirectReadCursor("alice", "bob")
+		if err != nil || aliceDM.UnreadCount != 0 {
+			t.Fatalf("alice own DMs should not be unread: %+v err=%v", aliceDM, err)
+		}
+		bobDM, err := s.messages.GetDirectReadCursor("bob", "alice")
+		if err != nil || bobDM.UnreadCount != 2 {
+			t.Fatalf("bob should have 2 incoming unread DMs: %+v err=%v", bobDM, err)
+		}
+		if _, _, err := s.messages.SetDirectReadCursor("bob", "alice", m1.ID); !errors.Is(err, message.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for channel msg in DM cursor, got %v", err)
+		}
+		if _, _, err := s.messages.SetDirectReadCursor("charlie", "bob", dm1.ID); !errors.Is(err, message.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for third-party DM msg in DM cursor, got %v", err)
+		}
+		bobSet, adv, err := s.messages.SetDirectReadCursor("bob", "alice", dm2.ID)
+		if err != nil || !adv || bobSet.LastReadSeq != dm2.Seq || bobSet.UnreadCount != 0 {
+			t.Fatalf("SetDirectReadCursor dm2 failed: cur=%+v adv=%v err=%v", bobSet, adv, err)
+		}
+		bobReg, adv, err := s.messages.SetDirectReadCursor("bob", "alice", dm1.ID)
+		if err != nil || adv || bobReg.LastReadMessageID != dm2.ID || bobReg.LastReadSeq != dm2.Seq {
+			t.Fatalf("SetDirectReadCursor regressed: cur=%+v adv=%v err=%v", bobReg, adv, err)
+		}
+		bobReloaded, err := s.messages.GetDirectReadCursor("bob", "alice")
+		if err != nil || bobReloaded.LastReadMessageID != dm2.ID || bobReloaded.UnreadCount != 0 {
+			t.Fatalf("GetDirectReadCursor after advance failed: %+v err=%v", bobReloaded, err)
 		}
 	})
 }
@@ -460,6 +512,7 @@ func TestStoreContracts_Postgres(t *testing.T) {
 
 	// Clean tables before running contract test so re-runs are isolated.
 	for _, table := range []string{
+		"dm_read_cursors",
 		"message_read_cursors",
 		"messages",
 		"channel_acls",
