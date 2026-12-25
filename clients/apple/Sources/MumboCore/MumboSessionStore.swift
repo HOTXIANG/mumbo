@@ -6276,6 +6276,9 @@ public final class MumboSessionStore: ObservableObject {
         }
         guard let token = activeJoinToken?.trimmingCharacters(in: .whitespacesAndNewlines),
               !token.isEmpty else {
+            if canModerateParticipants {
+                return await moderateMoveParticipant(participant, to: targetChannel, reason: reason)
+            }
             let message = "Join a voice channel before moving participants."
             moderationError = message
             showToast(message, type: .error)
@@ -6309,7 +6312,8 @@ public final class MumboSessionStore: ObservableObject {
             await refreshChannelsAndPresence()
             guard sessionScopeGeneration == expectedScope,
                   currentServerKey == expectedServerKey,
-                  activeBookmark?.identity == expectedIdentity else {
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == expectedToken else {
                 return false
             }
             showToast("Moved \(participant.displayName) to \(targetChannel.name)", type: .success)
@@ -6320,6 +6324,12 @@ public final class MumboSessionStore: ObservableObject {
                   activeBookmark?.identity == expectedIdentity,
                   activeJoinToken == expectedToken else {
                 return false
+            }
+            if case let MumboAPIError.httpError(statusCode, code, _) = error,
+               statusCode == 403,
+               code == "move_permission_denied",
+               canModerateParticipants {
+                return await moderateMoveParticipant(participant, to: targetChannel, reason: reason)
             }
             if case let MumboAPIError.httpError(statusCode, code, _) = error,
                statusCode == 403,
@@ -6377,6 +6387,10 @@ public final class MumboSessionStore: ObservableObject {
             moderationError = "Unable to resolve participant's current room."
             return false
         }
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let expectedToken = activeJoinToken
         do {
             _ = try await apiClient.adminMoveParticipant(
                 roomName: roomName,
@@ -6386,10 +6400,28 @@ public final class MumboSessionStore: ObservableObject {
                 bearerToken: adminBearerToken,
                 csrfToken: adminSession?.csrfToken
             )
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == expectedToken else {
+                return false
+            }
             await refreshChannelsAndPresence()
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == expectedToken else {
+                return false
+            }
             showToast("Moved \(participant.displayName) to \(targetChannel.name)", type: .success)
             return true
         } catch {
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == expectedToken else {
+                return false
+            }
             moderationError = "Move failed: \(error.localizedDescription)"
             showToast("Failed to move \(participant.displayName)", type: .error)
             return false

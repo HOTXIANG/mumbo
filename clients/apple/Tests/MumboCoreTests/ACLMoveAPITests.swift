@@ -453,4 +453,156 @@ final class ACLMoveAPITests: XCTestCase {
         XCTAssertNil(store.moderationError)
         XCTAssertNil(store.pendingMovePasswordPrompt)
     }
+
+    @MainActor
+    func testModeratorMoveWithoutJoinTokenRoutesToAdminEndpoint() async throws {
+        let suiteName = "ACLMoveAPITests.ModNoToken.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let client = makeMockClient()
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            apiClientFactory: { _ in client }
+        )
+
+        var adminMoveCalled = false
+        var aclMoveCalled = false
+
+        ACLMoveMockURLProtocol.install { [self] request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod, path) {
+            case ("GET", "/api/v1/server"):
+                return jsonResponse(
+                    for: request,
+                    json: #"{"name":"ModServer","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":2}"#
+                )
+            case ("GET", "/api/v1/channels"):
+                return jsonResponse(
+                    for: request,
+                    json: #"{"channels":[{"id":"root","name":"Lobby","room_name":"mumbo-root","description":"","position":0,"max_users":0,"created_at":"2026-12-25T00:00:00Z","my_permissions":{"traverse":true,"enter":true,"speak":true,"text_message":true,"screen_share":false,"screen_share_audio":false,"camera":false,"write_acl":false,"move":false}},{"id":"ops","parent_id":"root","name":"Ops","room_name":"mumbo-ops","description":"","position":1,"max_users":0,"created_at":"2026-12-25T00:00:00Z","my_permissions":{"traverse":true,"enter":true,"speak":true,"text_message":true,"screen_share":false,"screen_share_audio":false,"camera":false,"write_acl":false,"move":false}}]}"#
+                )
+            case ("GET", "/api/v1/presence"):
+                return jsonResponse(for: request, json: #"{"participants":[]}"#)
+            case ("POST", "/api/v1/admin/auth/login"):
+                return jsonResponse(
+                    for: request,
+                    json: #"{"subject":"mod","role":"moderator","auth_method":"cookie","csrf_token":"csrf-synth","expires_at":"2026-12-26T00:00:00Z"}"#
+                )
+            case ("POST", "/api/v1/channels/root/participants/bob/move"):
+                aclMoveCalled = true
+                return jsonResponse(
+                    for: request,
+                    status: 403,
+                    json: #"{"error":{"code":"move_permission_denied","message":"denied"}}"#
+                )
+            case ("POST", "/api/v1/admin/rooms/mumbo-root/participants/bob/move"):
+                adminMoveCalled = true
+                return jsonResponse(
+                    for: request,
+                    json: #"{"room_name":"mumbo-root","identity":"bob","action":"move","ok":true,"target_channel_id":"ops","destination_room":"mumbo-ops","move_mode":"sfu_move"}"#
+                )
+            default:
+                return jsonResponse(for: request, status: 404, json: #"{"error":{"code":"not_found","message":"missing"}}"#)
+            }
+        }
+
+        let bookmark = MumboServerBookmark(
+            name: "ModServer",
+            baseURLString: baseURL.absoluteString,
+            identity: "mod",
+            displayName: "Mod"
+        )
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        let loggedIn = await store.authenticateAdmin(token: "synth-admin-token")
+        XCTAssertTrue(loggedIn)
+        XCTAssertTrue(store.canModerateParticipants)
+
+        let bob = MumboParticipant(id: "bob", displayName: "Bob", channelID: "root")
+        let ops = try XCTUnwrap(store.channels.first(where: { $0.id == "ops" }))
+
+        let moved = await store.moveParticipant(bob, to: ops)
+        XCTAssertTrue(moved)
+        XCTAssertFalse(aclMoveCalled)
+        XCTAssertTrue(adminMoveCalled)
+        XCTAssertNil(store.moderationError)
+    }
+
+    @MainActor
+    func testModeratorMovePermissionDeniedFallsBackToAdminEndpoint() async throws {
+        let suiteName = "ACLMoveAPITests.ModFallback.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let client = makeMockClient()
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            apiClientFactory: { _ in client }
+        )
+
+        var aclMoveCalled = false
+        var adminMoveCalled = false
+
+        ACLMoveMockURLProtocol.install { [self] request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod, path) {
+            case ("GET", "/api/v1/server"):
+                return jsonResponse(
+                    for: request,
+                    json: #"{"name":"ModServer","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":2}"#
+                )
+            case ("GET", "/api/v1/channels"):
+                return jsonResponse(
+                    for: request,
+                    json: #"{"channels":[{"id":"root","name":"Lobby","room_name":"mumbo-root","description":"","position":0,"max_users":0,"created_at":"2026-12-25T00:00:00Z","my_permissions":{"traverse":true,"enter":true,"speak":true,"text_message":true,"screen_share":false,"screen_share_audio":false,"camera":false,"write_acl":false,"move":false}},{"id":"ops","parent_id":"root","name":"Ops","room_name":"mumbo-ops","description":"","position":1,"max_users":0,"created_at":"2026-12-25T00:00:00Z","my_permissions":{"traverse":true,"enter":true,"speak":true,"text_message":true,"screen_share":false,"screen_share_audio":false,"camera":false,"write_acl":false,"move":false}}]}"#
+                )
+            case ("GET", "/api/v1/presence"):
+                return jsonResponse(for: request, json: #"{"participants":[]}"#)
+            case ("POST", "/api/v1/admin/auth/login"):
+                return jsonResponse(
+                    for: request,
+                    json: #"{"subject":"mod","role":"moderator","auth_method":"cookie","csrf_token":"csrf-synth","expires_at":"2026-12-26T00:00:00Z"}"#
+                )
+            case ("POST", "/api/v1/channels/root/participants/bob/move"):
+                aclMoveCalled = true
+                return jsonResponse(
+                    for: request,
+                    status: 403,
+                    json: #"{"error":{"code":"move_permission_denied","message":"denied"}}"#
+                )
+            case ("POST", "/api/v1/admin/rooms/mumbo-root/participants/bob/move"):
+                adminMoveCalled = true
+                return jsonResponse(
+                    for: request,
+                    json: #"{"room_name":"mumbo-root","identity":"bob","action":"move","ok":true,"target_channel_id":"ops","destination_room":"mumbo-ops","move_mode":"sfu_move"}"#
+                )
+            default:
+                return jsonResponse(for: request, status: 404, json: #"{"error":{"code":"not_found","message":"missing"}}"#)
+            }
+        }
+
+        let bookmark = MumboServerBookmark(
+            name: "ModServer",
+            baseURLString: baseURL.absoluteString,
+            identity: "mod",
+            displayName: "Mod"
+        )
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        let loggedIn = await store.authenticateAdmin(token: "synth-admin-token")
+        XCTAssertTrue(loggedIn)
+        store.setActiveJoinToken("jwt.synthetic.mod-token")
+
+        let bob = MumboParticipant(id: "bob", displayName: "Bob", channelID: "root")
+        let ops = try XCTUnwrap(store.channels.first(where: { $0.id == "ops" }))
+
+        let moved = await store.moveParticipant(bob, to: ops)
+        XCTAssertTrue(moved)
+        XCTAssertTrue(aclMoveCalled)
+        XCTAssertTrue(adminMoveCalled)
+        XCTAssertNil(store.moderationError)
+    }
 }
