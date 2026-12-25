@@ -66,6 +66,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private string? _localIdentity;
     private string? _selectedInputDeviceId;
     private string? _selectedOutputDeviceId;
+    private AudioQualityProfile _audioQualityProfile = AudioQualityProfile.Voice;
+    private bool _hasLocalAudioQualityOverride;
     private uint _audioBitrateBps = AudioQualityDefaults.DefaultBitrateBps;
     private bool _hiResAudioEnabled;
     private bool _autoGainControlEnabled = true;
@@ -522,6 +524,22 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         }
     }
 
+    public AudioQualityProfile AudioQualityProfile
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.AudioQualityProfile;
+            }
+
+            lock (_sync)
+            {
+                return _audioQualityProfile;
+            }
+        }
+    }
+
     public uint AudioBitrateBps
     {
         get
@@ -699,6 +717,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         }
 
         bool useLegacyFallback = false;
+        string? tokenJson = null;
         ChannelSwitchStatus? connectingStatus = null;
         lock (_sync)
         {
@@ -715,6 +734,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             {
                 bool sameServer = _connectionState != VoiceConnectionState.Disconnected
                     && ChannelSwitchStatus.IsSameServerOrigin(_activeServerUrl, token.Url);
+                tokenJson = BuildConnectPayloadJson(token);
                 connectingStatus = _switchStatus with
                 {
                     Phase = ChannelSwitchPhase.ConnectingMedia,
@@ -741,7 +761,6 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             RaiseSwitchStatusChanged(connectingStatus);
         }
 
-        string tokenJson = JsonSerializer.Serialize(token);
         bool committed = false;
         bool fallbackAfterMissingEntryPoint = false;
         ChannelSwitchStatus? finalStatus = null;
@@ -766,7 +785,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     try
                     {
                         // Warm-switch path: intentionally NO synchronous _disconnectNative before connecting.
-                        code = _switchConnectNative(_handle, generation, tokenJson);
+                        code = _switchConnectNative(_handle, generation, tokenJson!);
                     }
                     catch (EntryPointNotFoundException)
                     {
@@ -998,7 +1017,6 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
         CancellationTokenSource? previousCts = null;
         Task? previousTask = null;
-        string tokenJson = JsonSerializer.Serialize(token);
         bool disconnectedPrevious = false;
         try
         {
@@ -1026,6 +1044,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                         disconnectedPrevious = true;
                     }
 
+                    string tokenJson = BuildConnectPayloadJson(token);
                     int code = _connectHandler is not null
                         ? _connectHandler(token)
                         : _connectNative(_handle, tokenJson);
@@ -1716,6 +1735,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _audioBitrateBps = storedBitrate;
                 _hiResAudioEnabled = hiResAudio;
                 _autoGainControlEnabled = postVadAgcEnabled;
+                _audioQualityProfile = AudioQualityDefaults.InferProfile(storedBitrate, hiResAudio);
+                _hasLocalAudioQualityOverride = true;
             }
         }, cancellationToken).ConfigureAwait(false);
 
@@ -1910,6 +1931,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 ? 0f
                 : rawLocalAudioLevel;
             LoopbackMode loopbackMode = LoopbackDefaults.ParseWireName(ReadOptionalString(root, "loopback_mode"));
+            string? audioProfileWire = ReadOptionalString(root, "audio_profile");
             double loopbackGain = root.TryGetProperty("loopback_gain", out JsonElement lbGainEl)
                 && lbGainEl.TryGetDouble(out double parsedGain)
                 ? LoopbackDefaults.ClampGain(parsedGain)
@@ -2020,7 +2042,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 LoopbackTelemetry: loopbackTelemetry,
                 PttActive: pttActive,
                 LocalMicPreviewActive: localMicPreviewActive,
-                LocalMicPreviewLevel: localMicPreviewLevel);
+                LocalMicPreviewLevel: localMicPreviewLevel,
+                AudioProfileWire: audioProfileWire);
             return true;
         }
     }
@@ -2165,6 +2188,17 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             ? snapshot.Identity
             : _localIdentity;
         bool nextPostVadGateOpen = snapshot.Participants.FirstOrDefault(p => p.IsLocal)?.IsSpeaking ?? false;
+        AudioQualityProfile nextAudioQualityProfile = _audioQualityProfile;
+        if (!_hasLocalAudioQualityOverride && !string.IsNullOrWhiteSpace(snapshot.AudioProfileWire))
+        {
+            string currentEngineWire = AudioQualityDefaults.ToVoiceEngineProfileWireName(
+                _audioQualityProfile,
+                _hiResAudioEnabled);
+            if (!string.Equals(currentEngineWire, snapshot.AudioProfileWire.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                nextAudioQualityProfile = AudioQualityDefaults.ParseProfile(snapshot.AudioProfileWire);
+            }
+        }
 
         if (_connectionState != snapshot.ConnectionState
             || !string.Equals(_activeChannelId, nextChannelId, StringComparison.Ordinal)
@@ -2175,6 +2209,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             || _isTransmitting != snapshot.Transmitting
             || _isPttActive != snapshot.PttActive
             || _isPostVadGateOpen != nextPostVadGateOpen
+            || _audioQualityProfile != nextAudioQualityProfile
             || _localMicPreviewActive != snapshot.LocalMicPreviewActive
             || !AudioLevelsEqual(_localMicPreviewLevel, snapshot.LocalMicPreviewLevel)
             || !AudioLevelsEqual(_localAudioLevel, snapshot.LocalAudioLevel)
@@ -2194,6 +2229,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             _isTransmitting = snapshot.Transmitting;
             _isPttActive = snapshot.PttActive;
             _isPostVadGateOpen = nextPostVadGateOpen;
+            _audioQualityProfile = nextAudioQualityProfile;
             _localMicPreviewActive = snapshot.LocalMicPreviewActive;
             _localMicPreviewLevel = snapshot.LocalMicPreviewLevel;
             _localAudioLevel = snapshot.LocalAudioLevel;
@@ -2557,6 +2593,43 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         return null;
     }
 
+    private string BuildConnectPayloadJson(JoinTokenResponse token)
+    {
+        uint effectiveBitrate = _audioBitrateBps == 0
+            ? AudioQualityDefaults.DefaultBitrateBps
+            : AudioQualityDefaults.ClampBitrateBps(_audioBitrateBps);
+        bool muted = _isMuted || _isDeafened;
+        var payload = new
+        {
+            url = token.Url,
+            token = token.Token,
+            channel_id = token.ChannelId,
+            room_name = token.RoomName,
+            identity = token.Identity,
+            display_name = token.DisplayName,
+            options = new
+            {
+                muted,
+                deafened = _isDeafened,
+                echo_cancellation = true,
+                noise_suppression = true,
+                auto_gain_control = _autoGainControlEnabled,
+                e2ee_enabled = token.E2eeEnabled,
+                e2ee_mode = string.IsNullOrWhiteSpace(token.E2eeMode) ? "none" : token.E2eeMode,
+                audio_profile = AudioQualityDefaults.ToVoiceEngineProfileWireName(
+                    _audioQualityProfile,
+                    _hiResAudioEnabled),
+                allow_screen_share = token.AllowScreenShare,
+                allow_video = token.AllowVideo,
+                auto_reconnect = true,
+                force_relay = false,
+                target_bitrate_bps = effectiveBitrate,
+                hi_res_audio = _hiResAudioEnabled,
+            },
+        };
+        return JsonSerializer.Serialize(payload);
+    }
+
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
 
     private void RaiseSwitchStatusChanged(ChannelSwitchStatus status) =>
@@ -2581,5 +2654,6 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         LoopbackTelemetry? LoopbackTelemetry = null,
         bool PttActive = false,
         bool LocalMicPreviewActive = false,
-        float LocalMicPreviewLevel = 0f);
+        float LocalMicPreviewLevel = 0f,
+        string? AudioProfileWire = null);
 }

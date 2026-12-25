@@ -84,6 +84,9 @@ public interface IVoiceTransport
     Task SetOutputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
 
+    AudioQualityProfile AudioQualityProfile =>
+        AudioQualityDefaults.InferProfile(AudioBitrateBps, HiResAudioEnabled);
+
     uint AudioBitrateBps => AudioQualityDefaults.DefaultBitrateBps;
 
     bool HiResAudioEnabled => false;
@@ -173,6 +176,8 @@ public sealed class MockVoiceTransport : IVoiceTransport
     public string? SelectedInputDeviceId { get; private set; }
 
     public string? SelectedOutputDeviceId { get; private set; }
+
+    public AudioQualityProfile AudioQualityProfile { get; private set; } = AudioQualityProfile.Voice;
 
     public uint AudioBitrateBps { get; private set; } = AudioQualityDefaults.DefaultBitrateBps;
 
@@ -366,6 +371,7 @@ public sealed class MockVoiceTransport : IVoiceTransport
             : AudioQualityDefaults.ClampBitrateBps(targetBitrateBps);
         HiResAudioEnabled = hiResAudio;
         AutoGainControlEnabled = postVadAgcEnabled;
+        AudioQualityProfile = AudioQualityDefaults.InferProfile(AudioBitrateBps, HiResAudioEnabled);
         RaiseStateChanged();
         return Task.CompletedTask;
     }

@@ -1067,6 +1067,15 @@ public sealed record AudioDeviceInfo(
     }
 }
 
+/// <summary>User-selectable audio quality preset profile aligned with <c>core/crates/mumbo-voice</c>.</summary>
+public enum AudioQualityProfile
+{
+    LowBandwidth = 0,
+    Voice = 1,
+    MusicHiFi = 2,
+    Custom = 3,
+}
+
 /// <summary>
 /// Shared Opus bitrate tiers and audio quality defaults aligned with the Apple benchmark
 /// and <c>core/crates/mumbo-voice</c> (<c>128_000</c> bps default, <c>12–510 kbps</c> range).
@@ -1074,7 +1083,10 @@ public sealed record AudioDeviceInfo(
 public static class AudioQualityDefaults
 {
     public const uint MinOpusBitrateBps = 12_000;
+    public const uint LowBandwidthBitrateBps = 12_000;
+    public const uint VoiceBitrateBps = 128_000;
     public const uint DefaultBitrateBps = 128_000;
+    public const uint MusicHiFiBitrateBps = 256_000;
     public const uint MaxOpusBitrateBps = 510_000;
 
     public static IReadOnlyList<uint> SupportedBitrateTiersBps { get; } =
@@ -1106,6 +1118,101 @@ public static class AudioQualityDefaults
         uint kbps = (uint)Math.Round(bps / 1_000.0);
         return bps == DefaultBitrateBps ? $"{kbps} kbps (Default)" : $"{kbps} kbps";
     }
+
+    public static string ToWireName(AudioQualityProfile profile) => profile switch
+    {
+        AudioQualityProfile.LowBandwidth => "low_bandwidth",
+        AudioQualityProfile.Voice => "voice",
+        AudioQualityProfile.MusicHiFi => "music_hifi",
+        AudioQualityProfile.Custom => "custom",
+        _ => "voice",
+    };
+
+    public static string ToVoiceEngineProfileWireName(AudioQualityProfile profile, bool hiResAudio) => profile switch
+    {
+        AudioQualityProfile.LowBandwidth => "low_bandwidth",
+        AudioQualityProfile.MusicHiFi => "music_hifi",
+        AudioQualityProfile.Custom => hiResAudio ? "music_hifi" : "voice",
+        _ => "voice",
+    };
+
+    public static AudioQualityProfile ParseProfile(string? raw) =>
+        raw?.Trim().ToLowerInvariant() switch
+        {
+            "low_bandwidth" => AudioQualityProfile.LowBandwidth,
+            "voice" => AudioQualityProfile.Voice,
+            "music_hifi" => AudioQualityProfile.MusicHiFi,
+            "custom" => AudioQualityProfile.Custom,
+            _ => AudioQualityProfile.Voice,
+        };
+
+    public static AudioQualityProfile InferProfile(uint bitrateBps, bool hiResAudio)
+    {
+        if (bitrateBps == LowBandwidthBitrateBps && !hiResAudio)
+        {
+            return AudioQualityProfile.LowBandwidth;
+        }
+
+        if (bitrateBps == VoiceBitrateBps && !hiResAudio)
+        {
+            return AudioQualityProfile.Voice;
+        }
+
+        if (bitrateBps == MusicHiFiBitrateBps && hiResAudio)
+        {
+            return AudioQualityProfile.MusicHiFi;
+        }
+
+        return AudioQualityProfile.Custom;
+    }
+
+    public static (uint BitrateBps, bool HiResAudio) GetPresetValues(
+        AudioQualityProfile profile,
+        uint fallbackBitrateBps,
+        bool fallbackHiRes) => profile switch
+    {
+        AudioQualityProfile.LowBandwidth => (LowBandwidthBitrateBps, false),
+        AudioQualityProfile.Voice => (VoiceBitrateBps, false),
+        AudioQualityProfile.MusicHiFi => (MusicHiFiBitrateBps, true),
+        AudioQualityProfile.Custom => (
+            ClampBitrateBps(fallbackBitrateBps == 0 ? DefaultBitrateBps : fallbackBitrateBps),
+            fallbackHiRes),
+        _ => (VoiceBitrateBps, false),
+    };
+
+    public static string FormatProfileLabel(AudioQualityProfile profile) => profile switch
+    {
+        AudioQualityProfile.LowBandwidth => "Low Bandwidth (12 kbps)",
+        AudioQualityProfile.Voice => "Voice (128 kbps)",
+        AudioQualityProfile.MusicHiFi => "Music / Hi-Fi (256 kbps)",
+        AudioQualityProfile.Custom => "Custom",
+        _ => "Voice (128 kbps)",
+    };
+
+    public static string FormatEffectiveSummary(
+        AudioQualityProfile profile,
+        uint bitrateBps,
+        bool hiResAudio,
+        bool effectivePostVadAgc)
+    {
+        uint clamped = ClampBitrateBps(bitrateBps == 0 ? DefaultBitrateBps : bitrateBps);
+        uint kbps = (uint)Math.Round(clamped / 1_000.0);
+        string profileName = profile switch
+        {
+            AudioQualityProfile.LowBandwidth => "Low Bandwidth",
+            AudioQualityProfile.Voice => "Voice",
+            AudioQualityProfile.MusicHiFi => "Music / Hi-Fi",
+            AudioQualityProfile.Custom => "Custom",
+            _ => "Voice",
+        };
+        string mode = hiResAudio ? "Stereo 48 kHz · Hi-Res" : "Mono 48 kHz · Voice";
+        string agc = effectivePostVadAgc
+            ? "Post-VAD AGC On"
+            : (hiResAudio ? "Post-VAD AGC Bypassed" : "Post-VAD AGC Off");
+        return string.Create(
+            System.Globalization.CultureInfo.InvariantCulture,
+            $"{profileName} · {kbps} kbps Opus · {mode} · {agc}");
+    }
 }
 
 /// <summary>Enumerated audio input/output devices and active selections from <c>mumbo-voice</c>.</summary>
@@ -1118,10 +1225,14 @@ public sealed record AudioDeviceList(
     public static AudioDeviceList Empty { get; } = new([], []);
 }
 
-/// <summary>Persisted user preferences for audio input/output devices.</summary>
+/// <summary>Persisted user preferences for audio input/output devices and audio quality settings.</summary>
 public sealed record AudioDevicePreferences(
     [property: JsonPropertyName("input_device_id")] string? InputDeviceId = null,
-    [property: JsonPropertyName("output_device_id")] string? OutputDeviceId = null);
+    [property: JsonPropertyName("output_device_id")] string? OutputDeviceId = null,
+    [property: JsonPropertyName("audio_profile")] string? AudioProfile = null,
+    [property: JsonPropertyName("audio_bitrate_bps")] uint? AudioBitrateBps = null,
+    [property: JsonPropertyName("hi_res_audio")] bool? HiResAudioEnabled = null,
+    [property: JsonPropertyName("auto_gain_control")] bool? AutoGainControlEnabled = null);
 
 /// <summary>Mutually exclusive audio loopback monitoring mode aligned with Apple benchmark.</summary>
 public enum LoopbackMode

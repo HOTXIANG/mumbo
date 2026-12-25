@@ -487,6 +487,272 @@ public sealed class AudioDeviceTests
         Assert.Null(session.SelectedInputDeviceId);
     }
 
+    [Fact]
+    public void AudioQualityProfile_HelpersAndClamping_MatchVoiceEngineContract()
+    {
+        Assert.Equal(12_000u, AudioQualityDefaults.LowBandwidthBitrateBps);
+        Assert.Equal(128_000u, AudioQualityDefaults.VoiceBitrateBps);
+        Assert.Equal(256_000u, AudioQualityDefaults.MusicHiFiBitrateBps);
+
+        Assert.Equal("low_bandwidth", AudioQualityDefaults.ToWireName(AudioQualityProfile.LowBandwidth));
+        Assert.Equal("voice", AudioQualityDefaults.ToWireName(AudioQualityProfile.Voice));
+        Assert.Equal("music_hifi", AudioQualityDefaults.ToWireName(AudioQualityProfile.MusicHiFi));
+        Assert.Equal("custom", AudioQualityDefaults.ToWireName(AudioQualityProfile.Custom));
+
+        Assert.Equal("low_bandwidth", AudioQualityDefaults.ToVoiceEngineProfileWireName(AudioQualityProfile.LowBandwidth, false));
+        Assert.Equal("voice", AudioQualityDefaults.ToVoiceEngineProfileWireName(AudioQualityProfile.Voice, false));
+        Assert.Equal("music_hifi", AudioQualityDefaults.ToVoiceEngineProfileWireName(AudioQualityProfile.MusicHiFi, true));
+        Assert.Equal("voice", AudioQualityDefaults.ToVoiceEngineProfileWireName(AudioQualityProfile.Custom, false));
+        Assert.Equal("music_hifi", AudioQualityDefaults.ToVoiceEngineProfileWireName(AudioQualityProfile.Custom, true));
+
+        Assert.Equal(AudioQualityProfile.LowBandwidth, AudioQualityDefaults.ParseProfile("LOW_BANDWIDTH"));
+        Assert.Equal(AudioQualityProfile.Voice, AudioQualityDefaults.ParseProfile("voice"));
+        Assert.Equal(AudioQualityProfile.MusicHiFi, AudioQualityDefaults.ParseProfile(" music_hifi "));
+        Assert.Equal(AudioQualityProfile.Custom, AudioQualityDefaults.ParseProfile("custom"));
+        Assert.Equal(AudioQualityProfile.Voice, AudioQualityDefaults.ParseProfile(null));
+        Assert.Equal(AudioQualityProfile.Voice, AudioQualityDefaults.ParseProfile(""));
+        Assert.Equal(AudioQualityProfile.Voice, AudioQualityDefaults.ParseProfile("unknown"));
+
+        Assert.Equal(AudioQualityProfile.LowBandwidth, AudioQualityDefaults.InferProfile(12_000, false));
+        Assert.Equal(AudioQualityProfile.Voice, AudioQualityDefaults.InferProfile(128_000, false));
+        Assert.Equal(AudioQualityProfile.MusicHiFi, AudioQualityDefaults.InferProfile(256_000, true));
+        Assert.Equal(AudioQualityProfile.Custom, AudioQualityDefaults.InferProfile(128_000, true));
+        Assert.Equal(AudioQualityProfile.Custom, AudioQualityDefaults.InferProfile(192_000, false));
+
+        Assert.Equal((12_000u, false), AudioQualityDefaults.GetPresetValues(AudioQualityProfile.LowBandwidth, 192_000, true));
+        Assert.Equal((128_000u, false), AudioQualityDefaults.GetPresetValues(AudioQualityProfile.Voice, 192_000, true));
+        Assert.Equal((256_000u, true), AudioQualityDefaults.GetPresetValues(AudioQualityProfile.MusicHiFi, 64_000, false));
+        Assert.Equal((12_000u, false), AudioQualityDefaults.GetPresetValues(AudioQualityProfile.Custom, 1_000, false));
+        Assert.Equal((510_000u, true), AudioQualityDefaults.GetPresetValues(AudioQualityProfile.Custom, 900_000, true));
+
+        Assert.Equal("Low Bandwidth (12 kbps)", AudioQualityDefaults.FormatProfileLabel(AudioQualityProfile.LowBandwidth));
+        Assert.Equal("Voice (128 kbps)", AudioQualityDefaults.FormatProfileLabel(AudioQualityProfile.Voice));
+        Assert.Equal("Music / Hi-Fi (256 kbps)", AudioQualityDefaults.FormatProfileLabel(AudioQualityProfile.MusicHiFi));
+        Assert.Equal("Custom", AudioQualityDefaults.FormatProfileLabel(AudioQualityProfile.Custom));
+
+        string summary = AudioQualityDefaults.FormatEffectiveSummary(
+            AudioQualityProfile.MusicHiFi,
+            256_000,
+            hiResAudio: true,
+            effectivePostVadAgc: false);
+        Assert.Contains("256 kbps", summary);
+        Assert.Contains("Hi-Res", summary);
+    }
+
+    [Fact]
+    public async Task SessionStore_AudioQualityPreferences_PersistAndRestoreAcrossRestart()
+    {
+        var prefStore = new StubAudioDevicePreferenceStore();
+        var firstTransport = new MockVoiceTransport();
+        using (var firstSession = new MumboSessionStore(
+            firstTransport,
+            new StubBookmarkStore(),
+            audioDevicePreferenceStore: prefStore))
+        {
+            await firstSession.SetAudioQualityProfileAsync(AudioQualityProfile.MusicHiFi);
+            Assert.Equal(AudioQualityProfile.MusicHiFi, firstSession.AudioQualityProfile);
+            Assert.Equal(256_000u, firstSession.AudioBitrateBps);
+            Assert.True(firstSession.HiResAudioEnabled);
+            Assert.Equal("music_hifi", prefStore.Saved?.AudioProfile);
+            Assert.Equal(256_000u, prefStore.Saved?.AudioBitrateBps);
+            Assert.True(prefStore.Saved?.HiResAudioEnabled);
+            Assert.True(prefStore.Saved?.AutoGainControlEnabled);
+
+            await firstSession.SetAudioBitrateBpsAsync(320_000);
+            await firstSession.SetAutoGainControlEnabledAsync(false);
+            Assert.Equal(AudioQualityProfile.Custom, firstSession.AudioQualityProfile);
+            Assert.Equal("custom", prefStore.Saved?.AudioProfile);
+            Assert.Equal(320_000u, prefStore.Saved?.AudioBitrateBps);
+            Assert.False(prefStore.Saved?.AutoGainControlEnabled);
+        }
+
+        // Simulate restart with fresh transport and session store.
+        var restoredTransport = new MockVoiceTransport();
+        using var restoredSession = new MumboSessionStore(
+            restoredTransport,
+            new StubBookmarkStore(),
+            audioDevicePreferenceStore: prefStore);
+        await restoredSession.RestoreAudioDevicePreferencesAsync();
+
+        Assert.Equal(AudioQualityProfile.Custom, restoredSession.AudioQualityProfile);
+        Assert.Equal(320_000u, restoredSession.AudioBitrateBps);
+        Assert.True(restoredSession.HiResAudioEnabled);
+        Assert.False(restoredSession.AutoGainControlEnabled);
+        Assert.Equal(AudioQualityProfile.Custom, restoredTransport.AudioQualityProfile);
+        Assert.Equal(320_000u, restoredTransport.AudioBitrateBps);
+        Assert.True(restoredTransport.HiResAudioEnabled);
+        Assert.False(restoredTransport.AutoGainControlEnabled);
+    }
+
+    [Fact]
+    public async Task AudioDevicePreferences_LegacyJsonDeserializesWithDefaults()
+    {
+        const string legacyJson = """{"input_device_id":"mic-legacy","output_device_id":"spk-legacy"}""";
+        AudioDevicePreferences? parsed = JsonSerializer.Deserialize<AudioDevicePreferences>(legacyJson);
+        Assert.NotNull(parsed);
+        Assert.Equal("mic-legacy", parsed!.InputDeviceId);
+        Assert.Equal("spk-legacy", parsed.OutputDeviceId);
+        Assert.Null(parsed.AudioProfile);
+        Assert.Null(parsed.AudioBitrateBps);
+        Assert.Null(parsed.HiResAudioEnabled);
+        Assert.Null(parsed.AutoGainControlEnabled);
+
+        var prefStore = new StubAudioDevicePreferenceStore(parsed);
+        var transport = new RecordingVoiceTransport(listHandler: () => AudioDeviceList.Empty);
+        using var session = new MumboSessionStore(
+            transport,
+            new StubBookmarkStore(),
+            audioDevicePreferenceStore: prefStore);
+        await session.RestoreAudioDevicePreferencesAsync();
+
+        Assert.Equal(AudioQualityProfile.Voice, session.AudioQualityProfile);
+        Assert.Equal(AudioQualityDefaults.DefaultBitrateBps, session.AudioBitrateBps);
+        Assert.False(session.HiResAudioEnabled);
+        Assert.True(session.AutoGainControlEnabled);
+    }
+
+    [Fact]
+    public async Task NativeVoiceTransport_ConnectAndSwitchConnect_EmitValidOptionsJson()
+    {
+        nint fakeHandle = new(99999);
+        string? lastConnectJson = null;
+        string? lastSwitchConnectJson = null;
+
+        using var transport = new NativeVoiceTransport(
+            fakeHandle,
+            connectNative: (_, json) =>
+            {
+                lastConnectJson = json;
+                return 0;
+            },
+            disconnectNative: _ => 0,
+            destroyNative: _ => { },
+            switchBeginNative: (_, _, _, _) => 1UL,
+            switchConnectNative: (_, _, json) =>
+            {
+                lastSwitchConnectJson = json;
+                return 0;
+            });
+
+        await transport.SetAudioQualityAsync(256_000, hiResAudio: true, postVadAgcEnabled: false);
+        Assert.Equal(AudioQualityProfile.MusicHiFi, transport.AudioQualityProfile);
+
+        var token = new JoinTokenResponse(
+            Url: "wss://livekit.example.com",
+            Token: "tok-test",
+            ChannelId: "ch-1",
+            RoomName: "mumbo-ch-1",
+            Identity: "alice",
+            DisplayName: "Alice",
+            ExpiresAt: "2030-01-01T00:00:00Z",
+            E2eeEnabled: true,
+            E2eeMode: "sframe_ratchet",
+            AllowScreenShare: true,
+            AllowVideo: false);
+
+        await transport.ConnectAsync(token);
+        Assert.NotNull(lastConnectJson);
+        AssertValidConnectOptions(
+            lastConnectJson!,
+            expectedProfile: "music_hifi",
+            expectedBitrate: 256_000,
+            expectedHiRes: true,
+            expectedAgc: false);
+
+        // Custom bitrate with Hi-Res off emits "voice" to the native voice engine.
+        await transport.SetAudioQualityAsync(192_000, hiResAudio: false, postVadAgcEnabled: true);
+        Assert.Equal(AudioQualityProfile.Custom, transport.AudioQualityProfile);
+
+        ulong gen = await transport.BeginChannelSwitchAsync("ch-2", "mumbo-ch-2", token.Url);
+        Assert.Equal(1UL, gen);
+        bool switched = await transport.ConnectChannelSwitchAsync(gen, token with { ChannelId = "ch-2", RoomName = "mumbo-ch-2" });
+        Assert.True(switched);
+        Assert.NotNull(lastSwitchConnectJson);
+        AssertValidConnectOptions(
+            lastSwitchConnectJson!,
+            expectedProfile: "voice",
+            expectedBitrate: 192_000,
+            expectedHiRes: false,
+            expectedAgc: true);
+    }
+
+    [Fact]
+    public async Task NativeVoiceTransport_StaleNativeAudioProfile_DoesNotRevertLocalOverride()
+    {
+        nint fakeHandle = new(99998);
+        string? lastConnectJson = null;
+        string stateJson = """{"state":"Connected","channel_id":"ch-1","room_name":"mumbo-ch-1","identity":"alice","audio_profile":"voice"}""";
+
+        using var transport = new NativeVoiceTransport(
+            fakeHandle,
+            connectNative: (_, json) =>
+            {
+                lastConnectJson = json;
+                return 0;
+            },
+            disconnectNative: _ => 0,
+            destroyNative: _ => { },
+            stateJsonProvider: () => stateJson);
+
+        // Before any local override, native snapshot profile is adopted.
+        Assert.True(transport.SyncFromNativeState());
+        Assert.Equal(AudioQualityProfile.Voice, transport.AudioQualityProfile);
+
+        // After explicit local override, a stale native "voice" snapshot must not revert MusicHiFi.
+        await transport.SetAudioQualityAsync(256_000, hiResAudio: true, postVadAgcEnabled: true);
+        Assert.Equal(AudioQualityProfile.MusicHiFi, transport.AudioQualityProfile);
+
+        stateJson = """{"state":"Connected","channel_id":"ch-1","room_name":"mumbo-ch-1","identity":"alice","audio_profile":"voice","muted":false,"deafened":false}""";
+        transport.SyncFromNativeState();
+        Assert.Equal(AudioQualityProfile.MusicHiFi, transport.AudioQualityProfile);
+
+        // Subsequent reconnect must still emit the overridden "music_hifi" profile.
+        var token = new JoinTokenResponse(
+            Url: "wss://livekit.example.com",
+            Token: "tok-test",
+            ChannelId: "ch-2",
+            RoomName: "mumbo-ch-2",
+            Identity: "alice",
+            DisplayName: "Alice",
+            ExpiresAt: "2030-01-01T00:00:00Z");
+        await transport.ConnectAsync(token);
+        Assert.NotNull(lastConnectJson);
+        AssertValidConnectOptions(
+            lastConnectJson!,
+            expectedProfile: "music_hifi",
+            expectedBitrate: 256_000,
+            expectedHiRes: true,
+            expectedAgc: true);
+    }
+
+    private static void AssertValidConnectOptions(
+        string payloadJson,
+        string expectedProfile,
+        uint expectedBitrate,
+        bool expectedHiRes,
+        bool expectedAgc)
+    {
+        using JsonDocument doc = JsonDocument.Parse(payloadJson);
+        JsonElement root = doc.RootElement;
+        Assert.Equal("wss://livekit.example.com", root.GetProperty("url").GetString());
+        Assert.True(root.TryGetProperty("options", out JsonElement opts));
+        Assert.Equal(expectedProfile, opts.GetProperty("audio_profile").GetString());
+        Assert.Equal(expectedBitrate, opts.GetProperty("target_bitrate_bps").GetUInt32());
+        Assert.Equal(expectedHiRes, opts.GetProperty("hi_res_audio").GetBoolean());
+        Assert.Equal(expectedAgc, opts.GetProperty("auto_gain_control").GetBoolean());
+        // Required non-default Rust VoiceMediaOptions fields must always be present.
+        Assert.True(opts.TryGetProperty("muted", out _));
+        Assert.True(opts.TryGetProperty("deafened", out _));
+        Assert.True(opts.TryGetProperty("echo_cancellation", out _));
+        Assert.True(opts.TryGetProperty("noise_suppression", out _));
+        Assert.True(opts.TryGetProperty("e2ee_enabled", out _));
+        Assert.True(opts.TryGetProperty("e2ee_mode", out _));
+        Assert.True(opts.TryGetProperty("allow_screen_share", out _));
+        Assert.True(opts.TryGetProperty("allow_video", out _));
+        Assert.True(opts.TryGetProperty("auto_reconnect", out _));
+        Assert.True(opts.TryGetProperty("force_relay", out _));
+    }
+
     private static Task RunOnDedicatedThreadAsync(Action action)
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

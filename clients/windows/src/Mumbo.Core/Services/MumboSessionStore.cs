@@ -95,6 +95,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private IReadOnlyList<AudioDeviceInfo> _outputDevices = [];
     private string? _selectedInputDeviceId;
     private string? _selectedOutputDeviceId;
+    private AudioQualityProfile _audioQualityProfile = AudioQualityProfile.Voice;
     private uint _audioBitrateBps = AudioQualityDefaults.DefaultBitrateBps;
     private bool _hiResAudioEnabled;
     private bool _autoGainControlEnabled = true;
@@ -477,6 +478,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         private set => SetProperty(ref _selectedOutputDeviceId, value);
     }
 
+    /// <summary>Selected audio quality preset profile (<c>LowBandwidth</c>, <c>Voice</c>, <c>MusicHiFi</c>, or <c>Custom</c>).</summary>
+    public AudioQualityProfile AudioQualityProfile
+    {
+        get => _audioQualityProfile;
+        private set => SetProperty(ref _audioQualityProfile, value);
+    }
+
     /// <summary>Target Opus audio bitrate in bps (<c>12_000..510_000</c>, default <c>128_000</c>).</summary>
     public uint AudioBitrateBps
     {
@@ -709,6 +717,56 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
         }
 
+        bool hasAudioQualityPrefs = prefs.AudioProfile is not null
+            || prefs.AudioBitrateBps is not null
+            || prefs.HiResAudioEnabled is not null
+            || prefs.AutoGainControlEnabled is not null;
+        if (hasAudioQualityPrefs)
+        {
+            AudioQualityProfile parsedProfile = prefs.AudioProfile is not null
+                ? AudioQualityDefaults.ParseProfile(prefs.AudioProfile)
+                : AudioQualityDefaults.InferProfile(
+                    prefs.AudioBitrateBps ?? _audioBitrateBps,
+                    prefs.HiResAudioEnabled ?? _hiResAudioEnabled);
+
+            (uint presetBitrate, bool presetHiRes) = AudioQualityDefaults.GetPresetValues(
+                parsedProfile,
+                _audioBitrateBps,
+                _hiResAudioEnabled);
+            uint rawBitrate = prefs.AudioBitrateBps ?? presetBitrate;
+            uint resolvedBitrate = rawBitrate == 0
+                ? AudioQualityDefaults.DefaultBitrateBps
+                : AudioQualityDefaults.ClampBitrateBps(rawBitrate);
+            bool resolvedHiRes = prefs.HiResAudioEnabled ?? presetHiRes;
+            bool resolvedAgc = prefs.AutoGainControlEnabled ?? _autoGainControlEnabled;
+
+            if (prefs.AudioProfile is null
+                || ((prefs.AudioBitrateBps is not null || prefs.HiResAudioEnabled is not null)
+                    && parsedProfile != AudioQualityProfile.Custom
+                    && (resolvedBitrate != presetBitrate || resolvedHiRes != presetHiRes)))
+            {
+                parsedProfile = AudioQualityDefaults.InferProfile(resolvedBitrate, resolvedHiRes);
+            }
+
+            try
+            {
+                await _transport.SetAudioQualityAsync(
+                    resolvedBitrate,
+                    resolvedHiRes,
+                    resolvedAgc,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Non-fatal: still update store properties so UI reflects persisted preferences.
+            }
+
+            AudioBitrateBps = resolvedBitrate;
+            HiResAudioEnabled = resolvedHiRes;
+            AutoGainControlEnabled = resolvedAgc;
+            AudioQualityProfile = parsedProfile;
+        }
+
         if (missingWarnings.Count > 0)
         {
             PushToast(
@@ -823,6 +881,29 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     }
 
     /// <summary>
+    /// Applies an audio quality preset profile (<c>LowBandwidth</c>, <c>Voice</c>, <c>MusicHiFi</c>, or <c>Custom</c>)
+    /// onto the voice transport and persists the selection.
+    /// </summary>
+    public async Task SetAudioQualityProfileAsync(
+        AudioQualityProfile profile,
+        CancellationToken cancellationToken = default)
+    {
+        (uint bitrate, bool hiRes) = AudioQualityDefaults.GetPresetValues(
+            profile,
+            _audioBitrateBps,
+            _hiResAudioEnabled);
+        await _transport.SetAudioQualityAsync(
+            bitrate,
+            hiRes,
+            _autoGainControlEnabled,
+            cancellationToken).ConfigureAwait(false);
+        AudioBitrateBps = bitrate;
+        HiResAudioEnabled = hiRes;
+        AudioQualityProfile = profile;
+        SaveAudioDevicePreferences();
+    }
+
+    /// <summary>
     /// Updates Opus bitrate, Hi-Res Audio mode, and speech-only post-VAD AGC on the voice transport.
     /// Passing <c>0</c> for <paramref name="targetBitrateBps"/> resets to <see cref="AudioQualityDefaults.DefaultBitrateBps"/>.
     /// </summary>
@@ -843,6 +924,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         AudioBitrateBps = clamped;
         HiResAudioEnabled = hiResAudio;
         AutoGainControlEnabled = postVadAgcEnabled;
+        AudioQualityProfile = AudioQualityDefaults.InferProfile(clamped, hiResAudio);
+        SaveAudioDevicePreferences();
     }
 
     public Task SetAudioBitrateBpsAsync(uint bitrateBps, CancellationToken cancellationToken = default) =>
@@ -957,7 +1040,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private void SaveAudioDevicePreferences() =>
         _audioDevicePreferenceStore?.Save(new AudioDevicePreferences(
             InputDeviceId: _selectedInputDeviceId,
-            OutputDeviceId: _selectedOutputDeviceId));
+            OutputDeviceId: _selectedOutputDeviceId,
+            AudioProfile: AudioQualityDefaults.ToWireName(_audioQualityProfile),
+            AudioBitrateBps: _audioBitrateBps,
+            HiResAudioEnabled: _hiResAudioEnabled,
+            AutoGainControlEnabled: _autoGainControlEnabled));
 
     private async Task<(bool Success, string? ErrorMessage)> TryApplyInputDeviceAsync(
         string? deviceId,
