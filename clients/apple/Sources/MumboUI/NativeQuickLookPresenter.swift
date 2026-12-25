@@ -443,7 +443,7 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
     @Published public private(set) var lastErrorMessage: String?
 
     public weak var frameStore: MumboQuickLookFrameStore?
-    public let prefetchCache: AttachmentPrefetchCache?
+    public var prefetchCache: AttachmentPrefetchCache?
     weak var anchorView: MacQuickLookAnchorNSView?
     var activePanelForTesting: (() -> MacQuickLookPanelPointerTarget?)?
 
@@ -457,6 +457,7 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
     private var ownsPanelControl = false
 
     public var isComposerFocusedProvider: (() -> Bool)?
+    public var isTargetOpenAllowed: ((String) -> Bool)?
     public var onSpacebarOpenRequest: ((String) -> Void)?
     public var onStateChanged: ((Bool) -> Void)?
 
@@ -508,23 +509,58 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
     public enum LocalKeyAction: Equatable, Sendable {
         case passThrough
         case openSpacebarTarget(String)
+        case blockedSpacebarTarget(String)
         case closePanel
         case stepPanel(Int)
     }
 
-    /// Presents the in-app `QLPreviewPanel` for `attachmentIDs[initialIndex]` only after the
-    /// complete `.original` file on disk, true pixel `CGSize`, and crisp `transitionImage` are
-    /// ready. Already-cached sibling attachments are loaded before the single initial
-    /// `makeKeyAndOrderFront(nil)` call to prevent reload flicker and window-size jumps.
+    /// Presents the in-app `QLPreviewPanel` for `attachmentIDs[initialIndex]`.
+    /// When `targetID` already has its complete `.original` file cached locally in `prefetchCache`,
+    /// the panel opens synchronously with zero network wait and includes all already-cached siblings
+    /// immediately (loading any remaining uncached siblings in the background without blocking).
+    /// When `requireCachedOriginal` is `true`, opening is blocked if `targetID`'s `.original` is
+    /// not yet cached locally.
     public func present(
         attachmentIDs: [String],
         initialIndex: Int,
         metadataByID: [String: MumboAttachment],
+        requireCachedOriginal: Bool = false,
         loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data
     ) {
         guard attachmentIDs.indices.contains(initialIndex) else { return }
 
         let targetID = attachmentIDs[initialIndex]
+
+        // Strict ready-cache gate: refuse to open empty/lagging panel when `.original` is not ready.
+        if requireCachedOriginal {
+            guard let cache = prefetchCache,
+                  case let .ready(cachedURL) = cache.originalDownloadState(for: targetID) else {
+                return
+            }
+            presentSynchronouslyFromCachedURL(
+                cachedURL,
+                targetID: targetID,
+                attachmentIDs: attachmentIDs,
+                initialIndex: initialIndex,
+                metadataByID: metadataByID,
+                loadData: loadData
+            )
+            return
+        }
+
+        // Zero-wait synchronous fast path when `.original` is already cached locally.
+        if let cache = prefetchCache, let cachedURL = cache.cachedOriginalFileURL(for: targetID) {
+            presentSynchronouslyFromCachedURL(
+                cachedURL,
+                targetID: targetID,
+                attachmentIDs: attachmentIDs,
+                initialIndex: initialIndex,
+                metadataByID: metadataByID,
+                loadData: loadData
+            )
+            return
+        }
+
         // Deterministically close and clear any prior session (and its assign pointers / temp files)
         // before beginning a replacement fetch so a failed replacement never leaves a stale panel open.
         cleanupSession(closePanelIfOwned: true)
@@ -639,6 +675,81 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         }
     }
 
+    private func presentSynchronouslyFromCachedURL(
+        _ cachedURL: URL,
+        targetID: String,
+        attachmentIDs: [String],
+        initialIndex: Int,
+        metadataByID: [String: MumboAttachment],
+        loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data
+    ) {
+        cleanupSession(closePanelIfOwned: true)
+
+        let exporter = MumboPreviewFileExporter(
+            registerTerminationObserver: true,
+            cleanupOnDeinit: true
+        )
+        sessionExporter = exporter
+        lastErrorMessage = nil
+        openingAttachmentID = nil
+
+        guard let generation = stateMachine.beginOpen(
+            attachmentIDs: attachmentIDs,
+            initialIndex: initialIndex
+        ) else {
+            cleanupSession(closePanelIfOwned: true)
+            return
+        }
+        onStateChanged?(true)
+
+        let backingScale = resolvedBackingScale()
+        let initialItem = buildPreviewItem(
+            attachmentID: targetID,
+            orderIndex: initialIndex,
+            fileURL: cachedURL,
+            metadata: metadataByID[targetID],
+            backingScale: backingScale
+        )
+
+        var initialItems: [MacQuickLookPreviewItem] = [initialItem]
+        var uncachedSiblings: [(Int, String)] = []
+
+        if attachmentIDs.count > 1 {
+            for (idx, attID) in attachmentIDs.enumerated() where idx != initialIndex {
+                if let siblingURL = prefetchCache?.cachedOriginalFileURL(for: attID) {
+                    initialItems.append(
+                        buildPreviewItem(
+                            attachmentID: attID,
+                            orderIndex: idx,
+                            fileURL: siblingURL,
+                            metadata: metadataByID[attID],
+                            backingScale: backingScale
+                        )
+                    )
+                } else {
+                    uncachedSiblings.append((idx, attID))
+                }
+            }
+        }
+
+        initialItems.sort { $0.orderIndex < $1.orderIndex }
+        let selectedPreviewIndex = initialItems.firstIndex(where: { $0.attachmentID == targetID }) ?? 0
+
+        previewItems = initialItems
+        showSharedPanel(selectIndex: selectedPreviewIndex)
+
+        if !uncachedSiblings.isEmpty {
+            loadSiblings(
+                uncachedSiblings: uncachedSiblings,
+                generation: generation,
+                exporter: exporter,
+                metadataByID: metadataByID,
+                backingScale: backingScale,
+                loadData: loadData
+            )
+        }
+    }
+
     /// Dismisses the active Quick Look panel and deterministically removes its scoped temp files.
     public func dismiss() {
         cleanupSession(closePanelIfOwned: true)
@@ -682,7 +793,8 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         isComposerFocused: Bool,
         isOtherTextInputFocused: Bool,
         hasMarkedText: Bool,
-        stateMachine: MumboQuickLookStateMachine
+        stateMachine: MumboQuickLookStateMachine,
+        isTargetAllowed: ((String) -> Bool)? = nil
     ) -> LocalKeyAction {
         let flags = modifierFlags.intersection(.deviceIndependentFlagsMask)
         let hasModifiers = !flags.intersection([.command, .control, .option]).isEmpty
@@ -700,6 +812,9 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
             case .close:
                 return (panelIsKey || ownsPanelControl) ? .closePanel : .passThrough
             case let .open(attachmentID):
+                if let isTargetAllowed, !isTargetAllowed(attachmentID) {
+                    return .blockedSpacebarTarget(attachmentID)
+                }
                 return .openSpacebarTarget(attachmentID)
             }
         }
@@ -749,7 +864,22 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
             isComposerFocused: isComposerFocused,
             isOtherTextInputFocused: isOtherTextInput,
             hasMarkedText: hasMarkedText,
-            stateMachine: stateMachine
+            stateMachine: stateMachine,
+            isTargetAllowed: { [weak self] attachmentID in
+                guard let self else { return false }
+                if let cache = self.prefetchCache {
+                    let gate = MumboQuickLookOpenGate.evaluate(
+                        state: cache.originalDownloadState(for: attachmentID)
+                    )
+                    if !gate.isAllowed {
+                        return false
+                    }
+                }
+                if let isTargetOpenAllowed = self.isTargetOpenAllowed {
+                    return isTargetOpenAllowed(attachmentID)
+                }
+                return true
+            }
         )
 
         switch action {
@@ -757,6 +887,8 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
             return event
         case let .openSpacebarTarget(attachmentID):
             onSpacebarOpenRequest?(attachmentID)
+            return nil
+        case .blockedSpacebarTarget:
             return nil
         case .closePanel:
             dismiss()

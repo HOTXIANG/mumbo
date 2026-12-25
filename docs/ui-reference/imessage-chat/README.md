@@ -114,7 +114,47 @@
 
 ---
 
-## 6. Cross-Platform Replication Checklist (Wave 17C)
+## 6. Eager `.original` Download, Disabled-Until-Ready & Retry Spec (`#555`)
+
+> **Source baseline:** `clients/apple/Sources/MumboUI/{AttachmentPrefetchCache.swift,IMessagePhotoStackView.swift,ImageAttachmentSupport.swift,NativeQuickLookPresenter.swift,MessagesView.swift}`.
+> **Cross-platform rule:** Downstream replication (`#556` — Windows, Linux, Web, Android) must faithfully mirror this lifecycle, visual badge placement, disabled-until-ready gate, and Retry affordance using native platform SDKs.
+
+### Download Lifecycle & State Machine (`MumboOriginalDownloadState`)
+
+| State | Inline Preview | Quick Look Open (Click / Tap / Spacebar) | Visual Badge (`MumboOriginalDownloadBadge`) |
+| --- | --- | :---: | --- |
+| `.idle` (not yet queued or LRU-evicted) | `.thumb` shown immediately at true aspect ratio; eager `.original` download auto-enqueues on message receipt / timeline load (newest-first, **not** deferred to hover/click) | **Blocked** (tap/click or Spacebar re-enqueues `.original` download; never disabled permanently) | **Hidden** (no perpetual spinner on LRU eviction) |
+| `.downloading` | `.thumb` remains crisp and unobstructed (zero full-photo dark veil) | **Blocked / disabled** | Dark-frosted downloading pill |
+| `.ready(URL)` | Upgraded to Retina-decoded `.original` from local disk; `MumboQuickLookFrameStore` image refreshed | **Allowed — instant zero-wait open** from local disk with matched source-frame zoom transition (already-cached siblings included immediately without blocking on unready siblings) | **Hidden** (fade `easeOut(0.16s)` / Reduce Motion fade) |
+| `.failed(String)` | `.thumb` preserved; passive re-renders do **not** infinitely auto-retry | **Blocked** (tapping card or Retry pill re-attempts `.original` download at front of queue) | Red-tinted frosted Retry pill |
+
+### Concurrency, Security & Cancellation Invariants
+
+1. **Deduplication & bounded queue:** `AttachmentPrefetchCache.enqueueEagerOriginalDownloads(...)` deduplicates per `attachmentID`, caps concurrent background downloads at `defaultMaxConcurrentEagerDownloads = 4`, preserves `0700` temp-directory / `0600` file permissions, enforces bounded memory (`64 MB / 128 items`) & disk (`128 MB / 128 items`) LRU eviction, and emits zero-secret sanitized failure messages (`"Request timed out"`, `"Network connection lost"`, `"Unable to reach server"`, `"Download failed"`).
+2. **Unhover non-cancellation:** Moving the pointer off an image card (`cancelPrefetch(attachmentID:)`) **never** cancels an eager `.original` download.
+3. **Deterministic session teardown:** Switching channels (`clearForChannelSwitch()`), switching servers/identities (`clearForServerSwitch()`), disconnecting, or quitting (`clearAll()`) advances `epoch`, cancels all active and queued eager downloads, removes temp files, and emits `.idle` resets so late async responses never recreate files.
+4. **Responsive multi-image browsing:** While `.original` downloads run in the background, Photo Stack cycling (horizontal drag `>= 48pt`, hover chevrons, Left/Right arrows) and Stack ↔ Grid toggle remain 100% interactive. Background stack cards still cycle forward on click/tap. Each grid tile independently tracks its own `.original` readiness state.
+5. **VoiceOver accessibility:**
+   - Downloading: appends `"Downloading full-resolution image"` to label and hint; hides `"Open in Quick Look"` custom action.
+   - Failed: appends `"Full-resolution download failed"` to label, sets hint `"Activate to retry downloading full-resolution image"`, and exposes `"Retry download"` custom action.
+   - Ready: standard label + `"Click or press Space to open in Quick Look"` (macOS) / `"Double-tap to open in Quick Look"` (iOS).
+
+### Badge Visual Tokens (Light & Dark Consistent Over Any Photo)
+
+| Token | Downloading Pill | Failed / Retry Pill |
+| --- | --- | --- |
+| Shape | `Capsule()` | `Capsule()` |
+| Backdrop fill | `.ultraThinMaterial` + `#000000 @ 0.46` | `.ultraThinMaterial` + `systemRed @ 0.72` |
+| Inner border | `0.75 pt` `#FFFFFF @ 0.24` | `0.75 pt` `#FFFFFF @ 0.30` |
+| Drop shadow | `#000000 @ 0.24`, radius `4 pt`, y `1 pt` | `#000000 @ 0.28`, radius `4 pt`, y `1 pt` |
+| Foreground | `#FFFFFF` mini spinner + `"Downloading…"` (`caption2.weight(.semibold)`, 1 line) | `#FFFFFF` `arrow.clockwise` (`10 pt` bold) + `"Retry"` (`caption2.weight(.semibold)`, 1 line) |
+| Padding (single / stack top) | `8 pt` horizontal, `4 pt` vertical, `5 pt` spacing | `9 pt` horizontal, `4 pt` vertical, `4 pt` spacing |
+| Padding (2-col grid tile) | `7 pt` horizontal, `3.5 pt` vertical, `4 pt` spacing | `7 pt` horizontal, `3.5 pt` vertical, `4 pt` spacing |
+| Placement & inset | `.bottomTrailing`, `8 pt` (single / stack top) or `6 pt` (grid tile) | `.bottomTrailing`, `8 pt` (single / stack top) or `6 pt` (grid tile) |
+
+---
+
+## 7. Cross-Platform Replication Checklist (Wave 17C)
 
 - [ ] **Web (`#508`):** Grouped CSS border-radius (`18px` / `5px`) + SVG/CSS Bézier tails, centered time headers, hover/swipe timestamps, `prefers-reduced-motion` fallbacks, 3-dot CSS wave capsule, floating jump button, and fanned Photo Stack with Stack/Grid toggle & keyboard cycling.
 - [ ] **Windows (`#509`, WinUI 3):** Custom `Path` bubble geometry with RTL mirroring, Acrylic/Mica translucent incoming/typing surfaces, spring animations via `Composition` / `ImplicitAnimations`, Reduce Motion check (`UISettings.AnimationsEnabled`), fanned Photo Stack with `1 / N` badge & Spacebar viewer handoff.

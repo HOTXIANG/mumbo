@@ -714,6 +714,467 @@ final class QuickLookPreloadAndRetinaTests: XCTestCase {
         }
         XCTAssertEqual(counter.count, 2)
     }
+
+    // MARK: - Issue #555 Eager Original Downloads, Gating, Retry & Cancellation
+
+    func testEagerOriginalDownloadStartsDeduplicatesAndRespectsBoundedConcurrency() async throws {
+        let cache = AttachmentPrefetchCache(
+            baseDirectory: tempRootURL,
+            maxConcurrentEagerDownloads: 2,
+            registerTerminationObserver: false,
+            cleanupOnDeinit: true
+        )
+        let pngData = try makePNGData(width: 240, height: 180)
+        let gate = AsyncGate()
+        let tracker = ConcurrencyTracker()
+        let counter = FetchCounterByID()
+
+        let stream = cache.stateChanges()
+        let collector = StateChangeCollector()
+        let observerTask = Task {
+            for await change in stream {
+                collector.append(change)
+            }
+        }
+
+        // Enqueue 4 attachments with duplicates; max concurrency must stay <= 2.
+        let ids = ["e-1", "e-2", "e-3", "e-4", "e-1", "e-2"]
+        let meta = Dictionary(uniqueKeysWithValues: ["e-1", "e-2", "e-3", "e-4"].map { ($0, makeMetadata(id: $0)) })
+        cache.enqueueEagerOriginalDownloads(attachmentIDs: ids, metadataByID: meta) { id, variant in
+            XCTAssertEqual(variant, .original)
+            counter.increment(id)
+            tracker.enter()
+            await gate.wait()
+            tracker.leave()
+            return pngData
+        }
+
+        // Immediately after enqueueing, all 4 attachments report `.downloading` (blocking Quick Look open).
+        for id in ["e-1", "e-2", "e-3", "e-4"] {
+            XCTAssertEqual(cache.originalDownloadState(for: id), .downloading)
+            XCTAssertEqual(MumboQuickLookOpenGate.evaluate(state: cache.originalDownloadState(for: id)), .blockedDownloading)
+        }
+
+        // Wait briefly for the first wave to enter loader.
+        for _ in 0..<50 where tracker.current < 2 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertLessThanOrEqual(tracker.peak, 2)
+        XCTAssertEqual(cache.eagerActiveCount, 2)
+        XCTAssertEqual(cache.eagerQueuedCount, 2)
+
+        // Calling enqueue again while running must NOT duplicate downloads.
+        cache.enqueueEagerOriginalDownloads(attachmentIDs: ["e-1", "e-3"], metadataByID: meta) { id, _ in
+            counter.increment(id)
+            return pngData
+        }
+
+        // Unhover (`cancelPrefetch`) MUST NOT cancel an eager download!
+        cache.cancelPrefetch(attachmentID: "e-1")
+        cache.cancelPrefetch(attachmentID: "e-2")
+
+        await gate.open()
+
+        for _ in 0..<100 where ["e-1", "e-2", "e-3", "e-4"].contains(where: { !cache.originalDownloadState(for: $0).isReady }) {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertLessThanOrEqual(tracker.peak, 2)
+        XCTAssertEqual(cache.eagerActiveCount, 0)
+        XCTAssertEqual(cache.eagerQueuedCount, 0)
+
+        for id in ["e-1", "e-2", "e-3", "e-4"] {
+            XCTAssertEqual(counter.count(for: id), 1, "Expected exactly one eager download for \(id)")
+            let state = cache.originalDownloadState(for: id)
+            guard case let .ready(url) = state else {
+                XCTFail("Expected .ready for \(id), got \(state)")
+                return
+            }
+            XCTAssertEqual(MumboQuickLookOpenGate.evaluate(state: state), .allowed(url))
+            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+            XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        }
+
+        observerTask.cancel()
+        let recorded = collector.snapshot()
+        XCTAssertTrue(recorded.contains(where: { $0.attachmentID == "e-1" && $0.state == .downloading }))
+        XCTAssertTrue(recorded.contains(where: { $0.attachmentID == "e-4" && $0.state.isReady }))
+    }
+
+    func testEagerOriginalDownloadFailureSuppressesAutoRetryAndSupportsExplicitRetry() async throws {
+        let cache = AttachmentPrefetchCache(
+            baseDirectory: tempRootURL,
+            registerTerminationObserver: false,
+            cleanupOnDeinit: true
+        )
+        let pngData = try makePNGData(width: 200, height: 120)
+        let attempts = FetchCounter()
+
+        // First attempt fails with a secret-like URL error; surfaced message must be sanitized.
+        cache.enqueueEagerOriginalDownloads(
+            attachmentIDs: ["flaky-1"],
+            metadataByID: ["flaky-1": makeMetadata(id: "flaky-1")]
+        ) { _, _ in
+            attempts.increment()
+            throw URLError(.timedOut, userInfo: [NSURLErrorFailingURLStringErrorKey: "https://example.invalid/api?token=TOP_SECRET"])
+        }
+
+        for _ in 0..<50 where !cache.originalDownloadState(for: "flaky-1").isFailed {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        let failedState = cache.originalDownloadState(for: "flaky-1")
+        guard case let .failed(reason) = failedState else {
+            XCTFail("Expected .failed state, got \(failedState)")
+            return
+        }
+        XCTAssertEqual(reason, "Request timed out")
+        XCTAssertFalse(reason.contains("TOP_SECRET"))
+        XCTAssertEqual(MumboQuickLookOpenGate.evaluate(state: failedState), .retryRequired(reason))
+        XCTAssertEqual(attempts.count, 1)
+
+        // Passive re-enqueue must NOT trigger an infinite retry loop.
+        cache.enqueueEagerOriginalDownloads(
+            attachmentIDs: ["flaky-1"],
+            metadataByID: ["flaky-1": makeMetadata(id: "flaky-1")]
+        ) { _, _ in
+            attempts.increment()
+            return pngData
+        }
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertEqual(attempts.count, 1)
+        XCTAssertTrue(cache.originalDownloadState(for: "flaky-1").isFailed)
+
+        // Explicit Retry succeeds and unlocks Quick Look immediately.
+        cache.retryOriginalDownload(
+            attachmentID: "flaky-1",
+            metadata: makeMetadata(id: "flaky-1")
+        ) { _, _ in
+            attempts.increment()
+            return pngData
+        }
+
+        for _ in 0..<50 where !cache.originalDownloadState(for: "flaky-1").isReady {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertTrue(cache.originalDownloadState(for: "flaky-1").isReady)
+        XCTAssertTrue(MumboQuickLookOpenGate.evaluate(state: cache.originalDownloadState(for: "flaky-1")).isAllowed)
+    }
+
+    func testEagerOriginalDownloadCancelledCleanlyOnChannelSwitch() async throws {
+        let cache = AttachmentPrefetchCache(
+            baseDirectory: tempRootURL,
+            maxConcurrentEagerDownloads: 1,
+            registerTerminationObserver: false,
+            cleanupOnDeinit: true
+        )
+        let pngData = try makePNGData(width: 120, height: 120)
+        let gate = AsyncGate()
+
+        cache.enqueueEagerOriginalDownloads(
+            attachmentIDs: ["ch-1-a", "ch-1-b"],
+            metadataByID: [:]
+        ) { _, _ in
+            await gate.wait()
+            return pngData
+        }
+
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(cache.originalDownloadState(for: "ch-1-a"), .downloading)
+        XCTAssertEqual(cache.originalDownloadState(for: "ch-1-b"), .downloading)
+
+        // Channel switch cancels both active and queued eager downloads and clears state to `.idle`.
+        cache.clearForChannelSwitch()
+        XCTAssertEqual(cache.eagerActiveCount, 0)
+        XCTAssertEqual(cache.eagerQueuedCount, 0)
+        XCTAssertEqual(cache.originalDownloadState(for: "ch-1-a"), .idle)
+        XCTAssertEqual(cache.originalDownloadState(for: "ch-1-b"), .idle)
+
+        await gate.open()
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        XCTAssertEqual(cache.diskItemCount, 0)
+        XCTAssertNil(cache.currentDirectoryURL)
+        XCTAssertEqual(cache.originalDownloadState(for: "ch-1-a"), .idle)
+        XCTAssertEqual(cache.originalDownloadState(for: "ch-1-b"), .idle)
+    }
+
+    func testStaleEpochTrackerCannotClobberNewEpochActiveEagerEntry() async throws {
+        let cache = AttachmentPrefetchCache(
+            baseDirectory: tempRootURL,
+            maxConcurrentEagerDownloads: 1,
+            registerTerminationObserver: false,
+            cleanupOnDeinit: true
+        )
+        let pngData = try makePNGData(width: 120, height: 120)
+        let oldGate = AsyncGate()
+        let newGate = AsyncGate()
+        let newAttempts = FetchCounter()
+
+        // Epoch 0: start eager download for "dup-id".
+        cache.enqueueEagerOriginalDownloads(
+            attachmentIDs: ["dup-id"],
+            metadataByID: [:]
+        ) { _, _ in
+            await oldGate.wait()
+            return pngData
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(cache.eagerActiveCount, 1)
+
+        // Channel switch bumps epoch to 1 and immediately re-enqueues the same ID in epoch 1.
+        cache.clearForChannelSwitch()
+        XCTAssertEqual(cache.eagerActiveCount, 0)
+
+        cache.enqueueEagerOriginalDownloads(
+            attachmentIDs: ["dup-id"],
+            metadataByID: [:]
+        ) { _, _ in
+            newAttempts.increment()
+            await newGate.wait()
+            return pngData
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(cache.eagerActiveCount, 1)
+        XCTAssertEqual(newAttempts.count, 1)
+
+        // Now let the cancelled epoch 0 tracker finish; it MUST NOT remove epoch 1's active entry!
+        await oldGate.open()
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(cache.eagerActiveCount, 1)
+        XCTAssertEqual(cache.originalDownloadState(for: "dup-id"), .downloading)
+
+        // Re-enqueueing in epoch 1 must still deduplicate (zero second download!).
+        cache.enqueueEagerOriginalDownloads(
+            attachmentIDs: ["dup-id"],
+            metadataByID: [:]
+        ) { _, _ in
+            newAttempts.increment()
+            return pngData
+        }
+        XCTAssertEqual(newAttempts.count, 1)
+
+        // Finish epoch 1 cleanly.
+        await newGate.open()
+        for _ in 0..<50 where !cache.originalDownloadState(for: "dup-id").isReady {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(cache.eagerActiveCount, 0)
+        XCTAssertTrue(cache.originalDownloadState(for: "dup-id").isReady)
+    }
+
+    func testDiskLRUEvictionEmitsIdleDistinctFromDownloadingAndAllowsReDownload() async throws {
+        let pngData = try makePNGData(width: 100, height: 100)
+        let cache = AttachmentPrefetchCache(
+            baseDirectory: tempRootURL,
+            maxDiskBytes: pngData.count * 2 + 64,
+            maxDiskItems: 1,
+            registerTerminationObserver: false,
+            cleanupOnDeinit: true
+        )
+
+        let stream = cache.stateChanges()
+        let collector = StateChangeCollector()
+        let observerTask = Task {
+            for await change in stream {
+                collector.append(change)
+            }
+        }
+
+        // Store first item -> ready.
+        _ = try cache.storeOriginalData(pngData, attachmentID: "evict-1", mimeType: "image/png")
+        XCTAssertTrue(cache.originalDownloadState(for: "evict-1").isReady)
+
+        // Storing second item evicts "evict-1" -> emits `.idle` (NOT `.downloading`).
+        _ = try cache.storeOriginalData(pngData, attachmentID: "evict-2", mimeType: "image/png")
+        XCTAssertEqual(cache.originalDownloadState(for: "evict-1"), .idle)
+        XCTAssertFalse(cache.originalDownloadState(for: "evict-1").isDownloading)
+        XCTAssertEqual(
+            MumboQuickLookOpenGate.evaluate(state: cache.originalDownloadState(for: "evict-1")),
+            .blockedNotReady
+        )
+
+        // Explicit retry / re-enqueue transitions evicted item `.idle -> .downloading -> .ready`.
+        cache.retryOriginalDownload(attachmentID: "evict-1") { _, _ in pngData }
+        for _ in 0..<50 where !cache.originalDownloadState(for: "evict-1").isReady {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(cache.originalDownloadState(for: "evict-1").isReady)
+
+        observerTask.cancel()
+        let recorded = collector.snapshot()
+        XCTAssertTrue(recorded.contains(where: { $0.attachmentID == "evict-1" && $0.state == .idle }))
+        XCTAssertTrue(recorded.contains(where: { $0.attachmentID == "evict-1" && $0.state.isReady }))
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testMacQuickLookBlocksUnreadyAndSpacebarWhileOpeningReadySynchronously() async throws {
+        final class SpyPanel: MacQuickLookPanelPointerTarget {
+            var qlDataSourceObject: AnyObject?
+            var qlDelegateObject: AnyObject?
+            var presentCount = 0
+            var reloadOnlyCount = 0
+            var currentIndex = 0
+            var orderOutCount = 0
+            func orderOutPanel() { orderOutCount += 1 }
+            func updatePanelAfterPresent(selectIndex: Int) {
+                presentCount += 1
+                currentIndex = selectIndex
+            }
+            func currentPreviewIndex() -> Int? { currentIndex }
+            func reloadPreviewItemsOnly(preservingIndex index: Int?) {
+                reloadOnlyCount += 1
+                if let index { currentIndex = index }
+            }
+        }
+
+        let cache = AttachmentPrefetchCache(
+            baseDirectory: tempRootURL,
+            registerTerminationObserver: false,
+            cleanupOnDeinit: true
+        )
+        let frameStore = MumboQuickLookFrameStore()
+        let controller = MacQuickLookPanelController(prefetchCache: cache)
+        controller.frameStore = frameStore
+        let spy = SpyPanel()
+        controller.activePanelForTesting = { spy }
+
+        let pngData = try makePNGData(width: 800, height: 600)
+        let counter = FetchCounter()
+
+        // 1. Strict gate blocks `.idle` when `requireCachedOriginal: true`.
+        controller.present(
+            attachmentIDs: ["gated-1"],
+            initialIndex: 0,
+            metadataByID: ["gated-1": makeMetadata(id: "gated-1", width: 800, height: 600)],
+            requireCachedOriginal: true
+        ) { _, _ in
+            counter.increment()
+            return pngData
+        }
+        XCTAssertEqual(spy.presentCount, 0)
+        XCTAssertEqual(counter.count, 0)
+
+        // 2. Spacebar action blocks unready hovered image (returns `.blockedSpacebarTarget`, never `.openSpacebarTarget`).
+        var stateMachine = MumboQuickLookStateMachine()
+        stateMachine.setHovered("gated-1")
+        let blockedKey = MacQuickLookPanelController.resolveLocalKeyAction(
+            keyCode: 49,
+            modifierFlags: [],
+            ownsKeyWindow: true,
+            panelIsKey: false,
+            ownsPanelControl: false,
+            isComposerFocused: false,
+            isOtherTextInputFocused: false,
+            hasMarkedText: false,
+            stateMachine: stateMachine,
+            isTargetAllowed: { id in
+                MumboQuickLookOpenGate.evaluate(state: cache.originalDownloadState(for: id)).isAllowed
+            }
+        )
+        XCTAssertEqual(blockedKey, .blockedSpacebarTarget("gated-1"))
+
+        // 3. Populate cache for "gated-1" (ready) while sibling "gated-2" remains unready.
+        _ = try cache.storeOriginalData(pngData, attachmentID: "gated-1", mimeType: "image/png")
+        let allowedKey = MacQuickLookPanelController.resolveLocalKeyAction(
+            keyCode: 49,
+            modifierFlags: [],
+            ownsKeyWindow: true,
+            panelIsKey: false,
+            ownsPanelControl: false,
+            isComposerFocused: false,
+            isOtherTextInputFocused: false,
+            hasMarkedText: false,
+            stateMachine: stateMachine,
+            isTargetAllowed: { id in
+                MumboQuickLookOpenGate.evaluate(state: cache.originalDownloadState(for: id)).isAllowed
+            }
+        )
+        XCTAssertEqual(allowedKey, .openSpacebarTarget("gated-1"))
+
+        // 4. Synchronous zero-wait open from local disk (no sleep needed!) + updates frameStore image.
+        let siblingGate = AsyncGate()
+        controller.present(
+            attachmentIDs: ["gated-1", "gated-2"],
+            initialIndex: 0,
+            metadataByID: [
+                "gated-1": makeMetadata(id: "gated-1", width: 800, height: 600),
+                "gated-2": makeMetadata(id: "gated-2", width: 800, height: 600)
+            ],
+            requireCachedOriginal: true
+        ) { _, _ in
+            counter.increment()
+            await siblingGate.wait()
+            return pngData
+        }
+        XCTAssertEqual(spy.presentCount, 1)
+        XCTAssertNil(controller.openingAttachmentID)
+        XCTAssertEqual(controller.numberOfPreviewItems(in: nil), 1)
+        XCTAssertNotNil(frameStore.image(for: "gated-1"))
+
+        // Unblock background sibling load; verify zero re-present flicker.
+        await siblingGate.open()
+        for _ in 0..<50 where controller.numberOfPreviewItems(in: nil) < 2 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(controller.numberOfPreviewItems(in: nil), 2)
+        XCTAssertEqual(spy.presentCount, 1)
+        XCTAssertEqual(spy.reloadOnlyCount, 1)
+        XCTAssertEqual(counter.count, 1) // Only sibling "gated-2" fetched!
+
+        controller.dismiss()
+    }
+    #endif
+}
+
+private final class ConcurrencyTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = 0
+    private var maxActive = 0
+
+    var current: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return active
+    }
+
+    var peak: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return maxActive
+    }
+
+    func enter() {
+        lock.lock()
+        active += 1
+        maxActive = max(maxActive, active)
+        lock.unlock()
+    }
+
+    func leave() {
+        lock.lock()
+        active = max(0, active - 1)
+        lock.unlock()
+    }
+}
+
+private final class StateChangeCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var changes: [MumboOriginalDownloadStateChange] = []
+
+    func append(_ change: MumboOriginalDownloadStateChange) {
+        lock.lock()
+        changes.append(change)
+        lock.unlock()
+    }
+
+    func snapshot() -> [MumboOriginalDownloadStateChange] {
+        lock.lock()
+        defer { lock.unlock() }
+        return changes
+    }
 }
 
 private final class FetchCounter: @unchecked Sendable {
