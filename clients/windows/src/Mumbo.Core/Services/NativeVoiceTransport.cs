@@ -36,6 +36,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private readonly Func<nint, int> _stopLocalMicPreviewNative;
     private readonly Func<nint, bool> _isLocalMicPreviewActiveNative;
     private readonly Func<nint, float> _localMicPreviewLevelNative;
+    private readonly Func<nint, string, string, string?, ulong> _switchBeginNative;
+    private readonly Func<nint, ulong, string, int> _switchConnectNative;
+    private readonly Func<nint, ulong, int> _switchCancelNative;
+    private readonly Func<nint, string?> _switchStatusJsonNative;
     private readonly Func<string?>? _stateJsonProvider;
     private readonly Func<JoinTokenResponse, int>? _connectHandler;
     private readonly Func<int>? _disconnectHandler;
@@ -51,6 +55,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private Task? _pollTask;
     private nint _handle;
     private bool _disposed;
+    private bool _warmSwitchSupported;
+    private ulong _activeSwitchGeneration;
+    private ulong _localNextSwitchGeneration;
+    private string? _activeServerUrl;
+    private ChannelSwitchStatus _switchStatus = ChannelSwitchStatus.Idle;
     private VoiceConnectionState _connectionState = VoiceConnectionState.Disconnected;
     private string? _activeChannelId;
     private string? _activeRoomName;
@@ -88,6 +97,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _stopLocalMicPreviewNative = MumboVoiceNative.StopLocalMicPreview;
         _isLocalMicPreviewActiveNative = MumboVoiceNative.IsLocalMicPreviewActive;
         _localMicPreviewLevelNative = MumboVoiceNative.GetLocalMicPreviewLevel;
+        _switchBeginNative = MumboVoiceNative.SwitchBegin;
+        _switchConnectNative = MumboVoiceNative.SwitchConnect;
+        _switchCancelNative = MumboVoiceNative.SwitchCancel;
+        _switchStatusJsonNative = MumboVoiceNative.GetSwitchStatusJson;
+        _warmSwitchSupported = true;
         _pollInterval = DefaultPollInterval;
     }
 
@@ -104,7 +118,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<nint, int>? stopLocalMicPreviewNative = null,
         Func<nint, bool>? isLocalMicPreviewActiveNative = null,
         Func<nint, float>? localMicPreviewLevelNative = null,
-        Func<nint, uint, bool, bool, int>? setAudioQualityNative = null)
+        Func<nint, uint, bool, bool, int>? setAudioQualityNative = null,
+        Func<nint, string, string, string?, ulong>? switchBeginNative = null,
+        Func<nint, ulong, string, int>? switchConnectNative = null,
+        Func<nint, ulong, int>? switchCancelNative = null,
+        Func<nint, string?>? switchStatusJsonNative = null)
     {
         _handle = handle;
         _connectNative = connectNative ?? throw new ArgumentNullException(nameof(connectNative));
@@ -118,6 +136,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _stopLocalMicPreviewNative = stopLocalMicPreviewNative ?? (_ => 0);
         _isLocalMicPreviewActiveNative = isLocalMicPreviewActiveNative ?? (_ => false);
         _localMicPreviewLevelNative = localMicPreviewLevelNative ?? (_ => 0f);
+        _warmSwitchSupported = switchBeginNative is not null && switchConnectNative is not null;
+        _switchBeginNative = switchBeginNative ?? ((_, _, _, _) => 0UL);
+        _switchConnectNative = switchConnectNative ?? ((_, _, _) => -1);
+        _switchCancelNative = switchCancelNative ?? ((_, _) => 0);
+        _switchStatusJsonNative = switchStatusJsonNative ?? (_ => null);
         _stateJsonProvider = stateJsonProvider ?? (() => null);
         _pollInterval = DefaultPollInterval;
     }
@@ -136,8 +159,13 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _stopLocalMicPreviewNative = _ => 0;
         _isLocalMicPreviewActiveNative = _ => false;
         _localMicPreviewLevelNative = _ => 0f;
+        _switchBeginNative = (_, _, _, _) => 0UL;
+        _switchConnectNative = (_, _, _) => -1;
+        _switchCancelNative = (_, _) => 0;
+        _switchStatusJsonNative = _ => null;
         _pollInterval = DefaultPollInterval;
         _fallback.StateChanged += OnFallbackStateChanged;
+        _fallback.SwitchStatusChanged += OnFallbackSwitchStatusChanged;
     }
 
     internal NativeVoiceTransport(
@@ -168,6 +196,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _stopLocalMicPreviewNative = stopLocalMicPreviewNative ?? (_ => 0);
         _isLocalMicPreviewActiveNative = isLocalMicPreviewActiveNative ?? (_ => false);
         _localMicPreviewLevelNative = localMicPreviewLevelNative ?? (_ => 0f);
+        _switchBeginNative = (_, _, _, _) => 0UL;
+        _switchConnectNative = (_, _, _) => -1;
+        _switchCancelNative = (_, _) => 0;
+        _switchStatusJsonNative = _ => null;
         _stateJsonProvider = stateJsonProvider ?? throw new ArgumentNullException(nameof(stateJsonProvider));
         TimeSpan resolvedInterval = pollInterval ?? DefaultPollInterval;
         if (resolvedInterval <= TimeSpan.Zero)
@@ -556,6 +588,362 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
     public event EventHandler? StateChanged;
 
+    public event EventHandler<ChannelSwitchStatus>? SwitchStatusChanged;
+
+    public ChannelSwitchStatus ChannelSwitchStatus
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.ChannelSwitchStatus;
+            }
+
+            lock (_sync)
+            {
+                return _switchStatus;
+            }
+        }
+    }
+
+    public async Task<ulong> BeginChannelSwitchAsync(
+        string targetChannelId,
+        string targetRoomName,
+        string? targetServerUrl,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return await _fallback.BeginChannelSwitchAsync(
+                targetChannelId,
+                targetRoomName,
+                targetServerUrl,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        if (string.IsNullOrWhiteSpace(targetChannelId) || string.IsNullOrWhiteSpace(targetRoomName))
+        {
+            return 0UL;
+        }
+
+        ulong gen = 0UL;
+        ChannelSwitchStatus? updatedStatus = null;
+        await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                ThrowIfDisposed();
+                if (!_warmSwitchSupported || _handle == nint.Zero)
+                {
+                    return;
+                }
+
+                try
+                {
+                    gen = _switchBeginNative(_handle, targetChannelId, targetRoomName, targetServerUrl);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    _warmSwitchSupported = false;
+                    return;
+                }
+
+                if (gen == 0UL)
+                {
+                    return;
+                }
+
+                _activeSwitchGeneration = gen;
+                _localNextSwitchGeneration = Math.Max(_localNextSwitchGeneration, gen);
+                bool sameServer = _connectionState != VoiceConnectionState.Disconnected
+                    && ChannelSwitchStatus.IsSameServerOrigin(_activeServerUrl, targetServerUrl);
+                updatedStatus = ReadSwitchStatusLocked() ?? new ChannelSwitchStatus(
+                    Phase: ChannelSwitchPhase.RequestingToken,
+                    SwitchGeneration: gen,
+                    Progress: ChannelSwitchPhase.RequestingToken.GetDefaultProgress(),
+                    TargetChannelId: targetChannelId,
+                    TargetRoomName: targetRoomName,
+                    WarmAudioRetained: false,
+                    SameServer: sameServer,
+                    Error: null,
+                    UpdatedAtMs: (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                _switchStatus = updatedStatus;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        if (updatedStatus is not null)
+        {
+            RaiseSwitchStatusChanged(updatedStatus);
+        }
+
+        return gen;
+    }
+
+    public async Task<bool> ConnectChannelSwitchAsync(
+        ulong generation,
+        JoinTokenResponse token,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(token);
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return await _fallback.ConnectChannelSwitchAsync(generation, token, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        bool useLegacyFallback = false;
+        ChannelSwitchStatus? connectingStatus = null;
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            if (!_warmSwitchSupported || _handle == nint.Zero || generation == 0UL)
+            {
+                useLegacyFallback = true;
+            }
+            else if (generation != _activeSwitchGeneration)
+            {
+                return false;
+            }
+            else
+            {
+                bool sameServer = _connectionState != VoiceConnectionState.Disconnected
+                    && ChannelSwitchStatus.IsSameServerOrigin(_activeServerUrl, token.Url);
+                connectingStatus = _switchStatus with
+                {
+                    Phase = ChannelSwitchPhase.ConnectingMedia,
+                    SwitchGeneration = generation,
+                    Progress = Math.Max(_switchStatus.Progress, ChannelSwitchPhase.ConnectingMedia.GetDefaultProgress()),
+                    TargetChannelId = token.ChannelId,
+                    TargetRoomName = token.RoomName,
+                    SameServer = sameServer,
+                    Error = null,
+                    UpdatedAtMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                };
+                _switchStatus = connectingStatus;
+            }
+        }
+
+        if (useLegacyFallback)
+        {
+            await ConnectAsync(token, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        if (connectingStatus is not null)
+        {
+            RaiseSwitchStatusChanged(connectingStatus);
+        }
+
+        string tokenJson = JsonSerializer.Serialize(token);
+        bool committed = false;
+        bool fallbackAfterMissingEntryPoint = false;
+        ChannelSwitchStatus? finalStatus = null;
+        CancellationTokenSource? staleCts = null;
+        Task? staleTask = null;
+
+        try
+        {
+            await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                lock (_sync)
+                {
+                    ThrowIfDisposed();
+                    if (generation != _activeSwitchGeneration)
+                    {
+                        committed = false;
+                        return;
+                    }
+
+                    int code;
+                    try
+                    {
+                        // Warm-switch path: intentionally NO synchronous _disconnectNative before connecting.
+                        code = _switchConnectNative(_handle, generation, tokenJson);
+                    }
+                    catch (EntryPointNotFoundException)
+                    {
+                        _warmSwitchSupported = false;
+                        _activeSwitchGeneration = 0;
+                        fallbackAfterMissingEntryPoint = true;
+                        return;
+                    }
+
+                    if (code != 0)
+                    {
+                        string rawError = ExtractNativeLastErrorLocked()
+                            ?? $"mumbo_voice_switch_connect failed with code {code}.";
+                        string safeError = ChannelSwitchStatus.SanitizeError(rawError);
+                        ChannelSwitchStatus? nativeSnap = ReadSwitchStatusLocked();
+                        finalStatus = nativeSnap is { Phase: ChannelSwitchPhase.Failed }
+                            ? nativeSnap
+                            : _switchStatus with
+                            {
+                                Phase = ChannelSwitchPhase.Failed,
+                                Error = safeError,
+                                WarmAudioRetained = false,
+                                UpdatedAtMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                            };
+                        _switchStatus = finalStatus;
+                        if (_activeSwitchGeneration == generation)
+                        {
+                            _activeSwitchGeneration = 0;
+                        }
+
+                        TrySyncFromNativeStateLocked(allowDisconnect: true, out _, out _);
+                        throw new InvalidOperationException(safeError);
+                    }
+
+                    ChannelSwitchStatus? postSnap = ReadSwitchStatusLocked();
+                    if (postSnap is not null
+                        && postSnap.SwitchGeneration != 0
+                        && postSnap.SwitchGeneration != generation)
+                    {
+                        // Superseded natively while connecting; leave active room untouched.
+                        committed = false;
+                        return;
+                    }
+
+                    bool sameServer = _connectionState != VoiceConnectionState.Disconnected
+                        && ChannelSwitchStatus.IsSameServerOrigin(_activeServerUrl, token.Url);
+                    _connectionState = VoiceConnectionState.Connected;
+                    _activeChannelId = token.ChannelId;
+                    _activeRoomName = token.RoomName;
+                    _activeServerUrl = token.Url;
+                    _localIdentity = token.Identity;
+                    _isPttActive = false;
+                    _isPostVadGateOpen = false;
+                    _localMicPreviewActive = false;
+                    _localMicPreviewLevel = 0f;
+                    _lastSnapshotJson = null;
+                    _nativeParticipants =
+                    [
+                        new ParticipantState(
+                            Identity: token.Identity,
+                            DisplayName: string.IsNullOrWhiteSpace(token.DisplayName) ? token.Identity : token.DisplayName,
+                            IsSpeaking: false,
+                            IsMuted: _isMuted,
+                            IsDeafened: _isDeafened,
+                            IsLocal: true),
+                    ];
+
+                    TrySyncFromNativeStateLocked(allowDisconnect: false, out _, out _);
+                    (staleCts, staleTask) = StartPollingLocked();
+
+                    finalStatus = postSnap is { SwitchGeneration: var g } && g == generation
+                        ? postSnap with
+                        {
+                            Phase = ChannelSwitchPhase.Ready,
+                            Progress = 1.0f,
+                        }
+                        : new ChannelSwitchStatus(
+                            Phase: ChannelSwitchPhase.Ready,
+                            SwitchGeneration: generation,
+                            Progress: 1.0f,
+                            TargetChannelId: token.ChannelId,
+                            TargetRoomName: token.RoomName,
+                            WarmAudioRetained: sameServer,
+                            SameServer: sameServer,
+                            Error: null,
+                            UpdatedAtMs: (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    _switchStatus = finalStatus;
+                    if (_activeSwitchGeneration == generation)
+                    {
+                        _activeSwitchGeneration = 0;
+                    }
+
+                    committed = true;
+                }
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            CancelAndDisposeWhenDone(staleCts, staleTask);
+            if (finalStatus is not null)
+            {
+                RaiseSwitchStatusChanged(finalStatus);
+            }
+
+            throw;
+        }
+
+        CancelAndDisposeWhenDone(staleCts, staleTask);
+
+        if (fallbackAfterMissingEntryPoint)
+        {
+            await ConnectAsync(token, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        if (finalStatus is not null)
+        {
+            RaiseSwitchStatusChanged(finalStatus);
+        }
+
+        if (committed)
+        {
+            RaiseStateChanged();
+        }
+
+        return committed;
+    }
+
+    public async Task CancelChannelSwitchAsync(ulong generation = 0, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            await _fallback.CancelChannelSwitchAsync(generation, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        ChannelSwitchStatus? updatedStatus = null;
+        await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                ThrowIfDisposed();
+                if (_warmSwitchSupported && _handle != nint.Zero)
+                {
+                    try
+                    {
+                        _ = _switchCancelNative(_handle, generation);
+                    }
+                    catch (EntryPointNotFoundException)
+                    {
+                        _warmSwitchSupported = false;
+                    }
+                }
+
+                if (_activeSwitchGeneration != 0 && (generation == 0 || generation == _activeSwitchGeneration))
+                {
+                    _activeSwitchGeneration = 0;
+                    updatedStatus = ChannelSwitchStatus.Idle with
+                    {
+                        SwitchGeneration = _localNextSwitchGeneration,
+                        UpdatedAtMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    };
+                    _switchStatus = updatedStatus;
+                }
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        if (updatedStatus is not null)
+        {
+            RaiseSwitchStatusChanged(updatedStatus);
+        }
+    }
+
     /// <summary>
     /// Attempts to initialize the native <c>mumbo_voice</c> handle and falls back to
     /// <see cref="MockVoiceTransport"/> if the native library is unavailable.
@@ -619,6 +1007,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                         _connectionState = VoiceConnectionState.Disconnected;
                         _activeChannelId = null;
                         _activeRoomName = null;
+                        _activeServerUrl = null;
                         _localIdentity = null;
                         _isTransmitting = false;
                         _localAudioLevel = 0f;
@@ -638,6 +1027,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     _connectionState = VoiceConnectionState.Connected;
                     _activeChannelId = token.ChannelId;
                     _activeRoomName = token.RoomName;
+                    _activeServerUrl = token.Url;
                     _localIdentity = token.Identity;
                     _isPttActive = false;
                     _isPostVadGateOpen = false;
@@ -706,12 +1096,36 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
         CancellationTokenSource? pollCts = null;
         Task? pollTask = null;
+        ChannelSwitchStatus? resetSwitchStatus = null;
         await Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             lock (_sync)
             {
                 ThrowIfDisposed();
+                if (_warmSwitchSupported && _handle != nint.Zero && _activeSwitchGeneration != 0)
+                {
+                    try
+                    {
+                        _ = _switchCancelNative(_handle, 0);
+                    }
+                    catch (EntryPointNotFoundException)
+                    {
+                        _warmSwitchSupported = false;
+                    }
+                }
+
+                if (_activeSwitchGeneration != 0 || !_switchStatus.IsIdle)
+                {
+                    _activeSwitchGeneration = 0;
+                    resetSwitchStatus = ChannelSwitchStatus.Idle with
+                    {
+                        SwitchGeneration = _localNextSwitchGeneration,
+                        UpdatedAtMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    };
+                    _switchStatus = resetSwitchStatus;
+                }
+
                 (pollCts, pollTask) = DetachPollingLocked();
                 _ = _disconnectHandler is not null
                     ? _disconnectHandler()
@@ -719,6 +1133,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _connectionState = VoiceConnectionState.Disconnected;
                 _activeChannelId = null;
                 _activeRoomName = null;
+                _activeServerUrl = null;
                 _localIdentity = null;
                 _isTransmitting = false;
                 _isPttActive = false;
@@ -732,6 +1147,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         }, cancellationToken).ConfigureAwait(false);
 
         await StopPollingAsync(pollCts, pollTask).ConfigureAwait(false);
+        if (resetSwitchStatus is not null)
+        {
+            RaiseSwitchStatusChanged(resetSwitchStatus);
+        }
+
         RaiseStateChanged();
     }
 
@@ -1620,9 +2040,12 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             if (disposing)
             {
                 (pollCts, pollTask) = DetachPollingLocked();
+                _activeSwitchGeneration = 0;
+                _switchStatus = ChannelSwitchStatus.Idle;
                 _connectionState = VoiceConnectionState.Disconnected;
                 _activeChannelId = null;
                 _activeRoomName = null;
+                _activeServerUrl = null;
                 _localIdentity = null;
                 _isTransmitting = false;
                 _isPttActive = false;
@@ -1641,6 +2064,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             if (_fallback is not null)
             {
                 _fallback.StateChanged -= OnFallbackStateChanged;
+                _fallback.SwitchStatusChanged -= OnFallbackSwitchStatusChanged;
                 if (_fallback is IDisposable disposableFallback)
                 {
                     disposableFallback.Dispose();
@@ -2076,6 +2500,28 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
     private void OnFallbackStateChanged(object? sender, EventArgs e) => RaiseStateChanged();
 
+    private void OnFallbackSwitchStatusChanged(object? sender, ChannelSwitchStatus status) =>
+        RaiseSwitchStatusChanged(status);
+
+    private ChannelSwitchStatus? ReadSwitchStatusLocked()
+    {
+        if (!_warmSwitchSupported || _handle == nint.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            string? json = _switchStatusJsonNative(_handle);
+            return ChannelSwitchStatus.TryParseJson(json, out ChannelSwitchStatus? parsed) ? parsed : null;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            _warmSwitchSupported = false;
+            return null;
+        }
+    }
+
     private string? ExtractNativeLastErrorLocked()
     {
         string? json = ReadNativeStateJsonLocked();
@@ -2102,6 +2548,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     }
 
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
+
+    private void RaiseSwitchStatusChanged(ChannelSwitchStatus status) =>
+        SwitchStatusChanged?.Invoke(this, status);
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
 

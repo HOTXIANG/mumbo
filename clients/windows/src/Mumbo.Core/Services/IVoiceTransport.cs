@@ -24,6 +24,44 @@ public interface IVoiceTransport
 
     event EventHandler? StateChanged;
 
+    /// <summary>Redacted snapshot of the latest client-initiated warm channel switch transition.</summary>
+    ChannelSwitchStatus ChannelSwitchStatus => ChannelSwitchStatus.Idle;
+
+    /// <summary>Raised whenever <see cref="ChannelSwitchStatus"/> transitions to a new phase or state.</summary>
+    event EventHandler<ChannelSwitchStatus>? SwitchStatusChanged
+    {
+        add { }
+        remove { }
+    }
+
+    /// <summary>
+    /// Starts or supersedes a warm channel switch transition (latest-wins).
+    /// Returns a monotonic <c>switch_generation</c> (&gt;= 1), or <c>0</c> if warm switching is unavailable.
+    /// </summary>
+    Task<ulong> BeginChannelSwitchAsync(
+        string targetChannelId,
+        string targetRoomName,
+        string? targetServerUrl,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(0UL);
+
+    /// <summary>
+    /// Commits a generation-fenced warm channel switch without an unconditional pre-disconnect.
+    /// Returns <see langword="false"/> if the generation was superseded or cancelled (safe no-op).
+    /// </summary>
+    async Task<bool> ConnectChannelSwitchAsync(
+        ulong generation,
+        JoinTokenResponse token,
+        CancellationToken cancellationToken = default)
+    {
+        await ConnectAsync(token, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>Cancels the active in-flight channel switch matching <paramref name="generation"/> (<c>0</c> for any).</summary>
+    Task CancelChannelSwitchAsync(ulong generation = 0, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+
     Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default);
 
     Task DisconnectAsync(CancellationToken cancellationToken = default);
@@ -165,10 +203,110 @@ public sealed class MockVoiceTransport : IVoiceTransport
     private float _loopbackAudioLevel;
     private int _localMicPreviewLeaseCount;
     private float _localMicPreviewLevel;
+    private ulong _nextSwitchGeneration;
+    private ulong _activeSwitchGeneration;
+    private string? _activeServerUrl;
+
+    public ChannelSwitchStatus ChannelSwitchStatus { get; private set; } = ChannelSwitchStatus.Idle;
 
     public IReadOnlyList<ParticipantState> Participants => _participants.AsReadOnly();
 
     public event EventHandler? StateChanged;
+
+    public event EventHandler<ChannelSwitchStatus>? SwitchStatusChanged;
+
+    public Task<ulong> BeginChannelSwitchAsync(
+        string targetChannelId,
+        string targetRoomName,
+        string? targetServerUrl,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(targetChannelId) || string.IsNullOrWhiteSpace(targetRoomName))
+        {
+            return Task.FromResult(0UL);
+        }
+
+        ulong gen = ++_nextSwitchGeneration;
+        _activeSwitchGeneration = gen;
+        bool sameServer = ConnectionState != VoiceConnectionState.Disconnected
+            && ChannelSwitchStatus.IsSameServerOrigin(_activeServerUrl, targetServerUrl);
+        ChannelSwitchStatus = new ChannelSwitchStatus(
+            Phase: ChannelSwitchPhase.RequestingToken,
+            SwitchGeneration: gen,
+            Progress: ChannelSwitchPhase.RequestingToken.GetDefaultProgress(),
+            TargetChannelId: targetChannelId,
+            TargetRoomName: targetRoomName,
+            WarmAudioRetained: false,
+            SameServer: sameServer,
+            Error: null,
+            UpdatedAtMs: (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        RaiseSwitchStatusChanged(ChannelSwitchStatus);
+        return Task.FromResult(gen);
+    }
+
+    public Task<bool> ConnectChannelSwitchAsync(
+        ulong generation,
+        JoinTokenResponse token,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(token);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (generation == 0 || generation != _activeSwitchGeneration || !ChannelSwitchStatus.IsInFlight)
+        {
+            return Task.FromResult(false);
+        }
+
+        bool sameServer = ConnectionState != VoiceConnectionState.Disconnected
+            && ChannelSwitchStatus.IsSameServerOrigin(_activeServerUrl, token.Url);
+        ChannelSwitchStatus = ChannelSwitchStatus with
+        {
+            Phase = ChannelSwitchPhase.ConnectingMedia,
+            Progress = Math.Max(ChannelSwitchStatus.Progress, ChannelSwitchPhase.ConnectingMedia.GetDefaultProgress()),
+            TargetChannelId = token.ChannelId,
+            TargetRoomName = token.RoomName,
+            SameServer = sameServer,
+            Error = null,
+            UpdatedAtMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        };
+        RaiseSwitchStatusChanged(ChannelSwitchStatus);
+
+        // Warm swap without invoking DisconnectAsync on the active room.
+        ApplyConnectedState(token);
+        _activeSwitchGeneration = 0;
+        ChannelSwitchStatus = ChannelSwitchStatus with
+        {
+            Phase = ChannelSwitchPhase.Ready,
+            Progress = 1.0f,
+            WarmAudioRetained = sameServer,
+            SameServer = sameServer,
+            Error = null,
+            UpdatedAtMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        };
+        RaiseSwitchStatusChanged(ChannelSwitchStatus);
+        RaiseStateChanged();
+        return Task.FromResult(true);
+    }
+
+    public Task CancelChannelSwitchAsync(ulong generation = 0, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_activeSwitchGeneration != 0
+            && ChannelSwitchStatus.IsInFlight
+            && (generation == 0 || generation == _activeSwitchGeneration))
+        {
+            _activeSwitchGeneration = 0;
+            ChannelSwitchStatus = ChannelSwitchStatus.Idle with
+            {
+                SwitchGeneration = _nextSwitchGeneration,
+                UpdatedAtMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            };
+            RaiseSwitchStatusChanged(ChannelSwitchStatus);
+        }
+
+        return Task.CompletedTask;
+    }
 
     /// <summary>Replaces the simulated audio input and output device lists for testing.</summary>
     public void SetAvailableAudioDevices(
@@ -237,6 +375,13 @@ public sealed class MockVoiceTransport : IVoiceTransport
         ArgumentNullException.ThrowIfNull(token);
         cancellationToken.ThrowIfCancellationRequested();
 
+        ApplyConnectedState(token);
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    private void ApplyConnectedState(JoinTokenResponse token)
+    {
         // Always stop any active loopback and local mic preview before joining a normal channel.
         LoopbackMode = LoopbackMode.Off;
         IsLoopbackUplinkPaused = false;
@@ -248,6 +393,7 @@ public sealed class MockVoiceTransport : IVoiceTransport
         ConnectionState = VoiceConnectionState.Connected;
         ActiveChannelId = token.ChannelId;
         ActiveRoomName = token.RoomName;
+        _activeServerUrl = token.Url;
         _participants.Clear();
         _participants.Add(new ParticipantState(
             Identity: token.Identity,
@@ -256,18 +402,24 @@ public sealed class MockVoiceTransport : IVoiceTransport
             IsMuted: IsMuted,
             IsDeafened: IsDeafened,
             IsLocal: true));
-
-        RaiseStateChanged();
-        return Task.CompletedTask;
     }
 
     public Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
+        bool hadActiveSwitch = _activeSwitchGeneration != 0 || !ChannelSwitchStatus.IsIdle;
+        _activeSwitchGeneration = 0;
+        ChannelSwitchStatus = ChannelSwitchStatus.Idle with
+        {
+            SwitchGeneration = _nextSwitchGeneration,
+            UpdatedAtMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        };
+
         ConnectionState = VoiceConnectionState.Disconnected;
         ActiveChannelId = null;
         ActiveRoomName = null;
+        _activeServerUrl = null;
         IsTransmitting = false;
         IsPostVadGateOpen = false;
         IsPttActive = false;
@@ -278,6 +430,11 @@ public sealed class MockVoiceTransport : IVoiceTransport
         _localMicPreviewLeaseCount = 0;
         _localMicPreviewLevel = 0f;
         _participants.Clear();
+
+        if (hadActiveSwitch)
+        {
+            RaiseSwitchStatusChanged(ChannelSwitchStatus);
+        }
 
         RaiseStateChanged();
         return Task.CompletedTask;
@@ -466,4 +623,6 @@ public sealed class MockVoiceTransport : IVoiceTransport
     }
 
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
+
+    private void RaiseSwitchStatusChanged(ChannelSwitchStatus status) => SwitchStatusChanged?.Invoke(this, status);
 }

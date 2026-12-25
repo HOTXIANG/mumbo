@@ -11,7 +11,7 @@ namespace Mumbo.Core.Interop;
 /// <list type="bullet">
 ///   <item><see cref="mumbo_voice_version"/> returns a static UTF-8 pointer and must never be freed.</item>
 ///   <item>Opaque handles returned by <see cref="mumbo_voice_create"/> must be released with <see cref="mumbo_voice_destroy"/>.</item>
-///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/>, <see cref="mumbo_voice_qos_json"/>, <see cref="mumbo_voice_list_audio_devices_json"/>, <see cref="mumbo_voice_poll_channel_switch_json"/>, and <see cref="mumbo_voice_handle_channel_switch_rpc"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
+///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/>, <see cref="mumbo_voice_qos_json"/>, <see cref="mumbo_voice_list_audio_devices_json"/>, <see cref="mumbo_voice_poll_channel_switch_json"/>, <see cref="mumbo_voice_switch_status_json"/>, and <see cref="mumbo_voice_handle_channel_switch_rpc"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
 /// </list>
 /// </remarks>
 public static partial class MumboVoiceNative
@@ -108,6 +108,27 @@ public static partial class MumboVoiceNative
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_poll_channel_switch_json")]
     private static partial nint mumbo_voice_poll_channel_switch_json(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_switch_begin")]
+    private static partial ulong mumbo_voice_switch_begin(
+        nint handle,
+        nint targetChannelIdUtf8,
+        nint targetRoomNameUtf8,
+        nint targetServerUrlUtf8);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_switch_connect")]
+    private static partial int mumbo_voice_switch_connect(
+        nint handle,
+        ulong generation,
+        nint tokenJsonUtf8);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_switch_cancel")]
+    private static partial int mumbo_voice_switch_cancel(
+        nint handle,
+        ulong generation);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_switch_status_json")]
+    private static partial nint mumbo_voice_switch_status_json(nint handle);
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_loopback_local")]
     private static partial int mumbo_voice_set_loopback_local(nint handle, [MarshalAs(UnmanagedType.I1)] bool enabled);
@@ -470,6 +491,81 @@ public static partial class MumboVoiceNative
     /// <summary>Pops and returns the next validated inbound <c>mumbo.channel.switch</c> command JSON, or null if empty.</summary>
     public static string? PollChannelSwitchJson(nint handle) =>
         ReadAndFreeNativeString(handle == nint.Zero ? nint.Zero : mumbo_voice_poll_channel_switch_json(handle));
+
+    /// <summary>
+    /// Starts or supersedes a client-initiated warm channel switch transition (latest-wins).
+    /// Never accepts JWTs or E2EE keys. Returns the assigned monotonic <c>switch_generation</c> (&gt;= 1),
+    /// or <c>0</c> on null handle, empty channel/room, or error.
+    /// </summary>
+    public static ulong SwitchBegin(
+        nint handle,
+        string targetChannelId,
+        string targetRoomName,
+        string? targetServerUrl = null)
+    {
+        if (handle == nint.Zero
+            || string.IsNullOrWhiteSpace(targetChannelId)
+            || string.IsNullOrWhiteSpace(targetRoomName))
+        {
+            return 0UL;
+        }
+
+        nint channelPtr = AllocUtf8OrZero(targetChannelId);
+        nint roomPtr = AllocUtf8OrZero(targetRoomName);
+        nint serverUrlPtr = AllocUtf8OrZero(targetServerUrl);
+        try
+        {
+            return mumbo_voice_switch_begin(handle, channelPtr, roomPtr, serverUrlPtr);
+        }
+        finally
+        {
+            if (channelPtr != nint.Zero) Marshal.FreeHGlobal(channelPtr);
+            if (roomPtr != nint.Zero) Marshal.FreeHGlobal(roomPtr);
+            if (serverUrlPtr != nint.Zero) Marshal.FreeHGlobal(serverUrlPtr);
+        }
+    }
+
+    /// <summary>
+    /// Commits a generation-fenced warm channel switch using the same JSON schema as <see cref="Connect"/>.
+    /// The temporary unmanaged token buffer is zeroized before freeing. Stale or cancelled generations
+    /// return <c>0</c> (<c>MUMBO_VOICE_OK</c>) as a safe no-op without touching the active room.
+    /// </summary>
+    public static int SwitchConnect(nint handle, ulong generation, string tokenJson)
+    {
+        ArgumentNullException.ThrowIfNull(tokenJson);
+        if (handle == nint.Zero)
+        {
+            return -1;
+        }
+
+        byte[] utf8 = Encoding.UTF8.GetBytes(tokenJson);
+        nint inputPtr = Marshal.AllocHGlobal(utf8.Length + 1);
+        try
+        {
+            Marshal.Copy(utf8, 0, inputPtr, utf8.Length);
+            Marshal.WriteByte(inputPtr, utf8.Length, 0);
+            return mumbo_voice_switch_connect(handle, generation, inputPtr);
+        }
+        finally
+        {
+            ZeroAndFreeHGlobal(inputPtr, utf8.Length + 1);
+            Array.Clear(utf8, 0, utf8.Length);
+        }
+    }
+
+    /// <summary>
+    /// Cancels the active in-flight channel switch when <paramref name="generation"/> is <c>0</c>
+    /// or matches the active <c>switch_generation</c>. Stale generations return <c>0</c> as a safe no-op.
+    /// </summary>
+    public static int SwitchCancel(nint handle, ulong generation) =>
+        handle == nint.Zero ? -1 : mumbo_voice_switch_cancel(handle, generation);
+
+    /// <summary>
+    /// Queries the strictly redacted <c>ChannelSwitchTransitionSnapshot</c> JSON from <paramref name="handle"/>.
+    /// Native strings are freed via <c>mumbo_voice_free_string</c>.
+    /// </summary>
+    public static string? GetSwitchStatusJson(nint handle) =>
+        ReadAndFreeNativeString(handle == nint.Zero ? nint.Zero : mumbo_voice_switch_status_json(handle));
 
     /// <summary>Enables or disables local SPSC ring-buffer loopback monitoring.</summary>
     public static int SetLoopbackLocal(nint handle, bool enabled) =>

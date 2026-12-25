@@ -1,4 +1,6 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace Mumbo.Core.Models;
 
@@ -551,6 +553,409 @@ public enum VoiceConnectionState
     Connecting = 1,
     Connected = 2,
     Reconnecting = 3,
+}
+
+/// <summary>
+/// Lifecycle phase for a client-initiated warm channel switch transition.
+/// Matches <c>ChannelSwitchPhase</c> in <c>core/crates/mumbo-voice/src/channel_switch.rs</c>.
+/// </summary>
+[JsonConverter(typeof(ChannelSwitchPhaseJsonConverter))]
+public enum ChannelSwitchPhase
+{
+    Idle = 0,
+    RequestingToken = 1,
+    ConnectingMedia = 2,
+    Finalizing = 3,
+    Ready = 4,
+    Failed = 5,
+}
+
+/// <summary>JSON converter mapping <see cref="ChannelSwitchPhase"/> to Rust <c>snake_case</c> wire names.</summary>
+public sealed class ChannelSwitchPhaseJsonConverter : JsonConverter<ChannelSwitchPhase>
+{
+    public override ChannelSwitchPhase Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            string? raw = reader.GetString();
+            if (ChannelSwitchStatus.TryParsePhase(raw, out ChannelSwitchPhase parsed))
+            {
+                return parsed;
+            }
+        }
+
+        return ChannelSwitchPhase.Idle;
+    }
+
+    public override void Write(Utf8JsonWriter writer, ChannelSwitchPhase value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(value.ToWireName());
+}
+
+/// <summary>Apple-benchmark labels, progress fractions, and helpers for <see cref="ChannelSwitchPhase"/>.</summary>
+public static class ChannelSwitchPhaseExtensions
+{
+    public static bool IsInFlight(this ChannelSwitchPhase phase) =>
+        phase is ChannelSwitchPhase.RequestingToken
+            or ChannelSwitchPhase.ConnectingMedia
+            or ChannelSwitchPhase.Finalizing;
+
+    public static string ToWireName(this ChannelSwitchPhase phase) => phase switch
+    {
+        ChannelSwitchPhase.RequestingToken => "requesting_token",
+        ChannelSwitchPhase.ConnectingMedia => "connecting_media",
+        ChannelSwitchPhase.Finalizing => "finalizing",
+        ChannelSwitchPhase.Ready => "ready",
+        ChannelSwitchPhase.Failed => "failed",
+        _ => "idle",
+    };
+
+    /// <summary>Canonical normalized progress fraction matching Apple <c>ChannelSwitchTransition.swift</c>.</summary>
+    public static float GetDefaultProgress(this ChannelSwitchPhase phase) => phase switch
+    {
+        ChannelSwitchPhase.RequestingToken => 0.15f,
+        ChannelSwitchPhase.ConnectingMedia => 0.55f,
+        ChannelSwitchPhase.Finalizing => 0.90f,
+        ChannelSwitchPhase.Ready => 1.0f,
+        _ => 0.0f,
+    };
+
+    /// <summary>Concise user-facing status label displayed in the switch status capsule.</summary>
+    public static string GetStatusLabel(this ChannelSwitchPhase phase) => phase switch
+    {
+        ChannelSwitchPhase.RequestingToken => "Preparing…",
+        ChannelSwitchPhase.ConnectingMedia => "Connecting…",
+        ChannelSwitchPhase.Finalizing => "Finalizing…",
+        ChannelSwitchPhase.Ready => "Connected",
+        ChannelSwitchPhase.Failed => "Switch failed",
+        _ => string.Empty,
+    };
+
+    /// <summary>Screen-reader announcement phrase for UI Automation / VoiceOver parity.</summary>
+    public static string GetAccessibilityLabel(this ChannelSwitchPhase phase) => phase switch
+    {
+        ChannelSwitchPhase.RequestingToken => "Preparing channel switch",
+        ChannelSwitchPhase.ConnectingMedia => "Connecting voice audio",
+        ChannelSwitchPhase.Finalizing => "Finalizing channel switch",
+        ChannelSwitchPhase.Ready => "Channel switch complete",
+        ChannelSwitchPhase.Failed => "Channel switch failed",
+        _ => string.Empty,
+    };
+}
+
+/// <summary>
+/// Strictly redacted snapshot of a client-initiated warm channel switch transition.
+/// Matches <c>ChannelSwitchTransitionSnapshot</c> returned by <c>mumbo_voice_switch_status_json</c>.
+/// Never carries raw JWTs, E2EE keys, URL query strings, or secrets.
+/// </summary>
+public sealed partial record ChannelSwitchStatus(
+    [property: JsonPropertyName("phase")] ChannelSwitchPhase Phase = ChannelSwitchPhase.Idle,
+    [property: JsonPropertyName("switch_generation")] ulong SwitchGeneration = 0,
+    [property: JsonPropertyName("progress")] float Progress = 0f,
+    [property: JsonPropertyName("target_channel_id")] string? TargetChannelId = null,
+    [property: JsonPropertyName("target_room_name")] string? TargetRoomName = null,
+    [property: JsonPropertyName("warm_audio_retained")] bool WarmAudioRetained = false,
+    [property: JsonPropertyName("same_server")] bool SameServer = false,
+    [property: JsonPropertyName("error")] string? Error = null,
+    [property: JsonPropertyName("updated_at_ms")] ulong UpdatedAtMs = 0,
+    [property: JsonIgnore] string? TargetDisplayName = null)
+{
+    public const int MaxErrorLength = 240;
+
+    public static readonly ChannelSwitchStatus Idle = new();
+
+    private static readonly JsonSerializerOptions SnapshotJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
+
+    [GeneratedRegex(@"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*", RegexOptions.CultureInvariant)]
+    private static partial Regex JwtRegex();
+
+    [GeneratedRegex(@"(?i)\bBearer\s+[^\s""',;<>]+", RegexOptions.CultureInvariant)]
+    private static partial Regex BearerRegex();
+
+    [GeneratedRegex(@"(?i)(https?|wss?)://(?:[^\s/@?#]+@)?([^\s/?#]+)(/[^\s?#]*)?[?#][^\s""'<>]+", RegexOptions.CultureInvariant)]
+    private static partial Regex UrlWithQueryOrFragmentRegex();
+
+    [GeneratedRegex(@"(?i)(https?|wss?)://[^\s/@?#]+@([^\s/?#]+)(/[^\s?#]*)?", RegexOptions.CultureInvariant)]
+    private static partial Regex UrlWithUserInfoRegex();
+
+    [GeneratedRegex(@"(?i)\b(token|access_token|refresh_token|authorization|secret|key|password|e2ee_key)=([^\s&""',;<>]+)", RegexOptions.CultureInvariant)]
+    private static partial Regex SecretParamRegex();
+
+    [JsonIgnore]
+    public bool IsIdle => Phase == ChannelSwitchPhase.Idle;
+
+    [JsonIgnore]
+    public bool IsInFlight => Phase.IsInFlight();
+
+    [JsonIgnore]
+    public bool IsFailed => Phase == ChannelSwitchPhase.Failed;
+
+    [JsonIgnore]
+    public bool IsReady => Phase == ChannelSwitchPhase.Ready;
+
+    /// <summary>Human-readable target channel display name for UI labels (never raw <c>room_name</c>).</summary>
+    [JsonIgnore]
+    public string? DisplayChannelName =>
+        string.IsNullOrWhiteSpace(TargetDisplayName) ? null : TargetDisplayName.Trim();
+
+    /// <summary>Returns <see langword="true"/> when an in-flight switch targets <paramref name="channelId"/>.</summary>
+    public bool IsTargeting(string? channelId) =>
+        IsInFlight
+        && !string.IsNullOrEmpty(channelId)
+        && string.Equals(TargetChannelId, channelId, StringComparison.Ordinal);
+
+    /// <summary>Redacted summary that never echoes raw errors, JWTs, URLs, or room slugs.</summary>
+    public override string ToString() =>
+        $"ChannelSwitch(gen={SwitchGeneration}, phase={Phase.ToWireName()}, progress={ClampProgress(Progress):F2}, same_server={SameServer}, warm_audio={WarmAudioRetained})";
+
+    /// <summary>Parses a JSON payload from <c>mumbo_voice_switch_status_json</c> and strictly redacts errors.</summary>
+    public static bool TryParseJson(string? json, out ChannelSwitchStatus? status)
+    {
+        status = null;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
+        try
+        {
+            ChannelSwitchStatus? parsed = JsonSerializer.Deserialize<ChannelSwitchStatus>(json, SnapshotJsonOptions);
+            if (parsed is null)
+            {
+                return false;
+            }
+
+            status = parsed with
+            {
+                Progress = ClampProgress(parsed.Progress),
+                Error = string.IsNullOrWhiteSpace(parsed.Error) ? null : SanitizeError(parsed.Error),
+            };
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    public static bool TryParsePhase(string? raw, out ChannelSwitchPhase phase)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            phase = ChannelSwitchPhase.Idle;
+            return false;
+        }
+
+        switch (raw.Trim().ToLowerInvariant())
+        {
+            case "idle":
+                phase = ChannelSwitchPhase.Idle;
+                return true;
+            case "requesting_token":
+            case "requestingtoken":
+                phase = ChannelSwitchPhase.RequestingToken;
+                return true;
+            case "connecting_media":
+            case "connectingmedia":
+                phase = ChannelSwitchPhase.ConnectingMedia;
+                return true;
+            case "finalizing":
+                phase = ChannelSwitchPhase.Finalizing;
+                return true;
+            case "ready":
+                phase = ChannelSwitchPhase.Ready;
+                return true;
+            case "failed":
+                phase = ChannelSwitchPhase.Failed;
+                return true;
+            default:
+                phase = ChannelSwitchPhase.Idle;
+                return false;
+        }
+    }
+
+    public static float ClampProgress(float value) =>
+        float.IsFinite(value) ? Math.Clamp(value, 0f, 1f) : 0f;
+
+    /// <summary>
+    /// Redacts JWTs, bearer tokens, secret key-value parameters, URL userinfo/queries/fragments,
+    /// collapses newlines, and bounds output to <see cref="MaxErrorLength"/> characters.
+    /// </summary>
+    public static string SanitizeError(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return "Unable to switch channels.";
+        }
+
+        string redacted = raw.Trim();
+        redacted = UrlWithQueryOrFragmentRegex().Replace(redacted, "$1://$2$3");
+        redacted = UrlWithUserInfoRegex().Replace(redacted, "$1://$2$3");
+        redacted = BearerRegex().Replace(redacted, "Bearer [redacted]");
+        redacted = JwtRegex().Replace(redacted, "[redacted]");
+        redacted = SecretParamRegex().Replace(redacted, "$1=[redacted]");
+
+        string collapsed = redacted
+            .Replace("\r", " ", StringComparison.Ordinal)
+            .Replace("\n", " ", StringComparison.Ordinal)
+            .Trim();
+
+        if (string.IsNullOrEmpty(collapsed))
+        {
+            return "Unable to switch channels.";
+        }
+
+        if (collapsed.Length <= MaxErrorLength)
+        {
+            return collapsed;
+        }
+
+        return collapsed[..(MaxErrorLength - 1)] + "…";
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> iff both URLs are valid <c>ws://</c> or <c>wss://</c> endpoints
+    /// sharing the same normalized <c>(scheme, host, effectivePort)</c> origin.
+    /// Fails closed on malformed URLs, non-WebSocket schemes, port 0, backslashes, or userinfo (<c>@</c>).
+    /// </summary>
+    public static bool IsSameServerOrigin(string? currentUrl, string? targetUrl)
+    {
+        string? lhs = NormalizeWsOrigin(currentUrl);
+        string? rhs = NormalizeWsOrigin(targetUrl);
+        return lhs is not null && rhs is not null && string.Equals(lhs, rhs, StringComparison.Ordinal);
+    }
+
+    private static string? NormalizeWsOrigin(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        string trimmed = raw.Trim();
+        if (trimmed.Contains('\\', StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        int schemeEnd = trimmed.IndexOf("://", StringComparison.Ordinal);
+        if (schemeEnd <= 0)
+        {
+            return null;
+        }
+
+        string scheme = trimmed[..schemeEnd].ToLowerInvariant();
+        if (scheme is not ("ws" or "wss"))
+        {
+            return null;
+        }
+
+        string rest = trimmed[(schemeEnd + 3)..];
+        int authorityEnd = rest.IndexOfAny(['/', '?', '#']);
+        string authority = authorityEnd >= 0 ? rest[..authorityEnd] : rest;
+        if (string.IsNullOrEmpty(authority) || authority.Contains('@', StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        foreach (char c in authority)
+        {
+            if (char.IsWhiteSpace(c) || char.IsControl(c))
+            {
+                return null;
+            }
+        }
+
+        string host;
+        int? explicitPort = null;
+        if (authority.StartsWith('['))
+        {
+            int closeBracket = authority.IndexOf(']');
+            if (closeBracket <= 1)
+            {
+                return null;
+            }
+
+            string ipv6 = authority[1..closeBracket];
+            if (ipv6.Contains('[', StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            string tail = authority[(closeBracket + 1)..];
+            if (tail.Length > 0)
+            {
+                if (!tail.StartsWith(':') || !TryParsePort(tail[1..], out int parsedPort))
+                {
+                    return null;
+                }
+
+                explicitPort = parsedPort;
+            }
+
+            host = $"[{ipv6.ToLowerInvariant()}]";
+        }
+        else
+        {
+            int lastColon = authority.LastIndexOf(':');
+            if (lastColon >= 0)
+            {
+                string hostPart = authority[..lastColon];
+                string portPart = authority[(lastColon + 1)..];
+                if (string.IsNullOrEmpty(hostPart)
+                    || hostPart.Contains(':', StringComparison.Ordinal)
+                    || hostPart.Contains('[', StringComparison.Ordinal)
+                    || hostPart.Contains(']', StringComparison.Ordinal)
+                    || !TryParsePort(portPart, out int parsedPort))
+                {
+                    return null;
+                }
+
+                host = hostPart.ToLowerInvariant();
+                explicitPort = parsedPort;
+            }
+            else
+            {
+                if (authority.Contains('[', StringComparison.Ordinal)
+                    || authority.Contains(']', StringComparison.Ordinal))
+                {
+                    return null;
+                }
+
+                host = authority.ToLowerInvariant();
+            }
+        }
+
+        int port = explicitPort ?? (scheme == "wss" ? 443 : 80);
+        return $"{scheme}://{host}:{port}";
+    }
+
+    private static bool TryParsePort(string raw, out int port)
+    {
+        port = 0;
+        if (raw.Length == 0)
+        {
+            return false;
+        }
+
+        foreach (char c in raw)
+        {
+            if (c < '0' || c > '9')
+            {
+                return false;
+            }
+        }
+
+        if (!int.TryParse(raw, out int parsed) || parsed < 1 || parsed > 65535)
+        {
+            return false;
+        }
+
+        port = parsed;
+        return true;
+    }
 }
 
 /// <summary>Severity for transient toast notifications.</summary>

@@ -4,6 +4,7 @@ using System.Globalization;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
@@ -571,6 +572,7 @@ public sealed partial class MainWindow : Window
         NewChannelButton.IsEnabled = connected && !_session.IsBusy;
 
         UpdateToolbarState(connected);
+        UpdateChannelSwitchUi(connected);
         UpdateLoopbackUi();
         ApplyWorkspaceSplitLayout();
 
@@ -586,7 +588,10 @@ public sealed partial class MainWindow : Window
                 _session.ChannelTree,
                 _session.ParticipantsByChannel,
                 _session.ActiveChannelId,
-                _session.SelectedChannelId);
+                _session.SelectedChannelId,
+                _session.SwitchingChannelId,
+                _session.SwitchPhase,
+                GetAnimationsEnabled());
 
             UpdateMessagesPane();
             UpdateBottomVoiceStrip();
@@ -706,6 +711,157 @@ public sealed partial class MainWindow : Window
                 _session.AutoGainControlEnabled);
         }
     }
+
+    private void UpdateChannelSwitchUi(bool connected)
+    {
+        ChannelSwitchStatus status = _session.ChannelSwitchStatus;
+        if (!connected || status.IsIdle || status.IsReady)
+        {
+            SwitchProgressBar.IsIndeterminate = false;
+            SwitchProgressBar.Visibility = Visibility.Collapsed;
+            SwitchCapsuleRing.IsActive = false;
+            SwitchCapsuleRing.Visibility = Visibility.Collapsed;
+            SwitchCapsuleStaticRing.Visibility = Visibility.Collapsed;
+            SwitchCapsuleErrorIcon.Visibility = Visibility.Collapsed;
+            SwitchRetryButton.Visibility = Visibility.Collapsed;
+            SwitchDismissButton.Visibility = Visibility.Collapsed;
+            SwitchStatusCapsuleHost.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        ElementTheme theme = RootGrid.ActualTheme;
+        bool animationsEnabled = GetAnimationsEnabled();
+        double progressPercent = Math.Round(ChannelSwitchStatus.ClampProgress(status.Progress) * 100.0);
+
+        SwitchProgressBar.Background = theme == ElementTheme.Light
+            ? NeoMumbleThemeHelper.CreateBrush(global::Windows.UI.Color.FromArgb(0x1A, 0x00, 0x00, 0x00))
+            : NeoMumbleThemeHelper.CreateBrush(global::Windows.UI.Color.FromArgb(0x29, 0xFF, 0xFF, 0xFF));
+        SwitchProgressBar.IsIndeterminate = false;
+        SwitchProgressBar.Value = progressPercent;
+        SwitchProgressBar.Visibility = Visibility.Visible;
+        AutomationProperties.SetItemStatus(SwitchProgressBar, $"{(int)progressPercent} percent");
+
+        string channelDisplayName = ResolveSwitchDisplayName(status);
+        SwitchStatusCapsuleHost.Visibility = Visibility.Visible;
+
+        if (status.IsFailed)
+        {
+            SolidColorBrush orangeBrush = NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticOrange(theme));
+            SwitchProgressBar.Foreground = orangeBrush;
+            SwitchCapsuleRing.IsActive = false;
+            SwitchCapsuleRing.Visibility = Visibility.Collapsed;
+            SwitchCapsuleStaticRing.Visibility = Visibility.Collapsed;
+            SwitchCapsuleErrorIcon.Visibility = Visibility.Visible;
+            SwitchCapsuleErrorIcon.Foreground = orangeBrush;
+
+            string safeError = ChannelSwitchStatus.SanitizeError(status.Error);
+            SwitchCapsuleChannelText.Text = string.Empty;
+            SwitchCapsuleChannelText.Visibility = Visibility.Collapsed;
+            SwitchCapsulePhaseText.Text = safeError;
+            SwitchCapsulePhaseText.Foreground = NeoMumbleThemeHelper.CreateBrush(
+                theme == ElementTheme.Light
+                    ? global::Windows.UI.Color.FromArgb(0xFF, 0x1C, 0x1C, 0x1E)
+                    : global::Windows.UI.Color.FromArgb(0xFF, 0xF5, 0xF5, 0xF7));
+            SwitchCapsulePercentText.Text = string.Empty;
+            SwitchCapsulePercentText.Visibility = Visibility.Collapsed;
+            SwitchRetryButton.Visibility = !string.IsNullOrWhiteSpace(status.TargetChannelId)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+            SwitchDismissButton.Visibility = Visibility.Visible;
+
+            string a11yFailed = string.IsNullOrWhiteSpace(channelDisplayName)
+                ? $"Channel switch failed: {safeError}"
+                : $"Channel switch to {channelDisplayName} failed: {safeError}";
+            AutomationProperties.SetName(SwitchStatusCapsule, a11yFailed);
+            return;
+        }
+
+        SolidColorBrush accentBrush = NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticBlue(theme));
+        SwitchProgressBar.Foreground = accentBrush;
+        SwitchCapsuleErrorIcon.Visibility = Visibility.Collapsed;
+        SwitchRetryButton.Visibility = Visibility.Collapsed;
+        SwitchDismissButton.Visibility = Visibility.Collapsed;
+
+        if (animationsEnabled)
+        {
+            SwitchCapsuleRing.Foreground = accentBrush;
+            SwitchCapsuleRing.Visibility = Visibility.Visible;
+            SwitchCapsuleRing.IsActive = true;
+            SwitchCapsuleStaticRing.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            SwitchCapsuleRing.IsActive = false;
+            SwitchCapsuleRing.Visibility = Visibility.Collapsed;
+            SwitchCapsuleStaticRing.BorderBrush = accentBrush;
+            SwitchCapsuleStaticRing.Visibility = Visibility.Visible;
+        }
+
+        string phaseLabel = status.Phase.GetStatusLabel();
+        SwitchCapsuleChannelText.Text = channelDisplayName;
+        SwitchCapsuleChannelText.Visibility = string.IsNullOrEmpty(channelDisplayName)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        SwitchCapsulePhaseText.Text = phaseLabel;
+        SwitchCapsulePhaseText.Foreground = NeoMumbleThemeHelper.CreateBrush(
+            theme == ElementTheme.Light
+                ? global::Windows.UI.Color.FromArgb(0x99, 0x3C, 0x3C, 0x43)
+                : global::Windows.UI.Color.FromArgb(0x99, 0xEB, 0xEB, 0xF5));
+        SwitchCapsulePercentText.Text = $"{(int)progressPercent}%";
+        SwitchCapsulePercentText.Visibility = Visibility.Visible;
+
+        string a11yPhase = status.Phase.GetAccessibilityLabel();
+        AutomationProperties.SetName(
+            SwitchStatusCapsule,
+            string.IsNullOrEmpty(channelDisplayName) ? a11yPhase : $"{a11yPhase} to {channelDisplayName}");
+    }
+
+    private string ResolveSwitchDisplayName(ChannelSwitchStatus status)
+    {
+        if (!string.IsNullOrWhiteSpace(status.DisplayChannelName))
+        {
+            return status.DisplayChannelName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(status.TargetChannelId))
+        {
+            Channel? match = _session.Channels.FirstOrDefault(
+                c => string.Equals(c.Id, status.TargetChannelId, StringComparison.Ordinal));
+            if (match is not null && !string.IsNullOrWhiteSpace(match.Name))
+            {
+                return match.Name;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static bool GetAnimationsEnabled()
+    {
+        try
+        {
+            return new global::Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private async void SwitchRetryButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _session.RetryLastChannelSwitchAsync();
+        }
+        catch
+        {
+            // Error toast & capsule are already surfaced by MumboSessionStore.
+        }
+    }
+
+    private void SwitchDismissButton_Click(object sender, RoutedEventArgs e) =>
+        _session.DismissChannelSwitchError();
 
     private void UpdateFloatingPttState()
     {
