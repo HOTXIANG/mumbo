@@ -7,6 +7,11 @@ public extension Notification.Name {
     static let mumboOpenPreferences = Notification.Name("com.mumbo.apple.openPreferences")
     static let mumboOpenAudioSettings = Notification.Name("com.mumbo.apple.openAudioSettings")
     static let mumboOpenAudioMixer = Notification.Name("com.mumbo.apple.openAudioMixer")
+    static let mumboOpenConnectionStats = Notification.Name("com.mumbo.apple.openConnectionStats")
+    static let mumboOpenAdminAuth = Notification.Name("com.mumbo.apple.openAdminAuth")
+    static let mumboOpenBanList = Notification.Name("com.mumbo.apple.openBanList")
+    static let mumboOpenRegisteredUsers = Notification.Name("com.mumbo.apple.openRegisteredUsers")
+    static let mumboCreateChannel = Notification.Name("com.mumbo.apple.createChannel")
 }
 
 /// Stable SwiftUI scene window identifiers shared across `MumboApp` and `MumboUI`.
@@ -299,7 +304,7 @@ public enum MumboTrayStatusReducer {
     }
 }
 
-// MARK: - macOS Close-to-Tray Window Policy (#30-D3=B)
+// MARK: - macOS Quit-on-Main-Window-Close Policy (#472)
 
 public enum MumboWindowCloseAction: Equatable, Sendable {
     case hideToTray
@@ -309,21 +314,93 @@ public enum MumboWindowCloseAction: Equatable, Sendable {
 public enum MumboWindowClosePolicy {
     public static let mainWindowFrameAutosaveName = "MumboMainWindow"
     public static let allowsAutomaticWindowTabbing = false
-    public static let shouldTerminateAfterLastWindowClosed = false
+    public static let shouldTerminateAfterLastWindowClosed = true
 
-    /// Closing the macOS main window hides it to the menu bar tray instead of tearing down
-    /// the app or active voice call, except when the application is terminating.
+    /// Closing the macOS main window cleanly tears down voice/server connections and quits
+    /// the entire application instead of hiding to the menu bar tray.
     public static func actionForMainWindowClose(
         isConnectedToServer: Bool,
         isVoiceConnected: Bool,
         isTerminating: Bool
     ) -> MumboWindowCloseAction {
-        if isTerminating {
-            return .closeNormally
-        }
         _ = isConnectedToServer
         _ = isVoiceConnected
-        return .hideToTray
+        _ = isTerminating
+        return .closeNormally
+    }
+}
+
+/// Canonical macOS Menu Bar action inventory moved out of the simplified server titlebar (#472).
+public enum MumboMacMenuBarLayout {
+    public enum Menu: String, CaseIterable, Equatable, Sendable {
+        case appSettings
+        case server
+        case channel
+        case voice
+        case window
+    }
+
+    public enum Command: String, CaseIterable, Equatable, Sendable {
+        case settings
+        case connectionStats
+        case refresh
+        case moderationOperatorSignIn
+        case moderationBanList
+        case moderationRegisteredUsers
+        case disconnectFromServer
+        case createChannel
+        case toggleHiddenChannels
+        case mute
+        case deafen
+        case leaveVoiceChannel
+        case audioPluginMixer
+    }
+
+    public static func commands(in menu: Menu) -> [Command] {
+        switch menu {
+        case .appSettings:
+            return [.settings]
+        case .server:
+            return [
+                .connectionStats,
+                .refresh,
+                .moderationOperatorSignIn,
+                .moderationBanList,
+                .moderationRegisteredUsers,
+                .disconnectFromServer
+            ]
+        case .channel:
+            return [.createChannel, .toggleHiddenChannels]
+        case .voice:
+            return [.mute, .deafen, .leaveVoiceChannel]
+        case .window:
+            return [.audioPluginMixer]
+        }
+    }
+
+    public static func isCommandEnabled(
+        _ command: Command,
+        isConnectedToServer: Bool,
+        isVoiceActive: Bool,
+        isAdminAuthenticated: Bool,
+        isServerMuted: Bool = false,
+        isServerDeafened: Bool = false
+    ) -> Bool {
+        switch command {
+        case .settings, .audioPluginMixer:
+            return true
+        case .connectionStats, .refresh, .moderationOperatorSignIn, .disconnectFromServer,
+             .createChannel, .toggleHiddenChannels:
+            return isConnectedToServer
+        case .moderationBanList, .moderationRegisteredUsers:
+            return isConnectedToServer && isAdminAuthenticated
+        case .mute:
+            return isConnectedToServer && !isServerMuted && !isServerDeafened
+        case .deafen:
+            return isConnectedToServer && !isServerDeafened
+        case .leaveVoiceChannel:
+            return isVoiceActive
+        }
     }
 }
 

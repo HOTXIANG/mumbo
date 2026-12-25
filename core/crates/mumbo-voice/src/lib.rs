@@ -24,6 +24,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub mod channel_switch;
+
 pub use mumbo_core::channel_switch::{
     ChannelSwitchAck, ChannelSwitchError, ChannelSwitchPayload, ChannelSwitchValidator,
     CHANNEL_SWITCH_RPC_METHOD,
@@ -3299,6 +3301,8 @@ pub struct MockVoiceTransport {
     selected_output_id: Option<String>,
     reconnect_policy: ReconnectPolicy,
     mic_preview: LocalMicPreviewController,
+    room_generation: u64,
+    switch_coordinator: std::sync::Arc<std::sync::Mutex<channel_switch::ChannelSwitchCoordinator>>,
 }
 
 impl Default for MockVoiceTransport {
@@ -3335,7 +3339,166 @@ impl MockVoiceTransport {
             selected_output_id: None,
             reconnect_policy: ReconnectPolicy::default(),
             mic_preview: LocalMicPreviewController::new(),
+            room_generation: 0,
+            switch_coordinator: std::sync::Arc::new(std::sync::Mutex::new(
+                channel_switch::ChannelSwitchCoordinator::new(),
+            )),
         }
+    }
+
+    /// Returns the shared [`channel_switch::ChannelSwitchCoordinator`] handle.
+    pub fn switch_coordinator(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<channel_switch::ChannelSwitchCoordinator>> {
+        std::sync::Arc::clone(&self.switch_coordinator)
+    }
+
+    /// Returns the monotonic room generation counter for this transport.
+    pub fn room_generation(&self) -> u64 {
+        self.room_generation
+    }
+
+    /// Starts or supersedes a warm channel switch transition (latest-wins).
+    pub fn begin_warm_switch(
+        &mut self,
+        target_channel_id: &str,
+        target_room_name: &str,
+        target_server_url: &str,
+    ) -> u64 {
+        let same_server = self
+            .active_join
+            .as_ref()
+            .is_some_and(|cur| channel_switch::is_same_server_origin(&cur.url, target_server_url));
+        self.switch_coordinator
+            .lock()
+            .map(|mut coord| coord.begin(target_channel_id, target_room_name, same_server))
+            .unwrap_or(0)
+    }
+
+    /// Returns whether `generation` matches the currently active switch.
+    pub fn is_switch_generation_current(&self, generation: u64) -> bool {
+        self.switch_coordinator
+            .lock()
+            .map(|coord| coord.is_current(generation))
+            .unwrap_or(false)
+    }
+
+    /// Marks the active switch matching `generation` as failed with a redacted error.
+    pub fn fail_warm_switch(&mut self, generation: u64, reason: &str) -> bool {
+        self.switch_coordinator
+            .lock()
+            .map(|mut coord| coord.fail(generation, reason))
+            .unwrap_or(false)
+    }
+
+    /// Cancels an active switch (`generation == 0` cancels the active switch).
+    pub fn cancel_warm_switch(&mut self, generation: u64) -> bool {
+        self.switch_coordinator
+            .lock()
+            .map(|mut coord| coord.cancel(generation))
+            .unwrap_or(false)
+    }
+
+    /// Returns a strictly redacted snapshot of the latest switch transition.
+    pub fn switch_status(&self) -> channel_switch::ChannelSwitchTransitionSnapshot {
+        self.switch_coordinator
+            .lock()
+            .map(|coord| coord.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Performs a generation-fenced warm channel switch on the mock transport.
+    ///
+    /// Returns `Ok(false)` as a safe no-op if `generation` is stale or cancelled,
+    /// always zeroizing `params.token` before returning.
+    pub fn switch_channel_warm(
+        &mut self,
+        generation: u64,
+        mut params: VoiceJoinParams,
+        mut options: VoiceMediaOptions,
+    ) -> Result<bool, VoiceError> {
+        let is_current = self
+            .switch_coordinator
+            .lock()
+            .map(|coord| coord.is_current(generation))
+            .unwrap_or(false);
+        if !is_current {
+            zeroize_string(&mut params.token);
+            return Ok(false);
+        }
+        if params.url.trim().is_empty() || params.room_name.trim().is_empty() {
+            zeroize_string(&mut params.token);
+            let msg = "url and room_name must be non-empty".to_string();
+            if let Ok(mut coord) = self.switch_coordinator.lock() {
+                coord.fail(generation, &msg);
+            }
+            return Err(VoiceError::InvalidEndpoint(msg));
+        }
+
+        let same_server = matches!(self.state, VoiceConnectionState::Connected)
+            && self
+                .active_join
+                .as_ref()
+                .is_some_and(|cur| channel_switch::is_same_server_origin(&cur.url, &params.url));
+
+        if let Ok(mut coord) = self.switch_coordinator.lock() {
+            if !coord.advance(
+                generation,
+                channel_switch::ChannelSwitchPhase::ConnectingMedia,
+                0.45,
+                same_server,
+            ) {
+                zeroize_string(&mut params.token);
+                return Ok(false);
+            }
+        }
+
+        self.mic_preview.force_stop();
+
+        if same_server {
+            options.deafened |= self.options.deafened;
+            options.muted |= self.options.muted || options.deafened;
+        } else {
+            options.muted |= options.deafened;
+        }
+
+        if let Some(mut old) = self.active_join.take() {
+            zeroize_string(&mut old.token);
+        }
+        zeroize_string(&mut params.token);
+
+        let local = ParticipantState {
+            identity: params.identity.clone(),
+            display_name: params.display_name.clone(),
+            is_muted: options.muted,
+            is_speaking: false,
+            is_deafened: options.deafened,
+            audio_level: 0.0,
+        };
+
+        self.room_generation = self.room_generation.wrapping_add(1);
+        self.options = options;
+        self.active_join = Some(params);
+        self.participants = vec![local];
+        self.qos = Some(AudioQoSStats {
+            rtt_ms: 18,
+            jitter_ms: 2.5,
+            packet_loss_pct: 0.0,
+            bitrate_kbps: 48,
+            frames_lost: 0,
+        });
+        self.state = VoiceConnectionState::Connected;
+
+        if let Ok(mut coord) = self.switch_coordinator.lock() {
+            coord.advance(
+                generation,
+                channel_switch::ChannelSwitchPhase::Finalizing,
+                0.85,
+                same_server,
+            );
+            coord.complete(generation, same_server);
+        }
+        Ok(true)
     }
 
     /// Replaces the simulated audio input and output device lists.
@@ -3453,6 +3616,7 @@ impl VoiceTransport for MockVoiceTransport {
             audio_level: 0.0,
         };
 
+        self.room_generation = self.room_generation.wrapping_add(1);
         self.options = options;
         self.active_join = Some(params);
         self.participants = vec![local];
@@ -3471,8 +3635,14 @@ impl VoiceTransport for MockVoiceTransport {
         if matches!(self.state, VoiceConnectionState::Disconnected) {
             return Err(VoiceError::NotConnected);
         }
+        self.room_generation = self.room_generation.wrapping_add(1);
+        if let Ok(mut coord) = self.switch_coordinator.lock() {
+            coord.invalidate_for_disconnect();
+        }
         self.state = VoiceConnectionState::Disconnected;
-        self.active_join = None;
+        if let Some(mut old) = self.active_join.take() {
+            zeroize_string(&mut old.token);
+        }
         self.participants.clear();
         self.qos = None;
         Ok(())
@@ -5109,5 +5279,99 @@ mod tests {
             .expect("connect tears down preview");
         assert!(!transport.is_local_mic_preview_active());
         assert_eq!(transport.local_mic_preview_level(), 0.0);
+    }
+
+    #[test]
+    fn mock_transport_warm_switch_generation_fencing_and_disconnect() {
+        let mut transport = MockVoiceTransport::new();
+        transport
+            .connect(
+                sample_join("root", "mumbo-root"),
+                VoiceMediaOptions {
+                    muted: true,
+                    ..VoiceMediaOptions::default()
+                },
+            )
+            .expect("initial connect");
+        let gen0_room = transport.room_generation();
+        assert!(gen0_room >= 1);
+
+        // Rapid A -> B -> C superseding: stale A and B are safe no-ops.
+        let sw_a = transport.begin_warm_switch("ch-a", "mumbo-a", "ws://localhost:7880");
+        let sw_b = transport.begin_warm_switch("ch-b", "mumbo-b", "ws://localhost:7880/rtc");
+        let sw_c = transport.begin_warm_switch("ch-c", "mumbo-c", "WS://LOCALHOST:7880");
+        assert!(sw_a < sw_b && sw_b < sw_c);
+
+        assert!(!transport
+            .switch_channel_warm(
+                sw_a,
+                sample_join("ch-a", "mumbo-a"),
+                VoiceMediaOptions::default()
+            )
+            .expect("stale switch A"));
+        assert!(!transport.cancel_warm_switch(sw_b));
+        assert_eq!(
+            transport.active_join().map(|j| j.room_name.as_str()),
+            Some("mumbo-root")
+        );
+
+        // Same-server switch C commits warm and preserves muted state.
+        let mut params_c = sample_join("ch-c", "mumbo-c");
+        params_c.url = "WS://LOCALHOST:7880/rtc?access_token=secret".to_string();
+        params_c.token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature12345".to_string();
+        assert!(transport
+            .switch_channel_warm(sw_c, params_c, VoiceMediaOptions::default())
+            .expect("switch C"));
+        assert_eq!(
+            transport.active_join().map(|j| j.room_name.as_str()),
+            Some("mumbo-c")
+        );
+        assert!(
+            transport
+                .active_join()
+                .map(|j| j.token.is_empty())
+                .unwrap_or(false),
+            "mock transport must scrub stored token"
+        );
+        assert!(transport.media_options().muted);
+        assert!(transport.room_generation() > gen0_room);
+        let status_c = transport.switch_status();
+        assert_eq!(status_c.phase, channel_switch::ChannelSwitchPhase::Ready);
+        assert!(status_c.same_server);
+        assert!(status_c.warm_audio_retained);
+
+        // Cross-server switch marks warm_audio_retained = false.
+        let sw_cross =
+            transport.begin_warm_switch("ch-other", "mumbo-other", "wss://other.example.com");
+        let mut params_cross = sample_join("ch-other", "mumbo-other");
+        params_cross.url = "wss://other.example.com".to_string();
+        assert!(transport
+            .switch_channel_warm(sw_cross, params_cross, VoiceMediaOptions::default())
+            .expect("cross-server switch"));
+        let status_cross = transport.switch_status();
+        assert_eq!(
+            status_cross.phase,
+            channel_switch::ChannelSwitchPhase::Ready
+        );
+        assert!(!status_cross.same_server);
+        assert!(!status_cross.warm_audio_retained);
+
+        // Pending switch is invalidated by disconnect().
+        let sw_pending =
+            transport.begin_warm_switch("ch-pending", "mumbo-pending", "wss://other.example.com");
+        let room_before_disc = transport.room_generation();
+        transport.disconnect().expect("disconnect");
+        assert!(transport.room_generation() > room_before_disc);
+        assert_eq!(
+            transport.switch_status().phase,
+            channel_switch::ChannelSwitchPhase::Idle
+        );
+        assert!(!transport
+            .switch_channel_warm(
+                sw_pending,
+                sample_join("ch-pending", "mumbo-pending"),
+                VoiceMediaOptions::default()
+            )
+            .expect("switch after disconnect"));
     }
 }

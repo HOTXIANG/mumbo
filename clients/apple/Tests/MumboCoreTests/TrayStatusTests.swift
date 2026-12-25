@@ -146,11 +146,11 @@ final class TrayStatusTests: XCTestCase {
         XCTAssertEqual(deafenItem?.isChecked, true)
     }
 
-    // MARK: - Close-to-Tray Window Policy Tests (#30-D3=B)
+    // MARK: - Quit-on-Main-Window-Close Policy Tests (#472)
 
-    func testWindowClosePolicyHidesToTrayUnlessTerminating() {
+    func testWindowClosePolicyClosesNormallyAndTerminatesApp() {
         XCTAssertFalse(MumboWindowClosePolicy.allowsAutomaticWindowTabbing)
-        XCTAssertFalse(MumboWindowClosePolicy.shouldTerminateAfterLastWindowClosed)
+        XCTAssertTrue(MumboWindowClosePolicy.shouldTerminateAfterLastWindowClosed)
         XCTAssertEqual(MumboWindowClosePolicy.mainWindowFrameAutosaveName, "MumboMainWindow")
 
         XCTAssertEqual(
@@ -159,7 +159,7 @@ final class TrayStatusTests: XCTestCase {
                 isVoiceConnected: true,
                 isTerminating: false
             ),
-            .hideToTray
+            .closeNormally
         )
         XCTAssertEqual(
             MumboWindowClosePolicy.actionForMainWindowClose(
@@ -167,7 +167,7 @@ final class TrayStatusTests: XCTestCase {
                 isVoiceConnected: false,
                 isTerminating: false
             ),
-            .hideToTray
+            .closeNormally
         )
         XCTAssertEqual(
             MumboWindowClosePolicy.actionForMainWindowClose(
@@ -177,6 +177,80 @@ final class TrayStatusTests: XCTestCase {
             ),
             .closeNormally
         )
+    }
+
+    func testMacMenuBarLayoutCoversAllMovedSecondaryActionsAndGating() {
+        let allMenuCommands = MumboMacMenuBarLayout.Menu.allCases.flatMap {
+            MumboMacMenuBarLayout.commands(in: $0)
+        }
+        XCTAssertEqual(
+            Set(allMenuCommands),
+            Set(MumboMacMenuBarLayout.Command.allCases)
+        )
+        XCTAssertEqual(allMenuCommands.count, MumboMacMenuBarLayout.Command.allCases.count)
+
+        XCTAssertEqual(MumboMacMenuBarLayout.commands(in: .appSettings), [.settings])
+        XCTAssertEqual(
+            MumboMacMenuBarLayout.commands(in: .server),
+            [
+                .connectionStats,
+                .refresh,
+                .moderationOperatorSignIn,
+                .moderationBanList,
+                .moderationRegisteredUsers,
+                .disconnectFromServer
+            ]
+        )
+        XCTAssertEqual(
+            MumboMacMenuBarLayout.commands(in: .channel),
+            [.createChannel, .toggleHiddenChannels]
+        )
+        XCTAssertEqual(
+            MumboMacMenuBarLayout.commands(in: .voice),
+            [.mute, .deafen, .leaveVoiceChannel]
+        )
+        XCTAssertEqual(
+            MumboMacMenuBarLayout.commands(in: .window),
+            [.audioPluginMixer]
+        )
+
+        // Disconnected gating
+        XCTAssertTrue(MumboMacMenuBarLayout.isCommandEnabled(.settings, isConnectedToServer: false, isVoiceActive: false, isAdminAuthenticated: false))
+        XCTAssertTrue(MumboMacMenuBarLayout.isCommandEnabled(.audioPluginMixer, isConnectedToServer: false, isVoiceActive: false, isAdminAuthenticated: false))
+        XCTAssertFalse(MumboMacMenuBarLayout.isCommandEnabled(.connectionStats, isConnectedToServer: false, isVoiceActive: false, isAdminAuthenticated: false))
+        XCTAssertFalse(MumboMacMenuBarLayout.isCommandEnabled(.createChannel, isConnectedToServer: false, isVoiceActive: false, isAdminAuthenticated: false))
+        XCTAssertFalse(MumboMacMenuBarLayout.isCommandEnabled(.toggleHiddenChannels, isConnectedToServer: false, isVoiceActive: false, isAdminAuthenticated: false))
+        XCTAssertFalse(MumboMacMenuBarLayout.isCommandEnabled(.refresh, isConnectedToServer: false, isVoiceActive: false, isAdminAuthenticated: false))
+        XCTAssertFalse(MumboMacMenuBarLayout.isCommandEnabled(.disconnectFromServer, isConnectedToServer: false, isVoiceActive: false, isAdminAuthenticated: false))
+        XCTAssertFalse(MumboMacMenuBarLayout.isCommandEnabled(.leaveVoiceChannel, isConnectedToServer: true, isVoiceActive: false, isAdminAuthenticated: false))
+
+        // Connected non-admin gating
+        XCTAssertTrue(MumboMacMenuBarLayout.isCommandEnabled(.moderationOperatorSignIn, isConnectedToServer: true, isVoiceActive: false, isAdminAuthenticated: false))
+        XCTAssertFalse(MumboMacMenuBarLayout.isCommandEnabled(.moderationBanList, isConnectedToServer: true, isVoiceActive: false, isAdminAuthenticated: false))
+        XCTAssertFalse(MumboMacMenuBarLayout.isCommandEnabled(.moderationRegisteredUsers, isConnectedToServer: true, isVoiceActive: false, isAdminAuthenticated: false))
+
+        // Connected admin + voice + server moderation gating
+        XCTAssertTrue(MumboMacMenuBarLayout.isCommandEnabled(.moderationBanList, isConnectedToServer: true, isVoiceActive: true, isAdminAuthenticated: true))
+        XCTAssertTrue(MumboMacMenuBarLayout.isCommandEnabled(.moderationRegisteredUsers, isConnectedToServer: true, isVoiceActive: true, isAdminAuthenticated: true))
+        XCTAssertTrue(MumboMacMenuBarLayout.isCommandEnabled(.leaveVoiceChannel, isConnectedToServer: true, isVoiceActive: true, isAdminAuthenticated: false))
+        XCTAssertFalse(MumboMacMenuBarLayout.isCommandEnabled(.mute, isConnectedToServer: true, isVoiceActive: true, isAdminAuthenticated: false, isServerMuted: true))
+        XCTAssertFalse(MumboMacMenuBarLayout.isCommandEnabled(.deafen, isConnectedToServer: true, isVoiceActive: true, isAdminAuthenticated: false, isServerDeafened: true))
+        XCTAssertFalse(MumboMacMenuBarLayout.isCommandEnabled(.mute, isConnectedToServer: true, isVoiceActive: true, isAdminAuthenticated: false, isServerDeafened: true))
+    }
+
+    func testMenuBarNotificationsAreUnique() {
+        let names: [Notification.Name] = [
+            .mumboFocusMainWindow,
+            .mumboOpenPreferences,
+            .mumboOpenAudioSettings,
+            .mumboOpenAudioMixer,
+            .mumboOpenConnectionStats,
+            .mumboOpenAdminAuth,
+            .mumboOpenBanList,
+            .mumboOpenRegisteredUsers,
+            .mumboCreateChannel
+        ]
+        XCTAssertEqual(Set(names).count, names.count)
     }
 
     // MARK: - iOS Hardware Mute Sync State Machine Tests
