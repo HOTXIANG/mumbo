@@ -90,6 +90,13 @@ public static partial class MumboVoiceNative
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_output_device")]
     private static partial int mumbo_voice_set_output_device(nint handle, nint deviceIdUtf8);
 
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_audio_quality")]
+    private static partial int mumbo_voice_set_audio_quality(
+        nint handle,
+        uint targetBitrateBps,
+        [MarshalAs(UnmanagedType.U1)] bool hiResAudio,
+        [MarshalAs(UnmanagedType.U1)] bool postVadAgcEnabled);
+
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_handle_channel_switch_rpc")]
     private static partial int mumbo_voice_handle_channel_switch_rpc(
         nint handle,
@@ -405,6 +412,22 @@ public static partial class MumboVoiceNative
             }
         }
     }
+
+    /// <summary>
+    /// Updates user-selectable audio quality settings on the native voice handle.
+    /// Passing <c>0</c> for <paramref name="targetBitrateBps"/> resets to the channel preset default
+    /// (<c>128_000</c> bps for voice). Pre-VAD capture AGC is always disabled;
+    /// <paramref name="postVadAgcEnabled"/> controls speech-only post-VAD AGC.
+    /// Returns <c>0</c> on success and a non-zero error code on failure.
+    /// </summary>
+    public static int SetAudioQuality(
+        nint handle,
+        uint targetBitrateBps,
+        bool hiResAudio,
+        bool postVadAgcEnabled) =>
+        handle == nint.Zero
+            ? -1
+            : mumbo_voice_set_audio_quality(handle, targetBitrateBps, hiResAudio, postVadAgcEnabled);
 
     /// <summary>Validates an inbound <c>mumbo.channel.switch</c> RPC payload and returns the redacted acknowledgement JSON.</summary>
     public static (int StatusCode, string? AckJson) HandleChannelSwitchRpc(

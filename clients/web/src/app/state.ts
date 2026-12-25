@@ -20,6 +20,10 @@ import type {
 import { validateAttachmentIds } from "../attachments.ts";
 import type { WebTransmitMode } from "../session.ts";
 import { buildChannelTree, filterChannelTree } from "../index.ts";
+import {
+  DEFAULT_VOICE_BITRATE_BPS,
+  clampBitrateBps,
+} from "../livekit-transport.ts";
 import { INITIAL_LOOPBACK_STATE } from "../loopback.ts";
 import type { LoopbackStateSnapshot } from "../loopback.ts";
 
@@ -49,6 +53,61 @@ export interface AudioDeviceOption {
   deviceId: string;
   label: string;
   kind: "audioinput" | "audiooutput";
+  isDefault?: boolean;
+}
+
+/**
+ * Stable `<select>` sentinel representing the OS system default audio route.
+ * Mirrors Apple `MumboAudioDevice.systemDefaultID`.
+ */
+export const SYSTEM_DEFAULT_DEVICE_ID = "__mumbo_system_default__";
+
+export function isSystemDefaultDeviceId(id: string | null | undefined): boolean {
+  if (!id) return true;
+  const trimmed = id.trim();
+  return trimmed.length === 0 || trimmed === SYSTEM_DEFAULT_DEVICE_ID;
+}
+
+/**
+ * Returns the concrete `<select>` value for a stored/selected device ID.
+ * Always matches either an available device ID or `SYSTEM_DEFAULT_DEVICE_ID`,
+ * guaranteeing audio pickers never render blank when devices disappear.
+ */
+export function audioDevicePickerSelection(
+  selectedId: string | null | undefined,
+  devices: readonly AudioDeviceOption[],
+): string {
+  if (isSystemDefaultDeviceId(selectedId)) return SYSTEM_DEFAULT_DEVICE_ID;
+  const target = selectedId!.trim();
+  return devices.some((d) => d.deviceId === target) ? target : SYSTEM_DEFAULT_DEVICE_ID;
+}
+
+/**
+ * Normalizes a persisted/selected device ID against currently available devices,
+ * falling back to `null` (System Default) if missing or unplugged.
+ */
+export function resolveSelectedDeviceId(
+  selectedId: string | null | undefined,
+  devices: readonly AudioDeviceOption[],
+): string | null {
+  if (isSystemDefaultDeviceId(selectedId)) return null;
+  const target = selectedId!.trim();
+  return devices.some((d) => d.deviceId === target) ? target : null;
+}
+
+/**
+ * Display label for the top "System Default" picker option, appending the active
+ * OS default device label when available.
+ */
+export function systemDefaultDeviceLabel(devices: readonly AudioDeviceOption[]): string {
+  const defaultDev = devices.find((d) => d.isDefault || d.deviceId === "default");
+  if (!defaultDev) return "System Default";
+  const trimmed = defaultDev.label.trim();
+  const lowered = trimmed.toLowerCase();
+  if (!trimmed || lowered === "default" || lowered === "system default") {
+    return "System Default";
+  }
+  return `System Default (${trimmed})`;
 }
 
 export interface AudioPreferencesState {
@@ -59,6 +118,15 @@ export interface AudioPreferencesState {
   vadUpperThreshold: number;
   vadSilenceHoldMs: number;
   outputVolume: number;
+  audioBitrateBps: number;
+  hiResAudioEnabled: boolean;
+  autoGainControlEnabled: boolean;
+  vadThresholdScaleVersion: number;
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
 }
 
 export interface LocalMicPreviewState {
@@ -187,15 +255,215 @@ export const VAD_HOLD_MAX_MS = 300;
 export const TOAST_SYSTEM_DURATION_MS = 3_000;
 export const TOAST_CHAT_DURATION_MS = 6_000;
 
+/**
+ * Logarithmic dBFS metering & VAD scaling constants matching Apple `MumboAudioDSPHelpers`:
+ * `[-60.0 dBFS, 0.0 dBFS] -> [0.0, 1.0]` (`0 dBFS -> 100%`).
+ */
+export const METER_FLOOR_DBFS = -60.0;
+export const METER_CEILING_DBFS = 0.0;
+export const MIN_LOG_AMPLITUDE = 1e-6;
+/** Version marker for persisted VAD thresholds (`2` = log `[-60, 0] dBFS` scale). */
+export const VAD_THRESHOLD_SCALE_VERSION = 2;
+/** Default lower ("Silence Below") threshold: `-45 dBFS`. */
+export const DEFAULT_VAD_LOWER_THRESHOLD = 0.25;
+/** Default upper ("Speech Above") threshold: `-30 dBFS`. */
+export const DEFAULT_VAD_UPPER_THRESHOLD = 0.50;
+export const AUDIO_PREFS_STORAGE_KEY = "mumbo.web.audioPrefs.v1";
+
+/**
+ * Converts a normalized `[0.0, 1.0]` meter/VAD level to dBFS in `[-60.0, 0.0]`.
+ * Non-finite inputs sanitize safely to `-60.0 dBFS`.
+ */
+export function normalizedToDbfs(normalized: number): number {
+  if (!Number.isFinite(normalized)) return METER_FLOOR_DBFS;
+  const clamped = Math.max(0, Math.min(1, normalized));
+  return METER_FLOOR_DBFS + clamped * (METER_CEILING_DBFS - METER_FLOOR_DBFS);
+}
+
+/**
+ * Converts a dBFS value in `[-60.0, 0.0]` to the normalized `[0.0, 1.0]` scale.
+ * Non-finite inputs sanitize safely to `0.0`.
+ */
+export function dbfsToNormalized(dbfs: number): number {
+  if (!Number.isFinite(dbfs)) return 0;
+  return Math.max(
+    0,
+    Math.min(1, (dbfs - METER_FLOOR_DBFS) / (METER_CEILING_DBFS - METER_FLOOR_DBFS)),
+  );
+}
+
+/**
+ * Converts a linear amplitude (`[0.0, 1.0]`) onto the normalized logarithmic dBFS
+ * scale covering `[-60.0 dBFS, 0.0 dBFS]`.
+ */
+export function amplitudeToNormalizedDbfs(amplitude: number): number {
+  if (!Number.isFinite(amplitude) || amplitude <= 0) return 0;
+  const clamped = Math.max(MIN_LOG_AMPLITUDE, Math.min(1, amplitude));
+  const dbfs = 20 * Math.log10(clamped);
+  return dbfsToNormalized(dbfs);
+}
+
+/**
+ * Combines linear RMS and peak amplitudes into a responsive logarithmic dBFS
+ * display meter value in `[0.0, 1.0]`.
+ */
+export function displayMeterLevelDbfs(rms: number, peak: number): number {
+  const safeRms = Number.isFinite(rms) ? Math.max(0, Math.min(1, rms)) : 0;
+  const safePeak = Number.isFinite(peak) ? Math.max(0, Math.min(1, peak)) : 0;
+  return amplitudeToNormalizedDbfs(Math.max(safeRms, safePeak));
+}
+
+/**
+ * Formats a normalized `[0.0, 1.0]` meter or VAD threshold level as dBFS.
+ */
+export function formattedDbfs(
+  normalized: number,
+  options: { showInfinityAtFloor?: boolean } = {},
+): string {
+  const clamped = Number.isFinite(normalized) ? Math.max(0, Math.min(1, normalized)) : 0;
+  if (options.showInfinityAtFloor && clamped <= 0) {
+    return "-∞ dBFS";
+  }
+  const db = Math.round(normalizedToDbfs(clamped));
+  return `${db === 0 ? 0 : db} dBFS`;
+}
+
 export const DEFAULT_AUDIO_PREFERENCES: Readonly<AudioPreferencesState> = Object.freeze({
   inputDeviceId: null,
   outputDeviceId: null,
   inputGain: 1.0,
-  vadLowerThreshold: 0.08,
-  vadUpperThreshold: 0.25,
+  vadLowerThreshold: DEFAULT_VAD_LOWER_THRESHOLD,
+  vadUpperThreshold: DEFAULT_VAD_UPPER_THRESHOLD,
   vadSilenceHoldMs: 120,
   outputVolume: 1.0,
+  audioBitrateBps: DEFAULT_VOICE_BITRATE_BPS,
+  hiResAudioEnabled: false,
+  autoGainControlEnabled: true,
+  vadThresholdScaleVersion: VAD_THRESHOLD_SCALE_VERSION,
 });
+
+function resolveDefaultStorage(): StorageLike | null {
+  try {
+    const ls = (globalThis as { localStorage?: StorageLike }).localStorage;
+    if (ls && typeof ls.getItem === "function" && typeof ls.setItem === "function") {
+      return ls;
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments.
+  }
+  return null;
+}
+
+/**
+ * Loads persisted audio preferences and migrates legacy unversioned linear VAD
+ * thresholds cleanly to the logarithmic `[-60, 0] dBFS` defaults (`-45 / -30 dBFS`).
+ */
+export function loadAudioPreferences(
+  storage: StorageLike | null = resolveDefaultStorage(),
+): AudioPreferencesState {
+  if (!storage) return { ...DEFAULT_AUDIO_PREFERENCES };
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(AUDIO_PREFS_STORAGE_KEY);
+  } catch {
+    return { ...DEFAULT_AUDIO_PREFERENCES };
+  }
+  if (!raw) return { ...DEFAULT_AUDIO_PREFERENCES };
+
+  try {
+    const parsed = JSON.parse(raw) as Partial<AudioPreferencesState>;
+    const savedVersion =
+      typeof parsed.vadThresholdScaleVersion === "number" &&
+      Number.isFinite(parsed.vadThresholdScaleVersion)
+        ? parsed.vadThresholdScaleVersion
+        : 0;
+    const hadLegacyThresholds =
+      typeof parsed.vadLowerThreshold === "number" ||
+      typeof parsed.vadUpperThreshold === "number";
+
+    let vadLowerThreshold = DEFAULT_AUDIO_PREFERENCES.vadLowerThreshold;
+    let vadUpperThreshold = DEFAULT_AUDIO_PREFERENCES.vadUpperThreshold;
+    let needsSave = false;
+
+    if (savedVersion < VAD_THRESHOLD_SCALE_VERSION) {
+      vadLowerThreshold = DEFAULT_VAD_LOWER_THRESHOLD;
+      vadUpperThreshold = DEFAULT_VAD_UPPER_THRESHOLD;
+      needsSave = hadLegacyThresholds;
+    } else {
+      const clamped = clampVadThresholds(
+        typeof parsed.vadLowerThreshold === "number"
+          ? parsed.vadLowerThreshold
+          : DEFAULT_VAD_LOWER_THRESHOLD,
+        typeof parsed.vadUpperThreshold === "number"
+          ? parsed.vadUpperThreshold
+          : DEFAULT_VAD_UPPER_THRESHOLD,
+      );
+      vadLowerThreshold = clamped.lower;
+      vadUpperThreshold = clamped.upper;
+    }
+
+    const inputDeviceId = isSystemDefaultDeviceId(parsed.inputDeviceId)
+      ? null
+      : parsed.inputDeviceId!.trim();
+    const outputDeviceId = isSystemDefaultDeviceId(parsed.outputDeviceId)
+      ? null
+      : parsed.outputDeviceId!.trim();
+
+    const loaded: AudioPreferencesState = {
+      inputDeviceId,
+      outputDeviceId,
+      inputGain: snapVolumeGain(
+        typeof parsed.inputGain === "number" ? parsed.inputGain : DEFAULT_AUDIO_PREFERENCES.inputGain,
+      ),
+      vadLowerThreshold,
+      vadUpperThreshold,
+      vadSilenceHoldMs: clampSilenceHoldMs(
+        typeof parsed.vadSilenceHoldMs === "number"
+          ? parsed.vadSilenceHoldMs
+          : DEFAULT_AUDIO_PREFERENCES.vadSilenceHoldMs,
+      ),
+      outputVolume: snapVolumeGain(
+        typeof parsed.outputVolume === "number"
+          ? parsed.outputVolume
+          : DEFAULT_AUDIO_PREFERENCES.outputVolume,
+      ),
+      audioBitrateBps: clampBitrateBps(
+        typeof parsed.audioBitrateBps === "number"
+          ? parsed.audioBitrateBps
+          : DEFAULT_VOICE_BITRATE_BPS,
+      ),
+      hiResAudioEnabled:
+        typeof parsed.hiResAudioEnabled === "boolean" ? parsed.hiResAudioEnabled : false,
+      autoGainControlEnabled:
+        typeof parsed.autoGainControlEnabled === "boolean" ? parsed.autoGainControlEnabled : true,
+      vadThresholdScaleVersion: VAD_THRESHOLD_SCALE_VERSION,
+    };
+
+    if (needsSave) {
+      saveAudioPreferences(loaded, storage);
+    }
+    return loaded;
+  } catch {
+    return { ...DEFAULT_AUDIO_PREFERENCES };
+  }
+}
+
+export function saveAudioPreferences(
+  prefs: AudioPreferencesState,
+  storage: StorageLike | null = resolveDefaultStorage(),
+): void {
+  if (!storage) return;
+  try {
+    const normalized: AudioPreferencesState = {
+      ...prefs,
+      audioBitrateBps: clampBitrateBps(prefs.audioBitrateBps),
+      vadThresholdScaleVersion: VAD_THRESHOLD_SCALE_VERSION,
+    };
+    storage.setItem(AUDIO_PREFS_STORAGE_KEY, JSON.stringify(normalized));
+  } catch {
+    // Ignore quota / restricted storage errors.
+  }
+}
 
 export const INITIAL_LOCAL_MIC_PREVIEW_STATE: Readonly<LocalMicPreviewState> = Object.freeze({
   status: "idle",

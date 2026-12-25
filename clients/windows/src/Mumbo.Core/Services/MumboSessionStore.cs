@@ -90,6 +90,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private IReadOnlyList<AudioDeviceInfo> _outputDevices = [];
     private string? _selectedInputDeviceId;
     private string? _selectedOutputDeviceId;
+    private uint _audioBitrateBps = AudioQualityDefaults.DefaultBitrateBps;
+    private bool _hiResAudioEnabled;
+    private bool _autoGainControlEnabled = true;
     private bool _audioPreferencesRestored;
     private bool _isRefreshingAudioDevices;
     private string? _audioDeviceStatusMessage;
@@ -419,6 +422,42 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         private set => SetProperty(ref _selectedOutputDeviceId, value);
     }
 
+    /// <summary>Target Opus audio bitrate in bps (<c>12_000..510_000</c>, default <c>128_000</c>).</summary>
+    public uint AudioBitrateBps
+    {
+        get => _audioBitrateBps;
+        private set => SetProperty(ref _audioBitrateBps, value);
+    }
+
+    /// <summary>Whether Hi-Res Audio mode (stereo 48 kHz, DTX off, RED/FEC on, voice processing &amp; post-VAD AGC bypassed) is enabled.</summary>
+    public bool HiResAudioEnabled
+    {
+        get => _hiResAudioEnabled;
+        private set
+        {
+            if (SetProperty(ref _hiResAudioEnabled, value))
+            {
+                OnPropertyChanged(nameof(IsEffectivePostVadAgcEnabled));
+            }
+        }
+    }
+
+    /// <summary>User preference for speech-only post-VAD automatic gain control (pre-VAD capture AGC is always off).</summary>
+    public bool AutoGainControlEnabled
+    {
+        get => _autoGainControlEnabled;
+        private set
+        {
+            if (SetProperty(ref _autoGainControlEnabled, value))
+            {
+                OnPropertyChanged(nameof(IsEffectivePostVadAgcEnabled));
+            }
+        }
+    }
+
+    /// <summary>Effective post-VAD AGC state (automatically bypassed while <see cref="HiResAudioEnabled"/> is true).</summary>
+    public bool IsEffectivePostVadAgcEnabled => !_hiResAudioEnabled && _autoGainControlEnabled;
+
     public bool IsRefreshingAudioDevices
     {
         get => _isRefreshingAudioDevices;
@@ -728,6 +767,38 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         SaveAudioDevicePreferences();
     }
 
+    /// <summary>
+    /// Updates Opus bitrate, Hi-Res Audio mode, and speech-only post-VAD AGC on the voice transport.
+    /// Passing <c>0</c> for <paramref name="targetBitrateBps"/> resets to <see cref="AudioQualityDefaults.DefaultBitrateBps"/>.
+    /// </summary>
+    public async Task SetAudioQualityAsync(
+        uint targetBitrateBps,
+        bool hiResAudio,
+        bool postVadAgcEnabled,
+        CancellationToken cancellationToken = default)
+    {
+        uint clamped = targetBitrateBps == 0
+            ? AudioQualityDefaults.DefaultBitrateBps
+            : AudioQualityDefaults.ClampBitrateBps(targetBitrateBps);
+        await _transport.SetAudioQualityAsync(
+            clamped,
+            hiResAudio,
+            postVadAgcEnabled,
+            cancellationToken).ConfigureAwait(false);
+        AudioBitrateBps = clamped;
+        HiResAudioEnabled = hiResAudio;
+        AutoGainControlEnabled = postVadAgcEnabled;
+    }
+
+    public Task SetAudioBitrateBpsAsync(uint bitrateBps, CancellationToken cancellationToken = default) =>
+        SetAudioQualityAsync(bitrateBps, _hiResAudioEnabled, _autoGainControlEnabled, cancellationToken);
+
+    public Task SetHiResAudioEnabledAsync(bool enabled, CancellationToken cancellationToken = default) =>
+        SetAudioQualityAsync(_audioBitrateBps, enabled, _autoGainControlEnabled, cancellationToken);
+
+    public Task SetAutoGainControlEnabledAsync(bool enabled, CancellationToken cancellationToken = default) =>
+        SetAudioQualityAsync(_audioBitrateBps, _hiResAudioEnabled, enabled, cancellationToken);
+
     private void ApplyAudioDeviceList(
         AudioDeviceList devices,
         string? nativeError,
@@ -738,12 +809,24 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         OutputDevices = devices.Outputs;
         if (_selectedInputDeviceId is null && devices.SelectedInputId is not null)
         {
-            SelectedInputDeviceId = devices.SelectedInputId;
+            SelectedInputDeviceId = AudioDeviceInfo.ResolveSelectedDeviceId(devices.SelectedInputId, devices.Inputs);
+        }
+        else if (_selectedInputDeviceId is not null
+            && devices.Inputs.Count > 0
+            && AudioDeviceInfo.ResolveSelectedDeviceId(_selectedInputDeviceId, devices.Inputs) is null)
+        {
+            SelectedInputDeviceId = null;
         }
 
         if (_selectedOutputDeviceId is null && devices.SelectedOutputId is not null)
         {
-            SelectedOutputDeviceId = devices.SelectedOutputId;
+            SelectedOutputDeviceId = AudioDeviceInfo.ResolveSelectedDeviceId(devices.SelectedOutputId, devices.Outputs);
+        }
+        else if (_selectedOutputDeviceId is not null
+            && devices.Outputs.Count > 0
+            && AudioDeviceInfo.ResolveSelectedDeviceId(_selectedOutputDeviceId, devices.Outputs) is null)
+        {
+            SelectedOutputDeviceId = null;
         }
 
         if (nativeError is not null && fallbackError is not null)
@@ -814,7 +897,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     }
 
     private static string? NormalizeDeviceId(string? deviceId) =>
-        string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
+        AudioDeviceInfo.IsSystemDefaultSelection(deviceId) ? null : deviceId!.Trim();
 
     private void SaveAudioDevicePreferences() =>
         _audioDevicePreferenceStore?.Save(new AudioDevicePreferences(

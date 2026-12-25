@@ -106,6 +106,7 @@ public sealed partial class AudioMixerView : UserControl
     private string _selectedTrackKey = InputTrackKey;
     private int _bufferSizeFrames = 256;
     private string _selectedPreset = "Default Flat";
+    private bool _showsBackButton = true;
     private bool _isUpdating = true;
     private bool _isInitialized;
 
@@ -144,6 +145,23 @@ public sealed partial class AudioMixerView : UserControl
     public string SelectedPreset => _selectedPreset;
 
     public string SelectedTrackKey => _selectedTrackKey;
+
+    /// <summary>
+    /// Controls whether the in-window navigation back button is shown.
+    /// Set to <see langword="false"/> when hosted inside the standalone <see cref="AudioMixerWindow"/>.
+    /// </summary>
+    public bool ShowsBackButton
+    {
+        get => _showsBackButton;
+        set
+        {
+            _showsBackButton = value;
+            if (BackButton is not null)
+            {
+                BackButton.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+            }
+        }
+    }
 
     /// <summary>
     /// Updates the dynamic remote user strips from <see cref="AudioMixerRemoteUser"/> descriptors.

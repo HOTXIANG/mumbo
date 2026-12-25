@@ -1,8 +1,22 @@
 import { useEffect } from "preact/hooks";
+import {
+  SUPPORTED_BITRATE_TIERS_BPS,
+  clampBitrateBps,
+  formatBitrateTierLabel,
+} from "../livekit-transport.ts";
 import type { LoopbackMode } from "../loopback.ts";
 import type { WebTransmitMode } from "../session.ts";
 import type { PreferencesTab, ThemePreference, WebAppViewState } from "./state.ts";
-import { VAD_HOLD_MAX_MS, VAD_HOLD_MIN_MS, VOLUME_MAX, VOLUME_MIN } from "./state.ts";
+import {
+  SYSTEM_DEFAULT_DEVICE_ID,
+  VAD_HOLD_MAX_MS,
+  VAD_HOLD_MIN_MS,
+  VOLUME_MAX,
+  VOLUME_MIN,
+  audioDevicePickerSelection,
+  formattedDbfs,
+  systemDefaultDeviceLabel,
+} from "./state.ts";
 import { AudioMeterBar } from "./AudioMeterBar.tsx";
 import { LoopbackPanel } from "./LoopbackPanel.tsx";
 import {
@@ -28,6 +42,9 @@ interface PreferencesModalProps {
   onVadSilenceHoldChange: (holdMs: number) => void;
   onTransmitModeChange: (mode: WebTransmitMode) => void;
   onOutputVolumeChange: (volume: number) => void;
+  onAudioBitrateChange: (bitrateBps: number) => void;
+  onHiResAudioChange: (enabled: boolean) => void;
+  onAutoGainControlChange: (enabled: boolean) => void;
   onLoopbackModeChange: (mode: LoopbackMode) => void;
   onLoopbackGainChange: (gain: number) => void;
   onLoopbackStop: () => void;
@@ -65,6 +82,9 @@ export function PreferencesModal({
   onVadSilenceHoldChange,
   onTransmitModeChange,
   onOutputVolumeChange,
+  onAudioBitrateChange,
+  onHiResAudioChange,
+  onAutoGainControlChange,
   onLoopbackModeChange,
   onLoopbackGainChange,
   onLoopbackStop,
@@ -86,11 +106,20 @@ export function PreferencesModal({
   const preview = state.localMicPreview;
   const inputGainPct = Math.round(audio.inputGain * 100);
   const outputVolPct = Math.round(audio.outputVolume * 100);
-  const levelPct = Math.round(
-    (state.isMuted || state.isDeafened ? 0 : preview.level) * 100,
-  );
+  const effectiveLevel = state.isMuted || state.isDeafened ? 0 : preview.level;
+  const levelPct = Math.round(effectiveLevel * 100);
+  const levelDbfs = formattedDbfs(effectiveLevel, { showInfinityAtFloor: true });
   const lowerPct = Math.round(audio.vadLowerThreshold * 100);
+  const lowerDbfs = formattedDbfs(audio.vadLowerThreshold);
   const upperPct = Math.round(audio.vadUpperThreshold * 100);
+  const upperDbfs = formattedDbfs(audio.vadUpperThreshold);
+  const inputPickerValue = audioDevicePickerSelection(audio.inputDeviceId, preview.inputDevices);
+  const outputPickerValue = audioDevicePickerSelection(audio.outputDeviceId, preview.outputDevices);
+  const inputDefaultLabel = systemDefaultDeviceLabel(preview.inputDevices);
+  const outputDefaultLabel = systemDefaultDeviceLabel(preview.outputDevices);
+  const bitrateTiers = Array.from(
+    new Set([...SUPPORTED_BITRATE_TIERS_BPS, clampBitrateBps(audio.audioBitrateBps)]),
+  ).sort((a, b) => a - b);
   const showPermissionBanner =
     preview.status === "denied" || preview.status === "error";
 
@@ -228,16 +257,16 @@ export function PreferencesModal({
                   <select
                     id="prefs-input-device"
                     class="glass-input prefs-select"
-                    value={audio.inputDeviceId ?? ""}
+                    value={inputPickerValue}
                     onChange={(e) => {
                       const val = (e.currentTarget as HTMLSelectElement).value;
-                      onInputDeviceChange(val || null);
+                      onInputDeviceChange(val === SYSTEM_DEFAULT_DEVICE_ID ? null : val);
                     }}
                   >
-                    <option value="">System Default</option>
+                    <option value={SYSTEM_DEFAULT_DEVICE_ID}>{inputDefaultLabel}</option>
                     {preview.inputDevices.map((dev) => (
                       <option key={dev.deviceId} value={dev.deviceId}>
-                        {dev.label}
+                        {dev.isDefault ? `${dev.label} (Default)` : dev.label}
                       </option>
                     ))}
                   </select>
@@ -248,16 +277,16 @@ export function PreferencesModal({
                   <select
                     id="prefs-output-device"
                     class="glass-input prefs-select"
-                    value={audio.outputDeviceId ?? ""}
+                    value={outputPickerValue}
                     onChange={(e) => {
                       const val = (e.currentTarget as HTMLSelectElement).value;
-                      onOutputDeviceChange(val || null);
+                      onOutputDeviceChange(val === SYSTEM_DEFAULT_DEVICE_ID ? null : val);
                     }}
                   >
-                    <option value="">System Default</option>
+                    <option value={SYSTEM_DEFAULT_DEVICE_ID}>{outputDefaultLabel}</option>
                     {preview.outputDevices.map((dev) => (
                       <option key={dev.deviceId} value={dev.deviceId}>
-                        {dev.label}
+                        {dev.isDefault ? `${dev.label} (Default)` : dev.label}
                       </option>
                     ))}
                   </select>
@@ -273,7 +302,10 @@ export function PreferencesModal({
                 <div class="prefs-card-header-row">
                   <h3 class="prefs-card-title">Microphone Meter</h3>
                   <span class="prefs-meter-status">
-                    {previewStatusLabel(state)} · <span class="mono-val">{levelPct}%</span>
+                    {previewStatusLabel(state)} ·{" "}
+                    <span class="mono-val">
+                      {levelDbfs} ({levelPct}%)
+                    </span>
                   </span>
                 </div>
 
@@ -326,7 +358,9 @@ export function PreferencesModal({
                 <div class="prefs-slider-block">
                   <div class="prefs-slider-header">
                     <label for="prefs-vad-lower">Silence Below</label>
-                    <span class="mono-val">{lowerPct}%</span>
+                    <span class="mono-val">
+                      {lowerDbfs} ({lowerPct}%)
+                    </span>
                   </div>
                   <input
                     id="prefs-vad-lower"
@@ -347,7 +381,9 @@ export function PreferencesModal({
                 <div class="prefs-slider-block">
                   <div class="prefs-slider-header">
                     <label for="prefs-vad-upper">Speech Above</label>
-                    <span class="mono-val">{upperPct}%</span>
+                    <span class="mono-val">
+                      {upperDbfs} ({upperPct}%)
+                    </span>
                   </div>
                   <input
                     id="prefs-vad-upper"
@@ -408,6 +444,66 @@ export function PreferencesModal({
                   {state.transmitMode === "ptt"
                     ? "Hold Space or the floating PTT button to open the microphone gate."
                     : "Automatically opens transmission when input crosses the Speech Above threshold."}
+                </p>
+              </section>
+
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">Audio Quality</h3>
+
+                <div class="prefs-form-row">
+                  <label for="prefs-audio-bitrate">Audio Bitrate</label>
+                  <select
+                    id="prefs-audio-bitrate"
+                    class="glass-input prefs-select"
+                    value={String(clampBitrateBps(audio.audioBitrateBps))}
+                    onChange={(e) => {
+                      const val = Number((e.currentTarget as HTMLSelectElement).value);
+                      onAudioBitrateChange(val);
+                    }}
+                  >
+                    {bitrateTiers.map((bps) => (
+                      <option key={bps} value={String(bps)}>
+                        {formatBitrateTierLabel(bps)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <label class="prefs-toggle-row" for="prefs-hires-audio">
+                  <span>Hi-Res Audio</span>
+                  <input
+                    id="prefs-hires-audio"
+                    type="checkbox"
+                    checked={audio.hiResAudioEnabled}
+                    onChange={(e) =>
+                      onHiResAudioChange((e.currentTarget as HTMLInputElement).checked)
+                    }
+                  />
+                </label>
+                <p class="prefs-caption">
+                  48 kHz stereo with DTX disabled, RED + in-band FEC enabled, and voice
+                  AEC/NS/AGC bypassed for music and studio feeds.
+                </p>
+
+                <label
+                  class={`prefs-toggle-row${audio.hiResAudioEnabled ? " disabled" : ""}`}
+                  for="prefs-post-vad-agc"
+                >
+                  <span>Auto Gain Control</span>
+                  <input
+                    id="prefs-post-vad-agc"
+                    type="checkbox"
+                    checked={audio.autoGainControlEnabled}
+                    disabled={audio.hiResAudioEnabled}
+                    onChange={(e) =>
+                      onAutoGainControlChange((e.currentTarget as HTMLInputElement).checked)
+                    }
+                  />
+                </label>
+                <p class="prefs-caption">
+                  {audio.hiResAudioEnabled
+                    ? "Automatically bypassed in Hi-Res Audio mode to preserve dynamic range."
+                    : "Applies speech-only gain leveling after the VAD gate. Pre-VAD capture AGC is always off so speech never pumps during silence."}
                 </p>
               </section>
 

@@ -23,6 +23,7 @@ import {
   IconLogOut,
   IconMic,
   IconMicOff,
+  IconMoreHorizontal,
   IconPhoneDown,
   IconSettings,
   IconSpeaker,
@@ -55,6 +56,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   );
   const [compactPane, setCompactPane] = useState<CompactPane>("channels");
   const [statsOpen, setStatsOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [audioModalUser, setAudioModalUser] = useState<PresenceParticipant | null>(null);
 
   useEffect(() => controller.subscribe(setState), [controller]);
@@ -75,6 +77,20 @@ export function App({ controller, onRefreshQoS }: AppProps) {
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
   }, []);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMoreMenuOpen(false);
+    };
+    const onWindowClick = () => setMoreMenuOpen(false);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("click", onWindowClick);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("click", onWindowClick);
+    };
+  }, [moreMenuOpen]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -285,19 +301,6 @@ export function App({ controller, onRefreshQoS }: AppProps) {
 
           <button
             type="button"
-            class="btn-ghost"
-            onClick={() => {
-              setStatsOpen(true);
-              if (inVoice) onRefreshQoS();
-            }}
-            title="Connection stats & invite link"
-            aria-label="Connection stats"
-          >
-            <IconStats />
-          </button>
-
-          <button
-            type="button"
             class={`btn-ghost${state.preferencesOpen ? " active-accent" : ""}`}
             onClick={() => controller.openPreferences(state.preferencesTab)}
             title="Preferences"
@@ -307,15 +310,53 @@ export function App({ controller, onRefreshQoS }: AppProps) {
             <IconSettings />
           </button>
 
-          <button
-            type="button"
-            class="btn-ghost"
-            onClick={() => void controller.disconnectServer()}
-            title="Disconnect from server"
-            aria-label="Disconnect from server"
+          <div
+            class="toolbar-more-wrap"
+            onClick={(e) => e.stopPropagation()}
           >
-            <IconLogOut />
-          </button>
+            <button
+              type="button"
+              class={`btn-ghost${moreMenuOpen ? " active-accent" : ""}`}
+              onClick={() => setMoreMenuOpen((prev) => !prev)}
+              title="More"
+              aria-label="More actions"
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+            >
+              <IconMoreHorizontal />
+            </button>
+
+            {moreMenuOpen && (
+              <div class="toolbar-more-menu" role="menu" aria-label="More actions">
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="toolbar-more-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    setStatsOpen(true);
+                    if (inVoice) onRefreshQoS();
+                  }}
+                >
+                  <IconStats size={14} />
+                  <span>Connection Stats</span>
+                </button>
+                <div class="toolbar-more-divider" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="toolbar-more-item danger"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    void controller.disconnectServer();
+                  }}
+                >
+                  <IconLogOut size={14} />
+                  <span>Disconnect from Server</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -419,6 +460,9 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           onVadSilenceHoldChange={(ms) => controller.setVadSilenceHoldMs(ms)}
           onTransmitModeChange={(mode) => void controller.setTransmitMode(mode)}
           onOutputVolumeChange={(vol) => controller.setOutputVolume(vol)}
+          onAudioBitrateChange={(bps) => controller.setAudioBitrateBps(bps)}
+          onHiResAudioChange={(enabled) => controller.setHiResAudioEnabled(enabled)}
+          onAutoGainControlChange={(enabled) => controller.setAutoGainControlEnabled(enabled)}
           onLoopbackModeChange={(mode) => void controller.setLoopbackMode(mode)}
           onLoopbackGainChange={(gain) => controller.setLoopbackGain(gain)}
           onLoopbackStop={() => void controller.stopLoopback()}

@@ -553,8 +553,8 @@
 
                                         <TextBlock x:Name="VadLevelPercentText"
                                                    Grid.Column="1"
-                                                   Text="0%"
-                                                   Width="44"
+                                                   Text="-&#x221E; dBFS (0%)"
+                                                   MinWidth="104"
                                                    TextAlignment="Right"
                                                    FontSize="12"
                                                    FontFamily="Consolas"
@@ -568,7 +568,7 @@
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="160" />
                                         <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="54" />
+                                        <ColumnDefinition Width="104" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0"
                                                Text="Silence Below:"
@@ -581,12 +581,12 @@
                                             Minimum="0"
                                             Maximum="95"
                                             StepFrequency="1"
-                                            Value="8"
+                                            Value="25"
                                             IsThumbToolTipEnabled="False"
                                             ValueChanged="VadLowerSlider_ValueChanged" />
                                     <TextBlock x:Name="VadLowerValueText"
                                                Grid.Column="2"
-                                               Text="8%"
+                                               Text="-45 dBFS (25%)"
                                                FontSize="12"
                                                FontFamily="Consolas"
                                                TextAlignment="Right"
@@ -599,7 +599,7 @@
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="160" />
                                         <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="54" />
+                                        <ColumnDefinition Width="104" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0"
                                                Text="Speech Above:"
@@ -612,12 +612,12 @@
                                             Minimum="5"
                                             Maximum="100"
                                             StepFrequency="1"
-                                            Value="25"
+                                            Value="50"
                                             IsThumbToolTipEnabled="False"
                                             ValueChanged="VadUpperSlider_ValueChanged" />
                                     <TextBlock x:Name="VadUpperValueText"
                                                Grid.Column="2"
-                                               Text="25%"
+                                               Text="-30 dBFS (50%)"
                                                FontSize="12"
                                                FontFamily="Consolas"
                                                TextAlignment="Right"
@@ -630,7 +630,7 @@
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="160" />
                                         <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="54" />
+                                        <ColumnDefinition Width="104" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0"
                                                Text="Hold:"
@@ -767,6 +767,107 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- Voice Processing & Audio Quality (Apple #400 / #402 parity) -->
+                    <Border x:Name="AudioQualityCard"
+                            CornerRadius="12"
+                            Padding="20,16"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1">
+                        <StackPanel Spacing="12">
+                            <TextBlock Text="Voice Processing &amp; Audio Quality"
+                                       FontSize="14"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+
+                            <!-- Audio Bitrate Picker -->
+                            <Grid ColumnSpacing="16" RowSpacing="4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="160" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock Grid.Row="0" Grid.Column="0"
+                                           Text="Audio Bitrate:"
+                                           FontSize="13"
+                                           HorizontalAlignment="Right"
+                                           VerticalAlignment="Center"
+                                           Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                <ComboBox x:Name="AudioBitrateComboBox"
+                                          Grid.Row="0" Grid.Column="1"
+                                          MinWidth="200"
+                                          HorizontalAlignment="Left"
+                                          AutomationProperties.Name="Audio Bitrate"
+                                          SelectionChanged="AudioBitrateComboBox_SelectionChanged" />
+                                <TextBlock Grid.Row="1" Grid.Column="1"
+                                           Text="48 kHz Opus (12–510 kbps). Changes update live while connected; channels with a lower policy ceiling cap the effective bitrate."
+                                           FontSize="11"
+                                           TextWrapping="Wrap"
+                                           Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            </Grid>
+
+                            <Border Height="1" Background="{ThemeResource PrefDividerBrush}" />
+
+                            <!-- Hi-Res Audio Toggle -->
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="Hi-Res Audio"
+                                               FontSize="13"
+                                               Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                    <TextBlock x:Name="HiResAudioDescriptionText"
+                                               Text="Stereo 48 kHz, DTX off (TF_NO_DTX), RED &amp; in-band FEC on; bypasses voice processing and post-VAD AGC. Pair with 256–510 kbps for full fidelity."
+                                               FontSize="11"
+                                               TextWrapping="Wrap"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+                                <ToggleSwitch x:Name="HiResAudioToggle"
+                                              Grid.Column="1"
+                                              IsOn="False"
+                                              OnContent=""
+                                              OffContent=""
+                                              MinWidth="0"
+                                              AutomationProperties.Name="Hi-Res Audio"
+                                              Toggled="HiResAudioToggle_Toggled" />
+                            </Grid>
+
+                            <Border Height="1" Background="{ThemeResource PrefDividerBrush}" />
+
+                            <!-- Post-VAD Auto Gain Control Toggle -->
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="Auto Gain Control"
+                                               FontSize="13"
+                                               Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                    <TextBlock x:Name="AutoGainControlDescriptionText"
+                                               Text="Applies speech-only gain leveling after the VAD gate so continuous speech never decays below threshold. Pre-VAD capture AGC is always off."
+                                               FontSize="11"
+                                               TextWrapping="Wrap"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+                                <ToggleSwitch x:Name="AutoGainControlToggle"
+                                              Grid.Column="1"
+                                              IsOn="True"
+                                              OnContent=""
+                                              OffContent=""
+                                              MinWidth="0"
+                                              AutomationProperties.Name="Auto Gain Control"
+                                              Toggled="AutoGainControlToggle_Toggled" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
                     <!-- Audio Loopback Test (consolidated from MainWindow overlay per #377) -->
                     <Border x:Name="LoopbackTestCard"
                             CornerRadius="12"
@@ -862,7 +963,7 @@
                             <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="38" />
+                                    <ColumnDefinition Width="104" />
                                 </Grid.ColumnDefinitions>
                                 <controls:AudioBarControl x:Name="LoopbackAudioBar"
                                                           Grid.Column="0"
@@ -871,7 +972,7 @@
                                                           ShowPeakTick="False" />
                                 <TextBlock x:Name="LoopbackLevelPercentText"
                                            Grid.Column="1"
-                                           Text="0%"
+                                           Text="-&#x221E; dBFS (0%)"
                                            FontSize="11"
                                            FontFamily="Consolas"
                                            TextAlignment="Right"

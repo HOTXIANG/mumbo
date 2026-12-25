@@ -575,3 +575,52 @@ test("clampVadThresholds, clampSilenceHoldMs, and computeMixerTrackDisplayLevel 
   assert.equal(computeMixerTrackDisplayLevel({ gain: 1.5, muted: false, bypassed: true }, 0.4), 0.4);
   assert.equal(computeMixerTrackDisplayLevel({ gain: 1.5, muted: false, bypassed: false }, 0.4), 0.6);
 });
+
+test("MumboWebClientController forwards audio quality preferences and falls back when a saved device disappears", async () => {
+  const { factory } = makeRoomFactory();
+  const transport = new LiveKitWebVoiceTransport({ roomFactory: factory });
+  const env = makeFakeMicEnv();
+  const preview = new LocalMicPreviewController(env.deps);
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+  };
+
+  const controller = new MumboWebClientController({
+    transport,
+    roomFactory: factory,
+    localMicPreview: preview,
+    storage,
+  });
+
+  // Defaults match Apple benchmark.
+  assert.equal(controller.getState().audioPrefs.audioBitrateBps, 128_000);
+  assert.equal(controller.getState().audioPrefs.hiResAudioEnabled, false);
+  assert.equal(controller.getState().audioPrefs.autoGainControlEnabled, true);
+  assert.equal(controller.getState().audioPrefs.vadLowerThreshold, 0.25);
+  assert.equal(controller.getState().audioPrefs.vadUpperThreshold, 0.5);
+
+  controller.setAudioBitrateBps(256_000);
+  controller.setHiResAudioEnabled(true);
+  assert.equal(transport.getAudioQuality().targetBitrateBps, 256_000);
+  assert.equal(transport.getAudioQuality().hiResAudioEnabled, true);
+  assert.equal(transport.getAudioPublishDefaults().dtx, false);
+  assert.equal(transport.getAudioPublishDefaults().stereo, true);
+  assert.equal(transport.getAudioPublishDefaults().postVadAgcEnabled, false);
+
+  controller.setHiResAudioEnabled(false);
+  controller.setAutoGainControlEnabled(false);
+  assert.equal(transport.getAudioPublishDefaults().postVadAgcEnabled, false);
+  assert.equal(transport.getAudioCaptureDefaults().autoGainControl, false);
+
+  // Saved missing device falls back to System Default (null) after device enumeration.
+  await controller.setInputDeviceId("missing-usb-mic");
+  assert.equal(controller.getState().audioPrefs.inputDeviceId, "missing-usb-mic");
+  await controller.refreshAudioDevices();
+  assert.equal(controller.getState().audioPrefs.inputDeviceId, null);
+
+  controller.dispose();
+});

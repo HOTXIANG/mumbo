@@ -14,7 +14,11 @@ use mumbo_core::{
     build_channel_tree, flatten_channel_tree, Channel, ChannelNode, CreateChannelRequest,
     FlatChannelEntry, JoinTokenRequest, PresenceParticipant, ServerInfo,
 };
-use mumbo_voice::AudioDeviceList;
+use mumbo_voice::{
+    clamp_bitrate_bps, formatted_dbfs, AudioDeviceInfo, AudioDeviceList,
+    DEFAULT_VAD_LOWER_THRESHOLD_DBFS, DEFAULT_VAD_UPPER_THRESHOLD_DBFS, DEFAULT_VOICE_BITRATE_BPS,
+    SUPPORTED_BITRATE_TIERS_BPS,
+};
 
 use crate::api::{
     ApiError, CreateLoopbackSessionRequest, DecodedSseEvent, HttpTransport, MumboApiClient,
@@ -112,6 +116,89 @@ pub const USER_VOLUME_MAX: f64 = 3.0;
 pub const MAX_VAD_HOLD_MS: f64 = 300.0;
 /// Default Linux Push-to-Talk shortcut (OS-level modifier adapted from macOS Cmd).
 pub const DEFAULT_PTT_SHORTCUT: &str = "Ctrl+Space";
+/// Stable sentinel ID representing the OS system default audio route.
+pub const SYSTEM_DEFAULT_DEVICE_ID: &str = "__mumbo_system_default__";
+/// Persistence scale marker for normalized VAD thresholds (`2` = log `[-60, 0] dBFS`).
+pub const CURRENT_VAD_THRESHOLD_SCALE_VERSION: u32 = 2;
+
+/// Returns `true` when `id` represents the System Default route (`None`, empty,
+/// whitespace, or [`SYSTEM_DEFAULT_DEVICE_ID`]).
+pub fn is_system_default_selection(id: Option<&str>) -> bool {
+    match id {
+        None => true,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            trimmed.is_empty() || trimmed == SYSTEM_DEFAULT_DEVICE_ID
+        }
+    }
+}
+
+/// Normalizes a stored/selected device ID against the currently enumerated device
+/// list, falling back to `None` (System Default) when unset, sentinel, or unplugged.
+pub fn resolve_selected_device_id(
+    selected_id: Option<&str>,
+    devices: &[AudioDeviceInfo],
+) -> Option<String> {
+    if is_system_default_selection(selected_id) {
+        return None;
+    }
+    let id = selected_id?.trim();
+    devices.iter().any(|d| d.id == id).then(|| id.to_string())
+}
+
+/// Returns the non-blank picker selection ID matching either a present hardware
+/// device or [`SYSTEM_DEFAULT_DEVICE_ID`].
+pub fn device_picker_selection(selected_id: Option<&str>, devices: &[AudioDeviceInfo]) -> String {
+    resolve_selected_device_id(selected_id, devices)
+        .unwrap_or_else(|| SYSTEM_DEFAULT_DEVICE_ID.to_string())
+}
+
+/// Display label for the first `"System Default"` picker item, including the
+/// active OS default device name when available.
+pub fn system_default_display_label(devices: &[AudioDeviceInfo]) -> String {
+    let Some(default_dev) = devices.iter().find(|d| d.is_default) else {
+        return "System Default".to_string();
+    };
+    let trimmed = default_dev.name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty() || lower == "default" || lower == "system default" {
+        "System Default".to_string()
+    } else {
+        format!("System Default ({trimmed})")
+    }
+}
+
+/// Formats a normalized `[0.0, 1.0]` audio level or VAD threshold as
+/// `"-45 dBFS (25%)"` (or `"-∞ dBFS (0%)"` at floor when requested).
+pub fn format_dbfs_percent_label(normalized: f32, show_infinity_at_floor: bool) -> String {
+    let clamped = sanitize_unit(normalized);
+    let pct = (clamped * 100.0).round() as u32;
+    format!(
+        "{} ({pct}%)",
+        formatted_dbfs(clamped, show_infinity_at_floor)
+    )
+}
+
+/// Returns a sorted, deduplicated list of selectable Opus bitrate tiers (bps)
+/// preserving a custom clamped `current_bps` if present.
+pub fn selectable_bitrate_tiers_bps(current_bps: u64) -> Vec<u64> {
+    let mut tiers = SUPPORTED_BITRATE_TIERS_BPS.to_vec();
+    tiers.push(clamp_bitrate_bps(current_bps));
+    tiers.sort_unstable();
+    tiers.dedup();
+    tiers
+}
+
+/// Formats an Opus target bitrate tier for the Preferences picker.
+pub fn format_bitrate_tier_label(bps: u64) -> String {
+    let clamped = clamp_bitrate_bps(bps);
+    let kbps = (clamped as f64 / 1_000.0).round() as u64;
+    if clamped == DEFAULT_VOICE_BITRATE_BPS {
+        format!("{kbps} kbps (Default)")
+    } else {
+        format!("{kbps} kbps")
+    }
+}
 
 /// Appearance override matching the NeoMumble Preferences General screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -190,6 +277,10 @@ pub struct AudioSettings {
     pub input_gain: f64,
     pub vad_detection_mode: VadDetectionMode,
     pub vad_config: VadConfig,
+    pub vad_threshold_scale_version: u32,
+    pub audio_bitrate_bps: u64,
+    pub hi_res_audio: bool,
+    pub auto_gain_control: bool,
     pub ptt_shortcut: String,
     pub appearance: AppearanceMode,
     pub close_to_tray: bool,
@@ -202,8 +293,17 @@ impl Default for AudioSettings {
             selected_output_id: None,
             input_gain: 1.0,
             vad_detection_mode: VadDetectionMode::Amplitude,
-            // Aligned with docs/ui-reference/neomumble/screenshots/macos-preferences-input-dark.png
-            vad_config: VadConfig::new(0.30, 0.60, 100.0, VadConfig::DEFAULT_MIN_ATTACK_FRAMES),
+            // Logarithmic dBFS scale defaults: 0.25 = -45 dBFS, 0.50 = -30 dBFS.
+            vad_config: VadConfig::new(
+                DEFAULT_VAD_LOWER_THRESHOLD_DBFS,
+                DEFAULT_VAD_UPPER_THRESHOLD_DBFS,
+                100.0,
+                VadConfig::DEFAULT_MIN_ATTACK_FRAMES,
+            ),
+            vad_threshold_scale_version: CURRENT_VAD_THRESHOLD_SCALE_VERSION,
+            audio_bitrate_bps: DEFAULT_VOICE_BITRATE_BPS,
+            hi_res_audio: false,
+            auto_gain_control: true,
             ptt_shortcut: DEFAULT_PTT_SHORTCUT.to_string(),
             appearance: AppearanceMode::System,
             close_to_tray: true,
@@ -224,6 +324,7 @@ impl AudioSettings {
             self.vad_config.hold_duration_ms,
             self.vad_config.min_attack_frames,
         );
+        self.vad_threshold_scale_version = CURRENT_VAD_THRESHOLD_SCALE_VERSION;
     }
 
     /// Clamps and stores upper (speech) threshold while preserving at least
@@ -238,6 +339,41 @@ impl AudioSettings {
             self.vad_config.hold_duration_ms,
             self.vad_config.min_attack_frames,
         );
+        self.vad_threshold_scale_version = CURRENT_VAD_THRESHOLD_SCALE_VERSION;
+    }
+
+    /// Migrates legacy unversioned linear VAD thresholds to the logarithmic
+    /// `[-60, 0] dBFS` defaults (`-45 dBFS` / `-30 dBFS`). Returns `true` when
+    /// a migration occurred.
+    pub fn migrate_vad_threshold_scale(&mut self) -> bool {
+        if self.vad_threshold_scale_version >= CURRENT_VAD_THRESHOLD_SCALE_VERSION {
+            return false;
+        }
+        self.vad_config = VadConfig::new(
+            DEFAULT_VAD_LOWER_THRESHOLD_DBFS,
+            DEFAULT_VAD_UPPER_THRESHOLD_DBFS,
+            self.vad_config.hold_duration_ms,
+            self.vad_config.min_attack_frames,
+        );
+        self.vad_threshold_scale_version = CURRENT_VAD_THRESHOLD_SCALE_VERSION;
+        true
+    }
+
+    /// Clamps and stores the user-selected Opus target bitrate (bps).
+    pub fn set_audio_bitrate_bps(&mut self, bps: u64) -> u64 {
+        let clamped = clamp_bitrate_bps(bps);
+        self.audio_bitrate_bps = clamped;
+        clamped
+    }
+
+    /// Returns `true` when speech-only post-VAD AGC is bypassed by Hi-Res Audio.
+    pub fn is_post_vad_agc_bypassed(&self) -> bool {
+        self.hi_res_audio
+    }
+
+    /// Returns whether speech-only post-VAD AGC should actively run.
+    pub fn effective_post_vad_agc(&self) -> bool {
+        self.auto_gain_control && !self.hi_res_audio
     }
 
     /// Clamps hold duration to `[0.0, MAX_VAD_HOLD_MS]`.
@@ -1201,23 +1337,89 @@ impl MumboSessionState {
     }
 
     /// Selects the preferred audio input device without opening the microphone
-    /// when disconnected.
+    /// when disconnected. Passing `None`, empty, or [`SYSTEM_DEFAULT_DEVICE_ID`]
+    /// follows the OS system default automatically.
     pub fn set_input_device(&mut self, device_id: Option<String>) -> Result<(), SessionError> {
-        let normalized = device_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let normalized = if is_system_default_selection(device_id.as_deref()) {
+            None
+        } else {
+            device_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
         self.voice.set_input_device(normalized.as_deref())?;
         self.audio_settings.selected_input_id = normalized;
         Ok(())
     }
 
-    /// Selects the preferred audio output device.
+    /// Selects the preferred audio output device. Passing `None`, empty, or
+    /// [`SYSTEM_DEFAULT_DEVICE_ID`] follows the OS system default automatically.
     pub fn set_output_device(&mut self, device_id: Option<String>) -> Result<(), SessionError> {
-        let normalized = device_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let normalized = if is_system_default_selection(device_id.as_deref()) {
+            None
+        } else {
+            device_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
         self.voice.set_output_device(normalized.as_deref())?;
         self.audio_settings.selected_output_id = normalized;
+        Ok(())
+    }
+
+    /// Enumerates devices and falls back cleanly to System Default (`None`) if
+    /// a previously selected input or output device has been unplugged.
+    pub fn reconcile_audio_devices(&mut self) -> AudioDeviceList {
+        let list = self.voice.list_audio_devices();
+        let next_input = resolve_selected_device_id(
+            self.audio_settings.selected_input_id.as_deref(),
+            &list.inputs,
+        );
+        if next_input != self.audio_settings.selected_input_id {
+            self.audio_settings.selected_input_id = None;
+            let _ = self.voice.set_input_device(None);
+        }
+        let next_output = resolve_selected_device_id(
+            self.audio_settings.selected_output_id.as_deref(),
+            &list.outputs,
+        );
+        if next_output != self.audio_settings.selected_output_id {
+            self.audio_settings.selected_output_id = None;
+            let _ = self.voice.set_output_device(None);
+        }
+        list
+    }
+
+    fn sync_audio_quality_to_transport(&mut self) -> Result<(), SessionError> {
+        self.voice.set_audio_quality(
+            Some(self.audio_settings.audio_bitrate_bps),
+            self.audio_settings.hi_res_audio,
+            self.audio_settings.auto_gain_control,
+        )?;
+        Ok(())
+    }
+
+    /// Clamps and persists the target Opus bitrate (bps) and forwards it to the
+    /// active voice transport.
+    pub fn set_audio_bitrate_bps(&mut self, bps: u64) -> Result<u64, SessionError> {
+        let clamped = self.audio_settings.set_audio_bitrate_bps(bps);
+        self.sync_audio_quality_to_transport()?;
+        Ok(clamped)
+    }
+
+    /// Toggles Hi-Res Audio mode (`48 kHz` stereo, DTX off, RED/FEC on, bypasses
+    /// AEC/NS/post-VAD AGC) and forwards it to the active voice transport.
+    pub fn set_hi_res_audio(&mut self, enabled: bool) -> Result<(), SessionError> {
+        self.audio_settings.hi_res_audio = enabled;
+        self.sync_audio_quality_to_transport()?;
+        Ok(())
+    }
+
+    /// Toggles speech-only post-VAD Auto Gain Control and forwards it to the
+    /// active voice transport. Automatically bypassed when Hi-Res Audio is on.
+    pub fn set_auto_gain_control(&mut self, enabled: bool) -> Result<(), SessionError> {
+        self.audio_settings.auto_gain_control = enabled;
+        self.sync_audio_quality_to_transport()?;
         Ok(())
     }
 
@@ -1675,6 +1877,7 @@ impl MumboSessionState {
     ) -> Result<(), SessionError> {
         self.stop_loopback()?;
         self.force_stop_local_mic_preview();
+        self.sync_audio_quality_to_transport()?;
         let room_name = token.room_name.clone();
         self.voice.connect(token)?;
         self.sync_local_speaking_context();
@@ -1790,6 +1993,7 @@ impl MumboSessionState {
         )?;
         let room_name = token.room_name.clone();
         self.force_stop_local_mic_preview();
+        self.sync_audio_quality_to_transport()?;
         self.voice.connect(&token)?;
         self.sync_local_speaking_context();
         self.selected_channel_id = Some(channel_id.to_string());
@@ -2541,18 +2745,22 @@ mod tests {
     #[test]
     fn vad_settings_enforce_minimum_gap_and_cold_start_keeps_devices_idle() {
         let mut settings = AudioSettings::default();
-        assert_eq!(settings.vad_config.lower_threshold, 0.30);
-        assert_eq!(settings.vad_config.upper_threshold, 0.60);
+        assert_eq!(settings.vad_config.lower_threshold, 0.25);
+        assert_eq!(settings.vad_config.upper_threshold, 0.50);
         assert_eq!(settings.vad_config.hold_duration_ms, 100.0);
+        assert_eq!(
+            settings.vad_threshold_scale_version,
+            CURRENT_VAD_THRESHOLD_SCALE_VERSION
+        );
         assert!(settings.selected_input_id.is_none());
         assert!(settings.selected_output_id.is_none());
         assert!(settings.close_to_tray);
 
         settings.set_vad_lower_threshold(0.80);
-        assert!((settings.vad_config.lower_threshold - 0.55).abs() < 1e-4);
+        assert!((settings.vad_config.lower_threshold - 0.45).abs() < 1e-4);
 
         settings.set_vad_upper_threshold(0.10);
-        assert!((settings.vad_config.upper_threshold - 0.60).abs() < 1e-4);
+        assert!((settings.vad_config.upper_threshold - 0.50).abs() < 1e-4);
 
         settings.set_vad_hold_ms(999.0);
         assert_eq!(settings.vad_config.hold_duration_ms, MAX_VAD_HOLD_MS);
@@ -2563,6 +2771,148 @@ mod tests {
         assert_eq!(settings.input_gain, 2.0);
         settings.set_input_gain(f64::NAN);
         assert_eq!(settings.input_gain, 1.0);
+    }
+
+    #[test]
+    fn log_dbfs_formatting_and_scale_migration() {
+        assert_eq!(format_dbfs_percent_label(0.0, true), "-∞ dBFS (0%)");
+        assert_eq!(format_dbfs_percent_label(0.25, false), "-45 dBFS (25%)");
+        assert_eq!(format_dbfs_percent_label(0.50, false), "-30 dBFS (50%)");
+        assert_eq!(format_dbfs_percent_label(1.0, false), "0 dBFS (100%)");
+        assert_eq!(format_dbfs_percent_label(f32::NAN, true), "-∞ dBFS (0%)");
+
+        let mut legacy = AudioSettings {
+            vad_config: VadConfig::new(0.08, 0.25, 180.0, 2),
+            vad_threshold_scale_version: 0,
+            ..AudioSettings::default()
+        };
+        assert!(legacy.migrate_vad_threshold_scale());
+        assert_eq!(
+            legacy.vad_config.lower_threshold,
+            DEFAULT_VAD_LOWER_THRESHOLD_DBFS
+        );
+        assert_eq!(
+            legacy.vad_config.upper_threshold,
+            DEFAULT_VAD_UPPER_THRESHOLD_DBFS
+        );
+        assert_eq!(legacy.vad_config.hold_duration_ms, 180.0);
+        assert_eq!(legacy.vad_config.min_attack_frames, 2);
+        assert_eq!(
+            legacy.vad_threshold_scale_version,
+            CURRENT_VAD_THRESHOLD_SCALE_VERSION
+        );
+        // Second call is an idempotent no-op.
+        assert!(!legacy.migrate_vad_threshold_scale());
+    }
+
+    #[test]
+    fn system_default_device_sentinel_labels_and_unplugged_fallback() {
+        use mumbo_voice::AudioDeviceKind;
+
+        assert!(is_system_default_selection(None));
+        assert!(is_system_default_selection(Some("")));
+        assert!(is_system_default_selection(Some("   ")));
+        assert!(is_system_default_selection(Some(SYSTEM_DEFAULT_DEVICE_ID)));
+        assert!(!is_system_default_selection(Some("mic-1")));
+
+        assert_eq!(system_default_display_label(&[]), "System Default");
+        let devices = vec![
+            AudioDeviceInfo {
+                id: "mic-1".to_string(),
+                name: "USB Studio Mic".to_string(),
+                kind: AudioDeviceKind::Input,
+                index: 0,
+                is_default: true,
+            },
+            AudioDeviceInfo {
+                id: "mic-2".to_string(),
+                name: "Headset Mic".to_string(),
+                kind: AudioDeviceKind::Input,
+                index: 1,
+                is_default: false,
+            },
+        ];
+        assert_eq!(
+            system_default_display_label(&devices),
+            "System Default (USB Studio Mic)"
+        );
+        assert_eq!(
+            device_picker_selection(None, &devices),
+            SYSTEM_DEFAULT_DEVICE_ID
+        );
+        assert_eq!(
+            device_picker_selection(Some("unplugged-mic"), &devices),
+            SYSTEM_DEFAULT_DEVICE_ID
+        );
+        assert_eq!(device_picker_selection(Some("mic-2"), &devices), "mic-2");
+        assert_eq!(
+            resolve_selected_device_id(Some("unplugged"), &devices),
+            None
+        );
+
+        let generic_default = vec![AudioDeviceInfo {
+            id: "def".to_string(),
+            name: "Default".to_string(),
+            kind: AudioDeviceKind::Output,
+            index: 0,
+            is_default: true,
+        }];
+        assert_eq!(
+            system_default_display_label(&generic_default),
+            "System Default"
+        );
+
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        session
+            .set_input_device(Some(SYSTEM_DEFAULT_DEVICE_ID.to_string()))
+            .expect("sentinel input");
+        assert!(session.audio_settings().selected_input_id.is_none());
+        session
+            .set_output_device(Some("unplugged-spk".to_string()))
+            .expect("pin output");
+        assert_eq!(
+            session.audio_settings().selected_output_id.as_deref(),
+            Some("unplugged-spk")
+        );
+        let _ = session.reconcile_audio_devices();
+        assert!(session.audio_settings().selected_output_id.is_none());
+    }
+
+    #[test]
+    fn audio_bitrate_defaults_clamping_and_post_vad_agc_hi_res_bypass() {
+        let mut settings = AudioSettings::default();
+        assert_eq!(settings.audio_bitrate_bps, 128_000);
+        assert!(!settings.hi_res_audio);
+        assert!(settings.auto_gain_control);
+        assert!(settings.effective_post_vad_agc());
+        assert!(!settings.is_post_vad_agc_bypassed());
+
+        assert_eq!(format_bitrate_tier_label(128_000), "128 kbps (Default)");
+        assert_eq!(format_bitrate_tier_label(320_000), "320 kbps");
+        assert_eq!(settings.set_audio_bitrate_bps(1_000), 12_000);
+        assert_eq!(settings.set_audio_bitrate_bps(999_999), 510_000);
+        let custom_tiers = selectable_bitrate_tiers_bps(160_000);
+        assert!(custom_tiers.contains(&128_000));
+        assert!(custom_tiers.contains(&160_000));
+        assert!(custom_tiers.windows(2).all(|w| w[0] < w[1]));
+
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        assert_eq!(
+            session.set_audio_bitrate_bps(256_000).expect("bps"),
+            256_000
+        );
+        assert_eq!(session.audio_settings().audio_bitrate_bps, 256_000);
+        session.set_hi_res_audio(true).expect("hi-res on");
+        assert!(session.audio_settings().is_post_vad_agc_bypassed());
+        assert!(!session.audio_settings().effective_post_vad_agc());
+        assert!(session.audio_settings().auto_gain_control);
+
+        session.set_auto_gain_control(false).expect("agc off");
+        assert!(!session.audio_settings().auto_gain_control);
+        session.set_hi_res_audio(false).expect("hi-res off");
+        assert!(!session.audio_settings().effective_post_vad_agc());
+        session.set_auto_gain_control(true).expect("agc on");
+        assert!(session.audio_settings().effective_post_vad_agc());
     }
 
     #[test]

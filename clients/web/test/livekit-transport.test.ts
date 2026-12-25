@@ -3,14 +3,26 @@ import { test } from "node:test";
 
 import {
   DEFAULT_LIVEKIT_ROOM_OPTIONS,
+  DEFAULT_VOICE_BITRATE_BPS,
   LiveKitWebVoiceTransport,
+  MAX_OPUS_BITRATE_BPS,
+  MIN_OPUS_BITRATE_BPS,
   MUMBO_REALTIME_TOPICS,
   MUMBO_STREAM_LIMITS,
   MumboWebClientMCPBridge,
+  SUPPORTED_BITRATE_TIERS_BPS,
   aggregateRtcStatsReports,
+  buildAudioCaptureDefaults,
+  buildAudioPublishDefaults,
   buildLiveKitRoomOptions,
+  clampBitrateBps,
+  createPostVADAGCState,
+  effectivePostVADAGCEnabled,
+  formatBitrateTierLabel,
   isDuplicateIdentityReason,
   mapLiveKitConnectionQuality,
+  processPostVADAGCFrame,
+  softLimitSample,
   validateE2EEConfig,
 } from "../src/index.ts";
 import type {
@@ -466,4 +478,190 @@ test("LiveKitWebVoiceTransport validates and dispatches TextStreams and ByteStre
   assert.equal(fakeRoom.byteHandlers.size, 1);
   unregisterByte();
   assert.equal(fakeRoom.byteHandlers.size, 0);
+});
+
+test("audio quality helpers default to 128 kbps, disable pre-VAD AGC unconditionally, and configure Hi-Res Audio", async () => {
+  assert.equal(DEFAULT_VOICE_BITRATE_BPS, 128_000);
+  assert.equal(MIN_OPUS_BITRATE_BPS, 12_000);
+  assert.equal(MAX_OPUS_BITRATE_BPS, 510_000);
+  assert.deepEqual(SUPPORTED_BITRATE_TIERS_BPS, [
+    32_000, 64_000, 96_000, 128_000, 192_000, 256_000, 320_000, 510_000,
+  ]);
+  assert.equal(clampBitrateBps(1_000), MIN_OPUS_BITRATE_BPS);
+  assert.equal(clampBitrateBps(999_000), MAX_OPUS_BITRATE_BPS);
+  assert.equal(clampBitrateBps(Number.NaN), DEFAULT_VOICE_BITRATE_BPS);
+  assert.equal(formatBitrateTierLabel(128_000), "128 kbps (Default)");
+  assert.equal(formatBitrateTierLabel(256_000), "256 kbps");
+
+  // Even if caller attempts to enable pre-VAD capture AGC, buildLiveKitRoomOptions forces it false.
+  const forcedOpts = buildLiveKitRoomOptions({
+    audioCaptureDefaults: { autoGainControl: true, echoCancellation: false },
+  });
+  assert.equal(forcedOpts.audioCaptureDefaults?.autoGainControl, false);
+  assert.equal(forcedOpts.audioCaptureDefaults?.echoCancellation, false);
+
+  // Default voice capture & publish options.
+  const voiceCapture = buildAudioCaptureDefaults({}, "usb-mic-1");
+  assert.equal(voiceCapture.autoGainControl, false);
+  assert.equal(voiceCapture.echoCancellation, true);
+  assert.equal(voiceCapture.noiseSuppression, true);
+  assert.equal(voiceCapture.sampleRate, 48_000);
+  assert.equal(voiceCapture.channelCount, 1);
+  assert.deepEqual(voiceCapture.deviceId, { exact: "usb-mic-1" });
+
+  const voicePublish = buildAudioPublishDefaults();
+  assert.equal(voicePublish.dtx, true);
+  assert.equal(voicePublish.red, true);
+  assert.equal(voicePublish.stereo, false);
+  assert.equal(voicePublish.forceStereo, false);
+  assert.equal(voicePublish.sampleRateHz, 48_000);
+  assert.equal(voicePublish.audioPreset.maxBitrate, 128_000);
+  assert.equal(voicePublish.postVadAgcEnabled, true);
+  assert.equal(effectivePostVADAGCEnabled({ hiResAudioEnabled: false, autoGainControlEnabled: true }), true);
+  assert.equal(effectivePostVADAGCEnabled({ hiResAudioEnabled: true, autoGainControlEnabled: true }), false);
+
+  // Hi-Res Audio mode: DTX off, RED on, stereo on, 48 kHz, voice AEC/NS/AGC bypassed.
+  const hiResCapture = buildAudioCaptureDefaults({ hiResAudioEnabled: true });
+  assert.equal(hiResCapture.autoGainControl, false);
+  assert.equal(hiResCapture.echoCancellation, false);
+  assert.equal(hiResCapture.noiseSuppression, false);
+  assert.equal(hiResCapture.channelCount, 2);
+  assert.equal(hiResCapture.sampleRate, 48_000);
+
+  const hiResPublish = buildAudioPublishDefaults({
+    targetBitrateBps: 320_000,
+    hiResAudioEnabled: true,
+    autoGainControlEnabled: true,
+  });
+  assert.equal(hiResPublish.dtx, false);
+  assert.equal(hiResPublish.red, true);
+  assert.equal(hiResPublish.stereo, true);
+  assert.equal(hiResPublish.forceStereo, true);
+  assert.equal(hiResPublish.inBandFEC, true);
+  assert.equal(hiResPublish.sampleRateHz, 48_000);
+  assert.equal(hiResPublish.voiceProcessingBypassed, true);
+  assert.equal(hiResPublish.postVadAgcEnabled, false);
+  assert.equal(hiResPublish.audioPreset.maxBitrate, 320_000);
+
+  // Respects lower policy ceiling.
+  const cappedPublish = buildAudioPublishDefaults({
+    targetBitrateBps: 256_000,
+    policyCeilingBps: 64_000,
+  });
+  assert.equal(cappedPublish.audioPreset.maxBitrate, 64_000);
+
+  // Dynamic setAudioQuality republishes active unmuted microphone track.
+  const fakeRoom = new FakeRoom();
+  const micCalls: Array<{ enabled: boolean; capture?: Record<string, unknown>; publish?: Record<string, unknown> }> = [];
+  fakeRoom.localParticipant.setMicrophoneEnabled = async (
+    enabled: boolean,
+    captureOptions?: Record<string, unknown>,
+    publishOptions?: Record<string, unknown>,
+  ) => {
+    micCalls.push({ enabled, capture: captureOptions, publish: publishOptions });
+  };
+  let roomOpts: LiveKitRoomOptions | null = null;
+  const transport = new LiveKitWebVoiceTransport({
+    roomFactory: {
+      createRoom: (opts) => {
+        roomOpts = opts;
+        return fakeRoom;
+      },
+    },
+  });
+  await transport.connect({
+    url: "wss://lk.example.com",
+    token: "tok",
+    channel_id: "gen",
+    room_name: "mumbo-gen",
+    identity: "alice",
+    display_name: "Alice",
+  });
+  assert.equal(roomOpts!.audioCaptureDefaults?.autoGainControl, false);
+  assert.equal((roomOpts!.audioPublishDefaults as { audioPreset: { maxBitrate: number } }).audioPreset.maxBitrate, 128_000);
+
+  await transport.setAudioQuality({ hiResAudioEnabled: true, targetBitrateBps: 256_000 });
+  assert.equal(micCalls.length, 2);
+  assert.equal(micCalls[0].enabled, false);
+  assert.equal(micCalls[1].enabled, true);
+  assert.equal(micCalls[1].capture?.autoGainControl, false);
+  assert.equal(micCalls[1].capture?.echoCancellation, false);
+  assert.equal(micCalls[1].publish?.dtx, false);
+  assert.equal(micCalls[1].publish?.stereo, true);
+});
+
+test("processPostVADAGCFrame averages speech only, freezes during closed-gate silence, bounds gain, and soft-limits peaks", () => {
+  // Soft-knee limiter stays strictly within [-1, 1] and passes linear signals untouched.
+  assert.equal(softLimitSample(0.5), 0.5);
+  assert.ok(softLimitSample(2.5) > 0.85 && softLimitSample(2.5) <= 1.0);
+  assert.ok(softLimitSample(-2.5) < -0.85 && softLimitSample(-2.5) >= -1.0);
+  assert.equal(softLimitSample(Number.NaN), 0);
+
+  // Quiet speech boosts gain smoothly toward targetRMS without exceeding maxGain (4.0).
+  const quietSpeech = new Float32Array(480).fill(0.03);
+  let state = createPostVADAGCState();
+  for (let i = 0; i < 60; i += 1) {
+    const res = processPostVADAGCFrame({
+      samples: quietSpeech,
+      sampleRateHz: 48_000,
+      gateOpen: true,
+      enabled: true,
+      state,
+    });
+    state = res.state;
+    assert.equal(res.active, true);
+    assert.ok(res.appliedGain >= 0.25 && res.appliedGain <= 4.0);
+  }
+  assert.ok(state.currentGain > 2.5, `expected quiet speech gain boost, got ${state.currentGain}`);
+  assert.ok(state.currentGain <= 4.0);
+
+  // Closed-gate silence completely freezes envelopeRMS and currentGain and zeroes output.
+  const frozenEnv = state.envelopeRMS;
+  const frozenGain = state.currentGain;
+  const silence = new Float32Array(480).fill(0.0005); // ~ -66 dBFS
+  for (let i = 0; i < 100; i += 1) {
+    const res = processPostVADAGCFrame({
+      samples: silence,
+      sampleRateHz: 48_000,
+      gateOpen: false,
+      enabled: true,
+      state,
+    });
+    state = res.state;
+    assert.equal(res.active, false);
+    assert.equal(res.outputRMS, 0);
+    assert.equal(state.envelopeRMS, frozenEnv);
+    assert.equal(state.currentGain, frozenGain);
+  }
+
+  // Loud speech attenuates gain down toward minGain (0.25) and keeps samples <= 1.0.
+  const loudSpeech = new Float32Array(480).fill(0.9);
+  for (let i = 0; i < 80; i += 1) {
+    const res = processPostVADAGCFrame({
+      samples: loudSpeech,
+      sampleRateHz: 48_000,
+      gateOpen: true,
+      enabled: true,
+      state,
+    });
+    state = res.state;
+    assert.ok(res.appliedGain >= 0.25 && res.appliedGain <= 4.0);
+    for (const s of res.output) {
+      assert.ok(Math.abs(s) <= 1.0);
+    }
+  }
+  assert.ok(state.currentGain < 0.5, `expected loud speech attenuation, got ${state.currentGain}`);
+
+  // Disabled AGC resets state and passes audio through untouched.
+  const disabled = processPostVADAGCFrame({
+    samples: new Float32Array([0.2, -0.2, Number.NaN]),
+    gateOpen: true,
+    enabled: false,
+    state,
+  });
+  assert.equal(disabled.active, false);
+  assert.equal(disabled.appliedGain, 1.0);
+  assert.equal(disabled.state.initialized, false);
+  assert.equal(disabled.state.currentGain, 1.0);
+  assert.equal(disabled.output[2], 0);
 });

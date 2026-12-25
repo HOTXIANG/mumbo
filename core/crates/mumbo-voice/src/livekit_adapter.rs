@@ -2048,6 +2048,9 @@ impl LiveKitVoiceAdapter {
             }
             shared.options = options.clone();
             shared.input_gate.sync_options(&options);
+            shared
+                .input_gate
+                .set_post_vad_agc_enabled(options.effective_post_vad_agc());
             shared.active_join = Some(params);
             shared.qos = None;
             shared.reconnect_attempt = 0;
@@ -2281,10 +2284,14 @@ impl LiveKitVoiceAdapter {
             preferred_output.as_deref(),
         )?;
         let audio_for_apm = audio.clone();
+        let (effective_aec, effective_ns) = options.effective_voice_processing();
+        // WebRTC pre-VAD capture AGC is unconditionally disabled so it never
+        // attenuates continuous speech below the VAD threshold or pumps silence;
+        // Mumbo runs speech-only post-VAD AGC inside `AudioTransmitGate`.
         let apm_opts = AudioProcessingOptions {
-            echo_cancellation: options.echo_cancellation,
-            noise_suppression: options.noise_suppression,
-            auto_gain_control: options.auto_gain_control,
+            echo_cancellation: effective_aec,
+            noise_suppression: effective_ns,
+            auto_gain_control: false,
             prefer_hardware_processing: false,
         };
         let _ = run_on_mta_audio_thread("configure_audio_processing", move || {
@@ -2925,10 +2932,11 @@ fn get_or_init_platform_audio(
         let created = PlatformAudio::new()
             .map_err(|e| VoiceError::Transport(format!("PlatformAudio::new failed: {e}")))?;
         if let Some(opts) = owned_options.as_ref() {
+            let (effective_aec, effective_ns) = opts.effective_voice_processing();
             let _ = created.configure_audio_processing(AudioProcessingOptions {
-                echo_cancellation: opts.echo_cancellation,
-                noise_suppression: opts.noise_suppression,
-                auto_gain_control: opts.auto_gain_control,
+                echo_cancellation: effective_aec,
+                noise_suppression: effective_ns,
+                auto_gain_control: false,
                 prefer_hardware_processing: false,
             });
         }
@@ -3329,6 +3337,57 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
         shared.options.auto_reconnect = auto_reconnect;
         shared.options.force_relay = force_relay;
+        Ok(())
+    }
+
+    fn set_audio_quality(
+        &mut self,
+        target_bitrate_bps: Option<u64>,
+        hi_res_audio: bool,
+        auto_gain_control: bool,
+    ) -> Result<(), VoiceError> {
+        let (connected, old_params, new_params, new_options, was_transmitting) = {
+            let mut shared = self
+                .shared
+                .lock()
+                .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
+            let old_params = AudioPublishParams::from_media_options(&shared.options);
+            shared.options.target_bitrate_bps = target_bitrate_bps.map(crate::clamp_bitrate_bps);
+            shared.options.hi_res_audio = hi_res_audio;
+            shared.options.auto_gain_control = auto_gain_control;
+            let effective_agc = shared.options.effective_post_vad_agc();
+            shared.input_gate.set_post_vad_agc_enabled(effective_agc);
+            let new_params = AudioPublishParams::from_media_options(&shared.options);
+            let connected = matches!(shared.state, VoiceConnectionState::Connected);
+            (
+                connected,
+                old_params,
+                new_params,
+                shared.options.clone(),
+                shared.transmitting,
+            )
+        };
+
+        if connected && self.local_audio_pub.is_some() && old_params != new_params {
+            let room = self.room.clone().ok_or(VoiceError::NotConnected)?;
+            let handle = self.ensure_runtime_handle()?;
+            if let Some(old_pub) = self.local_audio_pub.take() {
+                let room_unpub = room.clone();
+                let _ = handle.block_on(async move {
+                    room_unpub
+                        .local_participant()
+                        .unpublish_track(&old_pub.sid())
+                        .await
+                });
+            }
+            if let Ok(mut slot) = self.local_audio_track.lock() {
+                *slot = None;
+            }
+            handle.block_on(self.ensure_microphone_published(&room, &new_options))?;
+            if !was_transmitting || new_options.muted || new_options.deafened {
+                self.set_local_pub_muted(true);
+            }
+        }
         Ok(())
     }
 

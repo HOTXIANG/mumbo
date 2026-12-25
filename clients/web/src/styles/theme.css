@@ -2179,6 +2179,93 @@ textarea:focus-visible {
   }
 }
 
+.toolbar-more-wrap {
+  position: relative;
+}
+
+.toolbar-more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 204px;
+  padding: 5px;
+  border-radius: var(--radius-glass);
+  background: var(--glass-bg-elevated);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 40;
+}
+
+.toolbar-more-item {
+  width: 100%;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.toolbar-more-item:hover {
+  background: var(--glass-clear-hover);
+}
+
+.toolbar-more-item.danger {
+  color: var(--status-red);
+}
+
+.toolbar-more-divider {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--border-subtle);
+}
+
+.prefs-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.prefs-toggle-row.disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.prefs-toggle-row input[type="checkbox"] {
+  accent-color: var(--accent-blue);
+  width: 15px;
+  height: 15px;
+}
+
+.audio-meter-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.audio-meter-wrap .audio-meter-track {
+  flex: 1;
+}
+
+.audio-meter-readout {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 /* Chat Image Attachments & Full-Screen Lightbox Gallery
  * Replicates docs/ui-reference/neomumble/screenshots/macos-messages-chat-{light,dark}.png
  * and macos-image-gallery-{light,dark}.png
