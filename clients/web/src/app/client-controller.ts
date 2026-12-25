@@ -8,6 +8,7 @@ import {
   ATTACHMENT_UPLOAD_LIMITS,
   BoundedAttachmentObjectUrlCache,
   MumboAPIClient,
+  MumboAPIError,
   MumboEventStreamClient,
   MumboWebClientMCPBridge,
   MUMBO_REALTIME_TOPICS,
@@ -30,10 +31,14 @@ import type {
   LiveKitExtendedSnapshot,
   LiveKitRoomFactory,
   LiveKitWebVoiceTransport,
+  LiveStream,
+  LiveStreamPreset,
   MediaQoSSnapshot,
   MumboTextMessagePayload,
   PresenceParticipant,
   PublicEvent,
+  ScreenSharePreset,
+  VideoQoSSnapshot,
 } from "../index.ts";
 import {
   DualRoomServerLoopbackEngine,
@@ -51,6 +56,7 @@ import {
 import type { WebTransmitMode, WebVoiceSessionSnapshot } from "../session.ts";
 import {
   CHAT_OPTIMISTIC_TIMEOUT_MS,
+  DEFAULT_MAX_CONCURRENT_STREAMS,
   DEFAULT_MIXER_TRACKS,
   INITIAL_CHANNEL_SWITCH_STATE,
   INITIAL_WEB_APP_STATE,
@@ -59,6 +65,9 @@ import {
   applyPublicEvent,
   clampSilenceHoldMs,
   clampVadThresholds,
+  formatLiveStreamError,
+  getActiveLiveStreams,
+  getChannelMaxConcurrentStreams,
   getUploadedAttachmentIds,
   hasInFlightPendingAttachments,
   isSystemDefaultDeviceId,
@@ -68,11 +77,15 @@ import {
   sanitizeSwitchErrorMessage,
   saveAudioPreferences,
   snapVolumeGain,
+  wipeEphemeralWhipSession,
 } from "./state.ts";
 import type {
   AudioPreferencesState,
   ChannelSwitchState,
   ChatMessageEntry,
+  EphemeralWhipSession,
+  GoLiveTab,
+  LiveChannelConfig,
   MixerTrackId,
   MixerTrackState,
   PendingAttachmentState,
@@ -153,7 +166,9 @@ export class MumboWebClientController {
   private unsubSession?: () => void;
   private unsubExtended?: () => void;
   private unsubMicPreview?: () => void;
+  private unsubVideoTracks?: () => void;
   private unloadHandler?: () => void;
+  private liveRefreshGen = 0;
 
   constructor(options: MumboWebClientControllerOptions) {
     this.transport = options.transport;
@@ -213,6 +228,7 @@ export class MumboWebClientController {
       : null;
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       this.unloadHandler = () => {
+        this.wipeEphemeralWhipSession();
         void this.stopLoopback();
         void this.localMicPreview.stopAll();
       };
@@ -244,6 +260,11 @@ export class MumboWebClientController {
     this.unsubExtended = this.transport.subscribeExtended((ext) => {
       this.handleExtendedSnapshot(ext);
     });
+    if (typeof this.transport.subscribeVideoTracks === "function") {
+      this.unsubVideoTracks = this.transport.subscribeVideoTracks(() => {
+        this.syncVideoQosAndAutoWatch();
+      });
+    }
     this.unsubMicPreview = this.localMicPreview.subscribe((preview) => {
       let nextAudioPrefs = this.state.audioPrefs;
       let prefsChanged = false;
@@ -513,8 +534,19 @@ export class MumboWebClientController {
   }
 
   selectChannel(channelId: string): void {
+    const prevChannelId = this.state.selectedChannelId;
+    if (
+      prevChannelId !== channelId &&
+      this.state.ephemeralWhipSession &&
+      this.state.ephemeralWhipSession.channelId !== channelId
+    ) {
+      this.wipeEphemeralWhipSession();
+    }
     this.patch({ selectedChannelId: channelId });
     this.syncMcpSelection(channelId);
+    if (this.state.serverConnected) {
+      void this.refreshChannelLive(channelId);
+    }
   }
 
   dismissToast(id: string): void {
@@ -598,6 +630,7 @@ export class MumboWebClientController {
       this.syncMcpChannels(channels);
       if (selectedChannelId) {
         this.syncMcpSelection(selectedChannelId);
+        void this.refreshChannelLive(selectedChannelId);
       }
 
       this.startEventStream(serverUrl);
@@ -729,6 +762,8 @@ export class MumboWebClientController {
 
       this.clearStreamHandlers();
       this.clearAttachmentSessionState(false);
+      await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true });
+      if (isStale()) return false;
       replacedActiveSession = true;
       this.sessionConnectClaimGen = gen;
 
@@ -788,6 +823,7 @@ export class MumboWebClientController {
       this.scheduleChannelSwitchIdleReset(gen);
       this.appendSystemMessage(join.channel_id, `Joined ${resolvedName} as ${join.display_name}`);
       this.pushToast("success", `Joined ${resolvedName}`);
+      void this.refreshChannelLive(join.channel_id);
       return true;
     } catch (err) {
       if (isStale()) {
@@ -839,6 +875,7 @@ export class MumboWebClientController {
     this.channelSwitchAbort = null;
     await this.stopLoopback();
     const prevChannelId = this.state.joinedChannelId;
+    await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true });
     this.clearStreamHandlers();
     this.clearAttachmentSessionState(false);
     try {
@@ -880,6 +917,7 @@ export class MumboWebClientController {
     await this.localMicPreview.stopAll();
     this.serverConnectGen += 1;
     this.stopEventStream();
+    await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
     this.clearStreamHandlers();
     this.clearAttachmentSessionState(true);
     try {
@@ -1618,6 +1656,440 @@ export class MumboWebClientController {
     }
   }
 
+  // MARK: - LiveStage, Screen Share & Ephemeral WHIP Management
+
+  private wipeEphemeralWhipSession(): void {
+    if (this.state.ephemeralWhipSession) {
+      wipeEphemeralWhipSession(this.state.ephemeralWhipSession);
+      this.patch({ ephemeralWhipSession: null });
+    }
+  }
+
+  private async cleanupLiveStateForChannelTransition(options: {
+    stopScreenShare: boolean;
+    clearStreams?: boolean;
+  }): Promise<void> {
+    this.wipeEphemeralWhipSession();
+    const prevSubscribed = [...this.state.subscribedStreamIds];
+    for (const streamId of prevSubscribed) {
+      const trackSid = this.resolveTrackSidForStream(streamId);
+      if (trackSid) {
+        try {
+          await this.transport.setVideoTrackSubscribed?.(trackSid, false);
+        } catch {
+          // Best-effort unsubscribe during teardown.
+        }
+      }
+    }
+    if (options.stopScreenShare && this.state.isScreenSharing) {
+      try {
+        await this.transport.setScreenShareEnabled?.(false);
+      } catch {
+        // Best-effort stop screen share during teardown.
+      }
+    }
+    const partial: Partial<WebAppViewState> = {
+      watchedStreamId: null,
+      subscribedStreamIds: [],
+      videoQosByTrackSid: {},
+      ...(options.stopScreenShare ? { isScreenSharing: false } : {}),
+    };
+    if (options.clearStreams) {
+      partial.liveStreamsByChannel = {};
+      partial.liveConfigByChannel = {};
+      partial.goLiveModalOpen = false;
+      partial.streamAudioById = {};
+    }
+    this.patch(partial);
+  }
+
+  private findStreamById(streamId: string): LiveStream | null {
+    for (const list of Object.values(this.state.liveStreamsByChannel)) {
+      const match = list.find((s) => s.stream_id === streamId);
+      if (match) return match;
+    }
+    return null;
+  }
+
+  private resolveTrackSidForStream(streamId: string): string | null {
+    const stream = this.findStreamById(streamId);
+    if (stream?.track_sid) return stream.track_sid;
+    if (stream && typeof this.transport.getRemoteVideoTracks === "function") {
+      const match = this.transport
+        .getRemoteVideoTracks()
+        .find((t) => t.participantIdentity === stream.participant_identity);
+      if (match) return match.trackSid;
+    }
+    return null;
+  }
+
+  private syncTransportWhipIdentities(): void {
+    const whipIds: string[] = [];
+    for (const list of Object.values(this.state.liveStreamsByChannel)) {
+      for (const stream of list) {
+        if (stream.source === "whip" && stream.participant_identity) {
+          whipIds.push(stream.participant_identity);
+        }
+      }
+    }
+    this.transport.setWhipParticipantIdentities?.(whipIds);
+  }
+
+  private syncVideoQosAndAutoWatch(): void {
+    if (!this.state.autoWatchLive || !this.state.joinedChannelId) return;
+    const channelId = this.state.joinedChannelId;
+    const streams = getActiveLiveStreams(this.state.liveStreamsByChannel[channelId]);
+    const cap = getChannelMaxConcurrentStreams(this.state.liveConfigByChannel[channelId]);
+    let count = this.state.subscribedStreamIds.length;
+    for (const stream of streams) {
+      if (count >= cap) break;
+      if (stream.has_video && !this.state.subscribedStreamIds.includes(stream.stream_id)) {
+        count += 1;
+        void this.watchStream(stream.stream_id);
+      }
+    }
+  }
+
+  async refreshChannelLive(channelId?: string): Promise<void> {
+    const targetId = channelId ?? this.state.selectedChannelId ?? this.state.joinedChannelId;
+    if (!this.api || !targetId) return;
+    const gen = ++this.liveRefreshGen;
+    try {
+      const token =
+        this.state.joinedChannelId === targetId && this.activeJoinToken
+          ? this.activeJoinToken
+          : undefined;
+      const res = await this.api.listChannelLiveStreams(targetId, token);
+      if (this.disposed || gen !== this.liveRefreshGen) return;
+      const config: LiveChannelConfig = {
+        e2eeEnabled: res.e2ee_enabled,
+        whipAvailable: res.whip_available,
+        maxConcurrentStreams:
+          res.max_concurrent_streams >= 1
+            ? res.max_concurrent_streams
+            : DEFAULT_MAX_CONCURRENT_STREAMS,
+      };
+      this.patch({
+        liveStreamsByChannel: {
+          ...this.state.liveStreamsByChannel,
+          [targetId]: res.streams,
+        },
+        liveConfigByChannel: {
+          ...this.state.liveConfigByChannel,
+          [targetId]: config,
+        },
+      });
+      this.syncTransportWhipIdentities();
+      if (this.state.autoWatchLive && targetId === this.state.joinedChannelId) {
+        this.syncVideoQosAndAutoWatch();
+      }
+    } catch {
+      // Non-fatal: channel live metadata refreshes again on next selection, join, or SSE event.
+    }
+  }
+
+  async watchStream(streamId: string): Promise<void> {
+    const stream = this.findStreamById(streamId);
+    const channelId = stream?.channel_id ?? this.state.joinedChannelId ?? this.state.selectedChannelId;
+    const cap = channelId
+      ? getChannelMaxConcurrentStreams(this.state.liveConfigByChannel[channelId])
+      : DEFAULT_MAX_CONCURRENT_STREAMS;
+
+    const already = this.state.subscribedStreamIds.includes(streamId);
+    if (!already && this.state.subscribedStreamIds.length >= cap) {
+      this.pushToast(
+        "error",
+        "Watch limit reached",
+        `Up to ${cap} concurrent streams can be watched at once.`,
+      );
+      return;
+    }
+
+    const nextSubscribed = already
+      ? this.state.subscribedStreamIds
+      : [...this.state.subscribedStreamIds, streamId];
+    const nextWatched = streamId;
+    this.patch({
+      subscribedStreamIds: nextSubscribed,
+      watchedStreamId: nextWatched,
+    });
+
+    const trackSid = this.resolveTrackSidForStream(streamId);
+    if (trackSid) {
+      try {
+        await this.transport.setVideoTrackSubscribed?.(trackSid, true);
+      } catch (err) {
+        this.pushToast(
+          "error",
+          "Unable to watch stream",
+          err instanceof Error ? err.message : "Failed to subscribe video track.",
+        );
+      }
+    }
+    if (stream) {
+      const mix = this.state.streamAudioById[streamId] ?? { volume: 1, muted: false };
+      this.transport.setStreamAudioMix?.(stream.participant_identity, mix);
+      if (trackSid) this.transport.setStreamAudioMix?.(trackSid, mix);
+    }
+  }
+
+  async stopWatchingStream(streamId?: string): Promise<void> {
+    if (!streamId) {
+      const toUnsub = [...this.state.subscribedStreamIds];
+      this.patch({
+        subscribedStreamIds: [],
+        watchedStreamId: null,
+        videoQosByTrackSid: {},
+      });
+      for (const id of toUnsub) {
+        const trackSid = this.resolveTrackSidForStream(id);
+        if (trackSid) {
+          await this.transport.setVideoTrackSubscribed?.(trackSid, false).catch(() => undefined);
+        }
+      }
+      return;
+    }
+
+    const nextSubscribed = this.state.subscribedStreamIds.filter((id) => id !== streamId);
+    const nextWatched =
+      this.state.watchedStreamId === streamId
+        ? (nextSubscribed[0] ?? null)
+        : this.state.watchedStreamId;
+    const trackSid = this.resolveTrackSidForStream(streamId);
+    const nextQos = { ...this.state.videoQosByTrackSid };
+    if (trackSid) delete nextQos[trackSid];
+
+    this.patch({
+      subscribedStreamIds: nextSubscribed,
+      watchedStreamId: nextWatched,
+      videoQosByTrackSid: nextQos,
+    });
+    if (trackSid) {
+      await this.transport.setVideoTrackSubscribed?.(trackSid, false).catch(() => undefined);
+    }
+  }
+
+  selectActiveStageStream(streamId: string): void {
+    if (this.state.subscribedStreamIds.includes(streamId)) {
+      this.patch({ watchedStreamId: streamId });
+    } else {
+      void this.watchStream(streamId);
+    }
+  }
+
+  setStreamAudio(streamId: string, volume: number, muted: boolean): void {
+    const snapped = snapVolumeGain(volume);
+    const nextMix = { volume: snapped, muted: Boolean(muted) };
+    this.patch({
+      streamAudioById: {
+        ...this.state.streamAudioById,
+        [streamId]: nextMix,
+      },
+    });
+    this.transport.setStreamAudioVolume?.(streamId, snapped);
+    this.transport.setStreamAudioMuted?.(streamId, nextMix.muted);
+    const stream = this.findStreamById(streamId);
+    if (stream) {
+      this.transport.setStreamAudioMix?.(stream.participant_identity, nextMix);
+      if (stream.track_sid) {
+        this.transport.setStreamAudioMix?.(stream.track_sid, nextMix);
+      }
+    }
+  }
+
+  setAutoWatchLive(enabled: boolean): void {
+    const next = Boolean(enabled);
+    this.transport.setAutoWatchLive?.(next);
+    this.patch({ autoWatchLive: next });
+    if (next) {
+      this.syncVideoQosAndAutoWatch();
+    }
+  }
+
+  async startScreenShare(
+    preset: ScreenSharePreset = this.state.screenSharePreset,
+    includeAudio: boolean = this.state.screenShareAudioEnabled,
+    showCursor = true,
+  ): Promise<boolean> {
+    const channelId = this.state.joinedChannelId;
+    if (!channelId || this.state.connectionState.status !== "connected") {
+      this.pushToast("error", "Join a channel first", "Connect to voice before sharing your screen.");
+      return false;
+    }
+    const channel = this.state.channels.find((c) => c.id === channelId);
+    if (channel?.allow_screen_share === false) {
+      this.pushToast("error", "Screen share disabled", formatLiveStreamError("screen_share_forbidden"));
+      return false;
+    }
+    try {
+      await this.transport.setScreenShareEnabled?.(true, {
+        preset,
+        includeAudio,
+        showCursor,
+      });
+      this.patch({
+        isScreenSharing: true,
+        screenSharePreset: preset,
+        screenShareAudioEnabled: includeAudio,
+      });
+      this.pushToast("success", "Screen sharing started", `${preset}`);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Screen sharing was cancelled or unavailable.";
+      this.pushToast("error", "Screen share failed", msg);
+      return false;
+    }
+  }
+
+  async stopScreenShare(): Promise<void> {
+    try {
+      await this.transport.setScreenShareEnabled?.(false);
+    } catch {
+      // Best-effort cleanup.
+    }
+    this.patch({ isScreenSharing: false });
+  }
+
+  openGoLiveModal(tab?: GoLiveTab): void {
+    const nextTab: GoLiveTab = tab ?? "screen_share";
+    this.patch({ goLiveModalOpen: true, goLiveTab: nextTab });
+    const channelId = this.state.joinedChannelId ?? this.state.selectedChannelId;
+    if (channelId && this.api) {
+      void this.refreshChannelLive(channelId);
+    }
+  }
+
+  setGoLiveTab(tab: GoLiveTab): void {
+    this.patch({ goLiveTab: tab });
+  }
+
+  closeGoLiveModal(): void {
+    this.wipeEphemeralWhipSession();
+    this.patch({ goLiveModalOpen: false });
+  }
+
+  async createWhipIngress(
+    title?: string,
+    preset: LiveStreamPreset = "bypass",
+    password?: string,
+  ): Promise<{ ok: boolean; error?: string; code?: string }> {
+    const channelId = this.state.joinedChannelId;
+    const token = this.activeJoinToken;
+    if (!this.api || !channelId || !token) {
+      return {
+        ok: false,
+        code: "unauthorized",
+        error: formatLiveStreamError("unauthorized"),
+      };
+    }
+
+    const channel = this.state.channels.find((c) => c.id === channelId);
+    const liveConfig = this.state.liveConfigByChannel[channelId];
+    if (channel?.e2ee_enabled || liveConfig?.e2eeEnabled || this.state.e2eeEnabled) {
+      return {
+        ok: false,
+        code: "e2ee_ingress_forbidden",
+        error: formatLiveStreamError("e2ee_ingress_forbidden"),
+      };
+    }
+
+    this.wipeEphemeralWhipSession();
+    try {
+      const res = await this.api.createWhipIngress(channelId, token, {
+        title,
+        preset,
+        password,
+      });
+      // Guard against modal closing or channel changing while in flight.
+      if (this.disposed || this.state.joinedChannelId !== channelId || !this.state.goLiveModalOpen) {
+        return { ok: false, error: "WHIP session discarded because the modal closed or channel changed." };
+      }
+      const session: EphemeralWhipSession = {
+        ingressId: res.ingress_id,
+        channelId: res.channel_id,
+        title: res.title,
+        preset: res.preset,
+        whipUrl: res.whip_url,
+        streamKey: res.stream_key,
+        idleExpiresAt: res.idle_expires_at ?? "",
+      };
+      this.patch({ ephemeralWhipSession: session });
+      void this.refreshChannelLive(channelId);
+      return { ok: true };
+    } catch (err) {
+      const code = err instanceof MumboAPIError ? err.code : undefined;
+      const safeError = formatLiveStreamError(
+        code,
+        err instanceof Error ? err.message : undefined,
+        [token, password],
+      );
+      return { ok: false, code, error: safeError };
+    }
+  }
+
+  async stopWhipIngress(ingressId: string): Promise<{ ok: boolean; error?: string }> {
+    const channelId =
+      this.state.ephemeralWhipSession?.channelId ??
+      this.state.joinedChannelId ??
+      this.state.selectedChannelId;
+    const token = this.activeJoinToken;
+    this.wipeEphemeralWhipSession();
+    if (!this.api || !channelId || !token) {
+      return { ok: false, error: formatLiveStreamError("unauthorized") };
+    }
+    try {
+      await this.api.deleteWhipIngress(channelId, token, ingressId);
+      void this.refreshChannelLive(channelId);
+      return { ok: true };
+    } catch (err) {
+      const code = err instanceof MumboAPIError ? err.code : undefined;
+      return {
+        ok: false,
+        error: formatLiveStreamError(code, err instanceof Error ? err.message : undefined, [token]),
+      };
+    }
+  }
+
+  async resetWhipIngress(
+    title?: string,
+    preset: LiveStreamPreset = "bypass",
+    password?: string,
+  ): Promise<{ ok: boolean; error?: string; code?: string }> {
+    const prev = this.state.ephemeralWhipSession;
+    if (prev) {
+      await this.stopWhipIngress(prev.ingressId);
+    }
+    return this.createWhipIngress(title, preset, password);
+  }
+
+  attachVideoTrack(trackSid: string, element: HTMLMediaElement): boolean {
+    return this.transport.attachVideoTrack?.(trackSid, element) ?? false;
+  }
+
+  detachVideoTrack(trackSid: string, element?: HTMLMediaElement): void {
+    this.transport.detachVideoTrack?.(trackSid, element);
+  }
+
+  resolveStreamTrackSid(streamId: string): string | null {
+    return this.resolveTrackSidForStream(streamId);
+  }
+
+  async refreshVideoQoS(): Promise<void> {
+    if (typeof this.transport.collectVideoQoS !== "function") return;
+    try {
+      const list = await this.transport.collectVideoQoS();
+      const map: Record<string, VideoQoSSnapshot> = {};
+      for (const snap of list) {
+        if (snap.track_sid) {
+          map[snap.track_sid] = snap;
+        }
+      }
+      this.patch({ videoQosByTrackSid: map });
+    } catch {
+      // Ignore stats polling errors when disconnected.
+    }
+  }
+
   dispose(): void {
     this.disposed = true;
     if (
@@ -1636,10 +2108,12 @@ export class MumboWebClientController {
     this.channelSwitchAbort?.abort();
     this.channelSwitchAbort = null;
     this.stopEventStream();
+    this.wipeEphemeralWhipSession();
     this.clearStreamHandlers();
     this.clearAttachmentSessionState(true);
     this.unsubSession?.();
     this.unsubExtended?.();
+    this.unsubVideoTracks?.();
     this.unsubMicPreview?.();
     this.localMicPreview.dispose();
     this.session.dispose();
@@ -1702,17 +2176,70 @@ export class MumboWebClientController {
   }
 
   private handlePublicEvent(event: PublicEvent): void {
-    const next = applyPublicEvent(this.state.channels, this.state.participants, event);
+    const next = applyPublicEvent(
+      this.state.channels,
+      this.state.participants,
+      event,
+      this.state.liveStreamsByChannel,
+    );
     const activeChannelStillExists =
       this.state.selectedChannelId === null ||
       next.channels.some((c) => c.id === this.state.selectedChannelId);
+    const nextLiveMap = next.liveStreamsByChannel ?? this.state.liveStreamsByChannel;
+
+    let nextSubscribed = this.state.subscribedStreamIds;
+    let nextWatched = this.state.watchedStreamId;
+
+    if (event.type === "live_stream_ended" || event.type === "channel_deleted") {
+      const survivingStreamIds = new Set<string>();
+      for (const list of Object.values(nextLiveMap)) {
+        for (const s of list) survivingStreamIds.add(s.stream_id);
+      }
+      const pruned = this.state.subscribedStreamIds.filter((id) => survivingStreamIds.has(id));
+      if (pruned.length !== this.state.subscribedStreamIds.length) {
+        nextSubscribed = pruned;
+        if (nextWatched && !survivingStreamIds.has(nextWatched)) {
+          nextWatched = pruned[0] ?? null;
+        }
+      }
+    }
+
     this.patch({
       channels: next.channels,
       participants: next.participants,
+      liveStreamsByChannel: nextLiveMap,
+      subscribedStreamIds: nextSubscribed,
+      watchedStreamId: nextWatched,
       selectedChannelId: activeChannelStillExists
         ? this.state.selectedChannelId
         : (next.channels[0]?.id ?? null),
     });
+
+    if (
+      event.type === "live_stream_started" ||
+      event.type === "live_stream_updated" ||
+      event.type === "live_stream_ended"
+    ) {
+      this.syncTransportWhipIdentities();
+      if (
+        this.state.autoWatchLive &&
+        event.type !== "live_stream_ended" &&
+        event.live_stream &&
+        event.live_stream.channel_id === this.state.joinedChannelId &&
+        event.live_stream.has_video &&
+        (event.live_stream.status === "live" || event.live_stream.status === "buffering")
+      ) {
+        const cfg = this.state.liveConfigByChannel[event.live_stream.channel_id];
+        const cap = getChannelMaxConcurrentStreams(cfg);
+        if (
+          !this.state.subscribedStreamIds.includes(event.live_stream.stream_id) &&
+          this.state.subscribedStreamIds.length < cap
+        ) {
+          void this.watchStream(event.live_stream.stream_id);
+        }
+      }
+    }
+
     if (
       event.type === "channel_created" ||
       event.type === "channel_updated" ||
@@ -1793,8 +2320,23 @@ export class MumboWebClientController {
       this.rawActiveSpeakerIds,
       isLocalSpeaking,
     );
+    const isUnexpectedDisconnect =
+      snap.connection_state.status === "disconnected" &&
+      this.state.ephemeralWhipSession !== null;
+    if (isUnexpectedDisconnect) {
+      wipeEphemeralWhipSession(this.state.ephemeralWhipSession);
+    }
     this.patch({
       ...nextPartial,
+      ...(snap.connection_state.status === "disconnected"
+        ? {
+            ephemeralWhipSession: null,
+            isScreenSharing: false,
+            subscribedStreamIds: [],
+            watchedStreamId: null,
+            videoQosByTrackSid: {},
+          }
+        : {}),
       isLocalSpeaking,
       activeSpeakerIds,
     });
@@ -1819,6 +2361,9 @@ export class MumboWebClientController {
       activeSpeakerIds,
       connectionQuality: ext.connection_quality,
       e2eeEnabled: ext.e2ee_enabled,
+      ...(typeof ext.is_screen_sharing === "boolean"
+        ? { isScreenSharing: ext.is_screen_sharing }
+        : {}),
     });
     if (ext.duplicate_identity_kicked) {
       this.pushToast("error", "Disconnected", "Another session joined with your identity.");

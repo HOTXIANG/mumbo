@@ -12,6 +12,7 @@ import type {
   ExternalE2EEKeyProviderLike,
   LiveKitByteStreamReaderLike,
   LiveKitEventHandler,
+  LiveKitRoomConnectOptions,
   LiveKitRoomFactory,
   LiveKitRoomLike,
   LiveKitRoomOptions,
@@ -134,6 +135,8 @@ export function createBrowserLiveKitRoomFactory(): LiveKitRoomFactory {
         ["recordingStatusChanged", RoomEvent.RecordingStatusChanged],
         ["activeSpeakersChanged", RoomEvent.ActiveSpeakersChanged],
         ["connectionQualityChanged", RoomEvent.ConnectionQualityChanged],
+        ["trackPublished", RoomEvent.TrackPublished],
+        ["trackUnpublished", RoomEvent.TrackUnpublished],
         ["trackSubscribed", RoomEvent.TrackSubscribed],
         ["trackUnsubscribed", RoomEvent.TrackUnsubscribed],
         ["localTrackPublished", RoomEvent.LocalTrackPublished],
@@ -166,8 +169,15 @@ export function createBrowserLiveKitRoomFactory(): LiveKitRoomFactory {
         get remoteParticipants() {
           return room.remoteParticipants as unknown as LiveKitRoomLike["remoteParticipants"];
         },
-        async connect(url: string, token: string): Promise<void> {
-          await room.connect(url, token);
+        async connect(
+          url: string,
+          token: string,
+          connectOptions?: LiveKitRoomConnectOptions,
+        ): Promise<void> {
+          // Enforce on-demand media subscription by default (autoSubscribe: false).
+          await room.connect(url, token, {
+            autoSubscribe: connectOptions?.autoSubscribe ?? false,
+          });
           try {
             await room.startAudio();
           } catch {

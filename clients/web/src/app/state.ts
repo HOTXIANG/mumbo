@@ -10,14 +10,18 @@ import type {
   Attachment,
   Channel,
   ChannelNode,
+  LiveStream,
+  LiveStreamPreset,
   MediaConnectionQuality,
   MediaQoSSnapshot,
   PresenceParticipant,
   PublicEvent,
+  ScreenSharePreset,
   ServerInfo,
+  VideoQoSSnapshot,
   WebConnectionState,
 } from "../index.ts";
-import { redactSecretsFromError, validateAttachmentIds } from "../attachments.ts";
+import { redactSecretsFromError, sanitizeLiveStream, validateAttachmentIds } from "../index.ts";
 import type { WebTransmitMode } from "../session.ts";
 import { buildChannelTree, filterChannelTree } from "../index.ts";
 import {
@@ -43,6 +47,35 @@ export type ChannelSwitchPhase =
   | "finalizing"
   | "ready"
   | "failed";
+
+export type GoLiveTab = "screen_share" | "whip";
+
+export interface LiveChannelConfig {
+  e2eeEnabled: boolean;
+  whipAvailable: boolean;
+  maxConcurrentStreams: number;
+}
+
+export interface StreamAudioState {
+  volume: number;
+  muted: boolean;
+}
+
+/**
+ * Volatile-only WHIP session state held strictly in memory.
+ * MUST NEVER be written to localStorage, sessionStorage, IndexedDB, logs, toasts, or MCP.
+ */
+export interface EphemeralWhipSession {
+  ingressId: string;
+  channelId: string;
+  title: string;
+  preset: LiveStreamPreset;
+  whipUrl: string;
+  streamKey: string;
+  idleExpiresAt: string;
+}
+
+export const DEFAULT_MAX_CONCURRENT_STREAMS = 2;
 
 export interface ChannelSwitchState {
   generation: number;
@@ -296,6 +329,19 @@ export interface WebAppViewState {
   localMicPreview: LocalMicPreviewState;
   mixerTracks: MixerTrackState[];
   loopback: LoopbackStateSnapshot;
+  liveStreamsByChannel: Record<string, LiveStream[]>;
+  liveConfigByChannel: Record<string, LiveChannelConfig>;
+  watchedStreamId: string | null;
+  subscribedStreamIds: string[];
+  autoWatchLive: boolean;
+  isScreenSharing: boolean;
+  screenSharePreset: ScreenSharePreset;
+  screenShareAudioEnabled: boolean;
+  streamAudioById: Record<string, StreamAudioState>;
+  goLiveModalOpen: boolean;
+  goLiveTab: GoLiveTab;
+  ephemeralWhipSession: EphemeralWhipSession | null;
+  videoQosByTrackSid: Record<string, VideoQoSSnapshot>;
   toasts: ToastNotice[];
 }
 
@@ -657,6 +703,19 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   localMicPreview: { ...INITIAL_LOCAL_MIC_PREVIEW_STATE, inputDevices: [], outputDevices: [] },
   mixerTracks: DEFAULT_MIXER_TRACKS.map((t) => ({ ...t })),
   loopback: { ...INITIAL_LOOPBACK_STATE },
+  liveStreamsByChannel: {},
+  liveConfigByChannel: {},
+  watchedStreamId: null,
+  subscribedStreamIds: [],
+  autoWatchLive: false,
+  isScreenSharing: false,
+  screenSharePreset: "1080p60",
+  screenShareAudioEnabled: false,
+  streamAudioById: {},
+  goLiveModalOpen: false,
+  goLiveTab: "screen_share",
+  ephemeralWhipSession: null,
+  videoQosByTrackSid: {},
   toasts: [],
 };
 
@@ -752,46 +811,272 @@ export function buildFilteredChannelTree(
 }
 
 /**
+ * Checks whether a live stream is currently active/viewable in the channel tree badge & stage.
+ */
+export function isLiveStreamActive(stream: Pick<LiveStream, "status">): boolean {
+  return stream.status === "live" || stream.status === "buffering";
+}
+
+/**
+ * Returns active live streams (`status === "live" || "buffering"`) for a channel.
+ */
+export function getActiveLiveStreams(
+  streams: readonly LiveStream[] | undefined,
+): LiveStream[] {
+  if (!streams || streams.length === 0) return [];
+  return streams.filter(isLiveStreamActive);
+}
+
+/**
+ * Returns the configured concurrency limit for a channel (minimum 1, default 2).
+ */
+export function getChannelMaxConcurrentStreams(
+  config: LiveChannelConfig | undefined,
+): number {
+  const n = config?.maxConcurrentStreams;
+  return typeof n === "number" && Number.isFinite(n) && n >= 1
+    ? Math.floor(n)
+    : DEFAULT_MAX_CONCURRENT_STREAMS;
+}
+
+/**
+ * Zeroes secret fields on an ephemeral WHIP session object before discarding references.
+ */
+export function wipeEphemeralWhipSession(
+  session: EphemeralWhipSession | null | undefined,
+): null {
+  if (session) {
+    session.streamKey = "";
+    session.whipUrl = "";
+  }
+  return null;
+}
+
+export function formatLivePresetLabel(preset: LiveStreamPreset | ScreenSharePreset | undefined): string {
+  switch (preset) {
+    case "bypass":
+      return "Bypass";
+    case "720p30":
+      return "720p30";
+    case "1080p60":
+      return "1080p60";
+    case "source":
+      return "Source";
+    default:
+      return "Live";
+  }
+}
+
+export function formatLiveStreamSourceTag(source: LiveStream["source"]): string {
+  return source === "whip" ? "WHIP" : "SCREEN";
+}
+
+export const LIVE_STREAM_ERROR_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
+  e2ee_ingress_forbidden:
+    "WHIP ingest is disabled on end-to-end encrypted channels. Use Quick Share instead.",
+  live_stream_limit_reached:
+    "This channel has reached its maximum number of concurrent live streams.",
+  screen_share_forbidden:
+    "You do not have permission to broadcast or share your screen in this channel.",
+  channel_password_required:
+    "This channel is password-protected. Enter the channel password to create a WHIP endpoint.",
+  invalid_channel_password:
+    "Incorrect channel password. Please double-check and try again.",
+  ingress_unavailable:
+    "WHIP ingest service is temporarily unavailable on this server.",
+  ingress_error:
+    "The live media server could not create or remove the WHIP endpoint.",
+  invalid_live_preset:
+    "Unsupported streaming quality preset selected.",
+  invalid_channel_id:
+    "Invalid channel identifier.",
+  invalid_ingress_id:
+    "Invalid WHIP ingress identifier.",
+  invalid_request:
+    "Invalid live stream request. Check title length (max 128 characters) and preset.",
+  unauthorized:
+    "Join the voice channel first to manage live streams.",
+  forbidden:
+    "You are not authorized to perform this live stream action.",
+  channel_not_found:
+    "The target channel no longer exists.",
+  ingress_not_found:
+    "The WHIP stream endpoint was not found in this channel.",
+});
+
+export function formatLiveStreamError(
+  code: string | undefined,
+  fallbackMessage?: string,
+  secrets: readonly (string | null | undefined)[] = [],
+): string {
+  if (code && code in LIVE_STREAM_ERROR_MESSAGES) {
+    return LIVE_STREAM_ERROR_MESSAGES[code];
+  }
+  const safeFallback = redactSecretsFromError(
+    fallbackMessage ?? "Live stream request failed.",
+    secrets,
+  );
+  return safeFallback || "Live stream request failed.";
+}
+
+/**
+ * Applies a sanitized `live_stream_*` SSE event to the per-channel live streams map.
+ */
+export function applyLiveStreamEvent(
+  liveStreamsByChannel: Readonly<Record<string, LiveStream[]>>,
+  event: PublicEvent,
+): Record<string, LiveStream[]> {
+  if (
+    event.type !== "live_stream_started" &&
+    event.type !== "live_stream_updated" &&
+    event.type !== "live_stream_ended"
+  ) {
+    return liveStreamsByChannel as Record<string, LiveStream[]>;
+  }
+
+  const sanitized = event.live_stream ? sanitizeLiveStream(event.live_stream) : null;
+  const channelId = sanitized?.channel_id ?? event.channel_id;
+  if (!channelId) {
+    return liveStreamsByChannel as Record<string, LiveStream[]>;
+  }
+
+  const existing = liveStreamsByChannel[channelId] ?? [];
+
+  if (event.type === "live_stream_ended") {
+    const targetStreamId = sanitized?.stream_id;
+    if (!targetStreamId) {
+      return liveStreamsByChannel as Record<string, LiveStream[]>;
+    }
+    const nextList = existing.filter((s) => s.stream_id !== targetStreamId);
+    if (nextList.length === existing.length) {
+      return liveStreamsByChannel as Record<string, LiveStream[]>;
+    }
+    const nextMap = { ...liveStreamsByChannel };
+    if (nextList.length > 0) {
+      nextMap[channelId] = nextList;
+    } else {
+      delete nextMap[channelId];
+    }
+    return nextMap;
+  }
+
+  if (!sanitized) {
+    return liveStreamsByChannel as Record<string, LiveStream[]>;
+  }
+
+  const idx = existing.findIndex((s) => s.stream_id === sanitized.stream_id);
+  const nextList =
+    idx >= 0
+      ? existing.map((s, i) => (i === idx ? sanitized : s))
+      : [...existing, sanitized];
+
+  return {
+    ...liveStreamsByChannel,
+    [channelId]: nextList,
+  };
+}
+
+/**
  * Applies a public SSE event from GET /api/v1/events to local channels/presence arrays.
  */
 export function applyPublicEvent(
   channels: readonly Channel[],
   participants: readonly PresenceParticipant[],
   event: PublicEvent,
-): { channels: Channel[]; participants: PresenceParticipant[]; systemNotice?: string } {
+  liveStreamsByChannel?: Readonly<Record<string, LiveStream[]>>,
+): {
+  channels: Channel[];
+  participants: PresenceParticipant[];
+  liveStreamsByChannel?: Record<string, LiveStream[]>;
+  systemNotice?: string;
+} {
   switch (event.type) {
     case "channel_created": {
-      if (!event.channel) return { channels: [...channels], participants: [...participants] };
+      if (!event.channel) {
+        return {
+          channels: [...channels],
+          participants: [...participants],
+          ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        };
+      }
       const exists = channels.some((c) => c.id === event.channel!.id);
       const next = exists
         ? channels.map((c) => (c.id === event.channel!.id ? event.channel! : c))
         : [...channels, event.channel];
-      return { channels: next, participants: [...participants] };
+      return {
+        channels: next,
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+      };
     }
     case "channel_updated": {
-      if (!event.channel) return { channels: [...channels], participants: [...participants] };
+      if (!event.channel) {
+        return {
+          channels: [...channels],
+          participants: [...participants],
+          ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        };
+      }
       const exists = channels.some((c) => c.id === event.channel!.id);
       const next = exists
         ? channels.map((c) => (c.id === event.channel!.id ? event.channel! : c))
         : [...channels, event.channel];
-      return { channels: next, participants: [...participants] };
+      return {
+        channels: next,
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+      };
     }
     case "channel_deleted": {
       const targetId = event.channel_id ?? event.channel?.id;
-      if (!targetId) return { channels: [...channels], participants: [...participants] };
+      if (!targetId) {
+        return {
+          channels: [...channels],
+          participants: [...participants],
+          ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        };
+      }
+      let nextLive: Record<string, LiveStream[]> | undefined;
+      if (liveStreamsByChannel) {
+        nextLive = { ...liveStreamsByChannel };
+        delete nextLive[targetId];
+      }
       return {
         channels: channels.filter((c) => c.id !== targetId),
         participants: participants.filter((p) => p.channel_id !== targetId),
+        ...(nextLive ? { liveStreamsByChannel: nextLive } : {}),
       };
     }
     case "presence_updated": {
       if (Array.isArray(event.participants)) {
-        return { channels: [...channels], participants: [...event.participants] };
+        return {
+          channels: [...channels],
+          participants: [...event.participants],
+          ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        };
       }
-      return { channels: [...channels], participants: [...participants] };
+      return {
+        channels: [...channels],
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+      };
+    }
+    case "live_stream_started":
+    case "live_stream_updated":
+    case "live_stream_ended": {
+      const nextLive = applyLiveStreamEvent(liveStreamsByChannel ?? {}, event);
+      return {
+        channels: [...channels],
+        participants: [...participants],
+        liveStreamsByChannel: nextLive,
+      };
     }
     default:
-      return { channels: [...channels], participants: [...participants] };
+      return {
+        channels: [...channels],
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+      };
   }
 }
 

@@ -4,13 +4,15 @@
  *
  * Consumes public channel mutations (`channel_created`, `channel_updated`,
  * `channel_deleted`), live participant presence updates (`presence_updated`),
- * and server `lag` notifications with bounded exponential reconnect backoff.
+ * sanitized live stream lifecycle events (`live_stream_started`,
+ * `live_stream_updated`, `live_stream_ended`), and server `lag` notifications
+ * with bounded exponential reconnect backoff.
  *
  * Compatible with TypeScript `strict: true` + `verbatimModuleSyntax: true`
  * and Node 22+/24+ native type stripping.
  */
 
-import type { Channel, PresenceParticipant } from "./index.ts";
+import type { Channel, LiveStream, PresenceParticipant } from "./index.ts";
 import {
   DEFAULT_RECONNECT_POLICY,
   computeReconnectDelayMs,
@@ -21,13 +23,19 @@ export type PublicEventType =
   | "channel_created"
   | "channel_updated"
   | "channel_deleted"
-  | "presence_updated";
+  | "presence_updated"
+  | "live_stream_started"
+  | "live_stream_updated"
+  | "live_stream_ended";
 
 export const PUBLIC_EVENT_TYPES: readonly PublicEventType[] = Object.freeze([
   "channel_created",
   "channel_updated",
   "channel_deleted",
   "presence_updated",
+  "live_stream_started",
+  "live_stream_updated",
+  "live_stream_ended",
 ]);
 
 const CHANNEL_EVENT_TYPES = new Set<PublicEventType>([
@@ -35,6 +43,102 @@ const CHANNEL_EVENT_TYPES = new Set<PublicEventType>([
   "channel_updated",
   "channel_deleted",
 ]);
+
+const LIVE_STREAM_EVENT_TYPES = new Set<PublicEventType>([
+  "live_stream_started",
+  "live_stream_updated",
+  "live_stream_ended",
+]);
+
+const LIVE_STREAM_FORBIDDEN_KEYS = new Set([
+  "stream_key",
+  "whip_url",
+  "streamKey",
+  "whipUrl",
+  "password",
+  "token",
+  "jwt",
+  "secret",
+]);
+
+const VALID_LIVE_SOURCES = new Set(["screen_share", "whip"]);
+const VALID_LIVE_PRESETS = new Set(["bypass", "720p30", "1080p60"]);
+const VALID_LIVE_STATUSES = new Set(["pending", "buffering", "live", "ending", "error"]);
+
+/**
+ * Sanitizes an untrusted live-stream payload by copying only allowed public
+ * schema fields and strictly dropping any secret fields (`stream_key`,
+ * `whip_url`, `password`, `token`, etc.).
+ */
+export function sanitizeLiveStream(raw: unknown): LiveStream | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const stream_id = typeof obj.stream_id === "string" ? obj.stream_id : "";
+  const channel_id = typeof obj.channel_id === "string" ? obj.channel_id : "";
+  const room_name = typeof obj.room_name === "string" ? obj.room_name : "";
+  const participant_identity =
+    typeof obj.participant_identity === "string" ? obj.participant_identity : "";
+  const source = typeof obj.source === "string" && VALID_LIVE_SOURCES.has(obj.source)
+    ? (obj.source as LiveStream["source"])
+    : null;
+  const status = typeof obj.status === "string" && VALID_LIVE_STATUSES.has(obj.status)
+    ? (obj.status as LiveStream["status"])
+    : null;
+
+  if (!stream_id || !channel_id || !room_name || !participant_identity || !source || !status) {
+    return null;
+  }
+
+  const sanitized: LiveStream = {
+    stream_id,
+    channel_id,
+    room_name,
+    source,
+    participant_identity,
+    status,
+    has_audio: Boolean(obj.has_audio),
+    has_video: Boolean(obj.has_video),
+  };
+
+  if (typeof obj.ingress_id === "string" && obj.ingress_id.length > 0) {
+    sanitized.ingress_id = obj.ingress_id;
+  }
+  if (typeof obj.owner_identity === "string" && obj.owner_identity.length > 0) {
+    sanitized.owner_identity = obj.owner_identity;
+  }
+  if (typeof obj.title === "string") {
+    sanitized.title = obj.title;
+  }
+  if (typeof obj.preset === "string" && VALID_LIVE_PRESETS.has(obj.preset)) {
+    sanitized.preset = obj.preset as LiveStream["preset"];
+  }
+  if (typeof obj.enable_transcoding === "boolean") {
+    sanitized.enable_transcoding = obj.enable_transcoding;
+  }
+  if (typeof obj.has_stream_key === "boolean") {
+    sanitized.has_stream_key = obj.has_stream_key;
+  }
+  if (typeof obj.track_sid === "string" && obj.track_sid.length > 0) {
+    sanitized.track_sid = obj.track_sid;
+  }
+  if (typeof obj.started_at === "string" && obj.started_at.length > 0) {
+    sanitized.started_at = obj.started_at;
+  }
+  if (typeof obj.updated_at === "string" && obj.updated_at.length > 0) {
+    sanitized.updated_at = obj.updated_at;
+  }
+
+  // Defense-in-depth assertion: ensure no forbidden key ever survives.
+  for (const key of LIVE_STREAM_FORBIDDEN_KEYS) {
+    if (key in sanitized) {
+      delete (sanitized as unknown as Record<string, unknown>)[key];
+    }
+  }
+
+  return sanitized;
+}
 
 const PUBLIC_EVENT_TYPE_SET = new Set<string>(PUBLIC_EVENT_TYPES);
 const USERINFO_IN_AUTHORITY_RE = /:\/\/[^/?#]*@/;
@@ -54,6 +158,7 @@ export interface PublicEvent {
   action?: string;
   channel?: Channel;
   participants?: PresenceParticipant[];
+  live_stream?: LiveStream;
 }
 
 export interface LagEventPayload {
@@ -204,6 +309,12 @@ function parsePublicEvent(raw: string, fallbackType?: string): PublicEvent {
   if (Array.isArray(parsed.participants)) {
     event.participants = parsed.participants as PresenceParticipant[];
   }
+  if (parsed.live_stream && typeof parsed.live_stream === "object") {
+    const sanitized = sanitizeLiveStream(parsed.live_stream);
+    if (sanitized) {
+      event.live_stream = sanitized;
+    }
+  }
   return event;
 }
 
@@ -276,6 +387,14 @@ export class MumboEventStreamClient {
   subscribePresenceEvents(listener: (event: PublicEvent) => void): () => void {
     return this.subscribe((event) => {
       if (event.type === "presence_updated") {
+        listener(event);
+      }
+    });
+  }
+
+  subscribeLiveStreamEvents(listener: (event: PublicEvent) => void): () => void {
+    return this.subscribe((event) => {
+      if (LIVE_STREAM_EVENT_TYPES.has(event.type)) {
         listener(event);
       }
     });
