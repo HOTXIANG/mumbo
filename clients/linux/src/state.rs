@@ -881,6 +881,7 @@ pub struct MumboSessionState {
     local_gate_open_override: Option<bool>,
     mixer_tracks: Vec<MixerTrackState>,
     selected_mixer_track: usize,
+    voice_ai: Box<dyn crate::voice_ai::VoiceAiBackend>,
 }
 
 impl MumboSessionState {
@@ -935,7 +936,15 @@ impl MumboSessionState {
             local_gate_open_override: None,
             mixer_tracks: default_mixer_tracks(),
             selected_mixer_track: 0,
+            voice_ai: crate::voice_ai_ffi::default_voice_ai_backend(),
         }
+    }
+
+    pub fn voice_ai(&self) -> &dyn crate::voice_ai::VoiceAiBackend {
+        self.voice_ai.as_ref()
+    }
+    pub fn voice_ai_mut(&mut self) -> &mut dyn crate::voice_ai::VoiceAiBackend {
+        self.voice_ai.as_mut()
     }
 
     /// Returns a cloned API client for lock-free background HTTP requests.
@@ -1425,6 +1434,8 @@ impl MumboSessionState {
     /// AEC/NS/post-VAD AGC) and forwards it to the active voice transport.
     pub fn set_hi_res_audio(&mut self, enabled: bool) -> Result<(), SessionError> {
         self.audio_settings.hi_res_audio = enabled;
+        self.voice_ai
+            .set_hi_res_bypass(mumbo_voice::AudioProfile::Voice, enabled);
         self.sync_audio_quality_to_transport()?;
         Ok(())
     }

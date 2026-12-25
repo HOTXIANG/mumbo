@@ -1082,6 +1082,7 @@ fun AudioSettingsSheet(
     onStereoInputChange: (Boolean) -> Unit,
     onSelectAudioDevice: (String) -> Unit,
     onDismiss: () -> Unit,
+    onOpenVoiceEnhancement: (() -> Unit)? = null,
 ) {
     val palette = rememberNeoMumblePalette()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1147,6 +1148,13 @@ fun AudioSettingsSheet(
                             inactiveTrackColor = palette.systemGray4,
                         ),
                     )
+                }
+                if (onOpenVoiceEnhancement != null) {
+                    HorizontalDivider(color = palette.glassBorder)
+                    Row(Modifier.fillMaxWidth().clickable(onClick = onOpenVoiceEnhancement).padding(vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Voice AI & BVC", style = MaterialTheme.typography.bodyLarge, color = palette.labelPrimary)
+                        Text("Configure", style = MaterialTheme.typography.labelMedium, color = palette.accentBlue)
+                    }
                 }
             }
 
