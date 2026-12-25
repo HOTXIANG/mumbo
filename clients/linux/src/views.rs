@@ -471,7 +471,7 @@ const NEOMUMBLE_CSS: &str = r#"
     font-size: 11px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
-    background-color: #0a84ff;
+    background-color: #0066cc;
     color: #ffffff;
 }
 .mumbo-plus-badge {
@@ -482,7 +482,7 @@ const NEOMUMBLE_CSS: &str = r#"
     font-size: 9px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
-    background-color: #0a84ff;
+    background-color: #0066cc;
     color: #ffffff;
 }
 /* Spring-like message entrance motion (degrades to opacity fade under reduced motion) */
@@ -1344,7 +1344,10 @@ struct UiContext {
     last_live_fetch_channel: RefCell<Option<String>>,
     last_sse_epoch: Cell<u64>,
     last_sse_scope_gen: Cell<u64>,
-    read_cursor_debounce_source: RefCell<Option<glib::SourceId>>,
+    read_cursor_debounce_source: Rc<RefCell<Option<glib::SourceId>>>,
+    read_cursor_debounce_gen: Rc<Cell<u64>>,
+    read_cursor_debounce_target: Rc<RefCell<Option<(String, String, u64, u64)>>>,
+    last_history_scope_gen: Cell<u64>,
     photo_stack_interaction_lock: Rc<Cell<bool>>,
     syncing_audio: RefCell<bool>,
     syncing_mixer: Cell<bool>,
@@ -1978,7 +1981,10 @@ pub fn build_main_window(app: &adw::Application) {
         last_live_fetch_channel: RefCell::new(None),
         last_sse_epoch: Cell::new(0),
         last_sse_scope_gen: Cell::new(0),
-        read_cursor_debounce_source: RefCell::new(None),
+        read_cursor_debounce_source: Rc::new(RefCell::new(None)),
+        read_cursor_debounce_gen: Rc::new(Cell::new(0)),
+        read_cursor_debounce_target: Rc::new(RefCell::new(None)),
+        last_history_scope_gen: Cell::new(0),
         photo_stack_interaction_lock: Rc::new(Cell::new(false)),
         syncing_audio: RefCell::new(false),
         syncing_mixer: Cell::new(false),
@@ -2793,44 +2799,61 @@ fn wire_signals(
     ctx.widgets.refresh_button.connect_clicked(move |_| {
         pop_ref.popdown();
         spawn_background_task(&ctx_c, move |session, tx| {
-            let (client, epoch) = match session.lock() {
-                Ok(mut g) => match g.api_client() {
-                    Some(c) => {
-                        let ep = g.connection_epoch();
-                        g.set_refreshing(true);
-                        let _ = tx.send(UiUpdate {
-                            snapshot: g.snapshot(),
-                            toast: None,
-                        });
-                        (c, ep)
-                    }
-                    None => {
-                        drop(g);
-                        send_result(&session, &tx, Err(SessionError::NotConnected));
-                        return;
-                    }
-                },
-                Err(_) => return,
-            };
+            let (client, epoch, scope_gen, server_key, identity, token, start_ev_seq) =
+                match session.lock() {
+                    Ok(mut g) => match g.api_client() {
+                        Some(c) => {
+                            let ep = g.connection_epoch();
+                            let sg = g.session_scope_generation();
+                            let sk = g.server_key();
+                            let id = g.local_identity().map(str::to_string);
+                            let tok = g.active_join_token().map(str::to_string);
+                            let ev = g.event_sequence_applied();
+                            g.set_refreshing(true);
+                            let _ = tx.send(UiUpdate {
+                                snapshot: g.snapshot(),
+                                toast: None,
+                            });
+                            (c, ep, sg, sk, id, tok, ev)
+                        }
+                        None => {
+                            drop(g);
+                            send_result(&session, &tx, Err(SessionError::NotConnected));
+                            return;
+                        }
+                    },
+                    Err(_) => return,
+                };
             let result = (|| -> Result<(), SessionError> {
-                let (channels, capabilities) = client.list_channels_with_capabilities()?;
+                let meta = client.list_channels_with_metadata(token.as_deref())?;
                 let presence = client.list_presence().ok();
                 let mut guard = match session.lock() {
                     Ok(g) => g,
                     Err(_) => return Ok(()),
                 };
-                if guard.connection_epoch() != epoch {
+                if guard.connection_epoch() != epoch
+                    || guard.session_scope_generation() != scope_gen
+                    || guard.server_key() != server_key
+                    || guard.local_identity().map(str::to_string) != identity
+                    || guard.active_join_token().map(str::to_string) != token
+                    || guard.event_sequence_applied() != start_ev_seq
+                {
                     return Ok(());
                 }
-                guard.apply_refreshed_channels(channels);
-                guard.set_channel_capabilities(capabilities);
+                guard.apply_refreshed_channels(meta.channels);
+                guard.set_channel_capabilities(meta.capabilities);
+                guard.apply_channel_read_summaries(&meta.read_summaries);
                 if let Some(p) = presence {
                     guard.apply_refreshed_presence(p);
                 }
                 Ok(())
             })();
             if let Ok(mut guard) = session.lock() {
-                if guard.connection_epoch() == epoch {
+                if guard.connection_epoch() == epoch
+                    && guard.session_scope_generation() == scope_gen
+                    && guard.server_key() == server_key
+                    && guard.local_identity().map(str::to_string) == identity
+                {
                     guard.set_refreshing(false);
                 }
             }
@@ -2896,9 +2919,16 @@ fn wire_signals(
         };
         ctx_c.widgets.new_channel_entry.set_text("");
         spawn_background_task(&ctx_c, move |session, tx| {
-            let (client, epoch) = match session.lock() {
+            let (client, epoch, scope_gen, server_key, identity, token) = match session.lock() {
                 Ok(g) => match g.api_client() {
-                    Some(c) => (c, g.connection_epoch()),
+                    Some(c) => (
+                        c,
+                        g.connection_epoch(),
+                        g.session_scope_generation(),
+                        g.server_key(),
+                        g.local_identity().map(str::to_string),
+                        g.active_join_token().map(str::to_string),
+                    ),
                     None => {
                         drop(g);
                         send_result(&session, &tx, Err(SessionError::NotConnected));
@@ -2921,16 +2951,22 @@ fn wire_signals(
                     e2ee_enabled: false,
                     e2ee_mode: "none".to_string(),
                 })?;
-                let (channels, capabilities) = client.list_channels_with_capabilities()?;
+                let meta = client.list_channels_with_metadata(token.as_deref())?;
                 let mut guard = match session.lock() {
                     Ok(g) => g,
                     Err(_) => return Ok(()),
                 };
-                if guard.connection_epoch() != epoch {
+                if guard.connection_epoch() != epoch
+                    || guard.session_scope_generation() != scope_gen
+                    || guard.server_key() != server_key
+                    || guard.local_identity().map(str::to_string) != identity
+                    || guard.active_join_token().map(str::to_string) != token
+                {
                     return Ok(());
                 }
-                guard.apply_created_channel(created, channels);
-                guard.set_channel_capabilities(capabilities);
+                guard.apply_created_channel(created, meta.channels);
+                guard.set_channel_capabilities(meta.capabilities);
+                guard.apply_channel_read_summaries(&meta.read_summaries);
                 Ok(())
             })();
             send_result(&session, &tx, result);
@@ -3089,26 +3125,28 @@ fn wire_signals(
 
         ctx_send.widgets.message_entry.set_text("");
         let client_msg_id = generate_client_msg_id();
-        let (api_client, bearer_token, epoch, scope_gen, next_snap) = match ctx_send.session.lock()
-        {
-            Ok(mut state) => {
-                let _ = state.send_local_message_with_attachments_and_client_id(
-                    &ch_id,
-                    text.clone(),
-                    attachment_ids.clone(),
-                    Some(client_msg_id.clone()),
-                );
-                state.clear_pending_attachments();
-                (
-                    state.api_client(),
-                    state.active_join_token().map(str::to_string),
-                    state.connection_epoch(),
-                    state.session_scope_generation(),
-                    state.snapshot(),
-                )
-            }
-            Err(_) => return,
-        };
+        let (api_client, bearer_token, epoch, scope_gen, server_key, identity, next_snap) =
+            match ctx_send.session.lock() {
+                Ok(mut state) => {
+                    let _ = state.send_local_message_with_attachments_and_client_id(
+                        &ch_id,
+                        text.clone(),
+                        attachment_ids.clone(),
+                        Some(client_msg_id.clone()),
+                    );
+                    state.clear_pending_attachments();
+                    (
+                        state.api_client(),
+                        state.active_join_token().map(str::to_string),
+                        state.connection_epoch(),
+                        state.session_scope_generation(),
+                        state.server_key(),
+                        state.local_identity().map(str::to_string),
+                        state.snapshot(),
+                    )
+                }
+                Err(_) => return,
+            };
         apply_snapshot(&ctx_send, next_snap);
 
         if let (Some(client), Some(token)) = (api_client, bearer_token) {
@@ -3130,6 +3168,10 @@ fn wire_signals(
                         if let Ok(mut guard) = session.lock() {
                             if guard.connection_epoch() != epoch
                                 || guard.session_scope_generation() != scope_gen
+                                || guard.server_key() != server_key
+                                || guard.local_identity().map(str::to_string) != identity
+                                || guard.active_join_token().map(str::to_string).as_deref()
+                                    != Some(token.as_str())
                             {
                                 return;
                             }
@@ -3145,6 +3187,10 @@ fn wire_signals(
                         if let Ok(guard) = session.lock() {
                             if guard.connection_epoch() != epoch
                                 || guard.session_scope_generation() != scope_gen
+                                || guard.server_key() != server_key
+                                || guard.local_identity().map(str::to_string) != identity
+                                || guard.active_join_token().map(str::to_string).as_deref()
+                                    != Some(token.as_str())
                             {
                                 return;
                             }
@@ -4810,15 +4856,23 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     }
     restart_sse_if_scope_changed(ctx, epoch, &snapshot);
     let ch_fetch_changed = snapshot.selected_channel_id != *ctx.last_live_fetch_channel.borrow();
+    let scope_changed_for_history =
+        ctx.last_history_scope_gen.get() != snapshot.session_scope_generation;
     if ch_fetch_changed {
         *ctx.last_live_fetch_channel.borrow_mut() = snapshot.selected_channel_id.clone();
         if let Some(ch_id) = snapshot.selected_channel_id.clone() {
             fetch_channel_live_streams_async(ctx, ch_id.clone());
+        }
+    }
+    if ch_fetch_changed || scope_changed_for_history {
+        ctx.last_history_scope_gen
+            .set(snapshot.session_scope_generation);
+        if let Some(ch_id) = snapshot.selected_channel_id.clone() {
             fetch_channel_history_async(ctx, ch_id);
         }
     }
     if let Some(ch_id) = snapshot.selected_channel_id.as_deref() {
-        schedule_channel_read_cursor_update(ctx, ch_id, &snapshot);
+        schedule_channel_read_cursor_update(ctx, ch_id, &snapshot, epoch);
     }
 }
 
@@ -6431,9 +6485,16 @@ fn open_delete_channel_confirm_dialog(ctx: &Rc<UiContext>, channel_id: String, n
         win_confirm.close();
         let ch_id = channel_id.clone();
         spawn_background_task(&ctx_del, move |session, tx| {
-            let (client, epoch) = match session.lock() {
+            let (client, epoch, scope_gen, server_key, identity, token) = match session.lock() {
                 Ok(g) => match g.api_client() {
-                    Some(c) => (c, g.connection_epoch()),
+                    Some(c) => (
+                        c,
+                        g.connection_epoch(),
+                        g.session_scope_generation(),
+                        g.server_key(),
+                        g.local_identity().map(str::to_string),
+                        g.active_join_token().map(str::to_string),
+                    ),
                     None => {
                         drop(g);
                         send_result(&session, &tx, Err(SessionError::NotConnected));
@@ -6444,15 +6505,21 @@ fn open_delete_channel_confirm_dialog(ctx: &Rc<UiContext>, channel_id: String, n
             };
             let result = (|| -> Result<(), SessionError> {
                 client.delete_channel(&ch_id)?;
-                let meta = client.list_channels_with_metadata(None)?;
+                let meta = client.list_channels_with_metadata(token.as_deref())?;
                 let mut guard = match session.lock() {
                     Ok(g) => g,
                     Err(_) => return Ok(()),
                 };
-                if guard.connection_epoch() != epoch {
+                if guard.connection_epoch() != epoch
+                    || guard.session_scope_generation() != scope_gen
+                    || guard.server_key() != server_key
+                    || guard.local_identity().map(str::to_string) != identity
+                    || guard.active_join_token().map(str::to_string) != token
+                {
                     return Ok(());
                 }
                 guard.set_channel_capabilities(meta.capabilities);
+                guard.apply_channel_read_summaries(&meta.read_summaries);
                 guard.apply_deleted_channel(&ch_id, meta.channels)
             })();
             send_result(&session, &tx, result);
@@ -6913,6 +6980,9 @@ fn stop_active_sse(slot: &SseStopSlot) {
 }
 
 fn cancel_read_cursor_debounce(ctx: &Rc<UiContext>) {
+    ctx.read_cursor_debounce_gen
+        .set(ctx.read_cursor_debounce_gen.get().wrapping_add(1));
+    ctx.read_cursor_debounce_target.borrow_mut().take();
     if let Some(id) = ctx.read_cursor_debounce_source.borrow_mut().take() {
         id.remove();
     }
@@ -7012,6 +7082,7 @@ fn schedule_channel_read_cursor_update(
     ctx: &Rc<UiContext>,
     channel_id: &str,
     snapshot: &SessionSnapshot,
+    epoch: u64,
 ) {
     let Some(latest) = snapshot
         .messages
@@ -7025,6 +7096,7 @@ fn schedule_channel_read_cursor_update(
         return;
     };
     let msg_seq = latest.seq;
+    let scope_gen = snapshot.session_scope_generation;
     let should_send = match ctx.session.lock() {
         Ok(guard) => {
             guard.active_join_token().is_some()
@@ -7036,26 +7108,46 @@ fn schedule_channel_read_cursor_update(
         return;
     }
 
+    let target = (channel_id.to_string(), msg_id.clone(), epoch, scope_gen);
+    // Avoid starving an already-scheduled 350ms debounce timer on unrelated
+    // 50ms voice-level or presence snapshots.
+    if ctx.read_cursor_debounce_target.borrow().as_ref() == Some(&target)
+        && ctx.read_cursor_debounce_source.borrow().is_some()
+    {
+        return;
+    }
+
     cancel_read_cursor_debounce(ctx);
+    let my_gen = ctx.read_cursor_debounce_gen.get();
+    *ctx.read_cursor_debounce_target.borrow_mut() = Some(target);
+
     let session = Arc::clone(&ctx.session);
     let tx = ctx.tx.clone();
     let ch = channel_id.to_string();
     let source_slot = Rc::clone(&ctx.read_cursor_debounce_source);
+    let gen_slot = Rc::clone(&ctx.read_cursor_debounce_gen);
+    let target_slot = Rc::clone(&ctx.read_cursor_debounce_target);
     let source_id = glib::timeout_add_local_once(Duration::from_millis(350), move || {
+        if gen_slot.get() != my_gen {
+            return;
+        }
         let _ = source_slot.borrow_mut().take();
-        let (client, epoch, scope_gen, server_key, identity, token, start_ev_seq) =
+        let _ = target_slot.borrow_mut().take();
+        let (client, cur_epoch, cur_scope_gen, server_key, identity, token, start_ev_seq) =
             match session.lock() {
-                Ok(mut guard) => {
+                Ok(guard) => {
                     let Some(c) = guard.api_client() else {
                         return;
                     };
                     let Some(tok) = guard.active_join_token().map(str::to_string) else {
                         return;
                     };
-                    if !guard.should_report_channel_read_cursor(&ch, &msg_id, msg_seq) {
+                    if guard.connection_epoch() != epoch
+                        || guard.session_scope_generation() != scope_gen
+                        || !guard.should_report_channel_read_cursor(&ch, &msg_id, msg_seq)
+                    {
                         return;
                     }
-                    guard.record_reported_channel_read_cursor(&ch, &msg_id, msg_seq);
                     (
                         c,
                         guard.connection_epoch(),
@@ -7073,13 +7165,15 @@ fn schedule_channel_read_cursor_update(
             last_read_message_id: msg_id,
         };
         std::thread::spawn(move || {
+            // Only record last_reported_channel_cursor after PUT succeeds
+            // (inside apply_channel_read_cursor) so HTTP failures retry cleanly.
             let Ok(cursor) = client.put_channel_read_cursor(&ch, &token, &req) else {
                 return;
             };
             let snapshot = match session.lock() {
                 Ok(mut guard) => {
-                    if guard.connection_epoch() != epoch
-                        || guard.session_scope_generation() != scope_gen
+                    if guard.connection_epoch() != cur_epoch
+                        || guard.session_scope_generation() != cur_scope_gen
                         || guard.server_key() != server_key
                         || guard.local_identity().map(str::to_string) != identity
                         || guard.active_join_token().map(str::to_string) != Some(token)
@@ -7112,9 +7206,15 @@ fn start_sse_loop(
     scope_gen: u64,
     bearer_token: Option<String>,
 ) {
-    if !epoch_is_current(&session, epoch) {
-        return;
-    }
+    let (expected_server_key, expected_identity) = match session.lock() {
+        Ok(g) => {
+            if !g.is_connected() || g.connection_epoch() != epoch {
+                return;
+            }
+            (g.server_key(), g.local_identity().map(str::to_string))
+        }
+        Err(_) => return,
+    };
     let stop = Arc::new(AtomicBool::new(false));
     if let Ok(mut guard) = slot.lock() {
         if let Some((prev_epoch, prev_scope, _)) = guard.as_ref() {
@@ -7134,7 +7234,14 @@ fn start_sse_loop(
         let mut attempt: u32 = 0;
 
         while !stop.load(Ordering::Acquire) {
-            if !scope_is_current(&session, epoch, scope_gen) {
+            if !scope_is_current(
+                &session,
+                epoch,
+                scope_gen,
+                &expected_server_key,
+                expected_identity.as_deref(),
+                bearer_token.as_deref(),
+            ) {
                 break;
             }
             match client.open_events_stream_with_auth(
@@ -7146,7 +7253,14 @@ fn start_sse_loop(
                     attempt = 0;
                     loop {
                         if stop.load(Ordering::Acquire)
-                            || !scope_is_current(&session, epoch, scope_gen)
+                            || !scope_is_current(
+                                &session,
+                                epoch,
+                                scope_gen,
+                                &expected_server_key,
+                                expected_identity.as_deref(),
+                                bearer_token.as_deref(),
+                            )
                         {
                             return;
                         }
@@ -7162,7 +7276,16 @@ fn start_sse_loop(
                                         bearer_token.as_deref(),
                                     );
                                 } else {
-                                    apply_sse_event_and_emit(&session, &tx, epoch, &event);
+                                    apply_sse_event_and_emit(
+                                        &session,
+                                        &tx,
+                                        epoch,
+                                        scope_gen,
+                                        &expected_server_key,
+                                        expected_identity.as_deref(),
+                                        bearer_token.as_deref(),
+                                        &event,
+                                    );
                                 }
                             }
                             Ok(None) | Err(_) => {
@@ -7179,7 +7302,16 @@ fn start_sse_loop(
                 }
             }
 
-            if stop.load(Ordering::Acquire) || !scope_is_current(&session, epoch, scope_gen) {
+            if stop.load(Ordering::Acquire)
+                || !scope_is_current(
+                    &session,
+                    epoch,
+                    scope_gen,
+                    &expected_server_key,
+                    expected_identity.as_deref(),
+                    bearer_token.as_deref(),
+                )
+            {
                 break;
             }
             fallback_poll_sync(
@@ -7197,7 +7329,16 @@ fn start_sse_loop(
             attempt = attempt.saturating_add(1).min(policy.max_attempts);
             let deadline = Instant::now() + delay;
             while Instant::now() < deadline {
-                if stop.load(Ordering::Acquire) || !scope_is_current(&session, epoch, scope_gen) {
+                if stop.load(Ordering::Acquire)
+                    || !scope_is_current(
+                        &session,
+                        epoch,
+                        scope_gen,
+                        &expected_server_key,
+                        expected_identity.as_deref(),
+                        bearer_token.as_deref(),
+                    )
+                {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -7206,33 +7347,47 @@ fn start_sse_loop(
     });
 }
 
-fn epoch_is_current(session: &Arc<Mutex<MumboSessionState>>, epoch: u64) -> bool {
-    session
-        .lock()
-        .map(|g| g.is_connected() && g.connection_epoch() == epoch)
-        .unwrap_or(false)
-}
-
-fn scope_is_current(session: &Arc<Mutex<MumboSessionState>>, epoch: u64, scope_gen: u64) -> bool {
+fn scope_is_current(
+    session: &Arc<Mutex<MumboSessionState>>,
+    epoch: u64,
+    scope_gen: u64,
+    server_key: &str,
+    identity: Option<&str>,
+    bearer_token: Option<&str>,
+) -> bool {
     session
         .lock()
         .map(|g| {
             g.is_connected()
                 && g.connection_epoch() == epoch
                 && g.session_scope_generation() == scope_gen
+                && g.server_key() == server_key
+                && g.local_identity() == identity
+                && g.active_join_token() == bearer_token
         })
         .unwrap_or(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_sse_event_and_emit(
     session: &Arc<Mutex<MumboSessionState>>,
     tx: &mpsc::Sender<UiUpdate>,
     epoch: u64,
+    scope_gen: u64,
+    server_key: &str,
+    identity: Option<&str>,
+    bearer_token: Option<&str>,
     event: &DecodedSseEvent,
 ) {
     let snapshot = match session.lock() {
         Ok(mut guard) => {
-            if !guard.is_connected() || guard.connection_epoch() != epoch {
+            if !guard.is_connected()
+                || guard.connection_epoch() != epoch
+                || guard.session_scope_generation() != scope_gen
+                || guard.server_key() != server_key
+                || guard.local_identity() != identity
+                || guard.active_join_token() != bearer_token
+            {
                 return;
             }
             if !guard.apply_sse_event(event) {

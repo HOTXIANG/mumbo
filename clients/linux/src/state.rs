@@ -3555,10 +3555,14 @@ impl MumboSessionState {
             Ok(false) => Ok(false),
             Ok(true) => {
                 self.stop_live_media_and_wipe_whip();
-                let previous_token = self.active_join_token.clone();
+                let mut previous_token = self.active_join_token.clone();
+                let token_changed = previous_token.as_deref() != Some(token.token.as_str());
+                if let Some(ref mut prev) = previous_token {
+                    mumbo_voice::zeroize_string(prev);
+                }
                 self.clear_active_join_token();
                 self.active_join_token = Some(token.token.clone());
-                if previous_token.as_deref() != Some(token.token.as_str()) {
+                if token_changed {
                     self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
                 }
                 self.active_voice_url = Some(token.url.clone());

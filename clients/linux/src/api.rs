@@ -626,7 +626,7 @@ impl SseParser {
                 self.cur_data.push_str(raw_value);
                 self.has_data = true;
             }
-            "id" if !raw_value.contains('\0') && raw_value != "0" && !raw_value.is_empty() => {
+            "id" if !raw_value.contains('\0') && is_valid_numeric_event_id(raw_value) => {
                 self.last_event_id = Some(raw_value.to_string());
             }
             _ => {
@@ -784,42 +784,6 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
             let stream_val = payload.get("live_stream")?;
             let live_stream: LiveStream = serde_json::from_value(stream_val.clone()).ok()?;
             match event_type {
-                SSE_EVENT_MESSAGE_CREATED => {
-                    let msg_val = payload.get("message")?;
-                    let message: MessageDto = serde_json::from_value(msg_val.clone()).ok()?;
-                    let channel_id = payload
-                        .get("channel_id")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            message
-                                .channel_id
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        })?
-                        .to_string();
-                    let id = payload
-                        .get("id")
-                        .and_then(|v| v.as_u64())
-                        .or_else(|| {
-                            frame
-                                .id
-                                .as_deref()
-                                .and_then(|s| s.trim().parse::<u64>().ok())
-                        })
-                        .unwrap_or(0);
-                    Some(DecodedSseEvent::MessageCreated {
-                        id,
-                        channel_id,
-                        message,
-                    })
-                }
-                SSE_EVENT_READ_CURSOR_UPDATED => {
-                    let event: ReadCursorUpdatedEvent = serde_json::from_value(payload).ok()?;
-                    Some(DecodedSseEvent::ReadCursorUpdated { event })
-                }
                 SSE_EVENT_LIVE_STREAM_STARTED => {
                     Some(DecodedSseEvent::LiveStreamStarted { live_stream })
                 }
