@@ -1082,6 +1082,9 @@ pub unsafe extern "C" fn mumbo_voice_poll_video_frame_rgba(
         if dst_ptr.is_null() && dst_len > 0 {
             return MUMBO_VOICE_ERR_NULL;
         }
+        if dst_len > isize::MAX as usize {
+            return MUMBO_VOICE_ERR_INVALID_ARG;
+        }
         // SAFETY: `track_sid` is non-null and caller guarantees NUL-termination.
         let sid = match unsafe { CStr::from_ptr(track_sid) }.to_str() {
             Ok(s) => s,
@@ -4447,6 +4450,20 @@ mod tests {
                     ptr::null_mut(),
                 ),
                 MUMBO_VOICE_ERR_NULL
+            );
+            let mut oversized_probe_byte = 0u8;
+            assert_eq!(
+                mumbo_voice_poll_video_frame_rgba(
+                    handle,
+                    sid_missing.as_ptr(),
+                    &mut oversized_probe_byte,
+                    (isize::MAX as usize) + 1,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                MUMBO_VOICE_ERR_INVALID_ARG
             );
             assert_eq!(
                 mumbo_voice_poll_video_frame_rgba(

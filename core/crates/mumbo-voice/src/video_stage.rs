@@ -1496,19 +1496,14 @@ pub mod livekit_runtime {
             subscribed: bool,
         ) -> Result<(), VideoStageError> {
             let trimmed = track_sid.trim();
-            let prev_subscribed = self
-                .controller
-                .lock()
-                .map_err(|_| VideoStageError::Transport("video stage lock poisoned".to_string()))?
-                .video_tracks
-                .get(trimmed)
-                .map(|e| e.subscribed);
-
-            let changed = self
-                .controller
-                .lock()
-                .map_err(|_| VideoStageError::Transport("video stage lock poisoned".to_string()))?
-                .request_video_track_subscription(trimmed, subscribed)?;
+            let (prev_subscribed, changed) = {
+                let mut ctrl = self.controller.lock().map_err(|_| {
+                    VideoStageError::Transport("video stage lock poisoned".to_string())
+                })?;
+                let prev = ctrl.video_tracks.get(trimmed).map(|e| e.subscribed);
+                let changed = ctrl.request_video_track_subscription(trimmed, subscribed)?;
+                (prev, changed)
+            };
 
             if !changed {
                 return Ok(());
