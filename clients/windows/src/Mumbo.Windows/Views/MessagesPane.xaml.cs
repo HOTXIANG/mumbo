@@ -458,10 +458,15 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Enables or disables the message composer based on channel/server connection state.</summary>
     public void SetConnected(bool isConnected, string? placeholderOverride = null)
     {
+        bool connectionChanged = _isConnected != isConnected;
         _isConnected = isConnected;
         _placeholderOverride = placeholderOverride;
         UpdateComposerState();
         UpdateEmptyStateVisuals();
+        if (connectionChanged && _messages.Count > 0)
+        {
+            RebuildMessageList();
+        }
     }
 
     /// <summary>Clears the composer text input and updates the send button state.</summary>
@@ -563,6 +568,53 @@ public sealed partial class MessagesPane : UserControl
         }
     }
 
+    private Border CreateUnjoinedAttachmentPlaceholder(int attachmentCount)
+    {
+        string label = attachmentCount > 1
+            ? $"Join channel to view images ({attachmentCount})"
+            : "Join channel to view image";
+
+        var panel = new StackPanel
+        {
+            Spacing = 6,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children =
+            {
+                new FontIcon
+                {
+                    Glyph = "\uE8B9",
+                    FontSize = 20,
+                    Foreground = _mutedTextBrush,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                },
+                new TextBlock
+                {
+                    Text = label,
+                    FontSize = 11,
+                    Foreground = _mutedTextBrush,
+                    TextWrapping = TextWrapping.Wrap,
+                    TextAlignment = TextAlignment.Center,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                },
+            },
+        };
+
+        var placeholder = new Border
+        {
+            MinWidth = 180,
+            MaxWidth = 240,
+            Padding = new Thickness(16, 18, 16, 18),
+            CornerRadius = new CornerRadius(PhotoStackMetrics.SingleImageCornerRadius),
+            Background = _attachmentPlaceholderBg,
+            BorderBrush = _attachmentBorderBrush,
+            BorderThickness = new Thickness(0.75),
+            Child = panel,
+        };
+        AutomationProperties.SetName(placeholder, label);
+        return placeholder;
+    }
+
     private TextBlock CreateTimeSeparator(string label)
     {
         return new TextBlock
@@ -622,18 +674,30 @@ public sealed partial class MessagesPane : UserControl
 
         if (hasAttachments)
         {
-            var photoStack = new PhotoStackControl
+            if (_isConnected)
             {
-                HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-                Margin = isLocal
+                var photoStack = new PhotoStackControl
+                {
+                    HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                    Margin = isLocal
+                        ? new Thickness(0, 0, IMessageBubbleMetrics.TailWidth, 0)
+                        : new Thickness(IMessageBubbleMetrics.TailWidth, 0, 0, 0),
+                };
+                photoStack.Configure(attachmentIds!, LoadAttachmentBytesAsync, AttachmentMetadataProvider, _animationsEnabled);
+                photoStack.GalleryRequested += PhotoStack_GalleryRequested;
+                photoStack.MediaFocusChanged += PhotoStack_MediaFocusChanged;
+                _activePhotoStacks.Add(photoStack);
+                contentStack.Children.Add(photoStack);
+            }
+            else
+            {
+                Border unjoinedPlaceholder = CreateUnjoinedAttachmentPlaceholder(attachmentIds!.Count);
+                unjoinedPlaceholder.HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+                unjoinedPlaceholder.Margin = isLocal
                     ? new Thickness(0, 0, IMessageBubbleMetrics.TailWidth, 0)
-                    : new Thickness(IMessageBubbleMetrics.TailWidth, 0, 0, 0),
-            };
-            photoStack.Configure(attachmentIds!, LoadAttachmentBytesAsync, AttachmentMetadataProvider, _animationsEnabled);
-            photoStack.GalleryRequested += PhotoStack_GalleryRequested;
-            photoStack.MediaFocusChanged += PhotoStack_MediaFocusChanged;
-            _activePhotoStacks.Add(photoStack);
-            contentStack.Children.Add(photoStack);
+                    : new Thickness(IMessageBubbleMetrics.TailWidth, 0, 0, 0);
+                contentStack.Children.Add(unjoinedPlaceholder);
+            }
         }
 
         // Delivery caption beneath outgoing messages (Sent: "Delivered" on latest outgoing; Sending; Failed + Retry).

@@ -968,8 +968,9 @@ public sealed partial class MainWindow : Window
 
             bool canIncrementalAppend =
                 !channelChanged
-                && _lastMessagesCount >= 0
+                && _lastMessagesCount >= 1
                 && messages.Count == _lastMessagesCount + 1
+                && messages.Count >= 2
                 && !string.IsNullOrEmpty(_lastMessageId)
                 && string.Equals(messages[^2].Id, _lastMessageId, StringComparison.Ordinal);
 
@@ -1404,6 +1405,11 @@ public sealed partial class MainWindow : Window
         }
 
         _session.SelectedChannelId = channel.Id;
+        if (!_session.HasLoadedChatHistory(channel.Id) && !_session.IsLoadingChatHistory(channel.Id))
+        {
+            _ = _session.LoadChannelHistoryAsync(channel.Id);
+        }
+
         if (_isCompactLayout)
         {
             _compactShowingMessages = true;
@@ -1743,6 +1749,10 @@ public sealed partial class MainWindow : Window
     private void ChannelTreePane_ChannelSelected(object? sender, Channel channel)
     {
         _session.SelectedChannelId = channel.Id;
+        if (!_session.HasLoadedChatHistory(channel.Id) && !_session.IsLoadingChatHistory(channel.Id))
+        {
+            _ = _session.LoadChannelHistoryAsync(channel.Id);
+        }
     }
 
     private async void ChannelTreePane_ChannelJoinRequested(object? sender, Channel channel)
@@ -1823,7 +1833,9 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (await _session.SendChatMessageAsync(channelId, request.Body, request.AttachmentIds))
+        if (await _session.SendChatMessageAsync(channelId, request.Body, request.AttachmentIds)
+            && !_isClosed
+            && string.Equals(_session.SelectedChannelId, channelId, StringComparison.Ordinal))
         {
             MessagesPane.ClearComposer();
             MessagesPane.ClearPendingAttachments();
