@@ -86,14 +86,20 @@ final class StandaloneAudioMixerTests: XCTestCase {
         XCTAssertTrue(pageMixer.showsBackButton)
     }
 
-    func testMacToolbarLayoutIsDeclutteredAndHousesOverflowItemsInMoreMenu() {
+    func testMacToolbarLayoutIsSimplifiedAndSecondaryItemsLiveInCompactMoreMenu() {
         XCTAssertEqual(
             MumboMacToolbarLayout.primaryItems,
-            [.mute, .deafen, .leave, .audioMixer, .preferences, .more]
+            [.mute, .deafen, .leave]
+        )
+        XCTAssertEqual(
+            MumboMacToolbarLayout.compactPrimaryItems,
+            [.mute, .deafen, .leave, .more]
         )
         XCTAssertEqual(
             MumboMacToolbarLayout.moreMenuItems,
             [
+                .audioMixer,
+                .preferences,
                 .connectionStats,
                 .moderationConsole,
                 .toggleHiddenChannels,
@@ -105,11 +111,19 @@ final class StandaloneAudioMixerTests: XCTestCase {
 
         XCTAssertEqual(
             MumboMacToolbarLayout.visiblePrimaryItems(isVoiceActive: false),
-            [.mute, .deafen, .audioMixer, .preferences, .more]
+            [.mute, .deafen]
         )
         XCTAssertEqual(
             MumboMacToolbarLayout.visiblePrimaryItems(isVoiceActive: true),
-            [.mute, .deafen, .leave, .audioMixer, .preferences, .more]
+            [.mute, .deafen, .leave]
+        )
+        XCTAssertEqual(
+            MumboMacToolbarLayout.visibleCompactPrimaryItems(isVoiceActive: false),
+            [.mute, .deafen, .more]
+        )
+        XCTAssertEqual(
+            MumboMacToolbarLayout.visibleCompactPrimaryItems(isVoiceActive: true),
+            [.mute, .deafen, .leave, .more]
         )
     }
 }
