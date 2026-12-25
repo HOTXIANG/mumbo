@@ -1,0 +1,939 @@
+import MumboCore
+import SwiftUI
+
+// MARK: - Canonical Photo Stack Geometry Constants
+
+/// Geometry, fan-tilt, shadow, and gesture constants for iMessage-style Photo Stacks
+/// and frameless single-image cards. Mirrored verbatim in `docs/ui-reference/imessage-chat/`.
+public enum IMessagePhotoStackMetrics {
+    /// Maximum rendered card layers inside a fanned stack to cap GPU & memory overhead.
+    public static let maxVisibleLayers: Int = 4
+    /// Alternating rotation angles (degrees). Top card is `0°`; background layers stay strictly in `±3°...6°`.
+    public static let fanAnglesDegrees: [Double] = [0.0, -4.5, 4.8, -3.2]
+    /// Horizontal/vertical displacement per visible stack layer (front-to-back).
+    public static let layerOffsets: [CGSize] = [
+        .zero,
+        CGSize(width: -10, height: 3),
+        CGSize(width: 11, height: 4),
+        CGSize(width: -6, height: 6)
+    ]
+    /// Strictly decreasing scale factors per visible stack layer (front-to-back).
+    public static let layerScales: [CGFloat] = [1.0, 0.96, 0.92, 0.88]
+    /// Minimum horizontal drag distance (pt) to flip the top card to the back/front of the deck.
+    public static let swipeCommitThreshold: CGFloat = 48
+    /// Spacing between tiles in 2-column `.grid` mode.
+    public static let gridSpacing: CGFloat = 6
+    /// Corner radius for tiles in 2-column `.grid` mode.
+    public static let gridCornerRadius: CGFloat = 12
+    /// Corner radius for cards in `.stack` mode.
+    public static let stackCornerRadius: CGFloat = 18
+    /// Razor-thin inner border width on frameless single photos and stack/grid cards.
+    public static let singleImageInnerStrokeWidth: CGFloat = 0.75
+    /// Continuous corner radius for frameless single-image attachments.
+    public static let singleImageCornerRadius: CGFloat = 16
+    /// Maximum card dimensions in fanned `.stack` mode (leaves margin for tilt & offset).
+    public static let stackCardMaxWidth: CGFloat = 248
+    public static let stackCardMaxHeight: CGFloat = 212
+    /// Drop shadow geometry for fanned stack cards.
+    public static let stackShadowRadius: CGFloat = 10
+    public static let stackShadowYOffset: CGFloat = 4
+    /// Light / Dark drop shadow opacity tokens.
+    public static let stackShadowOpacityLight: Double = 0.14
+    public static let stackShadowOpacityDark: Double = 0.35
+    /// Inner stroke opacity tokens.
+    public static let innerStrokeOpacityLight: Double = 0.08
+    public static let innerStrokeOpacityDark: Double = 0.14
+    /// Fixed compact tile size used in 2-column `.grid` mode.
+    public static let gridTileWidth: CGFloat = 136
+    public static let gridTileHeight: CGFloat = 120
+    /// Horizontal bleed reserved around the stack so rotated back cards never clip.
+    public static let stackHorizontalMargin: CGFloat = 18
+    public static let stackVerticalMargin: CGFloat = 10
+}
+
+/// Display layout mode for multi-image attachments (2+ images).
+public enum IMessagePhotoStackLayoutMode: String, Equatable, Sendable {
+    case stack
+    case grid
+
+    public mutating func toggle() {
+        self = (self == .stack) ? .grid : .stack
+    }
+}
+
+/// Pure, offline-testable state helper governing Photo Stack cycling, badge formatting,
+/// mode toggling, Reduce Motion flattening, and VoiceOver summaries.
+public struct IMessagePhotoStackState: Equatable, Sendable {
+    public let count: Int
+    public private(set) var activeIndex: Int
+    public private(set) var mode: IMessagePhotoStackLayoutMode
+
+    public init(
+        count: Int,
+        initialIndex: Int = 0,
+        initialMode: IMessagePhotoStackLayoutMode = .stack
+    ) {
+        self.count = max(0, count)
+        if self.count > 0 {
+            self.activeIndex = ((initialIndex % self.count) + self.count) % self.count
+        } else {
+            self.activeIndex = 0
+        }
+        self.mode = self.count >= 2 ? initialMode : .stack
+    }
+
+    public var isStackable: Bool {
+        count >= 2
+    }
+
+    /// Modular step forward to the next photo in the stack.
+    public mutating func stepForward() {
+        guard count > 1 else { return }
+        activeIndex = (activeIndex + 1) % count
+    }
+
+    /// Modular step backward to the previous photo in the stack.
+    public mutating func stepBackward() {
+        guard count > 1 else { return }
+        activeIndex = (activeIndex - 1 + count) % count
+    }
+
+    /// Commits a card flip when horizontal drag magnitude reaches `threshold`.
+    /// Negative drag (swipe left) advances forward; positive drag (swipe right) goes backward.
+    @discardableResult
+    public mutating func applySwipe(
+        translationWidth: CGFloat,
+        threshold: CGFloat = IMessagePhotoStackMetrics.swipeCommitThreshold
+    ) -> Bool {
+        guard count > 1 else { return false }
+        if translationWidth <= -threshold {
+            stepForward()
+            return true
+        }
+        if translationWidth >= threshold {
+            stepBackward()
+            return true
+        }
+        return false
+    }
+
+    /// Switches between `.stack` and `.grid` modes when the message has 2+ images.
+    public mutating func toggleMode() {
+        guard isStackable else { return }
+        mode.toggle()
+    }
+
+    /// Live counter label shown in the Liquid Glass `1 / N` badge.
+    public var badgeText: String {
+        guard count > 0 else { return "0 / 0" }
+        return "\(activeIndex + 1) / \(count)"
+    }
+
+    /// Ordered front-to-back indices capped at `IMessagePhotoStackMetrics.maxVisibleLayers`.
+    public var visibleLayerIndices: [Int] {
+        guard count > 0 else { return [] }
+        let limit = min(count, IMessagePhotoStackMetrics.maxVisibleLayers)
+        return (0..<limit).map { (activeIndex + $0) % count }
+    }
+
+    /// Rotation angle in degrees for a stack depth layer (`0` = front card).
+    /// Flattens to `0°` when `reduceMotion` is enabled.
+    public static func rotationDegrees(forLayer layer: Int, reduceMotion: Bool) -> Double {
+        guard !reduceMotion else { return 0.0 }
+        let clamped = max(0, min(layer, IMessagePhotoStackMetrics.fanAnglesDegrees.count - 1))
+        return IMessagePhotoStackMetrics.fanAnglesDegrees[clamped]
+    }
+
+    /// Offset for a stack depth layer (`0` = front card).
+    /// Under `reduceMotion`, uses calm stacked step cues without playful fanning.
+    public static func offset(forLayer layer: Int, reduceMotion: Bool) -> CGSize {
+        let clamped = max(0, min(layer, IMessagePhotoStackMetrics.layerOffsets.count - 1))
+        if reduceMotion {
+            return clamped == 0 ? .zero : CGSize(width: CGFloat(clamped) * 4, height: CGFloat(clamped) * 3)
+        }
+        return IMessagePhotoStackMetrics.layerOffsets[clamped]
+    }
+
+    /// Scale factor for a stack depth layer (`0` = front card).
+    public static func scale(forLayer layer: Int) -> CGFloat {
+        let clamped = max(0, min(layer, IMessagePhotoStackMetrics.layerScales.count - 1))
+        return IMessagePhotoStackMetrics.layerScales[clamped]
+    }
+
+    /// VoiceOver summary for the Photo Stack container.
+    public var accessibilitySummary: String {
+        guard count > 0 else { return "No images" }
+        if count == 1 { return "Image attachment" }
+        return "Photo stack, \(count) images, showing \(activeIndex + 1) of \(count)"
+    }
+}
+
+// MARK: - iMessage Photo Stack & Frameless Single-Image View
+
+/// Renders a single image framelessly at its true aspect ratio, or 2+ images as an
+/// interactive fanned playing-card Photo Stack with swipe/drag/chevron/arrow cycling,
+/// live `1 / N` glass badge, one-tap Stack/Grid toggle, and full-group Quick Look handoff.
+public struct IMessagePhotoStackView: View {
+    public let attachmentIDs: [String]
+    public let attachmentsByID: [String: MumboAttachment]
+    public let isOutgoing: Bool
+    public let openingAttachmentID: String?
+    public let frameStore: MumboQuickLookFrameStore?
+    public let preloadedImages: [String: PlatformImage]
+    public let onHoverChange: ((String, Bool) -> Void)?
+    public let onDragActiveChange: ((Bool) -> Void)?
+    public let loadData: ((String, MumboAttachmentVariant) async throws -> Data)?
+    public let onOpenQuickLook: (([String], Int) -> Void)?
+
+    @State private var stackState: IMessagePhotoStackState
+    @State private var dragOffsetX: CGFloat = 0
+    @State private var isHovered: Bool = false
+    @State private var decodedImages: [String: PlatformImage] = [:]
+    @State private var failedIDs: Set<String> = []
+    @State private var loadingIDs: Set<String> = []
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init(
+        attachmentIDs: [String],
+        attachmentsByID: [String: MumboAttachment] = [:],
+        isOutgoing: Bool = false,
+        openingAttachmentID: String? = nil,
+        frameStore: MumboQuickLookFrameStore? = nil,
+        initialMode: IMessagePhotoStackLayoutMode = .stack,
+        initialActiveIndex: Int = 0,
+        preloadedImages: [String: PlatformImage] = [:],
+        onHoverChange: ((String, Bool) -> Void)? = nil,
+        onDragActiveChange: ((Bool) -> Void)? = nil,
+        loadData: ((String, MumboAttachmentVariant) async throws -> Data)? = nil,
+        onOpenQuickLook: (([String], Int) -> Void)? = nil
+    ) {
+        self.attachmentIDs = attachmentIDs
+        self.attachmentsByID = attachmentsByID
+        self.isOutgoing = isOutgoing
+        self.openingAttachmentID = openingAttachmentID
+        self.frameStore = frameStore
+        self.preloadedImages = preloadedImages
+        self.onHoverChange = onHoverChange
+        self.onDragActiveChange = onDragActiveChange
+        self.loadData = loadData
+        self.onOpenQuickLook = onOpenQuickLook
+        self._stackState = State(
+            initialValue: IMessagePhotoStackState(
+                count: attachmentIDs.count,
+                initialIndex: initialActiveIndex,
+                initialMode: initialMode
+            )
+        )
+    }
+
+    private var innerStrokeColor: Color {
+        colorScheme == .light
+            ? Color.black.opacity(IMessagePhotoStackMetrics.innerStrokeOpacityLight)
+            : Color.white.opacity(IMessagePhotoStackMetrics.innerStrokeOpacityDark)
+    }
+
+    private var stackShadowColor: Color {
+        colorScheme == .light
+            ? Color.black.opacity(IMessagePhotoStackMetrics.stackShadowOpacityLight)
+            : Color.black.opacity(IMessagePhotoStackMetrics.stackShadowOpacityDark)
+    }
+
+    public var body: some View {
+        Group {
+            if attachmentIDs.isEmpty {
+                EmptyView()
+            } else if loadData == nil && preloadedImages.isEmpty {
+                Label(
+                    attachmentIDs.count == 1 ? "Image attachment" : "\(attachmentIDs.count) image attachments",
+                    systemImage: attachmentIDs.count == 1 ? "photo" : "photo.stack"
+                )
+                .font(.caption)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else if attachmentIDs.count == 1, let singleID = attachmentIDs.first {
+                framelessSingleImage(attachmentID: singleID)
+            } else {
+                multiImageContainer
+            }
+        }
+        .onChange(of: attachmentIDs.count) { _, newCount in
+            if newCount != stackState.count {
+                stackState = IMessagePhotoStackState(
+                    count: newCount,
+                    initialIndex: min(stackState.activeIndex, max(0, newCount - 1)),
+                    initialMode: stackState.mode
+                )
+            }
+        }
+        .onDisappear {
+            onDragActiveChange?(false)
+            for attID in attachmentIDs {
+                onHoverChange?(attID, false)
+                frameStore?.unregister(attachmentID: attID)
+            }
+        }
+    }
+
+    // MARK: - Single Frameless Image
+
+    private func framelessSingleImage(attachmentID: String) -> some View {
+        let shape = RoundedRectangle(
+            cornerRadius: IMessagePhotoStackMetrics.singleImageCornerRadius,
+            style: .continuous
+        )
+        let image = resolvedImage(for: attachmentID)
+        let metadata = attachmentsByID[attachmentID]
+        let sourceSize = MumboImageAspectSizer.resolvedSourceSize(
+            metadata: metadata,
+            decodedImage: image
+        )
+        let cardSize: CGSize = {
+            if let sourceSize {
+                return MumboImageAspectSizer.cardSize(
+                    width: sourceSize.width,
+                    height: sourceSize.height,
+                    maxWidth: MumboImageAspectSizer.defaultMaxWidth,
+                    maxHeight: MumboImageAspectSizer.defaultMaxHeight,
+                    minTapDimension: MumboImageAspectSizer.minTapDimension
+                )
+            }
+            return MumboImageAspectSizer.fittedSize(
+                width: 0,
+                height: 0,
+                maxWidth: MumboImageAspectSizer.defaultMaxWidth,
+                maxHeight: MumboImageAspectSizer.defaultMaxHeight
+            )
+        }()
+        let isOpening = (openingAttachmentID == attachmentID)
+
+        return Button {
+            openQuickLook(at: 0)
+        } label: {
+            ZStack {
+                if let image {
+                    Image(platformImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: cardSize.width, height: cardSize.height)
+                } else if failedIDs.contains(attachmentID) {
+                    placeholderContent(failed: true)
+                        .frame(width: cardSize.width, height: cardSize.height)
+                        .background(.ultraThinMaterial)
+                } else {
+                    placeholderContent(failed: false)
+                        .frame(width: cardSize.width, height: cardSize.height)
+                        .background(.ultraThinMaterial)
+                }
+
+                if isOpening {
+                    Color.black.opacity(0.28)
+                    ProgressView()
+                        .tint(.white)
+                        .controlSize(.small)
+                }
+            }
+            .frame(width: cardSize.width, height: cardSize.height)
+            .clipShape(shape)
+            .overlay(
+                shape.strokeBorder(
+                    innerStrokeColor,
+                    lineWidth: IMessagePhotoStackMetrics.singleImageInnerStrokeWidth
+                )
+            )
+            .shadow(
+                color: colorScheme == .light ? Color.black.opacity(0.10) : Color.black.opacity(0.28),
+                radius: 6,
+                y: 2
+            )
+            .background {
+                if let frameStore {
+                    QuickLookThumbnailFrameProbe(
+                        attachmentID: attachmentID,
+                        frameStore: frameStore
+                    )
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(isOpening)
+        #if os(macOS)
+        .onHover { hovering in
+            onHoverChange?(attachmentID, hovering)
+        }
+        #endif
+        .onAppear {
+            if let image {
+                frameStore?.updateImage(attachmentID: attachmentID, image: image)
+            }
+        }
+        .task(id: attachmentID) {
+            await loadThumbnailIfNeeded(attachmentID)
+        }
+        .accessibilityLabel(singleImageAccessibilityLabel(metadata: metadata))
+        .accessibilityHint(quickLookAccessibilityHint)
+    }
+
+    // MARK: - Multi-Image Photo Stack & Grid
+
+    private var multiImageContainer: some View {
+        VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 6) {
+            Group {
+                if stackState.mode == .stack {
+                    fannedStackDeck
+                        .transition(.opacity)
+                } else {
+                    twoColumnGrid
+                        .transition(.opacity)
+                }
+            }
+        }
+        .accessibilityElement(children: stackState.mode == .stack ? .ignore : .contain)
+        .accessibilityLabel(stackState.mode == .stack ? stackState.accessibilitySummary : "Photo grid, \(attachmentIDs.count) images")
+        .accessibilityHint(stackState.mode == .stack ? quickLookAccessibilityHint : "")
+        .accessibilityActions {
+            if stackState.mode == .stack {
+                Button("Next photo") { cycleForward() }
+                Button("Previous photo") { cycleBackward() }
+                Button("Switch to grid view") { toggleLayoutMode() }
+                Button("Open in Quick Look") { openQuickLook(at: stackState.activeIndex) }
+            }
+        }
+    }
+
+    private var fannedStackDeck: some View {
+        let visibleIndices = stackState.visibleLayerIndices
+        let cardSize = resolvedStackCardSize()
+        let activeID = attachmentIDs[stackState.activeIndex]
+
+        return ZStack {
+            // Render back-to-front so layer 0 (active top card) sits on top.
+            ForEach(Array(visibleIndices.enumerated()).reversed(), id: \.element) { layer, itemIndex in
+                let attID = attachmentIDs[itemIndex]
+                let isTop = (layer == 0)
+                let baseRotation = IMessagePhotoStackState.rotationDegrees(forLayer: layer, reduceMotion: reduceMotion)
+                let dragRotation = (isTop && !reduceMotion) ? Double(dragOffsetX / 28.0) : 0.0
+                let layerOffset = IMessagePhotoStackState.offset(forLayer: layer, reduceMotion: reduceMotion)
+                let layerScale = IMessagePhotoStackState.scale(forLayer: layer)
+
+                stackCardView(
+                    attachmentID: attID,
+                    size: cardSize,
+                    isTopCard: isTop,
+                    isOpening: openingAttachmentID == attID
+                )
+                .scaleEffect(layerScale)
+                .rotationEffect(.degrees(baseRotation + dragRotation))
+                .offset(
+                    x: layerOffset.width + (isTop ? dragOffsetX : 0),
+                    y: layerOffset.height
+                )
+                .zIndex(Double(visibleIndices.count - layer))
+                .task(id: attID) {
+                    await loadThumbnailIfNeeded(attID)
+                }
+            }
+        }
+        .frame(
+            width: cardSize.width + IMessagePhotoStackMetrics.stackHorizontalMargin * 2,
+            height: cardSize.height + IMessagePhotoStackMetrics.stackVerticalMargin * 2
+        )
+        .overlay(alignment: .topLeading) {
+            badgeCapsule
+                .padding(.top, IMessagePhotoStackMetrics.stackVerticalMargin + 8)
+                .padding(.leading, IMessagePhotoStackMetrics.stackHorizontalMargin + 8)
+        }
+        .overlay(alignment: .topTrailing) {
+            modeToggleButton(overPhoto: true)
+                .padding(.top, IMessagePhotoStackMetrics.stackVerticalMargin + 8)
+                .padding(.trailing, IMessagePhotoStackMetrics.stackHorizontalMargin + 8)
+        }
+        #if os(macOS)
+        .overlay(alignment: .leading) {
+            if isHovered {
+                chevronButton(systemName: "chevron.left", label: "Previous photo") {
+                    cycleBackward()
+                }
+                .padding(.leading, IMessagePhotoStackMetrics.stackHorizontalMargin + 6)
+                .transition(.opacity)
+            }
+        }
+        .overlay(alignment: .trailing) {
+            if isHovered {
+                chevronButton(systemName: "chevron.right", label: "Next photo") {
+                    cycleForward()
+                }
+                .padding(.trailing, IMessagePhotoStackMetrics.stackHorizontalMargin + 6)
+                .transition(.opacity)
+            }
+        }
+        #endif
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 12)
+                .onChanged { value in
+                    guard abs(value.translation.width) > abs(value.translation.height) * 0.9 else { return }
+                    if dragOffsetX == 0 {
+                        onDragActiveChange?(true)
+                    }
+                    dragOffsetX = value.translation.width
+                }
+                .onEnded { value in
+                    let translation = value.translation.width
+                    var didCommit = false
+                    if abs(translation) >= IMessagePhotoStackMetrics.swipeCommitThreshold {
+                        withAnimation(IMessageMotionTokens.stackCycleAnimation(reduceMotion: reduceMotion)) {
+                            didCommit = stackState.applySwipe(translationWidth: translation)
+                            dragOffsetX = 0
+                        }
+                    } else {
+                        withAnimation(IMessageMotionTokens.swipeSnapBackAnimation(reduceMotion: reduceMotion)) {
+                            dragOffsetX = 0
+                        }
+                    }
+                    onDragActiveChange?(false)
+                    if didCommit {
+                        let newActiveID = attachmentIDs[stackState.activeIndex]
+                        if isHovered {
+                            onHoverChange?(activeID, false)
+                            onHoverChange?(newActiveID, true)
+                        }
+                        triggerSelectionHaptic()
+                    }
+                }
+        )
+        #if os(macOS)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+            onHoverChange?(attachmentIDs[stackState.activeIndex], hovering)
+        }
+        #endif
+        .focusable(true)
+        .focusEffectDisabled()
+        .onKeyPress(.leftArrow) {
+            cycleBackward()
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            cycleForward()
+            return .handled
+        }
+        .onKeyPress(.space) {
+            openQuickLook(at: stackState.activeIndex)
+            return .handled
+        }
+    }
+
+    private func stackCardView(
+        attachmentID: String,
+        size: CGSize,
+        isTopCard: Bool,
+        isOpening: Bool
+    ) -> some View {
+        let shape = RoundedRectangle(
+            cornerRadius: IMessagePhotoStackMetrics.stackCornerRadius,
+            style: .continuous
+        )
+        let image = resolvedImage(for: attachmentID)
+
+        return Button {
+            if isTopCard {
+                openQuickLook(at: stackState.activeIndex)
+            } else {
+                cycleForward()
+            }
+        } label: {
+            ZStack {
+                shape
+                    .fill(.regularMaterial)
+                    .overlay(shape.fill(Color.systemGray5.opacity(image == nil ? 0.72 : 0.18)))
+
+                if let image {
+                    Image(platformImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: size.width, height: size.height)
+                        .clipped()
+                } else {
+                    placeholderContent(failed: failedIDs.contains(attachmentID))
+                }
+
+                if isOpening {
+                    shape.fill(Color.black.opacity(0.28))
+                    ProgressView()
+                        .tint(.white)
+                        .controlSize(.small)
+                }
+            }
+            .frame(width: size.width, height: size.height)
+            .clipShape(shape)
+            .overlay(
+                shape.strokeBorder(
+                    innerStrokeColor,
+                    lineWidth: IMessagePhotoStackMetrics.singleImageInnerStrokeWidth
+                )
+            )
+            .shadow(
+                color: stackShadowColor,
+                radius: IMessagePhotoStackMetrics.stackShadowRadius,
+                y: IMessagePhotoStackMetrics.stackShadowYOffset
+            )
+            .background {
+                if isTopCard, let frameStore {
+                    QuickLookThumbnailFrameProbe(
+                        attachmentID: attachmentID,
+                        frameStore: frameStore
+                    )
+                    .id("stack-probe-\(attachmentID)")
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(isOpening)
+    }
+
+    private var twoColumnGrid: some View {
+        let columns = [
+            GridItem(.fixed(IMessagePhotoStackMetrics.gridTileWidth), spacing: IMessagePhotoStackMetrics.gridSpacing),
+            GridItem(.fixed(IMessagePhotoStackMetrics.gridTileWidth), spacing: IMessagePhotoStackMetrics.gridSpacing)
+        ]
+
+        return VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("\(attachmentIDs.count) photos")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .modifier(PhotoStackGlassCapsuleModifier(overPhoto: false))
+                modeToggleButton(overPhoto: false)
+            }
+
+            LazyVGrid(columns: columns, spacing: IMessagePhotoStackMetrics.gridSpacing) {
+                ForEach(Array(attachmentIDs.enumerated()), id: \.offset) { index, attID in
+                    gridTile(attachmentID: attID, index: index)
+                        .task(id: attID) {
+                            await loadThumbnailIfNeeded(attID)
+                        }
+                }
+            }
+        }
+    }
+
+    private func gridTile(attachmentID: String, index: Int) -> some View {
+        let shape = RoundedRectangle(
+            cornerRadius: IMessagePhotoStackMetrics.gridCornerRadius,
+            style: .continuous
+        )
+        let image = resolvedImage(for: attachmentID)
+        let isOpening = (openingAttachmentID == attachmentID)
+
+        return Button {
+            openQuickLook(at: index)
+        } label: {
+            ZStack {
+                shape
+                    .fill(.regularMaterial)
+                    .overlay(shape.fill(Color.systemGray5.opacity(image == nil ? 0.72 : 0.18)))
+
+                if let image {
+                    Image(platformImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(
+                            width: IMessagePhotoStackMetrics.gridTileWidth,
+                            height: IMessagePhotoStackMetrics.gridTileHeight
+                        )
+                        .clipped()
+                } else {
+                    placeholderContent(failed: failedIDs.contains(attachmentID))
+                }
+
+                if isOpening {
+                    shape.fill(Color.black.opacity(0.28))
+                    ProgressView()
+                        .tint(.white)
+                        .controlSize(.small)
+                }
+            }
+            .frame(
+                width: IMessagePhotoStackMetrics.gridTileWidth,
+                height: IMessagePhotoStackMetrics.gridTileHeight
+            )
+            .clipShape(shape)
+            .overlay(
+                shape.strokeBorder(
+                    innerStrokeColor,
+                    lineWidth: IMessagePhotoStackMetrics.singleImageInnerStrokeWidth
+                )
+            )
+            .shadow(
+                color: colorScheme == .light ? Color.black.opacity(0.08) : Color.black.opacity(0.24),
+                radius: 4,
+                y: 2
+            )
+            .background {
+                if let frameStore {
+                    QuickLookThumbnailFrameProbe(
+                        attachmentID: attachmentID,
+                        frameStore: frameStore
+                    )
+                    .id("grid-probe-\(attachmentID)")
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(isOpening)
+        #if os(macOS)
+        .onHover { hovering in
+            onHoverChange?(attachmentID, hovering)
+        }
+        #endif
+        .accessibilityLabel("Photo \(index + 1) of \(attachmentIDs.count)")
+        .accessibilityHint(quickLookAccessibilityHint)
+    }
+
+    // MARK: - Overlay Controls
+
+    private var badgeCapsule: some View {
+        Text(stackState.badgeText)
+            .font(.caption2.weight(.semibold).monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .modifier(PhotoStackGlassCapsuleModifier(overPhoto: true))
+            .accessibilityHidden(true)
+    }
+
+    private func modeToggleButton(overPhoto: Bool) -> some View {
+        Button {
+            toggleLayoutMode()
+        } label: {
+            Image(systemName: stackState.mode == .stack ? "square.grid.2x2" : "square.stack.3d.down.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(overPhoto ? Color.white : Color.primary)
+                .frame(width: 26, height: 24)
+                .modifier(PhotoStackGlassCapsuleModifier(overPhoto: overPhoto))
+        }
+        .buttonStyle(.plain)
+        .help(stackState.mode == .stack ? "Show as grid" : "Show as stack")
+        .accessibilityLabel(stackState.mode == .stack ? "Switch to grid view" : "Switch to stack view")
+    }
+
+    private func chevronButton(
+        systemName: String,
+        label: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 26, height: 26)
+                .modifier(PhotoStackGlassCircleModifier())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    // MARK: - Actions & Helpers
+
+    private func cycleForward() {
+        let oldID = attachmentIDs[stackState.activeIndex]
+        withAnimation(IMessageMotionTokens.stackCycleAnimation(reduceMotion: reduceMotion)) {
+            stackState.stepForward()
+        }
+        let newID = attachmentIDs[stackState.activeIndex]
+        if isHovered {
+            onHoverChange?(oldID, false)
+            onHoverChange?(newID, true)
+        }
+        triggerSelectionHaptic()
+    }
+
+    private func cycleBackward() {
+        let oldID = attachmentIDs[stackState.activeIndex]
+        withAnimation(IMessageMotionTokens.stackCycleAnimation(reduceMotion: reduceMotion)) {
+            stackState.stepBackward()
+        }
+        let newID = attachmentIDs[stackState.activeIndex]
+        if isHovered {
+            onHoverChange?(oldID, false)
+            onHoverChange?(newID, true)
+        }
+        triggerSelectionHaptic()
+    }
+
+    private func toggleLayoutMode() {
+        withAnimation(IMessageMotionTokens.stackModeToggleAnimation(reduceMotion: reduceMotion)) {
+            stackState.toggleMode()
+        }
+        triggerSelectionHaptic()
+    }
+
+    private func openQuickLook(at index: Int) {
+        guard attachmentIDs.indices.contains(index) else { return }
+        let targetID = attachmentIDs[index]
+        if let image = resolvedImage(for: targetID) {
+            frameStore?.updateImage(attachmentID: targetID, image: image)
+        }
+        onOpenQuickLook?(attachmentIDs, index)
+    }
+
+    private func resolvedImage(for attachmentID: String) -> PlatformImage? {
+        decodedImages[attachmentID] ?? preloadedImages[attachmentID]
+    }
+
+    private func resolvedStackCardSize() -> CGSize {
+        if let firstID = attachmentIDs.first,
+           let sourceSize = MumboImageAspectSizer.resolvedSourceSize(
+               metadata: attachmentsByID[firstID],
+               decodedImage: resolvedImage(for: firstID)
+           ) {
+            let ratio = sourceSize.width / max(1, sourceSize.height)
+            if ratio >= 1.15 {
+                // Landscape deck
+                return CGSize(
+                    width: IMessagePhotoStackMetrics.stackCardMaxWidth,
+                    height: min(IMessagePhotoStackMetrics.stackCardMaxHeight, max(156, IMessagePhotoStackMetrics.stackCardMaxWidth / min(ratio, 1.65)))
+                )
+            } else if ratio <= 0.85 {
+                // Portrait deck
+                return CGSize(
+                    width: min(IMessagePhotoStackMetrics.stackCardMaxWidth, max(156, IMessagePhotoStackMetrics.stackCardMaxHeight * max(ratio, 0.72))),
+                    height: IMessagePhotoStackMetrics.stackCardMaxHeight
+                )
+            }
+        }
+        return CGSize(width: 224, height: 196)
+    }
+
+    private func loadThumbnailIfNeeded(_ attachmentID: String) async {
+        if resolvedImage(for: attachmentID) != nil || loadingIDs.contains(attachmentID) {
+            return
+        }
+        guard let loadData else { return }
+        loadingIDs.insert(attachmentID)
+        failedIDs.remove(attachmentID)
+        defer { loadingIDs.remove(attachmentID) }
+        do {
+            let data = try await loadData(attachmentID, .thumb)
+            if let decoded = MumboImageCompressor.decodePlatformImage(from: data) {
+                decodedImages[attachmentID] = decoded
+                frameStore?.updateImage(attachmentID: attachmentID, image: decoded)
+            } else {
+                failedIDs.insert(attachmentID)
+            }
+        } catch {
+            failedIDs.insert(attachmentID)
+        }
+    }
+
+    private func placeholderContent(failed: Bool) -> some View {
+        VStack(spacing: 6) {
+            if failed {
+                Image(systemName: "photo.badge.exclamationmark")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                Text("Failed to load")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    private func singleImageAccessibilityLabel(metadata: MumboAttachment?) -> String {
+        if let metadata, metadata.width > 0, metadata.height > 0 {
+            return "Image attachment, \(metadata.width) by \(metadata.height)"
+        }
+        return "Image attachment"
+    }
+
+    private var quickLookAccessibilityHint: String {
+        #if os(macOS)
+        return "Click or press Space to open in Quick Look"
+        #else
+        return "Double-tap to open in Quick Look"
+        #endif
+    }
+
+    private func triggerSelectionHaptic() {
+        #if os(iOS)
+        Task { @MainActor in
+            let feedback = PlatformSelectionFeedback()
+            feedback.prepare()
+            feedback.selectionChanged()
+        }
+        #endif
+    }
+}
+
+private struct PhotoStackGlassCapsuleModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    let overPhoto: Bool
+
+    func body(content: Content) -> some View {
+        if overPhoto {
+            content
+                .background(.ultraThinMaterial, in: Capsule())
+                .background(Color.black.opacity(0.42), in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
+                )
+                .shadow(color: .black.opacity(0.24), radius: 4, y: 1)
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, macOS 26.0, *) {
+                content
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .shadow(
+                        color: .black.opacity(colorScheme == .light ? 0.12 : 0.25),
+                        radius: 4,
+                        y: 1
+                    )
+            } else {
+                fallbackBody(content)
+            }
+            #else
+            fallbackBody(content)
+            #endif
+        }
+    }
+
+    private func fallbackBody(_ content: Content) -> some View {
+        content
+            .background(.regularMaterial, in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(
+                    colorScheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.16),
+                    lineWidth: 0.75
+                )
+            )
+            .shadow(
+                color: .black.opacity(colorScheme == .light ? 0.10 : 0.25),
+                radius: 4,
+                y: 1
+            )
+    }
+}
+
+private struct PhotoStackGlassCircleModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .background(.ultraThinMaterial, in: Circle())
+            .background(Color.black.opacity(0.44), in: Circle())
+            .overlay(
+                Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
+            )
+            .shadow(color: .black.opacity(0.26), radius: 4, y: 1)
+    }
+}

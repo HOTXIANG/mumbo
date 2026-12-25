@@ -1,0 +1,402 @@
+import CoreGraphics
+import Foundation
+import MumboCore
+import SwiftUI
+import XCTest
+@testable import MumboUI
+
+final class IMessageChatAndStackTests: XCTestCase {
+    private func makeMessage(
+        id: UUID = UUID(),
+        senderID: String = "alice",
+        senderName: String = "Alice",
+        body: String = "Hello",
+        sentAt: Date = Date(timeIntervalSince1970: 1_760_000_000),
+        deliveryState: MumboChatMessage.DeliveryState = .sent,
+        failureReason: String? = nil,
+        attachmentIDs: [String] = []
+    ) -> MumboChatMessage {
+        MumboChatMessage(
+            id: id,
+            clientMsgID: id.uuidString,
+            senderID: senderID,
+            senderName: senderName,
+            channelID: "ch-1",
+            body: body,
+            deliveryState: deliveryState,
+            failureReason: failureReason,
+            attachmentIDs: attachmentIDs,
+            sentAt: sentAt
+        )
+    }
+
+    // MARK: - Bubble Position Classification & Tail Suppression
+
+    func testBubblePositionClassificationAcrossRunLengths() {
+        XCTAssertEqual(IMessageBubblePosition.classifyGroup([]), [])
+
+        let one = [makeMessage(body: "One")]
+        XCTAssertEqual(IMessageBubblePosition.classifyGroup(one), [.single])
+
+        let two = [makeMessage(body: "1"), makeMessage(body: "2")]
+        XCTAssertEqual(IMessageBubblePosition.classifyGroup(two), [.first, .last])
+
+        let three = [makeMessage(body: "1"), makeMessage(body: "2"), makeMessage(body: "3")]
+        XCTAssertEqual(IMessageBubblePosition.classifyGroup(three), [.first, .middle, .last])
+
+        let five = (0..<5).map { makeMessage(body: "\($0)") }
+        XCTAssertEqual(
+            IMessageBubblePosition.classifyGroup(five),
+            [.first, .middle, .middle, .middle, .last]
+        )
+
+        // Tail visibility rules including suppression before trailing image attachments.
+        XCTAssertTrue(IMessageBubblePosition.effectiveShowsTail(position: .single, hasTrailingAttachments: false))
+        XCTAssertFalse(IMessageBubblePosition.effectiveShowsTail(position: .single, hasTrailingAttachments: true))
+        XCTAssertTrue(IMessageBubblePosition.effectiveShowsTail(position: .last, hasTrailingAttachments: false))
+        XCTAssertFalse(IMessageBubblePosition.effectiveShowsTail(position: .last, hasTrailingAttachments: true))
+        XCTAssertFalse(IMessageBubblePosition.effectiveShowsTail(position: .first, hasTrailingAttachments: false))
+        XCTAssertFalse(IMessageBubblePosition.effectiveShowsTail(position: .middle, hasTrailingAttachments: false))
+    }
+
+    // MARK: - Corner Radii & Bubble Shape Geometry
+
+    func testCanonicalBubbleMetricsAndCornerRadii() {
+        XCTAssertEqual(IMessageBubbleMetrics.outerCornerRadius, 18)
+        XCTAssertGreaterThanOrEqual(IMessageBubbleMetrics.outerCornerRadius, 16)
+        XCTAssertEqual(IMessageBubbleMetrics.groupedCornerRadius, 5)
+        XCTAssertEqual(IMessageBubbleMetrics.tailWidth, 7)
+        XCTAssertEqual(IMessageBubbleMetrics.tailHeight, 11)
+        XCTAssertEqual(IMessageBubbleMetrics.timestampGapInterval, 900)
+        XCTAssertEqual(IMessageBubbleMetrics.swipeTimestampRevealMax, 56)
+
+        // Outgoing (.trailing) corners
+        XCTAssertEqual(
+            IMessageCornerRadii.resolve(position: .single, side: .trailing),
+            IMessageCornerRadii(topLeading: 18, topTrailing: 18, bottomLeading: 18, bottomTrailing: 18)
+        )
+        XCTAssertEqual(
+            IMessageCornerRadii.resolve(position: .first, side: .trailing),
+            IMessageCornerRadii(topLeading: 18, topTrailing: 18, bottomLeading: 18, bottomTrailing: 5)
+        )
+        XCTAssertEqual(
+            IMessageCornerRadii.resolve(position: .middle, side: .trailing),
+            IMessageCornerRadii(topLeading: 18, topTrailing: 5, bottomLeading: 18, bottomTrailing: 5)
+        )
+        XCTAssertEqual(
+            IMessageCornerRadii.resolve(position: .last, side: .trailing),
+            IMessageCornerRadii(topLeading: 18, topTrailing: 5, bottomLeading: 18, bottomTrailing: 18)
+        )
+
+        // Incoming (.leading) corners
+        XCTAssertEqual(
+            IMessageCornerRadii.resolve(position: .single, side: .leading),
+            IMessageCornerRadii(topLeading: 18, topTrailing: 18, bottomLeading: 18, bottomTrailing: 18)
+        )
+        XCTAssertEqual(
+            IMessageCornerRadii.resolve(position: .first, side: .leading),
+            IMessageCornerRadii(topLeading: 18, topTrailing: 18, bottomLeading: 5, bottomTrailing: 18)
+        )
+        XCTAssertEqual(
+            IMessageCornerRadii.resolve(position: .middle, side: .leading),
+            IMessageCornerRadii(topLeading: 5, topTrailing: 18, bottomLeading: 5, bottomTrailing: 18)
+        )
+        XCTAssertEqual(
+            IMessageCornerRadii.resolve(position: .last, side: .leading),
+            IMessageCornerRadii(topLeading: 5, topTrailing: 18, bottomLeading: 18, bottomTrailing: 18)
+        )
+    }
+
+    func testBubbleShapeProducesValidFinitePathsForAllPositionsSidesAndRTL() {
+        let rect = CGRect(x: 20, y: 10, width: 180, height: 42)
+        let directions: [LayoutDirection] = [.leftToRight, .rightToLeft]
+        let sides: [IMessageBubbleSide] = [.leading, .trailing]
+
+        for direction in directions {
+            for side in sides {
+                for position in IMessageBubblePosition.allCases {
+                    let shape = IMessageBubbleShape(
+                        position: position,
+                        side: side,
+                        layoutDirection: direction
+                    )
+                    let path = shape.path(in: rect)
+                    XCTAssertFalse(path.isEmpty)
+                    let bounds = path.boundingRect
+                    XCTAssertTrue(bounds.origin.x.isFinite)
+                    XCTAssertTrue(bounds.origin.y.isFinite)
+                    XCTAssertTrue(bounds.size.width.isFinite)
+                    XCTAssertTrue(bounds.size.height.isFinite)
+                    XCTAssertGreaterThan(bounds.height, rect.height - 2)
+
+                    if position.showsTail {
+                        XCTAssertGreaterThan(
+                            bounds.width,
+                            rect.width + IMessageBubbleMetrics.tailWidth - 1.5,
+                            "Tail should extend outward for \(position) \(side) \(direction)"
+                        )
+                        if shape.placesTailOnPhysicalRight {
+                            XCTAssertGreaterThan(bounds.maxX, rect.maxX + 4)
+                            XCTAssertGreaterThanOrEqual(bounds.minX, rect.minX - 0.5)
+                        } else {
+                            XCTAssertLessThan(bounds.minX, rect.minX - 4)
+                            XCTAssertLessThanOrEqual(bounds.maxX, rect.maxX + 0.5)
+                        }
+                    } else {
+                        XCTAssertEqual(bounds.width, rect.width, accuracy: 0.5)
+                    }
+
+                    // InsettableShape reduces bounding width/height cleanly.
+                    let insetPath = shape.inset(by: 1.0).path(in: rect)
+                    XCTAssertFalse(insetPath.isEmpty)
+                    XCTAssertTrue(insetPath.boundingRect.width.isFinite)
+                }
+            }
+        }
+
+        // Degenerate rects return empty finite paths safely.
+        let emptyShape = IMessageBubbleShape(position: .single, side: .trailing)
+        XCTAssertTrue(emptyShape.path(in: .zero).isEmpty)
+        XCTAssertTrue(emptyShape.path(in: CGRect(x: 0, y: 0, width: CGFloat.nan, height: 20)).isEmpty)
+    }
+
+    // MARK: - Centered Time Separators & Delivery Captions
+
+    func testTimeSeparatorThresholdsAndFormatting() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let base = calendar.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 14, minute: 0))!
+
+        // First message always shows a separator.
+        XCTAssertTrue(
+            IMessageTimeSeparatorHelper.shouldShowSeparator(
+                previousDate: nil,
+                currentDate: base,
+                calendar: calendar
+            )
+        )
+
+        // 14m59s gap stays grouped under same separator.
+        let shortGap = base.addingTimeInterval(899)
+        XCTAssertFalse(
+            IMessageTimeSeparatorHelper.shouldShowSeparator(
+                previousDate: base,
+                currentDate: shortGap,
+                calendar: calendar
+            )
+        )
+
+        // Exactly 15m (900s) gap triggers centered separator.
+        let exactGap = base.addingTimeInterval(900)
+        XCTAssertTrue(
+            IMessageTimeSeparatorHelper.shouldShowSeparator(
+                previousDate: base,
+                currentDate: exactGap,
+                calendar: calendar
+            )
+        )
+
+        // Day boundary triggers separator even across a short interval (e.g., 2 minutes).
+        let lateNight = calendar.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 23, minute: 59))!
+        let nextDay = calendar.date(from: DateComponents(year: 2026, month: 12, day: 26, hour: 0, minute: 1))!
+        XCTAssertTrue(
+            IMessageTimeSeparatorHelper.shouldShowSeparator(
+                previousDate: lateNight,
+                currentDate: nextDay,
+                calendar: calendar
+            )
+        )
+
+        let enUS = Locale(identifier: "en_US_POSIX")
+        let todayLabel = IMessageTimeSeparatorHelper.formattedSeparatorLabel(
+            for: base,
+            relativeTo: base.addingTimeInterval(600),
+            calendar: calendar,
+            locale: enUS
+        )
+        XCTAssertTrue(todayLabel.hasPrefix("Today "))
+
+        let yesterdayLabel = IMessageTimeSeparatorHelper.formattedSeparatorLabel(
+            for: base.addingTimeInterval(-86_400),
+            relativeTo: base,
+            calendar: calendar,
+            locale: enUS
+        )
+        XCTAssertTrue(yesterdayLabel.hasPrefix("Yesterday "))
+
+        let hoverLabel = IMessageTimeSeparatorHelper.formattedHoverTimestamp(for: base, locale: enUS)
+        XCTAssertFalse(hoverLabel.isEmpty)
+    }
+
+    func testDeliveryCaptionResolution() {
+        let olderSent = makeMessage(senderID: "me", deliveryState: .sent)
+        let latestSent = makeMessage(senderID: "me", deliveryState: .sent)
+        let sending = makeMessage(senderID: "me", deliveryState: .sending)
+        let failedDefault = makeMessage(senderID: "me", deliveryState: .failed, failureReason: nil)
+        let failedCustom = makeMessage(senderID: "me", deliveryState: .failed, failureReason: "Offline")
+        let incomingSent = makeMessage(senderID: "other", deliveryState: .sent)
+
+        XCTAssertEqual(
+            IMessageDeliveryCaption.resolve(for: olderSent, isMine: true, latestSentOutgoingMessageID: latestSent.id),
+            .none
+        )
+        XCTAssertEqual(
+            IMessageDeliveryCaption.resolve(for: latestSent, isMine: true, latestSentOutgoingMessageID: latestSent.id),
+            .delivered
+        )
+        XCTAssertEqual(
+            IMessageDeliveryCaption.resolve(for: incomingSent, isMine: false, latestSentOutgoingMessageID: latestSent.id),
+            .none
+        )
+        XCTAssertEqual(
+            IMessageDeliveryCaption.resolve(for: sending, isMine: true, latestSentOutgoingMessageID: latestSent.id),
+            .sending
+        )
+        XCTAssertEqual(
+            IMessageDeliveryCaption.resolve(for: failedDefault, isMine: true, latestSentOutgoingMessageID: latestSent.id),
+            .failed(reason: "Not sent")
+        )
+        XCTAssertEqual(
+            IMessageDeliveryCaption.resolve(for: failedCustom, isMine: true, latestSentOutgoingMessageID: latestSent.id),
+            .failed(reason: "Offline")
+        )
+    }
+
+    // MARK: - Photo Stack Metrics & State Machine
+
+    func testPhotoStackMetricsInvariants() {
+        XCTAssertEqual(IMessagePhotoStackMetrics.maxVisibleLayers, 4)
+        XCTAssertEqual(IMessagePhotoStackMetrics.fanAnglesDegrees.count, IMessagePhotoStackMetrics.maxVisibleLayers)
+        XCTAssertEqual(IMessagePhotoStackMetrics.layerOffsets.count, IMessagePhotoStackMetrics.maxVisibleLayers)
+        XCTAssertEqual(IMessagePhotoStackMetrics.layerScales.count, IMessagePhotoStackMetrics.maxVisibleLayers)
+        XCTAssertEqual(IMessagePhotoStackMetrics.singleImageInnerStrokeWidth, 0.75)
+        XCTAssertEqual(IMessagePhotoStackMetrics.singleImageCornerRadius, 16)
+        XCTAssertEqual(IMessagePhotoStackMetrics.swipeCommitThreshold, 48)
+        XCTAssertEqual(IMessagePhotoStackMetrics.gridSpacing, 6)
+        XCTAssertEqual(IMessagePhotoStackMetrics.gridCornerRadius, 12)
+
+        // Top card sits flat at 0°.
+        XCTAssertEqual(IMessagePhotoStackMetrics.fanAnglesDegrees[0], 0.0)
+
+        // Background layers strictly within ±3°...6° with alternating sign.
+        var previousSign = 0
+        for layer in 1..<IMessagePhotoStackMetrics.fanAnglesDegrees.count {
+            let angle = IMessagePhotoStackMetrics.fanAnglesDegrees[layer]
+            let magnitude = abs(angle)
+            XCTAssertGreaterThanOrEqual(magnitude, 3.0)
+            XCTAssertLessThanOrEqual(magnitude, 6.0)
+            let sign = angle > 0 ? 1 : -1
+            if previousSign != 0 {
+                XCTAssertEqual(sign, -previousSign, "Expected alternating fan tilt signs")
+            }
+            previousSign = sign
+        }
+
+        // Layer scales strictly decrease front-to-back.
+        for i in 1..<IMessagePhotoStackMetrics.layerScales.count {
+            XCTAssertLessThan(IMessagePhotoStackMetrics.layerScales[i], IMessagePhotoStackMetrics.layerScales[i - 1])
+        }
+    }
+
+    func testPhotoStackCyclingSwipeThresholdsModeToggleAndReduceMotion() {
+        var single = IMessagePhotoStackState(count: 1, initialMode: .grid)
+        XCTAssertFalse(single.isStackable)
+        XCTAssertEqual(single.mode, .stack)
+        XCTAssertEqual(single.badgeText, "1 / 1")
+        XCTAssertEqual(single.visibleLayerIndices, [0])
+        single.toggleMode()
+        XCTAssertEqual(single.mode, .stack)
+        XCTAssertFalse(single.applySwipe(translationWidth: -120))
+        XCTAssertEqual(single.activeIndex, 0)
+
+        var stack = IMessagePhotoStackState(count: 6, initialIndex: 0)
+        XCTAssertTrue(stack.isStackable)
+        XCTAssertEqual(stack.mode, .stack)
+        XCTAssertEqual(stack.badgeText, "1 / 6")
+        XCTAssertEqual(stack.visibleLayerIndices, [0, 1, 2, 3])
+        XCTAssertEqual(stack.accessibilitySummary, "Photo stack, 6 images, showing 1 of 6")
+
+        // Swipe below 48pt threshold does not commit.
+        XCTAssertFalse(stack.applySwipe(translationWidth: -47.9))
+        XCTAssertEqual(stack.activeIndex, 0)
+        XCTAssertFalse(stack.applySwipe(translationWidth: 47.9))
+        XCTAssertEqual(stack.activeIndex, 0)
+
+        // Swipe left >= 48pt advances forward and updates visible layers + badge.
+        XCTAssertTrue(stack.applySwipe(translationWidth: -48))
+        XCTAssertEqual(stack.activeIndex, 1)
+        XCTAssertEqual(stack.badgeText, "2 / 6")
+        XCTAssertEqual(stack.visibleLayerIndices, [1, 2, 3, 4])
+
+        // Modular wrap backward from 0 -> 5.
+        stack.stepBackward()
+        XCTAssertEqual(stack.activeIndex, 0)
+        XCTAssertTrue(stack.applySwipe(translationWidth: 64))
+        XCTAssertEqual(stack.activeIndex, 5)
+        XCTAssertEqual(stack.badgeText, "6 / 6")
+        XCTAssertEqual(stack.visibleLayerIndices, [5, 0, 1, 2])
+
+        // Modular wrap forward from 5 -> 0.
+        stack.stepForward()
+        XCTAssertEqual(stack.activeIndex, 0)
+
+        // Toggle stack <-> grid.
+        stack.toggleMode()
+        XCTAssertEqual(stack.mode, .grid)
+        stack.toggleMode()
+        XCTAssertEqual(stack.mode, .stack)
+
+        // Reduce Motion flattens all fan rotations to 0°.
+        for layer in 0..<4 {
+            XCTAssertEqual(IMessagePhotoStackState.rotationDegrees(forLayer: layer, reduceMotion: true), 0.0)
+        }
+        XCTAssertEqual(IMessagePhotoStackState.rotationDegrees(forLayer: 1, reduceMotion: false), -4.5)
+    }
+
+    // MARK: - Typing Indicator & Reduce Motion Helpers
+
+    func testTypingIndicatorAccessibilityAndMotionDegradation() {
+        XCTAssertEqual(IMessageTypingIndicatorBubble.accessibilitySummary(for: []), "")
+        XCTAssertEqual(IMessageTypingIndicatorBubble.accessibilitySummary(for: ["Maya"]), "Maya typing")
+        XCTAssertEqual(IMessageTypingIndicatorBubble.accessibilitySummary(for: ["Maya", "Alex"]), "Maya and Alex typing")
+        XCTAssertEqual(
+            IMessageTypingIndicatorBubble.accessibilitySummary(for: ["Maya", "Alex", "Sam"]),
+            "Maya, Alex, and 1 more typing"
+        )
+        XCTAssertEqual(
+            IMessageTypingIndicatorBubble.accessibilitySummary(for: [" ", "Maya"]),
+            "Maya typing"
+        )
+
+        // Normal motion produces oscillating upward wave offsets; Reduce Motion flattens to 0.
+        let peakOffset = IMessageTypingIndicatorBubble.dotOffset(dotIndex: 0, timeSeconds: 0.24, reduceMotion: false)
+        XCTAssertLessThan(peakOffset, 0)
+        XCTAssertEqual(IMessageTypingIndicatorBubble.dotOffset(dotIndex: 0, timeSeconds: 0.24, reduceMotion: true), 0)
+        XCTAssertEqual(IMessageTypingIndicatorBubble.dotOpacity(dotIndex: 0, timeSeconds: 0.24, reduceMotion: true), 0.55)
+
+        // Entrance motion tokens degrade cleanly under Reduce Motion.
+        XCTAssertEqual(IMessageMotionTokens.entranceOffset(isOutgoing: true, reduceMotion: true), .zero)
+        XCTAssertEqual(IMessageMotionTokens.entranceOffset(isOutgoing: false, reduceMotion: true), .zero)
+        XCTAssertEqual(IMessageMotionTokens.entranceScale(isOutgoing: true, reduceMotion: true), 1.0)
+        XCTAssertEqual(IMessageMotionTokens.entranceScale(isOutgoing: false, reduceMotion: true), 1.0)
+        XCTAssertNotEqual(IMessageMotionTokens.entranceOffset(isOutgoing: true, reduceMotion: false), .zero)
+        XCTAssertLessThan(IMessageMotionTokens.entranceScale(isOutgoing: true, reduceMotion: false), 1.0)
+
+        XCTAssertEqual(
+            IMessageMotionTokens.messageEntranceAnimation(isOutgoing: true, reduceMotion: true),
+            IMessageMotionTokens.reducedMotionFade
+        )
+        XCTAssertEqual(
+            IMessageMotionTokens.stackCycleAnimation(reduceMotion: true),
+            IMessageMotionTokens.reducedMotionFade
+        )
+        XCTAssertEqual(
+            IMessageMotionTokens.stackModeToggleAnimation(reduceMotion: true),
+            IMessageMotionTokens.reducedMotionFade
+        )
+        XCTAssertEqual(
+            IMessageMotionTokens.scrollToBottomAnimation(reduceMotion: true),
+            IMessageMotionTokens.reducedMotionFade
+        )
+    }
+}
