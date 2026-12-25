@@ -1957,11 +1957,23 @@ pub struct VoiceStateSnapshot {
     #[serde(default)]
     pub local_audio_level: f32,
     #[serde(default)]
+    pub local_input_monitor_level: f32,
+    #[serde(default = "default_meter_floor_dbfs")]
+    pub local_input_monitor_dbfs: f32,
+    #[serde(default)]
     pub loopback_mode: LoopbackMode,
     #[serde(default = "default_loopback_gain")]
     pub loopback_gain: f32,
     pub participants: Vec<ParticipantState>,
 }
+
+fn default_meter_floor_dbfs() -> f32 {
+    METER_FLOOR_DBFS
+}
+
+/// Maximum PCM16 sample count accepted by a single
+/// `mumbo_voice_observe_local_input_monitor_pcm_i16` call (1 s at 48 kHz mono).
+pub const MAX_LOCAL_INPUT_MONITOR_PCM_SAMPLES: usize = DEFAULT_AUDIO_SAMPLE_RATE_HZ as usize;
 
 /// Default loopback monitoring gain (`0.8` = 80%) aligned with Apple benchmark.
 pub const LOOPBACK_DEFAULT_GAIN: f32 = 0.8;
@@ -2468,6 +2480,13 @@ pub fn normalized_to_dbfs(normalized: f32) -> f32 {
     METER_FLOOR_DBFS + clamped * (METER_CEILING_DBFS - METER_FLOOR_DBFS)
 }
 
+/// Converts a normalized `[0.0, 1.0]` local meter level to calibrated dBFS
+/// (`[-60.0, 0.0]`), sanitizing non-finite values to [`METER_FLOOR_DBFS`].
+#[inline]
+pub fn local_meter_dbfs(normalized: f32) -> f32 {
+    normalized_to_dbfs(normalized)
+}
+
 /// Converts a decibel value in `[-60.0, 0.0] dBFS` to the normalized `[0.0, 1.0]` scale.
 /// Non-finite inputs sanitize safely to `0.0`.
 #[inline]
@@ -2642,6 +2661,16 @@ impl AtomicAudioMeter {
             last_pcm_ms,
             last_voice_ms,
         }
+    }
+
+    /// Reads the smoothed level only if a frame was observed within
+    /// [`AUDIO_PCM_STALE_MS`], returning `0.0` once capture stops or goes stale.
+    pub fn fresh_level(&self, now_ms: u64) -> f32 {
+        let snap = self.snapshot();
+        if !snap.has_pcm || now_ms.saturating_sub(snap.last_pcm_ms) > AUDIO_PCM_STALE_MS {
+            return 0.0;
+        }
+        snap.level
     }
 
     /// Fuses real-time PCM metering with slower server `ActiveSpeakersChanged`
@@ -3284,6 +3313,91 @@ pub trait VoiceTransport: Send + Sync {
     fn local_mic_preview_level(&self) -> f32 {
         0.0
     }
+
+    /// Returns the latest pre-mute normalized local input monitor level in `[0.0, 1.0]`.
+    ///
+    /// Distinct from uplink-gated `local_audio_level`: stays live while muted or
+    /// deafened when pre-mute capture/monitor frames are observed, and returns
+    /// `0.0` when disconnected, silent, or stale (> [`AUDIO_PCM_STALE_MS`]).
+    fn local_input_monitor_level(&self) -> f32 {
+        0.0
+    }
+
+    /// Returns the calibrated pre-mute local input monitor level in dBFS (`[-60.0, 0.0]`),
+    /// matching [`Self::local_input_monitor_level`] (`-60.0` when disconnected or silent).
+    fn local_input_monitor_dbfs(&self) -> f32 {
+        METER_FLOOR_DBFS
+    }
+
+    /// Feeds a host-observed pre-mute normalized input level in `[0.0, 1.0]`
+    /// into the local-only monitor meter without affecting uplink audio or
+    /// speaking indicators.
+    ///
+    /// Note: in `webrtc-sys` v0.4.2, `NativeAudioStream` cannot attach to an
+    /// `RtcAudioSource::Device` local audio track to pull Platform ADM capture
+    /// PCM frames during a LiveKit call; host monitors should use this method
+    /// or [`Self::observe_local_input_monitor_pcm_i16`].
+    fn observe_local_input_monitor_level(&self, _raw_level: f32) {}
+
+    /// Feeds a host-observed pre-mute PCM16 frame into the local-only monitor
+    /// meter without affecting uplink audio or speaking indicators.
+    fn observe_local_input_monitor_pcm_i16(&self, _samples: &[i16]) {}
+}
+
+/// Lock-free pre-mute input monitor meter with monotonic staleness decay.
+#[derive(Debug)]
+struct LocalInputMonitorMeter {
+    origin: std::time::Instant,
+    meter: AtomicAudioMeter,
+}
+
+impl Clone for LocalInputMonitorMeter {
+    fn clone(&self) -> Self {
+        let cloned = Self {
+            origin: self.origin,
+            meter: AtomicAudioMeter::new(),
+        };
+        let snap = self.meter.snapshot();
+        if snap.has_pcm {
+            cloned.meter.observe_level(snap.level, snap.last_pcm_ms);
+        }
+        cloned
+    }
+}
+
+impl LocalInputMonitorMeter {
+    fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+            meter: AtomicAudioMeter::new(),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        (std::time::Instant::now()
+            .saturating_duration_since(self.origin)
+            .as_millis() as u64)
+            .max(1)
+    }
+
+    fn reset(&self) {
+        self.meter.reset();
+    }
+
+    fn observe_level(&self, raw_level: f32) {
+        self.meter.observe_level(raw_level, self.now_ms());
+    }
+
+    fn observe_pcm_i16(&self, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        self.meter.observe_pcm_i16(samples, self.now_ms());
+    }
+
+    fn fresh_level(&self) -> f32 {
+        self.meter.fresh_level(self.now_ms())
+    }
 }
 
 /// Offline in-memory [`VoiceTransport`] implementation for desktop development
@@ -3301,6 +3415,7 @@ pub struct MockVoiceTransport {
     selected_output_id: Option<String>,
     reconnect_policy: ReconnectPolicy,
     mic_preview: LocalMicPreviewController,
+    local_input_monitor: LocalInputMonitorMeter,
     room_generation: u64,
     switch_coordinator: std::sync::Arc<std::sync::Mutex<channel_switch::ChannelSwitchCoordinator>>,
 }
@@ -3339,6 +3454,7 @@ impl MockVoiceTransport {
             selected_output_id: None,
             reconnect_policy: ReconnectPolicy::default(),
             mic_preview: LocalMicPreviewController::new(),
+            local_input_monitor: LocalInputMonitorMeter::new(),
             room_generation: 0,
             switch_coordinator: std::sync::Arc::new(std::sync::Mutex::new(
                 channel_switch::ChannelSwitchCoordinator::new(),
@@ -3603,6 +3719,7 @@ impl VoiceTransport for MockVoiceTransport {
 
         // Safely tear down any local-only mic preview lease before joining an active call.
         self.mic_preview.force_stop();
+        self.local_input_monitor.reset();
 
         options.deafened |= self.options.deafened;
         options.muted |= self.options.muted || options.deafened;
@@ -3644,6 +3761,7 @@ impl VoiceTransport for MockVoiceTransport {
             zeroize_string(&mut old.token);
         }
         self.participants.clear();
+        self.local_input_monitor.reset();
         self.qos = None;
         Ok(())
     }
@@ -3800,6 +3918,31 @@ impl VoiceTransport for MockVoiceTransport {
 
     fn local_mic_preview_level(&self) -> f32 {
         self.mic_preview.level()
+    }
+
+    fn local_input_monitor_level(&self) -> f32 {
+        if !matches!(self.state, VoiceConnectionState::Connected) {
+            return 0.0;
+        }
+        self.local_input_monitor.fresh_level()
+    }
+
+    fn local_input_monitor_dbfs(&self) -> f32 {
+        local_meter_dbfs(self.local_input_monitor_level())
+    }
+
+    fn observe_local_input_monitor_level(&self, raw_level: f32) {
+        if !matches!(self.state, VoiceConnectionState::Connected) {
+            return;
+        }
+        self.local_input_monitor.observe_level(raw_level);
+    }
+
+    fn observe_local_input_monitor_pcm_i16(&self, samples: &[i16]) {
+        if !matches!(self.state, VoiceConnectionState::Connected) {
+            return;
+        }
+        self.local_input_monitor.observe_pcm_i16(samples);
     }
 }
 
@@ -5381,5 +5524,87 @@ mod tests {
                 VoiceMediaOptions::default()
             )
             .expect("switch after disconnect"));
+    }
+
+    #[test]
+    fn voice_state_snapshot_serde_defaults_for_local_input_monitor_fields() {
+        let legacy = serde_json::json!({
+            "state": "Connected",
+            "muted": true,
+            "deafened": false,
+            "transmitting": false,
+            "local_audio_level": 0.0,
+            "participants": []
+        });
+        let snap: VoiceStateSnapshot =
+            serde_json::from_value(legacy).expect("legacy JSON must deserialize cleanly");
+        assert_eq!(snap.local_input_monitor_level, 0.0);
+        assert_eq!(snap.local_input_monitor_dbfs, METER_FLOOR_DBFS);
+
+        assert_eq!(local_meter_dbfs(0.0), METER_FLOOR_DBFS);
+        assert_eq!(local_meter_dbfs(1.0), METER_CEILING_DBFS);
+        assert_eq!(local_meter_dbfs(f32::NAN), METER_FLOOR_DBFS);
+        assert_eq!(local_meter_dbfs(f32::INFINITY), METER_FLOOR_DBFS);
+        assert_eq!(local_meter_dbfs(f32::NEG_INFINITY), METER_FLOOR_DBFS);
+        assert_eq!(local_meter_dbfs(-0.5), METER_FLOOR_DBFS);
+        assert_eq!(local_meter_dbfs(2.0), METER_CEILING_DBFS);
+    }
+
+    #[test]
+    fn mock_transport_local_input_monitor_persists_through_mute_and_resets_on_disconnect() {
+        let mut transport = MockVoiceTransport::new();
+        assert_eq!(transport.local_input_monitor_level(), 0.0);
+        assert_eq!(transport.local_input_monitor_dbfs(), METER_FLOOR_DBFS);
+
+        // Disconnected observe is a safe no-op.
+        transport.observe_local_input_monitor_level(0.9);
+        assert_eq!(transport.local_input_monitor_level(), 0.0);
+
+        transport
+            .connect(
+                sample_join("general", "mumbo-general"),
+                VoiceMediaOptions {
+                    muted: true,
+                    ..VoiceMediaOptions::default()
+                },
+            )
+            .expect("connect");
+
+        let pcm = vec![12_000_i16; 960];
+        transport.observe_local_input_monitor_pcm_i16(&pcm);
+        let level = transport.local_input_monitor_level();
+        let dbfs = transport.local_input_monitor_dbfs();
+        assert!(level > 0.0 && level <= 1.0);
+        assert!(dbfs > METER_FLOOR_DBFS && dbfs <= METER_CEILING_DBFS);
+
+        // Mute / deafen toggles must NOT wipe the pre-mute monitor meter.
+        transport.set_muted(true).expect("mute");
+        transport.set_deafened(true).expect("deafen");
+        assert!(transport.local_input_monitor_level() > 0.0);
+        assert_eq!(
+            transport.local_input_monitor_dbfs(),
+            local_meter_dbfs(transport.local_input_monitor_level())
+        );
+        let alice = transport
+            .participants()
+            .into_iter()
+            .find(|p| p.identity == "alice")
+            .expect("alice present");
+        assert_eq!(alice.audio_level, 0.0);
+        assert!(!alice.is_speaking);
+
+        // Disconnect resets the monitor to 0.0 / -60.0.
+        transport.disconnect().expect("disconnect");
+        assert_eq!(transport.local_input_monitor_level(), 0.0);
+        assert_eq!(transport.local_input_monitor_dbfs(), METER_FLOOR_DBFS);
+    }
+
+    #[test]
+    fn atomic_audio_meter_fresh_level_decays_to_zero_when_stale() {
+        let meter = AtomicAudioMeter::new();
+        assert_eq!(meter.fresh_level(100), 0.0);
+        meter.observe_level(0.7, 1_000);
+        assert!(meter.fresh_level(1_000 + AUDIO_PCM_STALE_MS) > 0.0);
+        assert_eq!(meter.fresh_level(1_000 + AUDIO_PCM_STALE_MS + 1), 0.0);
     }
 }
