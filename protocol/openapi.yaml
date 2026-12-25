@@ -6113,7 +6113,6 @@ components:
         - screen_share_audio
         - camera
         - write_acl
-        - move
       properties:
         traverse:
           type: boolean
