@@ -179,11 +179,16 @@ func processPNG(raw []byte, opts ProcessOptions) (ProcessedImage, error) {
 }
 
 func processJPEG(raw []byte, opts ProcessOptions) (ProcessedImage, error) {
+	orientation := readJPEGExifOrientation(raw)
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
 		return ProcessedImage{}, fmt.Errorf("%w: %v", ErrInvalidImage, err)
 	}
-	if err := validateDimensions(cfg.Width, cfg.Height, opts); err != nil {
+	width, height := cfg.Width, cfg.Height
+	if orientation >= 5 && orientation <= 8 {
+		width, height = height, width
+	}
+	if err := validateDimensions(width, height, opts); err != nil {
 		return ProcessedImage{}, err
 	}
 
@@ -191,6 +196,9 @@ func processJPEG(raw []byte, opts ProcessOptions) (ProcessedImage, error) {
 	if err != nil {
 		return ProcessedImage{}, fmt.Errorf("%w: %v", ErrInvalidImage, err)
 	}
+	img = applyExifOrientation(img, orientation)
+	b := img.Bounds()
+	width, height = b.Dx(), b.Dy()
 
 	// Re-encode JPEG from decoded pixels to strip all EXIF/APP1/XMP/COM segments and trailing bytes.
 	var origBuf bytes.Buffer
@@ -210,8 +218,8 @@ func processJPEG(raw []byte, opts ProcessOptions) (ProcessedImage, error) {
 	return ProcessedImage{
 		MIMEType:      "image/jpeg",
 		ThumbMIMEType: "image/jpeg",
-		Width:         cfg.Width,
-		Height:        cfg.Height,
+		Width:         width,
+		Height:        height,
 		ThumbWidth:    tb.Dx(),
 		ThumbHeight:   tb.Dy(),
 		Original:      origBytes,
@@ -219,6 +227,138 @@ func processJPEG(raw []byte, opts ProcessOptions) (ProcessedImage, error) {
 		ETag:          computeETag(origBytes),
 		ThumbETag:     computeETag(thumbBytes),
 	}, nil
+}
+
+// readJPEGExifOrientation scans JPEG APP1 (0xFFE1) segments for an Exif TIFF
+// header (little-endian "II" or big-endian "MM") and returns IFD0 tag 0x0112
+// (Orientation, 1..8). Returns 1 when absent or malformed.
+func readJPEGExifOrientation(raw []byte) int {
+	if len(raw) < 4 || raw[0] != 0xff || raw[1] != 0xd8 {
+		return 1
+	}
+	pos := 2
+	for pos < len(raw) {
+		for pos < len(raw) && raw[pos] == 0xff {
+			pos++
+		}
+		if pos >= len(raw) {
+			return 1
+		}
+		marker := raw[pos]
+		pos++
+		if marker == 0xda || marker == 0xd9 || marker == 0x00 {
+			return 1
+		}
+		// Standalone markers without a length field.
+		if (marker >= 0xd0 && marker <= 0xd8) || marker == 0x01 {
+			continue
+		}
+		if pos+2 > len(raw) {
+			return 1
+		}
+		segLen := int(binary.BigEndian.Uint16(raw[pos : pos+2]))
+		if segLen < 2 || pos+segLen > len(raw) {
+			return 1
+		}
+		payload := raw[pos+2 : pos+segLen]
+		if marker == 0xe1 && len(payload) >= 14 && bytes.HasPrefix(payload, []byte("Exif\x00\x00")) {
+			if orient, ok := parseTIFFOrientation(payload[6:]); ok {
+				return orient
+			}
+		}
+		pos += segLen
+	}
+	return 1
+}
+
+func parseTIFFOrientation(tiff []byte) (int, bool) {
+	if len(tiff) < 8 {
+		return 1, false
+	}
+	var bo binary.ByteOrder
+	switch {
+	case tiff[0] == 'I' && tiff[1] == 'I':
+		bo = binary.LittleEndian
+	case tiff[0] == 'M' && tiff[1] == 'M':
+		bo = binary.BigEndian
+	default:
+		return 1, false
+	}
+	if bo.Uint16(tiff[2:4]) != 0x002a {
+		return 1, false
+	}
+	ifdOffset := uint64(bo.Uint32(tiff[4:8]))
+	tiffLen := uint64(len(tiff))
+	if ifdOffset < 8 || ifdOffset+2 > tiffLen {
+		return 1, false
+	}
+	count := uint64(bo.Uint16(tiff[ifdOffset : ifdOffset+2]))
+	entriesStart := ifdOffset + 2
+	if count > (tiffLen-entriesStart)/12 {
+		return 1, false
+	}
+	for i := uint64(0); i < count; i++ {
+		off := entriesStart + i*12
+		if bo.Uint16(tiff[off:off+2]) != 0x0112 {
+			continue
+		}
+		fieldType := bo.Uint16(tiff[off+2 : off+4])
+		valCount := bo.Uint32(tiff[off+4 : off+8])
+		if fieldType != 3 || valCount != 1 {
+			return 1, false
+		}
+		orient := int(bo.Uint16(tiff[off+8 : off+10]))
+		if orient >= 1 && orient <= 8 {
+			return orient, true
+		}
+		return 1, false
+	}
+	return 1, false
+}
+
+// applyExifOrientation transforms decoded pixels according to EXIF Orientation
+// values 1..8 so the image is upright before re-encoding without EXIF metadata.
+func applyExifOrientation(img image.Image, orientation int) image.Image {
+	if orientation <= 1 || orientation > 8 {
+		return img
+	}
+	sb := img.Bounds()
+	w, h := sb.Dx(), sb.Dy()
+	if w <= 0 || h <= 0 {
+		return img
+	}
+
+	var dst *image.NRGBA
+	if orientation >= 5 {
+		dst = image.NewNRGBA(image.Rect(0, 0, h, w))
+	} else {
+		dst = image.NewNRGBA(image.Rect(0, 0, w, h))
+	}
+
+	for sy := 0; sy < h; sy++ {
+		for sx := 0; sx < w; sx++ {
+			c := toNRGBA(img.At(sb.Min.X+sx, sb.Min.Y+sy))
+			var dx, dy int
+			switch orientation {
+			case 2: // Flip horizontal
+				dx, dy = w-1-sx, sy
+			case 3: // Rotate 180
+				dx, dy = w-1-sx, h-1-sy
+			case 4: // Flip vertical
+				dx, dy = sx, h-1-sy
+			case 5: // Transpose
+				dx, dy = sy, sx
+			case 6: // Rotate 90 CW
+				dx, dy = h-1-sy, sx
+			case 7: // Transverse
+				dx, dy = h-1-sy, w-1-sx
+			case 8: // Rotate 270 CW
+				dx, dy = sy, w-1-sx
+			}
+			dst.SetNRGBA(dx, dy, c)
+		}
+	}
+	return dst
 }
 
 func processGIF(raw []byte, opts ProcessOptions) (ProcessedImage, error) {
@@ -267,6 +407,11 @@ func processGIF(raw []byte, opts ProcessOptions) (ProcessedImage, error) {
 // processWebP strictly validates the RIFF/WEBP container (rejecting trailing
 // polyglot bytes and unknown chunks), extracts image dimensions from VP8/VP8L/VP8X,
 // and strips EXIF and XMP metadata chunks without requiring external dependencies.
+//
+// Note: WebP thumbnail pixel downscaling is intentionally deferred pending a
+// separate dependency decision to adopt golang.org/x/image/webp (or CGO libwebp).
+// Returning Thumb == sanitized with ThumbETag == ETag allows LocalDiskStore to
+// skip writing a redundant .thumb file and serve .orig for ?variant=thumb.
 func processWebP(raw []byte, opts ProcessOptions) (ProcessedImage, error) {
 	if len(raw) < 20 {
 		return ProcessedImage{}, fmt.Errorf("%w: truncated webp header", ErrInvalidImage)

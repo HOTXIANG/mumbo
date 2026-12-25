@@ -178,8 +178,15 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 
 	stored, err := s.attachments.Put(r.Context(), meta, processed.Original, processed.Thumb)
 	if err != nil {
-		s.logger.Error("store attachment failed", "attachment_id", id, "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to store attachment")
+		switch {
+		case errors.Is(err, attachments.ErrStorageFull):
+			writeError(w, http.StatusInsufficientStorage, "storage_full", "attachment storage quota exceeded")
+		case errors.Is(err, attachments.ErrQuotaExceeded):
+			writeError(w, http.StatusRequestEntityTooLarge, "attachment_quota_exceeded", "uploader attachment storage quota exceeded")
+		default:
+			s.logger.Error("store attachment failed", "attachment_id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to store attachment")
+		}
 		return
 	}
 

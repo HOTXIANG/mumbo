@@ -249,8 +249,10 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	}
 	var attachmentStore attachments.Store
 	attachmentOpts := attachments.StoreOptions{
-		OrphanTTL:    cfg.AttachmentOrphanTTL,
-		RetentionTTL: cfg.AttachmentRetentionTTL,
+		OrphanTTL:        cfg.AttachmentOrphanTTL,
+		RetentionTTL:     cfg.AttachmentRetentionTTL,
+		MaxTotalBytes:    cfg.AttachmentMaxTotalBytes,
+		MaxUploaderBytes: cfg.AttachmentMaxUploaderBytes,
 	}
 	s3Cfg := cfg.AttachmentS3Config()
 	if s3Cfg.Enabled() {

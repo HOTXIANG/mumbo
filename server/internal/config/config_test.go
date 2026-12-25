@@ -897,3 +897,53 @@ func TestLoadFromEnvAttachmentS3(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadFromEnvAttachmentQuotas(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_ATTACHMENT_MAX_TOTAL_BYTES", "")
+	t.Setenv("MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.AttachmentMaxTotalBytes != 0 || cfg.AttachmentMaxUploaderBytes != 0 {
+		t.Fatalf("expected 0 unlimited defaults, got total=%d uploader=%d", cfg.AttachmentMaxTotalBytes, cfg.AttachmentMaxUploaderBytes)
+	}
+	if cfg.FieldSource("MUMBO_ATTACHMENT_MAX_TOTAL_BYTES") != "default" || cfg.FieldSource("MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES") != "default" {
+		t.Fatal("expected default sources for attachment quota envs")
+	}
+
+	t.Setenv("MUMBO_ATTACHMENT_MAX_TOTAL_BYTES", "104857600")
+	t.Setenv("MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES", "10485760")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv custom quotas: %v", err)
+	}
+	if cfg.AttachmentMaxTotalBytes != 104857600 || cfg.AttachmentMaxUploaderBytes != 10485760 {
+		t.Fatalf("unexpected quotas: total=%d uploader=%d", cfg.AttachmentMaxTotalBytes, cfg.AttachmentMaxUploaderBytes)
+	}
+	if cfg.FieldSource("MUMBO_ATTACHMENT_MAX_TOTAL_BYTES") != "env" || cfg.FieldSource("MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES") != "env" {
+		t.Fatal("expected env sources for attachment quota envs")
+	}
+
+	t.Setenv("MUMBO_ATTACHMENT_MAX_TOTAL_BYTES", "not-a-number")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for non-numeric MUMBO_ATTACHMENT_MAX_TOTAL_BYTES")
+	}
+	t.Setenv("MUMBO_ATTACHMENT_MAX_TOTAL_BYTES", "-1")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for negative MUMBO_ATTACHMENT_MAX_TOTAL_BYTES")
+	}
+	t.Setenv("MUMBO_ATTACHMENT_MAX_TOTAL_BYTES", "100")
+	t.Setenv("MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES", "bad")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for non-numeric MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES")
+	}
+	t.Setenv("MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES", "-5")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for negative MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES")
+	}
+}

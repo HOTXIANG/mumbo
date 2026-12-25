@@ -78,6 +78,10 @@ const (
 	DefaultAttachmentDir = ""
 	// DefaultAttachmentMaxBytes is the default maximum size for uploaded image attachments (10 MiB).
 	DefaultAttachmentMaxBytes int64 = 10 << 20
+	// DefaultAttachmentMaxTotalBytes is the default total attachment storage quota (0 = unlimited).
+	DefaultAttachmentMaxTotalBytes int64 = 0
+	// DefaultAttachmentMaxUploaderBytes is the default per-uploader attachment storage quota (0 = unlimited).
+	DefaultAttachmentMaxUploaderBytes int64 = 0
 	// DefaultAttachmentOrphanTTL is the default lifetime for unreferenced attachment uploads.
 	DefaultAttachmentOrphanTTL = time.Hour
 	// DefaultAttachmentRetentionTTL keeps referenced attachments indefinitely when 0.
@@ -210,6 +214,8 @@ type Config struct {
 	AttachmentS3SecretAccessKey     string
 	AttachmentS3PathStyle           bool
 	AttachmentMaxBytes              int64
+	AttachmentMaxTotalBytes         int64
+	AttachmentMaxUploaderBytes      int64
 	AttachmentOrphanTTL             time.Duration
 	AttachmentRetentionTTL          time.Duration
 	AttachmentCleanupInterval       time.Duration
@@ -511,6 +517,8 @@ func LoadFromEnv() (Config, error) {
 		AttachmentS3SecretAccessKey:     getStr("MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY", ""),
 		AttachmentS3PathStyle:           false,
 		AttachmentMaxBytes:              DefaultAttachmentMaxBytes,
+		AttachmentMaxTotalBytes:         DefaultAttachmentMaxTotalBytes,
+		AttachmentMaxUploaderBytes:      DefaultAttachmentMaxUploaderBytes,
 		AttachmentOrphanTTL:             DefaultAttachmentOrphanTTL,
 		AttachmentRetentionTTL:          DefaultAttachmentRetentionTTL,
 		AttachmentCleanupInterval:       DefaultAttachmentCleanupInterval,
@@ -556,6 +564,8 @@ func LoadFromEnv() (Config, error) {
 	sources["MUMBO_AVATAR_MAX_BYTES"] = "default"
 	sources["MUMBO_ATTACHMENT_S3_PATH_STYLE"] = "default"
 	sources["MUMBO_ATTACHMENT_MAX_BYTES"] = "default"
+	sources["MUMBO_ATTACHMENT_MAX_TOTAL_BYTES"] = "default"
+	sources["MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES"] = "default"
 	sources["MUMBO_ATTACHMENT_ORPHAN_TTL"] = "default"
 	sources["MUMBO_ATTACHMENT_RETENTION_TTL"] = "default"
 	sources["MUMBO_ATTACHMENT_CLEANUP_INTERVAL"] = "default"
@@ -590,6 +600,24 @@ func LoadFromEnv() (Config, error) {
 		}
 		cfg.AttachmentMaxBytes = maxBytes
 		sources["MUMBO_ATTACHMENT_MAX_BYTES"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_MAX_TOTAL_BYTES")); raw != "" {
+		maxTotal, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_ATTACHMENT_MAX_TOTAL_BYTES %q: %w", raw, err)
+		}
+		cfg.AttachmentMaxTotalBytes = maxTotal
+		sources["MUMBO_ATTACHMENT_MAX_TOTAL_BYTES"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES")); raw != "" {
+		maxUploader, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES %q: %w", raw, err)
+		}
+		cfg.AttachmentMaxUploaderBytes = maxUploader
+		sources["MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_ORPHAN_TTL")); raw != "" {
@@ -1029,6 +1057,12 @@ func (c Config) Validate() error {
 	}
 	if c.AttachmentMaxBytes < 0 {
 		return errors.New("MUMBO_ATTACHMENT_MAX_BYTES must be non-negative")
+	}
+	if c.AttachmentMaxTotalBytes < 0 {
+		return errors.New("MUMBO_ATTACHMENT_MAX_TOTAL_BYTES must be non-negative")
+	}
+	if c.AttachmentMaxUploaderBytes < 0 {
+		return errors.New("MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES must be non-negative")
 	}
 	if c.AttachmentOrphanTTL < 0 {
 		return errors.New("MUMBO_ATTACHMENT_ORPHAN_TTL must be non-negative")
