@@ -224,6 +224,76 @@ private struct MumboAppCommands: Commands {
             }
             .keyboardShortcut("0", modifiers: .command)
         }
+
+        CommandMenu("Server") {
+            Button("Connection Stats & Server Info…") {
+                appDelegate.reopenMainWindow()
+                NotificationCenter.default.post(name: .mumboOpenConnectionStats, object: nil)
+            }
+            .keyboardShortcut("i", modifiers: .command)
+            .disabled(!store.isConnectedToServer)
+
+            Button("Refresh") {
+                Task { await store.refreshChannelsAndPresence() }
+            }
+            .keyboardShortcut("r", modifiers: .command)
+            .disabled(!store.isConnectedToServer)
+
+            Divider()
+
+            Menu("Moderation Console") {
+                Button(
+                    store.isAdminAuthenticated
+                        ? "Operator Session (\(store.adminRole?.displayName ?? "Active"))"
+                        : "Operator Sign In…"
+                ) {
+                    appDelegate.reopenMainWindow()
+                    NotificationCenter.default.post(name: .mumboOpenAdminAuth, object: nil)
+                }
+                .disabled(!store.isConnectedToServer)
+
+                if store.isAdminAuthenticated {
+                    Divider()
+
+                    Button("Ban List…") {
+                        appDelegate.reopenMainWindow()
+                        NotificationCenter.default.post(name: .mumboOpenBanList, object: nil)
+                    }
+                    .disabled(!store.isConnectedToServer)
+
+                    Button("Registered Users…") {
+                        appDelegate.reopenMainWindow()
+                        NotificationCenter.default.post(name: .mumboOpenRegisteredUsers, object: nil)
+                    }
+                    .disabled(!store.isConnectedToServer)
+                }
+            }
+            .disabled(!store.isConnectedToServer)
+
+            Divider()
+
+            Button("Disconnect from Server") {
+                Task { await store.disconnectFromServer() }
+            }
+            .keyboardShortcut("k", modifiers: [.command, .shift])
+            .disabled(!store.isConnectedToServer)
+        }
+
+        CommandMenu("Channel") {
+            Button("Create Channel…") {
+                appDelegate.reopenMainWindow()
+                NotificationCenter.default.post(name: .mumboCreateChannel, object: nil)
+            }
+            .keyboardShortcut("n", modifiers: .command)
+            .disabled(!store.isConnectedToServer)
+
+            Button(store.showHiddenChannels ? "Hide Hidden Channels" : "Show Hidden Channels") {
+                store.toggleShowHiddenChannels()
+            }
+            .keyboardShortcut("h", modifiers: [.command, .shift])
+            .disabled(!store.isConnectedToServer)
+        }
+
         CommandMenu("Voice") {
             Button(store.isMuted ? "Unmute" : "Mute") {
                 Task { await store.toggleMute() }
@@ -239,24 +309,19 @@ private struct MumboAppCommands: Commands {
 
             Divider()
 
-            Button("Audio Plugin Mixer…") {
-                openWindow(id: MumboWindowID.audioMixer)
-            }
-            .keyboardShortcut("e", modifiers: [.command, .shift])
-
-            Divider()
-
             Button("Leave Voice Channel") {
                 Task { await store.leaveChannel() }
             }
             .keyboardShortcut("l", modifiers: [.command, .shift])
             .disabled(!store.isVoiceActive)
+        }
 
-            Button("Disconnect from Server") {
-                Task { await store.disconnectFromServer() }
+        CommandGroup(after: .windowArrangement) {
+            Divider()
+            Button("Audio Plugin Mixer…") {
+                openWindow(id: MumboWindowID.audioMixer)
             }
-            .keyboardShortcut("k", modifiers: [.command, .shift])
-            .disabled(!store.isConnectedToServer)
+            .keyboardShortcut("e", modifiers: [.command, .shift])
         }
     }
 }
@@ -265,19 +330,25 @@ private struct MumboAppCommands: Commands {
 private final class MumboMainWindowDelegateProxy: NSObject, NSWindowDelegate {
     weak var forwardedDelegate: (any NSWindowDelegate)?
     private let shouldHideOnClose: () -> Bool
+    private let onMainWindowCloseQuitsApp: () -> Bool
 
     init(
         forwardedDelegate: (any NSWindowDelegate)?,
-        shouldHideOnClose: @escaping () -> Bool
+        shouldHideOnClose: @escaping () -> Bool,
+        onMainWindowCloseQuitsApp: @escaping () -> Bool
     ) {
         self.forwardedDelegate = forwardedDelegate
         self.shouldHideOnClose = shouldHideOnClose
+        self.onMainWindowCloseQuitsApp = onMainWindowCloseQuitsApp
         super.init()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if shouldHideOnClose() {
             sender.orderOut(nil)
+            return false
+        }
+        if onMainWindowCloseQuitsApp() {
             return false
         }
         return forwardedDelegate?.windowShouldClose?(sender) ?? true
@@ -321,6 +392,9 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables: Set<AnyCancellable> = []
     private var lastSnapshot: MumboTrayMenuSnapshot?
     private var isTerminating: Bool = false
+    private var isGracefulQuitInProgress: Bool = false
+    private var hasCompletedGracefulTeardown: Bool = false
+    private var didReplyToTerminate: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = MumboWindowClosePolicy.allowsAutomaticWindowTabbing
@@ -330,6 +404,56 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         MumboWindowClosePolicy.shouldTerminateAfterLastWindowClosed
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if hasCompletedGracefulTeardown {
+            isTerminating = true
+            return .terminateNow
+        }
+        guard !isGracefulQuitInProgress else {
+            return .terminateLater
+        }
+        isGracefulQuitInProgress = true
+        isTerminating = true
+        AudioPluginRackManager.shared.recordLifecycleState(.terminating)
+
+        guard let store = boundStore else {
+            hasCompletedGracefulTeardown = true
+            return .terminateNow
+        }
+        let needsTeardown = store.isConnectedToServer || store.isVoiceActive || store.loopbackMode.isActive
+        guard needsTeardown else {
+            hasCompletedGracefulTeardown = true
+            return .terminateNow
+        }
+
+        beginGracefulTermination(store: store)
+        return .terminateLater
+    }
+
+    private func beginGracefulTermination(store: MumboSessionStore) {
+        didReplyToTerminate = false
+        let finish: @MainActor () -> Void = { [weak self] in
+            guard let self, !self.didReplyToTerminate else { return }
+            self.didReplyToTerminate = true
+            self.hasCompletedGracefulTeardown = true
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+
+        Task { @MainActor in
+            if store.isConnectedToServer {
+                await store.disconnectFromServer()
+            } else {
+                await store.handleApplicationWillTerminate()
+            }
+            finish()
+        }
+
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            finish()
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -371,15 +495,26 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
         window.tabbingMode = .disallowed
         window.setFrameAutosaveName(MumboWindowClosePolicy.mainWindowFrameAutosaveName)
         if !(window.delegate is MumboMainWindowDelegateProxy) {
-            let proxy = MumboMainWindowDelegateProxy(forwardedDelegate: window.delegate) { [weak self] in
-                guard let self else { return false }
-                let action = MumboWindowClosePolicy.actionForMainWindowClose(
-                    isConnectedToServer: self.boundStore?.isConnectedToServer ?? false,
-                    isVoiceConnected: self.boundStore?.isVoiceActive ?? false,
-                    isTerminating: self.isTerminating
-                )
-                return action == .hideToTray
-            }
+            let proxy = MumboMainWindowDelegateProxy(
+                forwardedDelegate: window.delegate,
+                shouldHideOnClose: { [weak self] in
+                    guard let self else { return false }
+                    let action = MumboWindowClosePolicy.actionForMainWindowClose(
+                        isConnectedToServer: self.boundStore?.isConnectedToServer ?? false,
+                        isVoiceConnected: self.boundStore?.isVoiceActive ?? false,
+                        isTerminating: self.isTerminating
+                    )
+                    return action == .hideToTray
+                },
+                onMainWindowCloseQuitsApp: { [weak self] in
+                    guard let self, !self.isTerminating else { return false }
+                    guard MumboWindowClosePolicy.shouldTerminateAfterLastWindowClosed else { return false }
+                    DispatchQueue.main.async {
+                        NSApp.terminate(nil)
+                    }
+                    return true
+                }
+            )
             windowDelegateProxy = proxy
             window.delegate = proxy
         }

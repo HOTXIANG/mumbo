@@ -157,18 +157,29 @@ public enum MumboWorkspacePage: String, CaseIterable, Equatable, Hashable, Senda
     case audioMixer
 }
 
-/// Canonical layout metadata for the decluttered macOS window toolbar and `More` overflow menu.
+/// Canonical layout metadata for the simplified server titlebar toolbar.
+///
+/// - macOS: renders only Mute, Deafen, and Leave (when in a voice channel); secondary
+///   actions live in the native macOS Menu Bar (`MumboAppCommands`).
+/// - iOS / iPadOS: renders Mute, Deafen, Leave (when in a voice channel), plus a single
+///   `More` (`ellipsis.circle`) overflow menu carrying all secondary actions.
 public enum MumboMacToolbarLayout {
     public enum PrimaryItem: String, CaseIterable, Equatable, Sendable {
         case mute
         case deafen
         case leave
-        case audioMixer
-        case preferences
+    }
+
+    public enum CompactPrimaryItem: String, CaseIterable, Equatable, Sendable {
+        case mute
+        case deafen
+        case leave
         case more
     }
 
     public enum MoreMenuItem: String, CaseIterable, Equatable, Sendable {
+        case audioMixer
+        case preferences
         case connectionStats
         case moderationConsole
         case toggleHiddenChannels
@@ -178,10 +189,17 @@ public enum MumboMacToolbarLayout {
     }
 
     public static let primaryItems: [PrimaryItem] = PrimaryItem.allCases
+    public static let compactPrimaryItems: [CompactPrimaryItem] = CompactPrimaryItem.allCases
     public static let moreMenuItems: [MoreMenuItem] = MoreMenuItem.allCases
 
     public static func visiblePrimaryItems(isVoiceActive: Bool) -> [PrimaryItem] {
         primaryItems.filter { item in
+            item == .leave ? isVoiceActive : true
+        }
+    }
+
+    public static func visibleCompactPrimaryItems(isVoiceActive: Bool) -> [CompactPrimaryItem] {
+        compactPrimaryItems.filter { item in
             item == .leave ? isVoiceActive : true
         }
     }
@@ -319,6 +337,32 @@ public struct MumboWorkspaceView: View {
             onWindowReopened?()
             #endif
         }
+        .modifier(
+            MumboMenuBarActionModifier(
+                onOpenConnectionStats: {
+                    guard store.isConnectedToServer else { return }
+                    showingConnectionStats = true
+                },
+                onOpenAdminAuth: {
+                    guard store.isConnectedToServer else { return }
+                    showingAdminAuth = true
+                },
+                onOpenBanList: {
+                    guard store.isConnectedToServer, store.isAdminAuthenticated else { return }
+                    showingBanList = true
+                },
+                onOpenRegisteredUsers: {
+                    guard store.isConnectedToServer, store.isAdminAuthenticated else { return }
+                    showingRegisteredUsers = true
+                },
+                onCreateChannel: {
+                    guard store.isConnectedToServer else { return }
+                    if let root = store.channels.first(where: { $0.id == rootChannelID }) ?? store.channels.first {
+                        parentForNewChannel = root
+                    }
+                }
+            )
+        )
         .sheet(isPresented: $showingConnectionStats) {
             UserStatsView(store: store)
         }
@@ -686,6 +730,7 @@ public struct MumboWorkspaceView: View {
                 sidebarFooter
             }
             .navigationTitle(store.serverInfo?.name ?? "Mumbo")
+            .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 400)
             #if !os(macOS)
             .toolbar {
                 mainToolbarContent
@@ -738,28 +783,24 @@ public struct MumboWorkspaceView: View {
                 .accessibilityLabel("Leave Voice Channel")
             }
 
-            Button {
-                InteractionFeedback.action()
-                openAudioMixer()
-            } label: {
-                Image(systemName: "waveform.path.ecg")
-                #if !os(macOS)
-                    .foregroundStyle(activePage == .audioMixer ? Color.accentColor : Color.primary)
-                #endif
-            }
-            .help("Audio Plugin Mixer")
-            .accessibilityLabel("Audio Plugin Mixer")
-
-            Button {
-                InteractionFeedback.action()
-                showingPreferences = true
-            } label: {
-                Image(systemName: "gearshape")
-            }
-            .help("Preferences")
-            .accessibilityLabel("Preferences")
-
+            #if !os(macOS)
             Menu {
+                Button {
+                    InteractionFeedback.action()
+                    openAudioMixer()
+                } label: {
+                    Label("Audio Plugin Mixer", systemImage: "waveform.path.ecg")
+                }
+
+                Button {
+                    InteractionFeedback.action()
+                    showingPreferences = true
+                } label: {
+                    Label("Preferences", systemImage: "gearshape")
+                }
+
+                Divider()
+
                 Button {
                     showingConnectionStats = true
                 } label: {
@@ -834,6 +875,7 @@ public struct MumboWorkspaceView: View {
             }
             .help("More Actions")
             .accessibilityLabel("More")
+            #endif
         }
     }
 
@@ -1035,18 +1077,6 @@ public struct MumboWorkspaceView: View {
                                 .fixedSize(horizontal: true, vertical: false)
                         }
                     }
-
-                    Button {
-                        Task { await store.leaveChannel() }
-                    } label: {
-                        Image(systemName: "phone.down.fill")
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                    }
-                    .buttonStyle(.plain)
-                    .modifier(RedGlassCapsuleModifier())
-                    .help("Leave voice channel")
                 }
             } else {
                 HStack {
@@ -1407,5 +1437,32 @@ public struct MumboConnectionBadge: View {
                 .font(.caption)
                 .foregroundStyle(.red)
         }
+    }
+}
+
+private struct MumboMenuBarActionModifier: ViewModifier {
+    let onOpenConnectionStats: () -> Void
+    let onOpenAdminAuth: () -> Void
+    let onOpenBanList: () -> Void
+    let onOpenRegisteredUsers: () -> Void
+    let onCreateChannel: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: .mumboOpenConnectionStats)) { _ in
+                onOpenConnectionStats()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mumboOpenAdminAuth)) { _ in
+                onOpenAdminAuth()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mumboOpenBanList)) { _ in
+                onOpenBanList()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mumboOpenRegisteredUsers)) { _ in
+                onOpenRegisteredUsers()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mumboCreateChannel)) { _ in
+                onCreateChannel()
+            }
     }
 }
