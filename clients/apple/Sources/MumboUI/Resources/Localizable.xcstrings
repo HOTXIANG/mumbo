@@ -961,6 +961,22 @@
         }
       }
     },
+    "Only image files are supported right now (PNG, JPEG, WebP, GIF, HEIC)." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Only image files are supported right now (PNG, JPEG, WebP, GIF, HEIC)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前仅支持图片文件（PNG、JPEG、WebP、GIF、HEIC）。"
+          }
+        }
+      }
+    },
     "Open Audio Plugin Mixer…" : {
       "localizations" : {
         "en" : {

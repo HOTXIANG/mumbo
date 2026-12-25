@@ -1,8 +1,8 @@
 # iMessage Chat v2 — Apple-First Benchmark Reference
 
-> **Source baseline:** `clients/apple/Sources/MumboUI/{IMessageBubbleShape.swift,IMessagePhotoStackView.swift,MessagesView.swift,ChannelTreeView.swift,MumboRootView.swift}` and `clients/apple/Sources/MumboCore/{Models.swift,MumboAPIClient.swift,MumboSessionStore.swift}` (macOS 14+ / iOS 17+, SwiftUI + Liquid Glass on OS 26+ with `.regularMaterial` / `.ultraThinMaterial` fallback on earlier OSes).  
-> **Supersedes (for v2 layout/interaction):** [`docs/ui-reference/imessage-chat/`](../imessage-chat/README.md) (keeps baseline spring motion & Photo Stack geometry tokens unchanged except where updated below).  
-> **Related Issues:** `#525` (Apple benchmark), `#523` (server read receipts & 1024px thumbnails), `#521` (Retina `ImageIO` previews & Quick Look preloading).  
+> **Source baseline:** `clients/apple/Sources/MumboUI/{IMessageBubbleShape.swift,IMessagePhotoStackView.swift,MessagesView.swift,ChannelTreeView.swift,MumboRootView.swift}` and `clients/apple/Sources/MumboCore/{Models.swift,MumboAPIClient.swift,MumboSessionStore.swift}` (macOS 14+ / iOS 17+, SwiftUI + Liquid Glass on OS 26+ with `.regularMaterial` / `.ultraThinMaterial` fallback on earlier OSes).
+> **Supersedes (for v2 layout/interaction):** [`docs/ui-reference/imessage-chat/`](../imessage-chat/README.md) (keeps baseline spring motion & Photo Stack geometry tokens unchanged except where updated below).
+> **Related Issues:** `#525` (Apple benchmark), `#523` (server read receipts & 1024px thumbnails), `#521` (Retina `ImageIO` previews & Quick Look preloading).
 > **Cross-platform rule:** Windows, Linux, Web, and Android (Wave 18C `#526`–`#529`) must follow [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md) and faithfully replicate these v2 tokens, corner geometry, gesture locking, composer ergonomics, context menu matrix, and read-receipt contracts on their native UI SDKs.
 
 ---

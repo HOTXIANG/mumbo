@@ -68,6 +68,30 @@ public enum MumboComposerLayout {
             : .spring(response: 0.24, dampingFraction: 0.80)
     }
 
+    public static func isSupportedRasterImageURL(_ url: URL) -> Bool {
+        guard MumboPasteInspector.isImageFileURL(url) else { return false }
+        let ext = url.pathExtension
+        guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return false }
+        return !type.conforms(to: .svg)
+    }
+
+    public static func partitionFileSelection(_ urls: [URL]) -> (supported: [URL], unsupported: [URL]) {
+        var supported: [URL] = []
+        var unsupported: [URL] = []
+        for url in urls {
+            if isSupportedRasterImageURL(url) {
+                supported.append(url)
+            } else {
+                unsupported.append(url)
+            }
+        }
+        return (supported, unsupported)
+    }
+
+    public static var unsupportedFileNotice: String {
+        String(localized: "Only image files are supported right now (PNG, JPEG, WebP, GIF, HEIC).")
+    }
+
     /// Builds the localized read-receipt status label text.
     public static func readCaptionText(for caption: IMessageDeliveryCaption) -> String? {
         switch caption {
@@ -146,7 +170,7 @@ public struct MessagesView: View {
     @State private var hoveredMessageID: UUID?
     @State private var swipeRevealOffset: CGFloat = 0
     @State private var isDraggingPhotoStack: Bool = false
-    @State private var isPointerInsidePhotoStack: Bool = false
+    @State private var hoveredPhotoStackIDs: Set<String> = []
     @State private var photoStackFrames: [String: CGRect] = [:]
     @State private var knownMessageIDs: Set<UUID> = []
     @State private var hasSeededInitialMessages: Bool = false
@@ -450,7 +474,7 @@ public struct MessagesView: View {
                             .onChanged { value in
                                 let startedInStack = photoStackFrames.values.contains { $0.contains(value.startLocation) }
                                 guard IMessagePhotoStackGestureLock.shouldAllowTimelineSwipe(
-                                    isPointerInsideStack: isPointerInsidePhotoStack,
+                                    isPointerInsideStack: !hoveredPhotoStackIDs.isEmpty,
                                     isDraggingStack: isDraggingPhotoStack,
                                     dragStartInStackBounds: startedInStack
                                 ) else {
@@ -657,11 +681,11 @@ public struct MessagesView: View {
         }
         .fileImporter(
             isPresented: $showingFileImporter,
-            allowedContentTypes: [.image],
+            allowedContentTypes: [.item],
             allowsMultipleSelection: true
         ) { result in
             if case let .success(urls) = result {
-                enqueueFileURLs(urls)
+                handleSelectedFileURLs(urls)
             }
         }
         #if os(iOS)
@@ -1022,9 +1046,14 @@ public struct MessagesView: View {
                                 }
                             },
                             onInteractionLockChange: { locked in
-                                isPointerInsidePhotoStack = locked
-                                if locked && swipeRevealOffset != 0 {
-                                    swipeRevealOffset = 0
+                                let key = message.id.uuidString
+                                if locked {
+                                    hoveredPhotoStackIDs.insert(key)
+                                    if swipeRevealOffset != 0 {
+                                        swipeRevealOffset = 0
+                                    }
+                                } else {
+                                    hoveredPhotoStackIDs.remove(key)
                                 }
                             },
                             loadData: onLoadAttachmentData,
@@ -1719,6 +1748,17 @@ public struct MessagesView: View {
                 attachmentQueue.restoreItems(savedItems)
             }
             isSending = false
+        }
+    }
+
+    private func handleSelectedFileURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let partitioned = MumboComposerLayout.partitionFileSelection(urls)
+        if !partitioned.unsupported.isEmpty {
+            uploadNotice = MumboComposerLayout.unsupportedFileNotice
+        }
+        if !partitioned.supported.isEmpty {
+            enqueueFileURLs(partitioned.supported)
         }
     }
 

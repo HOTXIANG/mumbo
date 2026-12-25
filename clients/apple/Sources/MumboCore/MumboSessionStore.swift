@@ -268,7 +268,9 @@ public final class MumboSessionStore: ObservableObject {
     private var lastReportedChannelCursorByChannel: [String: (id: String, seq: UInt64?)] = [:]
     private var lastReportedDirectCursorByPeer: [String: (id: String, seq: UInt64?)] = [:]
     private var channelReadReportTasks: [String: Task<Void, Never>] = [:]
+    private var channelReadReportTaskIDs: [String: UUID] = [:]
     private var directReadReportTasks: [String: Task<Void, Never>] = [:]
+    private var directReadReportTaskIDs: [String: UUID] = [:]
     private var activeEventStreamToken: String?
     private var eventSequenceApplied: UInt64 = 0
     private let readCursorDebounceDuration: Duration
@@ -1467,7 +1469,9 @@ public final class MumboSessionStore: ObservableObject {
         let expectedToken = activeJoinToken
         let debounce = readCursorDebounceDuration
 
+        let taskID = UUID()
         channelReadReportTasks[trimmedChannel]?.cancel()
+        channelReadReportTaskIDs[trimmedChannel] = taskID
         channelReadReportTasks[trimmedChannel] = Task { [weak self] in
             if debounce > .zero {
                 try? await Task.sleep(for: debounce)
@@ -1475,6 +1479,7 @@ public final class MumboSessionStore: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             await self.flushChannelReadCursor(
                 channelID: trimmedChannel,
+                taskID: taskID,
                 messageID: trimmedMsg,
                 seq: seq,
                 expectedScope: expectedScope,
@@ -1487,6 +1492,7 @@ public final class MumboSessionStore: ObservableObject {
 
     private func flushChannelReadCursor(
         channelID: String,
+        taskID: UUID,
         messageID: String,
         seq: UInt64?,
         expectedScope: UInt64,
@@ -1494,7 +1500,12 @@ public final class MumboSessionStore: ObservableObject {
         expectedIdentity: String?,
         expectedToken: String?
     ) async {
-        defer { channelReadReportTasks.removeValue(forKey: channelID) }
+        defer {
+            if channelReadReportTaskIDs[channelID] == taskID {
+                channelReadReportTaskIDs.removeValue(forKey: channelID)
+                channelReadReportTasks.removeValue(forKey: channelID)
+            }
+        }
         guard sessionScopeGeneration == expectedScope,
               currentServerKey == expectedServerKey,
               activeBookmark?.identity == expectedIdentity,
@@ -1566,7 +1577,9 @@ public final class MumboSessionStore: ObservableObject {
         let expectedToken = activeJoinToken
         let debounce = readCursorDebounceDuration
 
+        let taskID = UUID()
         directReadReportTasks[peer]?.cancel()
+        directReadReportTaskIDs[peer] = taskID
         directReadReportTasks[peer] = Task { [weak self] in
             if debounce > .zero {
                 try? await Task.sleep(for: debounce)
@@ -1574,6 +1587,7 @@ public final class MumboSessionStore: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             await self.flushDirectReadCursor(
                 peerIdentity: peer,
+                taskID: taskID,
                 messageID: trimmedMsg,
                 seq: seq,
                 expectedScope: expectedScope,
@@ -1586,6 +1600,7 @@ public final class MumboSessionStore: ObservableObject {
 
     private func flushDirectReadCursor(
         peerIdentity: String,
+        taskID: UUID,
         messageID: String,
         seq: UInt64?,
         expectedScope: UInt64,
@@ -1593,7 +1608,12 @@ public final class MumboSessionStore: ObservableObject {
         expectedIdentity: String?,
         expectedToken: String?
     ) async {
-        defer { directReadReportTasks.removeValue(forKey: peerIdentity) }
+        defer {
+            if directReadReportTaskIDs[peerIdentity] == taskID {
+                directReadReportTaskIDs.removeValue(forKey: peerIdentity)
+                directReadReportTasks.removeValue(forKey: peerIdentity)
+            }
+        }
         guard sessionScopeGeneration == expectedScope,
               currentServerKey == expectedServerKey,
               activeBookmark?.identity == expectedIdentity,
@@ -1707,6 +1727,8 @@ public final class MumboSessionStore: ObservableObject {
             )
             if shouldUpdate {
                 directReadCursorsByPeer[peerIdentity] = selfCursor
+                unreadTracker.setDirectPeerCount(selfCursor.unreadCount, for: peerIdentity)
+                syncUnreadCounts()
             }
             if !selfCursor.lastReadMessageID.isEmpty {
                 let cur = lastReportedDirectCursorByPeer[peerIdentity]
@@ -1722,8 +1744,6 @@ public final class MumboSessionStore: ObservableObject {
                     )
                 }
             }
-            unreadTracker.setDirectPeerCount(selfCursor.unreadCount, for: peerIdentity)
-            syncUnreadCounts()
         }
         if let peerCursor, !peerCursor.lastReadMessageID.isEmpty {
             let existing = directPeerReceiptsByPeer[peerIdentity]
@@ -2138,19 +2158,29 @@ public final class MumboSessionStore: ObservableObject {
     ) async {
         guard let apiClient else { return }
         let startEventSeq = eventSequenceApplied
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let expectedToken = activeJoinToken
         do {
-            async let channelsTask = apiClient.listChannels(bearerToken: activeJoinToken)
+            async let channelsTask = apiClient.listChannels(bearerToken: expectedToken)
             async let presenceTask = apiClient.fetchPresence()
             let (fetchedChannels, fetchedPresence) = try await (channelsTask, presenceTask)
-            guard self.apiClient?.baseURL == apiClient.baseURL else { return }
+            guard self.apiClient?.baseURL == apiClient.baseURL,
+                  sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == expectedToken else {
+                return
+            }
             if let expectedSwitchGeneration, expectedSwitchGeneration != channelSwitchGeneration {
                 return
             }
             guard !Task.isCancelled else { return }
-            applyChannelUnreadCounts(from: fetchedChannels)
-            if expectedSwitchGeneration != nil, eventSequenceApplied != startEventSeq {
+            guard eventSequenceApplied == startEventSeq else {
                 return
             }
+            applyChannelUnreadCounts(from: fetchedChannels)
             channels = fetchedChannels
             updateServerParticipants(fetchedPresence)
             syncServerModerationFromPresence()
@@ -2228,8 +2258,10 @@ public final class MumboSessionStore: ObservableObject {
         lastReportedDirectCursorByPeer = [:]
         for task in channelReadReportTasks.values { task.cancel() }
         channelReadReportTasks = [:]
+        channelReadReportTaskIDs = [:]
         for task in directReadReportTasks.values { task.cancel() }
         directReadReportTasks = [:]
+        directReadReportTaskIDs = [:]
         activeEventStreamToken = nil
         unreadTracker.reset()
         ignoredParticipantIDs = []
@@ -2671,7 +2703,7 @@ public final class MumboSessionStore: ObservableObject {
             await stopLoopback(silent: true)
         }
         await voiceTransport.disconnect()
-        activeJoinToken = nil
+        setActiveJoinToken(nil)
         activeChannelID = nil
         syncFromTransport()
         await refreshChannelsAndPresence()
@@ -3295,16 +3327,32 @@ public final class MumboSessionStore: ObservableObject {
             return false
         }
         let cursor = loadMore ? chatHistoryCursorByChannel[channelID] : nil
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let expectedToken = activeJoinToken
         isLoadingChatHistoryByChannel.insert(channelID)
-        defer { isLoadingChatHistoryByChannel.remove(channelID) }
+        defer {
+            if sessionScopeGeneration == expectedScope,
+               currentServerKey == expectedServerKey,
+               activeBookmark?.identity == expectedIdentity {
+                isLoadingChatHistoryByChannel.remove(channelID)
+            }
+        }
 
         do {
             let response = try await apiClient.listChannelMessages(
                 channelID: channelID,
                 before: cursor,
                 limit: limit,
-                bearerToken: activeJoinToken
+                bearerToken: expectedToken
             )
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == expectedToken else {
+                return false
+            }
             let chronological = response.messages.reversed().map {
                 MumboChatMessage.fromServerMessage($0, defaultChannelID: channelID)
             }
@@ -3318,8 +3366,22 @@ public final class MumboSessionStore: ObservableObject {
             }
             chatHistoryHasMoreByChannel[channelID] = response.hasMore
             if let readCursor = response.readCursor {
+                let existingSelf = channelReadCursorsByChannel[channelID]?.first(where: { $0.identity == readCursor.identity })
+                let isAdvancingOrInitial = existingSelf == nil || MumboReadReceiptPolicy.shouldAdvance(
+                    currentMessageID: existingSelf?.lastReadMessageID,
+                    currentSeq: existingSelf?.lastReadSeq,
+                    candidateMessageID: readCursor.lastReadMessageID,
+                    candidateSeq: readCursor.lastReadSeq
+                )
+                let reportedSelf = lastReportedChannelCursorByChannel[channelID]
+                let notBehindLocalReported = reportedSelf == nil || !MumboReadReceiptPolicy.shouldAdvance(
+                    currentMessageID: readCursor.lastReadMessageID,
+                    currentSeq: readCursor.lastReadSeq,
+                    candidateMessageID: reportedSelf?.id ?? "",
+                    candidateSeq: reportedSelf?.seq
+                )
                 mergeChannelReadCursors([readCursor], for: channelID)
-                if focusedChannelID != channelID {
+                if focusedChannelID != channelID, isAdvancingOrInitial, notBehindLocalReported {
                     unreadTracker.setChannelCount(readCursor.unreadCount, for: channelID)
                     syncUnreadCounts()
                 }
@@ -3489,6 +3551,9 @@ public final class MumboSessionStore: ObservableObject {
         let peer = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !peer.isEmpty else { return false }
         let cursor = loadMore ? directHistoryCursorByPeer[peer] : nil
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
         do {
             let response = try await apiClient.listDirectMessages(
                 peerIdentity: peer,
@@ -3496,6 +3561,12 @@ public final class MumboSessionStore: ObservableObject {
                 limit: limit,
                 bearerToken: token
             )
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
             let chronological = response.messages.reversed().map {
                 MumboChatMessage.fromServerMessage($0, defaultChannelID: activeChannelID ?? "root", recipientName: peer)
             }
@@ -5897,11 +5968,13 @@ public final class MumboSessionStore: ObservableObject {
             }
         case "message_created":
             if let message = event.message, message.scope != .direct {
+                eventSequenceApplied &+= 1
                 let targetChannelID = event.channelID ?? message.channelID ?? activeChannelID ?? "root"
                 let converted = MumboChatMessage.fromServerMessage(message, defaultChannelID: targetChannelID)
                 upsertChannelMessage(converted, fromHistory: false)
             }
         case "read_cursor_updated":
+            eventSequenceApplied &+= 1
             applyReadCursorUpdatedEvent(event)
         case "live_stream_started", "live_stream_updated", "live_stream_ended":
             applyLiveStreamEvent(event)

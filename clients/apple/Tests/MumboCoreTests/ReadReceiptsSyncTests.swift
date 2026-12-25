@@ -61,12 +61,13 @@ private final class ReadReceiptsMockURLProtocol: URLProtocol, @unchecked Sendabl
     }
 
     override func startLoading() {
+        let req = request
         let rec = RecordedRequest(
-            method: request.httpMethod ?? "GET",
-            path: request.url?.path ?? "",
-            query: request.url?.query,
-            authorization: request.value(forHTTPHeaderField: "Authorization"),
-            body: Self.readBody(from: request)
+            method: req.httpMethod ?? "GET",
+            path: req.url?.path ?? "",
+            query: req.url?.query,
+            authorization: req.value(forHTTPHeaderField: "Authorization"),
+            body: Self.readBody(from: req)
         )
         Self.lock.lock()
         Self.recorded.append(rec)
@@ -77,13 +78,15 @@ private final class ReadReceiptsMockURLProtocol: URLProtocol, @unchecked Sendabl
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }
-        do {
-            let (response, data) = try activeHandler(request)
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: data)
-            client?.urlProtocolDidFinishLoading(self)
-        } catch {
-            client?.urlProtocol(self, didFailWithError: error)
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            do {
+                let (response, data) = try activeHandler(req)
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                client?.urlProtocol(self, didFailWithError: error)
+            }
         }
     }
 
@@ -95,6 +98,22 @@ private func makeMockAPIClient(baseURL: URL = URL(string: "https://mumbo.example
     config.protocolClasses = [ReadReceiptsMockURLProtocol.self]
     let session = URLSession(configuration: config)
     return MumboAPIClient(baseURL: baseURL, session: session)
+}
+
+private func waitUntil(
+    timeout: Duration = .seconds(5),
+    interval: Duration = .milliseconds(5),
+    _ condition: @MainActor () -> Bool
+) async -> Bool {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: timeout)
+    while clock.now < deadline {
+        if await condition() {
+            return true
+        }
+        try? await Task.sleep(for: interval)
+    }
+    return await condition()
 }
 
 @Suite("Read receipts schema, header-only SSE auth, and session sync", .serialized)
@@ -348,12 +367,11 @@ struct ReadReceiptsSyncTests {
 
         // Setting a join token restarts SSE with header-only bearer token.
         store.setActiveJoinToken("jwt-alpha")
-        try await Task.sleep(for: .milliseconds(40))
-        box.lock.lock()
-        let seenTokens = box.tokens
-        let latestContinuation = box.continuations.last
-        box.lock.unlock()
-        #expect(seenTokens.contains("jwt-alpha"))
+        let tokenSeen = await waitUntil {
+            box.lock.withLock { box.tokens.contains("jwt-alpha") }
+        }
+        #expect(tokenSeen)
+        let latestContinuation = box.lock.withLock { box.continuations.last }
 
         // Emit authorized DM receipt and unauthorized third-party DM receipt.
         latestContinuation?.yield(
@@ -388,14 +406,22 @@ struct ReadReceiptsSyncTests {
                 )
             )
         )
-        try await Task.sleep(for: .milliseconds(40))
+        let dmReceiptApplied = await waitUntil {
+            store.directPeerReceipt(for: "alice")?.lastReadSeq == 4
+        }
+        #expect(dmReceiptApplied)
         #expect(store.directPeerReceipt(for: "mallory") == nil)
         #expect(store.directPeerReceipt(for: "alice")?.lastReadSeq == 4)
 
         // Rapid debounced schedule collapses to a single monotonic PUT and ignores regressions.
         store.scheduleMarkChannelRead(channelID: "root", messageID: "m3", seq: 3)
         store.scheduleMarkChannelRead(channelID: "root", messageID: "m5", seq: 5)
-        try await Task.sleep(for: .milliseconds(80))
+        let firstPutDone = await waitUntil {
+            store.unreadCount(forChannel: "root") == 0
+                && ReadReceiptsMockURLProtocol.requests().contains { $0.method == "PUT" && $0.path == "/api/v1/channels/root/read-cursor" }
+        }
+        #expect(firstPutDone)
+        // Regression and duplicate schedules must not emit another PUT.
         store.scheduleMarkChannelRead(channelID: "root", messageID: "m4", seq: 4)
         store.scheduleMarkChannelRead(channelID: "root", messageID: "m5", seq: 5)
         try await Task.sleep(for: .milliseconds(80))
@@ -409,5 +435,257 @@ struct ReadReceiptsSyncTests {
         #expect(store.channelReadCursorsByChannel.isEmpty)
         #expect(store.directReadCursorsByPeer.isEmpty)
         #expect(store.directPeerReceiptsByPeer.isEmpty)
+    }
+
+    @Test("leaveChannel drops SSE bearer token immediately via setActiveJoinToken(nil)")
+    @MainActor
+    func leaveChannelDropsSSEBearerToken() async throws {
+        defer { ReadReceiptsMockURLProtocol.reset() }
+        ReadReceiptsMockURLProtocol.install { req in
+            let url = req.url!
+            let json: String
+            switch (req.httpMethod, url.path) {
+            case ("GET", "/api/v1/server"):
+                json = #"{"server_id":"srv-1","name":"Demo","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":1}"#
+            case ("GET", "/api/v1/channels"):
+                json = #"{"channels":[{"id":"root","parent_id":null,"name":"Lobby","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-26T00:00:00Z"}]}"#
+            case ("GET", "/api/v1/presence"):
+                json = #"{"participants":[]}"#
+            case ("POST", "/api/v1/channels/root/token"):
+                json = #"{"url":"ws://localhost:7880","token":"jwt-voice","channel_id":"root","room_name":"mumbo-root","identity":"me","display_name":"Me","expires_at":"2026-12-27T00:00:00Z"}"#
+            default:
+                json = #"{}"#
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(json.utf8))
+        }
+
+        final class TokenBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String?] = []
+            func append(_ value: String?) { lock.withLock { items.append(value) } }
+            func snapshot() -> [String?] { lock.withLock { items } }
+        }
+        let tokens = TokenBox()
+        let suite = "ReadReceiptsSyncTests.leave.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = MumboSessionStore(
+            userDefaults: defaults,
+            credentialStore: MumboInMemoryCredentialStore(),
+            presencePollInterval: .seconds(60),
+            authenticatedEventStreamFactory: { _, _, bearerToken in
+                tokens.append(bearerToken)
+                return AsyncThrowingStream { _ in }
+            },
+            apiClientFactory: { makeMockAPIClient(baseURL: $0) }
+        )
+        let bookmark = MumboServerBookmark(name: "Demo", baseURLString: "https://mumbo.example.test", identity: "me", displayName: "Me")
+        await store.connect(to: bookmark, autoJoinRoot: true)
+        let sawVoiceToken = await waitUntil { tokens.snapshot().contains("jwt-voice") }
+        #expect(sawVoiceToken)
+
+        await store.leaveChannel()
+        let droppedToken = await waitUntil { tokens.snapshot().last == Optional<String>.none }
+        #expect(droppedToken)
+    }
+
+    @Test("Stale late loadChannelHistory and loadDirectMessages are dropped across server switch")
+    @MainActor
+    func lateHistoryResponsesDroppedAcrossServerSwitch() async throws {
+        defer { ReadReceiptsMockURLProtocol.reset() }
+        final class DeferredQueue: @unchecked Sendable {
+            private let lock = NSLock()
+            private var gates: [DispatchSemaphore] = []
+            func enqueue() -> DispatchSemaphore {
+                let s = DispatchSemaphore(value: 0)
+                lock.withLock { gates.append(s) }
+                return s
+            }
+            func releaseAll() {
+                let all = lock.withLock { let copy = gates; gates.removeAll(); return copy }
+                all.forEach { $0.signal() }
+            }
+        }
+        let deferred = DeferredQueue()
+
+        // Use dedicated ephemeral URLSession per client so stalled s1 requests never block s2.
+        let s1Config = URLSessionConfiguration.ephemeral
+        s1Config.protocolClasses = [ReadReceiptsMockURLProtocol.self]
+        let s2Config = URLSessionConfiguration.ephemeral
+        s2Config.protocolClasses = [ReadReceiptsMockURLProtocol.self]
+        let s1Session = URLSession(configuration: s1Config)
+        let s2Session = URLSession(configuration: s2Config)
+
+        ReadReceiptsMockURLProtocol.install { req in
+            let url = req.url!
+            let json: String
+            switch (req.httpMethod, url.path) {
+            case ("GET", "/api/v1/server"):
+                let sid = url.host?.contains("two") == true ? "srv-2" : "srv-1"
+                json = #"{"server_id":"\#(sid)","name":"S","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":1}"#
+            case ("GET", "/api/v1/channels"):
+                json = #"{"channels":[{"id":"root","parent_id":null,"name":"Lobby","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-26T00:00:00Z"}]}"#
+            case ("GET", "/api/v1/presence"):
+                json = #"{"participants":[]}"#
+            case ("GET", "/api/v1/channels/root/messages"):
+                let gate = deferred.enqueue()
+                _ = gate.wait(timeout: .now() + 2)
+                json = #"{"messages":[{"id":"stale-1","seq":1,"client_msg_id":"11111111-1111-4111-8111-111111111111","scope":"channel","channel_id":"root","sender_identity":"mallory","body":"stale-from-s1","format":"plain","created_at":"2026-12-26T00:00:00Z"}],"has_more":false,"read_cursor":{"identity":"me","channel_id":"root","last_read_message_id":"stale-1","last_read_seq":1,"unread_count":7,"updated_at":"2026-12-26T00:00:00Z"}}"#
+            case ("GET", "/api/v1/direct-messages/alice"):
+                let gate = deferred.enqueue()
+                _ = gate.wait(timeout: .now() + 2)
+                json = #"{"messages":[{"id":"dm-stale","seq":1,"client_msg_id":"22222222-2222-4222-8222-222222222222","scope":"direct","sender_identity":"alice","recipient_identity":"me","body":"dm-from-s1","format":"plain","created_at":"2026-12-26T00:00:00Z"}],"has_more":false,"self_cursor":{"identity":"me","peer_identity":"alice","last_read_message_id":"dm-stale","last_read_seq":1,"unread_count":5},"peer_cursor":{"identity":"alice","last_read_message_id":"dm-stale","last_read_seq":1}}"#
+            default:
+                json = #"{}"#
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(json.utf8))
+        }
+
+        let suite = "ReadReceiptsSyncTests.switch.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = MumboSessionStore(
+            userDefaults: defaults,
+            credentialStore: MumboInMemoryCredentialStore(),
+            presencePollInterval: .seconds(60),
+            authenticatedEventStreamFactory: { _, _, _ in AsyncThrowingStream { _ in } },
+            apiClientFactory: { baseURL in
+                let session = baseURL.host?.contains("two") == true ? s2Session : s1Session
+                return MumboAPIClient(baseURL: baseURL, session: session)
+            }
+        )
+
+        let s1 = MumboServerBookmark(name: "S1", baseURLString: "https://one.example.test", identity: "me", displayName: "Me")
+        let s2 = MumboServerBookmark(name: "S2", baseURLString: "https://two.example.test", identity: "me", displayName: "Me")
+        await store.connect(to: s1, autoJoinRoot: false)
+        store.setActiveJoinToken("tok-s1")
+
+        let staleChannelTask = Task { await store.loadChannelHistory(channelID: "root") }
+        let staleDMTask = Task { await store.loadDirectMessages(peerIdentity: "alice") }
+        try await Task.sleep(for: .milliseconds(30))
+
+        await store.connect(to: s2, autoJoinRoot: false)
+        store.setActiveJoinToken("tok-s2")
+        // Verify defer from stale s1 task does not clear s2's loading flag for the same channelID.
+        deferred.releaseAll()
+
+        let chOK = await staleChannelTask.value
+        let dmOK = await staleDMTask.value
+        #expect(!chOK)
+        #expect(!dmOK)
+        #expect(store.chatMessages(for: "root").isEmpty)
+        #expect(store.unreadCount(forChannel: "root") == 0)
+        #expect(store.directPeerReceipt(for: "alice") == nil)
+        #expect(store.unreadCount(forDirectPeer: "alice") == 0)
+    }
+
+    @Test("Stale cursors never overwrite unread counts and read_cursor_updated blocks stale refresh")
+    @MainActor
+    func staleCursorsAndRefreshGuard() async throws {
+        defer { ReadReceiptsMockURLProtocol.reset() }
+        let releaseRefresh = DispatchSemaphore(value: 0)
+        final class RefreshGate: @unchecked Sendable {
+            private let lock = NSLock()
+            var channelCalls = 0
+            func next() -> Int { lock.withLock { channelCalls += 1; return channelCalls } }
+        }
+        let gate = RefreshGate()
+
+        ReadReceiptsMockURLProtocol.install { req in
+            let url = req.url!
+            let json: String
+            switch (req.httpMethod, url.path) {
+            case ("GET", "/api/v1/server"):
+                json = #"{"server_id":"srv-g","name":"G","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":1}"#
+            case ("GET", "/api/v1/channels"):
+                let n = gate.next()
+                if n == 2 {
+                    _ = releaseRefresh.wait(timeout: .now() + 2)
+                }
+                let unread = n == 1 ? 0 : 9
+                json = #"{"channels":[{"id":"root","parent_id":null,"name":"Lobby","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-26T00:00:00Z","unread_count":\#(unread),"last_read_message_id":"m5"}]}"#
+            case ("GET", "/api/v1/presence"):
+                json = #"{"participants":[]}"#
+            case ("GET", "/api/v1/channels/root/messages"):
+                // Return stale cursor m2 (seq 2) with unread_count 8 after newer cursor m5 (seq 5) is already stored.
+                json = #"{"messages":[],"has_more":false,"read_cursor":{"identity":"me","channel_id":"root","last_read_message_id":"m2","last_read_seq":2,"unread_count":8,"updated_at":"2026-12-26T00:00:00Z"}}"#
+            case ("GET", "/api/v1/direct-messages/alice"):
+                let before = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "before" })?.value
+                if before == nil {
+                    json = #"{"messages":[],"has_more":true,"next_cursor":"c1","self_cursor":{"identity":"me","peer_identity":"alice","last_read_message_id":"dm-5","last_read_seq":5,"unread_count":0}}"#
+                } else {
+                    json = #"{"messages":[],"has_more":false,"self_cursor":{"identity":"me","peer_identity":"alice","last_read_message_id":"dm-2","last_read_seq":2,"unread_count":6}}"#
+                }
+            default:
+                json = #"{}"#
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(json.utf8))
+        }
+
+        final class StreamBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var cont: AsyncThrowingStream<MumboServerEvent, Error>.Continuation?
+            func set(_ c: AsyncThrowingStream<MumboServerEvent, Error>.Continuation) { lock.withLock { cont = c } }
+            func get() -> AsyncThrowingStream<MumboServerEvent, Error>.Continuation? { lock.withLock { cont } }
+        }
+        let streamBox = StreamBox()
+        let suite = "ReadReceiptsSyncTests.stale.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = MumboSessionStore(
+            userDefaults: defaults,
+            credentialStore: MumboInMemoryCredentialStore(),
+            presencePollInterval: .seconds(60),
+            authenticatedEventStreamFactory: { _, _, _ in
+                AsyncThrowingStream { c in streamBox.set(c) }
+            },
+            apiClientFactory: { makeMockAPIClient(baseURL: $0) }
+        )
+
+        let bookmark = MumboServerBookmark(name: "G", baseURLString: "https://g.example.test", identity: "me", displayName: "Me")
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        store.setActiveJoinToken("tok-g")
+        try await Task.sleep(for: .milliseconds(30))
+
+        // Start a refresh that will return stale unread_count = 9.
+        let refreshTask = Task { await store.refreshChannelsAndPresence() }
+        try await Task.sleep(for: .milliseconds(30))
+
+        // Emit a fresher read_cursor_updated SSE event (seq 5) while refresh is in flight.
+        streamBox.get()?.yield(
+            MumboServerEvent(
+                id: 1,
+                timestamp: "2026-12-26T00:05:00Z",
+                type: "read_cursor_updated",
+                channelID: "root",
+                identity: "me",
+                readCursor: MumboReadCursorEventPayload(
+                    scope: "channel",
+                    identity: "me",
+                    channelID: "root",
+                    lastReadMessageID: "m5",
+                    lastReadSeq: 5,
+                    updatedAt: "2026-12-26T00:05:00Z"
+                )
+            )
+        )
+        try await Task.sleep(for: .milliseconds(30))
+        releaseRefresh.signal()
+        await refreshTask.value
+        #expect(store.unreadCount(forChannel: "root") == 0)
+
+        // Stale loadChannelHistory cursor (m2) must NOT overwrite unread count.
+        let histOK = await store.loadChannelHistory(channelID: "root")
+        #expect(histOK)
+        #expect(store.unreadCount(forChannel: "root") == 0)
+
+        // Stale DM cursor (dm-2, unread 6) must NOT overwrite newer dm-5 (unread 0).
+        _ = await store.loadDirectMessages(peerIdentity: "alice", loadMore: false)
+        #expect(store.unreadCount(forDirectPeer: "alice") == 0)
+        _ = await store.loadDirectMessages(peerIdentity: "alice", loadMore: true)
+        #expect(store.unreadCount(forDirectPeer: "alice") == 0)
     }
 }

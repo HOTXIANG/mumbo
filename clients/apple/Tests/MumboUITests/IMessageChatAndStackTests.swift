@@ -384,6 +384,19 @@ final class IMessageChatAndStackTests: XCTestCase {
         XCTAssertEqual(MumboChatStyle.composerEmbeddedSendButtonSize, 28)
         XCTAssertEqual(MumboChatStyle.composerPlusButtonSize, 34)
         XCTAssertLessThan(MumboChatStyle.composerEmbeddedSendButtonSize, MumboChatStyle.composerFieldCornerRadius * 2)
+
+        // "Send File" partitions raster images from unsupported non-image files cleanly.
+        let urls = [
+            URL(fileURLWithPath: "/tmp/photo.png"),
+            URL(fileURLWithPath: "/tmp/shot.jpg"),
+            URL(fileURLWithPath: "/tmp/vector.svg"),
+            URL(fileURLWithPath: "/tmp/notes.pdf"),
+            URL(fileURLWithPath: "/tmp/readme.txt")
+        ]
+        let partitioned = MumboComposerLayout.partitionFileSelection(urls)
+        XCTAssertEqual(partitioned.supported.map(\.lastPathComponent), ["photo.png", "shot.jpg"])
+        XCTAssertEqual(partitioned.unsupported.map(\.lastPathComponent), ["vector.svg", "notes.pdf", "readme.txt"])
+        XCTAssertFalse(MumboComposerLayout.unsupportedFileNotice.isEmpty)
     }
 
     // MARK: - Photo Stack Metrics & State Machine
