@@ -483,3 +483,334 @@ func TestAttachmentQuotaErrorMappingAndRecovery(t *testing.T) {
 		t.Fatalf("alice upload after cleanup: got %d, want 201 (%s)", rec.Code, rec.Body.String())
 	}
 }
+
+func assertAPIErrorCode(t *testing.T, rec *httptest.ResponseRecorder, wantStatus int, wantCode string) {
+	t.Helper()
+	if rec.Code != wantStatus {
+		t.Fatalf("status = %d, want %d (body=%s)", rec.Code, wantStatus, rec.Body.String())
+	}
+	var errResp struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode error response: %v (body=%s)", err, rec.Body.String())
+	}
+	if errResp.Error.Code != wantCode {
+		t.Fatalf("error.code = %q, want %q (body=%s)", errResp.Error.Code, wantCode, rec.Body.String())
+	}
+}
+
+func TestE2EEChannelRejectsPlaintextUploadAndBind(t *testing.T) {
+	env := newAttachmentTestEnv(t, 1<<20, 60)
+	plainRoot, err := env.channels.Create(channel.CreateRequest{
+		ParentID: channel.RootChannelID,
+		Name:     "MixedRoot",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2eeCh, err := env.channels.Create(channel.CreateRequest{
+		ParentID:    plainRoot.ID,
+		Name:        "Vault",
+		E2EEEnabled: true,
+		E2EEMode:    channel.E2EEModeSFrameSharedKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aliceAuth := mintBearerForTest(t, env.minter, "alice", e2eeCh.RoomName())
+
+	// 1. Plaintext PNG upload scoped to E2EE channel fails closed with 409 and stores nothing.
+	rec := uploadMultipartAttachment(t, env.handler, aliceAuth, "leak.png", makeSamplePNG(t, 32, 32), map[string]string{
+		"channel_id": e2eeCh.ID,
+	})
+	assertAPIErrorCode(t, rec, http.StatusConflict, "e2ee_attachment_plaintext_forbidden")
+
+	// Verify nothing was persisted in the attachment store.
+	if removed, err := env.attachments.CleanupOrphans(context.Background(), env.now.Add(24*time.Hour)); err != nil || removed != 0 {
+		t.Fatalf("expected 0 stored attachments after rejected E2EE plaintext upload, removed=%d err=%v", removed, err)
+	}
+
+	// 2. Unbound plaintext PNG uploaded first, then attempted bind into E2EE channel -> 409.
+	rec = uploadMultipartAttachment(t, env.handler, aliceAuth, "unbound.png", makeSamplePNG(t, 32, 32), nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("unbound plaintext upload: got %d, want 201 (%s)", rec.Code, rec.Body.String())
+	}
+	var plainAtt attachmentResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &plainAtt); err != nil {
+		t.Fatal(err)
+	}
+
+	bindBody := `{"client_msg_id":"22222222-2222-4222-8222-000000000001","body":"nope","attachment_ids":["` + plainAtt.ID + `"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+e2eeCh.ID+"/messages", strings.NewReader(bindBody))
+	req.Header.Set("Authorization", aliceAuth)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	assertAPIErrorCode(t, rec, http.StatusConflict, "e2ee_attachment_plaintext_forbidden")
+
+	// 3. Tree broadcast spanning a plain root and an E2EE child with plaintext attachment -> 409.
+	treeBody := `{"client_msg_id":"22222222-2222-4222-8222-000000000002","body":"broadcast","attachment_ids":["` + plainAtt.ID + `"]}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+plainRoot.ID+"/messages/tree", strings.NewReader(treeBody))
+	req.Header.Set("Authorization", aliceAuth)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	assertAPIErrorCode(t, rec, http.StatusConflict, "e2ee_attachment_plaintext_forbidden")
+}
+
+func TestEncryptedBlobUploadDownloadBindAndGuards(t *testing.T) {
+	env := newAttachmentTestEnv(t, 64<<10, 60)
+	plainCh, err := env.channels.Create(channel.CreateRequest{
+		ParentID: channel.RootChannelID,
+		Name:     "Plain",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2eeCh, err := env.channels.Create(channel.CreateRequest{
+		ParentID:    channel.RootChannelID,
+		Name:        "E2EE",
+		E2EEEnabled: true,
+		E2EEMode:    channel.E2EEModeSFrameRatchet,
+		Password:    "e2ee-pass",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Deny bob Enter permission on E2EE channel.
+	if _, err := env.aclStore.Put(context.Background(), acl.PutInput{
+		ChannelID:        e2eeCh.ID,
+		InheritParentACL: true,
+		Rules: []acl.Rule{
+			{
+				TargetType: acl.TargetIdentity,
+				Target:     "bob",
+				Deny:       []acl.Permission{acl.PermEnter},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	aliceE2EEAuth := mintBearerForTest(t, env.minter, "alice", e2eeCh.RoomName())
+	alicePlainAuth := mintBearerForTest(t, env.minter, "alice", plainCh.RoomName())
+	bobAuth := mintBearerForTest(t, env.minter, "bob", e2eeCh.RoomName())
+	charliePlainAuth := mintBearerForTest(t, env.minter, "charlie", plainCh.RoomName())
+	charlieE2EEAuth := mintBearerForTest(t, env.minter, "charlie", e2eeCh.RoomName())
+
+	ciphertext := bytes.Repeat([]byte{0x4d, 0x9c, 0x17, 0xfe, 0x82, 0x3b, 0x55, 0x01}, 32)
+	dummyKey := "super-secret-client-decryption-key-never-log"
+
+	// 1. Invalid encrypted flag -> 400 invalid_request.
+	rec := uploadMultipartAttachment(t, env.handler, aliceE2EEAuth, "blob.enc", ciphertext, map[string]string{
+		"channel_id": e2eeCh.ID,
+		"encrypted":  "not-a-bool",
+	})
+	assertAPIErrorCode(t, rec, http.StatusBadRequest, "invalid_request")
+
+	// 2. Unbound encrypted upload -> 400 invalid_request.
+	rec = uploadMultipartAttachment(t, env.handler, aliceE2EEAuth, "blob.enc", ciphertext, map[string]string{
+		"encrypted": "true",
+	})
+	assertAPIErrorCode(t, rec, http.StatusBadRequest, "invalid_request")
+
+	// 3. Encrypted upload targeting a non-E2EE channel -> 409 e2ee_not_enabled.
+	rec = uploadMultipartAttachment(t, env.handler, alicePlainAuth, "blob.enc", ciphertext, map[string]string{
+		"channel_id": plainCh.ID,
+		"encrypted":  "true",
+	})
+	assertAPIErrorCode(t, rec, http.StatusConflict, "e2ee_not_enabled")
+
+	// 4. Encrypted upload containing plaintext PNG / SVG magic bytes -> 400 invalid_encrypted_blob.
+	rec = uploadMultipartAttachment(t, env.handler, aliceE2EEAuth, "fake.enc", makeSamplePNG(t, 16, 16), map[string]string{
+		"channel_id": e2eeCh.ID,
+		"encrypted":  "true",
+	})
+	assertAPIErrorCode(t, rec, http.StatusBadRequest, "invalid_encrypted_blob")
+
+	rec = uploadMultipartAttachment(t, env.handler, aliceE2EEAuth, "fake.enc", []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`), map[string]string{
+		"channel_id": e2eeCh.ID,
+		"encrypted":  "true",
+	})
+	assertAPIErrorCode(t, rec, http.StatusBadRequest, "invalid_encrypted_blob")
+
+	// 5. Oversized encrypted upload -> 413 attachment_too_large.
+	oversized := bytes.Repeat([]byte{0x7a, 0x33}, 40000) // ~80 KiB > 64 KiB cap
+	rec = uploadMultipartAttachment(t, env.handler, aliceE2EEAuth, "big.enc", oversized, map[string]string{
+		"channel_id": e2eeCh.ID,
+		"encrypted":  "true",
+	})
+	assertAPIErrorCode(t, rec, http.StatusRequestEntityTooLarge, "attachment_too_large")
+
+	// 6. Valid encrypted multipart upload to E2EE channel (passing decoy key field to verify zero leakage).
+	rec = uploadMultipartAttachment(t, env.handler, aliceE2EEAuth, "secret.enc", ciphertext, map[string]string{
+		"channel_id":     e2eeCh.ID,
+		"encrypted":      "true",
+		"decryption_key": dummyKey,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("valid encrypted upload: got %d, want 201 (%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), dummyKey) {
+		t.Fatal("response body must never echo client key material")
+	}
+	var rawJSON map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &rawJSON); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasThumbURL := rawJSON["thumb_url"]; !hasThumbURL {
+		t.Fatalf("expected thumb_url key to be retained as empty string for compatibility: %s", rec.Body.String())
+	}
+	var encAtt attachmentResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &encAtt); err != nil {
+		t.Fatal(err)
+	}
+	if !encAtt.Encrypted || encAtt.MIMEType != attachments.EncryptedMIMEType || encAtt.Width != 0 || encAtt.Height != 0 || encAtt.ThumbURL != "" {
+		t.Fatalf("unexpected encrypted upload response: %+v", encAtt)
+	}
+
+	// Bind encrypted blob to a message in the E2EE channel (empty body allowed).
+	bindBody := `{"client_msg_id":"33333333-3333-4333-8333-000000000001","body":"","attachment_ids":["` + encAtt.ID + `"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+e2eeCh.ID+"/messages", strings.NewReader(bindBody))
+	req.Header.Set("Authorization", aliceE2EEAuth)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("bind encrypted attachment to E2EE channel: got %d, want 201 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 7. ACL-denied user (bob) -> 403.
+	req = httptest.NewRequest(http.MethodGet, encAtt.URL, nil)
+	req.Header.Set("Authorization", bobAuth)
+	rec = httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	assertAPIErrorCode(t, rec, http.StatusForbidden, "forbidden")
+
+	// 8. Password-room non-member (charlie with token for Plain) -> 403.
+	req = httptest.NewRequest(http.MethodGet, encAtt.URL, nil)
+	req.Header.Set("Authorization", charliePlainAuth)
+	rec = httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	assertAPIErrorCode(t, rec, http.StatusForbidden, "forbidden")
+
+	// 9. Authorized member (charlie in E2EE room) gets exact ciphertext with strict headers.
+	req = httptest.NewRequest(http.MethodGet, encAtt.URL, nil)
+	req.Header.Set("Authorization", charlieE2EEAuth)
+	rec = httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authorized encrypted download: got %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), ciphertext) {
+		t.Fatal("downloaded ciphertext does not match uploaded bytes")
+	}
+	if got := rec.Header().Get("Content-Type"); got != attachments.EncryptedMIMEType {
+		t.Fatalf("Content-Type = %q, want %q", got, attachments.EncryptedMIMEType)
+	}
+	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="`+encAtt.ID+`.enc"` {
+		t.Fatalf("Content-Disposition = %q, want attachment filename %s.enc", got, encAtt.ID)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := rec.Header().Get("Content-Security-Policy"); got != "default-src 'none'" {
+		t.Fatalf("Content-Security-Policy = %q, want default-src 'none'", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("Cache-Control = %q, want private, no-store", got)
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("expected non-empty ETag on encrypted download")
+	}
+
+	// Conditional GET -> 304.
+	condReq := httptest.NewRequest(http.MethodGet, encAtt.URL, nil)
+	condReq.Header.Set("Authorization", charlieE2EEAuth)
+	condReq.Header.Set("If-None-Match", etag)
+	condRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(condRec, condReq)
+	if condRec.Code != http.StatusNotModified {
+		t.Fatalf("If-None-Match encrypted download: got %d, want 304", condRec.Code)
+	}
+
+	// Thumbnail variant -> 404 variant_unavailable.
+	thumbReq := httptest.NewRequest(http.MethodGet, encAtt.URL+"?variant=thumb", nil)
+	thumbReq.Header.Set("Authorization", charlieE2EEAuth)
+	thumbRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(thumbRec, thumbReq)
+	assertAPIErrorCode(t, thumbRec, http.StatusNotFound, "variant_unavailable")
+
+	// 10. Raw application/octet-stream upload with query params.
+	rawReq := httptest.NewRequest(http.MethodPost, "/api/v1/attachments?channel_id="+e2eeCh.ID+"&encrypted=true", bytes.NewReader(ciphertext))
+	rawReq.Header.Set("Authorization", aliceE2EEAuth)
+	rawReq.Header.Set("Content-Type", attachments.EncryptedMIMEType)
+	rawRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(rawRec, rawReq)
+	if rawRec.Code != http.StatusCreated {
+		t.Fatalf("raw encrypted upload: got %d, want 201 (%s)", rawRec.Code, rawRec.Body.String())
+	}
+
+	// 11. Binding an encrypted attachment to a non-E2EE channel fails closed with 409.
+	unboundEncID := attachments.NewID()
+	if _, err := env.attachments.Put(context.Background(), attachments.Metadata{
+		ID:               unboundEncID,
+		MIMEType:         attachments.EncryptedMIMEType,
+		SizeBytes:        int64(len(ciphertext)),
+		ETag:             `"enc-etag"`,
+		UploaderIdentity: "alice",
+		Encrypted:        true,
+	}, ciphertext, nil); err != nil {
+		t.Fatalf("seed unbound encrypted attachment: %v", err)
+	}
+	mismatchBody := `{"client_msg_id":"33333333-3333-4333-8333-000000000002","body":"mismatch","attachment_ids":["` + unboundEncID + `"]}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+plainCh.ID+"/messages", strings.NewReader(mismatchBody))
+	req.Header.Set("Authorization", alicePlainAuth)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	assertAPIErrorCode(t, rec, http.StatusConflict, "encrypted_attachment_channel_mismatch")
+
+	// 12. Encrypted DM upload + bind + authorized participant download (200) + third-party (403).
+	rec = uploadMultipartAttachment(t, env.handler, alicePlainAuth, "dm.enc", ciphertext, map[string]string{
+		"recipient_identity": "bob",
+		"encrypted":          "true",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("encrypted DM upload: got %d, want 201 (%s)", rec.Code, rec.Body.String())
+	}
+	var dmEnc attachmentResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &dmEnc); err != nil {
+		t.Fatal(err)
+	}
+	dmBind := `{"client_msg_id":"33333333-3333-4333-8333-000000000003","body":"","attachment_ids":["` + dmEnc.ID + `"]}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/direct-messages/bob", strings.NewReader(dmBind))
+	req.Header.Set("Authorization", alicePlainAuth)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("bind encrypted DM attachment: got %d, want 201 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Bob (recipient) -> 200 with exact ciphertext.
+	req = httptest.NewRequest(http.MethodGet, dmEnc.URL, nil)
+	req.Header.Set("Authorization", bobAuth)
+	rec = httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), ciphertext) {
+		t.Fatalf("bob encrypted DM download: status=%d match=%v", rec.Code, bytes.Equal(rec.Body.Bytes(), ciphertext))
+	}
+
+	// Charlie (third party) -> 403.
+	req = httptest.NewRequest(http.MethodGet, dmEnc.URL, nil)
+	req.Header.Set("Authorization", charliePlainAuth)
+	rec = httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	assertAPIErrorCode(t, rec, http.StatusForbidden, "forbidden")
+}

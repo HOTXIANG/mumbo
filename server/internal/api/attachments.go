@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -43,8 +44,14 @@ type attachmentResponse struct {
 	SizeBytes int64      `json:"size_bytes"`
 	URL       string     `json:"url"`
 	ThumbURL  string     `json:"thumb_url"`
+	Encrypted bool       `json:"encrypted,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+type attachmentEncryptionPolicy struct {
+	forbidPlaintext bool
+	forbidEncrypted bool
 }
 
 func (s *Server) authenticateJoinTokenWithRoom(w http.ResponseWriter, r *http.Request) (string, string, bool) {
@@ -95,7 +102,7 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 	}
 
 	maxBytes := s.attachmentMaxBytes()
-	rawBytes, channelID, recipientIdentity, err := readUploadedAttachment(w, r, maxBytes)
+	rawBytes, channelID, recipientIdentity, encrypted, err := readUploadedAttachment(w, r, maxBytes)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		switch {
@@ -129,6 +136,14 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		if !s.checkChannelAttachmentAccess(w, r.Context(), ch, authIdentity, tokenRoom, true) {
 			return
 		}
+		if ch.E2EEEnabled && !encrypted {
+			writeError(w, http.StatusConflict, "e2ee_attachment_plaintext_forbidden", "plaintext attachments are forbidden on E2EE-enabled channels")
+			return
+		}
+		if !ch.E2EEEnabled && encrypted {
+			writeError(w, http.StatusConflict, "e2ee_not_enabled", "encrypted attachments are only supported on E2EE-enabled channels or direct messages")
+			return
+		}
 		scope = attachments.ScopeChannel
 	} else if recipientIdentity != "" {
 		if !isValidIdentityString(recipientIdentity) {
@@ -136,25 +151,45 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		scope = attachments.ScopeDirect
+	} else if encrypted {
+		writeError(w, http.StatusBadRequest, "invalid_request", "encrypted attachments require channel_id (E2EE channel) or recipient_identity")
+		return
 	}
 
-	processed, err := attachments.ProcessImage(rawBytes, attachments.ProcessOptions{
-		MaxBytes:          maxBytes,
-		ThumbMaxDimension: s.attachmentThumbMaxDim(),
-	})
-	if err != nil {
-		switch {
-		case errors.Is(err, attachments.ErrTooLarge):
-			writeError(w, http.StatusRequestEntityTooLarge, "attachment_too_large", err.Error())
-		case errors.Is(err, attachments.ErrUnsupportedMediaType):
-			writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", err.Error())
-		case errors.Is(err, attachments.ErrInvalidImage), errors.Is(err, attachments.ErrImageTooLargeDimensions):
-			writeError(w, http.StatusBadRequest, "invalid_image", err.Error())
-		default:
-			s.logger.Error("process uploaded attachment failed", "error", err)
-			writeError(w, http.StatusInternalServerError, "internal_error", "failed to process image attachment")
+	var processed attachments.ProcessedImage
+	if encrypted {
+		processed, err = attachments.ProcessEncryptedBlob(rawBytes, maxBytes)
+		if err != nil {
+			switch {
+			case errors.Is(err, attachments.ErrTooLarge):
+				writeError(w, http.StatusRequestEntityTooLarge, "attachment_too_large", err.Error())
+			case errors.Is(err, attachments.ErrInvalidEncryptedBlob):
+				writeError(w, http.StatusBadRequest, "invalid_encrypted_blob", err.Error())
+			default:
+				s.logger.Error("process encrypted attachment failed", "error", err)
+				writeError(w, http.StatusInternalServerError, "internal_error", "failed to process encrypted attachment")
+			}
+			return
 		}
-		return
+	} else {
+		processed, err = attachments.ProcessImage(rawBytes, attachments.ProcessOptions{
+			MaxBytes:          maxBytes,
+			ThumbMaxDimension: s.attachmentThumbMaxDim(),
+		})
+		if err != nil {
+			switch {
+			case errors.Is(err, attachments.ErrTooLarge):
+				writeError(w, http.StatusRequestEntityTooLarge, "attachment_too_large", err.Error())
+			case errors.Is(err, attachments.ErrUnsupportedMediaType):
+				writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", err.Error())
+			case errors.Is(err, attachments.ErrInvalidImage), errors.Is(err, attachments.ErrImageTooLargeDimensions):
+				writeError(w, http.StatusBadRequest, "invalid_image", err.Error())
+			default:
+				s.logger.Error("process uploaded attachment failed", "error", err)
+				writeError(w, http.StatusInternalServerError, "internal_error", "failed to process image attachment")
+			}
+			return
+		}
 	}
 
 	id := attachments.NewID()
@@ -174,6 +209,7 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		Scope:             scope,
 		ChannelID:         channelID,
 		RecipientIdentity: recipientIdentity,
+		Encrypted:         encrypted,
 	}
 
 	stored, err := s.attachments.Put(r.Context(), meta, processed.Original, processed.Thumb)
@@ -191,20 +227,29 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if s.eventLog != nil && scope != attachments.ScopeDirect {
-		s.eventLog.Record("attachment_uploaded", stored.ID, map[string]any{
+		fields := map[string]any{
 			"attachment_id": stored.ID,
 			"mime_type":     stored.MIMEType,
 			"width":         stored.Width,
 			"height":        stored.Height,
 			"size_bytes":    stored.SizeBytes,
 			"source":        "http",
-		})
+		}
+		if stored.Encrypted {
+			fields["encrypted"] = true
+		}
+		s.eventLog.Record("attachment_uploaded", stored.ID, fields)
 	}
 
 	var expiresAt *time.Time
 	if !stored.ExpiresAt.IsZero() {
 		exp := stored.ExpiresAt
 		expiresAt = &exp
+	}
+
+	thumbURL := "/api/v1/attachments/" + stored.ID + "?variant=thumb"
+	if stored.Encrypted {
+		thumbURL = ""
 	}
 
 	writeJSON(w, http.StatusCreated, attachmentResponse{
@@ -214,7 +259,8 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		Height:    stored.Height,
 		SizeBytes: stored.SizeBytes,
 		URL:       "/api/v1/attachments/" + stored.ID,
-		ThumbURL:  "/api/v1/attachments/" + stored.ID + "?variant=thumb",
+		ThumbURL:  thumbURL,
+		Encrypted: stored.Encrypted,
 		CreatedAt: stored.CreatedAt,
 		ExpiresAt: expiresAt,
 	})
@@ -259,17 +305,29 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if meta.Encrypted && variant == attachments.VariantThumb {
+		writeError(w, http.StatusNotFound, "variant_unavailable", "thumbnail variant is unavailable for encrypted attachments")
+		return
+	}
+
 	mimeType := meta.MIMEType
 	etag := meta.ETag
-	if variant == attachments.VariantThumb {
+	if meta.Encrypted {
+		mimeType = attachments.EncryptedMIMEType
+	} else if variant == attachments.VariantThumb {
 		mimeType = meta.ThumbMIMEType
 		etag = meta.ThumbETag
 	}
 
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", meta.ID+"."+attachments.ExtensionForMIME(mimeType)))
-	w.Header().Set("Cache-Control", "private, max-age=300, must-revalidate")
+	if meta.Encrypted {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", meta.ID+"."+attachments.ExtensionForMIME(mimeType)))
+		w.Header().Set("Cache-Control", "private, no-store")
+	} else {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", meta.ID+"."+attachments.ExtensionForMIME(mimeType)))
+		w.Header().Set("Cache-Control", "private, max-age=300, must-revalidate")
+	}
 	if etag != "" {
 		w.Header().Set("ETag", etag)
 		if etagMatches(r.Header.Get("If-None-Match"), etag) {
@@ -280,6 +338,10 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 
 	_, rc, err := s.attachments.Open(r.Context(), id, variant)
 	if err != nil {
+		if errors.Is(err, attachments.ErrVariantUnavailable) {
+			writeError(w, http.StatusNotFound, "variant_unavailable", "thumbnail variant is unavailable for encrypted attachments")
+			return
+		}
 		if errors.Is(err, attachments.ErrNotFound) || errors.Is(err, attachments.ErrExpired) {
 			writeError(w, http.StatusNotFound, "attachment_not_found", "attachment not found")
 			return
@@ -364,7 +426,7 @@ func (s *Server) isIdentityPresentInRoom(roomName, identity string) bool {
 	return false
 }
 
-func (s *Server) validateMessageAttachments(w http.ResponseWriter, ctx context.Context, ids []string, uploader string, scope attachments.Scope, channelID, recipientID string) bool {
+func (s *Server) validateMessageAttachments(w http.ResponseWriter, ctx context.Context, ids []string, uploader string, scope attachments.Scope, channelID, recipientID string, encPolicy attachmentEncryptionPolicy) bool {
 	if len(ids) == 0 {
 		return true
 	}
@@ -379,67 +441,113 @@ func (s *Server) validateMessageAttachments(w http.ResponseWriter, ctx context.C
 		ChannelID:         channelID,
 		RecipientIdentity: recipientID,
 	})
-	if err == nil {
+	if err != nil {
+		switch {
+		case errors.Is(err, attachments.ErrInvalidID):
+			writeError(w, http.StatusBadRequest, "invalid_attachment_id", err.Error())
+		case errors.Is(err, attachments.ErrNotFound), errors.Is(err, attachments.ErrExpired):
+			writeError(w, http.StatusNotFound, "attachment_not_found", err.Error())
+		case errors.Is(err, attachments.ErrForbidden):
+			writeError(w, http.StatusForbidden, "forbidden", err.Error())
+		case errors.Is(err, attachments.ErrAlreadyBound):
+			writeError(w, http.StatusConflict, "attachment_scope_conflict", err.Error())
+		default:
+			s.logger.Error("validate message attachments failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to validate attachments")
+		}
+		return false
+	}
+	if !encPolicy.forbidPlaintext && !encPolicy.forbidEncrypted {
 		return true
 	}
-	switch {
-	case errors.Is(err, attachments.ErrInvalidID):
-		writeError(w, http.StatusBadRequest, "invalid_attachment_id", err.Error())
-	case errors.Is(err, attachments.ErrNotFound), errors.Is(err, attachments.ErrExpired):
-		writeError(w, http.StatusNotFound, "attachment_not_found", err.Error())
-	case errors.Is(err, attachments.ErrForbidden):
-		writeError(w, http.StatusForbidden, "forbidden", err.Error())
-	case errors.Is(err, attachments.ErrAlreadyBound):
-		writeError(w, http.StatusConflict, "attachment_scope_conflict", err.Error())
-	default:
-		s.logger.Error("validate message attachments failed", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to validate attachments")
+	for _, id := range ids {
+		meta, err := s.attachments.GetMetadata(ctx, id)
+		if err != nil {
+			switch {
+			case errors.Is(err, attachments.ErrInvalidID):
+				writeError(w, http.StatusBadRequest, "invalid_attachment_id", err.Error())
+			case errors.Is(err, attachments.ErrNotFound), errors.Is(err, attachments.ErrExpired):
+				writeError(w, http.StatusNotFound, "attachment_not_found", err.Error())
+			default:
+				s.logger.Error("load attachment metadata for message bind failed", "attachment_id", id, "error", err)
+				writeError(w, http.StatusInternalServerError, "internal_error", "failed to validate attachments")
+			}
+			return false
+		}
+		if encPolicy.forbidPlaintext && !meta.Encrypted {
+			writeError(w, http.StatusConflict, "e2ee_attachment_plaintext_forbidden", "plaintext attachments cannot be bound to E2EE-enabled channels")
+			return false
+		}
+		if encPolicy.forbidEncrypted && meta.Encrypted {
+			writeError(w, http.StatusConflict, "encrypted_attachment_channel_mismatch", "encrypted attachments cannot be bound to non-E2EE channels")
+			return false
+		}
 	}
-	return false
+	return true
 }
 
-func readUploadedAttachment(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, string, string, error) {
+func parseEncryptedFlag(raw string) (bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false, nil
+	}
+	val, err := strconv.ParseBool(trimmed)
+	if err != nil {
+		return false, errors.New("invalid 'encrypted' parameter; must be a boolean")
+	}
+	return val, nil
+}
+
+func readUploadedAttachment(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, string, string, bool, error) {
 	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
 	mediaType, _, _ := mime.ParseMediaType(ct)
 
 	if strings.EqualFold(mediaType, "multipart/form-data") {
 		r.Body = http.MaxBytesReader(w, r.Body, maxBytes+multipartOverheadBytes)
 		if err := r.ParseMultipartForm(min(maxBytes, 4<<20)); err != nil {
-			return nil, "", "", err
+			return nil, "", "", false, err
 		}
 		if r.MultipartForm != nil {
 			defer func() { _ = r.MultipartForm.RemoveAll() }()
 		}
 		file, _, err := r.FormFile("file")
 		if err != nil {
-			return nil, "", "", errors.New("multipart form field 'file' is required")
+			return nil, "", "", false, errors.New("multipart form field 'file' is required")
 		}
 		defer func() { _ = file.Close() }()
 
 		data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
 		if err != nil {
-			return nil, "", "", err
+			return nil, "", "", false, err
 		}
 		if int64(len(data)) > maxBytes {
-			return nil, "", "", attachments.ErrTooLarge
+			return nil, "", "", false, attachments.ErrTooLarge
 		}
 		channelID := strings.TrimSpace(r.FormValue("channel_id"))
 		recipientID := strings.TrimSpace(r.FormValue("recipient_identity"))
-		return data, channelID, recipientID, nil
+		encrypted, err := parseEncryptedFlag(r.FormValue("encrypted"))
+		if err != nil {
+			return nil, "", "", false, err
+		}
+		return data, channelID, recipientID, encrypted, nil
 	}
 
-	// Allow direct binary image uploads with query parameters for optional scope.
+	// Allow direct binary uploads with query parameters for optional scope and encryption mode.
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+1)
 	data, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", false, err
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, "", "", attachments.ErrTooLarge
+		return nil, "", "", false, attachments.ErrTooLarge
 	}
 	channelID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
 	recipientID := strings.TrimSpace(r.URL.Query().Get("recipient_identity"))
-	return data, channelID, recipientID, nil
+	encrypted, err := parseEncryptedFlag(r.URL.Query().Get("encrypted"))
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	return data, channelID, recipientID, encrypted, nil
 }
 
 func isValidIdentityString(raw string) bool {

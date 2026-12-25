@@ -796,7 +796,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: "`client_msg_id` was already used for a different sender, scope, or target"
+          description: "`client_msg_id` was already used for a different sender, scope, or target, or attachment encryption mode mismatches channel E2EE policy (`e2ee_attachment_plaintext_forbidden` / `encrypted_attachment_channel_mismatch` / `attachment_scope_conflict`)"
           content:
             application/json:
               schema:
@@ -874,7 +874,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: "`client_msg_id` conflict"
+          description: "`client_msg_id` conflict, or attachment encryption mode mismatches any channel in the target subtree (`e2ee_attachment_plaintext_forbidden` / `encrypted_attachment_channel_mismatch` / `attachment_scope_conflict`)"
           content:
             application/json:
               schema:
@@ -1105,22 +1105,53 @@ paths:
     post:
       tags: [attachments]
       operationId: uploadAttachment
-      summary: Upload a sanitized image attachment and generate a thumbnail
+      summary: Upload a sanitized image attachment or zero-knowledge encrypted blob
       description: |
-        Accepts a PNG, JPEG, WebP, or GIF image (via `multipart/form-data` field `file`
-        or raw image request body), validates MIME type strictly via magic-byte sniffing
-        (rejecting SVG, HTML, executables, and polyglots with HTTP 415), enforces the
-        configured maximum byte cap (HTTP 413 `attachment_too_large`), per-uploader
-        storage quota (HTTP 413 `attachment_quota_exceeded`), total storage quota
-        (HTTP 507 `storage_full`), and upload rate limits (HTTP 429), normalizes JPEG
-        EXIF Orientation tags (`1`–`8`), strips EXIF/metadata via re-encoding or
-        container chunk stripping, and generates a bounded aspect-preserving thumbnail.
+        Accepts either:
+        - **Plaintext image mode** (`encrypted=false`, default): PNG, JPEG, WebP, or GIF image
+          (via `multipart/form-data` field `file` or raw image request body). Strictly validates
+          MIME type via magic-byte sniffing (HTTP 415 for SVG, HTML, executables, and polyglots),
+          normalizes JPEG EXIF Orientation tags (`1`–`8`), strips EXIF/metadata, and generates a
+          bounded aspect-preserving thumbnail. **Fail-closed:** rejected with HTTP 409
+          `e2ee_attachment_plaintext_forbidden` when `channel_id` targets an `e2ee_enabled=true`
+          channel.
+        - **Zero-knowledge encrypted blob mode** (`encrypted=true`): opaque client-encrypted
+          ciphertext (`application/octet-stream`) for `e2ee_enabled=true` channels or direct
+          messages (`recipient_identity`). The server never decodes, inspects, transcodes,
+          thumbnails, or logs ciphertext contents or encryption keys; leading bytes matching
+          plaintext image/markup signatures are rejected with HTTP 400 `invalid_encrypted_blob`.
+          Unbound encrypted uploads return HTTP 400 `invalid_request`, and encrypted uploads
+          targeting a non-E2EE channel return HTTP 409 `e2ee_not_enabled`.
+
         Note: WebP thumbnail pixel downscaling is deferred pending a separate dependency
         decision; `variant=thumb` currently serves the EXIF/XMP-stripped WebP directly.
+        Enforces configured maximum byte cap (HTTP 413 `attachment_too_large`), per-uploader
+        storage quota (HTTP 413 `attachment_quota_exceeded`), total storage quota
+        (HTTP 507 `storage_full`), and upload rate limits (HTTP 429).
         Requires a valid `Authorization: Bearer <join JWT>` token. Unreferenced uploads
         expire after the configured orphan TTL.
       security:
         - bearerJoinToken: []
+      parameters:
+        - name: channel_id
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Optional channel ID to pre-scope the attachment (used for raw binary uploads).
+        - name: recipient_identity
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Optional DM peer identity to pre-scope the attachment (used for raw binary uploads).
+        - name: encrypted
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+          description: Set to `true` to upload an opaque client-encrypted blob (`application/octet-stream`) without server inspection or thumbnail generation.
       requestBody:
         required: true
         content:
@@ -1132,13 +1163,21 @@ paths:
                 file:
                   type: string
                   format: binary
-                  description: Image file payload (PNG, JPEG, WebP, or GIF).
+                  description: Image file payload (PNG, JPEG, WebP, or GIF) or opaque encrypted blob when `encrypted=true`.
                 channel_id:
                   type: string
                   description: Optional channel ID to pre-scope the attachment.
                 recipient_identity:
                   type: string
                   description: Optional DM peer identity to pre-scope the attachment.
+                encrypted:
+                  type: boolean
+                  default: false
+                  description: Set to `true` for zero-knowledge encrypted blob mode (requires E2EE `channel_id` or `recipient_identity`).
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
           image/png:
             schema:
               type: string
@@ -1157,13 +1196,13 @@ paths:
               format: binary
       responses:
         "201":
-          description: Image attachment stored and thumbnail generated
+          description: Image attachment (with thumbnail) or encrypted blob stored
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AttachmentResponse"
         "400":
-          description: Invalid request, corrupt image, or image dimensions exceed bounds
+          description: Invalid request, corrupt image, image dimensions exceed bounds, or invalid encrypted blob (`invalid_encrypted_blob`)
           content:
             application/json:
               schema:
@@ -1182,6 +1221,12 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Pre-scoped channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Plaintext upload rejected on an E2EE channel (`e2ee_attachment_plaintext_forbidden`) or encrypted upload rejected on a non-E2EE channel (`e2ee_not_enabled`)
           content:
             application/json:
               schema:
@@ -1217,15 +1262,20 @@ paths:
       operationId: downloadAttachment
       summary: Download an authenticated image attachment or its thumbnail
       description: |
-        Streams the sanitized original image (`variant=original`, default) or
-        server-generated thumbnail (`variant=thumb`). For WebP attachments (`image/webp`),
-        `variant=thumb` currently serves the EXIF/XMP-stripped WebP without pixel downscaling
-        (zero-dependency pass-through pending a separate dependency decision to adopt
-        `golang.org/x/image/webp`). Enforces bearer JWT authentication,
-        ban/allowlist policy, and channel ACL / password-room membership or DM
-        participant ownership. Always sets `X-Content-Type-Options: nosniff`,
-        `Content-Security-Policy: default-src 'none'`, `Content-Disposition`, and `ETag`
-        (supporting `If-None-Match` -> HTTP 304).
+        Streams the sanitized original image (`variant=original`, default), opaque
+        client-encrypted ciphertext (`application/octet-stream`), or server-generated
+        thumbnail (`variant=thumb`). For encrypted attachments (`encrypted=true`),
+        `variant=thumb` returns HTTP 404 (`variant_unavailable`), and `variant=original`
+        is served with `Content-Disposition: attachment; filename="<id>.enc"`,
+        `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`,
+        `Cache-Control: private, no-store`, and `ETag` (supporting `If-None-Match` -> HTTP 304).
+        For WebP attachments (`image/webp`), `variant=thumb` currently serves the
+        EXIF/XMP-stripped WebP without pixel downscaling (zero-dependency pass-through
+        pending a separate dependency decision to adopt `golang.org/x/image/webp`).
+        Enforces bearer JWT authentication, ban/allowlist policy, and channel ACL /
+        password-room membership or DM participant ownership. Always sets
+        `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`,
+        `Content-Disposition`, and `ETag` (supporting `If-None-Match` -> HTTP 304).
       security:
         - bearerJoinToken: []
       parameters:
@@ -1266,6 +1316,10 @@ paths:
               schema:
                 type: string
           content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
             image/png:
               schema:
                 type: string
@@ -1303,7 +1357,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
-          description: Attachment not found or expired
+          description: Attachment not found or expired (`attachment_not_found`), or requested variant unavailable for encrypted attachment (`variant_unavailable`)
           content:
             application/json:
               schema:
@@ -7978,13 +8032,15 @@ components:
           pattern: "^att_[0-9a-f]{32}$"
         mime_type:
           type: string
-          enum: [image/png, image/jpeg, image/webp, image/gif]
+          enum: [image/png, image/jpeg, image/webp, image/gif, application/octet-stream]
         width:
           type: integer
-          minimum: 1
+          minimum: 0
+          description: Image width in pixels (`0` for encrypted blobs).
         height:
           type: integer
-          minimum: 1
+          minimum: 0
+          description: Image height in pixels (`0` for encrypted blobs).
         size_bytes:
           type: integer
           format: int64
@@ -7993,6 +8049,11 @@ components:
           type: string
         thumb_url:
           type: string
+          description: Thumbnail download URL, or empty string `""` when `encrypted` is `true` (key retained for compatibility).
+        encrypted:
+          type: boolean
+          default: false
+          description: True when stored as an opaque zero-knowledge client-encrypted blob.
         created_at:
           type: string
           format: date-time
