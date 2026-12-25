@@ -233,6 +233,7 @@ public struct MumboWorkspaceView: View {
     @State private var participantPendingBioReset: MumboParticipant?
     @State private var showingLogoutConfirmation = false
     @State private var directMessageTarget: MessagesView.DirectMessageTarget?
+    @FocusState private var isSearchFocused: Bool
     private let onWindowReopened: (() -> Void)?
     private let videoViewProvider: any LiveVideoViewProviding
 
@@ -759,6 +760,9 @@ public struct MumboWorkspaceView: View {
                             reason: reason,
                             adminBearerToken: adminToken
                         )
+                    },
+                    onBlankAreaTap: {
+                        dismissSidebarFocus()
                     }
                 )
                 .onChange(of: store.sessionScopeGeneration) { _, _ in
@@ -766,6 +770,9 @@ public struct MumboWorkspaceView: View {
                 }
                 Divider()
                 sidebarFooter
+            }
+            .background {
+                blankAreaDismissTarget
             }
             .navigationTitle(store.serverInfo?.name ?? "Mumbo")
             .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 400)
@@ -1026,6 +1033,7 @@ public struct MumboWorkspaceView: View {
                 .foregroundStyle(.secondary)
             TextField("Filter channels or users", text: $store.channelFilterText)
                 .textFieldStyle(.plain)
+                .focused($isSearchFocused)
             if !store.channelFilterText.isEmpty {
                 Button {
                     store.channelFilterText = ""
@@ -1038,7 +1046,14 @@ public struct MumboWorkspaceView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color.systemGray5, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.systemGray5)
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .onTapGesture {
+                    isSearchFocused = true
+                }
+        }
         .padding(8)
     }
 
@@ -1068,6 +1083,41 @@ public struct MumboWorkspaceView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
+        .background {
+            blankAreaDismissTarget
+        }
+    }
+
+    @ViewBuilder
+    private var blankAreaDismissTarget: some View {
+        #if os(macOS)
+        Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture {
+                dismissSidebarFocus()
+            }
+        #else
+        Color.clear
+        #endif
+    }
+
+    private func dismissSidebarFocus() {
+        SidebarFocusCoordinator.dismissFocus(
+            isBlankArea: true,
+            isInteractiveControl: false,
+            isSearchField: false,
+            clearSearchFocus: {
+                isSearchFocused = false
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func sidebarLatencyBadge(ms: Int) -> some View {
+        SidebarLatencyBadgeView(
+            latencyMs: ms,
+            tier: store.activeServerLatencyTier
+        )
     }
 
     private var sidebarFooter: some View {
@@ -1114,16 +1164,7 @@ public struct MumboWorkspaceView: View {
                     Spacer(minLength: 4)
 
                     if let ms = store.serverLatencyMs {
-                        HStack(spacing: 3) {
-                            Circle()
-                                .fill(ChannelTreeView.latencyTierColor(store.activeServerLatencyTier))
-                                .frame(width: 6, height: 6)
-                            Text("\(ms) ms")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
+                        sidebarLatencyBadge(ms: ms)
                     }
                 }
             } else {
@@ -1133,20 +1174,16 @@ public struct MumboWorkspaceView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     if let ms = store.serverLatencyMs {
-                        HStack(spacing: 3) {
-                            Circle()
-                                .fill(ChannelTreeView.latencyTierColor(store.activeServerLatencyTier))
-                                .frame(width: 6, height: 6)
-                            Text("\(ms) ms")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
+                        sidebarLatencyBadge(ms: ms)
                     }
                 }
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
+        .background {
+            blankAreaDismissTarget
+        }
         .background(.ultraThinMaterial)
     }
 
@@ -1579,4 +1616,46 @@ private struct MumboMenuBarActionModifier: ViewModifier {
 
 public extension Notification.Name {
     static let mumboOpenGoLive = Notification.Name("com.mumbo.openGoLive")
+}
+
+/// Shared formatting and accessibility metadata for the single canonical sidebar RTT badge.
+enum SidebarLatencyPresentation {
+    static let accessibilityIdentifier = "sidebar-server-rtt"
+    static let helpText = "Server round-trip latency"
+
+    static func displayText(latencyMs: Int?) -> String? {
+        guard let latencyMs else { return nil }
+        return "\(latencyMs) ms"
+    }
+
+    static func accessibilityLabel(latencyMs: Int?) -> String? {
+        guard let latencyMs else { return nil }
+        return "Server latency \(latencyMs) ms"
+    }
+}
+
+/// Reusable latency indicator rendered in `MumboWorkspaceView.sidebarFooter` for both
+/// active-voice and idle states.
+struct SidebarLatencyBadgeView: View {
+    let latencyMs: Int?
+    let tier: MumboLatencyTier
+
+    var body: some View {
+        if let ms = latencyMs, let text = SidebarLatencyPresentation.displayText(latencyMs: ms) {
+            HStack(spacing: 3) {
+                Circle()
+                    .fill(ChannelTreeView.latencyTierColor(tier))
+                    .frame(width: 6, height: 6)
+                Text(text)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(SidebarLatencyPresentation.accessibilityLabel(latencyMs: ms) ?? text)
+            .accessibilityIdentifier(SidebarLatencyPresentation.accessibilityIdentifier)
+            .help(SidebarLatencyPresentation.helpText)
+        }
+    }
 }
