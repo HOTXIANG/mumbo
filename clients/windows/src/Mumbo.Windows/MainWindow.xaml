@@ -19,12 +19,12 @@
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <!-- Row 0: Apple/NeoMumble-style Top Toolbar -->
-            <Border Grid.Row="0"
-                    Padding="12,8"
-                    Background="{ThemeResource NeoHeaderBackgroundBrush}"
-                    BorderThickness="0,0,0,1"
-                    BorderBrush="{ThemeResource NeoSubtleBorderBrush}">
+            <!-- Row 0: Apple/NeoMumble-style Top Toolbar + Hairline Switch Progress Bar + Phase Capsule -->
+            <StackPanel Grid.Row="0" Spacing="0">
+                <Border Padding="12,8"
+                        Background="{ThemeResource NeoHeaderBackgroundBrush}"
+                        BorderThickness="0,0,0,1"
+                        BorderBrush="{ThemeResource NeoSubtleBorderBrush}">
                 <Grid ColumnSpacing="10">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
@@ -226,6 +226,107 @@
                     </StackPanel>
                 </Grid>
             </Border>
+
+                <!-- Hairline Channel Switch Progress Bar (2.5px, Apple benchmark) -->
+                <ProgressBar x:Name="SwitchProgressBar"
+                             Height="2.5"
+                             MinHeight="2.5"
+                             Minimum="0"
+                             Maximum="100"
+                             Value="0"
+                             CornerRadius="0"
+                             IsIndeterminate="False"
+                             Foreground="{ThemeResource NeoSemanticBlueBrush}"
+                             Background="#29FFFFFF"
+                             Visibility="Collapsed"
+                             AutomationProperties.Name="Channel switch progress" />
+
+                <!-- Translucent Channel Switch Phase Status Capsule (Apple benchmark) -->
+                <Grid x:Name="SwitchStatusCapsuleHost"
+                      Visibility="Collapsed"
+                      Padding="12,6,12,6"
+                      Background="{ThemeResource NeoHeaderBackgroundBrush}"
+                      BorderThickness="0,0,0,1"
+                      BorderBrush="{ThemeResource NeoSubtleBorderBrush}">
+                    <Border x:Name="SwitchStatusCapsule"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            CornerRadius="12"
+                            Padding="10,5"
+                            Background="{ThemeResource NeoGlassCardBrush}"
+                            BorderBrush="{ThemeResource NeoGlassBorderBrush}"
+                            BorderThickness="1">
+                        <StackPanel Orientation="Horizontal"
+                                    Spacing="6"
+                                    VerticalAlignment="Center">
+                            <ProgressRing x:Name="SwitchCapsuleRing"
+                                          Width="13"
+                                          Height="13"
+                                          IsActive="False"
+                                          Foreground="{ThemeResource NeoSemanticBlueBrush}"
+                                          VerticalAlignment="Center"
+                                          Visibility="Collapsed" />
+                            <Border x:Name="SwitchCapsuleStaticRing"
+                                    Width="13"
+                                    Height="13"
+                                    CornerRadius="6.5"
+                                    BorderThickness="1.75"
+                                    BorderBrush="{ThemeResource NeoSemanticBlueBrush}"
+                                    VerticalAlignment="Center"
+                                    Visibility="Collapsed" />
+                            <FontIcon x:Name="SwitchCapsuleErrorIcon"
+                                      Glyph="&#xE7BA;"
+                                      FontSize="12"
+                                      Foreground="{ThemeResource NeoSemanticOrangeBrush}"
+                                      VerticalAlignment="Center"
+                                      Visibility="Collapsed" />
+                            <TextBlock x:Name="SwitchCapsuleChannelText"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource NeoPrimaryTextBrush}"
+                                       MaxWidth="180"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" />
+                            <TextBlock x:Name="SwitchCapsulePhaseText"
+                                       FontSize="12"
+                                       Foreground="{ThemeResource NeoSecondaryTextBrush}"
+                                       MaxWidth="360"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" />
+                            <TextBlock x:Name="SwitchCapsulePercentText"
+                                       FontSize="11"
+                                       FontFamily="{StaticResource NeoMonoFontFamily}"
+                                       Foreground="{ThemeResource NeoSecondaryTextBrush}"
+                                       VerticalAlignment="Center" />
+                            <Button x:Name="SwitchRetryButton"
+                                    Padding="8,2"
+                                    MinHeight="22"
+                                    CornerRadius="8"
+                                    FontSize="11"
+                                    FontWeight="Medium"
+                                    Content="Retry"
+                                    Visibility="Collapsed"
+                                    AutomationProperties.Name="Retry switching channel"
+                                    Click="SwitchRetryButton_Click" />
+                            <Button x:Name="SwitchDismissButton"
+                                    Width="22"
+                                    Height="22"
+                                    MinWidth="22"
+                                    MinHeight="22"
+                                    Padding="0"
+                                    CornerRadius="11"
+                                    Background="Transparent"
+                                    BorderThickness="0"
+                                    Visibility="Collapsed"
+                                    AutomationProperties.Name="Dismiss channel switch error"
+                                    ToolTipService.ToolTip="Dismiss"
+                                    Click="SwitchDismissButton_Click">
+                                <FontIcon Glyph="&#xE711;" FontSize="10" Foreground="{ThemeResource NeoSecondaryTextBrush}" />
+                            </Button>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </StackPanel>
 
             <!-- Row 1: Global Audio Loopback Active Banner (Apple benchmark) -->
             <Border x:Name="LoopbackActiveBanner"

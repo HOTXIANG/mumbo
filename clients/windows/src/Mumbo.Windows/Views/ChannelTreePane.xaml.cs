@@ -44,6 +44,8 @@ public sealed partial class ChannelTreePane : UserControl
     private static readonly SolidColorBrush BrushActiveChannelBorder = BrushFromArgb(0x80, 0x30, 0xD1, 0x58);
     private static readonly SolidColorBrush BrushSelectedChannelBg = BrushFromArgb(0x2E, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushSelectedChannelBorder = BrushFromArgb(0x73, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush BrushSwitchingChannelBg = BrushFromArgb(0x24, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush BrushSwitchingChannelBorder = BrushFromArgb(0x80, 0x0A, 0x84, 0xFF);
 
     private static readonly SolidColorBrush BrushLocalUserBg = BrushFromArgb(0x2E, 0x5E, 0x5C, 0xE6);
     private static readonly SolidColorBrush BrushLocalUserBorder = BrushFromArgb(0x66, 0x5E, 0x5C, 0xE6);
@@ -69,6 +71,7 @@ public sealed partial class ChannelTreePane : UserControl
     private bool _isUpdatingSearchBox;
     private int _openFlyoutCount;
     private bool _pendingRebuild;
+    private bool _animationsEnabled = true;
 
     public ChannelTreePane()
     {
@@ -99,6 +102,12 @@ public sealed partial class ChannelTreePane : UserControl
 
     /// <summary>Currently selected channel ID highlighted in subtle accent tint.</summary>
     public string? SelectedChannelId { get; private set; }
+
+    /// <summary>Target channel ID currently switching, or <see langword="null"/> when idle.</summary>
+    public string? SwitchingChannelId { get; private set; }
+
+    /// <summary>Current channel switch phase used to render inline switching indicators.</summary>
+    public ChannelSwitchPhase? SwitchPhase { get; private set; }
 
     /// <summary>Gets or sets the live case-insensitive search/filter query.</summary>
     public string SearchQuery
@@ -139,7 +148,10 @@ public sealed partial class ChannelTreePane : UserControl
         IReadOnlyList<ChannelNode> channelTree,
         IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>>? participantsByChannel = null,
         string? activeChannelId = null,
-        string? selectedChannelId = null)
+        string? selectedChannelId = null,
+        string? switchingChannelId = null,
+        ChannelSwitchPhase? switchPhase = null,
+        bool animationsEnabled = true)
     {
         ArgumentNullException.ThrowIfNull(channelTree);
 
@@ -148,6 +160,9 @@ public sealed partial class ChannelTreePane : UserControl
             ?? new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
         ActiveChannelId = activeChannelId;
         SelectedChannelId = selectedChannelId;
+        SwitchingChannelId = switchingChannelId;
+        SwitchPhase = switchPhase;
+        _animationsEnabled = animationsEnabled;
 
         if (_openFlyoutCount > 0)
         {
@@ -230,6 +245,9 @@ public sealed partial class ChannelTreePane : UserControl
         var sb = new StringBuilder(256);
         sb.Append(ActiveChannelId ?? string.Empty).Append('|')
             .Append(SelectedChannelId ?? string.Empty).Append('|')
+            .Append(SwitchingChannelId ?? string.Empty).Append('|')
+            .Append(SwitchPhase?.ToWireName() ?? string.Empty).Append('|')
+            .Append(_animationsEnabled ? '1' : '0').Append('|')
             .Append(_searchQuery.Trim()).Append('|');
 
         foreach (ChannelNode root in _channelTree)
@@ -421,6 +439,10 @@ public sealed partial class ChannelTreePane : UserControl
         Channel channel = node.Channel;
         bool isActive = string.Equals(channel.Id, ActiveChannelId, StringComparison.Ordinal);
         bool isSelected = string.Equals(channel.Id, SelectedChannelId, StringComparison.Ordinal);
+        bool isSwitching = !string.IsNullOrEmpty(SwitchingChannelId)
+            && string.Equals(channel.Id, SwitchingChannelId, StringComparison.Ordinal)
+            && SwitchPhase is { } sp
+            && sp.IsInFlight();
         double leftIndent = Math.Min(depth, MaxVisualIndentDepth) * DesktopIndentUnit;
 
         var card = new Border
@@ -431,10 +453,14 @@ public sealed partial class ChannelTreePane : UserControl
             CornerRadius = new CornerRadius(RowCornerRadius),
             Background = isActive
                 ? BrushActiveChannelBg
-                : (isSelected ? BrushSelectedChannelBg : BrushIdleRowBg),
+                : (isSwitching
+                    ? BrushSwitchingChannelBg
+                    : (isSelected ? BrushSelectedChannelBg : BrushIdleRowBg)),
             BorderBrush = isActive
                 ? BrushActiveChannelBorder
-                : (isSelected ? BrushSelectedChannelBorder : BrushIdleRowBorder),
+                : (isSwitching
+                    ? BrushSwitchingChannelBorder
+                    : (isSelected ? BrushSelectedChannelBorder : BrushIdleRowBorder)),
             BorderThickness = new Thickness(1),
         };
 
@@ -496,7 +522,7 @@ public sealed partial class ChannelTreePane : UserControl
             TextAlignment = TextAlignment.Center,
             FontSize = 12,
             FontWeight = FontWeights.SemiBold,
-            Foreground = isActive ? BrushGreen : BrushMuted,
+            Foreground = isActive ? BrushGreen : (isSwitching ? BrushBlue : BrushMuted),
             VerticalAlignment = VerticalAlignment.Center,
         };
         Grid.SetColumn(hashText, 1);
@@ -507,21 +533,52 @@ public sealed partial class ChannelTreePane : UserControl
         {
             Text = channel.Name,
             FontSize = 13,
-            FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Medium,
-            Foreground = isActive ? BrushGreen : BrushPrimaryText,
+            FontWeight = (isActive || isSwitching) ? FontWeights.SemiBold : FontWeights.Medium,
+            Foreground = isActive ? BrushGreen : (isSwitching ? BrushBlue : BrushPrimaryText),
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };
         Grid.SetColumn(nameText, 2);
         grid.Children.Add(nameText);
 
-        // Column 3: E2EE lock, media policy badges, and user count / max users capsule
+        // Column 3: Switching indicator, E2EE lock, media policy badges, and user count / max users capsule
         var badges = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 4,
             VerticalAlignment = VerticalAlignment.Center,
         };
+
+        if (isSwitching)
+        {
+            if (_animationsEnabled)
+            {
+                var ring = new ProgressRing
+                {
+                    Width = 13,
+                    Height = 13,
+                    IsActive = true,
+                    Foreground = BrushBlue,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                AutomationProperties.SetName(ring, "Switching channel");
+                badges.Children.Add(ring);
+            }
+            else
+            {
+                var staticIndicator = new Border
+                {
+                    Width = 13,
+                    Height = 13,
+                    CornerRadius = new CornerRadius(6.5),
+                    BorderThickness = new Thickness(1.75),
+                    BorderBrush = BrushBlue,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                AutomationProperties.SetName(staticIndicator, "Switching channel");
+                badges.Children.Add(staticIndicator);
+            }
+        }
 
         if (channel.E2eeEnabled)
         {
