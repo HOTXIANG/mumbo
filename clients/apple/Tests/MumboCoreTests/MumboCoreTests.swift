@@ -608,7 +608,9 @@ final class MumboCoreTests: XCTestCase {
         XCTAssertEqual(store.activeChannelID, "lounge")
         XCTAssertEqual(transport.lastJoinToken?.roomName, "mumbo-lounge")
         XCTAssertEqual(transport.connectCallCount, 2)
-        XCTAssertEqual(transport.disconnectCallCount, 1)
+        XCTAssertEqual(transport.disconnectCallCount, 0)
+        XCTAssertEqual(transport.switchChannelCallCount, 2)
+        XCTAssertEqual(transport.lastPreserveAudioSession, true)
 
         // Mute / Deafen / PTT controls
         await store.toggleMute()

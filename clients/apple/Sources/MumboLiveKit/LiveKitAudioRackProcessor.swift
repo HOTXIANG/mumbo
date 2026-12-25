@@ -835,6 +835,16 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         reconcileSidetonePlayback(shouldRun: shouldPlaySidetone)
     }
 
+    /// Resets transient per-room meters and sidechain bus values during a warm same-server
+    /// channel switch without detaching `AudioManager` processing delegates or stopping sidetone.
+    public func resetTransientMeters() {
+        inputProcessor.resetMeter()
+        masterBusProcessor.resetMeter()
+        sidechainBus.reset()
+        drainAutoBypassEvents()
+        reclaimRetiredSnapshots()
+    }
+
     /// Cleanly detaches LiveKit audio processing delegates on disconnect / room teardown.
     public func detachProcessors() {
         lock.lock()
