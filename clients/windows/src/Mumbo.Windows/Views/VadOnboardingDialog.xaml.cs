@@ -167,6 +167,25 @@ public sealed partial class VadOnboardingDialog : ContentDialog
         UpdateAudioLevel(snapshot.Level, speaking);
     }
 
+    /// <summary>Shows or hides a non-blocking microphone permission/device warning banner (safe from any thread).</summary>
+    public void SetMicPermissionWarning(string? message)
+    {
+        if (_dispatcherQueue is { HasThreadAccess: false } dispatcher)
+        {
+            dispatcher.TryEnqueue(() => ApplyMicPermissionWarning(message));
+            return;
+        }
+
+        ApplyMicPermissionWarning(message);
+    }
+
+    private void ApplyMicPermissionWarning(string? message)
+    {
+        bool hasWarning = !string.IsNullOrWhiteSpace(message);
+        MicPermissionWarningBanner.Visibility = hasWarning ? Visibility.Visible : Visibility.Collapsed;
+        MicPermissionWarningText.Text = hasWarning ? message : string.Empty;
+    }
+
     private void ApplyAudioLevel(float level, bool? isSpeakingOverride)
     {
         if (!_isInitialized || _isClosed)

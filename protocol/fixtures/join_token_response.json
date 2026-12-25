@@ -8,7 +8,7 @@
   "audio_profile": "voice",
   "audio_preset": {
     "profile": "voice",
-    "max_bitrate_bps": 32000,
+    "max_bitrate_bps": 128000,
     "stereo": false,
     "dtx": true,
     "red": true,

@@ -108,7 +108,7 @@ func (p AudioProfile) Preset() AudioProfilePreset {
 	default:
 		return AudioProfilePreset{
 			Profile:               AudioProfileVoice,
-			MaxBitrateBps:         32000,
+			MaxBitrateBps:         128000,
 			Stereo:                false,
 			DTX:                   true,
 			RED:                   true,

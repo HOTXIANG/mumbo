@@ -1855,6 +1855,11 @@ public struct MumboToast: Identifiable, Equatable, Sendable {
 }
 
 public struct MumboAudioDevice: Identifiable, Equatable, Hashable, Sendable {
+    /// Stable Picker tag sentinel representing the OS system default audio route.
+    /// When selected, the transport keeps `selected*DeviceID == nil` and follows
+    /// operating-system default route changes automatically.
+    public static let systemDefaultID = "__mumbo_system_default__"
+
     public let id: String
     public let name: String
     public let isDefault: Bool
@@ -1865,6 +1870,58 @@ public struct MumboAudioDevice: Identifiable, Equatable, Hashable, Sendable {
         self.name = name
         self.isDefault = isDefault
         self.channelCount = max(1, min(MumboInputChannelMapping.maxAllowedChannelIndex, channelCount))
+    }
+
+    /// Returns `true` when `id` represents the System Default sentinel (`nil`, empty, or `systemDefaultID`).
+    public static func isSystemDefaultSelection(_ id: String?) -> Bool {
+        guard let id else { return true }
+        return id.isEmpty || id == systemDefaultID
+    }
+
+    /// Returns the concrete Picker tag for the given persisted/transport selection.
+    /// Always matches either a present device's `id` or `systemDefaultID`, guaranteeing
+    /// that SwiftUI `Picker` controls never render blank when devices are missing or unplugged.
+    public static func pickerSelection(selectedID: String?, in devices: [MumboAudioDevice]) -> String {
+        guard let selectedID,
+              !isSystemDefaultSelection(selectedID),
+              devices.contains(where: { $0.id == selectedID }) else {
+            return systemDefaultID
+        }
+        return selectedID
+    }
+
+    /// Normalizes a stored/transport device ID against the currently available device list,
+    /// returning `nil` (follow System Default) when the ID is unset, the sentinel, or unplugged.
+    public static func resolveSelectedDeviceID(_ selectedID: String?, in devices: [MumboAudioDevice]) -> String? {
+        guard let selectedID,
+              !isSystemDefaultSelection(selectedID),
+              devices.contains(where: { $0.id == selectedID }) else {
+            return nil
+        }
+        return selectedID
+    }
+
+    /// Resolves the effective hardware device currently in use for the given selection.
+    public static func resolveEffectiveDevice(selectedID: String?, in devices: [MumboAudioDevice]) -> MumboAudioDevice? {
+        if let resolvedID = resolveSelectedDeviceID(selectedID, in: devices),
+           let match = devices.first(where: { $0.id == resolvedID }) {
+            return match
+        }
+        return devices.first(where: \.isDefault) ?? devices.first
+    }
+
+    /// Display label for the top "System Default" Picker option, including the current
+    /// OS default device name when a concrete hardware name is available.
+    public static func systemDefaultDisplayLabel(devices: [MumboAudioDevice]) -> String {
+        guard let defaultDevice = devices.first(where: \.isDefault) else {
+            return "System Default"
+        }
+        let trimmed = defaultDevice.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowered = trimmed.lowercased()
+        if trimmed.isEmpty || lowered == "default" || lowered == "system default" {
+            return "System Default"
+        }
+        return "System Default (\(trimmed))"
     }
 }
 

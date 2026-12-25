@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
+using Mumbo.Core.Services;
 
 namespace Mumbo.Windows.Views;
 
@@ -127,6 +128,7 @@ public sealed partial class PreferencesView : UserControl
     private bool _hasPopulatedOutputDevices;
     private bool _isUpdatingControls = true;
     private bool _isRefreshingDevices;
+    private bool _syncingLoopbackGain;
     private CancellationTokenSource? _refreshCts;
     private string _logFolderPath;
 
@@ -208,6 +210,15 @@ public sealed partial class PreferencesView : UserControl
 
     /// <summary>Raised when any General tab setting changes.</summary>
     public event EventHandler<GeneralPreferencesSnapshot>? GeneralPreferencesChanged;
+
+    /// <summary>Raised when the user selects a loopback test mode (Off / Local / Server).</summary>
+    public event EventHandler<LoopbackMode>? LoopbackModeChanged;
+
+    /// <summary>Raised when the user clicks Stop inside the loopback status bar.</summary>
+    public event EventHandler? LoopbackStopRequested;
+
+    /// <summary>Raised when the loopback monitor gain slider changes (0.0 to 1.0).</summary>
+    public event EventHandler<double>? LoopbackGainChanged;
 
     /// <summary>Gets the currently selected tab.</summary>
     public PreferencesTab SelectedTab => _selectedTab;
@@ -557,6 +568,98 @@ public sealed partial class PreferencesView : UserControl
         DeafenNoticeBanner.Visibility = isDeafened ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    /// <summary>Shows or hides a non-blocking microphone permission/device warning banner on the Input tab.</summary>
+    public void SetMicPermissionWarning(string? message)
+    {
+        bool hasWarning = !string.IsNullOrWhiteSpace(message);
+        MicPermissionWarningBanner.Visibility = hasWarning ? Visibility.Visible : Visibility.Collapsed;
+        MicPermissionWarningText.Text = hasWarning ? message : string.Empty;
+    }
+
+    /// <summary>Updates the consolidated Audio Loopback Test section inside the Input tab.</summary>
+    public void UpdateLoopbackState(
+        LoopbackMode mode,
+        double gain,
+        bool isDeafened,
+        float audioLevel,
+        float vadLower,
+        float vadUpper,
+        string? serverDisabledReason,
+        LoopbackTelemetry? telemetry)
+    {
+        bool isActive = mode != LoopbackMode.Off;
+        bool isServer = mode == LoopbackMode.Server;
+
+        LoopbackPausedRow.Visibility = isActive ? Visibility.Visible : Visibility.Collapsed;
+        LoopbackTelemetryCard.Visibility = isServer ? Visibility.Visible : Visibility.Collapsed;
+        LoopbackDeafenWarningText.Visibility = isDeafened ? Visibility.Visible : Visibility.Collapsed;
+
+        LoopbackServerButton.IsEnabled = serverDisabledReason is null;
+        LoopbackDisabledReasonText.Visibility = serverDisabledReason is null ? Visibility.Collapsed : Visibility.Visible;
+        LoopbackDisabledReasonText.Text = serverDisabledReason ?? string.Empty;
+
+        Brush primaryBrush = ResolveBrush("PrefPrimaryTextBrush", BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7));
+        Brush secondaryBrush = ResolveBrush("PrefSecondaryTextBrush", BrushFromArgb(0xA6, 0x8E, 0x8E, 0x93));
+        Brush selectedNeutralBg = ResolveBrush("PrefTabSelectedBgBrush", BrushFromArgb(0x24, 0xFF, 0xFF, 0xFF));
+
+        LoopbackOffButton.Background = mode == LoopbackMode.Off ? selectedNeutralBg : TransparentBrush;
+        LoopbackOffButton.Foreground = primaryBrush;
+        LoopbackLocalButton.Background = mode == LoopbackMode.Local
+            ? BrushFromArgb(0xFF, 0x00, 0x89, 0x7B)
+            : TransparentBrush;
+        LoopbackLocalButton.Foreground = mode == LoopbackMode.Local ? WhiteBrush : primaryBrush;
+        LoopbackServerButton.Background = isServer
+            ? BrushFromArgb(0xFF, 0x58, 0x56, 0xD6)
+            : TransparentBrush;
+        LoopbackServerButton.Foreground = isServer ? WhiteBrush : primaryBrush;
+
+        _syncingLoopbackGain = true;
+        try
+        {
+            double clampedGain = LoopbackDefaults.ClampGain(gain);
+            LoopbackGainSlider.Value = clampedGain;
+            LoopbackGainValueText.Text = $"{(int)Math.Round(clampedGain * 100)}%";
+        }
+        finally
+        {
+            _syncingLoopbackGain = false;
+        }
+
+        LoopbackVolumeIcon.Glyph = isDeafened ? "\uE74F" : "\uE767";
+        LoopbackVolumeIcon.Foreground = isDeafened
+            ? BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A)
+            : secondaryBrush;
+
+        float level = isDeafened || !isActive ? 0f : (float.IsFinite(audioLevel) ? Math.Clamp(audioLevel, 0f, 1f) : 0f);
+        AudioMeterZone zone = isDeafened || !isActive
+            ? AudioMeterZone.Muted
+            : level >= vadUpper
+                ? AudioMeterZone.Speaking
+                : level >= vadLower
+                    ? AudioMeterZone.Hold
+                    : AudioMeterZone.BelowLower;
+        int pct = (int)Math.Round(level * 100);
+        LoopbackAudioBar.ApplySnapshot(new AudioMeterSnapshot(
+            Level: level,
+            PeakLevel: level,
+            LowerThreshold: vadLower,
+            UpperThreshold: vadUpper,
+            ActiveZone: zone,
+            IsSuppressed: isDeafened || !isActive,
+            IsAboveOpenThreshold: level >= vadUpper,
+            IsAboveCloseThreshold: level >= vadLower,
+            Percentage: pct));
+        LoopbackLevelPercentText.Text = $"{pct}%";
+
+        if (isServer && telemetry is not null)
+        {
+            LoopbackRttText.Text = telemetry.RttMs is uint rttMs ? $"{rttMs} ms" : "—";
+            LoopbackJitterText.Text = telemetry.JitterMs is float jit ? $"{jit:F1} ms" : "—";
+            LoopbackLossText.Text = telemetry.PacketLossPct is float loss ? $"{loss:F1}%" : "—";
+            LoopbackCodecText.Text = string.IsNullOrWhiteSpace(telemetry.AudioCodec) ? "opus" : telemetry.AudioCodec;
+        }
+    }
+
     /// <summary>Updates the selected log verbosity level without firing <see cref="LogLevelChanged"/>.</summary>
     public void SetLogLevel(PreferencesLogLevel level)
     {
@@ -829,6 +932,28 @@ public sealed partial class PreferencesView : UserControl
     private void ResetPttHotkeyButton_Click(object sender, RoutedEventArgs e)
     {
         PttHotkeyResetRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void LoopbackOffButton_Click(object sender, RoutedEventArgs e) =>
+        LoopbackModeChanged?.Invoke(this, LoopbackMode.Off);
+
+    private void LoopbackLocalButton_Click(object sender, RoutedEventArgs e) =>
+        LoopbackModeChanged?.Invoke(this, LoopbackMode.Local);
+
+    private void LoopbackServerButton_Click(object sender, RoutedEventArgs e) =>
+        LoopbackModeChanged?.Invoke(this, LoopbackMode.Server);
+
+    private void LoopbackStopButton_Click(object sender, RoutedEventArgs e) =>
+        LoopbackStopRequested?.Invoke(this, EventArgs.Empty);
+
+    private void LoopbackGainSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_isUpdatingControls || _syncingLoopbackGain)
+        {
+            return;
+        }
+
+        LoopbackGainChanged?.Invoke(this, LoopbackDefaults.ClampGain(e.NewValue));
     }
 
     private void MasterVolumeSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)

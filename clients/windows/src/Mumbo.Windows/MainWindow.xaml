@@ -109,7 +109,7 @@
                         </StackPanel>
                     </Button>
 
-                    <!-- Right: Audio Controls, Mode Toggle, Mixer, Stats, Preferences, Disconnect -->
+                    <!-- Right: Audio Controls, Mixer, Stats, Preferences, Disconnect -->
                     <StackPanel Grid.Column="2"
                                 Orientation="Horizontal"
                                 Spacing="6"
@@ -138,42 +138,13 @@
                                       FontSize="15" />
                         </ToggleButton>
 
-                        <Border Padding="2"
-                                Height="28"
-                                CornerRadius="8"
-                                Background="{ThemeResource NeoGlassCardBrush}"
-                                BorderBrush="{ThemeResource NeoGlassBorderBrush}"
-                                BorderThickness="1">
-                            <StackPanel Orientation="Horizontal" Spacing="2">
-                                <ToggleButton x:Name="VadModeButton"
-                                              Content="VAD"
-                                              FontSize="11"
-                                              FontWeight="SemiBold"
-                                              Padding="8,0"
-                                              Height="22"
-                                              CornerRadius="6"
-                                              IsChecked="True"
-                                              ToolTipService.ToolTip="Voice Activity Detection mode"
-                                              Click="VadModeButton_Click" />
-                                <ToggleButton x:Name="PttModeButton"
-                                              Content="PTT"
-                                              FontSize="11"
-                                              FontWeight="SemiBold"
-                                              Padding="8,0"
-                                              Height="22"
-                                              CornerRadius="6"
-                                              IsChecked="False"
-                                              ToolTipService.ToolTip="Push-to-Talk mode"
-                                              Click="PttModeButton_Click" />
-                            </StackPanel>
-                        </Border>
-
                         <Button x:Name="MixerButton"
                                 Width="34"
                                 Height="28"
                                 Padding="0"
                                 CornerRadius="8"
                                 ToolTipService.ToolTip="Audio Mixer"
+                                AutomationProperties.Name="Audio Mixer"
                                 Click="MixerButton_Click">
                             <FontIcon Glyph="&#xE9E9;" FontSize="14" />
                         </Button>
@@ -188,23 +159,12 @@
                             <FontIcon Glyph="&#xE9D2;" FontSize="14" />
                         </Button>
 
-                        <ToggleButton x:Name="LoopbackToggleButton"
-                                      Width="34"
-                                      Height="28"
-                                      Padding="0"
-                                      CornerRadius="8"
-                                      ToolTipService.ToolTip="Audio Loopback Test"
-                                      AutomationProperties.Name="Audio Loopback Test"
-                                      Click="LoopbackToggleButton_Click">
-                            <FontIcon Glyph="&#xE7F6;" FontSize="14" />
-                        </ToggleButton>
-
                         <Button x:Name="PreferencesButton"
                                 Width="34"
                                 Height="28"
                                 Padding="0"
                                 CornerRadius="8"
-                                ToolTipService.ToolTip="Preferences (Audio Devices, VAD, Hotkeys)"
+                                ToolTipService.ToolTip="Preferences (Audio Devices, VAD, Loopback, Hotkeys)"
                                 Click="PreferencesButton_Click">
                             <FontIcon Glyph="&#xE713;" FontSize="14" />
                         </Button>
@@ -301,7 +261,7 @@
                 </Grid>
             </Border>
 
-            <!-- Row 2: Main Content (WelcomeView when disconnected, Split ChannelTree + Messages when connected) -->
+            <!-- Row 2: Main Content (WelcomeView, Split ChannelTree + Messages, or Standalone AudioMixerPage) -->
             <Grid Grid.Row="2">
                 <views:WelcomeView x:Name="WelcomeView" />
 
@@ -324,6 +284,9 @@
                     <views:MessagesPane x:Name="MessagesPane"
                                         Grid.Column="2" />
                 </Grid>
+
+                <views:AudioMixerView x:Name="AudioMixerPage"
+                                      Visibility="Collapsed" />
             </Grid>
 
             <!-- Row 3: Compact Active-Voice Status Strip (visible when connected) -->
@@ -363,27 +326,8 @@
                                    VerticalAlignment="Center" />
                     </StackPanel>
 
-                    <!-- Live AudioBarControl driven by AudioMeterModel -->
-                    <StackPanel Grid.Column="1"
-                                Orientation="Horizontal"
-                                Spacing="8"
-                                HorizontalAlignment="Center"
-                                VerticalAlignment="Center">
-                        <controls:AudioBarControl x:Name="StatusAudioBar"
-                                                  Width="180"
-                                                  Height="14"
-                                                  ShowThresholds="True"
-                                                  ShowPeakTick="True"
-                                                  VerticalAlignment="Center" />
-                        <TextBlock x:Name="StatusLevelPercentText"
-                                   Text="0%"
-                                   Width="34"
-                                   TextAlignment="Right"
-                                   FontSize="11"
-                                   FontFamily="{StaticResource NeoMonoFontFamily}"
-                                   Foreground="{ThemeResource NeoSecondaryTextBrush}"
-                                   VerticalAlignment="Center" />
-                    </StackPanel>
+                    <!-- Spacer (no volume meter bar on main workspace per #377) -->
+                    <Border Grid.Column="1" />
 
                     <!-- Quick Workspace & Voice Actions -->
                     <StackPanel Grid.Column="2"
@@ -410,18 +354,6 @@
                             <FontIcon Glyph="&#xE710;" FontSize="12" />
                         </Button>
 
-                        <Button x:Name="VadSetupButton"
-                                Height="26"
-                                Padding="8,0"
-                                CornerRadius="7"
-                                ToolTipService.ToolTip="Calibrate microphone VAD thresholds"
-                                Click="VadSetupButton_Click">
-                            <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                                <FontIcon Glyph="&#xE9D9;" FontSize="11" />
-                                <TextBlock Text="VAD" FontSize="11" />
-                            </StackPanel>
-                        </Button>
-
                         <Button x:Name="JoinLeaveVoiceButton"
                                 Height="26"
                                 Padding="11,0"
@@ -441,241 +373,6 @@
                 </Grid>
             </Border>
         </Grid>
-
-        <!-- Audio Loopback Test Overlay Card (Apple benchmark) -->
-        <Border x:Name="LoopbackTestCard"
-                Visibility="Collapsed"
-                HorizontalAlignment="Right"
-                VerticalAlignment="Top"
-                Width="380"
-                Margin="16,56,16,16"
-                Padding="14"
-                CornerRadius="14"
-                Background="{ThemeResource NeoGlassCardBrush}"
-                BorderBrush="{ThemeResource NeoGlassBorderBrush}"
-                BorderThickness="1">
-            <StackPanel Spacing="10">
-                <Grid>
-                    <TextBlock Text="Audio Loopback Test"
-                               FontSize="14"
-                               FontWeight="SemiBold"
-                               Foreground="{ThemeResource NeoPrimaryTextBrush}"
-                               VerticalAlignment="Center" />
-                    <Button HorizontalAlignment="Right"
-                            Width="26"
-                            Height="26"
-                            Padding="0"
-                            CornerRadius="13"
-                            ToolTipService.ToolTip="Close loopback panel"
-                            Click="LoopbackCloseButton_Click">
-                        <FontIcon Glyph="&#xE711;" FontSize="11" />
-                    </Button>
-                </Grid>
-
-                <!-- 3-Segment Mutually Exclusive Selector: Off / Local / Server -->
-                <Border CornerRadius="9"
-                        Padding="3"
-                        Background="#1F8E8E93">
-                    <Grid ColumnSpacing="3">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="*" />
-                        </Grid.ColumnDefinitions>
-                        <Button x:Name="LoopbackOffButton"
-                                Grid.Column="0"
-                                HorizontalAlignment="Stretch"
-                                Padding="6,6"
-                                CornerRadius="7"
-                                BorderThickness="0"
-                                Content="Off"
-                                AutomationProperties.Name="Loopback mode Off"
-                                Click="LoopbackOffButton_Click" />
-                        <Button x:Name="LoopbackLocalButton"
-                                Grid.Column="1"
-                                HorizontalAlignment="Stretch"
-                                Padding="6,6"
-                                CornerRadius="7"
-                                BorderThickness="0"
-                                Content="Local"
-                                AutomationProperties.Name="Loopback mode Local"
-                                Click="LoopbackLocalButton_Click" />
-                        <Button x:Name="LoopbackServerButton"
-                                Grid.Column="2"
-                                HorizontalAlignment="Stretch"
-                                Padding="6,6"
-                                CornerRadius="7"
-                                BorderThickness="0"
-                                Content="Server"
-                                AutomationProperties.Name="Loopback mode Server"
-                                Click="LoopbackServerButton_Click" />
-                    </Grid>
-                </Border>
-
-                <!-- Active non-transmitting status bar -->
-                <Border x:Name="LoopbackPausedRow"
-                        Visibility="Collapsed"
-                        CornerRadius="8"
-                        Padding="10,6"
-                        Background="#2E00897B">
-                    <Grid ColumnSpacing="8">
-                        <TextBlock x:Name="LoopbackPausedText"
-                                   Text="Not transmitting — normal channel uplink paused"
-                                   FontSize="11"
-                                   FontWeight="Medium"
-                                   Foreground="{ThemeResource NeoPrimaryTextBrush}"
-                                   VerticalAlignment="Center" />
-                        <Button HorizontalAlignment="Right"
-                                Padding="8,2"
-                                CornerRadius="6"
-                                Content="Stop"
-                                FontSize="11"
-                                Click="LoopbackStopButton_Click" />
-                    </Grid>
-                </Border>
-
-                <!-- Server disabled reason hint -->
-                <TextBlock x:Name="LoopbackDisabledReasonText"
-                           Visibility="Collapsed"
-                           FontSize="11"
-                           TextWrapping="Wrap"
-                           Foreground="{ThemeResource NeoSecondaryTextBrush}" />
-
-                <!-- Live 3-zone level meter -->
-                <Grid ColumnSpacing="8">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="38" />
-                    </Grid.ColumnDefinitions>
-                    <controls:AudioBarControl x:Name="LoopbackAudioBar"
-                                              Grid.Column="0"
-                                              Height="22"
-                                              ShowThresholds="True"
-                                              ShowPeakTick="False" />
-                    <TextBlock x:Name="LoopbackLevelPercentText"
-                               Grid.Column="1"
-                               Text="0%"
-                               FontSize="11"
-                               FontFamily="{StaticResource NeoMonoFontFamily}"
-                               TextAlignment="Right"
-                               VerticalAlignment="Center"
-                               Foreground="{ThemeResource NeoSecondaryTextBrush}" />
-                </Grid>
-
-                <!-- Loopback Volume slider (default 0.8 = 80%) -->
-                <Grid ColumnSpacing="8">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="38" />
-                    </Grid.ColumnDefinitions>
-                    <FontIcon x:Name="LoopbackVolumeIcon"
-                              Grid.Column="0"
-                              Glyph="&#xE767;"
-                              FontSize="13"
-                              VerticalAlignment="Center"
-                              Foreground="{ThemeResource NeoSecondaryTextBrush}" />
-                    <Slider x:Name="LoopbackGainSlider"
-                            Grid.Column="1"
-                            Minimum="0"
-                            Maximum="1"
-                            StepFrequency="0.01"
-                            Value="0.8"
-                            IsThumbToolTipEnabled="False"
-                            AutomationProperties.Name="Loopback Volume"
-                            ValueChanged="LoopbackGainSlider_ValueChanged" />
-                    <TextBlock x:Name="LoopbackGainValueText"
-                               Grid.Column="2"
-                               Text="80%"
-                               FontSize="11"
-                               FontFamily="{StaticResource NeoMonoFontFamily}"
-                               TextAlignment="Right"
-                               VerticalAlignment="Center"
-                               Foreground="{ThemeResource NeoSecondaryTextBrush}" />
-                </Grid>
-
-                <!-- Deafen silence warning -->
-                <TextBlock x:Name="LoopbackDeafenWarningText"
-                           Visibility="Collapsed"
-                           Text="Muted while deafened — loopback playback is silenced."
-                           FontSize="11"
-                           Foreground="#FFFF453A"
-                           TextWrapping="Wrap" />
-
-                <!-- Headphone feedback warning card -->
-                <Border CornerRadius="10"
-                        Padding="10"
-                        Background="#24FF9500"
-                        BorderBrush="#47FF9500"
-                        BorderThickness="1">
-                    <StackPanel Orientation="Horizontal" Spacing="8">
-                        <FontIcon Glyph="&#xE7F6;"
-                                  FontSize="14"
-                                  Foreground="#FFFF9500"
-                                  VerticalAlignment="Top"
-                                  Margin="0,2,0,0" />
-                        <StackPanel Spacing="2">
-                            <TextBlock Text="Use Headphones to Avoid Feedback"
-                                       FontSize="11"
-                                       FontWeight="SemiBold"
-                                       Foreground="{ThemeResource NeoPrimaryTextBrush}" />
-                            <TextBlock Text="Loopback plays your microphone back immediately. Using open speakers can cause loud acoustic howling."
-                                       FontSize="10"
-                                       TextWrapping="Wrap"
-                                       Foreground="{ThemeResource NeoSecondaryTextBrush}" />
-                        </StackPanel>
-                    </StackPanel>
-                </Border>
-
-                <!-- Server SFU round-trip telemetry card -->
-                <Border x:Name="LoopbackTelemetryCard"
-                        Visibility="Collapsed"
-                        CornerRadius="12"
-                        Padding="10"
-                        Background="#12FFFFFF"
-                        BorderBrush="#1FFFFFFF"
-                        BorderThickness="1">
-                    <StackPanel Spacing="8">
-                        <TextBlock Text="SFU Round-Trip Telemetry"
-                                   FontSize="11"
-                                   FontWeight="SemiBold"
-                                   Foreground="{ThemeResource NeoPrimaryTextBrush}" />
-                        <Grid ColumnSpacing="8">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <Border Grid.Column="0" Padding="8,6" CornerRadius="8" Background="#14FFFFFF">
-                                <StackPanel>
-                                    <TextBlock Text="RTT" FontSize="10" Foreground="{ThemeResource NeoSecondaryTextBrush}" />
-                                    <TextBlock x:Name="LoopbackRttText" Text="—" FontSize="11" FontWeight="SemiBold" FontFamily="{StaticResource NeoMonoFontFamily}" />
-                                </StackPanel>
-                            </Border>
-                            <Border Grid.Column="1" Padding="8,6" CornerRadius="8" Background="#14FFFFFF">
-                                <StackPanel>
-                                    <TextBlock Text="Jitter" FontSize="10" Foreground="{ThemeResource NeoSecondaryTextBrush}" />
-                                    <TextBlock x:Name="LoopbackJitterText" Text="—" FontSize="11" FontWeight="SemiBold" FontFamily="{StaticResource NeoMonoFontFamily}" />
-                                </StackPanel>
-                            </Border>
-                            <Border Grid.Column="2" Padding="8,6" CornerRadius="8" Background="#14FFFFFF">
-                                <StackPanel>
-                                    <TextBlock Text="Loss" FontSize="10" Foreground="{ThemeResource NeoSecondaryTextBrush}" />
-                                    <TextBlock x:Name="LoopbackLossText" Text="—" FontSize="11" FontWeight="SemiBold" FontFamily="{StaticResource NeoMonoFontFamily}" />
-                                </StackPanel>
-                            </Border>
-                            <Border Grid.Column="3" Padding="8,6" CornerRadius="8" Background="#14FFFFFF">
-                                <StackPanel>
-                                    <TextBlock Text="Codec" FontSize="10" Foreground="{ThemeResource NeoSecondaryTextBrush}" />
-                                    <TextBlock x:Name="LoopbackCodecText" Text="opus" FontSize="11" FontWeight="SemiBold" FontFamily="{StaticResource NeoMonoFontFamily}" />
-                                </StackPanel>
-                            </Border>
-                        </Grid>
-                    </StackPanel>
-                </Border>
-            </StackPanel>
-        </Border>
 
         <!-- Floating Overlays -->
         <controls:GlassToastBanner x:Name="ToastBanner"

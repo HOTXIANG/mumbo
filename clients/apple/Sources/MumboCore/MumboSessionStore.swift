@@ -875,9 +875,7 @@ public final class MumboSessionStore: ObservableObject {
 
         preferences.$autoGainControlEnabled
             .sink { [weak self] enabled in
-                guard let self else { return }
-                let effective = enabled && self.voiceTransport.audioProcessingConfig.profile != .musicHiFi
-                self.voiceTransport.setPostVADAGCEnabled(effective)
+                self?.voiceTransport.setPostVADAGCEnabled(enabled)
             }
             .store(in: &preferencesCancellables)
 
@@ -916,6 +914,19 @@ public final class MumboSessionStore: ObservableObject {
             }
             .store(in: &preferencesCancellables)
 
+        preferences.$audioBitrateBps
+            .combineLatest(preferences.$hiResAudioEnabled, preferences.$voiceProcessingEnabled)
+            .sink { [weak self] bitrateBps, hiResEnabled, voiceProcessingEnabled in
+                self?.voiceTransport.setAudioQualityPreferences(
+                    UserAudioQualityPreferences(
+                        targetBitrateBps: bitrateBps,
+                        hiResAudioEnabled: hiResEnabled,
+                        voiceProcessingEnabled: voiceProcessingEnabled
+                    )
+                )
+            }
+            .store(in: &preferencesCancellables)
+
         preferences.$ttsEnabled
             .combineLatest(preferences.$ttsEnabledEvents, preferences.$ttsAutoDetectLanguage)
             .sink { [weak self] enabled, events, autoDetect in
@@ -939,10 +950,9 @@ public final class MumboSessionStore: ObservableObject {
         ttsAnnouncer.updateConfiguration(preferences.ttsConfiguration)
         voiceTransport.setVADConfiguration(preferences.vadConfiguration)
         voiceTransport.setInputMicGain(preferences.inputMicGain)
-        voiceTransport.setPostVADAGCEnabled(
-            preferences.autoGainControlEnabled && voiceTransport.audioProcessingConfig.profile != .musicHiFi
-        )
+        voiceTransport.setPostVADAGCEnabled(preferences.autoGainControlEnabled)
         voiceTransport.setInputChannelMapping(preferences.inputChannelMapping)
+        voiceTransport.setAudioQualityPreferences(preferences.audioQualityPreferences)
         if transmitMode != preferences.transmitMode {
             transmitMode = preferences.transmitMode
         } else {
@@ -1970,6 +1980,7 @@ public final class MumboSessionStore: ObservableObject {
             // Assign activeChannelID after replay so syncFromTransport()
             // running while still .disconnected does not clear it.
             await replayParticipantAudioToTransport()
+            voiceTransport.setAudioQualityPreferences(preferences.audioQualityPreferences)
 
             activeChannelID = channel.id
             voiceTransport.setTransmitMode(transmitMode)
@@ -2555,6 +2566,11 @@ public final class MumboSessionStore: ObservableObject {
             return inputDevices.first(where: \.isDefault)?.channelCount ?? 0
         }
         return device.channelCount
+    }
+
+    public func refreshAudioDevices() {
+        voiceTransport.refreshAudioDevices()
+        syncFromTransport()
     }
 
     public func selectInputDevice(id: String) async {

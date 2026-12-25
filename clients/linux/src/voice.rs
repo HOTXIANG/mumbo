@@ -10,8 +10,8 @@ use std::time::Duration;
 use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::JoinTokenResponse;
 pub use mumbo_voice::{
-    clamp_loopback_gain, LoopbackMode, LoopbackState, LoopbackTelemetry, ServerLoopbackParams,
-    LOOPBACK_DEFAULT_GAIN,
+    clamp_loopback_gain, resolve_local_speaking, LocalMicPreviewController, LocalSpeakingInputs,
+    LoopbackMode, LoopbackState, LoopbackTelemetry, ServerLoopbackParams, LOOPBACK_DEFAULT_GAIN,
 };
 
 /// Configurable capped exponential backoff + jitter policy for weak-network
@@ -231,6 +231,14 @@ impl TransmitMode {
     pub const fn is_push_to_talk(self) -> bool {
         matches!(self, Self::PushToTalk)
     }
+
+    /// Maps the Linux transmit mode to the shared `mumbo_voice` enum.
+    pub const fn to_voice_mode(self) -> mumbo_voice::TransmitMode {
+        match self {
+            Self::VoiceActivity => mumbo_voice::TransmitMode::Vad,
+            Self::PushToTalk => mumbo_voice::TransmitMode::Ptt,
+        }
+    }
 }
 
 /// Errors returned by [`VoiceTransport`] operations.
@@ -310,6 +318,46 @@ pub trait VoiceTransport: Send {
         let _ = device_id;
         Ok(())
     }
+
+    /// Acquires a zero-uplink local microphone preview lease. Returns `true`
+    /// on the `0 -> 1` transition when local preview capture should start.
+    fn start_local_mic_preview(&mut self) -> Result<bool, VoiceError> {
+        Ok(false)
+    }
+
+    /// Releases a zero-uplink local microphone preview lease. Returns `true`
+    /// on the `1 -> 0` transition when local preview capture should stop.
+    fn stop_local_mic_preview(&mut self) -> Result<bool, VoiceError> {
+        Ok(false)
+    }
+
+    /// Immediately clears all active local mic preview leases (e.g. before
+    /// joining voice or tearing down the app). Returns `true` if a preview
+    /// was previously active.
+    fn force_stop_local_mic_preview(&mut self) -> bool {
+        false
+    }
+
+    /// Returns whether any zero-uplink local mic preview lease is active.
+    fn is_local_mic_preview_active(&self) -> bool {
+        false
+    }
+
+    /// Returns the normalized local mic preview level in `[0.0, 1.0]`.
+    fn local_mic_preview_level(&self) -> f32 {
+        0.0
+    }
+
+    /// Updates transmit mode and post-VAD gate state used by
+    /// [`mumbo_voice::resolve_local_speaking`].
+    fn set_local_speaking_context(
+        &mut self,
+        _transmit_mode: TransmitMode,
+        _ptt_active: bool,
+        _processor_active: bool,
+        _gate_open: bool,
+    ) {
+    }
 }
 
 /// Offline in-memory [`VoiceTransport`] used for unit tests and UI previews
@@ -322,14 +370,25 @@ pub struct MockVoiceTransport {
     is_muted: bool,
     is_deafened: bool,
     is_transmitting: bool,
+    transmit_mode: TransmitMode,
+    ptt_active: bool,
+    processor_active: Option<bool>,
+    gate_open: Option<bool>,
     participants: Vec<ParticipantState>,
     loopback: mumbo_voice::LoopbackController,
+    mic_preview: LocalMicPreviewController,
 }
 
 impl MockVoiceTransport {
     /// Creates a disconnected mock voice transport.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Injects a normalized local mic preview level for unit tests.
+    /// Strictly ignored when no preview lease is active.
+    pub fn inject_preview_level(&self, raw_level: f32, now_ms: u64) {
+        self.mic_preview.observe_level(raw_level, now_ms);
     }
 
     /// Injects or updates a simulated remote participant for UI/test scenarios.
@@ -345,12 +404,35 @@ impl MockVoiceTransport {
         }
     }
 
+    fn effective_local_speaking(&self) -> bool {
+        let connected = matches!(
+            self.connection_state,
+            VoiceConnectionState::Connected { .. }
+        );
+        resolve_local_speaking(LocalSpeakingInputs {
+            connected,
+            is_muted: self.is_muted,
+            is_deafened: self.is_deafened,
+            transmitting: self.is_transmitting,
+            loopback_active: self.loopback.is_uplink_paused(),
+            transmit_mode: self.transmit_mode.to_voice_mode(),
+            ptt_active: if self.transmit_mode.is_push_to_talk() {
+                self.ptt_active
+            } else {
+                false
+            },
+            processor_active: self.processor_active.unwrap_or(true),
+            gate_open: self.gate_open.unwrap_or(self.is_transmitting),
+        })
+    }
+
     fn update_local_participant(&mut self) {
+        let speaking = self.effective_local_speaking();
         for participant in &mut self.participants {
             if participant.is_local {
                 participant.is_muted = self.is_muted;
                 participant.is_deafened = self.is_deafened;
-                participant.is_speaking = self.is_transmitting && !self.is_muted;
+                participant.is_speaking = speaking;
             }
         }
     }
@@ -397,10 +479,11 @@ impl VoiceTransport for MockVoiceTransport {
             ));
         }
 
+        self.mic_preview.force_stop();
+        self.loopback.stop();
         self.connection_state = VoiceConnectionState::Connected {
             room_name: token.room_name.clone(),
         };
-        self.loopback.stop();
         self.active_channel_id = Some(token.channel_id.clone());
         self.active_room_name = Some(token.room_name.clone());
 
@@ -410,11 +493,12 @@ impl VoiceTransport for MockVoiceTransport {
             token.display_name.clone()
         };
 
+        let speaking = self.effective_local_speaking();
         self.participants.clear();
         self.participants.push(ParticipantState {
             identity: token.identity.clone(),
             display_name,
-            is_speaking: self.is_transmitting && !self.is_muted,
+            is_speaking: speaking,
             is_muted: self.is_muted,
             is_deafened: self.is_deafened,
             is_local: true,
@@ -489,6 +573,45 @@ impl VoiceTransport for MockVoiceTransport {
 
     fn set_loopback_gain(&mut self, gain: f32) -> f32 {
         self.loopback.set_gain(gain)
+    }
+
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        self.mic_preview.set_input_device(device_id);
+        Ok(())
+    }
+
+    fn start_local_mic_preview(&mut self) -> Result<bool, VoiceError> {
+        Ok(self.mic_preview.acquire())
+    }
+
+    fn stop_local_mic_preview(&mut self) -> Result<bool, VoiceError> {
+        Ok(self.mic_preview.release())
+    }
+
+    fn force_stop_local_mic_preview(&mut self) -> bool {
+        self.mic_preview.force_stop()
+    }
+
+    fn is_local_mic_preview_active(&self) -> bool {
+        self.mic_preview.is_active()
+    }
+
+    fn local_mic_preview_level(&self) -> f32 {
+        self.mic_preview.level()
+    }
+
+    fn set_local_speaking_context(
+        &mut self,
+        transmit_mode: TransmitMode,
+        ptt_active: bool,
+        processor_active: bool,
+        gate_open: bool,
+    ) {
+        self.transmit_mode = transmit_mode;
+        self.ptt_active = ptt_active;
+        self.processor_active = Some(processor_active);
+        self.gate_open = Some(gate_open);
+        self.update_local_participant();
     }
 }
 
@@ -640,6 +763,7 @@ impl DesktopVoiceAdapter {
         };
 
         self.is_transmitting = self.inner.is_transmitting();
+        let loopback_active = self.inner.loopback_state().uplink_paused;
 
         self.participants = self
             .inner
@@ -651,7 +775,11 @@ impl DesktopVoiceAdapter {
                     identity: p.identity,
                     display_name: p.display_name,
                     is_speaking: if is_local {
-                        self.is_transmitting && !self.is_muted
+                        p.is_speaking
+                            && self.is_transmitting
+                            && !self.is_muted
+                            && !self.is_deafened
+                            && !loopback_active
                     } else {
                         p.is_speaking
                     },
@@ -889,6 +1017,47 @@ impl VoiceTransport for DesktopVoiceAdapter {
         self.inner
             .set_output_device(device_id)
             .map_err(|err| VoiceError::Transport(err.to_string()))
+    }
+
+    fn start_local_mic_preview(&mut self) -> Result<bool, VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .start_local_mic_preview()
+            .map_err(|err| VoiceError::Transport(err.to_string()))
+    }
+
+    fn stop_local_mic_preview(&mut self) -> Result<bool, VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .stop_local_mic_preview()
+            .map_err(|err| VoiceError::Transport(err.to_string()))
+    }
+
+    fn force_stop_local_mic_preview(&mut self) -> bool {
+        use mumbo_voice::VoiceTransport as _;
+        let mut stopped = false;
+        while self.inner.is_local_mic_preview_active() {
+            match self.inner.stop_local_mic_preview() {
+                Ok(was_final) => {
+                    stopped = true;
+                    if was_final {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        stopped
+    }
+
+    fn is_local_mic_preview_active(&self) -> bool {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner.is_local_mic_preview_active()
+    }
+
+    fn local_mic_preview_level(&self) -> f32 {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner.local_mic_preview_level()
     }
 }
 
@@ -1316,5 +1485,74 @@ mod tests {
             adapter.connection_state(),
             &VoiceConnectionState::Disconnected
         );
+    }
+
+    #[test]
+    fn mock_transport_post_vad_local_speaking_strictly_gated() {
+        let mut transport = MockVoiceTransport::new();
+        transport.connect(&sample_token()).expect("connect");
+
+        // Pre-VAD/closed gate must suppress local speaking even when transmitting.
+        transport.set_transmitting(true).expect("transmit");
+        transport.set_local_speaking_context(TransmitMode::VoiceActivity, false, true, false);
+        assert!(transport.is_transmitting());
+        assert!(!transport.participants()[0].is_speaking);
+
+        // Inactive processor suppresses local speaking even when gate is open.
+        transport.set_local_speaking_context(TransmitMode::VoiceActivity, false, false, true);
+        assert!(!transport.participants()[0].is_speaking);
+
+        // Active processor + open post-VAD gate lights up local speaking.
+        transport.set_local_speaking_context(TransmitMode::VoiceActivity, false, true, true);
+        assert!(transport.participants()[0].is_speaking);
+
+        // Loopback active strictly suppresses local speaking and stops uplink.
+        transport.set_loopback_local(true).expect("local loopback");
+        assert!(!transport.is_transmitting());
+        assert!(!transport.participants()[0].is_speaking);
+        transport.stop_loopback().expect("stop loopback");
+
+        // PTT mode requires ptt_active && processor_active && gate_open.
+        transport.set_transmitting(true).expect("transmit ptt");
+        transport.set_local_speaking_context(TransmitMode::PushToTalk, false, true, true);
+        assert!(!transport.participants()[0].is_speaking);
+        transport.set_local_speaking_context(TransmitMode::PushToTalk, true, true, false);
+        assert!(!transport.participants()[0].is_speaking);
+        transport.set_local_speaking_context(TransmitMode::PushToTalk, true, true, true);
+        assert!(transport.participants()[0].is_speaking);
+    }
+
+    #[test]
+    fn mock_transport_local_mic_preview_lease_lifecycle_and_connect_teardown() {
+        let mut transport = MockVoiceTransport::new();
+        // Cold start: zero mic preview capture.
+        assert!(!transport.is_local_mic_preview_active());
+        assert_eq!(transport.local_mic_preview_level(), 0.0);
+
+        // Frames observed while inactive stay strictly silent.
+        transport.inject_preview_level(0.92, 100);
+        assert_eq!(transport.local_mic_preview_level(), 0.0);
+
+        // Ref-counted 0 -> 1 -> 2 -> 1 -> 0 transitions.
+        assert!(transport.start_local_mic_preview().expect("acquire 1"));
+        assert!(transport.is_local_mic_preview_active());
+        assert!(!transport.start_local_mic_preview().expect("acquire 2"));
+
+        transport.inject_preview_level(0.65, 200);
+        assert!(transport.local_mic_preview_level() > 0.0);
+
+        assert!(!transport.stop_local_mic_preview().expect("release 1"));
+        assert!(transport.is_local_mic_preview_active());
+        assert!(transport.stop_local_mic_preview().expect("release 2"));
+        assert!(!transport.is_local_mic_preview_active());
+        assert_eq!(transport.local_mic_preview_level(), 0.0);
+
+        // Connecting to voice force-stops active nested preview leases.
+        assert!(transport.start_local_mic_preview().expect("reacquire 1"));
+        assert!(!transport.start_local_mic_preview().expect("reacquire 2"));
+        assert!(transport.is_local_mic_preview_active());
+        transport.connect(&sample_token()).expect("connect");
+        assert!(!transport.is_local_mic_preview_active());
+        assert_eq!(transport.local_mic_preview_level(), 0.0);
     }
 }

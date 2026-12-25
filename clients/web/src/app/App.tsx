@@ -9,10 +9,12 @@ import type { CompactPane, ThemePreference, WebAppViewState } from "./state.ts";
 import { WelcomeView } from "./WelcomeView.tsx";
 import { ChannelTreePane } from "./ChannelTreePane.tsx";
 import { ChatPane } from "./ChatPane.tsx";
+import { AudioMixerPage } from "./AudioMixerPage.tsx";
+import { PreferencesModal } from "./PreferencesModal.tsx";
 import { ConnectionStatsModal } from "./ConnectionStatsModal.tsx";
 import { ParticipantAudioModal } from "./ParticipantAudioModal.tsx";
 import { FloatingPttButton } from "./FloatingPttButton.tsx";
-import { LoopbackBanner, LoopbackPanel } from "./LoopbackPanel.tsx";
+import { LoopbackBanner } from "./LoopbackPanel.tsx";
 import {
   IconAlert,
   IconCheck,
@@ -21,13 +23,12 @@ import {
   IconLogOut,
   IconMic,
   IconMicOff,
-  IconMoon,
   IconPhoneDown,
-  IconSliders,
+  IconSettings,
   IconSpeaker,
   IconSpeakerOff,
   IconStats,
-  IconSun,
+  IconWaveform,
 } from "./Icons.tsx";
 
 interface AppProps {
@@ -54,7 +55,6 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   );
   const [compactPane, setCompactPane] = useState<CompactPane>("channels");
   const [statsOpen, setStatsOpen] = useState(false);
-  const [loopbackOpen, setLoopbackOpen] = useState(false);
   const [audioModalUser, setAudioModalUser] = useState<PresenceParticipant | null>(null);
 
   useEffect(() => controller.subscribe(setState), [controller]);
@@ -188,17 +188,6 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         </div>
 
         <div class="toolbar-right">
-          <button
-            type="button"
-            class={`btn-glass-pill${state.transmitMode === "ptt" ? " active-blue" : ""}`}
-            onClick={() =>
-              void controller.setTransmitMode(state.transmitMode === "ptt" ? "vad" : "ptt")
-            }
-            title="Toggle Push-to-Talk / Voice Activity"
-          >
-            {state.transmitMode === "ptt" ? "PTT" : "VAD"}
-          </button>
-
           <div class="toolbar-pill-group" role="group" aria-label="Audio controls">
             <button
               type="button"
@@ -239,13 +228,13 @@ export function App({ controller, onRefreshQoS }: AppProps) {
 
           <button
             type="button"
-            class="btn-ghost"
-            onClick={() => setLoopbackOpen((prev) => !prev)}
-            title="Audio Loopback Test"
-            aria-label="Audio Loopback Test"
-            aria-pressed={loopbackOpen}
+            class={`btn-ghost${state.workspacePage === "mixer" ? " active-accent" : ""}`}
+            onClick={() => controller.toggleMixerPage()}
+            title="Audio Plugin Mixer"
+            aria-label="Audio Plugin Mixer"
+            aria-pressed={state.workspacePage === "mixer"}
           >
-            <IconSliders />
+            <IconWaveform />
           </button>
 
           <button
@@ -263,12 +252,13 @@ export function App({ controller, onRefreshQoS }: AppProps) {
 
           <button
             type="button"
-            class="btn-ghost"
-            onClick={() => controller.setTheme(nextTheme(state.theme))}
-            title={`Theme: ${state.theme}`}
-            aria-label={`Switch theme (current: ${state.theme})`}
+            class={`btn-ghost${state.preferencesOpen ? " active-accent" : ""}`}
+            onClick={() => controller.openPreferences(state.preferencesTab)}
+            title="Preferences"
+            aria-label="Preferences"
+            aria-pressed={state.preferencesOpen}
           >
-            {state.theme === "dark" ? <IconMoon /> : <IconSun />}
+            <IconSettings />
           </button>
 
           <button
@@ -288,51 +278,64 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         onStop={() => void controller.stopLoopback()}
       />
 
-      {!splitEnabled && (
-        <nav class="compact-tabs" aria-label="View switcher">
-          <button
-            type="button"
-            class={`compact-tab${compactPane === "channels" ? " active" : ""}`}
-            onClick={() => setCompactPane("channels")}
-          >
-            Channels
-          </button>
-          <button
-            type="button"
-            class={`compact-tab${compactPane === "chat" ? " active" : ""}`}
-            onClick={() => setCompactPane("chat")}
-          >
-            Chat
-          </button>
-        </nav>
+      {state.workspacePage === "mixer" ? (
+        <AudioMixerPage
+          state={state}
+          onBackToChannels={() => controller.setWorkspacePage("channels")}
+          onOpenAudioPreferences={() => controller.openPreferences("audio")}
+          onSelectTrack={(trackId) => controller.selectMixerTrack(trackId)}
+          onUpdateTrack={(trackId, partial) => controller.updateMixerTrack(trackId, partial)}
+          onResetTracks={() => controller.resetMixerTracks()}
+        />
+      ) : (
+        <>
+          {!splitEnabled && (
+            <nav class="compact-tabs" aria-label="View switcher">
+              <button
+                type="button"
+                class={`compact-tab${compactPane === "channels" ? " active" : ""}`}
+                onClick={() => setCompactPane("channels")}
+              >
+                Channels
+              </button>
+              <button
+                type="button"
+                class={`compact-tab${compactPane === "chat" ? " active" : ""}`}
+                onClick={() => setCompactPane("chat")}
+              >
+                Chat
+              </button>
+            </nav>
+          )}
+
+          <main class={`split-body${splitEnabled ? "" : " compact"}`}>
+            {(splitEnabled || compactPane === "channels") && (
+              <ChannelTreePane
+                state={state}
+                onQueryChange={(q) => controller.setChannelQuery(q)}
+                onToggleCollapse={(id) => controller.toggleChannelCollapsed(id)}
+                onSelectChannel={(id) => {
+                  controller.selectChannel(id);
+                  if (!splitEnabled) setCompactPane("chat");
+                }}
+                onJoinChannel={(id) => {
+                  void controller.joinChannel(id);
+                  if (!splitEnabled) setCompactPane("chat");
+                }}
+                onOpenParticipantAudio={(p) => setAudioModalUser(p)}
+              />
+            )}
+
+            {(splitEnabled || compactPane === "chat") && (
+              <ChatPane
+                state={state}
+                onJoinChannel={(id) => void controller.joinChannel(id)}
+                onSendMessage={(body, retryId) => void controller.sendChatMessage(body, retryId)}
+              />
+            )}
+          </main>
+        </>
       )}
-
-      <main class={`split-body${splitEnabled ? "" : " compact"}`}>
-        {(splitEnabled || compactPane === "channels") && (
-          <ChannelTreePane
-            state={state}
-            onQueryChange={(q) => controller.setChannelQuery(q)}
-            onToggleCollapse={(id) => controller.toggleChannelCollapsed(id)}
-            onSelectChannel={(id) => {
-              controller.selectChannel(id);
-              if (!splitEnabled) setCompactPane("chat");
-            }}
-            onJoinChannel={(id) => {
-              void controller.joinChannel(id);
-              if (!splitEnabled) setCompactPane("chat");
-            }}
-            onOpenParticipantAudio={(p) => setAudioModalUser(p)}
-          />
-        )}
-
-        {(splitEnabled || compactPane === "chat") && (
-          <ChatPane
-            state={state}
-            onJoinChannel={(id) => void controller.joinChannel(id)}
-            onSendMessage={(body, retryId) => void controller.sendChatMessage(body, retryId)}
-          />
-        )}
-      </main>
 
       {failedVoice && (
         <div class="status-banner" role="alert">
@@ -341,23 +344,37 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         </div>
       )}
 
-      {state.transmitMode === "ptt" && (
-        <FloatingPttButton
-          pressed={state.isPttPressed}
-          disabled={!inVoice || state.isDeafened}
-          onPressChange={(pressed) => void controller.setPttPressed(pressed)}
-        />
-      )}
+      {state.transmitMode === "ptt" &&
+        state.workspacePage === "channels" &&
+        !state.preferencesOpen && (
+          <FloatingPttButton
+            pressed={state.isPttPressed}
+            disabled={!inVoice || state.isDeafened}
+            onPressChange={(pressed) => void controller.setPttPressed(pressed)}
+          />
+        )}
 
-      {loopbackOpen && (
-        <LoopbackPanel
-          loopback={state.loopback}
-          isDeafened={state.isDeafened}
-          serverDisabledReason={controller.getServerLoopbackDisabledReason()}
-          onSelectMode={(mode) => void controller.setLoopbackMode(mode)}
-          onGainChange={(gain) => controller.setLoopbackGain(gain)}
-          onStop={() => void controller.stopLoopback()}
-          onClose={() => setLoopbackOpen(false)}
+      {state.preferencesOpen && (
+        <PreferencesModal
+          state={state}
+          serverLoopbackDisabledReason={controller.getServerLoopbackDisabledReason()}
+          onSelectTab={(tab) => controller.setPreferencesTab(tab)}
+          onThemeChange={(theme) => controller.setTheme(theme)}
+          onInputDeviceChange={(id) => void controller.setInputDeviceId(id)}
+          onOutputDeviceChange={(id) => controller.setOutputDeviceId(id)}
+          onInputGainChange={(gain) => controller.setInputGain(gain)}
+          onVadThresholdsChange={(lower, upper) => controller.setVadThresholds(lower, upper)}
+          onVadSilenceHoldChange={(ms) => controller.setVadSilenceHoldMs(ms)}
+          onTransmitModeChange={(mode) => void controller.setTransmitMode(mode)}
+          onOutputVolumeChange={(vol) => controller.setOutputVolume(vol)}
+          onLoopbackModeChange={(mode) => void controller.setLoopbackMode(mode)}
+          onLoopbackGainChange={(gain) => controller.setLoopbackGain(gain)}
+          onLoopbackStop={() => void controller.stopLoopback()}
+          onOpenMixer={() => {
+            controller.closePreferences();
+            controller.setWorkspacePage("mixer");
+          }}
+          onClose={() => controller.closePreferences()}
         />
       )}
 

@@ -70,6 +70,8 @@ final class UnifiedAudioPreferencesTests: XCTestCase {
         prefs.sidetoneEnabled = true
         prefs.sidetoneVolumePercent = 65
         prefs.voiceProcessingEnabled = false
+        prefs.audioBitrateBps = 256_000
+        prefs.hiResAudioEnabled = true
         prefs.inputChannelMapping = MumboInputChannelMapping(mode: .stereoPair, monoChannel: 1, stereoLeftChannel: 1, stereoRightChannel: 2)
 
         let store = MumboSessionStore(
@@ -89,6 +91,14 @@ final class UnifiedAudioPreferencesTests: XCTestCase {
         XCTAssertTrue(transport.prioritySpeakerDuckingConfig.isEnabled)
         XCTAssertEqual(transport.prioritySpeakerDuckingConfig.duckFactor, 0.35, accuracy: 1e-6)
         XCTAssertEqual(transport.globalOutputVolume, 1.25, accuracy: 1e-6)
+        XCTAssertEqual(transport.audioProcessingConfig.maxBitrateBps, 256_000)
+        XCTAssertTrue(transport.audioProcessingConfig.stereo)
+        XCTAssertFalse(transport.audioProcessingConfig.dtx)
+        XCTAssertTrue(transport.audioProcessingConfig.red)
+        XCTAssertTrue(transport.audioProcessingConfig.inBandFEC)
+        XCTAssertFalse(transport.audioProcessingConfig.echoCancellation)
+        XCTAssertFalse(transport.audioProcessingConfig.noiseSuppression)
+        XCTAssertFalse(transport.audioProcessingConfig.autoGainControl)
 
         // Mutating preferences updates store and transport.
         prefs.showPTTButton = false
@@ -99,6 +109,16 @@ final class UnifiedAudioPreferencesTests: XCTestCase {
         prefs.prioritySpeakerDuckingEnabled = false
         prefs.prioritySpeakerDuckFactor = 0.5
         prefs.globalOutputVolume = 0.85
+        prefs.audioBitrateBps = 900_000 // clamps to 510 kbps
+        XCTAssertEqual(prefs.audioBitrateBps, 510_000)
+        XCTAssertEqual(transport.audioProcessingConfig.maxBitrateBps, 510_000)
+        prefs.audioBitrateBps = 1_000 // clamps to 12 kbps
+        XCTAssertEqual(prefs.audioBitrateBps, 12_000)
+        prefs.audioBitrateBps = 320_000
+        prefs.hiResAudioEnabled = false
+        XCTAssertEqual(transport.audioProcessingConfig.maxBitrateBps, 320_000)
+        XCTAssertFalse(transport.audioProcessingConfig.stereo)
+        XCTAssertTrue(transport.audioProcessingConfig.dtx)
 
         XCTAssertFalse(store.showPTTButton)
         XCTAssertEqual(store.transmitMode, .continuous)
@@ -131,6 +151,8 @@ final class UnifiedAudioPreferencesTests: XCTestCase {
         XCTAssertTrue(reloaded.sidetoneEnabled)
         XCTAssertEqual(reloaded.sidetoneVolumePercent, 65, accuracy: 1e-6)
         XCTAssertFalse(reloaded.voiceProcessingEnabled)
+        XCTAssertEqual(reloaded.audioBitrateBps, 320_000)
+        XCTAssertFalse(reloaded.hiResAudioEnabled)
         XCTAssertEqual(reloaded.inputChannelMapping.mode, .stereoPair)
         XCTAssertEqual(reloaded.inputChannelMapping.stereoLeftChannel, 1)
         XCTAssertEqual(reloaded.inputChannelMapping.stereoRightChannel, 2)

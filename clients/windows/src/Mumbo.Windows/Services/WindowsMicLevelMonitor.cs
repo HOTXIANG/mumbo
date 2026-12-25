@@ -29,6 +29,7 @@ public sealed class WindowsMicLevelMonitor : IDisposable
     private bool _disposed;
     private float _currentLevel;
     private uint _activeSampleRate;
+    private string? _lastError;
 
     private nint _waveInHandle;
     private AutoResetEvent? _dataEvent;
@@ -46,6 +47,9 @@ public sealed class WindowsMicLevelMonitor : IDisposable
 
     /// <summary>Sample rate in Hz of the active <c>waveIn</c> capture stream, or 0 when stopped.</summary>
     public uint ActiveSampleRate => Volatile.Read(ref _activeSampleRate);
+
+    /// <summary>Latest non-fatal microphone capture error (e.g. permission denied or no device), or null when healthy.</summary>
+    public string? LastError => Volatile.Read(ref _lastError);
 
     /// <summary>Whether the native <c>waveIn</c> capture loop is currently active.</summary>
     public bool IsRunning
@@ -156,11 +160,15 @@ public sealed class WindowsMicLevelMonitor : IDisposable
                 openResult = TryOpenWaveIn(FallbackSampleRate, blockAlign, eventHandle, out handle);
                 if (openResult != MmSysErrNoError || handle == nint.Zero)
                 {
+                    Volatile.Write(
+                        ref _lastError,
+                        FormatWaveInError(openResult));
                     StopLocked();
                     return;
                 }
             }
 
+            Volatile.Write(ref _lastError, null);
             _waveInHandle = handle;
             Volatile.Write(ref _activeSampleRate, selectedSampleRate);
 
@@ -232,8 +240,13 @@ public sealed class WindowsMicLevelMonitor : IDisposable
             _workerThread = worker;
             worker.Start();
         }
-        catch
+        catch (Exception ex)
         {
+            Volatile.Write(
+                ref _lastError,
+                ex is UnauthorizedAccessException
+                    ? "Microphone permission denied. Enable microphone access in Windows Privacy & Security settings."
+                    : $"Microphone preview unavailable: {ex.Message}");
             try
             {
                 StopLocked();
@@ -244,6 +257,17 @@ public sealed class WindowsMicLevelMonitor : IDisposable
             }
         }
     }
+
+    private static string FormatWaveInError(int mmResult) => mmResult switch
+    {
+        2 => "No microphone device was detected. Connect a microphone and try again.", // MMSYSERR_BADDEVICEID
+        4 => "Microphone is currently in use by another application.", // MMSYSERR_ALLOCATED
+        6 => "No audio capture driver is available for the selected microphone.", // MMSYSERR_NODRIVER
+        7 => "Not enough memory to start microphone capture.", // MMSYSERR_NOMEM
+        12 => "Microphone access is disabled. Check Windows Privacy & Security microphone settings.", // MMSYSERR_NOTENABLED
+        32 => "Microphone format is not supported by the device.", // WAVERR_BADFORMAT
+        _ => $"Microphone preview unavailable (Windows audio code {mmResult}). Check microphone permissions and device settings.",
+    };
 
     private void StopLocked()
     {
