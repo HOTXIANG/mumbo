@@ -117,6 +117,7 @@ struct VoiceSession {
     channel_switch_inbox: ChannelSwitchInbox,
     #[cfg(not(feature = "livekit"))]
     loopback: LoopbackController,
+    bvc: crate::bvc_voiceprint::BvcFfiController,
     last_error: Option<String>,
 }
 
@@ -148,6 +149,7 @@ impl VoiceSession {
             channel_switch_validator: ChannelSwitchValidator::default(),
             channel_switch_inbox: ChannelSwitchInbox::default(),
             loopback: LoopbackController::new(),
+            bvc: crate::bvc_voiceprint::BvcFfiController::new(),
             last_error: None,
         }
     }
@@ -166,6 +168,7 @@ impl VoiceSession {
             active_room: None,
             active_channel_id: None,
             active_identity: None,
+            bvc: crate::bvc_voiceprint::BvcFfiController::new(),
             last_error: None,
         }
     }
@@ -1658,6 +1661,362 @@ pub unsafe extern "C" fn mumbo_voice_set_loopback_gain(
     result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
 }
 
+/// Starts a local 5-10 s BVC L2a voiceprint enrollment session.
+///
+/// Privacy guarantee: voiceprints stay strictly on-device (`0600` on Unix),
+/// are never uploaded, and are never logged. No directory or file is created
+/// until [`mumbo_voice_bvc_enrollment_finalize`] succeeds.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `model_id` and `store_dir` must be NULL or valid NUL-terminated UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_bvc_enrollment_start(
+    handle: *mut MumboVoiceHandle,
+    model_id: *const c_char,
+    store_dir: *const c_char,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        let model_opt = if model_id.is_null() {
+            None
+        } else {
+            // SAFETY: `model_id` is non-null and caller guarantees NUL-termination.
+            match unsafe { CStr::from_ptr(model_id) }.to_str() {
+                Ok(s) => Some(s),
+                Err(_) => return MUMBO_VOICE_ERR_UTF8,
+            }
+        };
+        let store_dir_opt = if store_dir.is_null() {
+            None
+        } else {
+            // SAFETY: `store_dir` is non-null and caller guarantees NUL-termination.
+            match unsafe { CStr::from_ptr(store_dir) }.to_str() {
+                Ok(s) => Some(s),
+                Err(_) => return MUMBO_VOICE_ERR_UTF8,
+            }
+        };
+
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        match session.bvc.enrollment_start(model_opt, store_dir_opt) {
+            Ok(()) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(crate::bvc_voiceprint::VoiceprintError::InvalidModel(_))
+            | Err(crate::bvc_voiceprint::VoiceprintError::InvalidFormat(_)) => {
+                session.last_error = Some("invalid voiceprint enrollment argument".to_string());
+                MUMBO_VOICE_ERR_INVALID_ARG
+            }
+            Err(_) => {
+                session.last_error = Some("failed starting voiceprint enrollment".to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Appends mono 48 kHz PCM16 samples to the active BVC L2a enrollment session.
+///
+/// Raw PCM is strictly bounded in memory and volatile-zeroized on finalize,
+/// cancel, delete, or handle destroy.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `pcm_ptr` must be NULL or point to at least `sample_count` readable `i16` values.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_bvc_enrollment_push_pcm16(
+    handle: *mut MumboVoiceHandle,
+    pcm_ptr: *const i16,
+    sample_count: usize,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || pcm_ptr.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        if sample_count > crate::bvc_voiceprint::MAX_ENROLLMENT_PUSH_SAMPLES {
+            return MUMBO_VOICE_ERR_INVALID_ARG;
+        }
+        let samples: &[i16] = if sample_count == 0 {
+            &[]
+        } else {
+            // SAFETY: `pcm_ptr` is non-null and caller guarantees `sample_count` readable elements.
+            unsafe { std::slice::from_raw_parts(pcm_ptr, sample_count) }
+        };
+
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        match session.bvc.enrollment_push_pcm16(samples) {
+            Ok(_) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(_) => {
+                session.last_error = Some("failed pushing voiceprint enrollment audio".to_string());
+                MUMBO_VOICE_ERR_INVALID_ARG
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Finalizes the active BVC L2a enrollment session, extracts an L2-normalized
+/// embedding locally, unconditionally zeroizes raw PCM, and persists atomically
+/// with owner-only permissions (`0600` on Unix).
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_bvc_enrollment_finalize(
+    handle: *mut MumboVoiceHandle,
+    now_unix_ms: u64,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        match session.bvc.enrollment_finalize(now_unix_ms) {
+            Ok(_) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(crate::bvc_voiceprint::VoiceprintError::InvalidDuration(_))
+            | Err(crate::bvc_voiceprint::VoiceprintError::EnrollmentCancelled)
+            | Err(crate::bvc_voiceprint::VoiceprintError::EnrollmentFinalized)
+            | Err(crate::bvc_voiceprint::VoiceprintError::ZeroNorm) => {
+                session.last_error = Some("voiceprint enrollment requirements not met".to_string());
+                MUMBO_VOICE_ERR_INVALID_ARG
+            }
+            Err(_) => {
+                session.last_error = Some("failed persisting local voiceprint".to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Cancels any active BVC L2a enrollment session and volatile-zeroizes all
+/// buffered raw PCM immediately. Idempotent.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_bvc_enrollment_cancel(handle: *mut MumboVoiceHandle) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        session.bvc.enrollment_cancel();
+        session.last_error = None;
+        MUMBO_VOICE_OK
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Returns a heap-allocated NUL-terminated strictly redacted JSON object:
+/// `{ enrolled, model_id, duration_ms, updated_at_ms }`.
+/// Never contains embedding floats, raw file bytes, or private absolute paths.
+/// Caller must free the returned pointer with [`mumbo_voice_free_string`].
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_bvc_voiceprint_status_json(
+    handle: *mut MumboVoiceHandle,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        let status = session.bvc.voiceprint_status();
+        let json = match serde_json::to_string(&status) {
+            Ok(j) => j,
+            Err(_) => return ptr::null_mut(),
+        };
+        CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
+/// Cancels active enrollment, volatile-zeroizes in-memory embedding data, and
+/// zero-overwrites + deletes the local persisted voiceprint file.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_bvc_voiceprint_delete(handle: *mut MumboVoiceHandle) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        match session.bvc.voiceprint_delete() {
+            Ok(()) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(_) => {
+                session.last_error = Some("failed deleting local voiceprint".to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Updates sanitized BVC L2a cosine gate configuration from a UTF-8 JSON object
+/// describing `VoiceprintGateConfig`.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `config_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_bvc_set_l2a_config(
+    handle: *mut MumboVoiceHandle,
+    config_json: *const c_char,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || config_json.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `config_json` is non-null and caller guarantees NUL-termination.
+        let raw = match unsafe { CStr::from_ptr(config_json) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
+        if raw.len() > crate::bvc_voiceprint::MAX_L2A_CONFIG_JSON_BYTES {
+            return MUMBO_VOICE_ERR_INVALID_ARG;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        let cfg: crate::bvc_voiceprint::VoiceprintGateConfig = match serde_json::from_str(raw) {
+            Ok(c) => c,
+            Err(_) => {
+                session.last_error = Some("invalid BVC L2a config JSON".to_string());
+                return MUMBO_VOICE_ERR_JSON;
+            }
+        };
+        session.bvc.set_l2a_config(cfg);
+        session.last_error = None;
+        MUMBO_VOICE_OK
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Sets the requested voice enhancement tier (`off`, `fallback`, `standard`,
+/// `studio_ai`, `voice_lock_bvc`, `voice_isolation_pro_tse`) and optional
+/// `hi_res_bypass` flag.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `tier_name` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_bvc_set_tier(
+    handle: *mut MumboVoiceHandle,
+    tier_name: *const c_char,
+    hi_res_bypass: bool,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || tier_name.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `tier_name` is non-null and caller guarantees NUL-termination.
+        let raw = match unsafe { CStr::from_ptr(tier_name) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
+        let Some(tier) = crate::capture_pipeline::VoiceEnhancementTier::parse(raw) else {
+            return MUMBO_VOICE_ERR_INVALID_ARG;
+        };
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        session.bvc.set_tier(tier, hi_res_bypass);
+        session.last_error = None;
+        MUMBO_VOICE_OK
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Returns a heap-allocated NUL-terminated strictly redacted JSON object:
+/// `{ requested_tier, active_tier, degraded, degrade_count, rtf_ema,
+///    bypass_reason, fallback_reason, enrolled }`.
+/// Never contains embedding floats, raw file bytes, or private absolute paths.
+/// Caller must free the returned pointer with [`mumbo_voice_free_string`].
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_bvc_runtime_status_json(
+    handle: *mut MumboVoiceHandle,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        let status = session.bvc.runtime_status();
+        let json = match serde_json::to_string(&status) {
+            Ok(j) => j,
+            Err(_) => return ptr::null_mut(),
+        };
+        CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2777,5 +3136,201 @@ mod tests {
 
             mumbo_voice_destroy(handle);
         }
+    }
+
+    #[test]
+    fn ffi_bvc_voiceprint_null_safety_and_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "mumbo_ffi_bvc_roundtrip_sentinel_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_c = CString::new(dir.to_str().expect("utf8 dir")).unwrap();
+        let model_c = CString::new("bvc.speaker.campplus.v1").unwrap();
+        let bad_model_c = CString::new("unknown_model").unwrap();
+        let tier_bvc_c = CString::new("voice_lock_bvc").unwrap();
+        let tier_std_c = CString::new("standard").unwrap();
+        let tier_bad_c = CString::new("invalid_tier").unwrap();
+        let cfg_c = CString::new(
+            serde_json::json!({
+                "enabled": true,
+                "model": "cam_plus_plus",
+                "open_threshold": 0.65,
+                "release_threshold": 0.45,
+                "hold_duration_ms": 200,
+                "smoothing_window_frames": 3,
+                "floor_probability": 0.05
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bad_cfg_c = CString::new("{not-valid-json").unwrap();
+
+        unsafe {
+            // NULL pointer safety across all 9 exports.
+            assert_eq!(
+                mumbo_voice_bvc_enrollment_start(ptr::null_mut(), ptr::null(), ptr::null()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_bvc_enrollment_push_pcm16(ptr::null_mut(), ptr::null(), 0),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_bvc_enrollment_finalize(ptr::null_mut(), 0),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_bvc_enrollment_cancel(ptr::null_mut()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert!(mumbo_voice_bvc_voiceprint_status_json(ptr::null_mut()).is_null());
+            assert_eq!(
+                mumbo_voice_bvc_voiceprint_delete(ptr::null_mut()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_bvc_set_l2a_config(ptr::null_mut(), ptr::null()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_bvc_set_tier(ptr::null_mut(), ptr::null(), false),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert!(mumbo_voice_bvc_runtime_status_json(ptr::null_mut()).is_null());
+
+            let handle = mumbo_voice_create();
+            assert!(!handle.is_null());
+
+            // Initial redacted status.
+            let init_vp = read_and_free(mumbo_voice_bvc_voiceprint_status_json(handle));
+            assert_eq!(init_vp["enrolled"], false);
+            assert!(init_vp["model_id"].is_null());
+            assert_eq!(init_vp["duration_ms"], 0);
+            assert_eq!(init_vp["updated_at_ms"], 0);
+
+            // Invalid args rejected cleanly.
+            assert_eq!(
+                mumbo_voice_bvc_enrollment_start(handle, bad_model_c.as_ptr(), dir_c.as_ptr()),
+                MUMBO_VOICE_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                mumbo_voice_bvc_set_tier(handle, tier_bad_c.as_ptr(), false),
+                MUMBO_VOICE_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                mumbo_voice_bvc_set_l2a_config(handle, bad_cfg_c.as_ptr()),
+                MUMBO_VOICE_ERR_JSON
+            );
+            assert_eq!(
+                mumbo_voice_bvc_enrollment_push_pcm16(handle, ptr::null(), 16),
+                MUMBO_VOICE_ERR_NULL
+            );
+
+            // Start -> push -> cancel zeroes buffer and leaves unenrolled.
+            assert_eq!(
+                mumbo_voice_bvc_enrollment_start(handle, model_c.as_ptr(), dir_c.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let frame: Vec<i16> = (0..480)
+                .map(|i| {
+                    let t = i as f32 / 48_000.0;
+                    ((2.0 * std::f32::consts::PI * 240.0 * t).sin() * 14_000.0) as i16
+                })
+                .collect();
+            assert_eq!(
+                mumbo_voice_bvc_enrollment_push_pcm16(handle, frame.as_ptr(), frame.len()),
+                MUMBO_VOICE_OK
+            );
+            assert_eq!(mumbo_voice_bvc_enrollment_cancel(handle), MUMBO_VOICE_OK);
+            assert_eq!(
+                mumbo_voice_bvc_enrollment_finalize(handle, 1_766_000_000_000),
+                MUMBO_VOICE_ERR_INVALID_ARG
+            );
+
+            // Full round-trip: start -> push 5s -> finalize -> status -> set_l2a_config -> set_tier -> runtime_status -> delete.
+            assert_eq!(
+                mumbo_voice_bvc_enrollment_start(handle, model_c.as_ptr(), dir_c.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            // Push 500 x 10 ms frames = 5.0 s active speech.
+            for _ in 0..500 {
+                assert_eq!(
+                    mumbo_voice_bvc_enrollment_push_pcm16(handle, frame.as_ptr(), frame.len()),
+                    MUMBO_VOICE_OK
+                );
+            }
+            assert_eq!(
+                mumbo_voice_bvc_enrollment_finalize(handle, 1_766_000_123_456),
+                MUMBO_VOICE_OK
+            );
+
+            let enrolled_vp = read_and_free(mumbo_voice_bvc_voiceprint_status_json(handle));
+            let vp_text = enrolled_vp.to_string();
+            assert_eq!(enrolled_vp["enrolled"], true);
+            assert_eq!(enrolled_vp["model_id"], "bvc.speaker.campplus.v1");
+            assert_eq!(enrolled_vp["duration_ms"], 5_000);
+            assert_eq!(enrolled_vp["updated_at_ms"], 1_766_000_123_456u64);
+            assert_eq!(enrolled_vp.as_object().unwrap().len(), 4);
+            assert!(!vp_text.contains("mumbo_ffi_bvc_roundtrip_sentinel"));
+
+            assert_eq!(
+                mumbo_voice_bvc_set_l2a_config(handle, cfg_c.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            assert_eq!(
+                mumbo_voice_bvc_set_tier(handle, tier_bvc_c.as_ptr(), false),
+                MUMBO_VOICE_OK
+            );
+            let rt = read_and_free(mumbo_voice_bvc_runtime_status_json(handle));
+            let rt_text = rt.to_string();
+            assert_eq!(rt["requested_tier"], "voice_lock_bvc");
+            assert_eq!(rt["active_tier"], "voice_lock_bvc");
+            assert_eq!(rt["degraded"], false);
+            assert_eq!(rt["degrade_count"], 0);
+            assert_eq!(rt["bypass_reason"], "none");
+            assert_eq!(rt["enrolled"], true);
+            assert_eq!(rt.as_object().unwrap().len(), 8);
+            assert!(!rt_text.contains("mumbo_ffi_bvc_roundtrip_sentinel"));
+
+            // Also verify `standard` alias and hi_res_bypass flag.
+            assert_eq!(
+                mumbo_voice_bvc_set_tier(handle, tier_std_c.as_ptr(), true),
+                MUMBO_VOICE_OK
+            );
+            let rt_bypass = read_and_free(mumbo_voice_bvc_runtime_status_json(handle));
+            assert_eq!(rt_bypass["requested_tier"], "fallback");
+            assert_eq!(rt_bypass["bypass_reason"], "hi_res_mode");
+
+            // Confirm state_json does not leak voiceprint path or raw bytes.
+            let state_text = read_and_free(mumbo_voice_state_json(handle)).to_string();
+            assert!(!state_text.contains("mumbo_ffi_bvc_roundtrip_sentinel"));
+            assert!(!state_text.contains("voiceprint.bin"));
+            assert!(!state_text.contains("MBVP"));
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let vp_file = dir.join("voiceprint.bin");
+                assert!(vp_file.exists());
+                let mode = std::fs::metadata(&vp_file)
+                    .expect("vp meta")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+
+            // Delete removes persisted file and zeroes in-memory status.
+            assert_eq!(mumbo_voice_bvc_voiceprint_delete(handle), MUMBO_VOICE_OK);
+            assert!(!dir.join("voiceprint.bin").exists());
+            let after_del = read_and_free(mumbo_voice_bvc_voiceprint_status_json(handle));
+            assert_eq!(after_del["enrolled"], false);
+            assert!(after_del["model_id"].is_null());
+
+            mumbo_voice_destroy(handle);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

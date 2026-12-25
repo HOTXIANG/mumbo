@@ -267,10 +267,111 @@ float mumbo_voice_local_mic_preview_level(MumboVoiceHandle *handle);
 /**
  * Frees a string returned by mumbo_voice_state_json, mumbo_voice_qos_json,
  * mumbo_voice_list_audio_devices_json, mumbo_voice_poll_channel_switch_json,
- * or mumbo_voice_handle_channel_switch_rpc.
+ * mumbo_voice_handle_channel_switch_rpc,
+ * mumbo_voice_bvc_voiceprint_status_json, or
+ * mumbo_voice_bvc_runtime_status_json.
  * Safe to call with NULL.
  */
 void mumbo_voice_free_string(char *ptr);
+
+/**
+ * Starts a local 5-10 s BVC L2a voiceprint enrollment session.
+ * model_id: optional UTF-8 model kind/id (NULL or empty uses configured default).
+ * store_dir: optional UTF-8 local directory path (NULL uses platform default).
+ * Privacy guarantee: voiceprints stay strictly on-device (0600 on Unix), are
+ * never uploaded, and are never logged. No directory or file is created until
+ * mumbo_voice_bvc_enrollment_finalize succeeds.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_bvc_enrollment_start(
+    MumboVoiceHandle *handle,
+    const char *model_id,
+    const char *store_dir
+);
+
+/**
+ * Appends mono 48 kHz PCM16 capture samples to the active enrollment session.
+ * Raw PCM samples are held strictly in memory, capped at 10 s, and
+ * volatile-zeroized on finalize, cancel, delete, or handle destroy.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_bvc_enrollment_push_pcm16(
+    MumboVoiceHandle *handle,
+    const int16_t *pcm_ptr,
+    size_t sample_count
+);
+
+/**
+ * Finalizes the active enrollment session, extracts an L2-normalized embedding
+ * on-device, unconditionally zeroizes buffered raw PCM, and persists the
+ * voiceprint atomically with owner-only permissions (0600 on Unix).
+ * Pass now_unix_ms == 0 to use the current system wall-clock timestamp.
+ * Privacy guarantee: vector bytes never leave the device and are never logged.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_bvc_enrollment_finalize(
+    MumboVoiceHandle *handle,
+    uint64_t now_unix_ms
+);
+
+/**
+ * Cancels any active BVC L2a enrollment session and volatile-zeroizes all
+ * buffered raw PCM immediately. Idempotent.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_bvc_enrollment_cancel(MumboVoiceHandle *handle);
+
+/**
+ * Returns a heap-allocated NUL-terminated strictly redacted JSON object:
+ *   { "enrolled": bool, "model_id": string|null, "duration_ms": u64, "updated_at_ms": u64 }
+ * Privacy guarantee: NEVER contains embedding floats, raw file bytes, or
+ * private absolute file paths.
+ * Caller must release the returned pointer with mumbo_voice_free_string.
+ * Returns NULL if handle is NULL or serialization fails.
+ */
+char *mumbo_voice_bvc_voiceprint_status_json(MumboVoiceHandle *handle);
+
+/**
+ * Cancels active enrollment, volatile-zeroizes in-memory embedding data, and
+ * zero-overwrites + deletes the local persisted voiceprint file.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_bvc_voiceprint_delete(MumboVoiceHandle *handle);
+
+/**
+ * Updates sanitized BVC L2a cosine gate configuration from a UTF-8 JSON object
+ * describing VoiceprintGateConfig.
+ * Non-finite and out-of-range numeric fields are sanitized fail-safe.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_bvc_set_l2a_config(
+    MumboVoiceHandle *handle,
+    const char *config_json
+);
+
+/**
+ * Sets the requested voice enhancement tier ("off", "fallback", "standard",
+ * "studio_ai", "voice_lock_bvc", or "voice_isolation_pro_tse") and optional
+ * hi_res_bypass flag.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_bvc_set_tier(
+    MumboVoiceHandle *handle,
+    const char *tier_name,
+    bool hi_res_bypass
+);
+
+/**
+ * Returns a heap-allocated NUL-terminated strictly redacted JSON object:
+ *   { "requested_tier": string, "active_tier": string, "degraded": bool,
+ *     "degrade_count": u64, "rtf_ema": f32, "bypass_reason": string,
+ *     "fallback_reason": string|null, "enrolled": bool }
+ * Privacy guarantee: NEVER contains embedding floats, raw file bytes, or
+ * private absolute file paths.
+ * Caller must release the returned pointer with mumbo_voice_free_string.
+ * Returns NULL if handle is NULL or serialization fails.
+ */
+char *mumbo_voice_bvc_runtime_status_json(MumboVoiceHandle *handle);
 
 #ifdef __cplusplus
 }

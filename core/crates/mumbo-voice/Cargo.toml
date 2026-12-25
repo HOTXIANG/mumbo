@@ -19,6 +19,10 @@ livekit = ["dep:livekit", "dep:tokio", "dep:tokio-stream"]
 # Strictly outside `default = []` so default CI builds stay offline and free
 # of C++ ONNX Runtime dependencies.
 neural-aes-onnx = []
+# Optional L2a local speaker-embedding extractor hook (ADR 0006, Issue #434).
+# Strictly outside `default = []` so default CI builds stay offline and free
+# of C++ ONNX Runtime dependencies.
+bvc-l2a-onnx = []
 
 [dependencies]
 mumbo-core = { path = "../mumbo-core", default-features = false }
