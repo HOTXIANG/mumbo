@@ -22,10 +22,11 @@ use gtk4::{gdk, gdk_pixbuf, glib};
 use crate::api::MumboApiClient;
 use crate::attachments::{
     compute_gallery_window_size, compute_scaled_dimensions, fetch_attachment_with_cache,
-    format_byte_size, is_animated_gif, is_valid_attachment_id, resolve_image_dimensions_from_bytes,
-    sanitize_filename_with_ext, sniff_image_mime, AttachmentCache, AttachmentResponse,
-    AttachmentVariant, CompressedImage, DEFAULT_JPEG_QUALITY, MAX_IMAGE_DIMENSION,
-    MAX_UPLOAD_BYTES, MIN_JPEG_QUALITY,
+    format_byte_size, is_animated_gif, is_valid_attachment_id, normalize_image_mime_type,
+    resolve_image_dimensions_from_bytes, sanitize_filename_with_ext,
+    sanitize_original_download_error, sniff_image_mime, AttachmentCache, AttachmentResponse,
+    AttachmentVariant, CompressedImage, OriginalDownloadState, DEFAULT_JPEG_QUALITY,
+    MAX_IMAGE_DIMENSION, MAX_UPLOAD_BYTES, MIN_JPEG_QUALITY,
 };
 use crate::chat_presentation::{
     decide_quick_look_key_action, gallery_transition_frame, QuickLookKeyAction,
@@ -221,7 +222,7 @@ pub fn fetch_attachment_async<F>(
                 |if_none_match| {
                     client
                         .download_attachment(token, &attachment_id, variant, if_none_match)
-                        .map_err(|err| err.to_string())
+                        .map_err(|err| sanitize_original_download_error(&err.to_string()))
                 },
             )
         })();
@@ -326,12 +327,36 @@ pub fn prefetch_original_async(
     );
 }
 
+fn load_cached_original_from_disk(
+    cache: &AttachmentCache,
+    attachment_id: &str,
+    metadata: &HashMap<String, AttachmentResponse>,
+) -> Option<(Vec<u8>, String)> {
+    let path = match cache.original_download_state(attachment_id) {
+        OriginalDownloadState::Ready(path) => path,
+        _ => return None,
+    };
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mime = sniff_image_mime(&bytes)
+        .or_else(|| {
+            metadata
+                .get(attachment_id)
+                .and_then(|m| normalize_image_mime_type(&m.mime_type))
+        })
+        .unwrap_or("image/png")
+        .to_string();
+    Some((bytes, mime))
+}
+
 /// Opens a modal lightbox gallery window replicating Apple's
 /// `FullScreenImageGalleryView` (`macos-image-gallery-{light,dark}.png`).
 ///
-/// Prefetches `AttachmentVariant::Original` and resolves true pixel dimensions
-/// before calling `window.present()` so opening produces zero reload flicker
-/// and zero resize jump.
+/// Opens instantaneously from the local `0600` eager disk cache when `Ready`
+/// (with zero reload flicker or resize jump) and preloads already-cached
+/// siblings without blocking on unready siblings.
 pub fn present_gallery<W, F>(parent: &W, opts: GalleryOptions, on_cleanup: F)
 where
     W: IsA<gtk::Window>,
@@ -348,6 +373,15 @@ where
     }
     let start_index = opts.initial_index.min(valid_ids.len() - 1);
     let initial_id = valid_ids[start_index].clone();
+
+    // Prefer ready eager local disk cache for zero-wait instant open.
+    if let Some((bytes, mime)) =
+        load_cached_original_from_disk(&opts.cache, &initial_id, &opts.metadata)
+    {
+        let parent_win = parent.clone().upcast::<gtk::Window>();
+        present_gallery_with_preloaded(&parent_win, opts, Some((bytes, mime)), on_cleanup);
+        return;
+    }
 
     if let Some(cached) = opts.cache.get(
         &opts.server_url,
@@ -742,6 +776,30 @@ fn present_gallery_with_preloaded<F>(
         }
     }
 
+    // Preload any already-cached sibling images without blocking on unready siblings.
+    for sibling_id in &state.attachment_ids {
+        if sibling_id == &initial_id || state.textures.borrow().contains_key(sibling_id) {
+            continue;
+        }
+        let cached = load_cached_original_from_disk(&state.cache, sibling_id, &state.metadata)
+            .or_else(|| {
+                state
+                    .cache
+                    .get(
+                        &state.server_url,
+                        &state.identity,
+                        sibling_id,
+                        AttachmentVariant::Original,
+                    )
+                    .map(|entry| (entry.bytes, entry.mime_type))
+            });
+        if let Some((bytes, mime)) = cached {
+            if let Some(tex) = texture_from_bytes(&bytes, Some(&mime)) {
+                state.textures.borrow_mut().insert(sibling_id.clone(), tex);
+            }
+        }
+    }
+
     refresh_gallery_view(&state);
     let initial_settled = {
         let loaded = state.textures.borrow().contains_key(&initial_id);
@@ -766,7 +824,8 @@ fn cleanup_gallery_resources(state: &GalleryState) {
     state.textures.borrow_mut().clear();
     state.loading_ids.borrow_mut().clear();
     state.failed_ids.borrow_mut().clear();
-    state.cache.cleanup_temp_files();
+    // Do NOT delete eager `.original` disk cache temp files when merely closing Quick Look;
+    // `AttachmentCache` manages eviction and session-scoped cleanup deterministically.
     let maybe_provider = state.anim_provider.borrow_mut().take();
     if let (Some(provider), Some(display)) = (maybe_provider, gdk::Display::default()) {
         gtk::style_context_remove_provider_for_display(&display, &provider);
@@ -984,8 +1043,22 @@ fn ensure_current_loaded(state: &Rc<GalleryState>) {
     let Some(id) = current_id(state) else {
         return;
     };
-    if state.closed.get()
-        || state.textures.borrow().contains_key(&id)
+    if state.closed.get() {
+        return;
+    }
+    if !state.textures.borrow().contains_key(&id) {
+        if let Some((bytes, mime)) =
+            load_cached_original_from_disk(&state.cache, &id, &state.metadata)
+        {
+            if let Some(tex) = texture_from_bytes(&bytes, Some(&mime)) {
+                state.textures.borrow_mut().insert(id.clone(), tex);
+                state.failed_ids.borrow_mut().remove(&id);
+                refresh_gallery_view(state);
+                return;
+            }
+        }
+    }
+    if state.textures.borrow().contains_key(&id)
         || state.failed_ids.borrow().contains(&id)
         || !state.loading_ids.borrow_mut().insert(id.clone())
     {

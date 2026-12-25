@@ -14,55 +14,130 @@
 
     <Grid x:Name="RootContainer">
         <!-- Single frameless image view (1 attachment, hairline 0.75px inner stroke) -->
-        <Button x:Name="SingleImageButton"
-                Padding="0"
-                BorderThickness="0"
-                Background="Transparent"
-                CornerRadius="16"
-                MinWidth="44"
-                MinHeight="44"
-                Visibility="Collapsed"
-                AutomationProperties.Name="Image attachment"
-                ToolTipService.ToolTip="Click or press Space to preview"
-                Click="SingleImageButton_Click">
-            <Border x:Name="SingleImageBorder"
+        <!-- Sibling container ensures Retry pill Button is NOT nested inside SingleImageButton. -->
+        <Grid x:Name="SingleImageContainer"
+              Visibility="Collapsed">
+            <Button x:Name="SingleImageButton"
+                    Padding="0"
+                    BorderThickness="0"
+                    Background="Transparent"
                     CornerRadius="16"
-                    BorderThickness="0.75"
                     MinWidth="44"
                     MinHeight="44"
-                    MaxWidth="280"
-                    MaxHeight="240">
-                <Grid x:Name="SingleImageStage"
-                      MinWidth="44"
-                      MinHeight="44"
-                      MaxWidth="280"
-                      MaxHeight="240">
-                    <Image x:Name="SingleImageView"
-                           Stretch="Uniform"
-                           Visibility="Collapsed" />
-                    <ProgressRing x:Name="SingleLoadingRing"
-                                  Width="22"
-                                  Height="22"
+                    AutomationProperties.Name="Image attachment"
+                    ToolTipService.ToolTip="Click or press Space to preview"
+                    Click="SingleImageButton_Click">
+                <Border x:Name="SingleImageBorder"
+                        CornerRadius="16"
+                        BorderThickness="0.75"
+                        MinWidth="44"
+                        MinHeight="44"
+                        MaxWidth="280"
+                        MaxHeight="240">
+                    <Grid x:Name="SingleImageStage"
+                          MinWidth="44"
+                          MinHeight="44"
+                          MaxWidth="280"
+                          MaxHeight="240">
+                        <Image x:Name="SingleImageView"
+                               Stretch="Uniform"
+                               Visibility="Collapsed" />
+                        <ProgressRing x:Name="SingleLoadingRing"
+                                      Width="22"
+                                      Height="22"
+                                      IsActive="False"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                        <StackPanel x:Name="SingleFailurePanel"
+                                    Spacing="4"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    Visibility="Collapsed">
+                            <FontIcon x:Name="SingleFailureIcon"
+                                      Glyph="&#xEB9F;"
+                                      FontSize="20"
+                                      HorizontalAlignment="Center" />
+                            <TextBlock x:Name="SingleFailureText"
+                                       Text="Failed to load"
+                                       FontSize="11"
+                                       HorizontalAlignment="Center" />
+                        </StackPanel>
+                    </Grid>
+                </Border>
+            </Button>
+
+            <!-- Bottom-right dark-frosted downloading pill (only shown when state == Downloading) -->
+            <Border x:Name="SingleDownloadingBadge"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Bottom"
+                    Margin="0,0,8,8"
+                    Padding="8,4"
+                    CornerRadius="12"
+                    Background="#75000000"
+                    BorderBrush="#3DFFFFFF"
+                    BorderThickness="0.75"
+                    IsHitTestVisible="False"
+                    Visibility="Collapsed">
+                <StackPanel Orientation="Horizontal"
+                            Spacing="5"
+                            VerticalAlignment="Center">
+                    <ProgressRing x:Name="SingleDownloadingRing"
+                                  Width="10"
+                                  Height="10"
                                   IsActive="False"
-                                  HorizontalAlignment="Center"
+                                  Foreground="#FFFFFFFF"
                                   VerticalAlignment="Center" />
-                    <StackPanel x:Name="SingleFailurePanel"
-                                Spacing="4"
-                                HorizontalAlignment="Center"
-                                VerticalAlignment="Center"
-                                Visibility="Collapsed">
-                        <FontIcon x:Name="SingleFailureIcon"
-                                  Glyph="&#xEB9F;"
-                                  FontSize="20"
-                                  HorizontalAlignment="Center" />
-                        <TextBlock x:Name="SingleFailureText"
-                                   Text="Failed to load"
-                                   FontSize="11"
-                                   HorizontalAlignment="Center" />
-                    </StackPanel>
-                </Grid>
+                    <TextBlock Text="Downloading…"
+                               FontSize="10"
+                               FontWeight="SemiBold"
+                               Foreground="#FFFFFFFF"
+                               TextWrapping="NoWrap"
+                               VerticalAlignment="Center" />
+                </StackPanel>
             </Border>
-        </Button>
+
+            <!-- Bottom-right red-tinted frosted Retry pill (sibling Button, WCAG AA >= 4.5:1) -->
+            <Button x:Name="SingleRetryButton"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Bottom"
+                    Margin="0,0,8,8"
+                    Padding="9,4"
+                    MinWidth="0"
+                    MinHeight="0"
+                    CornerRadius="12"
+                    Background="#D9B91C1C"
+                    BorderBrush="#4DFFFFFF"
+                    BorderThickness="0.75"
+                    Foreground="#FFFFFFFF"
+                    Visibility="Collapsed"
+                    AutomationProperties.Name="Retry download"
+                    AutomationProperties.HelpText="Activate to retry downloading full-resolution image"
+                    ToolTipService.ToolTip="Retry downloading full-resolution image"
+                    Click="SingleRetryButton_Click">
+                <Button.Resources>
+                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#E6991B1B" />
+                    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#F27F1D1D" />
+                    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#66FFFFFF" />
+                    <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#80FFFFFF" />
+                </Button.Resources>
+                <StackPanel Orientation="Horizontal"
+                            Spacing="4"
+                            VerticalAlignment="Center">
+                    <FontIcon Glyph="&#xE72C;"
+                              FontSize="10"
+                              Foreground="#FFFFFFFF"
+                              VerticalAlignment="Center" />
+                    <TextBlock Text="Retry"
+                               FontSize="10"
+                               FontWeight="SemiBold"
+                               Foreground="#FFFFFFFF"
+                               TextWrapping="NoWrap"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+            </Button>
+        </Grid>
 
         <!-- Multi-image fanned Photo Stack mode (default for 2+ images) -->
         <Grid x:Name="StackModeRoot"
@@ -189,6 +264,78 @@
                           Foreground="#FFFFFFFF"
                           HorizontalAlignment="Center"
                           VerticalAlignment="Center" />
+            </Button>
+
+            <!-- Bottom-right dark-frosted downloading pill for active top card -->
+            <Border x:Name="StackDownloadingBadge"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Bottom"
+                    Margin="0,0,26,18"
+                    Padding="8,4"
+                    CornerRadius="12"
+                    Background="#75000000"
+                    BorderBrush="#3DFFFFFF"
+                    BorderThickness="0.75"
+                    IsHitTestVisible="False"
+                    Visibility="Collapsed">
+                <StackPanel Orientation="Horizontal"
+                            Spacing="5"
+                            VerticalAlignment="Center">
+                    <ProgressRing x:Name="StackDownloadingRing"
+                                  Width="10"
+                                  Height="10"
+                                  IsActive="False"
+                                  Foreground="#FFFFFFFF"
+                                  VerticalAlignment="Center" />
+                    <TextBlock Text="Downloading…"
+                               FontSize="10"
+                               FontWeight="SemiBold"
+                               Foreground="#FFFFFFFF"
+                               TextWrapping="NoWrap"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+            </Border>
+
+            <!-- Bottom-right red-tinted frosted Retry pill (sibling Button, WCAG AA >= 4.5:1) -->
+            <Button x:Name="StackRetryButton"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Bottom"
+                    Margin="0,0,26,18"
+                    Padding="9,4"
+                    MinWidth="0"
+                    MinHeight="0"
+                    CornerRadius="12"
+                    Background="#D9B91C1C"
+                    BorderBrush="#4DFFFFFF"
+                    BorderThickness="0.75"
+                    Foreground="#FFFFFFFF"
+                    Visibility="Collapsed"
+                    AutomationProperties.Name="Retry download"
+                    AutomationProperties.HelpText="Activate to retry downloading full-resolution image"
+                    ToolTipService.ToolTip="Retry downloading full-resolution image"
+                    Click="StackRetryButton_Click">
+                <Button.Resources>
+                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#E6991B1B" />
+                    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#F27F1D1D" />
+                    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#66FFFFFF" />
+                    <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#80FFFFFF" />
+                </Button.Resources>
+                <StackPanel Orientation="Horizontal"
+                            Spacing="4"
+                            VerticalAlignment="Center">
+                    <FontIcon Glyph="&#xE72C;"
+                              FontSize="10"
+                              Foreground="#FFFFFFFF"
+                              VerticalAlignment="Center" />
+                    <TextBlock Text="Retry"
+                               FontSize="10"
+                               FontWeight="SemiBold"
+                               Foreground="#FFFFFFFF"
+                               TextWrapping="NoWrap"
+                               VerticalAlignment="Center" />
+                </StackPanel>
             </Button>
         </Grid>
 

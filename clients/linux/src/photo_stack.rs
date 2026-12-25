@@ -13,9 +13,10 @@
 //!   opening `present_gallery` with all sibling IDs and originating widget bounds.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use gtk4 as gtk;
 use gtk4::prelude::*;
@@ -23,8 +24,10 @@ use gtk4::{gdk, glib, graphene, gsk};
 
 use crate::api::MumboApiClient;
 use crate::attachments::{
-    compute_aspect_fit_dimensions, AttachmentCache, AttachmentResponse, AttachmentVariant,
-    IMAGE_MIN_TAP_SIZE, INLINE_IMAGE_MAX_HEIGHT, INLINE_IMAGE_MAX_WIDTH,
+    compute_aspect_fit_dimensions, sanitize_original_download_error, AttachmentCache,
+    AttachmentResponse, AttachmentVariant, OriginalDownloadState, OriginalDownloadStateChange,
+    OriginalDownloaderFn, QuickLookOpenGate, IMAGE_MIN_TAP_SIZE, INLINE_IMAGE_MAX_HEIGHT,
+    INLINE_IMAGE_MAX_WIDTH,
 };
 use crate::chat_presentation::{
     classify_photo_stack_drag, decide_quick_look_key_action, PhotoStackDragLock, PhotoStackMode,
@@ -33,7 +36,241 @@ use crate::chat_presentation::{
     PHOTO_STACK_H_MARGIN, PHOTO_STACK_MAX_VISIBLE_LAYERS, PHOTO_STACK_SWIPE_THRESHOLD_PX,
     PHOTO_STACK_V_MARGIN,
 };
-use crate::image_gallery::{fetch_attachment_async, prefetch_original_async, texture_from_bytes};
+use crate::image_gallery::{fetch_attachment_async, texture_from_bytes};
+
+/// Builds a shared, zero-secret [`OriginalDownloaderFn`] backed by `MumboApiClient`.
+pub fn make_original_downloader(
+    api_client: Option<MumboApiClient>,
+    bearer_token: Option<String>,
+) -> OriginalDownloaderFn {
+    Arc::new(move |attachment_id, if_none_match| {
+        let client = api_client
+            .as_ref()
+            .ok_or_else(|| "Unable to reach server".to_string())?;
+        let token = bearer_token
+            .as_deref()
+            .ok_or_else(|| "Download failed".to_string())?;
+        client
+            .download_attachment(
+                token,
+                attachment_id,
+                AttachmentVariant::Original,
+                if_none_match,
+            )
+            .map_err(|err| sanitize_original_download_error(&err.to_string()))
+    })
+}
+
+#[derive(Clone)]
+struct OriginalBadgeWidgets {
+    downloading_pill: gtk::Box,
+    downloading_spinner: gtk::Spinner,
+    retry_button: gtk::Button,
+}
+
+#[derive(Clone)]
+struct OriginalBadgeWeak {
+    downloading_pill: glib::WeakRef<gtk::Box>,
+    downloading_spinner: glib::WeakRef<gtk::Spinner>,
+    retry_button: glib::WeakRef<gtk::Button>,
+}
+
+impl OriginalBadgeWidgets {
+    fn downgrade(&self) -> OriginalBadgeWeak {
+        OriginalBadgeWeak {
+            downloading_pill: self.downloading_pill.downgrade(),
+            downloading_spinner: self.downloading_spinner.downgrade(),
+            retry_button: self.retry_button.downgrade(),
+        }
+    }
+}
+
+/// Builds **non-nested** sibling overlays for `.original` download status:
+/// - `Idle` -> both hidden (NO perpetual spinner on LRU eviction!)
+/// - `Downloading` -> dark-frosted pill (`rgba(0,0,0,0.46)`, `0.75px` border, white spinner + `"Downloading…"`)
+/// - `Failed` -> red-tinted frosted button (`rgba(215,0,21,0.82)`, white icon + `"Retry"`)
+/// - `Ready` -> both hidden
+fn build_original_status_badges(
+    compact: bool,
+    margin_end: i32,
+    margin_bottom: i32,
+) -> OriginalBadgeWidgets {
+    let downloading_pill = gtk::Box::new(gtk::Orientation::Horizontal, if compact { 4 } else { 5 });
+    downloading_pill.add_css_class("mumbo-original-downloading-badge");
+    if compact {
+        downloading_pill.add_css_class("mumbo-original-downloading-badge-compact");
+    }
+    downloading_pill.set_can_target(false);
+    downloading_pill.set_halign(gtk::Align::End);
+    downloading_pill.set_valign(gtk::Align::End);
+    downloading_pill.set_margin_end(margin_end);
+    downloading_pill.set_margin_bottom(margin_bottom);
+    downloading_pill.set_visible(false);
+
+    let downloading_spinner = gtk::Spinner::new();
+    downloading_spinner.add_css_class("mumbo-original-badge-spinner");
+    downloading_spinner.set_size_request(12, 12);
+    downloading_spinner.set_valign(gtk::Align::Center);
+
+    let downloading_label = gtk::Label::new(Some("Downloading\u{2026}"));
+    downloading_label.set_valign(gtk::Align::Center);
+    downloading_label.set_single_line_mode(true);
+    downloading_pill.append(&downloading_spinner);
+    downloading_pill.append(&downloading_label);
+
+    let retry_button = gtk::Button::new();
+    retry_button.add_css_class("mumbo-original-retry-btn");
+    if compact {
+        retry_button.add_css_class("mumbo-original-retry-btn-compact");
+    }
+    retry_button.add_css_class("flat");
+    retry_button.set_focusable(true);
+    retry_button.set_halign(gtk::Align::End);
+    retry_button.set_valign(gtk::Align::End);
+    retry_button.set_margin_end(margin_end);
+    retry_button.set_margin_bottom(margin_bottom);
+    retry_button.set_tooltip_text(Some("Retry downloading full-resolution image"));
+    retry_button.update_property(&[gtk::accessible::Property::Label("Retry download")]);
+    retry_button.set_visible(false);
+
+    let retry_content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    retry_content.set_valign(gtk::Align::Center);
+    let retry_icon = gtk::Image::from_icon_name("view-refresh-symbolic");
+    retry_icon.set_pixel_size(11);
+    let retry_label = gtk::Label::new(Some("Retry"));
+    retry_label.set_single_line_mode(true);
+    retry_content.append(&retry_icon);
+    retry_content.append(&retry_label);
+    retry_button.set_child(Some(&retry_content));
+
+    OriginalBadgeWidgets {
+        downloading_pill,
+        downloading_spinner,
+        retry_button,
+    }
+}
+
+fn apply_original_badge_state(badge: &OriginalBadgeWeak, state: &OriginalDownloadState) {
+    match state {
+        OriginalDownloadState::Downloading => {
+            if let Some(spin) = badge.downloading_spinner.upgrade() {
+                spin.start();
+            }
+            if let Some(pill) = badge.downloading_pill.upgrade() {
+                pill.set_visible(true);
+            }
+            if let Some(btn) = badge.retry_button.upgrade() {
+                btn.set_visible(false);
+            }
+        }
+        OriginalDownloadState::Failed(reason) => {
+            if let Some(spin) = badge.downloading_spinner.upgrade() {
+                spin.stop();
+            }
+            if let Some(pill) = badge.downloading_pill.upgrade() {
+                pill.set_visible(false);
+            }
+            if let Some(btn) = badge.retry_button.upgrade() {
+                let tip = format!("{reason}. Click to retry downloading full-resolution image.");
+                btn.set_tooltip_text(Some(&tip));
+                btn.set_visible(true);
+            }
+        }
+        OriginalDownloadState::Idle | OriginalDownloadState::Ready(_) => {
+            if let Some(spin) = badge.downloading_spinner.upgrade() {
+                spin.stop();
+            }
+            if let Some(pill) = badge.downloading_pill.upgrade() {
+                pill.set_visible(false);
+            }
+            if let Some(btn) = badge.retry_button.upgrade() {
+                btn.set_visible(false);
+            }
+        }
+    }
+}
+
+fn apply_card_a11y_for_state(
+    widget: &gtk::Button,
+    base_label: &str,
+    state: &OriginalDownloadState,
+) {
+    match state {
+        OriginalDownloadState::Downloading => {
+            let label = format!("{base_label}. Downloading full-resolution image");
+            widget.update_property(&[gtk::accessible::Property::Label(&label)]);
+            widget.set_tooltip_text(Some("Downloading full-resolution image"));
+        }
+        OriginalDownloadState::Failed(reason) => {
+            let label = format!("{base_label}. Full-resolution download failed");
+            widget.update_property(&[gtk::accessible::Property::Label(&label)]);
+            let tip = format!("{reason}. Activate to retry downloading full-resolution image.");
+            widget.set_tooltip_text(Some(&tip));
+        }
+        OriginalDownloadState::Idle => {
+            widget.update_property(&[gtk::accessible::Property::Label(base_label)]);
+            widget.set_tooltip_text(Some(
+                "Click or press Space to download full-resolution image",
+            ));
+        }
+        OriginalDownloadState::Ready(_) => {
+            widget.update_property(&[gtk::accessible::Property::Label(base_label)]);
+            widget.set_tooltip_text(Some("Click or press Space to open Quick Look"));
+        }
+    }
+}
+
+fn trigger_retry_original(
+    cache: &Arc<AttachmentCache>,
+    server_url: &str,
+    identity: &str,
+    attachment_id: &str,
+    api_client: &Option<MumboApiClient>,
+    bearer_token: &Option<String>,
+) {
+    if api_client.is_none() || bearer_token.is_none() {
+        return;
+    }
+    let dl = make_original_downloader(api_client.clone(), bearer_token.clone());
+    cache.retry_original_download(server_url, identity, attachment_id, dl);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_card_activate(
+    cache: &Arc<AttachmentCache>,
+    server_url: &str,
+    identity: &str,
+    attachment_ids: &[String],
+    active_index: usize,
+    api_client: &Option<MumboApiClient>,
+    bearer_token: &Option<String>,
+    on_open: &OpenGalleryFn,
+    bounds: Option<(i32, i32, i32, i32)>,
+    focus_ref: Option<glib::WeakRef<gtk::Widget>>,
+) {
+    let Some(active_id) = attachment_ids.get(active_index) else {
+        return;
+    };
+    let state = cache.original_download_state(active_id);
+    match QuickLookOpenGate::evaluate(&state) {
+        QuickLookOpenGate::Allowed(_) => {
+            on_open(attachment_ids.to_vec(), active_index, bounds, focus_ref);
+        }
+        QuickLookOpenGate::BlockedDownloading => {
+            // Stay blocked while downloading `.original`.
+        }
+        QuickLookOpenGate::BlockedNotReady | QuickLookOpenGate::RetryRequired(_) => {
+            trigger_retry_original(
+                cache,
+                server_url,
+                identity,
+                active_id,
+                api_client,
+                bearer_token,
+            );
+        }
+    }
+}
 
 /// Inputs needed to build an inline single-image card or multi-image Photo Stack.
 pub struct PhotoStackOptions {
@@ -103,7 +340,7 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     window: &W,
     opts: &PhotoStackOptions,
     on_open: &OpenGalleryFn,
-) -> gtk::Button {
+) -> gtk::Overlay {
     let att_id = opts.attachment_ids[0].clone();
     let known_dims = opts.metadata.get(&att_id).map(|m| (m.width, m.height));
     let (init_w, init_h) = known_dims
@@ -117,6 +354,14 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
         })
         .is_some();
 
+    // Outer overlay keeps downloading pill & Retry button strictly as non-nested
+    // siblings outside the clickable `gtk::Button`.
+    let outer_overlay = gtk::Overlay::new();
+    outer_overlay.set_size_request(
+        init_w.max(IMAGE_MIN_TAP_SIZE) as i32,
+        init_h.max(IMAGE_MIN_TAP_SIZE) as i32,
+    );
+
     let button = gtk::Button::new();
     button.add_css_class("mumbo-single-image-card");
     button.add_css_class("flat");
@@ -126,41 +371,50 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
         init_h.max(IMAGE_MIN_TAP_SIZE) as i32,
     );
     button.set_overflow(gtk::Overflow::Hidden);
-    button.set_tooltip_text(Some("Click or press Space to open Quick Look"));
-    button.update_property(&[gtk::accessible::Property::Label("Image attachment")]);
 
-    let overlay = gtk::Overlay::new();
-    overlay.set_size_request(init_w as i32, init_h as i32);
+    let inner_overlay = gtk::Overlay::new();
+    inner_overlay.set_size_request(init_w as i32, init_h as i32);
 
     let picture = gtk::Picture::new();
     picture.set_content_fit(gtk::ContentFit::Contain);
     picture.set_can_shrink(true);
     picture.set_size_request(init_w as i32, init_h as i32);
     picture.set_visible(false);
-    overlay.set_child(Some(&picture));
+    inner_overlay.set_child(Some(&picture));
 
     let spinner = gtk::Spinner::new();
     spinner.set_halign(gtk::Align::Center);
     spinner.set_valign(gtk::Align::Center);
     spinner.set_visible(true);
     spinner.start();
-    overlay.add_overlay(&spinner);
+    inner_overlay.add_overlay(&spinner);
 
     let fail_box = build_load_error_placeholder();
-    overlay.add_overlay(&fail_box);
-    button.set_child(Some(&overlay));
+    inner_overlay.add_overlay(&fail_box);
+    button.set_child(Some(&inner_overlay));
+    outer_overlay.set_child(Some(&button));
+
+    let badges = build_original_status_badges(false, 8, 8);
+    outer_overlay.add_overlay(&badges.downloading_pill);
+    outer_overlay.add_overlay(&badges.retry_button);
+    let badges_weak = badges.downgrade();
+
+    let init_state = opts.cache.original_download_state(&att_id);
+    apply_original_badge_state(&badges_weak, &init_state);
+    apply_card_a11y_for_state(&button, "Image attachment", &init_state);
 
     let expected_cache_gen = opts.cache.generation();
     let cache_cb = Arc::clone(&opts.cache);
+    let outer_weak_sz = outer_overlay.downgrade();
     let btn_weak = button.downgrade();
-    let overlay_weak = overlay.downgrade();
+    let overlay_weak = inner_overlay.downgrade();
     let pic_weak = picture.downgrade();
     let spin_weak = spinner.downgrade();
     let fail_weak = fail_box.downgrade();
     fetch_attachment_async(
         opts.server_url.clone(),
         opts.identity.clone(),
-        att_id,
+        att_id.clone(),
         AttachmentVariant::Thumb,
         Arc::clone(&opts.cache),
         opts.api_client.clone(),
@@ -190,11 +444,13 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
                                 if let Some(ov) = overlay_weak.upgrade() {
                                     ov.set_size_request(fit_w as i32, fit_h as i32);
                                 }
+                                let tap_w = fit_w.max(IMAGE_MIN_TAP_SIZE) as i32;
+                                let tap_h = fit_h.max(IMAGE_MIN_TAP_SIZE) as i32;
                                 if let Some(btn) = btn_weak.upgrade() {
-                                    btn.set_size_request(
-                                        fit_w.max(IMAGE_MIN_TAP_SIZE) as i32,
-                                        fit_h.max(IMAGE_MIN_TAP_SIZE) as i32,
-                                    );
+                                    btn.set_size_request(tap_w, tap_h);
+                                }
+                                if let Some(outer) = outer_weak_sz.upgrade() {
+                                    outer.set_size_request(tap_w, tap_h);
                                 }
                             }
                         }
@@ -212,21 +468,95 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
         },
     );
 
+    // Subscribe to `.original` state updates outside lock and apply on GTK main loop.
+    let (obs_tx, obs_rx) = mpsc::channel::<OriginalDownloadStateChange>();
+    let obs_tx = Mutex::new(obs_tx);
+    let watched_id = att_id.clone();
+    let observer_id = opts.cache.subscribe_original_state(Arc::new(move |change| {
+        if change.attachment_id == watched_id {
+            if let Ok(tx) = obs_tx.lock() {
+                let _ = tx.send(change.clone());
+            }
+        }
+    }));
+    let obs_cache = Arc::clone(&opts.cache);
+    let obs_btn_weak = button.downgrade();
+    let obs_badges_weak = badges_weak.clone();
+    glib::timeout_add_local(Duration::from_millis(32), move || {
+        let Some(btn) = obs_btn_weak.upgrade() else {
+            obs_cache.unsubscribe_original_state(observer_id);
+            return glib::ControlFlow::Break;
+        };
+        loop {
+            match obs_rx.try_recv() {
+                Ok(change) => {
+                    apply_original_badge_state(&obs_badges_weak, &change.state);
+                    apply_card_a11y_for_state(&btn, "Image attachment", &change.state);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    obs_cache.unsubscribe_original_state(observer_id);
+                    return glib::ControlFlow::Break;
+                }
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+
+    // Non-nested Retry button handler: re-enqueues `.original` at front of queue.
+    let retry_cache = Arc::clone(&opts.cache);
+    let retry_url = opts.server_url.clone();
+    let retry_identity = opts.identity.clone();
+    let retry_att = att_id.clone();
+    let retry_client = opts.api_client.clone();
+    let retry_token = opts.bearer_token.clone();
+    badges.retry_button.connect_clicked(move |_| {
+        trigger_retry_original(
+            &retry_cache,
+            &retry_url,
+            &retry_identity,
+            &retry_att,
+            &retry_client,
+            &retry_token,
+        );
+    });
+
     let win_weak = window.upcast_ref::<gtk::Widget>().downgrade();
     let open_click = Rc::clone(on_open);
     let ids_click = opts.attachment_ids.clone();
+    let click_cache = Arc::clone(&opts.cache);
+    let click_url = opts.server_url.clone();
+    let click_identity = opts.identity.clone();
+    let click_client = opts.api_client.clone();
+    let click_token = opts.bearer_token.clone();
     button.connect_clicked(move |btn| {
         let bounds = win_weak
             .upgrade()
             .and_then(|w| widget_bounds_in_window(btn, &w));
         let focus_ref = btn.clone().upcast::<gtk::Widget>().downgrade();
-        open_click(ids_click.clone(), 0, bounds, Some(focus_ref));
+        handle_card_activate(
+            &click_cache,
+            &click_url,
+            &click_identity,
+            &ids_click,
+            0,
+            &click_client,
+            &click_token,
+            &open_click,
+            bounds,
+            Some(focus_ref),
+        );
     });
 
     let win_weak_key = window.upcast_ref::<gtk::Widget>().downgrade();
     let open_key = Rc::clone(on_open);
     let ids_key = opts.attachment_ids.clone();
     let btn_weak_key = button.downgrade();
+    let key_cache = Arc::clone(&opts.cache);
+    let key_url = opts.server_url.clone();
+    let key_identity = opts.identity.clone();
+    let key_client = opts.api_client.clone();
+    let key_token = opts.bearer_token.clone();
     let key_ctrl = gtk::EventControllerKey::new();
     key_ctrl.connect_key_pressed(move |_, key, _, mods| {
         let Some(name) = key.name() else {
@@ -246,34 +576,31 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
             } else {
                 (None, None)
             };
-            open_key(ids_key.clone(), 0, bounds, focus_ref);
+            handle_card_activate(
+                &key_cache,
+                &key_url,
+                &key_identity,
+                &ids_key,
+                0,
+                &key_client,
+                &key_token,
+                &open_key,
+                bounds,
+                focus_ref,
+            );
             return glib::Propagation::Stop;
         }
         glib::Propagation::Proceed
     });
     button.add_controller(key_ctrl);
 
-    // Prefetch `Original` on hover and propagate interaction lock to timeline.
+    // Propagate hover interaction lock to timeline; leaving NEVER cancels eager downloads.
     let single_motion = gtk::EventControllerMotion::new();
-    let pf_url = opts.server_url.clone();
-    let pf_id = opts.identity.clone();
-    let pf_att = opts.attachment_ids[0].clone();
-    let pf_cache = Arc::clone(&opts.cache);
-    let pf_client = opts.api_client.clone();
-    let pf_token = opts.bearer_token.clone();
     let lock_enter = opts.on_drag_active.clone();
     single_motion.connect_enter(move |_, _, _| {
         if let Some(ref cb) = lock_enter {
             cb(true);
         }
-        prefetch_original_async(
-            pf_url.clone(),
-            pf_id.clone(),
-            pf_att.clone(),
-            Arc::clone(&pf_cache),
-            pf_client.clone(),
-            pf_token.clone(),
-        );
     });
     let lock_leave = opts.on_drag_active.clone();
     single_motion.connect_leave(move |_| {
@@ -281,9 +608,9 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
             cb(false);
         }
     });
-    button.add_controller(single_motion);
+    outer_overlay.add_controller(single_motion);
 
-    button
+    outer_overlay
 }
 
 #[derive(Clone)]
@@ -316,6 +643,9 @@ struct DeckRuntime {
     badge_label_weak: glib::WeakRef<gtk::Label>,
     mode_stack_weak: glib::WeakRef<gtk::Stack>,
     stack_root_weak: glib::WeakRef<gtk::Overlay>,
+    stack_orig_badge: OriginalBadgeWeak,
+    grid_orig_badges: RefCell<HashMap<String, Vec<OriginalBadgeWeak>>>,
+    grid_tile_buttons: RefCell<HashMap<String, Vec<(glib::WeakRef<gtk::Button>, String)>>>,
     window_weak: glib::WeakRef<gtk::Widget>,
     on_open: OpenGalleryFn,
     layer_cards: RefCell<Vec<LayerCardWeak>>,
@@ -403,6 +733,14 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     next_chevron.set_visible(false);
     stack_overlay.add_overlay(&next_chevron);
 
+    // Non-nested `.original` download status pill & Retry button for the active top card.
+    let stack_orig_badges =
+        build_original_status_badges(false, PHOTO_STACK_H_MARGIN + 8, PHOTO_STACK_V_MARGIN + 8);
+    stack_overlay.add_overlay(&stack_orig_badges.downloading_pill);
+    stack_overlay.set_clip_overlay(&stack_orig_badges.downloading_pill, false);
+    stack_overlay.add_overlay(&stack_orig_badges.retry_button);
+    stack_overlay.set_clip_overlay(&stack_orig_badges.retry_button, false);
+
     let layer_count = count.min(PHOTO_STACK_MAX_VISIBLE_LAYERS);
     let runtime = Rc::new(DeckRuntime {
         state: RefCell::new(PhotoStackState::new(count, 0, PhotoStackMode::Stack)),
@@ -424,6 +762,9 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         badge_label_weak: badge_label.downgrade(),
         mode_stack_weak: mode_stack.downgrade(),
         stack_root_weak: stack_overlay.downgrade(),
+        stack_orig_badge: stack_orig_badges.downgrade(),
+        grid_orig_badges: RefCell::new(HashMap::new()),
+        grid_tile_buttons: RefCell::new(HashMap::new()),
         window_weak: window.upcast_ref::<gtk::Widget>().downgrade(),
         on_open: Rc::clone(&on_open),
         layer_cards: RefCell::new(Vec::with_capacity(layer_count)),
@@ -484,18 +825,22 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     let mut grid_spinners: HashMap<String, Vec<glib::WeakRef<gtk::Spinner>>> = HashMap::new();
     let mut grid_fails: HashMap<String, Vec<glib::WeakRef<gtk::Box>>> = HashMap::new();
 
+    let mut grid_badges_map: HashMap<String, Vec<OriginalBadgeWeak>> = HashMap::new();
+    let mut grid_buttons_map: HashMap<String, Vec<(glib::WeakRef<gtk::Button>, String)>> =
+        HashMap::new();
+
     for (idx, att_id) in ids.iter().enumerate() {
+        let base_tile_label = format!("Photo {} of {count}", idx + 1);
+        // Outer overlay keeps downloading pill & Retry button strictly outside `tile` button.
+        let tile_outer = gtk::Overlay::new();
+        tile_outer.set_size_request(PHOTO_STACK_GRID_TILE_WIDTH, PHOTO_STACK_GRID_TILE_HEIGHT);
+
         let tile = gtk::Button::new();
         tile.add_css_class("mumbo-stack-grid-tile");
         tile.add_css_class("flat");
         tile.set_focusable(true);
         tile.set_size_request(PHOTO_STACK_GRID_TILE_WIDTH, PHOTO_STACK_GRID_TILE_HEIGHT);
         tile.set_overflow(gtk::Overflow::Hidden);
-        tile.set_tooltip_text(Some("Click or press Space to open Quick Look"));
-        tile.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Photo {} of {count}",
-            idx + 1
-        ))]);
 
         let tile_overlay = gtk::Overlay::new();
         tile_overlay.set_size_request(PHOTO_STACK_GRID_TILE_WIDTH, PHOTO_STACK_GRID_TILE_HEIGHT);
@@ -515,7 +860,42 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         let fail = build_load_error_placeholder();
         tile_overlay.add_overlay(&fail);
         tile.set_child(Some(&tile_overlay));
+        tile_outer.set_child(Some(&tile));
 
+        let tile_badges = build_original_status_badges(true, 6, 6);
+        tile_outer.add_overlay(&tile_badges.downloading_pill);
+        tile_outer.add_overlay(&tile_badges.retry_button);
+        let tile_badges_weak = tile_badges.downgrade();
+
+        let init_tile_state = opts.cache.original_download_state(att_id);
+        apply_original_badge_state(&tile_badges_weak, &init_tile_state);
+        apply_card_a11y_for_state(&tile, &base_tile_label, &init_tile_state);
+
+        let retry_cache_t = Arc::clone(&opts.cache);
+        let retry_url_t = opts.server_url.clone();
+        let retry_identity_t = opts.identity.clone();
+        let retry_att_t = att_id.clone();
+        let retry_client_t = opts.api_client.clone();
+        let retry_token_t = opts.bearer_token.clone();
+        tile_badges.retry_button.connect_clicked(move |_| {
+            trigger_retry_original(
+                &retry_cache_t,
+                &retry_url_t,
+                &retry_identity_t,
+                &retry_att_t,
+                &retry_client_t,
+                &retry_token_t,
+            );
+        });
+
+        grid_badges_map
+            .entry(att_id.clone())
+            .or_default()
+            .push(tile_badges_weak);
+        grid_buttons_map
+            .entry(att_id.clone())
+            .or_default()
+            .push((tile.downgrade(), base_tile_label));
         grid_pictures
             .entry(att_id.clone())
             .or_default()
@@ -532,18 +912,39 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         let win_weak_t = window.upcast_ref::<gtk::Widget>().downgrade();
         let open_t = Rc::clone(&on_open);
         let ids_t = ids.clone();
+        let cache_t = Arc::clone(&opts.cache);
+        let url_t = opts.server_url.clone();
+        let identity_t = opts.identity.clone();
+        let client_t = opts.api_client.clone();
+        let token_t = opts.bearer_token.clone();
         tile.connect_clicked(move |btn| {
             let bounds = win_weak_t
                 .upgrade()
                 .and_then(|w| widget_bounds_in_window(btn, &w));
             let focus_ref = btn.clone().upcast::<gtk::Widget>().downgrade();
-            open_t(ids_t.clone(), idx, bounds, Some(focus_ref));
+            handle_card_activate(
+                &cache_t,
+                &url_t,
+                &identity_t,
+                &ids_t,
+                idx,
+                &client_t,
+                &token_t,
+                &open_t,
+                bounds,
+                Some(focus_ref),
+            );
         });
 
         let win_weak_tk = window.upcast_ref::<gtk::Widget>().downgrade();
         let open_tk = Rc::clone(&on_open);
         let ids_tk = ids.clone();
         let tile_weak_k = tile.downgrade();
+        let cache_tk = Arc::clone(&opts.cache);
+        let url_tk = opts.server_url.clone();
+        let identity_tk = opts.identity.clone();
+        let client_tk = opts.api_client.clone();
+        let token_tk = opts.bearer_token.clone();
         let key_t = gtk::EventControllerKey::new();
         key_t.connect_key_pressed(move |_, key, _, mods| {
             let Some(name) = key.name() else {
@@ -563,7 +964,18 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                 } else {
                     (None, None)
                 };
-                open_tk(ids_tk.clone(), idx, bounds, focus_ref);
+                handle_card_activate(
+                    &cache_tk,
+                    &url_tk,
+                    &identity_tk,
+                    &ids_tk,
+                    idx,
+                    &client_tk,
+                    &token_tk,
+                    &open_tk,
+                    bounds,
+                    focus_ref,
+                );
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -572,8 +984,10 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
 
         let col = (idx % 2) as i32;
         let row = (idx / 2) as i32;
-        grid.attach(&tile, col, row, 1, 1);
+        grid.attach(&tile_outer, col, row, 1, 1);
     }
+    *runtime.grid_orig_badges.borrow_mut() = grid_badges_map;
+    *runtime.grid_tile_buttons.borrow_mut() = grid_buttons_map;
     grid_page.append(&grid);
 
     mode_stack.add_named(&stack_overlay, Some("stack"));
@@ -602,8 +1016,91 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         step_deck(&rt_next, 1);
     });
 
-    // Hover chevrons reveal smoothly on pointer enter/leave, prefetch top card
-    // `Original`, and notify the timeline to suppress swipe-for-timestamp.
+    // Non-nested stack Retry button retries the currently active top card at front of queue.
+    let rt_retry = Rc::clone(&runtime);
+    stack_orig_badges.retry_button.connect_clicked(move |_| {
+        let active_att = {
+            let mut st = rt_retry.state.borrow_mut();
+            st.clamp_to(rt_retry.attachment_ids.len());
+            rt_retry.attachment_ids.get(st.active_index()).cloned()
+        };
+        if let Some(att_id) = active_att {
+            trigger_retry_original(
+                &rt_retry.cache,
+                &rt_retry.server_url,
+                &rt_retry.identity,
+                &att_id,
+                &rt_retry.api_client,
+                &rt_retry.bearer_token,
+            );
+        }
+    });
+
+    // Subscribe to `.original` download state changes for all IDs in this deck/grid.
+    let (obs_tx, obs_rx) = mpsc::channel::<OriginalDownloadStateChange>();
+    let obs_tx = Mutex::new(obs_tx);
+    let watched_ids: HashSet<String> = ids.iter().cloned().collect();
+    let observer_id = opts.cache.subscribe_original_state(Arc::new(move |change| {
+        if watched_ids.contains(&change.attachment_id) {
+            if let Ok(tx) = obs_tx.lock() {
+                let _ = tx.send(change.clone());
+            }
+        }
+    }));
+    let obs_cache = Arc::clone(&opts.cache);
+    let rt_obs_weak = Rc::downgrade(&runtime);
+    glib::timeout_add_local(Duration::from_millis(32), move || {
+        let Some(rt) = rt_obs_weak.upgrade() else {
+            obs_cache.unsubscribe_original_state(observer_id);
+            return glib::ControlFlow::Break;
+        };
+        if rt.stack_root_weak.upgrade().is_none() {
+            obs_cache.unsubscribe_original_state(observer_id);
+            return glib::ControlFlow::Break;
+        }
+        let mut touched_active = false;
+        loop {
+            match obs_rx.try_recv() {
+                Ok(change) => {
+                    let badges_for_id = rt
+                        .grid_orig_badges
+                        .borrow()
+                        .get(&change.attachment_id)
+                        .cloned();
+                    if let Some(badges) = badges_for_id {
+                        for b in &badges {
+                            apply_original_badge_state(b, &change.state);
+                        }
+                    }
+                    let buttons_for_id = rt
+                        .grid_tile_buttons
+                        .borrow()
+                        .get(&change.attachment_id)
+                        .cloned();
+                    if let Some(btns) = buttons_for_id {
+                        for (btn_weak, base_label) in &btns {
+                            if let Some(btn) = btn_weak.upgrade() {
+                                apply_card_a11y_for_state(&btn, base_label, &change.state);
+                            }
+                        }
+                    }
+                    touched_active = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    obs_cache.unsubscribe_original_state(observer_id);
+                    return glib::ControlFlow::Break;
+                }
+            }
+        }
+        if touched_active {
+            render_deck(&rt);
+        }
+        glib::ControlFlow::Continue
+    });
+
+    // Hover chevrons reveal smoothly on pointer enter/leave and notify the
+    // timeline to suppress swipe-for-timestamp. Leaving NEVER cancels eager downloads.
     let motion = gtk::EventControllerMotion::new();
     let prev_enter = prev_chevron.downgrade();
     let next_enter = next_chevron.downgrade();
@@ -617,21 +1114,6 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         }
         if let Some(ref cb) = rt_enter.on_drag_active {
             cb(true);
-        }
-        let active_att = {
-            let mut st = rt_enter.state.borrow_mut();
-            st.clamp_to(rt_enter.attachment_ids.len());
-            rt_enter.attachment_ids.get(st.active_index()).cloned()
-        };
-        if let Some(att_id) = active_att {
-            prefetch_original_async(
-                rt_enter.server_url.clone(),
-                rt_enter.identity.clone(),
-                att_id,
-                Arc::clone(&rt_enter.cache),
-                rt_enter.api_client.clone(),
-                rt_enter.bearer_token.clone(),
-            );
         }
     });
     let prev_leave = prev_chevron.downgrade();
@@ -941,9 +1423,15 @@ fn open_active_card_gallery(runtime: &Rc<DeckRuntime>) {
     } else {
         (None, None)
     };
-    (runtime.on_open)(
-        runtime.attachment_ids.clone(),
+    handle_card_activate(
+        &runtime.cache,
+        &runtime.server_url,
+        &runtime.identity,
+        &runtime.attachment_ids,
         active_idx,
+        &runtime.api_client,
+        &runtime.bearer_token,
+        &runtime.on_open,
         bounds,
         focus_ref,
     );
@@ -954,15 +1442,33 @@ fn render_deck(runtime: &Rc<DeckRuntime>) {
         return;
     };
     // Extract state snapshot first and drop RefCell guards before touching GTK widgets.
-    let (badge, a11y, visible_indices) = {
+    let (badge, a11y, visible_indices, active_att_id) = {
         let mut st = runtime.state.borrow_mut();
         st.clamp_to(runtime.attachment_ids.len());
+        let active_id = runtime.attachment_ids.get(st.active_index()).cloned();
         (
             st.badge_text(),
             st.accessibility_summary(),
             st.visible_layer_indices(),
+            active_id,
         )
     };
+    let active_orig_state = active_att_id
+        .as_deref()
+        .map(|id| runtime.cache.original_download_state(id))
+        .unwrap_or(OriginalDownloadState::Idle);
+    apply_original_badge_state(&runtime.stack_orig_badge, &active_orig_state);
+
+    let full_a11y = match &active_orig_state {
+        OriginalDownloadState::Downloading => {
+            format!("{a11y}. Downloading full-resolution image")
+        }
+        OriginalDownloadState::Failed(_) => {
+            format!("{a11y}. Full-resolution download failed")
+        }
+        OriginalDownloadState::Idle | OriginalDownloadState::Ready(_) => a11y,
+    };
+
     let cards = runtime.layer_cards.borrow().clone();
     let drag_dx = runtime.drag_dx.get();
     let cx = runtime.card_w as f32 * 0.5;
@@ -972,7 +1478,7 @@ fn render_deck(runtime: &Rc<DeckRuntime>) {
         badge_label.set_text(&badge);
     }
     if let Some(stack_root) = runtime.stack_root_weak.upgrade() {
-        stack_root.update_property(&[gtk::accessible::Property::Label(&a11y)]);
+        stack_root.update_property(&[gtk::accessible::Property::Label(&full_a11y)]);
     }
 
     for (layer, card) in cards.iter().enumerate() {

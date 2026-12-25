@@ -67,6 +67,13 @@ data class NeoMumblePalette(
     val chatGlassPillBorder: Color,
     val imessagePhotoBadgeBg: Color = Color.Black.copy(alpha = 0.48f),
     val imessagePhotoBadgeBorder: Color = Color.White.copy(alpha = 0.24f),
+    // Eager `.original` download badges (`docs/ui-reference/imessage-chat/README.md` §6):
+    // Downloading pill uses exact #000000 @ 0.46f + 0.75dp #FFFFFF @ 0.24f border.
+    // Retry pill uses deep red #B71C1C @ 0.88f (WCAG AA >= 5.4:1 with white text even over pure white photos).
+    val imessageDownloadingBadgeBg: Color = Color.Black.copy(alpha = 0.46f),
+    val imessageDownloadingBadgeBorder: Color = Color.White.copy(alpha = 0.24f),
+    val imessageRetryBadgeBg: Color = Color(0xFFB71C1C).copy(alpha = 0.88f),
+    val imessageRetryBadgeBorder: Color = Color.White.copy(alpha = 0.30f),
     val imessagePhotoStackShadow: Color = Color.Black.copy(alpha = 0.14f),
     val imessageSingleImageBorder: Color = Color.Black.copy(alpha = 0.08f),
     val systemGray2: Color,

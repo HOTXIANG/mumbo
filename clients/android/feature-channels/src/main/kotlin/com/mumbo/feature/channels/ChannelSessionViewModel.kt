@@ -22,6 +22,7 @@ import com.mumbo.core.network.MoveChannelParticipantRequest
 import com.mumbo.core.network.MumboApiClient
 import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.MumboControlPlaneClient
+import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.core.network.PeerReadReceipt
 import com.mumbo.core.network.PublicEvent
 import com.mumbo.core.network.ReadCursorDto
@@ -39,6 +40,7 @@ import com.mumbo.core.voice.VoiceForegroundService
 import com.mumbo.core.voice.VoiceParticipant
 import com.mumbo.core.voice.VoiceTransport
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,6 +49,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -87,6 +90,10 @@ class ChannelSessionViewModel(
 
     private val _uiState = MutableStateFlow(ChannelSessionUiState(bookmarks = initialBookmarks))
     val uiState: StateFlow<ChannelSessionUiState> = _uiState.asStateFlow()
+
+    /** Per-attachment eager `.original` download states driven by [attachmentCache]. */
+    val originalDownloadStates: StateFlow<Map<String, OriginalDownloadState>> =
+        attachmentCache.originalStatesFlow
 
     private var apiClient: MumboControlPlaneClient? = null
     // Strictly private in-memory bearer tokens; never expose in UI state, logs, or cache keys.
@@ -1130,6 +1137,17 @@ class ChannelSessionViewModel(
         val bookmark = _uiState.value.activeBookmark
         val serverUrl = bookmark?.baseUrl.orEmpty()
         val identity = bookmark?.identity.orEmpty()
+        if (variant == AttachmentVariant.ORIGINAL) {
+            val localFile = attachmentCache.cachedOriginalFile(attachmentId)
+            if (localFile != null) {
+                val diskBytes = withContext(Dispatchers.IO) {
+                    runCatching { localFile.readBytes() }.getOrNull()
+                }
+                if (diskBytes != null && diskBytes.isNotEmpty()) {
+                    return diskBytes
+                }
+            }
+        }
         val cached = attachmentCache.get(attachmentId, variant, serverUrl, identity)
         val client = apiClient
         val token = activeJoinToken
@@ -1161,6 +1179,18 @@ class ChannelSessionViewModel(
                         serverUrl = serverUrl,
                         identity = identity,
                     )
+                    if (variant == AttachmentVariant.ORIGINAL) {
+                        withContext(Dispatchers.IO) {
+                            attachmentCache.storeOriginalFile(
+                                attachmentId = attachmentId,
+                                bytes = result.bytes,
+                                mimeType = result.mimeType,
+                                eTag = result.eTag,
+                                serverUrl = serverUrl,
+                                identity = identity,
+                            )
+                        }
+                    }
                     result.bytes
                 }
             }
@@ -1168,6 +1198,81 @@ class ChannelSessionViewModel(
             throw cancel
         } catch (netErr: MumboApiException.NetworkError) {
             cached?.bytes ?: throw netErr
+        }
+    }
+
+    fun originalDownloadState(attachmentId: String): OriginalDownloadState =
+        attachmentCache.originalState(attachmentId)
+
+    fun canOpenOriginal(attachmentId: String): Boolean =
+        attachmentCache.canOpenOriginal(attachmentId)
+
+    /**
+     * Enqueues bounded, deduplicated background `.original` downloads (caller supplies newest-first).
+     * Passive re-renders never auto-retry failed entries.
+     */
+    fun enqueueEagerOriginals(attachmentIds: List<String>) {
+        if (attachmentIds.isEmpty()) return
+        val scope = captureScope() ?: return
+        val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
+        val client = apiClient ?: return
+        val validIds = attachmentIds.filter { isValidAttachmentId(it) }
+        if (validIds.isEmpty()) return
+        attachmentCache.enqueueEagerOriginals(
+            attachmentIds = validIds,
+            serverUrl = scope.serverKey,
+            identity = scope.identity,
+        ) { attId ->
+            loadOriginalEntryForEagerQueue(attId, scope, token, client)
+        }
+    }
+
+    /** Enqueues a single `.original` download when an `Idle` / LRU-evicted card is tapped. */
+    fun enqueueOriginalDownload(attachmentId: String) {
+        if (!isValidAttachmentId(attachmentId)) return
+        enqueueEagerOriginals(listOf(attachmentId))
+    }
+
+    /** Explicitly retries a failed (or idle) `.original` download at the front of the queue. */
+    fun retryOriginalDownload(attachmentId: String) {
+        if (!isValidAttachmentId(attachmentId)) return
+        val scope = captureScope() ?: return
+        val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
+        val client = apiClient ?: return
+        attachmentCache.retryOriginal(
+            attachmentId = attachmentId,
+            serverUrl = scope.serverKey,
+            identity = scope.identity,
+        ) { attId ->
+            loadOriginalEntryForEagerQueue(attId, scope, token, client)
+        }
+    }
+
+    private suspend fun loadOriginalEntryForEagerQueue(
+        attachmentId: String,
+        scope: SessionScope,
+        token: String,
+        client: MumboControlPlaneClient,
+    ): AttachmentCache.CacheEntry? {
+        if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) {
+            throw CancellationException("Session scope invalidated")
+        }
+        return when (
+            val result = client.downloadAttachment(
+                joinToken = token,
+                attachmentId = attachmentId,
+                variant = AttachmentVariant.ORIGINAL,
+                ifNoneMatch = null,
+            )
+        ) {
+            is AttachmentDownloadResult.Data -> {
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) {
+                    throw CancellationException("Session scope invalidated")
+                }
+                AttachmentCache.CacheEntry(result.bytes, result.mimeType, result.eTag)
+            }
+
+            is AttachmentDownloadResult.NotModified -> null
         }
     }
 
@@ -1265,6 +1370,13 @@ class ChannelSessionViewModel(
                         channelReadCursorsByChannel = nextCursors,
                         unreadCountsByChannel = nextUnread,
                     )
+                }
+                // Eagerly enqueue `.original` downloads newest-first on timeline load.
+                val newestFirstIds = response.messages
+                    .sortedByDescending { it.seq }
+                    .flatMap { it.attachmentIds }
+                if (newestFirstIds.isNotEmpty()) {
+                    enqueueEagerOriginals(newestFirstIds)
                 }
                 if (canOverwriteUnread && !scope.joinToken.isNullOrBlank()) {
                     val latestServerMsg = response.messages.maxByOrNull { it.seq }
@@ -2408,6 +2520,9 @@ class ChannelSessionViewModel(
                         chatMessagesByChannel = current.chatMessagesByChannel + (targetChannelId to merged),
                         unreadCountsByChannel = nextUnread,
                     )
+                }
+                if (converted.attachmentIds.isNotEmpty()) {
+                    enqueueEagerOriginals(converted.attachmentIds)
                 }
                 if (isCurrentlyViewed && !isFromSelf && !activeJoinToken.isNullOrBlank()) {
                     scheduleChannelReadCursor(targetChannelId, converted.id, converted.seq)

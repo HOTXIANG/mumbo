@@ -1,5 +1,9 @@
 package com.mumbo.core.network
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import okhttp3.mockwebserver.MockResponse
@@ -15,6 +19,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermission
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class AttachmentApiAndCacheTest {
 
@@ -520,6 +533,368 @@ class AttachmentApiAndCacheTest {
             assertFalse(file.exists())
             assertNull(cache.getDimensions(validId1, AttachmentVariant.ORIGINAL, "https://mumbo.example", "maya"))
         } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `eager original downloads deduplicate enforce concurrency cap and ignore unhover cancel`() = runTest {
+        val tempDir = kotlin.io.path.createTempDirectory("mumbo-eager-conc-test").toFile()
+        val executor = Executors.newFixedThreadPool(8)
+        val dispatcher: CoroutineDispatcher = executor.asCoroutineDispatcher()
+        val cache = AttachmentCache(
+            maxDiskBytes = 1024L * 1024L,
+            maxDiskEntries = 16,
+            maxConcurrentEagerDownloads = 4,
+            diskBaseDir = tempDir,
+            dispatcher = dispatcher,
+        )
+        try {
+            val active = AtomicInteger(0)
+            val peak = AtomicInteger(0)
+            val startedIds = Collections.synchronizedList(mutableListOf<String>())
+            val gate = CompletableDeferred<Unit>()
+            val fourStarted = CountDownLatch(4)
+            val allDone = CountDownLatch(6)
+            val callsById = Collections.synchronizedMap(mutableMapOf<String, Int>())
+
+            cache.addOriginalStateListener { change ->
+                if (change.state is OriginalDownloadState.Ready) {
+                    allDone.countDown()
+                }
+            }
+
+            val ids = (1..6).map { "att_${it.toString(16).padStart(32, '0')}" }
+            // Include duplicate IDs to verify deduplication.
+            cache.enqueueEagerOriginals(ids + ids.take(3)) { id ->
+                callsById[id] = (callsById[id] ?: 0) + 1
+                val cur = active.incrementAndGet()
+                peak.updateAndGet { prev -> maxOf(prev, cur) }
+                startedIds.add(id)
+                fourStarted.countDown()
+                gate.await()
+                active.decrementAndGet()
+                AttachmentCache.CacheEntry(byteArrayOf(1, 2, 3, 4), "image/jpeg", "\"e-$id\"")
+            }
+
+            assertTrue("Expected 4 concurrent starts", fourStarted.await(5, TimeUnit.SECONDS))
+            assertEquals(4, cache.eagerActiveCount)
+            assertEquals(2, cache.eagerQueuedCount)
+            assertEquals(ids.take(4).toSet(), startedIds.toSet())
+            assertFalse("Downloading item must block open", cache.canOpenOriginal(ids[0]))
+            assertEquals(OriginalOpenGate.BlockedDownloading, cache.evaluateOpenGate(ids[0]))
+
+            // Unhover must never cancel eager downloads.
+            cache.cancelHoverPrefetch(ids[0])
+            assertEquals(4, cache.eagerActiveCount)
+
+            gate.complete(Unit)
+            assertTrue("Expected all 6 eager downloads to complete", allDone.await(5, TimeUnit.SECONDS))
+            assertTrue("Concurrency peak must be <= 4, was ${peak.get()}", peak.get() <= 4)
+            for (id in ids) {
+                assertEquals("Duplicate download for $id", 1, callsById[id])
+                assertTrue("Expected Ready for $id", cache.canOpenOriginal(id))
+            }
+            assertEquals(6, cache.readyOriginalFiles(ids).size)
+        } finally {
+            cache.clear()
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `stale epoch completion never clobbers new epoch file or state`() = runTest {
+        val tempDir = kotlin.io.path.createTempDirectory("mumbo-eager-epoch-test").toFile()
+        val executor = Executors.newFixedThreadPool(4)
+        val dispatcher: CoroutineDispatcher = executor.asCoroutineDispatcher()
+        val cache = AttachmentCache(
+            maxDiskBytes = 1024L * 1024L,
+            maxDiskEntries = 8,
+            maxConcurrentEagerDownloads = 4,
+            diskBaseDir = tempDir,
+            dispatcher = dispatcher,
+        )
+        try {
+            val oldStarted = CountDownLatch(1)
+            val releaseOld = CompletableDeferred<Unit>()
+            val newReady = CountDownLatch(1)
+
+            // Epoch 0 download starts and hangs before returning stale bytes.
+            cache.enqueueEagerOriginals(listOf(validId1)) { _ ->
+                oldStarted.countDown()
+                releaseOld.await()
+                AttachmentCache.CacheEntry(byteArrayOf(9, 9, 9), "image/jpeg", "\"old\"")
+            }
+            assertTrue(oldStarted.await(5, TimeUnit.SECONDS))
+
+            // Channel switch advances epoch and resets state to Idle.
+            val oldEpoch = cache.currentEpoch
+            cache.clearForChannelSwitch()
+            assertEquals(oldEpoch + 1L, cache.currentEpoch)
+            assertEquals(OriginalDownloadState.Idle, cache.originalState(validId1))
+
+            cache.addOriginalStateListener { change ->
+                if (change.attachmentId == validId1 && change.state is OriginalDownloadState.Ready) {
+                    newReady.countDown()
+                }
+            }
+
+            // Epoch 1 starts and completes cleanly with new bytes.
+            val newBytes = byteArrayOf(1, 2, 3, 4, 5)
+            cache.enqueueEagerOriginals(listOf(validId1)) { _ ->
+                AttachmentCache.CacheEntry(newBytes, "image/png", "\"new\"")
+            }
+            assertTrue(newReady.await(5, TimeUnit.SECONDS))
+            val epoch1File = cache.cachedOriginalFile(validId1)
+            assertNotNull(epoch1File)
+            assertArrayEquals(newBytes, epoch1File!!.readBytes())
+
+            // Release stale Epoch 0 download; it must NOT overwrite or delete Epoch 1's file/state.
+            releaseOld.complete(Unit)
+            Thread.sleep(150)
+
+            val stillFile = cache.cachedOriginalFile(validId1)
+            assertEquals(epoch1File.canonicalPath, stillFile?.canonicalPath)
+            assertTrue(epoch1File.exists())
+            assertArrayEquals(newBytes, epoch1File.readBytes())
+            assertTrue(cache.originalState(validId1) is OriginalDownloadState.Ready)
+        } finally {
+            cache.clear()
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `disk LRU eviction resets evicted entry to Idle and preserves 0700 dir and 0600 files`() = runTest {
+        val tempDir = kotlin.io.path.createTempDirectory("mumbo-eager-lru-test").toFile()
+        val cache = AttachmentCache(
+            maxDiskBytes = 10L,
+            maxDiskEntries = 4,
+            diskBaseDir = tempDir,
+        )
+        try {
+            val changes = Collections.synchronizedList(mutableListOf<OriginalDownloadStateChange>())
+            cache.addOriginalStateListener { changes.add(it) }
+
+            val file1 = cache.storeOriginalFile(validId1, byteArrayOf(1, 2, 3, 4, 5, 6), "image/jpeg")
+            assertNotNull(file1)
+            assertTrue(file1!!.exists())
+            assertEquals(OriginalDownloadState.Ready(file1), cache.originalState(validId1))
+
+            val activeDir = cache.currentDiskDirectory
+            assertNotNull(activeDir)
+            if (runCatching { Files.getPosixFilePermissions(activeDir!!.toPath()) }.isSuccess) {
+                val dirPerms = Files.getPosixFilePermissions(activeDir!!.toPath())
+                assertEquals(
+                    setOf(
+                        PosixFilePermission.OWNER_READ,
+                        PosixFilePermission.OWNER_WRITE,
+                        PosixFilePermission.OWNER_EXECUTE,
+                    ),
+                    dirPerms,
+                )
+                val filePerms = Files.getPosixFilePermissions(file1.toPath())
+                assertEquals(
+                    setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                    filePerms,
+                )
+            }
+
+            // Storing 6 bytes for validId2 exceeds 10-byte cap, evicting validId1 -> Idle (NOT Downloading).
+            val file2 = cache.storeOriginalFile(validId2, byteArrayOf(7, 8, 9, 10, 11, 12), "image/png")
+            assertNotNull(file2)
+            assertFalse("Evicted file1 should be deleted", file1.exists())
+            assertEquals(OriginalDownloadState.Idle, cache.originalState(validId1))
+            assertFalse(cache.canOpenOriginal(validId1))
+            assertTrue(cache.canOpenOriginal(validId2))
+            assertTrue(
+                "Expected Idle reset emitted for evicted validId1",
+                changes.any { it.attachmentId == validId1 && it.state is OriginalDownloadState.Idle },
+            )
+            assertNull(cache.originalStatesFlow.value[validId1])
+
+            // Server switch deletes 0700 directory and resets validId2 to Idle.
+            cache.clearForServerSwitch()
+            assertFalse(file2!!.exists())
+            assertFalse(activeDir!!.exists())
+            assertEquals(OriginalDownloadState.Idle, cache.originalState(validId2))
+        } finally {
+            cache.clear()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `failed original sanitizes secret error does not auto retry and retryOriginal jumps to front`() = runTest {
+        val tempDir = kotlin.io.path.createTempDirectory("mumbo-eager-retry-test").toFile()
+        val executor = Executors.newFixedThreadPool(2)
+        val dispatcher: CoroutineDispatcher = executor.asCoroutineDispatcher()
+        val cache = AttachmentCache(
+            maxDiskBytes = 1024L * 1024L,
+            maxDiskEntries = 8,
+            maxConcurrentEagerDownloads = 1,
+            diskBaseDir = tempDir,
+            dispatcher = dispatcher,
+        )
+        try {
+            val failLatch = CountDownLatch(1)
+            val failCount = AtomicInteger(0)
+            cache.addOriginalStateListener { change ->
+                if (change.attachmentId == validId1 && change.state is OriginalDownloadState.Failed) {
+                    failLatch.countDown()
+                }
+            }
+
+            cache.enqueueEagerOriginals(listOf(validId1)) { _ ->
+                failCount.incrementAndGet()
+                throw SocketTimeoutException("secret $sampleToken https://example.org/?token=$sampleToken")
+            }
+            assertTrue(failLatch.await(5, TimeUnit.SECONDS))
+            val failed = cache.originalState(validId1)
+            assertTrue(failed is OriginalDownloadState.Failed)
+            val message = (failed as OriginalDownloadState.Failed).message
+            assertEquals("Request timed out", message)
+            assertFalse(message.contains(sampleToken))
+            assertTrue(cache.evaluateOpenGate(validId1) is OriginalOpenGate.RetryRequired)
+
+            // Passive re-enqueue must NOT auto-retry Failed entry.
+            cache.enqueueEagerOriginals(listOf(validId1)) { _ ->
+                failCount.incrementAndGet()
+                AttachmentCache.CacheEntry(byteArrayOf(1), "image/jpeg", null)
+            }
+            Thread.sleep(100)
+            assertEquals(1, failCount.get())
+
+            // Block concurrency=1 slot with validId2, queue validId3, then retry validId1 at front.
+            val slotStarted = CountDownLatch(1)
+            val releaseSlot = CompletableDeferred<Unit>()
+            val order = Collections.synchronizedList(mutableListOf<String>())
+            val allDone = CountDownLatch(3)
+            val id3 = "att_33333333333333333333333333333333"
+
+            cache.addOriginalStateListener { change ->
+                if (change.state is OriginalDownloadState.Ready) {
+                    allDone.countDown()
+                }
+            }
+
+            cache.enqueueEagerOriginals(listOf(validId2, id3)) { id ->
+                order.add(id)
+                if (id == validId2) {
+                    slotStarted.countDown()
+                    releaseSlot.await()
+                }
+                AttachmentCache.CacheEntry(byteArrayOf(4, 5, 6), "image/jpeg", "\"ok\"")
+            }
+            assertTrue(slotStarted.await(5, TimeUnit.SECONDS))
+
+            cache.retryOriginal(validId1) { id ->
+                order.add(id)
+                AttachmentCache.CacheEntry(byteArrayOf(7, 8, 9), "image/jpeg", "\"retried\"")
+            }
+            releaseSlot.complete(Unit)
+            assertTrue(allDone.await(5, TimeUnit.SECONDS))
+            assertEquals("retryOriginal must jump ahead of queued id3", listOf(validId2, validId1, id3), order.toList())
+            assertTrue(cache.canOpenOriginal(validId1))
+
+            assertEquals("Network connection lost", AttachmentCache.sanitizedFailureMessage(IOException("leak $sampleToken")))
+            assertEquals(
+                "Download failed (HTTP 403)",
+                AttachmentCache.sanitizedFailureMessage(MumboApiException.HttpError(403, "forbidden", "token $sampleToken")),
+            )
+        } finally {
+            cache.clear()
+            executor.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `observer notifications fire outside cache lock including queued disk cache hits`() = runTest {
+        val tempDir = kotlin.io.path.createTempDirectory("mumbo-eager-lock-test").toFile()
+        val probeExecutor = Executors.newSingleThreadExecutor()
+        val cache = AttachmentCache(
+            maxDiskBytes = 1024L * 1024L,
+            maxDiskEntries = 8,
+            diskBaseDir = tempDir,
+        )
+        try {
+            val file = cache.storeOriginalFile(validId1, byteArrayOf(1, 2, 3), "image/jpeg")
+            assertNotNull(file)
+
+            var observerInvoked = false
+            var otherThreadAcquiredLock = false
+            cache.addOriginalStateListener {
+                observerInvoked = true
+                // A different thread calling a synchronized method on `cache` succeeds immediately
+                // ONLY if the observer callback is NOT invoked while holding `cache`'s internal lock.
+                val future = probeExecutor.submit<Int> { cache.diskEntryCount }
+                otherThreadAcquiredLock = runCatching { future.get(2, TimeUnit.SECONDS) >= 0 }.getOrDefault(false)
+            }
+
+            // Force a state mismatch by clearing flow observer check via remove + store + enqueue hit.
+            cache.remove(validId1, AttachmentVariant.ORIGINAL)
+            assertTrue(observerInvoked)
+            assertTrue("Lock must not be held during observer notification on remove", otherThreadAcquiredLock)
+
+            // Also verify queued disk-cache hit notification runs outside lock.
+            observerInvoked = false
+            otherThreadAcquiredLock = false
+            cache.storeOriginalFile(validId1, byteArrayOf(4, 5, 6), "image/jpeg")
+            assertTrue(observerInvoked)
+            assertTrue("Lock must not be held during observer notification on disk store", otherThreadAcquiredLock)
+
+            // Verify queued disk-cache hit emits Ready strictly outside lock without calling loader.
+            val blockerStarted = CountDownLatch(1)
+            val releaseBlocker = CompletableDeferred<Unit>()
+            val queuedHitNotified = CountDownLatch(1)
+            var queuedLoaderCalled = false
+            var queuedHitLockFree = false
+            val queuedCache = AttachmentCache(
+                maxDiskBytes = 1024L * 1024L,
+                maxDiskEntries = 8,
+                maxConcurrentEagerDownloads = 1,
+                diskBaseDir = tempDir,
+            )
+            try {
+                queuedCache.addOriginalStateListener { change ->
+                    if (change.attachmentId == validId2 && change.state is OriginalDownloadState.Ready) {
+                        val future = probeExecutor.submit<Int> { queuedCache.diskEntryCount }
+                        queuedHitLockFree = runCatching { future.get(2, TimeUnit.SECONDS) >= 0 }.getOrDefault(false)
+                        queuedHitNotified.countDown()
+                    }
+                }
+                queuedCache.enqueueEagerOriginals(listOf(validId1, validId2)) { id ->
+                    if (id == validId1) {
+                        blockerStarted.countDown()
+                        releaseBlocker.await()
+                    } else {
+                        queuedLoaderCalled = true
+                    }
+                    AttachmentCache.CacheEntry(byteArrayOf(9, 8, 7), "image/jpeg", null)
+                }
+                assertTrue(blockerStarted.await(5, TimeUnit.SECONDS))
+                // Populate validId2 on disk while it sits queued.
+                assertNotNull(queuedCache.storeOriginalFile(validId2, byteArrayOf(1, 2, 3), "image/png"))
+                releaseBlocker.complete(Unit)
+                assertTrue(queuedHitNotified.await(5, TimeUnit.SECONDS))
+                assertTrue("Lock must not be held during queued disk-cache hit notification", queuedHitLockFree)
+                assertFalse("Queued disk-cache hit must skip loader", queuedLoaderCalled)
+            } finally {
+                queuedCache.clear()
+            }
+
+            // Verify clearForChannelSwitch emits Idle outside lock.
+            observerInvoked = false
+            otherThreadAcquiredLock = false
+            cache.clearForChannelSwitch()
+            assertTrue(observerInvoked)
+            assertTrue("Lock must not be held during observer notification on clear", otherThreadAcquiredLock)
+        } finally {
+            cache.clear()
+            probeExecutor.shutdownNow()
             tempDir.deleteRecursively()
         }
     }

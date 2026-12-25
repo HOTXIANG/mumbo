@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Models;
+using Mumbo.Core.Services;
 using Mumbo.Windows.Services;
 
 namespace Mumbo.Windows.Controls;
@@ -28,13 +29,24 @@ public sealed record PhotoStackGalleryEventArgs(
 /// </summary>
 public sealed partial class PhotoStackControl : UserControl
 {
+    private sealed record GridTileOverlayRefs(
+        Button TileButton,
+        Border DownloadingBadge,
+        ProgressRing DownloadingRing,
+        Button RetryButton,
+        int Index,
+        int Total);
+
     private readonly List<string> _attachmentIds = new();
     private readonly Dictionary<string, BitmapImage> _bitmapCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, OriginalDownloadState> _originalStates = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, GridTileOverlayRefs> _gridTileOverlays = new(StringComparer.Ordinal);
     private readonly HashSet<string> _failedIds = new(StringComparer.Ordinal);
     private readonly List<CancellationTokenSource> _activeLoads = new();
 
     private Func<string, AttachmentVariant, CancellationToken, Task<byte[]>>? _loadBytesAsync;
     private Func<string, AttachmentResponse?>? _metadataProvider;
+    private Func<string, OriginalDownloadState>? _originalStateProvider;
     private int _currentIndex;
     private bool _isGridMode;
     private bool _animationsEnabled = true;
@@ -75,6 +87,12 @@ public sealed partial class PhotoStackControl : UserControl
     /// <summary>Raised on hover to prefetch <c>AttachmentVariant.Original</c> before opening Quick Look.</summary>
     public event EventHandler<string>? PrefetchRequested;
 
+    /// <summary>Raised when the user clicks the Retry pill or card on a failed <c>.original</c> download.</summary>
+    public event EventHandler<string>? RetryOriginalRequested;
+
+    /// <summary>Raised when the user activates an <c>Idle</c> image to re-enqueue its <c>.original</c> download.</summary>
+    public event EventHandler<string>? EnqueueOriginalRequested;
+
     /// <summary>Raised when this control gains or loses keyboard focus.</summary>
     public event EventHandler<bool>? MediaFocusChanged;
 
@@ -87,12 +105,13 @@ public sealed partial class PhotoStackControl : UserControl
     /// <summary>Gets whether the control is displaying the 2-column Grid layout.</summary>
     public bool IsGridMode => _isGridMode;
 
-    /// <summary>Binds attachment IDs, loader callbacks, and animation preference.</summary>
+    /// <summary>Binds attachment IDs, loader callbacks, animation preference, and optional <c>.original</c> state provider.</summary>
     public void Configure(
         IReadOnlyList<string> attachmentIds,
         Func<string, AttachmentVariant, CancellationToken, Task<byte[]>>? loadBytesAsync,
         Func<string, AttachmentResponse?>? metadataProvider,
-        bool animationsEnabled = true)
+        bool animationsEnabled = true,
+        Func<string, OriginalDownloadState>? originalStateProvider = null)
     {
         ArgumentNullException.ThrowIfNull(attachmentIds);
         CancelPendingLoads();
@@ -102,11 +121,119 @@ public sealed partial class PhotoStackControl : UserControl
         _attachmentIds.AddRange(attachmentIds);
         _loadBytesAsync = loadBytesAsync;
         _metadataProvider = metadataProvider;
+        _originalStateProvider = originalStateProvider;
         _animationsEnabled = animationsEnabled;
         _currentIndex = PhotoStackMath.ClampIndex(_currentIndex, _attachmentIds.Count);
 
+        _originalStates.Clear();
+        if (_originalStateProvider is not null)
+        {
+            foreach (string id in _attachmentIds)
+            {
+                _originalStates[id] = _originalStateProvider(id);
+            }
+        }
+
         RenderCurrentMode();
         UpdateAccessibilityName();
+    }
+
+    /// <summary>
+    /// Incrementally updates a single attachment's <c>.original</c> download badge and accessibility
+    /// metadata without discarding cached thumbnails or resetting stack/grid UI state.
+    /// </summary>
+    public void UpdateOriginalDownloadState(string attachmentId, OriginalDownloadState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        if (_isDisposed || !_attachmentIds.Contains(attachmentId, StringComparer.Ordinal))
+        {
+            return;
+        }
+
+        _originalStates[attachmentId] = state;
+
+        if (_attachmentIds.Count == 1)
+        {
+            ApplyBadgeVisual(SingleDownloadingBadge, SingleDownloadingRing, SingleRetryButton, state);
+            UpdateSingleAccessibility(state);
+            return;
+        }
+
+        if (_isGridMode)
+        {
+            if (_gridTileOverlays.TryGetValue(attachmentId, out GridTileOverlayRefs? refs))
+            {
+                ApplyBadgeVisual(refs.DownloadingBadge, refs.DownloadingRing, refs.RetryButton, state);
+                UpdateGridTileAccessibility(refs, state);
+            }
+        }
+        else
+        {
+            string? topId = CurrentAttachmentId;
+            if (string.Equals(topId, attachmentId, StringComparison.Ordinal))
+            {
+                ApplyBadgeVisual(StackDownloadingBadge, StackDownloadingRing, StackRetryButton, state);
+            }
+        }
+
+        UpdateAccessibilityName();
+    }
+
+    private OriginalDownloadState GetOriginalState(string attachmentId)
+    {
+        if (_originalStates.TryGetValue(attachmentId, out OriginalDownloadState? state))
+        {
+            return state;
+        }
+
+        if (_originalStateProvider is not null)
+        {
+            OriginalDownloadState queried = _originalStateProvider(attachmentId);
+            _originalStates[attachmentId] = queried;
+            return queried;
+        }
+
+        return OriginalDownloadState.Idle;
+    }
+
+    private string? CurrentAttachmentId =>
+        _attachmentIds.Count == 0
+            ? null
+            : _attachmentIds[PhotoStackMath.ClampIndex(_currentIndex, _attachmentIds.Count)];
+
+    private static void ApplyBadgeVisual(
+        Border downloadingBadge,
+        ProgressRing downloadingRing,
+        Button retryButton,
+        OriginalDownloadState state)
+    {
+        switch (state.Status)
+        {
+            case OriginalDownloadStatus.Downloading:
+                downloadingBadge.Visibility = Visibility.Visible;
+                downloadingRing.IsActive = true;
+                retryButton.Visibility = Visibility.Collapsed;
+                break;
+
+            case OriginalDownloadStatus.Failed:
+                downloadingBadge.Visibility = Visibility.Collapsed;
+                downloadingRing.IsActive = false;
+                retryButton.Visibility = Visibility.Visible;
+                string tooltip = string.IsNullOrWhiteSpace(state.ErrorMessage)
+                    ? "Retry downloading full-resolution image"
+                    : $"{state.ErrorMessage} — click to retry";
+                ToolTipService.SetToolTip(retryButton, tooltip);
+                break;
+
+            case OriginalDownloadStatus.Idle:
+            case OriginalDownloadStatus.Ready:
+            default:
+                // CRITICAL: Idle (including after LRU eviction) shows NO perpetual spinner.
+                downloadingBadge.Visibility = Visibility.Collapsed;
+                downloadingRing.IsActive = false;
+                retryButton.Visibility = Visibility.Collapsed;
+                break;
+        }
     }
 
     /// <summary>Updates the active animation preference without discarding cached bitmaps.</summary>
@@ -128,6 +255,7 @@ public sealed partial class PhotoStackControl : UserControl
     public void CancelPendingLoads()
     {
         _isDisposed = true;
+        // Single-owner CTS disposal: only cancel here; LoadThumbnailAsync disposes in its finally.
         foreach (CancellationTokenSource cts in _activeLoads)
         {
             try
@@ -137,15 +265,21 @@ public sealed partial class PhotoStackControl : UserControl
             catch (ObjectDisposedException)
             {
             }
-
-            cts.Dispose();
         }
 
         _activeLoads.Clear();
+        SingleDownloadingRing.IsActive = false;
+        SingleDownloadingBadge.Visibility = Visibility.Collapsed;
+        SingleRetryButton.Visibility = Visibility.Collapsed;
+        StackDownloadingRing.IsActive = false;
+        StackDownloadingBadge.Visibility = Visibility.Collapsed;
+        StackRetryButton.Visibility = Visibility.Collapsed;
         SingleImageView.Source = null;
         StackDeckCanvas.Children.Clear();
         PhotoGridContainer.Children.Clear();
         PhotoGridContainer.RowDefinitions.Clear();
+        _gridTileOverlays.Clear();
+        _originalStates.Clear();
         _bitmapCache.Clear();
         _failedIds.Clear();
     }
@@ -211,7 +345,7 @@ public sealed partial class PhotoStackControl : UserControl
     {
         if (_attachmentIds.Count == 0)
         {
-            SingleImageButton.Visibility = Visibility.Collapsed;
+            SingleImageContainer.Visibility = Visibility.Collapsed;
             StackModeRoot.Visibility = Visibility.Collapsed;
             GridModeRoot.Visibility = Visibility.Collapsed;
             return;
@@ -221,12 +355,12 @@ public sealed partial class PhotoStackControl : UserControl
         {
             StackModeRoot.Visibility = Visibility.Collapsed;
             GridModeRoot.Visibility = Visibility.Collapsed;
-            SingleImageButton.Visibility = Visibility.Visible;
+            SingleImageContainer.Visibility = Visibility.Visible;
             RenderSingleImage(_attachmentIds[0]);
             return;
         }
 
-        SingleImageButton.Visibility = Visibility.Collapsed;
+        SingleImageContainer.Visibility = Visibility.Collapsed;
         if (_isGridMode)
         {
             StackModeRoot.Visibility = Visibility.Collapsed;
@@ -254,6 +388,10 @@ public sealed partial class PhotoStackControl : UserControl
         SingleImageStage.Height = height;
         SingleImageView.Width = width;
         SingleImageView.Height = height;
+
+        OriginalDownloadState origState = GetOriginalState(attachmentId);
+        ApplyBadgeVisual(SingleDownloadingBadge, SingleDownloadingRing, SingleRetryButton, origState);
+        UpdateSingleAccessibility(origState);
 
         if (_bitmapCache.TryGetValue(attachmentId, out BitmapImage? cached))
         {
@@ -320,6 +458,10 @@ public sealed partial class PhotoStackControl : UserControl
         _currentIndex = PhotoStackMath.ClampIndex(_currentIndex, count);
         StackCounterText.Text = PhotoStackMath.FormatCounterBadge(_currentIndex, count);
         UpdateHoverChevrons();
+        if (CurrentAttachmentId is string activeTopId)
+        {
+            ApplyBadgeVisual(StackDownloadingBadge, StackDownloadingRing, StackRetryButton, GetOriginalState(activeTopId));
+        }
 
         IReadOnlyList<(int AttachmentIndex, int LayerDepth)> layers =
             PhotoStackMath.ComputeVisibleLayerOrder(_currentIndex, count, PhotoStackMetrics.MaxVisibleLayers);
@@ -443,6 +585,7 @@ public sealed partial class PhotoStackControl : UserControl
     {
         PhotoGridContainer.Children.Clear();
         PhotoGridContainer.RowDefinitions.Clear();
+        _gridTileOverlays.Clear();
 
         int count = _attachmentIds.Count;
         GridCountText.Text = $"{count} photos";
@@ -516,12 +659,120 @@ public sealed partial class PhotoStackControl : UserControl
                 CornerRadius = new CornerRadius(PhotoStackMetrics.GridCornerRadius),
                 Content = tileBorder,
             };
-            AutomationProperties.SetName(tileButton, $"Photo {i + 1} of {count}");
             tileButton.Click += (_, _) => RaiseGalleryRequest(capturedIndex, tileButton);
 
-            Grid.SetRow(tileButton, i / 2);
-            Grid.SetColumn(tileButton, i % 2);
-            PhotoGridContainer.Children.Add(tileButton);
+            // Sibling overlay container so Retry pill Button is NEVER nested inside tileButton.
+            var tileDownloadingRing = new ProgressRing
+            {
+                Width = 9,
+                Height = 9,
+                IsActive = false,
+                Foreground = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var tileDownloadingBadge = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 6, 6),
+                Padding = new Thickness(7, 3.5, 7, 3.5),
+                CornerRadius = new CornerRadius(11),
+                Background = BrushFromArgb(0x75, 0x00, 0x00, 0x00),
+                BorderBrush = BrushFromArgb(0x3D, 0xFF, 0xFF, 0xFF),
+                BorderThickness = new Thickness(0.75),
+                IsHitTestVisible = false,
+                Visibility = Visibility.Collapsed,
+                Child = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 4,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Children =
+                    {
+                        tileDownloadingRing,
+                        new TextBlock
+                        {
+                            Text = "Downloading…",
+                            FontSize = 9.5,
+                            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                            Foreground = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                            TextWrapping = TextWrapping.NoWrap,
+                            VerticalAlignment = VerticalAlignment.Center,
+                        },
+                    },
+                },
+            };
+
+            string capturedAttachmentId = attachmentId;
+            var tileRetryButton = new Button
+            {
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 6, 6),
+                Padding = new Thickness(7, 3.5, 7, 3.5),
+                MinWidth = 0,
+                MinHeight = 0,
+                CornerRadius = new CornerRadius(11),
+                Background = BrushFromArgb(0xD9, 0xB9, 0x1C, 0x1C),
+                BorderBrush = BrushFromArgb(0x4D, 0xFF, 0xFF, 0xFF),
+                BorderThickness = new Thickness(0.75),
+                Foreground = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                Visibility = Visibility.Collapsed,
+                Content = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 3.5,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Children =
+                    {
+                        new FontIcon
+                        {
+                            Glyph = "\uE72C",
+                            FontSize = 9.5,
+                            Foreground = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                            VerticalAlignment = VerticalAlignment.Center,
+                        },
+                        new TextBlock
+                        {
+                            Text = "Retry",
+                            FontSize = 9.5,
+                            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                            Foreground = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                            TextWrapping = TextWrapping.NoWrap,
+                            VerticalAlignment = VerticalAlignment.Center,
+                        },
+                    },
+                },
+            };
+            AutomationProperties.SetName(tileRetryButton, "Retry download");
+            AutomationProperties.SetHelpText(tileRetryButton, "Activate to retry downloading full-resolution image");
+            tileRetryButton.Click += (_, _) => RetryOriginalRequested?.Invoke(this, capturedAttachmentId);
+
+            var tileOverlayHost = new Grid
+            {
+                Width = PhotoStackMetrics.GridTileWidth,
+                Height = PhotoStackMetrics.GridTileHeight,
+            };
+            tileOverlayHost.Children.Add(tileButton);
+            tileOverlayHost.Children.Add(tileDownloadingBadge);
+            tileOverlayHost.Children.Add(tileRetryButton);
+
+            var tileRefs = new GridTileOverlayRefs(
+                tileButton,
+                tileDownloadingBadge,
+                tileDownloadingRing,
+                tileRetryButton,
+                i,
+                count);
+            _gridTileOverlays[attachmentId] = tileRefs;
+
+            OriginalDownloadState tileState = GetOriginalState(attachmentId);
+            ApplyBadgeVisual(tileDownloadingBadge, tileDownloadingRing, tileRetryButton, tileState);
+            UpdateGridTileAccessibility(tileRefs, tileState);
+
+            Grid.SetRow(tileOverlayHost, i / 2);
+            Grid.SetColumn(tileOverlayHost, i % 2);
+            PhotoGridContainer.Children.Add(tileOverlayHost);
 
             if (_bitmapCache.TryGetValue(attachmentId, out BitmapImage? cached))
             {
@@ -630,17 +881,61 @@ public sealed partial class PhotoStackControl : UserControl
 
     private void UpdateAccessibilityName()
     {
+        if (_attachmentIds.Count == 0)
+        {
+            return;
+        }
+
         if (_attachmentIds.Count == 1)
         {
-            AutomationProperties.SetName(this, "Image attachment. Press Space to open in Quick Look.");
+            OriginalDownloadState singleState = GetOriginalState(_attachmentIds[0]);
+            UpdateSingleAccessibility(singleState);
             return;
         }
 
         int displayIndex = CurrentIndex + 1;
-        AutomationProperties.SetName(
-            this,
-            $"Photo stack, {_attachmentIds.Count} images, showing {displayIndex} of {_attachmentIds.Count}");
+        string baseLabel = $"Photo stack, {_attachmentIds.Count} images, showing {displayIndex} of {_attachmentIds.Count}";
+        OriginalDownloadState topState = CurrentAttachmentId is string topId
+            ? GetOriginalState(topId)
+            : OriginalDownloadState.Idle;
+        (string name, string helpText) = FormatAccessibility(baseLabel, topState);
+        AutomationProperties.SetName(this, name);
+        AutomationProperties.SetHelpText(this, helpText);
     }
+
+    private void UpdateSingleAccessibility(OriginalDownloadState state)
+    {
+        (string name, string helpText) = FormatAccessibility("Image attachment", state);
+        AutomationProperties.SetName(this, name);
+        AutomationProperties.SetHelpText(this, helpText);
+        AutomationProperties.SetName(SingleImageButton, name);
+        AutomationProperties.SetHelpText(SingleImageButton, helpText);
+    }
+
+    private static void UpdateGridTileAccessibility(GridTileOverlayRefs refs, OriginalDownloadState state)
+    {
+        string baseLabel = $"Photo {refs.Index + 1} of {refs.Total}";
+        (string name, string helpText) = FormatAccessibility(baseLabel, state);
+        AutomationProperties.SetName(refs.TileButton, name);
+        AutomationProperties.SetHelpText(refs.TileButton, helpText);
+    }
+
+    private static (string Name, string HelpText) FormatAccessibility(string baseLabel, OriginalDownloadState state) =>
+        state.Status switch
+        {
+            OriginalDownloadStatus.Downloading => (
+                $"{baseLabel}, Downloading full-resolution image",
+                "Downloading full-resolution image"),
+            OriginalDownloadStatus.Failed => (
+                $"{baseLabel}, Full-resolution download failed",
+                "Activate to retry downloading full-resolution image"),
+            OriginalDownloadStatus.Ready => (
+                baseLabel,
+                "Click or press Space to open in Quick Look"),
+            _ => (
+                baseLabel,
+                "Activate to download full-resolution image"),
+        };
 
     private void RaiseGalleryRequest(int index, Control originControl)
     {
@@ -650,10 +945,30 @@ public sealed partial class PhotoStackControl : UserControl
         }
 
         int safeIndex = PhotoStackMath.ClampIndex(index, _attachmentIds.Count);
-        global::Windows.Foundation.Rect? bounds = TryComputeOriginBounds(originControl);
-        GalleryRequested?.Invoke(
-            this,
-            new PhotoStackGalleryEventArgs(_attachmentIds.ToArray(), safeIndex, bounds, originControl));
+        string activeId = _attachmentIds[safeIndex];
+        OriginalDownloadState state = GetOriginalState(activeId);
+
+        switch (QuickLookOpenGate.Evaluate(state))
+        {
+            case QuickLookOpenGateDecision.BlockedDownloading:
+                // Downloading pill active: block opening, keep stack cycling/toggle interactive.
+                return;
+
+            case QuickLookOpenGateDecision.RetryRequired:
+                RetryOriginalRequested?.Invoke(this, activeId);
+                return;
+
+            case QuickLookOpenGateDecision.BlockedNotReady:
+                EnqueueOriginalRequested?.Invoke(this, activeId);
+                return;
+
+            case QuickLookOpenGateDecision.Allowed:
+                global::Windows.Foundation.Rect? bounds = TryComputeOriginBounds(originControl);
+                GalleryRequested?.Invoke(
+                    this,
+                    new PhotoStackGalleryEventArgs(_attachmentIds.ToArray(), safeIndex, bounds, originControl));
+                break;
+        }
     }
 
     private static global::Windows.Foundation.Rect? TryComputeOriginBounds(UIElement element)
@@ -680,6 +995,22 @@ public sealed partial class PhotoStackControl : UserControl
 
     private void SingleImageButton_Click(object sender, RoutedEventArgs e) =>
         RaiseGalleryRequest(0, SingleImageButton);
+
+    private void SingleRetryButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_attachmentIds.Count > 0)
+        {
+            RetryOriginalRequested?.Invoke(this, _attachmentIds[0]);
+        }
+    }
+
+    private void StackRetryButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (CurrentAttachmentId is string id)
+        {
+            RetryOriginalRequested?.Invoke(this, id);
+        }
+    }
 
     private void StackModeRoot_Tapped(object sender, TappedRoutedEventArgs e)
     {

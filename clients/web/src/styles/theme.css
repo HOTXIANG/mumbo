@@ -3203,6 +3203,7 @@ textarea:focus-visible {
 }
 
 .chat-attachment-card {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -4563,6 +4564,14 @@ textarea:focus-visible {
   .chat-typing-reduced-label {
     display: inline !important;
   }
+
+  .chat-original-spinner {
+    animation: none !important;
+  }
+
+  .chat-original-badge {
+    transition: opacity 0.15s ease-out !important;
+  }
 }
 
 /* ==========================================================================
@@ -5019,6 +5028,78 @@ textarea:focus-visible {
 
 .chat-stack-chevron:hover {
   background: rgba(0, 0, 0, 0.74);
+}
+
+/* Eager .original Download & Retry Pills (docs/ui-reference/imessage-chat/README.md §6) */
+.chat-original-badge {
+  position: absolute;
+  bottom: 8px;
+  inset-inline-end: 8px;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: var(--radius-capsule);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(140%);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  transition: opacity 0.16s ease-out, background 0.14s ease;
+}
+
+.chat-original-badge.compact {
+  bottom: 6px;
+  inset-inline-end: 6px;
+  gap: 4px;
+}
+
+.chat-original-badge.downloading {
+  pointer-events: none;
+  padding: 4px 8px;
+  background: rgba(0, 0, 0, 0.46);
+  border: 0.75px solid rgba(255, 255, 255, 0.24);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+}
+
+.chat-original-badge.downloading.compact {
+  padding: 3.5px 7px;
+}
+
+.chat-original-badge.failed {
+  pointer-events: auto;
+  cursor: pointer;
+  padding: 4px 9px;
+  gap: 4px;
+  /* Red-tinted frosted pill preserving WCAG AA >= 4.5:1 contrast with #fff over any Light/Dark photo */
+  background: rgba(185, 28, 28, 0.88);
+  border: 0.75px solid rgba(255, 255, 255, 0.30);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+}
+
+.chat-original-badge.failed.compact {
+  padding: 3.5px 7px;
+}
+
+.chat-original-badge.failed:hover {
+  background: rgba(153, 27, 27, 0.94);
+}
+
+.chat-original-badge.failed:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+.chat-original-spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+  animation: mumbo-spin 0.75s linear infinite;
+  flex-shrink: 0;
 }
 
 /* Grid mode (2-column, 6px gap, 12px radius tiles) */

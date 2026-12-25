@@ -7,6 +7,8 @@
 import {
   ATTACHMENT_UPLOAD_LIMITS,
   BoundedAttachmentObjectUrlCache,
+  DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS,
+  EagerOriginalDownloadQueue,
   MumboAPIClient,
   MumboAPIError,
   MumboEventStreamClient,
@@ -15,6 +17,7 @@ import {
   MUMBO_STREAM_LIMITS,
   buildAttachmentCacheKey,
   clampBitrateBps,
+  collectNewestFirstAttachmentIds,
   compressImageBlob,
   generateClientMessageUuid,
   isAllowedAttachmentMimeType,
@@ -35,6 +38,7 @@ import type {
   LiveStreamPreset,
   MediaQoSSnapshot,
   MumboTextMessagePayload,
+  OriginalDownloadState,
   PresenceParticipant,
   PublicEvent,
   ScreenSharePreset,
@@ -123,6 +127,7 @@ export interface MumboWebClientControllerOptions {
   revokeObjectUrl?: (url: string) => void;
   attachmentCacheMaxBytes?: number;
   attachmentCacheMaxEntries?: number;
+  maxConcurrentEagerDownloads?: number;
   readCursorDebounceMs?: number;
 }
 
@@ -153,6 +158,9 @@ export class MumboWebClientController {
   private readonly createObjectUrl: (blob: Blob) => string;
   private readonly revokeObjectUrl: (url: string) => void;
   private readonly attachmentCache: BoundedAttachmentObjectUrlCache;
+  private readonly originalDownloadQueue: EagerOriginalDownloadQueue;
+  private readonly unsubOriginalDownloads: () => void;
+  private attachmentEpoch = 0;
   private readonly pendingUploadBlobs = new Map<
     string,
     { blob: Blob; filename: string; channelId: string }
@@ -188,6 +196,8 @@ export class MumboWebClientController {
     unreadCountByPeer: {},
     directMessagesByPeer: {},
     attachmentsById: {},
+    originalDownloadStatesById: {},
+    attachmentCacheEpoch: 0,
     pendingAttachmentsByChannel: {},
     audioPrefs: { ...INITIAL_WEB_APP_STATE.audioPrefs },
     localMicPreview: { ...INITIAL_WEB_APP_STATE.localMicPreview, inputDevices: [], outputDevices: [] },
@@ -235,6 +245,55 @@ export class MumboWebClientController {
       maxBytes: options.attachmentCacheMaxBytes,
       maxEntries: options.attachmentCacheMaxEntries,
       revokeObjectUrl: this.revokeObjectUrl,
+      onEvict: (entry) => {
+        if (entry.variant === "original") {
+          this.originalDownloadQueue.handleCacheEviction(entry.attachmentId, entry.objectUrl);
+        }
+      },
+    });
+    this.originalDownloadQueue = new EagerOriginalDownloadQueue({
+      maxConcurrent:
+        options.maxConcurrentEagerDownloads ?? DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS,
+      getCachedUrl: (attachmentId) => {
+        if (!isValidAttachmentId(attachmentId)) return null;
+        return (
+          this.attachmentCache.get({
+            serverUrl: this.state.serverUrl,
+            identity: this.state.identity,
+            attachmentId,
+            variant: "original",
+          })?.objectUrl ?? null
+        );
+      },
+    });
+    this.unsubOriginalDownloads = this.originalDownloadQueue.subscribe((change) => {
+      if (this.disposed) return;
+      const current = this.state.originalDownloadStatesById;
+      const existing = current[change.attachmentId];
+      if (change.state.status === "idle") {
+        if (!existing) return;
+        const next = { ...current };
+        delete next[change.attachmentId];
+        this.patch({ originalDownloadStatesById: next });
+        return;
+      }
+      if (
+        existing &&
+        existing.status === change.state.status &&
+        (existing.status !== "ready" ||
+          (change.state.status === "ready" && existing.objectUrl === change.state.objectUrl)) &&
+        (existing.status !== "failed" ||
+          (change.state.status === "failed" &&
+            existing.errorMessage === change.state.errorMessage))
+      ) {
+        return;
+      }
+      this.patch({
+        originalDownloadStatesById: {
+          ...current,
+          [change.attachmentId]: change.state,
+        },
+      });
     });
     this.mcpBridge = new MumboWebClientMCPBridge({ platform: "web" });
     this.localLoopback = new WebAudioLocalLoopbackEngine();
@@ -602,12 +661,16 @@ export class MumboWebClientController {
 
   selectChannel(channelId: string): void {
     const prevChannelId = this.state.selectedChannelId;
+    const channelChanged = prevChannelId !== channelId;
     if (
-      prevChannelId !== channelId &&
+      channelChanged &&
       this.state.ephemeralWhipSession &&
       this.state.ephemeralWhipSession.channelId !== channelId
     ) {
       this.wipeEphemeralWhipSession();
+    }
+    if (prevChannelId && channelChanged) {
+      this.clearOriginalDownloadsForChannelSwitch();
     }
     this.patch({ selectedChannelId: channelId });
     this.syncMcpSelection(channelId);
@@ -618,6 +681,9 @@ export class MumboWebClientController {
         void this.refreshChannelReadCursors(channelId);
       }
       const existingMsgs = this.state.messagesByChannel[channelId] ?? [];
+      if (this.activeJoinToken && existingMsgs.length > 0) {
+        this.enqueueEagerOriginalDownloads(collectNewestFirstAttachmentIds(existingMsgs));
+      }
       const latest = existingMsgs[existingMsgs.length - 1];
       if (latest && latest.kind === "chat" && this.activeJoinToken) {
         this.scheduleMarkChannelRead(channelId, latest.id, latest.seq);
@@ -960,6 +1026,10 @@ export class MumboWebClientController {
       this.scheduleChannelSwitchIdleReset(gen);
       this.appendSystemMessage(join.channel_id, `Joined ${resolvedName} as ${join.display_name}`);
       this.pushToast("success", `Joined ${resolvedName}`);
+      const existingJoinedMsgs = this.state.messagesByChannel[join.channel_id] ?? [];
+      if (existingJoinedMsgs.length > 0) {
+        this.enqueueEagerOriginalDownloads(collectNewestFirstAttachmentIds(existingJoinedMsgs));
+      }
       void this.refreshChannelLive(join.channel_id);
       void this.loadChannelHistory(join.channel_id);
       void this.refreshChannelReadCursors(join.channel_id);
@@ -1706,7 +1776,19 @@ export class MumboWebClientController {
   async loadAttachmentPreviewUrl(
     attachmentId: string,
     variant: AttachmentVariant = "thumb",
-    options?: { forceRevalidate?: boolean },
+    options?: { forceRevalidate?: boolean; signal?: AbortSignal },
+  ): Promise<string | null> {
+    try {
+      return await this.loadAttachmentPreviewUrlOrThrow(attachmentId, variant, options);
+    } catch {
+      return null;
+    }
+  }
+
+  private async loadAttachmentPreviewUrlOrThrow(
+    attachmentId: string,
+    variant: AttachmentVariant = "thumb",
+    options?: { forceRevalidate?: boolean; signal?: AbortSignal },
   ): Promise<string | null> {
     if (!isValidAttachmentId(attachmentId)) return null;
     const api = this.api;
@@ -1730,6 +1812,7 @@ export class MumboWebClientController {
       return existingFlight;
     }
 
+    const expectedEpoch = this.attachmentEpoch;
     let promise: Promise<string | null> | undefined;
     promise = (async (): Promise<string | null> => {
       try {
@@ -1737,10 +1820,12 @@ export class MumboWebClientController {
           token,
           variant,
           ifNoneMatch: cached?.eTag ?? null,
+          signal: options?.signal,
         });
-        // Ensure session did not change or disconnect while fetch was in flight.
+        // Ensure session/epoch did not change or disconnect while fetch was in flight.
         if (
           this.disposed ||
+          this.attachmentEpoch !== expectedEpoch ||
           this.activeJoinToken !== token ||
           this.state.serverUrl !== scope.serverUrl ||
           this.state.identity !== scope.identity
@@ -1756,9 +1841,11 @@ export class MumboWebClientController {
           const fallback = await api.downloadAttachment(attachmentId, {
             token,
             variant,
+            signal: options?.signal,
           });
           if (
             this.disposed ||
+            this.attachmentEpoch !== expectedEpoch ||
             this.activeJoinToken !== token ||
             this.state.serverUrl !== scope.serverUrl ||
             this.state.identity !== scope.identity ||
@@ -1766,14 +1853,12 @@ export class MumboWebClientController {
           ) {
             return null;
           }
-          return this.storeDownloadedAttachment(scope, attachmentId, token, fallback);
+          return this.storeDownloadedAttachment(scope, attachmentId, token, expectedEpoch, fallback);
         }
         if (result.status !== "ok") {
           return null;
         }
-        return this.storeDownloadedAttachment(scope, attachmentId, token, result);
-      } catch {
-        return null;
+        return this.storeDownloadedAttachment(scope, attachmentId, token, expectedEpoch, result);
       } finally {
         if (this.inflightAttachmentLoads.get(cacheKey) === promise) {
           this.inflightAttachmentLoads.delete(cacheKey);
@@ -1789,6 +1874,7 @@ export class MumboWebClientController {
     scope: { serverUrl: string; identity: string; attachmentId: string; variant: AttachmentVariant },
     attachmentId: string,
     token: string,
+    expectedEpoch: number,
     result: Extract<AttachmentDownloadResult, { status: "ok" }>,
   ): string | null {
     const blob = result.blob ?? new Blob([result.data], { type: result.mimeType });
@@ -1798,6 +1884,7 @@ export class MumboWebClientController {
     }
     if (
       this.disposed ||
+      this.attachmentEpoch !== expectedEpoch ||
       this.activeJoinToken !== token ||
       this.state.serverUrl !== scope.serverUrl ||
       this.state.identity !== scope.identity
@@ -1870,44 +1957,101 @@ export class MumboWebClientController {
     return this.prefetchedDimensionsById.get(attachmentId) ?? null;
   }
 
+  getOriginalDownloadState(attachmentId: string): OriginalDownloadState {
+    return this.originalDownloadQueue.getState(attachmentId);
+  }
+
+  enqueueEagerOriginalDownloads(attachmentIds: readonly string[]): void {
+    if (this.disposed || !this.api || !this.activeJoinToken) return;
+    const validIds = attachmentIds.filter((id) => isValidAttachmentId(id));
+    if (validIds.length === 0) return;
+    this.originalDownloadQueue.enqueue(validIds, (attachmentId, context) =>
+      this.downloadOriginalForQueue(attachmentId, context),
+    );
+  }
+
+  retryOriginalDownload(attachmentId: string): void {
+    if (this.disposed || !this.api || !this.activeJoinToken) return;
+    if (!isValidAttachmentId(attachmentId)) return;
+    this.originalDownloadQueue.retry(attachmentId, (id, context) =>
+      this.downloadOriginalForQueue(id, context),
+    );
+  }
+
+  cancelHoverPrefetch(attachmentId: string): void {
+    this.originalDownloadQueue.cancelHoverPrefetch(attachmentId);
+  }
+
+  clearOriginalDownloadsForChannelSwitch(): void {
+    this.attachmentEpoch += 1;
+    this.originalDownloadQueue.clearForChannelSwitch();
+    this.inflightAttachmentLoads.clear();
+    this.prefetchedDimensionsById.clear();
+    this.attachmentCache.clearAll();
+    this.patch({
+      originalDownloadStatesById: {},
+      attachmentCacheEpoch: this.attachmentEpoch,
+    });
+  }
+
+  private async downloadOriginalForQueue(
+    attachmentId: string,
+    context: { signal: AbortSignal },
+  ): Promise<string | null> {
+    const url = await this.loadAttachmentPreviewUrlOrThrow(attachmentId, "original", {
+      signal: context.signal,
+    });
+    if (url && !context.signal.aborted) {
+      void this.decodeOriginalDimensions(attachmentId, url);
+    }
+    return url;
+  }
+
+  private async decodeOriginalDimensions(attachmentId: string, url: string): Promise<void> {
+    if (this.prefetchedDimensionsById.has(attachmentId) || typeof Image !== "function") {
+      return;
+    }
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedToken = this.activeJoinToken;
+    const expectedEpoch = this.attachmentEpoch;
+    await new Promise<void>((resolve) => {
+      const img = new Image();
+      const done = () => {
+        if (
+          expectedScope === this.sessionScopeGeneration &&
+          expectedToken === this.activeJoinToken &&
+          expectedEpoch === this.attachmentEpoch &&
+          img.naturalWidth > 0 &&
+          img.naturalHeight > 0
+        ) {
+          this.prefetchedDimensionsById.set(attachmentId, {
+            width: img.naturalWidth,
+            height: img.naturalHeight,
+          });
+        }
+        resolve();
+      };
+      img.onload = done;
+      img.onerror = () => resolve();
+      img.src = url;
+      if (typeof img.decode === "function") {
+        void img.decode().then(done).catch(() => resolve());
+      }
+    });
+  }
+
   /**
    * Prefetches the `"original"` image blob into the bounded LRU cache and
    * decodes `naturalWidth` / `naturalHeight` ahead of Quick Look presentation
    * so opening the modal is single-phase with zero flash and zero size jump.
+   * Joining an eager download never cancels it on unhover.
    */
   async prefetchAttachmentOriginal(attachmentId: string): Promise<string | null> {
+    if (!isValidAttachmentId(attachmentId)) return null;
+    this.enqueueEagerOriginalDownloads([attachmentId]);
     const url = await this.loadAttachmentPreviewUrl(attachmentId, "original");
     if (!url) return null;
-    if (
-      !this.prefetchedDimensionsById.has(attachmentId) &&
-      typeof Image === "function"
-    ) {
-      const expectedScope = this.sessionScopeGeneration;
-      const expectedToken = this.activeJoinToken;
-      await new Promise<void>((resolve) => {
-        const img = new Image();
-        const done = () => {
-          if (
-            expectedScope === this.sessionScopeGeneration &&
-            expectedToken === this.activeJoinToken &&
-            img.naturalWidth > 0 &&
-            img.naturalHeight > 0
-          ) {
-            this.prefetchedDimensionsById.set(attachmentId, {
-              width: img.naturalWidth,
-              height: img.naturalHeight,
-            });
-          }
-          resolve();
-        };
-        img.onload = done;
-        img.onerror = () => resolve();
-        img.src = url;
-        if (typeof img.decode === "function") {
-          void img.decode().then(done).catch(() => resolve());
-        }
-      });
-    }
+    await this.decodeOriginalDimensions(attachmentId, url);
     return url;
   }
 
@@ -2007,6 +2151,12 @@ export class MumboWebClientController {
         readCursorsByChannel: nextReadCursorsByChannel,
         unreadCountByChannel: nextUnreadByChannel,
       });
+      if (
+        this.activeJoinToken &&
+        (channelId === this.state.selectedChannelId || channelId === this.state.joinedChannelId)
+      ) {
+        this.enqueueEagerOriginalDownloads(collectNewestFirstAttachmentIds(mergedMessages));
+      }
       return true;
     } catch {
       return false;
@@ -2443,6 +2593,9 @@ export class MumboWebClientController {
       status: "pending",
     };
     this.upsertMessage(channelId, entry);
+    if (attachmentIds.length > 0 && this.activeJoinToken) {
+      this.enqueueEagerOriginalDownloads(attachmentIds);
+    }
 
     const timeoutHandle = setTimeout(() => {
       this.pendingChatTimers.delete(msgId);
@@ -3044,6 +3197,7 @@ export class MumboWebClientController {
     this.clearStreamHandlers();
     this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
+    this.unsubOriginalDownloads();
     this.unsubSession?.();
     this.unsubExtended?.();
     this.unsubVideoTracks?.();
@@ -3218,6 +3372,17 @@ export class MumboWebClientController {
         ? this.state.selectedChannelId
         : (next.channels[0]?.id ?? null),
     });
+
+    if (
+      next.messageCreated &&
+      next.messageCreated.entry.attachmentIds &&
+      next.messageCreated.entry.attachmentIds.length > 0 &&
+      this.activeJoinToken &&
+      (next.messageCreated.channelId === this.state.selectedChannelId ||
+        next.messageCreated.channelId === this.state.joinedChannelId)
+    ) {
+      this.enqueueEagerOriginalDownloads(next.messageCreated.entry.attachmentIds);
+    }
 
     if (
       next.messageCreated &&
@@ -3436,6 +3601,9 @@ export class MumboWebClientController {
           sentAtIso,
           status: "sent",
         });
+        if (attachmentIds.length > 0 && this.activeJoinToken) {
+          this.enqueueEagerOriginalDownloads(attachmentIds);
+        }
         if (verifiedSenderId !== this.state.identity && this.state.selectedChannelId !== channelId) {
           const toastBody = body || `${attachmentIds.length} image attachment${attachmentIds.length > 1 ? "s" : ""}`;
           this.pushToast("info", senderName, toastBody, TOAST_CHAT_DURATION_MS);
@@ -3630,6 +3798,12 @@ export class MumboWebClientController {
 
   private clearAttachmentSessionState(clearMetadata: boolean): void {
     this.activeJoinToken = null;
+    this.attachmentEpoch += 1;
+    if (clearMetadata) {
+      this.originalDownloadQueue.clearForServerSwitch();
+    } else {
+      this.originalDownloadQueue.clearForChannelSwitch();
+    }
     this.inflightAttachmentLoads.clear();
     this.prefetchedDimensionsById.clear();
     this.attachmentCache.clearAll();
@@ -3644,6 +3818,8 @@ export class MumboWebClientController {
     this.pendingUploadBlobs.clear();
     const partial: Partial<WebAppViewState> = {
       pendingAttachmentsByChannel: {},
+      originalDownloadStatesById: {},
+      attachmentCacheEpoch: this.attachmentEpoch,
     };
     if (clearMetadata) {
       partial.attachmentsById = {};

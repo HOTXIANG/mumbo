@@ -286,6 +286,18 @@ export function App({ controller, onRefreshQoS }: AppProps) {
     },
     [controller],
   );
+  const handleEnqueueOriginal = useCallback(
+    (attachmentId: string) => {
+      controller.enqueueEagerOriginalDownloads([attachmentId]);
+    },
+    [controller],
+  );
+  const handleRetryOriginal = useCallback(
+    (attachmentId: string) => {
+      controller.retryOriginalDownload(attachmentId);
+    },
+    [controller],
+  );
   const handleGetCachedAttachmentUrl = useCallback(
     (attachmentId: string, variant: AttachmentVariant) =>
       controller.getCachedAttachmentUrl(attachmentId, variant),
@@ -727,6 +739,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   onRemoveAttachment={handleRemoveAttachment}
                   onLoadAttachmentUrl={handleLoadAttachmentUrl}
                   onPrefetchOriginal={handlePrefetchOriginal}
+                  onEnqueueOriginal={handleEnqueueOriginal}
+                  onRetryOriginal={handleRetryOriginal}
                   getCachedAttachmentUrl={handleGetCachedAttachmentUrl}
                   getPrefetchedDimensions={handleGetPrefetchedDimensions}
                   onDownloadAttachment={handleDownloadAttachment}

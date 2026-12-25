@@ -5,9 +5,9 @@
 //! run offline with `--no-default-features`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,14 @@ pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
 pub const DEFAULT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Default bounded entry budget for [`AttachmentCache`].
 pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 128;
+/// Default bounded byte budget for the `0700`/`0600` temp-disk `.original` cache (`128 MiB`).
+pub const DEFAULT_DISK_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Default bounded entry budget for the `0700`/`0600` temp-disk `.original` cache.
+pub const DEFAULT_DISK_CACHE_MAX_ENTRIES: usize = 128;
+/// Maximum concurrent eager background `.original` downloads (matches Apple benchmark `#555`).
+pub const DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS: usize = 4;
+/// Prefix for private per-instance/per-epoch temp preview directories.
+const DISK_CACHE_DIR_PREFIX: &str = "mumbo-linux-previews-";
 /// Maximum display width (px) for inline chat image attachment cards.
 pub const INLINE_IMAGE_MAX_WIDTH: u32 = 280;
 /// Maximum display height (px) for inline chat image attachment cards.
@@ -44,6 +52,145 @@ pub const ALLOWED_IMAGE_MIME_TYPES: &[&str] =
     &["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+static CACHE_INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Per-attachment `.original` download lifecycle state mirroring Apple's
+/// `MumboOriginalDownloadState` (`docs/ui-reference/imessage-chat/README.md` §6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OriginalDownloadState {
+    Idle,
+    Downloading,
+    Ready(PathBuf),
+    Failed(String),
+}
+
+impl OriginalDownloadState {
+    /// Returns `true` when in [`Self::Idle`].
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    /// Returns `true` when in [`Self::Downloading`].
+    pub fn is_downloading(&self) -> bool {
+        matches!(self, Self::Downloading)
+    }
+
+    /// Returns `true` when in [`Self::Ready`].
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
+    /// Returns `true` when in [`Self::Failed`].
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+
+    /// Returns the local `0600` disk file path when [`Self::Ready`].
+    pub fn ready_path(&self) -> Option<&Path> {
+        match self {
+            Self::Ready(path) => Some(path.as_path()),
+            _ => None,
+        }
+    }
+
+    /// Returns the sanitized failure message when [`Self::Failed`].
+    pub fn failure_message(&self) -> Option<&str> {
+        match self {
+            Self::Failed(msg) => Some(msg.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` only when the full-resolution file is ready on local disk.
+    pub fn can_open_quick_look(&self) -> bool {
+        self.is_ready()
+    }
+}
+
+/// Snapshot emitted whenever an attachment's `.original` download state changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginalDownloadStateChange {
+    pub attachment_id: String,
+    pub state: OriginalDownloadState,
+}
+
+/// Pure, offline-testable policy governing click/tap and `Space` Quick Look opening.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickLookOpenGate {
+    Allowed(PathBuf),
+    BlockedDownloading,
+    BlockedNotReady,
+    RetryRequired(String),
+}
+
+impl QuickLookOpenGate {
+    /// Returns `true` only when Quick Look may open immediately from local disk.
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allowed(_))
+    }
+
+    /// Evaluates open gating for the given [`OriginalDownloadState`].
+    pub fn evaluate(state: &OriginalDownloadState) -> Self {
+        match state {
+            OriginalDownloadState::Ready(path) => Self::Allowed(path.clone()),
+            OriginalDownloadState::Downloading => Self::BlockedDownloading,
+            OriginalDownloadState::Idle => Self::BlockedNotReady,
+            OriginalDownloadState::Failed(reason) => Self::RetryRequired(reason.clone()),
+        }
+    }
+}
+
+/// Download callback invoked on background worker threads for eager `.original` fetches.
+/// Receives `(attachment_id, if_none_match_etag)` and returns [`AttachmentDownloadResult`].
+pub type OriginalDownloaderFn =
+    Arc<dyn Fn(&str, Option<&str>) -> Result<AttachmentDownloadResult, String> + Send + Sync>;
+
+/// Observer callback invoked strictly **outside** [`AttachmentCache`] mutex locks.
+pub type OriginalStateObserver = Arc<dyn Fn(&OriginalDownloadStateChange) + Send + Sync>;
+
+/// Maps raw download errors to concise, secret-free user-facing messages.
+/// Never echoes raw URLs, bearer tokens, JWTs, headers, or server bodies.
+pub fn sanitize_original_download_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("timeout") || lower.contains("timed out") {
+        return "Request timed out".to_string();
+    }
+    if lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("network is unreachable")
+        || lower.contains("connection lost")
+        || lower.contains("unexpected eof")
+        || lower.contains("not connected")
+    {
+        return "Network connection lost".to_string();
+    }
+    if lower.contains("dns")
+        || lower.contains("failed to lookup")
+        || lower.contains("connection refused")
+        || lower.contains("unable to reach")
+        || lower.contains("cannot connect")
+        || lower.contains("name or service not known")
+    {
+        return "Unable to reach server".to_string();
+    }
+    if lower.contains("too large") || lower.contains("exceeds") || lower.contains("limit") {
+        return "Image exceeds local cache limit.".to_string();
+    }
+    if lower.contains("save")
+        || lower.contains("permission")
+        || lower.contains("disk")
+        || lower.contains("no space")
+    {
+        return "Could not save image locally".to_string();
+    }
+    if lower.contains("invalid attachment") {
+        return "Invalid image identifier".to_string();
+    }
+    if lower.contains("unsupported mime") || lower.contains("not a supported image") {
+        return "Unsupported image format".to_string();
+    }
+    "Download failed".to_string()
+}
 
 /// Attachment download variant (`GET /api/v1/attachments/{id}?variant=...`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -807,6 +954,37 @@ impl CacheKey {
     }
 }
 
+struct DiskEntry {
+    path: PathBuf,
+    byte_len: usize,
+    mime_type: String,
+}
+
+struct EagerQueueItem {
+    server_url: String,
+    identity: String,
+    attachment_id: String,
+    epoch: u64,
+    downloader: OriginalDownloaderFn,
+}
+
+struct ActiveEagerEntry {
+    tracker_token: u64,
+    epoch: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct SpawnEagerJob {
+    server_url: String,
+    identity: String,
+    attachment_id: String,
+    epoch: u64,
+    tracker_token: u64,
+    cancelled: Arc<AtomicBool>,
+    downloader: OriginalDownloaderFn,
+    existing_etag: Option<String>,
+}
+
 struct CacheInner {
     entries: HashMap<CacheKey, CachedAttachment>,
     order: VecDeque<CacheKey>,
@@ -815,6 +993,22 @@ struct CacheInner {
     total_bytes: usize,
     max_bytes: usize,
     max_entries: usize,
+    disk_dir: Option<PathBuf>,
+    disk_entries: HashMap<CacheKey, DiskEntry>,
+    disk_id_to_key: HashMap<String, CacheKey>,
+    disk_order: VecDeque<CacheKey>,
+    disk_total_bytes: usize,
+    disk_max_bytes: usize,
+    disk_max_entries: usize,
+    max_concurrent_eager_downloads: usize,
+    original_states: HashMap<String, OriginalDownloadState>,
+    eager_queue: VecDeque<EagerQueueItem>,
+    queued_eager_ids: HashSet<String>,
+    active_eager: HashMap<String, ActiveEagerEntry>,
+    hover_only_in_flight: HashMap<String, Arc<AtomicBool>>,
+    next_tracker_token: u64,
+    state_observers: HashMap<u64, OriginalStateObserver>,
+    next_observer_id: u64,
     generation: u64,
 }
 
@@ -826,6 +1020,13 @@ impl CacheInner {
         self.order.push_back(key.clone());
     }
 
+    fn touch_disk(&mut self, key: &CacheKey) {
+        if let Some(pos) = self.disk_order.iter().position(|k| k == key) {
+            self.disk_order.remove(pos);
+        }
+        self.disk_order.push_back(key.clone());
+    }
+
     fn remove_key(&mut self, key: &CacheKey) -> Option<CachedAttachment> {
         let removed = self.entries.remove(key)?;
         self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
@@ -835,6 +1036,21 @@ impl CacheInner {
         if let Some(path) = self.temp_files.remove(key) {
             self.tracked_temp_paths.remove(&path);
             let _ = std::fs::remove_file(path);
+        }
+        Some(removed)
+    }
+
+    fn remove_disk_key(&mut self, key: &CacheKey, delete_file: bool) -> Option<DiskEntry> {
+        let removed = self.disk_entries.remove(key)?;
+        self.disk_total_bytes = self.disk_total_bytes.saturating_sub(removed.byte_len);
+        if let Some(pos) = self.disk_order.iter().position(|k| k == key) {
+            self.disk_order.remove(pos);
+        }
+        if self.disk_id_to_key.get(&key.attachment_id) == Some(key) {
+            self.disk_id_to_key.remove(&key.attachment_id);
+        }
+        if delete_file {
+            let _ = std::fs::remove_file(&removed.path);
         }
         Some(removed)
     }
@@ -854,30 +1070,225 @@ impl CacheInner {
         }
     }
 
-    fn remove_all_temp_files(&mut self) {
-        self.temp_files.clear();
-        for path in self.tracked_temp_paths.drain() {
-            let _ = std::fs::remove_file(path);
+    fn evict_disk_to_budget(&mut self) -> Vec<String> {
+        let mut evicted_ids = Vec::new();
+        while self.disk_entries.len() > self.disk_max_entries
+            || self.disk_total_bytes > self.disk_max_bytes
+        {
+            let Some(oldest) = self.disk_order.pop_front() else {
+                break;
+            };
+            if let Some(entry) = self.disk_entries.remove(&oldest) {
+                self.disk_total_bytes = self.disk_total_bytes.saturating_sub(entry.byte_len);
+                if self.disk_id_to_key.get(&oldest.attachment_id) == Some(&oldest) {
+                    self.disk_id_to_key.remove(&oldest.attachment_id);
+                }
+                let _ = std::fs::remove_file(&entry.path);
+                evicted_ids.push(oldest.attachment_id);
+            }
+        }
+        evicted_ids
+    }
+
+    fn valid_disk_entry_for_id(&mut self, attachment_id: &str) -> Option<(PathBuf, String)> {
+        let key = self.disk_id_to_key.get(attachment_id)?.clone();
+        let dir = self.disk_dir.clone();
+        let (path, mime_type) = {
+            let entry = self.disk_entries.get(&key)?;
+            (entry.path.clone(), entry.mime_type.clone())
+        };
+        let inside_dir = dir.as_ref().is_some_and(|d| is_path_inside_dir(&path, d));
+        if inside_dir && path.exists() {
+            self.touch_disk(&key);
+            return Some((path, mime_type));
+        }
+        let _ = self.remove_disk_key(&key, false);
+        None
+    }
+
+    fn alloc_tracker_token(&mut self) -> u64 {
+        let token = self.next_tracker_token;
+        self.next_tracker_token = self.next_tracker_token.wrapping_add(1).max(1);
+        token
+    }
+
+    fn pump_eager_queue(
+        &mut self,
+        changes: &mut Vec<OriginalDownloadStateChange>,
+        jobs: &mut Vec<SpawnEagerJob>,
+    ) {
+        while self.active_eager.len() < self.max_concurrent_eager_downloads {
+            let Some(item) = self.eager_queue.pop_front() else {
+                break;
+            };
+            self.queued_eager_ids.remove(&item.attachment_id);
+            if item.epoch != self.generation {
+                continue;
+            }
+            if self.active_eager.contains_key(&item.attachment_id) {
+                continue;
+            }
+
+            // Re-verify disk cache in case another caller populated it while queued.
+            if let Some((path, _mime)) = self.valid_disk_entry_for_id(&item.attachment_id) {
+                let ready = OriginalDownloadState::Ready(path);
+                if self.original_states.get(&item.attachment_id) != Some(&ready) {
+                    self.original_states
+                        .insert(item.attachment_id.clone(), ready.clone());
+                    changes.push(OriginalDownloadStateChange {
+                        attachment_id: item.attachment_id,
+                        state: ready,
+                    });
+                }
+                continue;
+            }
+
+            if self.original_states.get(&item.attachment_id)
+                != Some(&OriginalDownloadState::Downloading)
+            {
+                self.original_states.insert(
+                    item.attachment_id.clone(),
+                    OriginalDownloadState::Downloading,
+                );
+                changes.push(OriginalDownloadStateChange {
+                    attachment_id: item.attachment_id.clone(),
+                    state: OriginalDownloadState::Downloading,
+                });
+            }
+
+            let tracker_token = self.alloc_tracker_token();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let key = CacheKey::new(
+                &item.server_url,
+                &item.identity,
+                &item.attachment_id,
+                AttachmentVariant::Original,
+            );
+            let existing_etag = self.entries.get(&key).and_then(|e| e.etag.clone());
+            self.active_eager.insert(
+                item.attachment_id.clone(),
+                ActiveEagerEntry {
+                    tracker_token,
+                    epoch: item.epoch,
+                    cancelled: Arc::clone(&cancelled),
+                },
+            );
+            jobs.push(SpawnEagerJob {
+                server_url: item.server_url,
+                identity: item.identity,
+                attachment_id: item.attachment_id,
+                epoch: item.epoch,
+                tracker_token,
+                cancelled,
+                downloader: item.downloader,
+                existing_etag,
+            });
         }
     }
 }
 
-/// Thread-safe, bounded LRU in-memory attachment cache scoped strictly by
-/// `(server_url, identity, attachment_id, variant)` — never by bearer tokens.
+fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
+    path.is_absolute() && dir.is_absolute() && path.starts_with(dir)
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    if let Err(err) = file.write_all(bytes).and_then(|_| file.flush()) {
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn ext_for_mime(mime_type: &str) -> &'static str {
+    match normalize_image_mime_type(mime_type) {
+        Some("image/png") => "png",
+        Some("image/jpeg") => "jpg",
+        Some("image/webp") => "webp",
+        Some("image/gif") => "gif",
+        _ => "bin",
+    }
+}
+
+/// Thread-safe, bounded LRU in-memory & `0700`/`0600` temp-disk attachment cache
+/// scoped strictly by `(server_url, identity, attachment_id, variant)` — never by
+/// bearer tokens.
 ///
-/// Tracks a monotonic generation bumped on every [`AttachmentCache::clear`] so
-/// in-flight downloads from a previous connection epoch cannot repopulate the
-/// cache after a server or identity switch. Any materialized `0600` preview
-/// temp files are deterministically deleted on eviction, [`Self::clear`], and
-/// [`Drop`].
+/// Supports eager, bounded, deduplicated background `.original` downloads with:
+/// - `(epoch, tracker_token)` identity guards so cancelled old-epoch downloads
+///   never delete temp files of or clobber a new epoch's active entry for the
+///   same `attachment_id`.
+/// - Observer notifications emitted strictly **outside** mutex locks.
+/// - Deterministic cleanup on channel switch, server switch, disconnect, and `Drop`.
 pub struct AttachmentCache {
+    instance_id: u64,
+    base_temp_dir: PathBuf,
     inner: Mutex<CacheInner>,
 }
 
 impl Drop for AttachmentCache {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.remove_all_temp_files();
+        let (cancelled_flags, dir_to_remove, temp_paths, disk_paths) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            inner.generation = inner.generation.wrapping_add(1);
+            let mut flags: Vec<Arc<AtomicBool>> = inner
+                .active_eager
+                .drain()
+                .map(|(_, e)| e.cancelled)
+                .collect();
+            flags.extend(inner.hover_only_in_flight.drain().map(|(_, f)| f));
+            inner.eager_queue.clear();
+            inner.queued_eager_ids.clear();
+            inner.original_states.clear();
+            inner.temp_files.clear();
+            let t_paths: Vec<PathBuf> = inner.tracked_temp_paths.drain().collect();
+            let d_paths: Vec<PathBuf> = inner.disk_entries.drain().map(|(_, e)| e.path).collect();
+            inner.disk_order.clear();
+            inner.disk_id_to_key.clear();
+            inner.disk_total_bytes = 0;
+            let dir = inner.disk_dir.take();
+            (flags, dir, t_paths, d_paths)
+        };
+        for flag in cancelled_flags {
+            flag.store(true, Ordering::Release);
+        }
+        for path in temp_paths {
+            let _ = std::fs::remove_file(path);
+        }
+        for path in disk_paths {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(dir) = dir_to_remove {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -890,9 +1301,31 @@ impl Default for AttachmentCache {
 
 impl AttachmentCache {
     /// Creates an empty cache capped at `max_bytes` total payload bytes and
-    /// `max_entries` items.
+    /// `max_entries` items, with default `0700`/`0600` disk LRU caps and
+    /// `DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS`.
     pub fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self::with_limits(
+            std::env::temp_dir(),
+            max_bytes,
+            max_entries,
+            DEFAULT_DISK_CACHE_MAX_BYTES,
+            DEFAULT_DISK_CACHE_MAX_ENTRIES,
+            DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS,
+        )
+    }
+
+    /// Creates a cache with explicit memory LRU, disk LRU, and eager concurrency caps.
+    pub fn with_limits(
+        base_temp_dir: PathBuf,
+        max_bytes: usize,
+        max_entries: usize,
+        disk_max_bytes: usize,
+        disk_max_entries: usize,
+        max_concurrent_eager_downloads: usize,
+    ) -> Self {
         Self {
+            instance_id: CACHE_INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed),
+            base_temp_dir,
             inner: Mutex::new(CacheInner {
                 entries: HashMap::new(),
                 order: VecDeque::new(),
@@ -901,9 +1334,836 @@ impl AttachmentCache {
                 total_bytes: 0,
                 max_bytes,
                 max_entries,
+                disk_dir: None,
+                disk_entries: HashMap::new(),
+                disk_id_to_key: HashMap::new(),
+                disk_order: VecDeque::new(),
+                disk_total_bytes: 0,
+                disk_max_bytes: disk_max_bytes.max(1),
+                disk_max_entries: disk_max_entries.max(1),
+                max_concurrent_eager_downloads: max_concurrent_eager_downloads.max(1),
+                original_states: HashMap::new(),
+                eager_queue: VecDeque::new(),
+                queued_eager_ids: HashSet::new(),
+                active_eager: HashMap::new(),
+                hover_only_in_flight: HashMap::new(),
+                next_tracker_token: 1,
+                state_observers: HashMap::new(),
+                next_observer_id: 1,
                 generation: 0,
             }),
         }
+    }
+
+    fn epoch_disk_dir(&self, epoch: u64) -> PathBuf {
+        self.base_temp_dir.join(format!(
+            "{DISK_CACHE_DIR_PREFIX}{}-{}-e{epoch}",
+            std::process::id(),
+            self.instance_id
+        ))
+    }
+
+    /// Subscribes an observer to per-attachment `.original` state transitions.
+    /// Observers are always invoked strictly **outside** the internal mutex lock.
+    pub fn subscribe_original_state(&self, observer: OriginalStateObserver) -> u64 {
+        let Ok(mut inner) = self.inner.lock() else {
+            return 0;
+        };
+        let id = inner.next_observer_id;
+        inner.next_observer_id = inner.next_observer_id.wrapping_add(1).max(1);
+        inner.state_observers.insert(id, observer);
+        id
+    }
+
+    /// Removes a previously registered state observer.
+    pub fn unsubscribe_original_state(&self, observer_id: u64) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.state_observers.remove(&observer_id);
+        }
+    }
+
+    fn notify_observers(&self, changes: &[OriginalDownloadStateChange]) {
+        if changes.is_empty() {
+            return;
+        }
+        let observers: Vec<OriginalStateObserver> = match self.inner.lock() {
+            Ok(inner) => inner.state_observers.values().cloned().collect(),
+            Err(_) => return,
+        };
+        if observers.is_empty() {
+            return;
+        }
+        for change in changes {
+            for observer in &observers {
+                observer(change);
+            }
+        }
+    }
+
+    /// Returns the current `.original` download state for `attachment_id`,
+    /// validating disk hits against the active `0700` directory.
+    /// If a previously `Ready` file disappeared, emits `Idle` strictly outside the lock.
+    pub fn original_download_state(&self, attachment_id: &str) -> OriginalDownloadState {
+        let mut evicted_change: Option<OriginalDownloadStateChange> = None;
+        let state = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return OriginalDownloadState::Idle;
+            };
+            if let Some((path, _mime)) = inner.valid_disk_entry_for_id(attachment_id) {
+                let ready = OriginalDownloadState::Ready(path);
+                if inner.original_states.get(attachment_id) != Some(&ready) {
+                    inner
+                        .original_states
+                        .insert(attachment_id.to_string(), ready.clone());
+                }
+                ready
+            } else if let Some(existing) = inner.original_states.get(attachment_id).cloned() {
+                if matches!(existing, OriginalDownloadState::Ready(_)) {
+                    inner.original_states.remove(attachment_id);
+                    evicted_change = Some(OriginalDownloadStateChange {
+                        attachment_id: attachment_id.to_string(),
+                        state: OriginalDownloadState::Idle,
+                    });
+                    OriginalDownloadState::Idle
+                } else {
+                    existing
+                }
+            } else {
+                OriginalDownloadState::Idle
+            }
+        };
+        if let Some(change) = evicted_change {
+            self.notify_observers(&[change]);
+        }
+        state
+    }
+
+    /// Returns the active `0700` temp-disk cache directory, if currently materialized.
+    pub fn current_disk_dir(&self) -> Option<PathBuf> {
+        self.inner.lock().ok().and_then(|i| i.disk_dir.clone())
+    }
+
+    /// Returns the number of currently materialized `.original` files in the disk LRU.
+    pub fn disk_item_count(&self) -> usize {
+        self.inner.lock().map(|i| i.disk_entries.len()).unwrap_or(0)
+    }
+
+    /// Returns the total byte footprint of files in the disk LRU.
+    pub fn disk_byte_count(&self) -> usize {
+        self.inner.lock().map(|i| i.disk_total_bytes).unwrap_or(0)
+    }
+
+    /// Returns the number of actively running eager `.original` downloads.
+    pub fn eager_active_count(&self) -> usize {
+        self.inner.lock().map(|i| i.active_eager.len()).unwrap_or(0)
+    }
+
+    /// Returns the number of queued eager `.original` downloads waiting for a slot.
+    pub fn eager_queued_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|i| i.queued_eager_ids.len())
+            .unwrap_or(0)
+    }
+
+    /// Returns the cached `0600` `.original` file path if present and inside the active `0700` dir.
+    pub fn cached_original_file_path(&self, attachment_id: &str) -> Option<PathBuf> {
+        if !is_valid_attachment_id(attachment_id) {
+            return None;
+        }
+        let mut inner = self.inner.lock().ok()?;
+        let (path, _mime) = inner.valid_disk_entry_for_id(attachment_id)?;
+        Some(path)
+    }
+
+    /// Writes `.original` image bytes directly into the bounded `0700`/`0600` disk LRU.
+    /// Emits `Ready` / LRU-evicted `Idle` notifications strictly outside the lock.
+    /// Returns `Ok(None)` when `bytes` exceeds `disk_max_bytes` or the epoch changed.
+    pub fn store_original_data(
+        &self,
+        server_url: &str,
+        identity: &str,
+        attachment_id: &str,
+        bytes: &[u8],
+        mime_type: &str,
+    ) -> std::io::Result<Option<PathBuf>> {
+        let expected_epoch = self.generation();
+        let tracker_token = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| std::io::Error::other("attachment cache lock poisoned"))?;
+            inner.alloc_tracker_token()
+        };
+        self.store_original_data_guarded(
+            server_url,
+            identity,
+            attachment_id,
+            bytes,
+            mime_type,
+            expected_epoch,
+            tracker_token,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_original_data_guarded(
+        &self,
+        server_url: &str,
+        identity: &str,
+        attachment_id: &str,
+        bytes: &[u8],
+        mime_type: &str,
+        expected_epoch: u64,
+        tracker_token: u64,
+        require_active_tracker: bool,
+    ) -> std::io::Result<Option<PathBuf>> {
+        if !is_valid_attachment_id(attachment_id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid attachment id",
+            ));
+        }
+        if bytes.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "empty image payload",
+            ));
+        }
+        let disk_max_bytes = self
+            .inner
+            .lock()
+            .map(|i| i.disk_max_bytes)
+            .unwrap_or(DEFAULT_DISK_CACHE_MAX_BYTES);
+        if bytes.len() > disk_max_bytes {
+            return Ok(None);
+        }
+
+        let dir = self.epoch_disk_dir(expected_epoch);
+        create_private_dir(&dir)?;
+        let ext = ext_for_mime(mime_type);
+        let file_path = dir.join(format!(
+            "orig-e{expected_epoch}-t{tracker_token}-{attachment_id}.{ext}"
+        ));
+        if !is_path_inside_dir(&file_path, &dir) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path traversal rejected",
+            ));
+        }
+        write_private_file(&file_path, bytes)?;
+
+        let key = CacheKey::new(
+            server_url,
+            identity,
+            attachment_id,
+            AttachmentVariant::Original,
+        );
+        let mut changes = Vec::new();
+        let stored_path = {
+            let mut inner = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&file_path);
+                    return Err(std::io::Error::other("attachment cache lock poisoned"));
+                }
+            };
+            let tracker_ok = if require_active_tracker {
+                inner.active_eager.get(attachment_id).is_some_and(|e| {
+                    e.epoch == expected_epoch
+                        && e.tracker_token == tracker_token
+                        && !e.cancelled.load(Ordering::Acquire)
+                })
+            } else {
+                true
+            };
+            if inner.generation != expected_epoch || !tracker_ok {
+                drop(inner);
+                let _ = std::fs::remove_file(&file_path);
+                return Ok(None);
+            }
+            inner.disk_dir = Some(dir);
+            if inner.disk_entries.contains_key(&key) {
+                let _ = inner.remove_disk_key(&key, true);
+            }
+            if let Some(prev_key) = inner
+                .disk_id_to_key
+                .insert(attachment_id.to_string(), key.clone())
+            {
+                if prev_key != key {
+                    let _ = inner.remove_disk_key(&prev_key, true);
+                }
+            }
+            inner.disk_total_bytes = inner.disk_total_bytes.saturating_add(bytes.len());
+            inner.disk_entries.insert(
+                key.clone(),
+                DiskEntry {
+                    path: file_path.clone(),
+                    byte_len: bytes.len(),
+                    mime_type: mime_type.to_string(),
+                },
+            );
+            inner.touch_disk(&key);
+            let evicted_ids = inner.evict_disk_to_budget();
+            for evicted_id in evicted_ids {
+                if evicted_id != attachment_id
+                    && inner.original_states.remove(&evicted_id).is_some()
+                {
+                    changes.push(OriginalDownloadStateChange {
+                        attachment_id: evicted_id,
+                        state: OriginalDownloadState::Idle,
+                    });
+                }
+            }
+            let final_path = inner.disk_entries.get(&key).map(|e| e.path.clone());
+            if let Some(ref p) = final_path {
+                let ready = OriginalDownloadState::Ready(p.clone());
+                if inner.original_states.get(attachment_id) != Some(&ready) {
+                    inner
+                        .original_states
+                        .insert(attachment_id.to_string(), ready.clone());
+                    changes.push(OriginalDownloadStateChange {
+                        attachment_id: attachment_id.to_string(),
+                        state: ready,
+                    });
+                }
+            } else if inner.original_states.remove(attachment_id).is_some() {
+                changes.push(OriginalDownloadStateChange {
+                    attachment_id: attachment_id.to_string(),
+                    state: OriginalDownloadState::Idle,
+                });
+            }
+            final_path
+        };
+
+        self.notify_observers(&changes);
+        Ok(stored_path)
+    }
+
+    /// Enqueues bounded, deduplicated background `.original` downloads for
+    /// received/visible attachments (caller passes IDs in newest-first order).
+    ///
+    /// Already-cached, active, queued, and already-failed attachments are skipped
+    /// so passive re-renders never trigger duplicate downloads or infinite retries.
+    /// Eager downloads are never cancelled by [`Self::cancel_prefetch`] (unhover).
+    pub fn enqueue_eager_original_downloads(
+        self: &Arc<Self>,
+        server_url: &str,
+        identity: &str,
+        attachment_ids: &[String],
+        downloader: OriginalDownloaderFn,
+    ) {
+        if attachment_ids.is_empty() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut changes = Vec::new();
+        let mut jobs = Vec::new();
+        {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            let current_epoch = inner.generation;
+            for raw_id in attachment_ids {
+                let att_id = raw_id.trim();
+                if !is_valid_attachment_id(att_id) || !seen.insert(att_id.to_string()) {
+                    continue;
+                }
+                if let Some((path, _mime)) = inner.valid_disk_entry_for_id(att_id) {
+                    let ready = OriginalDownloadState::Ready(path);
+                    if inner.original_states.get(att_id) != Some(&ready) {
+                        inner
+                            .original_states
+                            .insert(att_id.to_string(), ready.clone());
+                        changes.push(OriginalDownloadStateChange {
+                            attachment_id: att_id.to_string(),
+                            state: ready,
+                        });
+                    }
+                    continue;
+                }
+                if inner.active_eager.contains_key(att_id)
+                    || inner.queued_eager_ids.contains(att_id)
+                {
+                    continue;
+                }
+                // Do not auto-retry failed entries on passive timeline re-renders.
+                if matches!(
+                    inner.original_states.get(att_id),
+                    Some(OriginalDownloadState::Failed(_))
+                ) {
+                    continue;
+                }
+                inner.eager_queue.push_back(EagerQueueItem {
+                    server_url: server_url.to_string(),
+                    identity: identity.to_string(),
+                    attachment_id: att_id.to_string(),
+                    epoch: current_epoch,
+                    downloader: Arc::clone(&downloader),
+                });
+                inner.queued_eager_ids.insert(att_id.to_string());
+                if inner.original_states.get(att_id) != Some(&OriginalDownloadState::Downloading) {
+                    inner
+                        .original_states
+                        .insert(att_id.to_string(), OriginalDownloadState::Downloading);
+                    changes.push(OriginalDownloadStateChange {
+                        attachment_id: att_id.to_string(),
+                        state: OriginalDownloadState::Downloading,
+                    });
+                }
+            }
+            inner.pump_eager_queue(&mut changes, &mut jobs);
+        }
+
+        self.spawn_eager_jobs(jobs);
+        self.notify_observers(&changes);
+    }
+
+    /// Explicitly retries a failed (or idle) `.original` download at the front
+    /// of the bounded queue.
+    pub fn retry_original_download(
+        self: &Arc<Self>,
+        server_url: &str,
+        identity: &str,
+        attachment_id: &str,
+        downloader: OriginalDownloaderFn,
+    ) {
+        let att_id = attachment_id.trim();
+        if !is_valid_attachment_id(att_id) {
+            return;
+        }
+        let mut changes = Vec::new();
+        let mut jobs = Vec::new();
+        {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            let current_epoch = inner.generation;
+            if let Some((path, _mime)) = inner.valid_disk_entry_for_id(att_id) {
+                let ready = OriginalDownloadState::Ready(path);
+                if inner.original_states.get(att_id) != Some(&ready) {
+                    inner
+                        .original_states
+                        .insert(att_id.to_string(), ready.clone());
+                    changes.push(OriginalDownloadStateChange {
+                        attachment_id: att_id.to_string(),
+                        state: ready,
+                    });
+                }
+            } else if !inner.active_eager.contains_key(att_id)
+                && !inner.queued_eager_ids.contains(att_id)
+            {
+                inner.eager_queue.push_front(EagerQueueItem {
+                    server_url: server_url.to_string(),
+                    identity: identity.to_string(),
+                    attachment_id: att_id.to_string(),
+                    epoch: current_epoch,
+                    downloader,
+                });
+                inner.queued_eager_ids.insert(att_id.to_string());
+                if inner.original_states.get(att_id) != Some(&OriginalDownloadState::Downloading) {
+                    inner
+                        .original_states
+                        .insert(att_id.to_string(), OriginalDownloadState::Downloading);
+                    changes.push(OriginalDownloadStateChange {
+                        attachment_id: att_id.to_string(),
+                        state: OriginalDownloadState::Downloading,
+                    });
+                }
+                inner.pump_eager_queue(&mut changes, &mut jobs);
+            }
+        }
+
+        self.spawn_eager_jobs(jobs);
+        self.notify_observers(&changes);
+    }
+
+    /// Registers a hover-only prefetch flag (not used by eager downloads).
+    pub fn register_hover_prefetch(&self, attachment_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut inner) = self.inner.lock() {
+            inner
+                .hover_only_in_flight
+                .insert(attachment_id.to_string(), Arc::clone(&flag));
+        }
+        flag
+    }
+
+    /// Cancels a hover-only prefetch for `attachment_id`.
+    /// **Never** cancels an eager `.original` download.
+    pub fn cancel_prefetch(&self, attachment_id: &str) {
+        let flag = self.inner.lock().ok().and_then(|mut inner| {
+            // Eager downloads are strictly protected from unhover cancellation.
+            if inner.active_eager.contains_key(attachment_id)
+                || inner.queued_eager_ids.contains(attachment_id)
+            {
+                return None;
+            }
+            inner.hover_only_in_flight.remove(attachment_id)
+        });
+        if let Some(f) = flag {
+            f.store(true, Ordering::Release);
+        }
+    }
+
+    /// Cancels all active/queued downloads, removes temp files, advances epoch,
+    /// and resets entries to `Idle` on channel switch.
+    pub fn clear_for_channel_switch(&self) {
+        self.clear();
+    }
+
+    /// Cancels all active/queued downloads, removes temp files, advances epoch,
+    /// and resets entries to `Idle` on server or identity switch.
+    pub fn clear_for_server_switch(&self) {
+        self.clear();
+    }
+
+    /// Cancels all active/queued downloads, removes temp files, advances epoch,
+    /// and resets entries to `Idle` on disconnect or window teardown.
+    pub fn clear_for_disconnect(&self) {
+        self.clear();
+    }
+
+    fn spawn_eager_jobs(self: &Arc<Self>, jobs: Vec<SpawnEagerJob>) {
+        for job in jobs {
+            let weak = Arc::downgrade(self);
+            std::thread::spawn(move || {
+                let Some(cache) = weak.upgrade() else {
+                    return;
+                };
+                if job.cancelled.load(Ordering::Acquire) || cache.generation() != job.epoch {
+                    cache.complete_eager_cancelled(
+                        &job.attachment_id,
+                        job.epoch,
+                        job.tracker_token,
+                    );
+                    return;
+                }
+
+                let download_res =
+                    (job.downloader)(&job.attachment_id, job.existing_etag.as_deref());
+                if job.cancelled.load(Ordering::Acquire) || cache.generation() != job.epoch {
+                    cache.complete_eager_cancelled(
+                        &job.attachment_id,
+                        job.epoch,
+                        job.tracker_token,
+                    );
+                    return;
+                }
+
+                let resolved = match download_res {
+                    Ok(AttachmentDownloadResult::Data {
+                        bytes,
+                        mime_type,
+                        etag,
+                    }) => Ok((bytes, mime_type, etag)),
+                    Ok(AttachmentDownloadResult::NotModified) => {
+                        if let Some(cached) = cache.get(
+                            &job.server_url,
+                            &job.identity,
+                            &job.attachment_id,
+                            AttachmentVariant::Original,
+                        ) {
+                            Ok((cached.bytes, cached.mime_type, cached.etag))
+                        } else {
+                            // Evicted concurrently: retry once without If-None-Match.
+                            match (job.downloader)(&job.attachment_id, None) {
+                                Ok(AttachmentDownloadResult::Data {
+                                    bytes,
+                                    mime_type,
+                                    etag,
+                                }) => Ok((bytes, mime_type, etag)),
+                                Ok(AttachmentDownloadResult::NotModified) => {
+                                    Err("Download failed".to_string())
+                                }
+                                Err(err) => Err(sanitize_original_download_error(&err)),
+                            }
+                        }
+                    }
+                    Err(err) => Err(sanitize_original_download_error(&err)),
+                };
+
+                if job.cancelled.load(Ordering::Acquire) || cache.generation() != job.epoch {
+                    cache.complete_eager_cancelled(
+                        &job.attachment_id,
+                        job.epoch,
+                        job.tracker_token,
+                    );
+                    return;
+                }
+
+                match resolved {
+                    Ok((bytes, mime_type, etag)) => {
+                        let canonical_mime = normalize_image_mime_type(&mime_type)
+                            .unwrap_or(&mime_type)
+                            .to_string();
+                        if bytes.is_empty() {
+                            cache.complete_eager_failed(
+                                &job.attachment_id,
+                                job.epoch,
+                                job.tracker_token,
+                                "Download failed".to_string(),
+                            );
+                            return;
+                        }
+                        let disk_max_bytes = cache
+                            .inner
+                            .lock()
+                            .map(|i| i.disk_max_bytes)
+                            .unwrap_or(DEFAULT_DISK_CACHE_MAX_BYTES);
+                        if bytes.len() > disk_max_bytes {
+                            cache.complete_eager_failed(
+                                &job.attachment_id,
+                                job.epoch,
+                                job.tracker_token,
+                                "Image exceeds local cache limit.".to_string(),
+                            );
+                            return;
+                        }
+
+                        // Write private 0700/0600 file using unique (epoch, tracker_token) filename.
+                        let dir = cache.epoch_disk_dir(job.epoch);
+                        if create_private_dir(&dir).is_err() {
+                            cache.complete_eager_failed(
+                                &job.attachment_id,
+                                job.epoch,
+                                job.tracker_token,
+                                "Could not save image locally".to_string(),
+                            );
+                            return;
+                        }
+                        let ext = ext_for_mime(&canonical_mime);
+                        let file_path = dir.join(format!(
+                            "orig-e{}-t{}-{}.{ext}",
+                            job.epoch, job.tracker_token, job.attachment_id
+                        ));
+                        if !is_path_inside_dir(&file_path, &dir)
+                            || write_private_file(&file_path, &bytes).is_err()
+                        {
+                            let _ = std::fs::remove_file(&file_path);
+                            cache.complete_eager_failed(
+                                &job.attachment_id,
+                                job.epoch,
+                                job.tracker_token,
+                                "Could not save image locally".to_string(),
+                            );
+                            return;
+                        }
+
+                        cache.complete_eager_ready(
+                            &job.server_url,
+                            &job.identity,
+                            &job.attachment_id,
+                            job.epoch,
+                            job.tracker_token,
+                            &job.cancelled,
+                            dir,
+                            file_path,
+                            bytes,
+                            canonical_mime,
+                            etag,
+                        );
+                    }
+                    Err(msg) => {
+                        cache.complete_eager_failed(
+                            &job.attachment_id,
+                            job.epoch,
+                            job.tracker_token,
+                            msg,
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_eager_ready(
+        self: &Arc<Self>,
+        server_url: &str,
+        identity: &str,
+        attachment_id: &str,
+        expected_epoch: u64,
+        tracker_token: u64,
+        cancelled: &AtomicBool,
+        dir: PathBuf,
+        file_path: PathBuf,
+        bytes: Vec<u8>,
+        mime_type: String,
+        etag: Option<String>,
+    ) {
+        let mut changes = Vec::new();
+        let mut jobs = Vec::new();
+        let key = CacheKey::new(
+            server_url,
+            identity,
+            attachment_id,
+            AttachmentVariant::Original,
+        );
+        let stale = {
+            let Ok(mut inner) = self.inner.lock() else {
+                let _ = std::fs::remove_file(&file_path);
+                return;
+            };
+            let matches = inner.generation == expected_epoch
+                && inner
+                    .active_eager
+                    .get(attachment_id)
+                    .is_some_and(|e| e.epoch == expected_epoch && e.tracker_token == tracker_token);
+            if !matches || cancelled.load(Ordering::Acquire) {
+                true
+            } else {
+                inner.active_eager.remove(attachment_id);
+                inner.disk_dir = Some(dir);
+                if inner.disk_entries.contains_key(&key) {
+                    let _ = inner.remove_disk_key(&key, true);
+                }
+                if let Some(prev_key) = inner
+                    .disk_id_to_key
+                    .insert(attachment_id.to_string(), key.clone())
+                {
+                    if prev_key != key {
+                        let _ = inner.remove_disk_key(&prev_key, true);
+                    }
+                }
+                let byte_len = bytes.len();
+                inner.disk_total_bytes = inner.disk_total_bytes.saturating_add(byte_len);
+                inner.disk_entries.insert(
+                    key.clone(),
+                    DiskEntry {
+                        path: file_path.clone(),
+                        byte_len,
+                        mime_type: mime_type.clone(),
+                    },
+                );
+                inner.touch_disk(&key);
+                let evicted_ids = inner.evict_disk_to_budget();
+                for evicted_id in evicted_ids {
+                    if evicted_id != attachment_id
+                        && inner.original_states.remove(&evicted_id).is_some()
+                    {
+                        changes.push(OriginalDownloadStateChange {
+                            attachment_id: evicted_id,
+                            state: OriginalDownloadState::Idle,
+                        });
+                    }
+                }
+                // Populate memory LRU as well if it fits within budget.
+                let _ = Self::insert_locked(
+                    &mut inner,
+                    expected_epoch,
+                    server_url,
+                    identity,
+                    attachment_id,
+                    AttachmentVariant::Original,
+                    bytes,
+                    mime_type,
+                    etag,
+                );
+                let stored_path = inner.disk_entries.get(&key).map(|e| e.path.clone());
+                if let Some(p) = stored_path {
+                    let ready = OriginalDownloadState::Ready(p);
+                    if inner.original_states.get(attachment_id) != Some(&ready) {
+                        inner
+                            .original_states
+                            .insert(attachment_id.to_string(), ready.clone());
+                        changes.push(OriginalDownloadStateChange {
+                            attachment_id: attachment_id.to_string(),
+                            state: ready,
+                        });
+                    }
+                } else if inner.original_states.remove(attachment_id).is_some() {
+                    changes.push(OriginalDownloadStateChange {
+                        attachment_id: attachment_id.to_string(),
+                        state: OriginalDownloadState::Idle,
+                    });
+                }
+                inner.pump_eager_queue(&mut changes, &mut jobs);
+                false
+            }
+        };
+        if stale {
+            let _ = std::fs::remove_file(&file_path);
+            return;
+        }
+        self.spawn_eager_jobs(jobs);
+        self.notify_observers(&changes);
+    }
+
+    fn complete_eager_failed(
+        self: &Arc<Self>,
+        attachment_id: &str,
+        expected_epoch: u64,
+        tracker_token: u64,
+        reason: String,
+    ) {
+        let mut changes = Vec::new();
+        let mut jobs = Vec::new();
+        {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            let matches = inner.generation == expected_epoch
+                && inner
+                    .active_eager
+                    .get(attachment_id)
+                    .is_some_and(|e| e.epoch == expected_epoch && e.tracker_token == tracker_token);
+            if !matches {
+                return;
+            }
+            inner.active_eager.remove(attachment_id);
+            let failed = OriginalDownloadState::Failed(reason);
+            if inner.original_states.get(attachment_id) != Some(&failed) {
+                inner
+                    .original_states
+                    .insert(attachment_id.to_string(), failed.clone());
+                changes.push(OriginalDownloadStateChange {
+                    attachment_id: attachment_id.to_string(),
+                    state: failed,
+                });
+            }
+            inner.pump_eager_queue(&mut changes, &mut jobs);
+        }
+        self.spawn_eager_jobs(jobs);
+        self.notify_observers(&changes);
+    }
+
+    fn complete_eager_cancelled(
+        self: &Arc<Self>,
+        attachment_id: &str,
+        expected_epoch: u64,
+        tracker_token: u64,
+    ) {
+        let mut changes = Vec::new();
+        let mut jobs = Vec::new();
+        {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            let matches = inner.generation == expected_epoch
+                && inner
+                    .active_eager
+                    .get(attachment_id)
+                    .is_some_and(|e| e.epoch == expected_epoch && e.tracker_token == tracker_token);
+            if !matches {
+                return;
+            }
+            inner.active_eager.remove(attachment_id);
+            let should_reset = !matches!(
+                inner.original_states.get(attachment_id),
+                Some(OriginalDownloadState::Ready(_))
+            );
+            if should_reset && inner.original_states.remove(attachment_id).is_some() {
+                changes.push(OriginalDownloadStateChange {
+                    attachment_id: attachment_id.to_string(),
+                    state: OriginalDownloadState::Idle,
+                });
+            }
+            inner.pump_eager_queue(&mut changes, &mut jobs);
+        }
+        self.spawn_eager_jobs(jobs);
+        self.notify_observers(&changes);
     }
 
     /// Returns `true` when `(server_url, identity, id, variant)` is already cached.
@@ -993,8 +2253,14 @@ impl AttachmentCache {
 
     /// Deletes all tracked `0600` temp preview files without clearing in-memory bytes.
     pub fn cleanup_temp_files(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.remove_all_temp_files();
+        let paths: Vec<PathBuf> = if let Ok(mut inner) = self.inner.lock() {
+            inner.temp_files.clear();
+            inner.tracked_temp_paths.drain().collect()
+        } else {
+            return;
+        };
+        for path in paths {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -1144,15 +2410,64 @@ impl AttachmentCache {
         }
     }
 
-    /// Clears all cached entries and bumps the generation counter so any
-    /// in-flight downloads from before the clear cannot re-insert stale data.
+    /// Clears all cached entries, cancels all active/queued eager downloads,
+    /// deletes temp files and the epoch's `0700` disk directory, bumps the
+    /// generation counter, and emits `Idle` resets strictly **outside** the lock.
     pub fn clear(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
+        let (cancelled_flags, dir_to_remove, temp_paths, disk_paths, cleared_ids) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            inner.generation = inner.generation.wrapping_add(1);
+            let mut flags: Vec<Arc<AtomicBool>> = inner
+                .active_eager
+                .drain()
+                .map(|(_, e)| e.cancelled)
+                .collect();
+            flags.extend(inner.hover_only_in_flight.drain().map(|(_, f)| f));
+
+            let mut cleared: HashSet<String> = inner.original_states.keys().cloned().collect();
+            cleared.extend(inner.disk_id_to_key.keys().cloned());
+            cleared.extend(inner.queued_eager_ids.drain());
+            inner.eager_queue.clear();
+            inner.original_states.clear();
+
             inner.entries.clear();
             inner.order.clear();
-            inner.remove_all_temp_files();
             inner.total_bytes = 0;
-            inner.generation = inner.generation.wrapping_add(1);
+
+            inner.temp_files.clear();
+            let t_paths: Vec<PathBuf> = inner.tracked_temp_paths.drain().collect();
+            let d_paths: Vec<PathBuf> = inner.disk_entries.drain().map(|(_, e)| e.path).collect();
+            inner.disk_order.clear();
+            inner.disk_id_to_key.clear();
+            inner.disk_total_bytes = 0;
+            let dir = inner.disk_dir.take();
+            (flags, dir, t_paths, d_paths, cleared)
+        };
+
+        for flag in cancelled_flags {
+            flag.store(true, Ordering::Release);
+        }
+        for path in temp_paths {
+            let _ = std::fs::remove_file(path);
+        }
+        for path in disk_paths {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(dir) = dir_to_remove {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        if !cleared_ids.is_empty() {
+            let changes: Vec<OriginalDownloadStateChange> = cleared_ids
+                .into_iter()
+                .map(|attachment_id| OriginalDownloadStateChange {
+                    attachment_id,
+                    state: OriginalDownloadState::Idle,
+                })
+                .collect();
+            self.notify_observers(&changes);
         }
     }
 
@@ -1768,5 +3083,546 @@ mod tests {
         cache.clear();
         assert!(!path.exists());
         assert_eq!(cache.tracked_temp_file_count(), 0);
+    }
+
+    fn sample_png_bytes(tag: u8) -> Vec<u8> {
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        png.extend_from_slice(&16u32.to_be_bytes());
+        png.extend_from_slice(&16u32.to_be_bytes());
+        png.push(tag);
+        png
+    }
+
+    fn test_att_id(n: u8) -> String {
+        format!("att_{:032x}", n)
+    }
+
+    fn unique_test_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mumbo-linux-att-test-{}-{}-{}",
+            label,
+            std::process::id(),
+            ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+        dir
+    }
+
+    fn wait_until(timeout: std::time::Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < timeout {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        cond()
+    }
+
+    #[test]
+    fn quick_look_open_gate_and_error_sanitization() {
+        let p = PathBuf::from("/tmp/example.png");
+        assert_eq!(
+            QuickLookOpenGate::evaluate(&OriginalDownloadState::Idle),
+            QuickLookOpenGate::BlockedNotReady
+        );
+        assert!(!QuickLookOpenGate::evaluate(&OriginalDownloadState::Idle).is_allowed());
+        assert_eq!(
+            QuickLookOpenGate::evaluate(&OriginalDownloadState::Downloading),
+            QuickLookOpenGate::BlockedDownloading
+        );
+        assert!(!QuickLookOpenGate::evaluate(&OriginalDownloadState::Downloading).is_allowed());
+        assert_eq!(
+            QuickLookOpenGate::evaluate(&OriginalDownloadState::Ready(p.clone())),
+            QuickLookOpenGate::Allowed(p)
+        );
+        assert!(
+            QuickLookOpenGate::evaluate(&OriginalDownloadState::Ready(PathBuf::from("/tmp/a.png")))
+                .is_allowed()
+        );
+        assert_eq!(
+            QuickLookOpenGate::evaluate(&OriginalDownloadState::Failed("Request timed out".into())),
+            QuickLookOpenGate::RetryRequired("Request timed out".into())
+        );
+
+        let secret = "Bearer eyJhbGciOiJIUzI1NiJ9.supersecret.sig";
+        assert_eq!(
+            sanitize_original_download_error(&format!(
+                "request timed out calling https://host?t={secret}"
+            )),
+            "Request timed out"
+        );
+        assert_eq!(
+            sanitize_original_download_error(&format!("connection reset {secret}")),
+            "Network connection lost"
+        );
+        assert_eq!(
+            sanitize_original_download_error(&format!("dns lookup failed {secret}")),
+            "Unable to reach server"
+        );
+        let fallback = sanitize_original_download_error(&format!("HTTP 500 {secret}"));
+        assert_eq!(fallback, "Download failed");
+        assert!(!fallback.contains("eyJ"));
+        assert!(!fallback.contains("supersecret"));
+    }
+
+    #[test]
+    fn eager_downloads_deduplicate_cap_concurrency_and_ignore_unhover_cancel() {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = unique_test_temp_dir("concurrency");
+        let cache = Arc::new(AttachmentCache::with_limits(
+            temp.clone(),
+            1024 * 1024,
+            32,
+            1024 * 1024,
+            32,
+            DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS,
+        ));
+
+        let ids: Vec<String> = (1..=8u8).map(test_att_id).collect();
+        // Include duplicate IDs to verify deduplication.
+        let mut with_dups = ids.clone();
+        with_dups.push(ids[0].clone());
+        with_dups.push(ids[3].clone());
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let call_counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let release = Arc::new(AtomicBool::new(false));
+        let order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let dl: OriginalDownloaderFn = {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let call_counts = Arc::clone(&call_counts);
+            let release = Arc::clone(&release);
+            let order = Arc::clone(&order);
+            Arc::new(move |id, _etag| {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(now, Ordering::SeqCst);
+                call_counts
+                    .lock()
+                    .unwrap()
+                    .entry(id.to_string())
+                    .and_modify(|c| *c += 1)
+                    .or_insert(1);
+                order.lock().unwrap().push(id.to_string());
+                while !release.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(AttachmentDownloadResult::Data {
+                    bytes: sample_png_bytes(1),
+                    mime_type: "image/png".to_string(),
+                    etag: None,
+                })
+            })
+        };
+
+        cache.enqueue_eager_original_downloads(
+            "http://127.0.0.1:8080",
+            "alice",
+            &with_dups,
+            Arc::clone(&dl),
+        );
+        assert!(wait_until(std::time::Duration::from_secs(2), || {
+            active.load(Ordering::Acquire) == DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS
+        }));
+        assert_eq!(cache.eager_active_count(), 4);
+        assert_eq!(cache.eager_queued_count(), 4);
+
+        // Unhover (`cancel_prefetch`) must NEVER cancel eager downloads.
+        cache.cancel_prefetch(&ids[0]);
+        cache.cancel_prefetch(&ids[7]);
+        assert_eq!(
+            cache.original_download_state(&ids[0]),
+            OriginalDownloadState::Downloading
+        );
+        // Hover-only prefetch flag IS cancellable.
+        let hover_flag = cache.register_hover_prefetch(VALID_ID_1);
+        cache.cancel_prefetch(VALID_ID_1);
+        assert!(hover_flag.load(Ordering::Acquire));
+
+        release.store(true, Ordering::Release);
+        assert!(wait_until(std::time::Duration::from_secs(3), || {
+            ids.iter()
+                .all(|id| cache.original_download_state(id).is_ready())
+        }));
+
+        assert!(max_active.load(Ordering::Acquire) <= DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS);
+        assert_eq!(cache.eager_active_count(), 0);
+        assert_eq!(cache.eager_queued_count(), 0);
+        // Every unique ID was downloaded strictly once.
+        {
+            let counts = call_counts.lock().unwrap();
+            assert_eq!(counts.len(), ids.len());
+            assert!(counts.values().all(|&c| c == 1));
+        }
+        // Verify 0700 dir and 0600 file permissions on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = cache.current_disk_dir().expect("disk dir");
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            for id in &ids {
+                let p = cache.cached_original_file_path(id).expect("cached path");
+                assert_eq!(
+                    std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+
+        // Re-enqueuing ready items triggers zero additional downloads.
+        cache.enqueue_eager_original_downloads("http://127.0.0.1:8080", "alice", &ids, dl);
+        assert_eq!(
+            call_counts.lock().unwrap().values().sum::<usize>(),
+            ids.len()
+        );
+
+        cache.clear();
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn stale_epoch_completion_never_clobbers_or_deletes_new_epoch_for_same_id() {
+        let temp = unique_test_temp_dir("stale-epoch");
+        let cache = Arc::new(AttachmentCache::with_limits(
+            temp.clone(),
+            1024 * 1024,
+            16,
+            1024 * 1024,
+            16,
+            4,
+        ));
+        let att_id = test_att_id(42);
+        let old_started = Arc::new(AtomicBool::new(false));
+        let release_old = Arc::new(AtomicBool::new(false));
+
+        let old_dl: OriginalDownloaderFn = {
+            let old_started = Arc::clone(&old_started);
+            let release_old = Arc::clone(&release_old);
+            Arc::new(move |_, _| {
+                old_started.store(true, Ordering::Release);
+                while !release_old.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(AttachmentDownloadResult::Data {
+                    bytes: sample_png_bytes(0xAA),
+                    mime_type: "image/png".to_string(),
+                    etag: Some("\"old\"".to_string()),
+                })
+            })
+        };
+
+        cache.enqueue_eager_original_downloads(
+            "http://127.0.0.1:8080",
+            "alice",
+            std::slice::from_ref(&att_id),
+            old_dl,
+        );
+        assert!(wait_until(std::time::Duration::from_secs(2), || {
+            old_started.load(Ordering::Acquire)
+        }));
+
+        // Channel switch bumps epoch, resets state to Idle, and cancels old epoch.
+        cache.clear_for_channel_switch();
+        assert_eq!(
+            cache.original_download_state(&att_id),
+            OriginalDownloadState::Idle
+        );
+
+        // Start a brand-new download in the NEW epoch for the EXACT same attachment_id.
+        let new_bytes = sample_png_bytes(0xBB);
+        let new_dl: OriginalDownloaderFn = {
+            let new_bytes = new_bytes.clone();
+            Arc::new(move |_, _| {
+                Ok(AttachmentDownloadResult::Data {
+                    bytes: new_bytes.clone(),
+                    mime_type: "image/png".to_string(),
+                    etag: Some("\"new\"".to_string()),
+                })
+            })
+        };
+        cache.enqueue_eager_original_downloads(
+            "http://127.0.0.1:8080",
+            "alice",
+            std::slice::from_ref(&att_id),
+            new_dl,
+        );
+        assert!(wait_until(std::time::Duration::from_secs(2), || {
+            cache.original_download_state(&att_id).is_ready()
+        }));
+        let new_path = cache
+            .cached_original_file_path(&att_id)
+            .expect("new epoch path");
+        assert!(new_path.exists());
+        assert_eq!(std::fs::read(&new_path).unwrap(), new_bytes);
+
+        // Now release the stale old-epoch download! It must NOT overwrite or delete new_path.
+        release_old.store(true, Ordering::Release);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        assert_eq!(
+            cache.original_download_state(&att_id),
+            OriginalDownloadState::Ready(new_path.clone())
+        );
+        assert!(new_path.exists());
+        assert_eq!(std::fs::read(&new_path).unwrap(), new_bytes);
+
+        cache.clear_for_server_switch();
+        assert!(!new_path.exists());
+        assert_eq!(
+            cache.original_download_state(&att_id),
+            OriginalDownloadState::Idle
+        );
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn failed_does_not_auto_retry_and_manual_retry_runs_at_front() {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = unique_test_temp_dir("retry");
+        let cache = Arc::new(AttachmentCache::with_limits(
+            temp.clone(),
+            1024 * 1024,
+            16,
+            1024 * 1024,
+            16,
+            1, // single worker to test front-of-queue priority deterministically
+        ));
+        let fail_id = test_att_id(1);
+        let blocker_id = test_att_id(2);
+        let queued_id = test_att_id(3);
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let fail_dl: OriginalDownloaderFn = {
+            let attempts = Arc::clone(&attempts);
+            Arc::new(move |_, _| {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err("connection timed out Bearer secret-token".to_string())
+                } else {
+                    Ok(AttachmentDownloadResult::Data {
+                        bytes: sample_png_bytes(7),
+                        mime_type: "image/png".to_string(),
+                        etag: None,
+                    })
+                }
+            })
+        };
+
+        cache.enqueue_eager_original_downloads(
+            "http://127.0.0.1:8080",
+            "alice",
+            std::slice::from_ref(&fail_id),
+            Arc::clone(&fail_dl),
+        );
+        assert!(wait_until(std::time::Duration::from_secs(2), || {
+            cache.original_download_state(&fail_id).is_failed()
+        }));
+        assert_eq!(
+            cache.original_download_state(&fail_id).failure_message(),
+            Some("Request timed out")
+        );
+
+        // Passive re-enqueue must NOT retry a failed entry.
+        cache.enqueue_eager_original_downloads(
+            "http://127.0.0.1:8080",
+            "alice",
+            std::slice::from_ref(&fail_id),
+            Arc::clone(&fail_dl),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert_eq!(attempts.load(Ordering::Acquire), 1);
+
+        // Queue blocker + another item; manual retry should jump ahead of queued_id.
+        let started_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let release_blocker = Arc::new(AtomicBool::new(false));
+        let blocker_started = Arc::new(AtomicBool::new(false));
+        let queue_dl: OriginalDownloaderFn = {
+            let started_order = Arc::clone(&started_order);
+            let release_blocker = Arc::clone(&release_blocker);
+            let blocker_started = Arc::clone(&blocker_started);
+            let blocker_id = blocker_id.clone();
+            Arc::new(move |id, _| {
+                started_order.lock().unwrap().push(id.to_string());
+                if id == blocker_id {
+                    blocker_started.store(true, Ordering::Release);
+                    while !release_blocker.load(Ordering::Acquire) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                Ok(AttachmentDownloadResult::Data {
+                    bytes: sample_png_bytes(8),
+                    mime_type: "image/png".to_string(),
+                    etag: None,
+                })
+            })
+        };
+
+        cache.enqueue_eager_original_downloads(
+            "http://127.0.0.1:8080",
+            "alice",
+            &[blocker_id.clone(), queued_id.clone()],
+            queue_dl,
+        );
+        assert!(wait_until(std::time::Duration::from_secs(2), || {
+            blocker_started.load(Ordering::Acquire)
+        }));
+
+        let retry_dl: OriginalDownloaderFn = {
+            let started_order = Arc::clone(&started_order);
+            let attempts = Arc::clone(&attempts);
+            Arc::new(move |id, _| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                started_order.lock().unwrap().push(id.to_string());
+                Ok(AttachmentDownloadResult::Data {
+                    bytes: sample_png_bytes(9),
+                    mime_type: "image/png".to_string(),
+                    etag: None,
+                })
+            })
+        };
+        cache.retry_original_download("http://127.0.0.1:8080", "alice", &fail_id, retry_dl);
+        release_blocker.store(true, Ordering::Release);
+
+        assert!(wait_until(std::time::Duration::from_secs(2), || {
+            cache.original_download_state(&fail_id).is_ready()
+                && cache.original_download_state(&queued_id).is_ready()
+        }));
+
+        let order = started_order.lock().unwrap().clone();
+        assert_eq!(order, vec![blocker_id, fail_id, queued_id]);
+        cache.clear();
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn disk_lru_eviction_emits_idle_and_observers_run_outside_lock() {
+        let temp = unique_test_temp_dir("lru-observer");
+        let cache = Arc::new(AttachmentCache::with_limits(
+            temp.clone(),
+            1024 * 1024,
+            16,
+            1024 * 1024,
+            2, // max 2 disk entries
+            2,
+        ));
+
+        let id1 = test_att_id(10);
+        let id2 = test_att_id(11);
+        let id3 = test_att_id(12);
+
+        let seen: Arc<Mutex<Vec<(String, OriginalDownloadState)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let obs_id = {
+            let cache_weak = Arc::downgrade(&cache);
+            let seen = Arc::clone(&seen);
+            cache.subscribe_original_state(Arc::new(move |change| {
+                // MUST NOT deadlock when querying cache state synchronously inside observer!
+                if let Some(c) = cache_weak.upgrade() {
+                    let _ = c.original_download_state(&change.attachment_id);
+                    let _ = c.disk_item_count();
+                    let _ = c.eager_active_count();
+                }
+                seen.lock()
+                    .unwrap()
+                    .push((change.attachment_id.clone(), change.state.clone()));
+            }))
+        };
+
+        let p1 = cache
+            .store_original_data(
+                "http://127.0.0.1:8080",
+                "alice",
+                &id1,
+                &sample_png_bytes(1),
+                "image/png",
+            )
+            .unwrap()
+            .expect("stored id1");
+        let _p2 = cache
+            .store_original_data(
+                "http://127.0.0.1:8080",
+                "alice",
+                &id2,
+                &sample_png_bytes(2),
+                "image/png",
+            )
+            .unwrap()
+            .expect("stored id2");
+        assert!(p1.exists());
+        assert_eq!(cache.disk_item_count(), 2);
+
+        // Storing id3 evicts id1 and emits Idle (NOT Downloading).
+        let _p3 = cache
+            .store_original_data(
+                "http://127.0.0.1:8080",
+                "alice",
+                &id3,
+                &sample_png_bytes(3),
+                "image/png",
+            )
+            .unwrap()
+            .expect("stored id3");
+        assert!(!p1.exists());
+        assert_eq!(cache.disk_item_count(), 2);
+        assert_eq!(
+            cache.original_download_state(&id1),
+            OriginalDownloadState::Idle
+        );
+        assert!(!cache.original_download_state(&id1).is_downloading());
+
+        // Externally deleting id2's file causes original_download_state to emit Idle outside lock.
+        let p2 = cache.cached_original_file_path(&id2).expect("p2");
+        std::fs::remove_file(&p2).unwrap();
+        assert_eq!(
+            cache.original_download_state(&id2),
+            OriginalDownloadState::Idle
+        );
+
+        // Verify observer received Idle transitions for evicted id1 and missing id2.
+        let events = seen.lock().unwrap().clone();
+        assert!(events.iter().any(|(id, st)| id == &id1 && st.is_idle()));
+        assert!(events.iter().any(|(id, st)| id == &id2 && st.is_idle()));
+
+        // Queued disk-cache hit also notifies Ready strictly outside lock without deadlocking.
+        let ready_hits = Arc::new(Mutex::new(0usize));
+        let ready_obs = {
+            let cache_weak = Arc::downgrade(&cache);
+            let ready_hits = Arc::clone(&ready_hits);
+            let id3_watch = id3.clone();
+            cache.subscribe_original_state(Arc::new(move |change| {
+                if let Some(c) = cache_weak.upgrade() {
+                    let _ = c.disk_item_count();
+                }
+                if change.attachment_id == id3_watch && change.state.is_ready() {
+                    *ready_hits.lock().unwrap() += 1;
+                }
+            }))
+        };
+        let never_called_dl: OriginalDownloaderFn =
+            Arc::new(|_, _| Err("should not download disk-cached item".to_string()));
+        cache.enqueue_eager_original_downloads(
+            "http://127.0.0.1:8080",
+            "alice",
+            std::slice::from_ref(&id3),
+            never_called_dl,
+        );
+        assert!(cache.original_download_state(&id3).is_ready());
+
+        cache.unsubscribe_original_state(obs_id);
+        cache.unsubscribe_original_state(ready_obs);
+        cache.clear_for_disconnect();
+        assert_eq!(cache.disk_item_count(), 0);
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

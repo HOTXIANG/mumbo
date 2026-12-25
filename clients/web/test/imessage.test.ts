@@ -479,3 +479,52 @@ test("iMessage v2 helpers: Photo Stack lock, inline send visibility, unread 99+ 
   assert.equal(imagesOnly.supportedImages.length, 1);
   assert.equal(imagesOnly.errorMessage, null);
 });
+
+test("Issue #556 eager .original UI invariants: non-nested Retry pill, badge tokens, WCAG AA contrast, reduced motion, zero-CDN/dangerouslySetInnerHTML", () => {
+  const photoStackSrc = readFileSync(join(WEB_ROOT, "src/app/PhotoStackView.tsx"), "utf8");
+  const chatSrc = readFileSync(join(WEB_ROOT, "src/app/ChatPane.tsx"), "utf8");
+  const cssSrc = readFileSync(join(WEB_ROOT, "src/styles/theme.css"), "utf8");
+
+  // Non-nested Retry button: OriginalDownloadBadge MUST be rendered as a sibling after the open button.
+  assert.ok(photoStackSrc.includes("OriginalDownloadBadge"));
+  const singleOpenBtnEnd = photoStackSrc.indexOf("</button>", photoStackSrc.indexOf("chat-attachment-open-btn"));
+  const badgeCallIdx = photoStackSrc.indexOf("<OriginalDownloadBadge", photoStackSrc.indexOf("chat-attachment-open-btn"));
+  assert.ok(singleOpenBtnEnd > 0 && badgeCallIdx > singleOpenBtnEnd, "Retry pill MUST NOT be nested inside outer <button>");
+
+  // Idle must NOT render perpetual spinner badge; only downloading/failed render OriginalDownloadBadge.
+  assert.ok(photoStackSrc.includes('state.status === "downloading"'));
+  assert.ok(photoStackSrc.includes('state.status === "failed"'));
+  assert.ok(photoStackSrc.includes("evaluateQuickLookOpenGate"));
+  assert.ok(photoStackSrc.includes("formatOriginalDownloadAriaLabel"));
+  assert.ok(chatSrc.includes("evaluateQuickLookOpenGate"));
+  assert.ok(chatSrc.includes("onRetryOriginal"));
+  assert.ok(chatSrc.includes("onEnqueueOriginal"));
+
+  // CSS positioning, frosted downloading/failed pill tokens, and prefers-reduced-motion.
+  const cardRule = cssSrc.match(/\.chat-attachment-card\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.ok(cardRule.includes("position: relative"), ".chat-attachment-card must set position: relative for bottom-trailing pills");
+  assert.ok(cssSrc.includes(".chat-original-badge.downloading"));
+  assert.ok(cssSrc.includes("rgba(0, 0, 0, 0.46)"));
+  assert.ok(cssSrc.includes(".chat-original-badge.failed"));
+  assert.ok(cssSrc.includes("rgba(185, 28, 28, 0.88)"));
+  assert.ok(cssSrc.includes(".chat-original-spinner"));
+  assert.ok(cssSrc.includes("animation: none !important"));
+  assert.equal(/dangerouslySetInnerHTML/.test(photoStackSrc), false);
+  assert.equal(/dangerouslySetInnerHTML/.test(chatSrc), false);
+
+  // Verify WCAG AA >= 4.5:1 contrast for white text on red-tinted Retry pill over pure white (#fff) & pure black (#000).
+  const relLum = (r: number, g: number, b: number) => {
+    const ch = (v: number) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+  };
+  const alpha = 0.88;
+  const overWhite = relLum(185 * alpha + 255 * (1 - alpha), 28 * alpha + 255 * (1 - alpha), 28 * alpha + 255 * (1 - alpha));
+  const overBlack = relLum(185 * alpha, 28 * alpha, 28 * alpha);
+  const whiteContrastLight = 1.05 / (overWhite + 0.05);
+  const whiteContrastDark = 1.05 / (overBlack + 0.05);
+  assert.ok(whiteContrastLight >= 4.5, `Expected >= 4.5:1 over light bg, got ${whiteContrastLight.toFixed(2)}`);
+  assert.ok(whiteContrastDark >= 4.5, `Expected >= 4.5:1 over dark bg, got ${whiteContrastDark.toFixed(2)}`);
+});

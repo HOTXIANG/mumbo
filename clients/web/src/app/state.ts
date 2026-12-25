@@ -16,6 +16,7 @@ import type {
   LiveStreamPreset,
   MediaConnectionQuality,
   MediaQoSSnapshot,
+  OriginalDownloadState,
   PeerReadReceipt,
   PresenceParticipant,
   PublicEvent,
@@ -350,6 +351,8 @@ export interface WebAppViewState {
   unreadCountByPeer: Record<string, number>;
   typingParticipantsByChannel?: Record<string, string[]>;
   attachmentsById: Record<string, Attachment>;
+  originalDownloadStatesById: Record<string, OriginalDownloadState>;
+  attachmentCacheEpoch: number;
   pendingAttachmentsByChannel: Record<string, PendingAttachmentState[]>;
   participantAudio: Record<string, ParticipantAudioPreference>;
   workspacePage: WorkspacePage;
@@ -731,6 +734,8 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   unreadCountByChannel: {},
   unreadCountByPeer: {},
   attachmentsById: {},
+  originalDownloadStatesById: {},
+  attachmentCacheEpoch: 0,
   pendingAttachmentsByChannel: {},
   participantAudio: {},
   workspacePage: "channels",

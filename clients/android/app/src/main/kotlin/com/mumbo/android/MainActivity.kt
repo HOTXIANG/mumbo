@@ -186,6 +186,7 @@ class MainActivity : ComponentActivity() {
             MumboTheme {
                 val app = application as MumboApplication
                 val state by viewModel.uiState.collectAsStateWithLifecycle()
+                val originalStates by viewModel.originalDownloadStates.collectAsStateWithLifecycle()
 
                 LaunchedEffect(state.connectionState, state.isMuted, state.isDeafened, state.isScreenSharing) {
                     when (val conn = state.connectionState) {
@@ -274,6 +275,10 @@ class MainActivity : ComponentActivity() {
                             pickFileLauncher.launch(arrayOf("*/*"))
                         },
                         onPrefetchOriginal = viewModel::prefetchAttachmentOriginal,
+                        originalStatesById = originalStates,
+                        onEnqueueEagerOriginals = viewModel::enqueueEagerOriginals,
+                        onEnqueueOriginal = viewModel::enqueueOriginalDownload,
+                        onRetryOriginal = viewModel::retryOriginalDownload,
                         onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
                         onPasteImage = { uri ->
                             lifecycleScope.launch {

@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { Attachment, AttachmentVariant } from "../index.ts";
+import {
+  IDLE_ORIGINAL_DOWNLOAD_STATE,
+  evaluateQuickLookOpenGate,
+  formatOriginalDownloadAriaLabel,
+} from "../attachments.ts";
+import type { Attachment, AttachmentVariant, OriginalDownloadState } from "../index.ts";
 import { computeImagePreviewSize } from "./state.ts";
 import {
   IMESSAGE_PHOTO_STACK_METRICS,
@@ -30,6 +35,8 @@ export interface PhotoOpenPayload {
 export interface PhotoStackViewProps {
   attachmentIds: readonly string[];
   metadataById: Record<string, Attachment>;
+  originalDownloadStatesById?: Readonly<Record<string, OriginalDownloadState>>;
+  cacheEpoch?: number;
   isSelf: boolean;
   onLoadAttachmentUrl?: (
     attachmentId: string,
@@ -37,6 +44,8 @@ export interface PhotoStackViewProps {
     options?: { forceRevalidate?: boolean },
   ) => Promise<string | null>;
   onPrefetchOriginal?: (attachmentId: string) => void;
+  onEnqueueOriginal?: (attachmentId: string) => void;
+  onRetryOriginal?: (attachmentId: string) => void;
   onOpen: (payload: PhotoOpenPayload) => void;
   onStackDragChange?: (dragging: boolean) => void;
   onStackInteractionLockChange?: (locked: boolean) => void;
@@ -58,10 +67,58 @@ function usePrefersReducedMotion(): boolean {
   return reduced;
 }
 
+function resolveOriginalState(
+  attachmentId: string,
+  statesById?: Readonly<Record<string, OriginalDownloadState>>,
+): OriginalDownloadState {
+  return statesById?.[attachmentId] ?? IDLE_ORIGINAL_DOWNLOAD_STATE;
+}
+
+function OriginalDownloadBadge({
+  state,
+  compact = false,
+  onRetry,
+}: {
+  state: OriginalDownloadState;
+  compact?: boolean;
+  onRetry?: () => void;
+}) {
+  if (state.status === "downloading") {
+    return (
+      <span
+        class={`chat-original-badge downloading${compact ? " compact" : ""}`}
+        aria-hidden="true"
+      >
+        <span class="chat-original-spinner" aria-hidden="true" />
+        <span>Downloading…</span>
+      </span>
+    );
+  }
+  if (state.status === "failed") {
+    return (
+      <button
+        type="button"
+        class={`chat-original-badge failed${compact ? " compact" : ""}`}
+        title={state.errorMessage}
+        aria-label={`Retry downloading full-resolution image (${state.errorMessage})`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onRetry?.();
+        }}
+      >
+        <IconRefresh size={10} />
+        <span>Retry</span>
+      </button>
+    );
+  }
+  return null;
+}
+
 function useAttachmentThumbUrl(
   attachmentId: string,
   onLoadAttachmentUrl?: PhotoStackViewProps["onLoadAttachmentUrl"],
   retrySeq = 0,
+  cacheEpoch = 0,
 ): { url: string | null; loading: boolean; failed: boolean } {
   const [url, setUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(Boolean(onLoadAttachmentUrl));
@@ -100,7 +157,7 @@ function useAttachmentThumbUrl(
     return () => {
       active = false;
     };
-  }, [attachmentId, onLoadAttachmentUrl, retrySeq]);
+  }, [attachmentId, onLoadAttachmentUrl, retrySeq, cacheEpoch]);
 
   return { url, loading, failed };
 }
@@ -108,45 +165,64 @@ function useAttachmentThumbUrl(
 function SinglePhotoCard({
   attachmentId,
   metadata,
+  originalState,
+  cacheEpoch = 0,
   onLoadAttachmentUrl,
-  onPrefetchOriginal,
+  onEnqueueOriginal,
+  onRetryOriginal,
   onOpen,
   tileClassName,
   showCaptionOverlay = false,
 }: {
   attachmentId: string;
   metadata?: Attachment;
+  originalState: OriginalDownloadState;
+  cacheEpoch?: number;
   onLoadAttachmentUrl?: PhotoStackViewProps["onLoadAttachmentUrl"];
-  onPrefetchOriginal?: (attachmentId: string) => void;
+  onEnqueueOriginal?: (attachmentId: string) => void;
+  onRetryOriginal?: (attachmentId: string) => void;
   onOpen: (payload: PhotoOpenPayload) => void;
   tileClassName?: string;
   showCaptionOverlay?: boolean;
 }) {
   const [retrySeq, setRetrySeq] = useState(0);
-  const { url, loading, failed } = useAttachmentThumbUrl(
+  const { url: thumbUrl, loading, failed } = useAttachmentThumbUrl(
     attachmentId,
     onLoadAttachmentUrl,
     retrySeq,
+    cacheEpoch,
   );
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const displayUrl = originalState.status === "ready" ? originalState.objectUrl : thumbUrl;
 
   const boundedSize = showCaptionOverlay
     ? null
     : computeImagePreviewSize(metadata?.width, metadata?.height);
 
-  const cardStyle = !url && boundedSize
+  const cardStyle = !displayUrl && boundedSize
     ? { width: `${boundedSize.width}px`, height: `${boundedSize.height}px` }
     : undefined;
 
-  const openFromEl = (el: HTMLElement | null) => {
-    const rect = el ? el.getBoundingClientRect() : null;
-    onOpen({
-      attachmentId,
-      originRect: rect
-        ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
-        : null,
-      triggerElement: el,
-    });
+  const openOrHandleGate = (el: HTMLElement | null) => {
+    const gate = evaluateQuickLookOpenGate(originalState);
+    if (gate.kind === "allowed") {
+      const rect = el ? el.getBoundingClientRect() : null;
+      onOpen({
+        attachmentId,
+        originRect: rect
+          ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+          : null,
+        triggerElement: el,
+      });
+      return;
+    }
+    if (gate.kind === "retry_required") {
+      onRetryOriginal?.(attachmentId);
+      return;
+    }
+    if (gate.kind === "blocked_not_ready") {
+      onEnqueueOriginal?.(attachmentId);
+    }
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
@@ -166,29 +242,31 @@ function SinglePhotoCard({
       }
       e.preventDefault();
       e.stopPropagation();
-      openFromEl(triggerRef.current);
+      openOrHandleGate(triggerRef.current);
     }
   };
 
+  const isDownloading = originalState.status === "downloading";
+
   return (
     <div
-      class={`chat-attachment-card${tileClassName ? ` ${tileClassName}` : ""}${url ? " loaded" : " placeholder"}`}
+      class={`chat-attachment-card${tileClassName ? ` ${tileClassName}` : ""}${displayUrl ? " loaded" : " placeholder"}`}
       style={cardStyle}
-      onPointerEnter={() => onPrefetchOriginal?.(attachmentId)}
+      data-original-state={originalState.status}
     >
-      {url ? (
+      {displayUrl ? (
         <button
           ref={triggerRef}
           type="button"
           class="chat-attachment-open-btn"
           data-quicklook-trigger="true"
-          onFocus={() => onPrefetchOriginal?.(attachmentId)}
-          onClick={(e) => openFromEl(e.currentTarget as HTMLElement)}
+          aria-disabled={isDownloading ? true : undefined}
+          onClick={(e) => openOrHandleGate(e.currentTarget as HTMLElement)}
           onKeyDown={handleKeyDown}
-          aria-label="Open image attachment in Quick Look preview (Space)"
+          aria-label={formatOriginalDownloadAriaLabel("Image attachment", originalState)}
         >
           <img
-            src={url}
+            src={displayUrl}
             alt="Image attachment"
             class="chat-attachment-img"
             width={boundedSize?.width}
@@ -215,27 +293,42 @@ function SinglePhotoCard({
           <span class={`chat-spinner${loading ? "" : " hidden"}`} aria-hidden="true" />
         </div>
       )}
+
+      {/* Non-nested sibling badge so Retry <button> never nests inside open <button>. */}
+      {displayUrl && (
+        <OriginalDownloadBadge
+          state={originalState}
+          compact={showCaptionOverlay}
+          onRetry={() => onRetryOriginal?.(attachmentId)}
+        />
+      )}
     </div>
   );
 }
 
 function StackLayerImage({
   attachmentId,
+  originalState,
+  cacheEpoch = 0,
   onLoadAttachmentUrl,
 }: {
   attachmentId: string;
+  originalState: OriginalDownloadState;
+  cacheEpoch?: number;
   onLoadAttachmentUrl?: PhotoStackViewProps["onLoadAttachmentUrl"];
 }) {
   const [retrySeq, setRetrySeq] = useState(0);
-  const { url, loading, failed } = useAttachmentThumbUrl(
+  const { url: thumbUrl, loading, failed } = useAttachmentThumbUrl(
     attachmentId,
     onLoadAttachmentUrl,
     retrySeq,
+    cacheEpoch,
   );
-  if (url) {
+  const displayUrl = originalState.status === "ready" ? originalState.objectUrl : thumbUrl;
+  if (displayUrl) {
     return (
       <img
-        src={url}
+        src={displayUrl}
         alt="Image attachment"
         class="chat-stack-img"
         loading="lazy"
@@ -269,9 +362,12 @@ function StackLayerImage({
 export function PhotoStackView({
   attachmentIds,
   metadataById,
+  originalDownloadStatesById,
+  cacheEpoch = 0,
   isSelf,
   onLoadAttachmentUrl,
-  onPrefetchOriginal,
+  onEnqueueOriginal,
+  onRetryOriginal,
   onOpen,
   onStackDragChange,
   onStackInteractionLockChange,
@@ -312,8 +408,11 @@ export function PhotoStackView({
         <SinglePhotoCard
           attachmentId={id}
           metadata={metadataById[id]}
+          originalState={resolveOriginalState(id, originalDownloadStatesById)}
+          cacheEpoch={cacheEpoch}
           onLoadAttachmentUrl={onLoadAttachmentUrl}
-          onPrefetchOriginal={onPrefetchOriginal}
+          onEnqueueOriginal={onEnqueueOriginal}
+          onRetryOriginal={onRetryOriginal}
           onOpen={onOpen}
         />
       </div>
@@ -342,8 +441,11 @@ export function PhotoStackView({
               key={attId}
               attachmentId={attId}
               metadata={metadataById[attId]}
+              originalState={resolveOriginalState(attId, originalDownloadStatesById)}
+              cacheEpoch={cacheEpoch}
               onLoadAttachmentUrl={onLoadAttachmentUrl}
-              onPrefetchOriginal={onPrefetchOriginal}
+              onEnqueueOriginal={onEnqueueOriginal}
+              onRetryOriginal={onRetryOriginal}
               onOpen={(payload) =>
                 onOpen({ ...payload, groupIds: attachmentIds })
               }
@@ -357,6 +459,10 @@ export function PhotoStackView({
   }
 
   // Stack mode: fanned deck (max 4 visible layers, ±3°–6° alternating tilt).
+  const frontId = attachmentIds[safeIndex];
+  const frontOriginalState = frontId
+    ? resolveOriginalState(frontId, originalDownloadStatesById)
+    : IDLE_ORIGINAL_DOWNLOAD_STATE;
   const layers = getVisibleStackLayers(
     attachmentIds,
     safeIndex,
@@ -370,25 +476,33 @@ export function PhotoStackView({
   };
 
   const openFrontInQuickLook = () => {
-    const frontId = attachmentIds[safeIndex];
     if (!frontId) return;
-    const el = frontCardRef.current;
-    const rect = el ? el.getBoundingClientRect() : null;
-    onOpen({
-      attachmentId: frontId,
-      groupIds: attachmentIds,
-      originRect: rect
-        ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
-        : null,
-      triggerElement: el,
-    });
+    const gate = evaluateQuickLookOpenGate(frontOriginalState);
+    if (gate.kind === "allowed") {
+      const el = frontCardRef.current;
+      const rect = el ? el.getBoundingClientRect() : null;
+      onOpen({
+        attachmentId: frontId,
+        groupIds: attachmentIds,
+        originRect: rect
+          ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+          : null,
+        triggerElement: el,
+      });
+      return;
+    }
+    if (gate.kind === "retry_required") {
+      onRetryOriginal?.(frontId);
+      return;
+    }
+    if (gate.kind === "blocked_not_ready") {
+      onEnqueueOriginal?.(frontId);
+    }
   };
 
   const handlePointerDown = (e: PointerEvent) => {
     e.stopPropagation();
     onStackInteractionLockChange?.(true);
-    const frontId = attachmentIds[safeIndex];
-    if (frontId) onPrefetchOriginal?.(frontId);
     const target = e.target as HTMLElement | null;
     if (target?.closest("button")) return;
     didSwipeRef.current = false;
@@ -479,18 +593,16 @@ export function PhotoStackView({
         role="group"
         tabIndex={0}
         data-quicklook-trigger="true"
-        aria-label={`Photo stack, ${count} images, showing ${safeIndex + 1} of ${count}`}
+        data-original-state={frontOriginalState.status}
+        aria-label={formatOriginalDownloadAriaLabel(
+          `Photo stack, ${count} images, showing ${safeIndex + 1} of ${count}`,
+          frontOriginalState,
+        )}
         onPointerEnter={() => {
           onStackInteractionLockChange?.(true);
-          const frontId = attachmentIds[safeIndex];
-          if (frontId) onPrefetchOriginal?.(frontId);
         }}
         onPointerLeave={() => {
           if (!isDragging) onStackInteractionLockChange?.(false);
-        }}
-        onFocus={() => {
-          const frontId = attachmentIds[safeIndex];
-          if (frontId) onPrefetchOriginal?.(frontId);
         }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -525,6 +637,8 @@ export function PhotoStackView({
             >
               <StackLayerImage
                 attachmentId={layer.id}
+                originalState={resolveOriginalState(layer.id, originalDownloadStatesById)}
+                cacheEpoch={cacheEpoch}
                 onLoadAttachmentUrl={onLoadAttachmentUrl}
               />
             </div>
@@ -549,6 +663,13 @@ export function PhotoStackView({
             <IconGrid size={13} />
           </button>
         </div>
+
+        <OriginalDownloadBadge
+          state={frontOriginalState}
+          onRetry={() => {
+            if (frontId) onRetryOriginal?.(frontId);
+          }}
+        />
 
         <button
           type="button"

@@ -567,6 +567,11 @@ export interface BoundedAttachmentObjectUrlCacheOptions {
   maxBytes?: number;
   maxEntries?: number;
   revokeObjectUrl?: (url: string) => void;
+  /**
+   * Invoked strictly AFTER internal map/byte-count updates and URL revocation
+   * complete during LRU eviction (not during explicit clearAll/clearForSession).
+   */
+  onEvict?: (entry: CachedAttachmentObjectUrlEntry) => void;
 }
 
 export function normalizeCacheServerUrl(serverUrl: string): string {
@@ -602,6 +607,7 @@ export class BoundedAttachmentObjectUrlCache {
   private readonly maxBytes: number;
   private readonly maxEntries: number;
   private readonly revokeObjectUrl: (url: string) => void;
+  private readonly onEvict?: (entry: CachedAttachmentObjectUrlEntry) => void;
   private readonly entries = new Map<string, CachedAttachmentObjectUrlEntry>();
   private totalBytes = 0;
   private accessSeq = 0;
@@ -610,6 +616,7 @@ export class BoundedAttachmentObjectUrlCache {
   constructor(options: BoundedAttachmentObjectUrlCacheOptions = {}) {
     this.maxBytes = Math.max(1, options.maxBytes ?? DEFAULT_ATTACHMENT_CACHE_MAX_BYTES);
     this.maxEntries = Math.max(1, options.maxEntries ?? DEFAULT_ATTACHMENT_CACHE_MAX_ENTRIES);
+    this.onEvict = options.onEvict;
     this.revokeObjectUrl =
       options.revokeObjectUrl ??
       ((url: string) => {
@@ -738,6 +745,7 @@ export class BoundedAttachmentObjectUrlCache {
   }
 
   private evictIfNeeded(keepKey: string): void {
+    const evicted: CachedAttachmentObjectUrlEntry[] = [];
     for (const [key, entry] of this.entries.entries()) {
       if (this.entries.size <= this.maxEntries && this.totalBytes <= this.maxBytes) {
         break;
@@ -751,6 +759,12 @@ export class BoundedAttachmentObjectUrlCache {
       this.entries.delete(key);
       this.totalBytes -= entry.byteLength;
       this.safeRevoke(entry.objectUrl);
+      evicted.push(entry);
+    }
+    if (this.onEvict && evicted.length > 0) {
+      for (const entry of evicted) {
+        this.onEvict(entry);
+      }
     }
   }
 
@@ -845,4 +859,591 @@ export function generateClientMessageUuid(): string {
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// MARK: - Eager `.original` Download Queue & Open Gate (#555 / #556)
+
+export const DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS = 4;
+
+export type OriginalDownloadState =
+  | { status: "idle" }
+  | { status: "downloading" }
+  | { status: "ready"; objectUrl: string }
+  | { status: "failed"; errorMessage: string };
+
+export interface OriginalDownloadStateChange {
+  attachmentId: string;
+  state: OriginalDownloadState;
+}
+
+export type QuickLookOpenGate =
+  | { kind: "allowed"; objectUrl: string }
+  | { kind: "blocked_downloading" }
+  | { kind: "blocked_not_ready" }
+  | { kind: "retry_required"; errorMessage: string };
+
+export const IDLE_ORIGINAL_DOWNLOAD_STATE: Readonly<OriginalDownloadState> = Object.freeze({
+  status: "idle",
+});
+
+function sameOriginalDownloadState(
+  a: OriginalDownloadState | undefined,
+  b: OriginalDownloadState,
+): boolean {
+  if (!a || a.status !== b.status) return false;
+  if (a.status === "ready" && b.status === "ready") {
+    return a.objectUrl === b.objectUrl;
+  }
+  if (a.status === "failed" && b.status === "failed") {
+    return a.errorMessage === b.errorMessage;
+  }
+  return true;
+}
+
+/**
+ * Pure policy governing click/tap and Spacebar opening of the full-resolution viewer,
+ * mirroring Apple's `MumboQuickLookOpenGate`.
+ */
+export function evaluateQuickLookOpenGate(state: OriginalDownloadState): QuickLookOpenGate {
+  switch (state.status) {
+    case "ready":
+      return { kind: "allowed", objectUrl: state.objectUrl };
+    case "downloading":
+      return { kind: "blocked_downloading" };
+    case "idle":
+      return { kind: "blocked_not_ready" };
+    case "failed":
+      return { kind: "retry_required", errorMessage: state.errorMessage };
+  }
+}
+
+/**
+ * Maps arbitrary download errors to concise, strictly zero-secret user-facing strings.
+ * Never embeds URLs, tokens, headers, or raw server error text.
+ */
+export function sanitizeOriginalDownloadError(error: unknown): string {
+  if (!error) return "Download failed";
+  const name =
+    typeof error === "object" && "name" in error && typeof error.name === "string"
+      ? error.name.toLowerCase()
+      : "";
+  const msg =
+    error instanceof Error
+      ? error.message.toLowerCase()
+      : typeof error === "string"
+        ? error.toLowerCase()
+        : "";
+  const status =
+    typeof error === "object" && "status" in error && typeof error.status === "number"
+      ? error.status
+      : undefined;
+
+  if (
+    name === "timeouterror" ||
+    msg.includes("timed out") ||
+    msg.includes("timeout") ||
+    msg.includes("etimedout") ||
+    status === 408 ||
+    status === 504
+  ) {
+    return "Request timed out";
+  }
+  if (
+    msg.includes("network") ||
+    msg.includes("offline") ||
+    msg.includes("connection lost") ||
+    msg.includes("connection reset") ||
+    msg.includes("failed to fetch") ||
+    msg.includes("load failed") ||
+    msg.includes("econnreset")
+  ) {
+    return "Network connection lost";
+  }
+  if (
+    msg.includes("enotfound") ||
+    msg.includes("econnrefused") ||
+    msg.includes("dns") ||
+    msg.includes("unreachable") ||
+    msg.includes("unable to reach") ||
+    status === 502 ||
+    status === 503
+  ) {
+    return "Unable to reach server";
+  }
+  return "Download failed";
+}
+
+/**
+ * Builds VoiceOver/ARIA labels matching docs/ui-reference/imessage-chat/README.md §6.
+ */
+export function formatOriginalDownloadAriaLabel(
+  baseLabel: string,
+  state: OriginalDownloadState,
+): string {
+  switch (state.status) {
+    case "downloading":
+      return `${baseLabel}. Downloading full-resolution image`;
+    case "failed":
+      return `${baseLabel}. Full-resolution download failed (${state.errorMessage}). Activate to retry downloading full-resolution image`;
+    case "ready":
+      return `${baseLabel}. Click or press Space to open in Quick Look`;
+    case "idle":
+      return `${baseLabel}. Activate to download full-resolution image`;
+  }
+}
+
+/**
+ * Collects unique valid attachment IDs from messages ordered newest-first,
+ * preserving intra-message photo order so stack front cards download first.
+ */
+export function collectNewestFirstAttachmentIds(
+  messages: readonly { attachmentIds?: readonly string[] }[],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const ids = messages[i]?.attachmentIds;
+    if (!ids || ids.length === 0) continue;
+    for (const id of ids) {
+      if (!isValidAttachmentId(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export type OriginalDownloadLoader = (
+  attachmentId: string,
+  context: { signal: AbortSignal; epoch: number },
+) => Promise<string | null>;
+
+export interface EagerOriginalDownloadQueueOptions {
+  maxConcurrent?: number;
+  getCachedUrl?: (attachmentId: string) => string | null;
+}
+
+interface EagerQueueItem {
+  attachmentId: string;
+  epoch: number;
+  loader: OriginalDownloadLoader;
+}
+
+interface ActiveEagerDownload {
+  token: number;
+  epoch: number;
+  controller: AbortController;
+}
+
+function isAbortError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  if ("name" in error && typeof error.name === "string" && error.name === "AbortError") {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Bounded, deduplicated background queue for eager `.original` image downloads.
+ *
+ * Guarantees (matching Apple's `AttachmentPrefetchCache`):
+ * - Capped concurrency (`maxConcurrent = 4` by default).
+ * - Deduplicates per `attachmentId` across active, queued, and cached entries.
+ * - Never auto-retries `failed` entries on passive re-enqueue / re-render.
+ * - Unhover (`cancelHoverPrefetch`) never cancels eager downloads.
+ * - Dual `(epoch, trackerToken)` guard ensures a cancelled old-epoch download
+ *   finishing late never deletes, revokes, or clobbers a new epoch's active entry.
+ * - All state observer notifications execute strictly outside mutation sections
+ *   (including on cache hits).
+ */
+export class EagerOriginalDownloadQueue {
+  private readonly maxConcurrent: number;
+  private readonly getCachedUrl: (attachmentId: string) => string | null;
+  private epoch = 0;
+  private nextTrackerToken = 1;
+
+  private readonly states = new Map<string, OriginalDownloadState>();
+  private readonly queue: EagerQueueItem[] = [];
+  private readonly queuedIds = new Set<string>();
+  private readonly active = new Map<string, ActiveEagerDownload>();
+  private readonly observers = new Set<(change: OriginalDownloadStateChange) => void>();
+
+  constructor(options: EagerOriginalDownloadQueueOptions = {}) {
+    this.maxConcurrent = Math.max(
+      1,
+      Math.floor(options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS),
+    );
+    this.getCachedUrl = options.getCachedUrl ?? (() => null);
+  }
+
+  get currentEpoch(): number {
+    return this.epoch;
+  }
+
+  get activeCount(): number {
+    return this.active.size;
+  }
+
+  get queuedCount(): number {
+    return this.queuedIds.size;
+  }
+
+  subscribe(observer: (change: OriginalDownloadStateChange) => void): () => void {
+    this.observers.add(observer);
+    return () => {
+      this.observers.delete(observer);
+    };
+  }
+
+  /**
+   * Returns a shallow immutable snapshot of tracked non-idle states.
+   */
+  getStatesSnapshot(): Record<string, OriginalDownloadState> {
+    const out: Record<string, OriginalDownloadState> = {};
+    for (const [id, state] of this.states.entries()) {
+      out[id] = state;
+    }
+    return out;
+  }
+
+  /**
+   * Reads the current `.original` state for `attachmentId`, reconciling against the
+   * backing URL cache. Emits observer notifications strictly outside mutation when
+   * reconciling a cache hit or an evicted `ready` entry back to `idle`.
+   */
+  getState(attachmentId: string): OriginalDownloadState {
+    const attId = attachmentId.trim();
+    if (!attId) return IDLE_ORIGINAL_DOWNLOAD_STATE;
+
+    const cachedUrl = this.getCachedUrl(attId);
+    let changeToEmit: OriginalDownloadStateChange | null = null;
+    let resolved: OriginalDownloadState;
+
+    if (cachedUrl) {
+      resolved = { status: "ready", objectUrl: cachedUrl };
+      const prev = this.states.get(attId);
+      if (!sameOriginalDownloadState(prev, resolved)) {
+        this.states.set(attId, resolved);
+        changeToEmit = { attachmentId: attId, state: resolved };
+      }
+    } else {
+      const prev = this.states.get(attId);
+      if (prev?.status === "ready") {
+        this.states.delete(attId);
+        resolved = IDLE_ORIGINAL_DOWNLOAD_STATE;
+        changeToEmit = { attachmentId: attId, state: resolved };
+      } else {
+        resolved = prev ?? IDLE_ORIGINAL_DOWNLOAD_STATE;
+      }
+    }
+
+    if (changeToEmit) {
+      this.notifyObservers([changeToEmit]);
+    }
+    return resolved;
+  }
+
+  /**
+   * Marks an already-evicted `ready` attachment back to `idle` (never `downloading`),
+   * ensuring LRU eviction does not show a perpetual spinner.
+   */
+  handleCacheEviction(attachmentId: string, evictedObjectUrl?: string): void {
+    const attId = attachmentId.trim();
+    if (!attId) return;
+    if (this.active.has(attId) || this.queuedIds.has(attId)) {
+      return;
+    }
+    const prev = this.states.get(attId);
+    if (!prev || prev.status !== "ready") {
+      return;
+    }
+    if (evictedObjectUrl && prev.objectUrl !== evictedObjectUrl) {
+      return;
+    }
+    this.states.delete(attId);
+    this.notifyObservers([{ attachmentId: attId, state: IDLE_ORIGINAL_DOWNLOAD_STATE }]);
+  }
+
+  /**
+   * Enqueues bounded, deduplicated background `.original` downloads.
+   * Already-cached, active, queued, and `failed` entries are skipped so passive
+   * timeline re-renders never trigger duplicate downloads or infinite retry loops.
+   */
+  enqueue(attachmentIds: readonly string[], loader: OriginalDownloadLoader): void {
+    if (!attachmentIds.length) return;
+    const seen = new Set<string>();
+    const changesToEmit: OriginalDownloadStateChange[] = [];
+    const currentEpoch = this.epoch;
+    const toStart: Array<{
+      item: EagerQueueItem;
+      token: number;
+      controller: AbortController;
+    }> = [];
+
+    for (const rawId of attachmentIds) {
+      const attId = typeof rawId === "string" ? rawId.trim() : "";
+      if (!attId || seen.has(attId)) continue;
+      seen.add(attId);
+
+      const cachedUrl = this.getCachedUrl(attId);
+      if (cachedUrl) {
+        const readyState: OriginalDownloadState = { status: "ready", objectUrl: cachedUrl };
+        if (!sameOriginalDownloadState(this.states.get(attId), readyState)) {
+          this.states.set(attId, readyState);
+        }
+        // Always notify cache hits strictly outside mutation section.
+        changesToEmit.push({ attachmentId: attId, state: readyState });
+        continue;
+      }
+
+      if (this.active.has(attId) || this.queuedIds.has(attId)) {
+        continue;
+      }
+
+      if (this.states.get(attId)?.status === "failed") {
+        continue;
+      }
+
+      this.queue.push({ attachmentId: attId, epoch: currentEpoch, loader });
+      this.queuedIds.add(attId);
+      const downloadingState: OriginalDownloadState = { status: "downloading" };
+      if (!sameOriginalDownloadState(this.states.get(attId), downloadingState)) {
+        this.states.set(attId, downloadingState);
+        changesToEmit.push({ attachmentId: attId, state: downloadingState });
+      }
+    }
+
+    this.pumpMutations(changesToEmit, toStart);
+
+    // Notify and launch async work strictly outside mutation section.
+    if (changesToEmit.length > 0) {
+      this.notifyObservers(changesToEmit);
+    }
+    this.launchStarted(toStart);
+  }
+
+  /**
+   * Explicitly retries a `failed` or `idle` `.original` download at the front of the queue.
+   */
+  retry(attachmentId: string, loader: OriginalDownloadLoader): void {
+    const attId = typeof attachmentId === "string" ? attachmentId.trim() : "";
+    if (!attId) return;
+    const changesToEmit: OriginalDownloadStateChange[] = [];
+    const currentEpoch = this.epoch;
+    const toStart: Array<{
+      item: EagerQueueItem;
+      token: number;
+      controller: AbortController;
+    }> = [];
+
+    const cachedUrl = this.getCachedUrl(attId);
+    if (cachedUrl) {
+      const readyState: OriginalDownloadState = { status: "ready", objectUrl: cachedUrl };
+      if (!sameOriginalDownloadState(this.states.get(attId), readyState)) {
+        this.states.set(attId, readyState);
+      }
+      this.notifyObservers([{ attachmentId: attId, state: readyState }]);
+      return;
+    }
+
+    if (this.active.has(attId) || this.queuedIds.has(attId)) {
+      return;
+    }
+
+    // Insert user-initiated retry at the front of the bounded queue.
+    this.queue.unshift({ attachmentId: attId, epoch: currentEpoch, loader });
+    this.queuedIds.add(attId);
+    const downloadingState: OriginalDownloadState = { status: "downloading" };
+    if (!sameOriginalDownloadState(this.states.get(attId), downloadingState)) {
+      this.states.set(attId, downloadingState);
+      changesToEmit.push({ attachmentId: attId, state: downloadingState });
+    }
+
+    this.pumpMutations(changesToEmit, toStart);
+
+    if (changesToEmit.length > 0) {
+      this.notifyObservers(changesToEmit);
+    }
+    this.launchStarted(toStart);
+  }
+
+  /**
+   * Pointer unhover hook: intentionally never cancels eager `.original` downloads.
+   */
+  cancelHoverPrefetch(_attachmentId: string): void {
+    // Eager on-receipt downloads are never cancelled merely on unhover.
+  }
+
+  clearForChannelSwitch(): void {
+    this.clearAll();
+  }
+
+  clearForServerSwitch(): void {
+    this.clearAll();
+  }
+
+  /**
+   * Advances `epoch`, aborts all active eager downloads, empties queue & states,
+   * and notifies observers with `idle` resets strictly outside mutation.
+   */
+  clearAll(): void {
+    this.epoch += 1;
+    const controllers: AbortController[] = [];
+    for (const entry of this.active.values()) {
+      controllers.push(entry.controller);
+    }
+    this.active.clear();
+    this.queue.length = 0;
+    this.queuedIds.clear();
+
+    const clearedIds = Array.from(this.states.keys());
+    this.states.clear();
+
+    for (const controller of controllers) {
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors during teardown.
+      }
+    }
+
+    if (clearedIds.length > 0) {
+      this.notifyObservers(
+        clearedIds.map((attachmentId) => ({
+          attachmentId,
+          state: IDLE_ORIGINAL_DOWNLOAD_STATE,
+        })),
+      );
+    }
+  }
+
+  private pumpMutations(
+    changesToEmit: OriginalDownloadStateChange[],
+    toStart: Array<{ item: EagerQueueItem; token: number; controller: AbortController }>,
+  ): void {
+    while (this.active.size < this.maxConcurrent && this.queue.length > 0) {
+      const item = this.queue.shift();
+      if (!item) break;
+      this.queuedIds.delete(item.attachmentId);
+      if (item.epoch !== this.epoch) continue;
+      if (this.active.has(item.attachmentId)) continue;
+
+      const cachedUrl = this.getCachedUrl(item.attachmentId);
+      if (cachedUrl) {
+        const readyState: OriginalDownloadState = { status: "ready", objectUrl: cachedUrl };
+        if (!sameOriginalDownloadState(this.states.get(item.attachmentId), readyState)) {
+          this.states.set(item.attachmentId, readyState);
+        }
+        changesToEmit.push({ attachmentId: item.attachmentId, state: readyState });
+        continue;
+      }
+
+      const downloadingState: OriginalDownloadState = { status: "downloading" };
+      if (!sameOriginalDownloadState(this.states.get(item.attachmentId), downloadingState)) {
+        this.states.set(item.attachmentId, downloadingState);
+        changesToEmit.push({ attachmentId: item.attachmentId, state: downloadingState });
+      }
+
+      const token = this.nextTrackerToken++;
+      const controller = new AbortController();
+      this.active.set(item.attachmentId, {
+        token,
+        epoch: item.epoch,
+        controller,
+      });
+      toStart.push({ item, token, controller });
+    }
+  }
+
+  private launchStarted(
+    toStart: readonly { item: EagerQueueItem; token: number; controller: AbortController }[],
+  ): void {
+    for (const started of toStart) {
+      void this.runDownload(started.item, started.token, started.controller);
+    }
+  }
+
+  private async runDownload(
+    item: EagerQueueItem,
+    trackerToken: number,
+    controller: AbortController,
+  ): Promise<void> {
+    let resultState: OriginalDownloadState;
+    try {
+      const objectUrl = await item.loader(item.attachmentId, {
+        signal: controller.signal,
+        epoch: item.epoch,
+      });
+      if (controller.signal.aborted) {
+        resultState = IDLE_ORIGINAL_DOWNLOAD_STATE;
+      } else if (objectUrl) {
+        resultState = { status: "ready", objectUrl };
+      } else {
+        resultState = { status: "failed", errorMessage: "Download failed" };
+      }
+    } catch (err) {
+      if (controller.signal.aborted || isAbortError(err)) {
+        resultState = IDLE_ORIGINAL_DOWNLOAD_STATE;
+      } else {
+        resultState = {
+          status: "failed",
+          errorMessage: sanitizeOriginalDownloadError(err),
+        };
+      }
+    }
+    this.completeDownload(item.attachmentId, item.epoch, trackerToken, resultState);
+  }
+
+  private completeDownload(
+    attachmentId: string,
+    expectedEpoch: number,
+    trackerToken: number,
+    resultState: OriginalDownloadState,
+  ): void {
+    const changesToEmit: OriginalDownloadStateChange[] = [];
+    const toStart: Array<{ item: EagerQueueItem; token: number; controller: AbortController }> = [];
+
+    // Dual identity guard: stale epoch or superseded trackerToken MUST NEVER delete
+    // or clobber a newer active entry for the same attachmentId.
+    if (this.epoch !== expectedEpoch) {
+      return;
+    }
+    const activeEntry = this.active.get(attachmentId);
+    if (!activeEntry || activeEntry.token !== trackerToken) {
+      return;
+    }
+    this.active.delete(attachmentId);
+
+    const prev = this.states.get(attachmentId);
+    const shouldSkipOverwrite = prev?.status === "ready" && resultState.status === "idle";
+    if (!shouldSkipOverwrite && !sameOriginalDownloadState(prev, resultState)) {
+      if (resultState.status === "idle") {
+        this.states.delete(attachmentId);
+      } else {
+        this.states.set(attachmentId, resultState);
+      }
+      changesToEmit.push({ attachmentId, state: resultState });
+    }
+
+    this.pumpMutations(changesToEmit, toStart);
+
+    if (changesToEmit.length > 0) {
+      this.notifyObservers(changesToEmit);
+    }
+    this.launchStarted(toStart);
+  }
+
+  private notifyObservers(changes: readonly OriginalDownloadStateChange[]): void {
+    if (changes.length === 0 || this.observers.size === 0) return;
+    const snapshot = Array.from(this.observers);
+    for (const change of changes) {
+      for (const observer of snapshot) {
+        try {
+          observer(change);
+        } catch {
+          // Observer errors must not break download state transitions.
+        }
+      }
+    }
+  }
 }

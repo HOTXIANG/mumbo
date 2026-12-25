@@ -84,6 +84,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.min
@@ -116,6 +117,7 @@ fun FullScreenImageGalleryDialog(
     onCleanup: () -> Unit = {},
     originBounds: Rect? = null,
     reducedMotion: Boolean = false,
+    readyOriginalFilesById: Map<String, File> = emptyMap(),
 ) {
     if (attachmentIds.isEmpty()) {
         LaunchedEffect(Unit) { onDismiss() }
@@ -145,6 +147,7 @@ fun FullScreenImageGalleryDialog(
     val currentOnDismiss by rememberUpdatedState(onDismiss)
     val currentOnCleanup by rememberUpdatedState(onCleanup)
     val currentLoadBytes by rememberUpdatedState(loadAttachmentBytes)
+    val currentReadyFiles by rememberUpdatedState(readyOriginalFilesById)
 
     // Preload ORIGINAL image and real pixel dimensions BEFORE running the open animation so
     // gallery presentation is single-phase with zero two-stage flicker and zero size jump.
@@ -155,9 +158,19 @@ fun FullScreenImageGalleryDialog(
     LaunchedEffect(initialAttachmentId) {
         if (initialAttachmentId != null && !loadedImages.containsKey(initialAttachmentId)) {
             try {
-                val bytes = currentLoadBytes(initialAttachmentId, AttachmentVariant.ORIGINAL)
-                val image = withContext(Dispatchers.Default) {
-                    decodeGalleryImage(bytes)
+                val localFile = currentReadyFiles[initialAttachmentId]
+                val imageFromDisk = if (localFile != null) {
+                    withContext(Dispatchers.IO) {
+                        decodeGalleryImageFromFile(localFile)
+                    }
+                } else {
+                    null
+                }
+                val image = imageFromDisk ?: run {
+                    val bytes = currentLoadBytes(initialAttachmentId, AttachmentVariant.ORIGINAL)
+                    withContext(Dispatchers.Default) {
+                        decodeGalleryImage(bytes)
+                    }
                 }
                 if (image != null) {
                     loadedImages[initialAttachmentId] = image
@@ -403,9 +416,19 @@ fun FullScreenImageGalleryDialog(
                             if (loadedImages.containsKey(id)) return@LaunchedEffect
                             failedIds.remove(id)
                             try {
-                                val bytes = currentLoadBytes(id, AttachmentVariant.ORIGINAL)
-                                val image = withContext(Dispatchers.Default) {
-                                    decodeGalleryImage(bytes)
+                                val localFile = if (retryCount == 0) currentReadyFiles[id] else null
+                                val imageFromDisk = if (localFile != null) {
+                                    withContext(Dispatchers.IO) {
+                                        decodeGalleryImageFromFile(localFile)
+                                    }
+                                } else {
+                                    null
+                                }
+                                val image = imageFromDisk ?: run {
+                                    val bytes = currentLoadBytes(id, AttachmentVariant.ORIGINAL)
+                                    withContext(Dispatchers.Default) {
+                                        decodeGalleryImage(bytes)
+                                    }
                                 }
                                 if (image != null) {
                                     loadedImages[id] = image
@@ -667,6 +690,22 @@ fun FullScreenImageGalleryDialog(
             }
         }
     }
+}
+
+private fun decodeGalleryImageFromFile(file: File): DecodedGalleryImage? {
+    if (!file.isFile) return null
+    val path = file.absolutePath
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    val bitmap = BitmapFactory.decodeFile(path) ?: return null
+    val width = if (bounds.outWidth > 0) bounds.outWidth else bitmap.width
+    val height = if (bounds.outHeight > 0) bounds.outHeight else bitmap.height
+    return DecodedGalleryImage(
+        bitmap = bitmap.asImageBitmap(),
+        width = width,
+        height = height,
+        sizeBytes = file.length(),
+    )
 }
 
 private fun decodeGalleryImage(bytes: ByteArray): DecodedGalleryImage? {

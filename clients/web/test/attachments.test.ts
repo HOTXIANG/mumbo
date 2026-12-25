@@ -4,20 +4,26 @@ import { test } from "node:test";
 import {
   ATTACHMENT_UPLOAD_LIMITS,
   BoundedAttachmentObjectUrlCache,
+  DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS,
+  EagerOriginalDownloadQueue,
   LiveKitWebVoiceTransport,
   MumboAPIClient,
   MumboAPIError,
   buildAttachmentCacheKey,
   buildJpegQualitySchedule,
   clampGalleryZoom,
+  collectNewestFirstAttachmentIds,
   compressImageBlob,
   computeScaledDimensions,
   detectAnimatedGif,
+  evaluateQuickLookOpenGate,
   formatAttachmentBytes,
   formatAttachmentDimensions,
+  formatOriginalDownloadAriaLabel,
   isAllowedAttachmentMimeType,
   isValidAttachmentId,
   redactSecretsFromError,
+  sanitizeOriginalDownloadError,
   sanitizeUploadFilename,
   selectCompressionPlan,
   stepGalleryIndex,
@@ -732,6 +738,424 @@ test("loadAttachmentPreviewUrl refetches fresh bytes when LRU evicts entry befor
     assert.notEqual(refetchedUrl, "blob:evict-1");
     assert.equal(refetchedUrl, "blob:evict-3");
     assert.equal(att1Calls, 3);
+  } finally {
+    controller.dispose();
+  }
+});
+
+// MARK: - Issue #556: Eager .original Pre-Download, Open Gate & Retry Tests
+
+function makeTestAttachmentId(index: number): string {
+  return `att_${index.toString(16).padStart(32, "0")}`;
+}
+
+test("EagerOriginalDownloadQueue enforces bounded concurrency (4), dedup, newest-first order, and front-of-queue retry", async () => {
+  assert.equal(DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS, 4);
+  const ids = [1, 2, 3, 4, 5, 6].map(makeTestAttachmentId);
+  const startedOrder: string[] = [];
+  const resolvers = new Map<string, (url: string) => void>();
+  const rejecters = new Map<string, (err: unknown) => void>();
+  let inFlight = 0;
+  let maxObservedInFlight = 0;
+  const cached = new Map<string, string>();
+  const observedChanges: Array<{ id: string; status: string; activeCountDuringNotify: number }> = [];
+
+  const queue = new EagerOriginalDownloadQueue({
+    getCachedUrl: (id) => cached.get(id) ?? null,
+  });
+
+  // Verify observers execute strictly outside mutation sections.
+  queue.subscribe((change) => {
+    observedChanges.push({
+      id: change.attachmentId,
+      status: change.state.status,
+      activeCountDuringNotify: queue.activeCount,
+    });
+  });
+
+  const loader = (id: string) =>
+    new Promise<string>((resolve, reject) => {
+      startedOrder.push(id);
+      inFlight += 1;
+      maxObservedInFlight = Math.max(maxObservedInFlight, inFlight);
+      resolvers.set(id, (url) => {
+        inFlight -= 1;
+        cached.set(id, url);
+        resolve(url);
+      });
+      rejecters.set(id, (err) => {
+        inFlight -= 1;
+        reject(err);
+      });
+    });
+
+  // Enqueue with duplicates; should dedupe and start at most 4 concurrently.
+  queue.enqueue([ids[0], ids[1], ids[0], ids[2], ids[3], ids[4], ids[5]], loader);
+  assert.equal(maxObservedInFlight, 4);
+  assert.equal(queue.activeCount, 4);
+  assert.equal(queue.queuedCount, 2);
+  assert.deepEqual(startedOrder, [ids[0], ids[1], ids[2], ids[3]]);
+
+  // Re-enqueuing active/queued IDs is a no-op.
+  queue.enqueue(ids, loader);
+  assert.equal(startedOrder.length, 4);
+
+  // Unhover MUST NEVER cancel eager downloads.
+  queue.cancelHoverPrefetch(ids[0]);
+  assert.equal(queue.activeCount, 4);
+  assert.equal(queue.getState(ids[0]).status, "downloading");
+
+  // Fail ids[0] with a secret-bearing timeout error -> sanitized & no auto-retry on passive enqueue.
+  rejecters.get(ids[0])!(new Error("Request timed out with Bearer eyJhbGciOiJIUzI1NiJ9.a.b"));
+  await new Promise((r) => setTimeout(r, 10));
+  const failedState = queue.getState(ids[0]);
+  assert.equal(failedState.status, "failed");
+  if (failedState.status === "failed") {
+    assert.equal(failedState.errorMessage, "Request timed out");
+    assert.equal(failedState.errorMessage.includes("Bearer"), false);
+  }
+  assert.equal(startedOrder.length, 5);
+  assert.equal(startedOrder[4], ids[4]); // Slot freed -> next queued item starts.
+
+  // Passive re-enqueue MUST NOT infinitely auto-retry failed ids[0].
+  queue.enqueue([ids[0]], loader);
+  assert.equal(startedOrder.length, 5);
+  assert.equal(queue.getState(ids[0]).status, "failed");
+
+  // Explicit retry inserts failed ids[0] at the FRONT of the queue ahead of ids[5].
+  queue.retry(ids[0], loader);
+  assert.equal(queue.queuedCount, 2);
+  resolvers.get(ids[1])!(`blob:orig-${ids[1]}`);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(startedOrder[5], ids[0]); // Retried item ran BEFORE queued ids[5]!
+
+  // Drain remaining downloads.
+  resolvers.get(ids[2])!(`blob:orig-${ids[2]}`);
+  resolvers.get(ids[3])!(`blob:orig-${ids[3]}`);
+  resolvers.get(ids[4])!(`blob:orig-${ids[4]}`);
+  resolvers.get(ids[0])!(`blob:orig-${ids[0]}`);
+  await new Promise((r) => setTimeout(r, 10));
+  resolvers.get(ids[5])!(`blob:orig-${ids[5]}`);
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(queue.activeCount, 0);
+  assert.equal(queue.queuedCount, 0);
+  for (const id of ids) {
+    const st = queue.getState(id);
+    assert.equal(st.status, "ready");
+  }
+
+  // Cache hit notification runs outside mutation section even when already cached.
+  const hitCountBefore = observedChanges.length;
+  queue.enqueue([ids[0]], loader);
+  assert.equal(observedChanges.length, hitCountBefore + 1);
+  assert.equal(observedChanges[observedChanges.length - 1].status, "ready");
+  assert.equal(observedChanges[observedChanges.length - 1].activeCountDuringNotify, 0);
+});
+
+test("EagerOriginalDownloadQueue epoch + trackerToken guard prevents stale download from clobbering new epoch", async () => {
+  const cached = new Map<string, string>();
+  const resolvers: Array<(url: string) => void> = [];
+  const abortedSignals: boolean[] = [];
+
+  const queue = new EagerOriginalDownloadQueue({
+    getCachedUrl: (id) => cached.get(id) ?? null,
+  });
+
+  const makeLoader = (idx: number) => (_id: string, ctx: { signal: AbortSignal }) =>
+    new Promise<string>((resolve) => {
+      ctx.signal.addEventListener("abort", () => {
+        abortedSignals[idx] = true;
+      });
+      resolvers[idx] = resolve;
+    });
+
+  // Start epoch 0 download for ATT_1.
+  queue.enqueue([ATT_1], makeLoader(0));
+  assert.equal(queue.currentEpoch, 0);
+  assert.equal(queue.activeCount, 1);
+
+  // Switch channel -> advances epoch to 1, aborts epoch 0 signal, resets state to idle.
+  queue.clearForChannelSwitch();
+  assert.equal(queue.currentEpoch, 1);
+  assert.equal(abortedSignals[0], true);
+  assert.equal(queue.activeCount, 0);
+  assert.equal(queue.getState(ATT_1).status, "idle");
+
+  // Start epoch 1 download for the SAME ATT_1.
+  queue.enqueue([ATT_1], makeLoader(1));
+  assert.equal(queue.activeCount, 1);
+
+  // Stale epoch 0 promise resolves late -> MUST NOT delete or overwrite epoch 1 active entry!
+  resolvers[0]("blob:stale-epoch-0");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(queue.activeCount, 1);
+  assert.equal(queue.getState(ATT_1).status, "downloading");
+
+  // Epoch 1 resolves cleanly -> transitions to ready with epoch 1 URL.
+  cached.set(ATT_1, "blob:fresh-epoch-1");
+  resolvers[1]("blob:fresh-epoch-1");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(queue.activeCount, 0);
+  assert.deepEqual(queue.getState(ATT_1), { status: "ready", objectUrl: "blob:fresh-epoch-1" });
+});
+
+test("LRU eviction transitions ready -> idle (never downloading), open gate & ARIA helpers match spec", async () => {
+  const revoked: string[] = [];
+  const events: Array<{ id: string; status: string }> = [];
+  const cache = new BoundedAttachmentObjectUrlCache({
+    maxBytes: 100,
+    maxEntries: 1,
+    revokeObjectUrl: (url) => revoked.push(url),
+    onEvict: (entry) => {
+      if (entry.variant === "original") {
+        queue.handleCacheEviction(entry.attachmentId, entry.objectUrl);
+      }
+    },
+  });
+  const queue = new EagerOriginalDownloadQueue({
+    getCachedUrl: (id) =>
+      cache.get({ serverUrl: "https://s.example", identity: "alice", attachmentId: id, variant: "original" })
+        ?.objectUrl ?? null,
+  });
+  queue.subscribe((c) => events.push({ id: c.attachmentId, status: c.state.status }));
+
+  // Download ATT_1 into cache.
+  queue.enqueue([ATT_1], async () => {
+    cache.set(
+      { serverUrl: "https://s.example", identity: "alice", attachmentId: ATT_1, variant: "original" },
+      { objectUrl: "blob:orig-1", byteLength: 50, mimeType: "image/jpeg" },
+    );
+    return "blob:orig-1";
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(queue.getState(ATT_1), { status: "ready", objectUrl: "blob:orig-1" });
+
+  // Inserting ATT_2 evicts ATT_1 -> must revoke URL and emit idle (NO perpetual spinner).
+  cache.set(
+    { serverUrl: "https://s.example", identity: "alice", attachmentId: ATT_2, variant: "original" },
+    { objectUrl: "blob:orig-2", byteLength: 50, mimeType: "image/jpeg" },
+  );
+  assert.deepEqual(revoked, ["blob:orig-1"]);
+  assert.deepEqual(queue.getState(ATT_1), { status: "idle" });
+  assert.ok(events.some((e) => e.id === ATT_1 && e.status === "idle"));
+
+  // Open gate policy.
+  assert.deepEqual(evaluateQuickLookOpenGate({ status: "idle" }), { kind: "blocked_not_ready" });
+  assert.deepEqual(evaluateQuickLookOpenGate({ status: "downloading" }), { kind: "blocked_downloading" });
+  assert.deepEqual(evaluateQuickLookOpenGate({ status: "ready", objectUrl: "blob:orig-2" }), {
+    kind: "allowed",
+    objectUrl: "blob:orig-2",
+  });
+  assert.deepEqual(evaluateQuickLookOpenGate({ status: "failed", errorMessage: "Request timed out" }), {
+    kind: "retry_required",
+    errorMessage: "Request timed out",
+  });
+
+  // Zero-secret error sanitizer.
+  assert.equal(sanitizeOriginalDownloadError(new Error("fetch failed: timeout secret=abc")), "Request timed out");
+  assert.equal(sanitizeOriginalDownloadError(new TypeError("Failed to fetch https://x?token=secret")), "Network connection lost");
+  assert.equal(sanitizeOriginalDownloadError({ status: 503, message: "token=xyz" }), "Unable to reach server");
+  assert.equal(sanitizeOriginalDownloadError(new Error("HTTP 401 Bearer eyJ.a.b")), "Download failed");
+
+  // VoiceOver ARIA labels.
+  assert.match(formatOriginalDownloadAriaLabel("Image attachment", { status: "downloading" }), /Downloading full-resolution image/);
+  assert.match(
+    formatOriginalDownloadAriaLabel("Image attachment", { status: "failed", errorMessage: "Request timed out" }),
+    /Full-resolution download failed.*Activate to retry/,
+  );
+  assert.match(
+    formatOriginalDownloadAriaLabel("Image attachment", { status: "ready", objectUrl: "blob:x" }),
+    /Click or press Space to open in Quick Look/,
+  );
+
+  // Newest-first message collector preserves intra-message stack order.
+  assert.deepEqual(
+    collectNewestFirstAttachmentIds([
+      { attachmentIds: [ATT_1, ATT_2] },
+      { attachmentIds: [ATT_3, ATT_1] },
+    ]),
+    [ATT_3, ATT_1, ATT_2],
+  );
+});
+
+test("MumboWebClientController eagerly downloads originals on history load & receipt, cancels on channel switch, and revokes Blob URLs", async () => {
+  const joinToken = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.eager-secret";
+  const requestedOriginals: string[] = [];
+  const abortedOriginals: string[] = [];
+  let urlSeq = 1;
+  const revokedUrls: string[] = [];
+  let releaseAtt3!: () => void;
+  const att3Gate = new Promise<void>((resolve) => {
+    releaseAtt3 = resolve;
+  });
+
+  const textHandlers = new Map<
+    string,
+    (reader: LiveKitTextStreamReaderLike, participant: { identity: string }) => void | Promise<void>
+  >();
+  const fakeRoom: LiveKitRoomLike = {
+    localParticipant: { identity: "alice", setMicrophoneEnabled: async () => undefined },
+    remoteParticipants: new Map(),
+    connect: async () => undefined,
+    disconnect: async () => undefined,
+    registerTextStreamHandler: (topic, handler) => {
+      textHandlers.set(topic, handler);
+    },
+    unregisterTextStreamHandler: (topic) => {
+      textHandlers.delete(topic);
+    },
+    on: () => undefined,
+    off: () => undefined,
+  };
+  const transport = new LiveKitWebVoiceTransport({ roomFactory: { createRoom: () => fakeRoom } });
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/healthz")) return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+    if (url.endsWith("/api/v1/server")) {
+      return new Response(
+        JSON.stringify({
+          name: "Test",
+          version: "1.0.0",
+          protocol_version: "1",
+          livekit_url: "ws://127.0.0.1:7880",
+          root_channel_id: "root",
+          channel_count: 2,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return new Response(
+        JSON.stringify({
+          channels: [
+            { id: "root", parent_id: null, name: "Lobby", description: "", position: 0, max_users: 0, room_name: "mumbo-root", created_at: "2026-12-25T00:00:00Z" },
+            { id: "other", parent_id: null, name: "Studio", description: "", position: 1, max_users: 0, room_name: "mumbo-other", created_at: "2026-12-25T00:00:00Z" },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/presence")) return new Response(JSON.stringify({ participants: [] }), { status: 200 });
+    if (url.endsWith("/api/v1/channels/root/token")) {
+      return new Response(
+        JSON.stringify({
+          url: "ws://127.0.0.1:7880",
+          token: joinToken,
+          channel_id: "root",
+          room_name: "mumbo-root",
+          identity: "alice",
+          display_name: "Alice",
+          expires_at: "2026-12-25T01:00:00Z",
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/api/v1/channels/root/messages")) {
+      return new Response(
+        JSON.stringify({
+          messages: [
+            {
+              id: "hist-new",
+              seq: 2,
+              client_msg_id: "22222222-2222-4222-8222-222222222222",
+              scope: "channel",
+              channel_id: "root",
+              sender_identity: "bob",
+              body: "",
+              format: "plain",
+              attachment_ids: [ATT_2],
+              created_at: "2026-12-25T00:02:00Z",
+            },
+            {
+              id: "hist-old",
+              seq: 1,
+              client_msg_id: "11111111-1111-4111-8111-111111111111",
+              scope: "channel",
+              channel_id: "root",
+              sender_identity: "bob",
+              body: "",
+              format: "plain",
+              attachment_ids: [ATT_1],
+              created_at: "2026-12-25T00:01:00Z",
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/api/v1/channels/other/messages")) {
+      return new Response(JSON.stringify({ messages: [] }), { status: 200 });
+    }
+    if (url.includes("variant=original")) {
+      const match = url.match(/att_[0-9a-f]{32}/);
+      const id = match?.[0] ?? "unknown";
+      requestedOriginals.push(id);
+      if (id === ATT_3) {
+        init?.signal?.addEventListener("abort", () => abortedOriginals.push(id));
+        await att3Gate;
+      }
+      return new Response(new Uint8Array([9, 8, 7]), {
+        status: 200,
+        headers: { "Content-Type": "image/jpeg", ETag: `"${id}"` },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const controller = new MumboWebClientController({
+    transport,
+    fetchImpl: mockFetch,
+    createObjectUrl: () => `blob:eager-${urlSeq++}`,
+    revokeObjectUrl: (url) => revokedUrls.push(url),
+  });
+
+  try {
+    controller.setServerUrl("http://127.0.0.1:8080");
+    controller.setDisplayName("Alice");
+    controller.setIdentity("alice");
+    assert.equal(await controller.connectToServer(), true);
+    assert.equal(await controller.joinChannel("root"), true);
+
+    await new Promise((r) => setTimeout(r, 25));
+    // Newest-first eager order: ATT_2 before ATT_1!
+    assert.equal(requestedOriginals[0], ATT_2);
+    assert.equal(requestedOriginals[1], ATT_1);
+    assert.equal(controller.getState().originalDownloadStatesById[ATT_1]?.status, "ready");
+    assert.equal(controller.getState().originalDownloadStatesById[ATT_2]?.status, "ready");
+
+    // Incoming text stream triggers eager .original download for ATT_3.
+    const handler = textHandlers.get("mumbo.text.chat");
+    assert.ok(handler);
+    await handler(
+      {
+        readAll: async () =>
+          JSON.stringify({
+            id: "rx-att-3",
+            body: "",
+            attachment_ids: [ATT_3],
+            sent_at: "2026-12-25T00:05:00Z",
+          }),
+      },
+      { identity: "bob" },
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(controller.getState().originalDownloadStatesById[ATT_3]?.status, "downloading");
+
+    // Switching viewed channel cancels in-flight ATT_3 download & revokes cached Blob URLs.
+    controller.selectChannel("other");
+    assert.ok(abortedOriginals.includes(ATT_3));
+    assert.equal(controller.getAttachmentCacheStats().entries, 0);
+    assert.ok(revokedUrls.includes("blob:eager-1"));
+    assert.ok(revokedUrls.includes("blob:eager-2"));
+    assert.deepEqual(controller.getState().originalDownloadStatesById, {});
+
+    // Late completion of cancelled ATT_3 download must NOT repopulate cache or state.
+    releaseAtt3();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(controller.getAttachmentCacheStats().entries, 0);
+    assert.deepEqual(controller.getState().originalDownloadStatesById, {});
   } finally {
     controller.dispose();
   }

@@ -185,6 +185,7 @@ import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.Channel
+import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.core.network.buildChannelTree
 import com.mumbo.core.network.filterChannelTree
 import com.mumbo.core.network.flattenChannelTree
@@ -692,6 +693,10 @@ fun RoomChatPane(
     readCountLookup: (ChannelChatMessage) -> Int = { 0 },
     isDirectReadByPeerLookup: (ChannelChatMessage) -> Boolean = { false },
     onPrefetchOriginal: (suspend (attachmentId: String) -> ByteArray?)? = null,
+    originalStatesById: Map<String, OriginalDownloadState> = emptyMap(),
+    onEnqueueEagerOriginals: ((List<String>) -> Unit)? = null,
+    onEnqueueOriginal: ((String) -> Unit)? = null,
+    onRetryOriginal: ((String) -> Unit)? = null,
     onRemovePendingAttachment: (String) -> Unit = {},
     onRetryPendingAttachment: (String) -> Unit = {},
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)? = null,
@@ -722,6 +727,19 @@ fun RoomChatPane(
     val swipeRevealOffset = remember { Animatable(0f) }
 
     val currentOnPasteImage by rememberUpdatedState(onPasteImage)
+    val currentOnEnqueueEagerOriginals by rememberUpdatedState(onEnqueueEagerOriginals)
+
+    // Eagerly enqueue `.original` downloads newest-first whenever channel messages load/arrive.
+    val newestFirstAttachmentIds = remember(messages) {
+        IMessageChatPresentation.collectNewestFirstAttachmentIds(
+            messages.map { it.timestampEpochMs to it.attachmentIds },
+        )
+    }
+    LaunchedEffect(channelName, newestFirstAttachmentIds) {
+        if (newestFirstAttachmentIds.isNotEmpty()) {
+            currentOnEnqueueEagerOriginals?.invoke(newestFirstAttachmentIds)
+        }
+    }
 
     // Direct rich-content paste (Gboard / Android system clipboard images).
     // Strictly avoids synchronous `contentResolver.getType` IPC on the UI thread and leaves
@@ -1029,6 +1047,9 @@ fun RoomChatPane(
                                     }
                                 },
                                 onPrefetchOriginal = onPrefetchOriginal,
+                                originalStatesById = originalStatesById,
+                                onEnqueueOriginal = onEnqueueOriginal,
+                                onRetryOriginal = onRetryOriginal,
                                 onOpenGallery = { ids, initialIndex, originBounds ->
                                     if (loadAttachmentBytes != null && ids.isNotEmpty()) {
                                         gallerySelection = GallerySelection(ids, initialIndex, originBounds)
@@ -1406,6 +1427,11 @@ fun RoomChatPane(
 
     val activeGallery = gallerySelection
     if (activeGallery != null && loadAttachmentBytes != null) {
+        val readyOriginalFilesById = remember(originalStatesById) {
+            originalStatesById.mapNotNull { (id, st) ->
+                st.readyFileOrNull?.let { file -> id to file }
+            }.toMap()
+        }
         FullScreenImageGalleryDialog(
             attachmentIds = activeGallery.attachmentIds,
             initialIndex = activeGallery.initialIndex,
@@ -1413,6 +1439,7 @@ fun RoomChatPane(
             loadAttachmentBytes = loadAttachmentBytes,
             originBounds = activeGallery.originBounds,
             reducedMotion = reducedMotion,
+            readyOriginalFilesById = readyOriginalFilesById,
             onDismiss = { gallerySelection = null },
         )
     }
@@ -1776,6 +1803,9 @@ private fun ChatBubbleGroupItem(
     onPhotoStackInteractionLockChange: (Boolean) -> Unit = {},
     onPhotoStackBoundsChanged: (Rect?) -> Unit = {},
     onPrefetchOriginal: (suspend (attachmentId: String) -> ByteArray?)? = null,
+    originalStatesById: Map<String, OriginalDownloadState> = emptyMap(),
+    onEnqueueOriginal: ((String) -> Unit)? = null,
+    onRetryOriginal: ((String) -> Unit)? = null,
     onOpenGallery: (attachmentIds: List<String>, initialIndex: Int, originBounds: Rect?) -> Unit,
     modifier: Modifier = Modifier,
     tone: ChatBubbleTone = when {
@@ -2069,6 +2099,9 @@ private fun ChatBubbleGroupItem(
                     onInteractionLockChange = onPhotoStackInteractionLockChange,
                     onStackBoundsChanged = onPhotoStackBoundsChanged,
                     onPrefetchOriginal = onPrefetchOriginal,
+                    originalStatesById = originalStatesById,
+                    onEnqueueOriginal = onEnqueueOriginal,
+                    onRetryOriginal = onRetryOriginal,
                     modifier = Modifier.padding(
                         top = if (message.body.isNotBlank()) 6.dp else 0.dp,
                         start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
