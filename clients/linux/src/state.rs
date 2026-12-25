@@ -33,7 +33,8 @@ use crate::hotkey::{
     PttReleaseReason, PttSource,
 };
 use crate::voice::{
-    resolve_local_speaking, LocalSpeakingInputs, LoopbackState, ParticipantState,
+    is_same_server_origin, resolve_local_speaking, sanitize_switch_error, ChannelSwitchPhase,
+    ChannelSwitchStatus, LocalSpeakingInputs, LoopbackState, ParticipantState,
     ServerLoopbackParams, TransmitMode, VoiceError, VoiceTransport,
 };
 
@@ -798,9 +799,32 @@ pub struct SessionSnapshot {
     pub ptt_hotkey: GlobalHotkeyBinding,
     pub presence: Vec<PresenceParticipant>,
     pub local_participants: Vec<ParticipantState>,
+    pub switch_status: ChannelSwitchStatus,
+    pub switch_target_channel_name: Option<String>,
+    pub is_refreshing: bool,
 }
 
 impl SessionSnapshot {
+    /// Returns the human-readable channel display name for the active/last
+    /// switch target, never falling back to raw LiveKit `room_name` slugs.
+    pub fn switch_target_display_name(&self) -> Option<&str> {
+        if let Some(target_id) = self.switch_status.target_channel_id.as_deref() {
+            if let Some(entry) = self
+                .flat_channels
+                .iter()
+                .find(|e| e.channel.id == target_id)
+            {
+                let name = entry.channel.name.trim();
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+        }
+        self.switch_target_channel_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
     /// Returns E2EE and media-ACL badges for `channel_id`, defaulting cleanly
     /// when a server omits optional capability fields.
     pub fn channel_badges(&self, channel_id: &str) -> Vec<ChannelBadge> {
@@ -865,6 +889,12 @@ pub struct MumboSessionState {
     /// attachment/message API calls. Never logged, persisted, or included in
     /// snapshots or cache keys.
     active_join_token: Option<String>,
+    active_voice_url: Option<String>,
+    switch_generation: u64,
+    active_switch_transport_gen: u64,
+    switch_status: ChannelSwitchStatus,
+    switch_target_channel_name: Option<String>,
+    is_refreshing: bool,
     pending_attachments: Vec<PendingAttachmentItem>,
     attachment_metadata: HashMap<String, AttachmentResponse>,
     ptt_controller: PttHotkeyController,
@@ -920,6 +950,12 @@ impl MumboSessionState {
             messages_by_channel: HashMap::new(),
             next_message_id: 1,
             active_join_token: None,
+            active_voice_url: None,
+            switch_generation: 0,
+            active_switch_transport_gen: 0,
+            switch_status: ChannelSwitchStatus::default(),
+            switch_target_channel_name: None,
+            is_refreshing: false,
             pending_attachments: Vec::new(),
             attachment_metadata: HashMap::new(),
             ptt_controller: PttHotkeyController::default(),
@@ -1873,8 +1909,8 @@ impl MumboSessionState {
         let root_id = info.root_channel_id.clone();
         let server_name = info.name.clone();
 
+        self.invalidate_switch_for_teardown();
         self.voice.disconnect()?;
-        self.active_join_token = None;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.record_recent_bookmark(bookmark.clone());
         self.last_ping_ms
@@ -1899,14 +1935,173 @@ impl MumboSessionState {
         Ok(())
     }
 
-    /// Commits refreshed channels fetched outside the session lock.
+    /// Commits refreshed channels fetched outside the session lock without
+    /// cancelling or blocking any active channel switch.
     pub fn apply_refreshed_channels(&mut self, channels: Vec<Channel>) {
         self.apply_channels(channels);
     }
 
-    /// Commits refreshed presence fetched outside the session lock.
+    /// Commits refreshed presence fetched outside the session lock without
+    /// cancelling or blocking any active channel switch.
     pub fn apply_refreshed_presence(&mut self, presence: Vec<PresenceParticipant>) {
         self.presence = presence;
+    }
+
+    /// Updates the non-blocking background refresh indicator.
+    pub fn set_refreshing(&mut self, refreshing: bool) {
+        self.is_refreshing = refreshing;
+    }
+
+    /// Returns whether a background channel/presence refresh is in flight.
+    pub fn is_refreshing(&self) -> bool {
+        self.is_refreshing
+    }
+
+    /// Returns the monotonic latest-wins channel switch generation counter.
+    pub fn switch_generation(&self) -> u64 {
+        self.switch_generation
+    }
+
+    /// Returns the current strictly redacted channel switch status.
+    pub fn switch_status(&self) -> &ChannelSwitchStatus {
+        &self.switch_status
+    }
+
+    /// Returns whether `generation` matches the currently active in-flight switch.
+    pub fn is_switch_generation_current(&self, generation: u64) -> bool {
+        generation != 0
+            && generation == self.switch_generation
+            && self.switch_status.phase.is_in_flight()
+    }
+
+    /// Begins or supersedes a warm channel switch transition (latest-wins).
+    ///
+    /// Immediately moves `switch_status` into `RequestingToken` (`progress: 0.15`)
+    /// so the UI can show 0ms optimistic feedback before token fetch begins.
+    pub fn begin_channel_switch(&mut self, channel_id: &str) -> u64 {
+        let (target_name, target_room_name) = self
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .map(|c| (Some(c.name.clone()), c.room_name.clone()))
+            .unwrap_or_else(|| (None, String::new()));
+        let server_url = self
+            .server_info
+            .as_ref()
+            .map(|s| s.livekit_url.as_str())
+            .unwrap_or("");
+        let same_server = self.voice.active_channel_id().is_some()
+            && matches!(
+                self.voice.connection_state(),
+                VoiceConnectionState::Connected { .. }
+            )
+            && self
+                .active_voice_url
+                .as_deref()
+                .is_some_and(|cur| is_same_server_origin(cur, server_url));
+        let transport_gen =
+            self.voice
+                .begin_channel_switch(channel_id, &target_room_name, server_url);
+        let gen = self.switch_generation.saturating_add(1).max(1);
+        self.switch_generation = gen;
+        self.active_switch_transport_gen = transport_gen;
+        self.switch_target_channel_name = target_name;
+        self.switch_status = ChannelSwitchStatus {
+            phase: ChannelSwitchPhase::RequestingToken,
+            switch_generation: gen,
+            progress: 0.15,
+            target_channel_id: Some(channel_id.to_string()),
+            target_room_name: (!target_room_name.trim().is_empty()).then_some(target_room_name),
+            warm_audio_retained: same_server,
+            same_server,
+            error: None,
+            updated_at_ms: current_unix_ms(),
+        };
+        gen
+    }
+
+    /// Cancels an active switch or dismisses a failed switch banner.
+    ///
+    /// Passing `generation == 0` cancels/dismisses the current switch state.
+    /// Stale generations are safe no-ops returning `false`.
+    pub fn cancel_channel_switch(&mut self, generation: u64) -> bool {
+        if generation != 0 && generation != self.switch_generation {
+            return false;
+        }
+        let has_state = self.switch_status.phase != ChannelSwitchPhase::Idle
+            || self.switch_status.target_channel_id.is_some()
+            || self.switch_status.error.is_some();
+        if !has_state {
+            return false;
+        }
+        let _ = self
+            .voice
+            .cancel_channel_switch(self.active_switch_transport_gen);
+        self.switch_generation = self.switch_generation.saturating_add(1).max(1);
+        self.active_switch_transport_gen = 0;
+        self.switch_target_channel_name = None;
+        self.switch_status = ChannelSwitchStatus {
+            switch_generation: self.switch_generation,
+            updated_at_ms: current_unix_ms(),
+            ..ChannelSwitchStatus::default()
+        };
+        true
+    }
+
+    /// Marks the active switch matching `generation` as failed with a strictly
+    /// redacted error message. Stale generations are silently discarded.
+    pub fn fail_channel_switch(&mut self, generation: u64, reason: &str) -> bool {
+        if !self.is_switch_generation_current(generation) {
+            return false;
+        }
+        let sanitized = sanitize_switch_error(reason);
+        let _ = self
+            .voice
+            .fail_channel_switch(self.active_switch_transport_gen, &sanitized);
+        self.active_switch_transport_gen = 0;
+        self.switch_status.phase = ChannelSwitchPhase::Failed;
+        self.switch_status.warm_audio_retained = false;
+        self.switch_status.error = Some(sanitized);
+        self.switch_status.updated_at_ms = current_unix_ms();
+        true
+    }
+
+    fn clear_active_join_token(&mut self) {
+        if let Some(mut tok) = self.active_join_token.take() {
+            mumbo_voice::zeroize_string(&mut tok);
+        }
+    }
+
+    fn invalidate_switch_for_teardown(&mut self) {
+        self.switch_generation = self.switch_generation.saturating_add(1).max(1);
+        let _ = self.voice.cancel_channel_switch(0);
+        self.active_switch_transport_gen = 0;
+        self.switch_target_channel_name = None;
+        self.active_voice_url = None;
+        self.clear_active_join_token();
+        self.switch_status = ChannelSwitchStatus {
+            switch_generation: self.switch_generation,
+            updated_at_ms: current_unix_ms(),
+            ..ChannelSwitchStatus::default()
+        };
+    }
+
+    fn display_name_for_channel(&self, channel_id: &str) -> String {
+        if let Some(ch) = self.channels.iter().find(|c| c.id == channel_id) {
+            let trimmed = ch.name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Some(name) = self
+            .switch_target_channel_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return name.to_string();
+        }
+        channel_id.to_string()
     }
 
     /// Applies an incremental event received from `GET /api/v1/events` SSE.
@@ -1935,9 +2130,15 @@ impl MumboSessionState {
             }
             DecodedSseEvent::ChannelDeleted { channel_id } => {
                 if self.voice.active_channel_id() == Some(channel_id.as_str()) {
+                    let _ = self.stop_loopback();
+                    self.force_stop_local_mic_preview();
                     let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
+                    self.invalidate_switch_for_teardown();
                     let _ = self.voice.disconnect();
-                    self.active_join_token = None;
+                } else if self.switch_status.phase.is_in_flight()
+                    && self.switch_status.target_channel_id.as_deref() == Some(channel_id.as_str())
+                {
+                    let _ = self.cancel_channel_switch(0);
                 }
                 if self.selected_channel_id.as_deref() == Some(channel_id.as_str()) {
                     self.selected_channel_id =
@@ -1986,6 +2187,18 @@ impl MumboSessionState {
     /// [`VoiceTransport`] (such as `LiveKitVoiceAdapter` room events).
     pub fn sync_voice_state(&mut self) {
         self.voice.sync_from_backend();
+        if self.switch_status.phase.is_in_flight() && self.active_switch_transport_gen != 0 {
+            let transport_status = self.voice.channel_switch_status();
+            if transport_status.switch_generation == self.active_switch_transport_gen
+                && transport_status.phase.is_in_flight()
+            {
+                self.switch_status.phase = transport_status.phase;
+                self.switch_status.progress = transport_status.progress;
+                self.switch_status.warm_audio_retained = transport_status.warm_audio_retained;
+                self.switch_status.same_server = transport_status.same_server;
+                self.switch_status.updated_at_ms = transport_status.updated_at_ms;
+            }
+        }
     }
 
     /// Commits a created channel and refreshed tree fetched outside the session lock.
@@ -2006,9 +2219,15 @@ impl MumboSessionState {
         channels: Vec<Channel>,
     ) -> Result<(), SessionError> {
         if self.voice.active_channel_id() == Some(channel_id) {
+            let _ = self.stop_loopback();
+            self.force_stop_local_mic_preview();
             let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
-            self.active_join_token = None;
+            self.invalidate_switch_for_teardown();
             self.voice.disconnect()?;
+        } else if self.switch_status.phase.is_in_flight()
+            && self.switch_status.target_channel_id.as_deref() == Some(channel_id)
+        {
+            let _ = self.cancel_channel_switch(0);
         }
         if self.selected_channel_id.as_deref() == Some(channel_id) {
             self.selected_channel_id = self.server_info.as_ref().map(|s| s.root_channel_id.clone());
@@ -2022,35 +2241,114 @@ impl MumboSessionState {
         Ok(())
     }
 
+    /// Commits a minted LiveKit join token for a specific switch `generation`.
+    ///
+    /// Returns `Ok(false)` as a safe no-op if `generation` is stale or was
+    /// superseded/cancelled by a newer click.
+    pub fn apply_join_token_for_generation(
+        &mut self,
+        generation: u64,
+        channel_id: &str,
+        token: &mumbo_core::JoinTokenResponse,
+    ) -> Result<bool, SessionError> {
+        if !self.is_switch_generation_current(generation) {
+            return Ok(false);
+        }
+        self.stop_loopback()?;
+        self.force_stop_local_mic_preview();
+        self.sync_audio_quality_to_transport()?;
+
+        let same_server = self.voice.active_channel_id().is_some()
+            && matches!(
+                self.voice.connection_state(),
+                VoiceConnectionState::Connected { .. }
+            )
+            && self
+                .active_voice_url
+                .as_deref()
+                .is_some_and(|cur| is_same_server_origin(cur, &token.url));
+        self.switch_status.phase = ChannelSwitchPhase::ConnectingMedia;
+        self.switch_status.progress = 0.55;
+        self.switch_status.same_server = same_server;
+        self.switch_status.warm_audio_retained = same_server;
+        self.switch_status.updated_at_ms = current_unix_ms();
+
+        let prev_channel = self.voice.active_channel_id().map(str::to_string);
+        let switch_res = self
+            .voice
+            .switch_channel_warm(self.active_switch_transport_gen, token);
+        match switch_res {
+            Ok(false) => Ok(false),
+            Ok(true) => {
+                self.clear_active_join_token();
+                self.active_join_token = Some(token.token.clone());
+                self.active_voice_url = Some(token.url.clone());
+                self.sync_local_speaking_context();
+                self.selected_channel_id = Some(channel_id.to_string());
+                let transport_status = self.voice.channel_switch_status();
+                let display_name = self.display_name_for_channel(channel_id);
+                self.active_switch_transport_gen = 0;
+                self.switch_status = ChannelSwitchStatus {
+                    phase: ChannelSwitchPhase::Ready,
+                    switch_generation: generation,
+                    progress: 1.0,
+                    target_channel_id: Some(channel_id.to_string()),
+                    target_room_name: (!token.room_name.trim().is_empty())
+                        .then_some(token.room_name.clone()),
+                    warm_audio_retained: transport_status.warm_audio_retained,
+                    same_server: transport_status.same_server,
+                    error: None,
+                    updated_at_ms: current_unix_ms(),
+                };
+                self.push_toast(
+                    "Joined channel",
+                    format!("Joined {display_name}."),
+                    ToastSeverity::Success,
+                );
+                Ok(true)
+            }
+            Err(err) => {
+                let redacted = sanitize_switch_error(&err.to_string());
+                let still_connected = matches!(
+                    self.voice.connection_state(),
+                    VoiceConnectionState::Connected { .. }
+                ) && self.voice.active_channel_id().map(str::to_string)
+                    == prev_channel;
+                if !still_connected {
+                    self.clear_active_join_token();
+                    self.active_voice_url = None;
+                }
+                self.active_switch_transport_gen = 0;
+                self.switch_status.phase = ChannelSwitchPhase::Failed;
+                self.switch_status.warm_audio_retained = false;
+                self.switch_status.error = Some(redacted.clone());
+                self.switch_status.updated_at_ms = current_unix_ms();
+                Err(SessionError::Voice(match err {
+                    VoiceError::InvalidToken(_) => VoiceError::InvalidToken(redacted),
+                    VoiceError::NotConnected => VoiceError::NotConnected,
+                    VoiceError::Transport(_) => VoiceError::Transport(redacted),
+                }))
+            }
+        }
+    }
+
     /// Commits a minted LiveKit join token fetched outside the session lock.
     pub fn apply_join_token(
         &mut self,
         channel_id: &str,
         token: &mumbo_core::JoinTokenResponse,
     ) -> Result<(), SessionError> {
-        self.stop_loopback()?;
-        self.force_stop_local_mic_preview();
-        // Clear any previous channel's JWT before attempting to connect.
-        self.active_join_token = None;
-        self.sync_audio_quality_to_transport()?;
-        let room_name = token.room_name.clone();
-        self.voice.connect(token)?;
-        self.active_join_token = Some(token.token.clone());
-        self.sync_local_speaking_context();
-        self.selected_channel_id = Some(channel_id.to_string());
-        self.push_toast(
-            "Joined channel",
-            format!("Joined {room_name}."),
-            ToastSeverity::Success,
-        );
+        let gen = self.begin_channel_switch(channel_id);
+        let _ = self.apply_join_token_for_generation(gen, channel_id, token)?;
         Ok(())
     }
 
     /// Disconnects from both the voice transport and control-plane session.
     pub fn disconnect(&mut self) -> Result<(), SessionError> {
         let _ = self.stop_loopback();
+        self.force_stop_local_mic_preview();
         let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
-        self.active_join_token = None;
+        self.invalidate_switch_for_teardown();
         self.voice.disconnect()?;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.api_client = None;
@@ -2113,9 +2411,15 @@ impl MumboSessionState {
         let client = self.require_client()?.clone();
         client.delete_channel(channel_id)?;
         if self.voice.active_channel_id() == Some(channel_id) {
+            let _ = self.stop_loopback();
+            self.force_stop_local_mic_preview();
             let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
-            self.active_join_token = None;
+            self.invalidate_switch_for_teardown();
             self.voice.disconnect()?;
+        } else if self.switch_status.phase.is_in_flight()
+            && self.switch_status.target_channel_id.as_deref() == Some(channel_id)
+        {
+            let _ = self.cancel_channel_switch(0);
         }
         if self.selected_channel_id.as_deref() == Some(channel_id) {
             self.selected_channel_id = self.server_info.as_ref().map(|s| s.root_channel_id.clone());
@@ -2141,7 +2445,8 @@ impl MumboSessionState {
         } else {
             bookmark.display_name.clone()
         };
-        let token = client.request_join_token(
+        let gen = self.begin_channel_switch(channel_id);
+        let token = match client.request_join_token(
             channel_id,
             &JoinTokenRequest {
                 identity: bookmark.identity,
@@ -2150,31 +2455,30 @@ impl MumboSessionState {
                 password: None,
                 passphrase: None,
             },
-        )?;
-        let room_name = token.room_name.clone();
-        self.force_stop_local_mic_preview();
-        self.active_join_token = None;
-        self.sync_audio_quality_to_transport()?;
-        self.voice.connect(&token)?;
-        self.active_join_token = Some(token.token.clone());
-        self.sync_local_speaking_context();
-        self.selected_channel_id = Some(channel_id.to_string());
-        self.append_system_message(channel_id, format!("Joined voice ({room_name})"));
-        self.push_toast(
-            "Joined channel",
-            format!("Joined {room_name}."),
-            ToastSeverity::Success,
-        );
+        ) {
+            Ok(tok) => tok,
+            Err(err) => {
+                let redacted = sanitize_switch_error(&err.to_string());
+                self.fail_channel_switch(gen, &redacted);
+                return Err(SessionError::Api(err));
+            }
+        };
+        let committed = self.apply_join_token_for_generation(gen, channel_id, &token)?;
+        if committed {
+            let ch_name = self.display_name_for_channel(channel_id);
+            self.append_system_message(channel_id, format!("Joined voice ({ch_name})"));
+        }
         Ok(())
     }
 
     pub fn leave_channel(&mut self) -> Result<(), SessionError> {
         let _ = self.stop_loopback();
+        self.force_stop_local_mic_preview();
         let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
-        self.active_join_token = None;
         if let Some(ch) = self.voice.active_channel_id().map(str::to_string) {
             self.append_system_message(&ch, "Left voice");
         }
+        self.invalidate_switch_for_teardown();
         self.voice.disconnect()?;
         Ok(())
     }
@@ -2293,6 +2597,9 @@ impl MumboSessionState {
             ptt_hotkey: self.ptt_controller.binding().clone(),
             presence: self.presence.clone(),
             local_participants,
+            switch_status: self.switch_status.clone(),
+            switch_target_channel_name: self.switch_target_channel_name.clone(),
+            is_refreshing: self.is_refreshing,
         }
     }
 
@@ -2351,6 +2658,13 @@ fn current_clock_label() -> String {
         .unwrap_or(0);
     let mins_in_day = (secs / 60) % (24 * 60);
     format!("{:02}:{:02}", mins_in_day / 60, mins_in_day % 60)
+}
+
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Filters channels by case-insensitive substring match against `name` or
@@ -3522,5 +3836,233 @@ mod tests {
         assert!(session.active_join_token().is_none());
         assert!(session.pending_attachments().is_empty());
         assert!(session.attachment_metadata(valid_id).is_none());
+    }
+
+    #[test]
+    fn channel_switch_latest_wins_a_to_b_to_c_and_non_blocking_refresh() {
+        let http = QueueTransport::new(vec![
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Mumbo Switch","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"ch-a","channel_count":3}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[
+                    {"id":"ch-a","parent_id":null,"name":"Lobby","description":"","position":0,"max_users":0,"room_name":"mumbo-lobby","created_at":"2026-12-24T00:00:00Z"},
+                    {"id":"ch-b","parent_id":"ch-a","name":"Studio A","description":"","position":1,"max_users":0,"room_name":"mumbo-studio-a","created_at":"2026-12-24T00:00:00Z"},
+                    {"id":"ch-c","parent_id":"ch-a","name":"Voice Lounge","description":"","position":2,"max_users":0,"room_name":"mumbo-voice-lounge","created_at":"2026-12-24T00:00:00Z"}
+                ]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+        ]);
+
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+        session
+            .connect(ServerBookmark::default_local())
+            .expect("connect");
+
+        let make_token = |id: &str, room: &str, tok: &str| mumbo_core::JoinTokenResponse {
+            url: "ws://127.0.0.1:7880".to_string(),
+            token: tok.to_string(),
+            channel_id: id.to_string(),
+            room_name: room.to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            allow_screen_share: true,
+            allow_video: true,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            expires_at: "2026-12-25T00:00:00Z".to_string(),
+        };
+
+        // Rapid clicks A -> B -> C: monotonic generation, only C stays current.
+        let gen_a = session.begin_channel_switch("ch-a");
+        assert_eq!(
+            session.snapshot().switch_status.phase,
+            ChannelSwitchPhase::RequestingToken
+        );
+        assert_eq!(
+            session.snapshot().switch_target_display_name(),
+            Some("Lobby")
+        );
+
+        let gen_b = session.begin_channel_switch("ch-b");
+        let gen_c = session.begin_channel_switch("ch-c");
+        assert!(gen_a < gen_b && gen_b < gen_c);
+        assert!(!session.is_switch_generation_current(gen_a));
+        assert!(!session.is_switch_generation_current(gen_b));
+        assert!(session.is_switch_generation_current(gen_c));
+        assert_eq!(
+            session.snapshot().switch_target_display_name(),
+            Some("Voice Lounge")
+        );
+
+        // Background channel/presence refresh never clears or blocks active switch.
+        session.set_refreshing(true);
+        assert!(session.snapshot().is_refreshing);
+        session.apply_refreshed_channels(session.channels().to_vec());
+        session.apply_refreshed_presence(vec![PresenceParticipant {
+            identity: "bob".to_string(),
+            display_name: "Bob".to_string(),
+            channel_id: "ch-b".to_string(),
+            room_name: "mumbo-studio-a".to_string(),
+            is_muted: false,
+            server_muted: false,
+            server_deafened: false,
+            joined_at: "2026-12-24T00:01:00Z".to_string(),
+        }]);
+        session.set_refreshing(false);
+        assert!(session.is_switch_generation_current(gen_c));
+        assert_eq!(
+            session.snapshot().switch_status.phase,
+            ChannelSwitchPhase::RequestingToken
+        );
+
+        // Stale tokens and stale failures are discarded silently.
+        assert!(!session
+            .apply_join_token_for_generation(
+                gen_a,
+                "ch-a",
+                &make_token("ch-a", "mumbo-lobby", "jwt-a")
+            )
+            .expect("stale A ignored"));
+        assert!(!session.fail_channel_switch(gen_b, "stale timeout"));
+        assert!(session.active_channel_id().is_none());
+        assert!(session.active_join_token().is_none());
+
+        // Latest generation C commits and exposes human-readable display name.
+        assert!(session
+            .apply_join_token_for_generation(
+                gen_c,
+                "ch-c",
+                &make_token("ch-c", "mumbo-voice-lounge", "jwt-c")
+            )
+            .expect("commit C"));
+        assert_eq!(session.active_channel_id(), Some("ch-c"));
+        assert_eq!(session.active_join_token(), Some("jwt-c"));
+        let toast = session.take_latest_toast().expect("toast");
+        assert!(toast.message.contains("Voice Lounge"));
+        assert!(!toast.message.contains("mumbo-voice-lounge"));
+    }
+
+    #[test]
+    fn teardown_paths_cancel_switch_clear_token_and_disconnect() {
+        let http = QueueTransport::new(vec![
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Server 1","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":2}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[
+                    {"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-24T00:00:00Z"},
+                    {"id":"room","parent_id":"root","name":"Studio A","description":"","position":1,"max_users":0,"room_name":"mumbo-studio-a","created_at":"2026-12-24T00:00:00Z"}
+                ]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+            // Second server connect
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Server 2","version":"0.1.0","protocol_version":"1","livekit_url":"wss://s2.example.com","root_channel_id":"root2","channel_count":1}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[{"id":"root2","parent_id":null,"name":"Root 2","description":"","position":0,"max_users":0,"room_name":"mumbo-root-2","created_at":"2026-12-24T00:00:00Z"}]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+        ]);
+
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+        session
+            .connect(ServerBookmark::default_local())
+            .expect("connect server 1");
+
+        let token = mumbo_core::JoinTokenResponse {
+            url: "ws://127.0.0.1:7880".to_string(),
+            token: "jwt-room-secret".to_string(),
+            channel_id: "room".to_string(),
+            room_name: "mumbo-studio-a".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            allow_screen_share: true,
+            allow_video: true,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            expires_at: "2026-12-25T00:00:00Z".to_string(),
+        };
+
+        // 1. leave_channel cancels in-flight switch, clears token, disconnects.
+        session.apply_join_token("room", &token).expect("join");
+        let gen1 = session.begin_channel_switch("root");
+        session.leave_channel().expect("leave");
+        assert!(!session.is_switch_generation_current(gen1));
+        assert!(session.active_join_token().is_none());
+        assert!(session.active_channel_id().is_none());
+        assert_eq!(
+            session.snapshot().switch_status.phase,
+            ChannelSwitchPhase::Idle
+        );
+
+        // 2. apply_deleted_channel on active channel cancels switch & clears token.
+        session.apply_join_token("room", &token).expect("re-join");
+        let gen2 = session.begin_channel_switch("root");
+        let remaining = vec![session.channels()[0].clone()];
+        session
+            .apply_deleted_channel("room", remaining)
+            .expect("delete active");
+        assert!(!session.is_switch_generation_current(gen2));
+        assert!(session.active_join_token().is_none());
+        assert!(session.active_channel_id().is_none());
+        assert_eq!(
+            session.snapshot().switch_status.phase,
+            ChannelSwitchPhase::Idle
+        );
+
+        // 3. Server switch (apply_connected) cancels switch & clears token.
+        session.apply_join_token("root", &token).expect("join root");
+        let gen3 = session.begin_channel_switch("root");
+        session
+            .connect(ServerBookmark {
+                id: "s2".to_string(),
+                name: "S2".to_string(),
+                base_url: "http://127.0.0.1:8081".to_string(),
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+            })
+            .expect("switch server");
+        assert!(!session.is_switch_generation_current(gen3));
+        assert!(session.active_join_token().is_none());
+        assert!(session.active_channel_id().is_none());
+        assert_eq!(
+            session.snapshot().switch_status.phase,
+            ChannelSwitchPhase::Idle
+        );
+
+        // 4. disconnect() cancels switch & clears token.
+        let gen4 = session.begin_channel_switch("root2");
+        session.disconnect().expect("disconnect");
+        assert!(!session.is_switch_generation_current(gen4));
+        assert!(session.active_join_token().is_none());
+        assert_eq!(
+            session.snapshot().switch_status.phase,
+            ChannelSwitchPhase::Idle
+        );
+
+        // 5. Status redaction never leaks JWTs.
+        let fake_jwt =
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMSJ9.c2lnbmF0dXJlMTIzNDU2";
+        let gen5 = session.begin_channel_switch("root2");
+        assert!(session.fail_channel_switch(
+            gen5,
+            &format!("token={fake_jwt} wss://a:b@example.com/rtc?access_token={fake_jwt}")
+        ));
+        let dbg = format!("{:?}", session.snapshot().switch_status);
+        assert!(!dbg.contains(fake_jwt));
+        assert!(!dbg.contains("a:b@"));
     }
 }

@@ -9,10 +9,35 @@ use std::time::Duration;
 
 use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::JoinTokenResponse;
+pub use mumbo_voice::channel_switch::{
+    is_same_server_origin, sanitize_switch_error, ChannelSwitchPhase,
+    ChannelSwitchTransitionSnapshot,
+};
 pub use mumbo_voice::{
     clamp_loopback_gain, resolve_local_speaking, LocalMicPreviewController, LocalSpeakingInputs,
     LoopbackMode, LoopbackState, LoopbackTelemetry, ServerLoopbackParams, LOOPBACK_DEFAULT_GAIN,
 };
+
+/// Strictly redacted snapshot of the latest channel switch transition.
+///
+/// Alias of [`ChannelSwitchTransitionSnapshot`] from `mumbo-voice` so no
+/// JWTs, raw tokens, URL query strings, credentials, or E2EE keys ever appear
+/// in `Debug`, `Display`, or serialized status payloads.
+pub type ChannelSwitchStatus = ChannelSwitchTransitionSnapshot;
+
+fn validate_join_token(token: &JoinTokenResponse) -> Result<(), VoiceError> {
+    if token.url.trim().is_empty()
+        || token.token.trim().is_empty()
+        || token.channel_id.trim().is_empty()
+        || token.room_name.trim().is_empty()
+        || token.identity.trim().is_empty()
+    {
+        return Err(VoiceError::InvalidToken(
+            "url, token, channel_id, room_name, and identity must be non-empty".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 /// Configurable capped exponential backoff + jitter policy for weak-network
 /// voice reconnection.
@@ -281,6 +306,45 @@ pub trait VoiceTransport: Send {
     /// speaking levels) from the underlying voice backend.
     fn sync_from_backend(&mut self) {}
 
+    /// Begins or supersedes a warm channel switch transition (latest-wins).
+    /// Returns a monotonic non-zero generation ID when supported.
+    fn begin_channel_switch(
+        &mut self,
+        _target_channel_id: &str,
+        _target_room_name: &str,
+        _target_server_url: &str,
+    ) -> u64 {
+        0
+    }
+
+    /// Performs a generation-fenced warm channel switch using `token`.
+    ///
+    /// Returns `Ok(true)` when committed, `Ok(false)` when `generation` was
+    /// stale or cancelled (safe no-op), or `Err(...)` on failure.
+    fn switch_channel_warm(
+        &mut self,
+        _generation: u64,
+        token: &JoinTokenResponse,
+    ) -> Result<bool, VoiceError> {
+        self.connect(token)?;
+        Ok(true)
+    }
+
+    /// Cancels an active switch matching `generation` (`0` cancels the active switch).
+    fn cancel_channel_switch(&mut self, _generation: u64) -> bool {
+        false
+    }
+
+    /// Marks an active switch matching `generation` as failed with a redacted reason.
+    fn fail_channel_switch(&mut self, _generation: u64, _reason: &str) -> bool {
+        false
+    }
+
+    /// Returns a strictly redacted snapshot of the latest channel switch status.
+    fn channel_switch_status(&self) -> ChannelSwitchStatus {
+        ChannelSwitchStatus::default()
+    }
+
     fn loopback_state(&self) -> LoopbackState {
         LoopbackState::default()
     }
@@ -377,6 +441,7 @@ pub struct MockVoiceTransport {
     connection_state: VoiceConnectionState,
     active_channel_id: Option<String>,
     active_room_name: Option<String>,
+    active_url: Option<String>,
     is_muted: bool,
     is_deafened: bool,
     is_transmitting: bool,
@@ -390,6 +455,9 @@ pub struct MockVoiceTransport {
     participants: Vec<ParticipantState>,
     loopback: mumbo_voice::LoopbackController,
     mic_preview: LocalMicPreviewController,
+    switch_coordinator: mumbo_voice::channel_switch::ChannelSwitchCoordinator,
+    warm_switch_count: u64,
+    disconnect_count: u64,
 }
 
 impl Default for MockVoiceTransport {
@@ -398,6 +466,7 @@ impl Default for MockVoiceTransport {
             connection_state: VoiceConnectionState::default(),
             active_channel_id: None,
             active_room_name: None,
+            active_url: None,
             is_muted: false,
             is_deafened: false,
             is_transmitting: false,
@@ -411,6 +480,9 @@ impl Default for MockVoiceTransport {
             participants: Vec::new(),
             loopback: mumbo_voice::LoopbackController::default(),
             mic_preview: LocalMicPreviewController::default(),
+            switch_coordinator: mumbo_voice::channel_switch::ChannelSwitchCoordinator::new(),
+            warm_switch_count: 0,
+            disconnect_count: 0,
         }
     }
 }
@@ -434,6 +506,16 @@ impl MockVoiceTransport {
     /// Returns whether post-VAD auto gain control is enabled.
     pub fn auto_gain_control(&self) -> bool {
         self.auto_gain_control
+    }
+
+    /// Returns the number of committed same-server warm switches.
+    pub fn warm_switch_count(&self) -> u64 {
+        self.warm_switch_count
+    }
+
+    /// Returns the number of explicit full disconnects executed.
+    pub fn disconnect_count(&self) -> u64 {
+        self.disconnect_count
     }
 
     /// Injects a normalized local mic preview level for unit tests.
@@ -519,16 +601,7 @@ impl VoiceTransport for MockVoiceTransport {
     }
 
     fn connect(&mut self, token: &JoinTokenResponse) -> Result<(), VoiceError> {
-        if token.url.trim().is_empty()
-            || token.token.trim().is_empty()
-            || token.channel_id.trim().is_empty()
-            || token.room_name.trim().is_empty()
-            || token.identity.trim().is_empty()
-        {
-            return Err(VoiceError::InvalidToken(
-                "url, token, channel_id, room_name, and identity must be non-empty".to_string(),
-            ));
-        }
+        validate_join_token(token)?;
 
         self.mic_preview.force_stop();
         self.loopback.stop();
@@ -537,6 +610,7 @@ impl VoiceTransport for MockVoiceTransport {
         };
         self.active_channel_id = Some(token.channel_id.clone());
         self.active_room_name = Some(token.room_name.clone());
+        self.active_url = Some(token.url.clone());
 
         let display_name = if token.display_name.trim().is_empty() {
             token.identity.clone()
@@ -558,13 +632,101 @@ impl VoiceTransport for MockVoiceTransport {
     }
 
     fn disconnect(&mut self) -> Result<(), VoiceError> {
+        self.disconnect_count = self.disconnect_count.saturating_add(1);
         self.loopback.stop();
+        self.switch_coordinator.invalidate_for_disconnect();
         self.connection_state = VoiceConnectionState::Disconnected;
         self.active_channel_id = None;
         self.active_room_name = None;
+        self.active_url = None;
         self.is_transmitting = false;
         self.participants.clear();
         Ok(())
+    }
+
+    fn begin_channel_switch(
+        &mut self,
+        target_channel_id: &str,
+        target_room_name: &str,
+        target_server_url: &str,
+    ) -> u64 {
+        let same_server = matches!(
+            self.connection_state,
+            VoiceConnectionState::Connected { .. }
+        ) && self
+            .active_url
+            .as_deref()
+            .is_some_and(|cur| is_same_server_origin(cur, target_server_url));
+        self.switch_coordinator
+            .begin(target_channel_id, target_room_name, same_server)
+    }
+
+    fn switch_channel_warm(
+        &mut self,
+        generation: u64,
+        token: &JoinTokenResponse,
+    ) -> Result<bool, VoiceError> {
+        if !self.switch_coordinator.is_current(generation) {
+            return Ok(false);
+        }
+        if let Err(err) = validate_join_token(token) {
+            self.switch_coordinator
+                .fail(generation, &sanitize_switch_error(&err.to_string()));
+            return Err(err);
+        }
+
+        let same_server = matches!(
+            self.connection_state,
+            VoiceConnectionState::Connected { .. }
+        ) && self
+            .active_url
+            .as_deref()
+            .is_some_and(|cur| is_same_server_origin(cur, &token.url));
+
+        if !self.switch_coordinator.advance(
+            generation,
+            ChannelSwitchPhase::ConnectingMedia,
+            0.55,
+            same_server,
+        ) {
+            return Ok(false);
+        }
+
+        if !same_server
+            && matches!(
+                self.connection_state,
+                VoiceConnectionState::Connected { .. }
+            )
+        {
+            self.disconnect_count = self.disconnect_count.saturating_add(1);
+        }
+
+        self.connect(token)?;
+
+        self.switch_coordinator.advance(
+            generation,
+            ChannelSwitchPhase::Finalizing,
+            0.90,
+            same_server,
+        );
+        self.switch_coordinator.complete(generation, same_server);
+        if same_server {
+            self.warm_switch_count = self.warm_switch_count.saturating_add(1);
+        }
+        Ok(true)
+    }
+
+    fn cancel_channel_switch(&mut self, generation: u64) -> bool {
+        self.switch_coordinator.cancel(generation)
+    }
+
+    fn fail_channel_switch(&mut self, generation: u64, reason: &str) -> bool {
+        self.switch_coordinator
+            .fail(generation, &sanitize_switch_error(reason))
+    }
+
+    fn channel_switch_status(&self) -> ChannelSwitchStatus {
+        self.switch_coordinator.snapshot()
     }
 
     fn set_muted(&mut self, muted: bool) -> Result<(), VoiceError> {
@@ -829,9 +991,9 @@ impl DesktopVoiceAdapter {
             mumbo_voice::VoiceConnectionState::Connected => {
                 VoiceConnectionState::Connected { room_name }
             }
-            mumbo_voice::VoiceConnectionState::Failed { reason } => {
-                VoiceConnectionState::Failed { message: reason }
-            }
+            mumbo_voice::VoiceConnectionState::Failed { reason } => VoiceConnectionState::Failed {
+                message: sanitize_switch_error(&reason),
+            },
         };
 
         self.is_transmitting = self.inner.is_transmitting();
@@ -861,6 +1023,52 @@ impl DesktopVoiceAdapter {
                 }
             })
             .collect();
+    }
+}
+
+#[cfg(feature = "livekit-voice")]
+fn map_livekit_voice_error(err: mumbo_voice::VoiceError) -> VoiceError {
+    match err {
+        mumbo_voice::VoiceError::InvalidEndpoint(msg) => {
+            VoiceError::InvalidToken(sanitize_switch_error(&msg))
+        }
+        mumbo_voice::VoiceError::NotConnected => VoiceError::NotConnected,
+        other => VoiceError::Transport(sanitize_switch_error(&other.to_string())),
+    }
+}
+
+#[cfg(feature = "livekit-voice")]
+impl DesktopVoiceAdapter {
+    fn build_join_params_and_options(
+        &self,
+        token: &JoinTokenResponse,
+    ) -> (mumbo_voice::VoiceJoinParams, mumbo_voice::VoiceMediaOptions) {
+        let display_name = if token.display_name.trim().is_empty() {
+            token.identity.clone()
+        } else {
+            token.display_name.clone()
+        };
+        let params = mumbo_voice::VoiceJoinParams {
+            url: token.url.clone(),
+            token: token.token.clone(),
+            channel_id: token.channel_id.clone(),
+            room_name: token.room_name.clone(),
+            identity: token.identity.clone(),
+            display_name,
+        };
+        let options = mumbo_voice::VoiceMediaOptions {
+            muted: self.is_muted,
+            deafened: self.is_deafened,
+            auto_gain_control: self.auto_gain_control,
+            e2ee_enabled: token.e2ee_enabled,
+            e2ee_mode: token.e2ee_mode.clone(),
+            allow_screen_share: token.allow_screen_share,
+            allow_video: token.allow_video,
+            target_bitrate_bps: self.target_bitrate_bps,
+            hi_res_audio: self.hi_res_audio,
+            ..mumbo_voice::VoiceMediaOptions::default()
+        };
+        (params, options)
     }
 }
 
@@ -897,68 +1105,51 @@ impl VoiceTransport for DesktopVoiceAdapter {
     fn connect(&mut self, token: &JoinTokenResponse) -> Result<(), VoiceError> {
         use mumbo_voice::VoiceTransport as _;
 
-        if token.url.trim().is_empty()
-            || token.token.trim().is_empty()
-            || token.channel_id.trim().is_empty()
-            || token.room_name.trim().is_empty()
-            || token.identity.trim().is_empty()
-        {
-            return Err(VoiceError::InvalidToken(
-                "url, token, channel_id, room_name, and identity must be non-empty".to_string(),
-            ));
+        validate_join_token(token)?;
+
+        let is_same_server = matches!(
+            self.inner.state(),
+            mumbo_voice::VoiceConnectionState::Connected
+        ) && self
+            .inner
+            .active_join()
+            .is_some_and(|j| is_same_server_origin(&j.url, &token.url));
+        if is_same_server {
+            let gen = self
+                .inner
+                .begin_warm_switch(&token.channel_id, &token.room_name, &token.url);
+            let _ = self.switch_channel_warm(gen, token)?;
+            return Ok(());
         }
 
-        // Tear down any existing room cleanly before joining another channel so
-        // remote NativeAudioStream tasks and local audio resources never leak.
+        // Cross-server or non-connected transition: full cold teardown with
+        // E2EE key zeroization before connecting the new room.
         if !matches!(
             self.inner.state(),
             mumbo_voice::VoiceConnectionState::Disconnected
         ) {
             match self.inner.disconnect() {
                 Ok(()) | Err(mumbo_voice::VoiceError::NotConnected) => {}
-                Err(err) => return Err(VoiceError::Transport(err.to_string())),
+                Err(err) => return Err(map_livekit_voice_error(err)),
             }
         }
 
-        let display_name = if token.display_name.trim().is_empty() {
-            token.identity.clone()
-        } else {
-            token.display_name.clone()
-        };
-        let params = mumbo_voice::VoiceJoinParams {
-            url: token.url.clone(),
-            token: token.token.clone(),
-            channel_id: token.channel_id.clone(),
-            room_name: token.room_name.clone(),
-            identity: token.identity.clone(),
-            display_name,
-        };
-        let options = mumbo_voice::VoiceMediaOptions {
-            muted: self.is_muted,
-            deafened: self.is_deafened,
-            auto_gain_control: self.auto_gain_control,
-            e2ee_enabled: token.e2ee_enabled,
-            e2ee_mode: token.e2ee_mode.clone(),
-            allow_screen_share: token.allow_screen_share,
-            allow_video: token.allow_video,
-            target_bitrate_bps: self.target_bitrate_bps,
-            hi_res_audio: self.hi_res_audio,
-            ..mumbo_voice::VoiceMediaOptions::default()
-        };
-
+        let (params, options) = self.build_join_params_and_options(token);
         self.inner
             .connect(params, options)
-            .map_err(|err| match err {
-                mumbo_voice::VoiceError::InvalidEndpoint(msg) => VoiceError::InvalidToken(msg),
-                mumbo_voice::VoiceError::NotConnected => VoiceError::NotConnected,
-                other => VoiceError::Transport(other.to_string()),
-            })?;
+            .map_err(map_livekit_voice_error)?;
         self.sync_from_inner();
         Ok(())
     }
 
     fn disconnect(&mut self) -> Result<(), VoiceError> {
         use mumbo_voice::VoiceTransport as _;
+
+        // Always invalidate switch transition state (leaf lock only; safe even
+        // when disconnected so we never allocate a Tokio runtime needlessly).
+        if let Ok(mut coord) = self.inner.switch_coordinator().lock() {
+            coord.invalidate_for_disconnect();
+        }
 
         // Short-circuit while idle so we never allocate a Tokio runtime just
         // to receive `NotConnected`.
@@ -968,12 +1159,57 @@ impl VoiceTransport for DesktopVoiceAdapter {
         ) {
             match self.inner.disconnect() {
                 Ok(()) | Err(mumbo_voice::VoiceError::NotConnected) => {}
-                Err(err) => return Err(VoiceError::Transport(err.to_string())),
+                Err(err) => return Err(map_livekit_voice_error(err)),
             }
         }
         self.is_transmitting = false;
         self.sync_from_inner();
         Ok(())
+    }
+
+    fn begin_channel_switch(
+        &mut self,
+        target_channel_id: &str,
+        target_room_name: &str,
+        target_server_url: &str,
+    ) -> u64 {
+        self.inner
+            .begin_warm_switch(target_channel_id, target_room_name, target_server_url)
+    }
+
+    fn switch_channel_warm(
+        &mut self,
+        generation: u64,
+        token: &JoinTokenResponse,
+    ) -> Result<bool, VoiceError> {
+        if let Err(err) = validate_join_token(token) {
+            self.inner
+                .fail_warm_switch(generation, &sanitize_switch_error(&err.to_string()));
+            return Err(err);
+        }
+        if !self.inner.is_switch_generation_current(generation) {
+            return Ok(false);
+        }
+        let (params, options) = self.build_join_params_and_options(token);
+        let result = self
+            .inner
+            .switch_channel_warm(generation, params, options)
+            .map_err(map_livekit_voice_error);
+        self.sync_from_inner();
+        result
+    }
+
+    fn cancel_channel_switch(&mut self, generation: u64) -> bool {
+        self.inner.cancel_warm_switch(generation)
+    }
+
+    fn fail_channel_switch(&mut self, generation: u64, reason: &str) -> bool {
+        self.inner
+            .fail_warm_switch(generation, &sanitize_switch_error(reason))
+    }
+
+    fn channel_switch_status(&self) -> ChannelSwitchStatus {
+        self.inner.switch_status()
     }
 
     fn set_muted(&mut self, muted: bool) -> Result<(), VoiceError> {
@@ -1667,5 +1903,107 @@ mod tests {
         assert_eq!(transport.target_bitrate_bps(), Some(12_000));
         assert!(!transport.hi_res_audio());
         assert!(transport.auto_gain_control());
+    }
+
+    #[test]
+    fn mock_transport_warm_switch_latest_wins_and_redaction() {
+        let mut transport = MockVoiceTransport::new();
+        let tok_a = sample_token();
+        let gen_a = transport.begin_channel_switch("ch-a", "mumbo-a", &tok_a.url);
+        let gen_b = transport.begin_channel_switch("ch-b", "mumbo-b", &tok_a.url);
+        assert!(gen_b > gen_a);
+        assert_eq!(
+            transport.channel_switch_status().phase,
+            ChannelSwitchPhase::RequestingToken
+        );
+
+        // Superseded switch is ignored.
+        assert!(!transport.switch_channel_warm(gen_a, &tok_a).expect("stale"));
+        assert!(transport.active_channel_id().is_none());
+
+        // Commit B (initial cold connect).
+        let tok_b = JoinTokenResponse {
+            channel_id: "ch-b".to_string(),
+            room_name: "mumbo-b".to_string(),
+            ..tok_a.clone()
+        };
+        assert!(transport
+            .switch_channel_warm(gen_b, &tok_b)
+            .expect("join b"));
+        assert_eq!(transport.active_channel_id(), Some("ch-b"));
+        assert_eq!(
+            transport.channel_switch_status().phase,
+            ChannelSwitchPhase::Ready
+        );
+        assert!(!transport.channel_switch_status().same_server);
+        assert_eq!(transport.warm_switch_count(), 0);
+        assert_eq!(transport.disconnect_count(), 0);
+
+        // Same-server switch B -> C retains warm audio without full disconnect.
+        let tok_c = JoinTokenResponse {
+            channel_id: "ch-c".to_string(),
+            room_name: "mumbo-c".to_string(),
+            ..tok_a.clone()
+        };
+        let gen_c = transport.begin_channel_switch("ch-c", "mumbo-c", &tok_c.url);
+        assert!(transport.channel_switch_status().same_server);
+        assert!(transport
+            .switch_channel_warm(gen_c, &tok_c)
+            .expect("warm c"));
+        assert_eq!(transport.active_channel_id(), Some("ch-c"));
+        assert_eq!(transport.warm_switch_count(), 1);
+        assert_eq!(transport.disconnect_count(), 0);
+        assert!(transport.channel_switch_status().warm_audio_retained);
+
+        // Cross-server switch triggers full disconnect count increment.
+        let tok_d = JoinTokenResponse {
+            url: "wss://other.example.com".to_string(),
+            channel_id: "ch-d".to_string(),
+            room_name: "mumbo-d".to_string(),
+            ..tok_a.clone()
+        };
+        let gen_d = transport.begin_channel_switch("ch-d", "mumbo-d", &tok_d.url);
+        assert!(!transport.channel_switch_status().same_server);
+        assert!(transport
+            .switch_channel_warm(gen_d, &tok_d)
+            .expect("cold d"));
+        assert_eq!(transport.disconnect_count(), 1);
+        assert!(!transport.channel_switch_status().warm_audio_retained);
+
+        // Failure strictly redacts JWTs and URL query secrets.
+        let fake_jwt =
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJlMTIzNDU2";
+        let gen_e = transport.begin_channel_switch("ch-e", "mumbo-e", &tok_d.url);
+        assert!(transport.fail_channel_switch(
+            gen_e,
+            &format!(
+                "connect wss://user:pw@other.example.com/rtc?access_token={fake_jwt} {fake_jwt}"
+            )
+        ));
+        let status = transport.channel_switch_status();
+        assert_eq!(status.phase, ChannelSwitchPhase::Failed);
+        let dbg = format!("{status:?}");
+        assert!(!dbg.contains(fake_jwt));
+        assert!(!dbg.contains("user:pw"));
+        assert!(!dbg.contains("access_token="));
+
+        // Invalid token preserves current room.
+        let gen_f = transport.begin_channel_switch("ch-f", "mumbo-f", &tok_d.url);
+        let mut bad = tok_d.clone();
+        bad.token = "   ".to_string();
+        assert!(matches!(
+            transport.switch_channel_warm(gen_f, &bad),
+            Err(VoiceError::InvalidToken(_))
+        ));
+        assert_eq!(transport.active_channel_id(), Some("ch-d"));
+
+        // Disconnect resets switch status to Idle while keeping generation monotonic.
+        transport.disconnect().expect("disconnect");
+        assert_eq!(
+            transport.channel_switch_status().phase,
+            ChannelSwitchPhase::Idle
+        );
+        let gen_g = transport.begin_channel_switch("ch-g", "mumbo-g", &tok_a.url);
+        assert!(gen_g > gen_f);
     }
 }
