@@ -577,6 +577,7 @@ class ChannelSessionViewModel(
                 }
                 if (isDeletingActive) {
                     releasePtt()
+                    clearLiveStageState(clearCatalog = false)
                     cancelAllAttachmentUploads()
                     clearSensitiveAttachmentState()
                     voiceTransport.disconnect()
@@ -586,6 +587,15 @@ class ChannelSessionViewModel(
                             mediaQoS = null,
                             pendingAttachments = emptyList(),
                             switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
+                            liveStreamsByChannel = it.liveStreamsByChannel - channelId,
+                            liveConfigByChannel = it.liveConfigByChannel - channelId,
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            liveStreamsByChannel = it.liveStreamsByChannel - channelId,
+                            liveConfigByChannel = it.liveConfigByChannel - channelId,
                         )
                     }
                 }
@@ -1596,11 +1606,29 @@ class ChannelSessionViewModel(
 
             PublicEvent.TYPE_CHANNEL_DELETED -> {
                 val deletedId = event.channelId ?: event.channel?.id ?: return
+                val isDeletingActive = _uiState.value.activeChannelId == deletedId
+                if (isDeletingActive) {
+                    cancelActiveSwitch(resetStatus = true)
+                    releasePtt()
+                    clearLiveStageState(clearCatalog = false)
+                    cancelAllAttachmentUploads()
+                    clearSensitiveAttachmentState()
+                }
                 _uiState.update { current ->
                     current.copy(
                         channels = current.channels.filterNot { it.id == deletedId },
                         presenceParticipants = current.presenceParticipants.filterNot { it.channelId == deletedId },
+                        liveStreamsByChannel = current.liveStreamsByChannel - deletedId,
+                        liveConfigByChannel = current.liveConfigByChannel - deletedId,
+                        activeChannelId = if (isDeletingActive) null else current.activeChannelId,
+                        mediaQoS = if (isDeletingActive) null else current.mediaQoS,
+                        pendingAttachments = if (isDeletingActive) emptyList() else current.pendingAttachments,
                     )
+                }
+                if (isDeletingActive) {
+                    viewModelScope.launch {
+                        runCatching { voiceTransport.disconnect() }
+                    }
                 }
             }
 

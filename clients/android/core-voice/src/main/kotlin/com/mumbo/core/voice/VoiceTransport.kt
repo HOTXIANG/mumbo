@@ -36,6 +36,7 @@ interface VoiceTransport {
     fun setStreamAudioMuted(trackSid: String, muted: Boolean) {}
     fun createVideoRendererView(context: Context): View? = null
     fun bindVideoRenderer(trackSid: String, rendererView: View): (() -> Unit)? = null
+    fun releaseVideoRendererView(rendererView: View) {}
     fun configureE2EE(config: E2EEConfig?) {}
     fun rotateE2EEKey(): Int? = null
     fun setMediaQoSSink(sink: ((MediaQoSSnapshot?) -> Unit)?) {}

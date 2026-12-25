@@ -215,6 +215,7 @@ class MainActivity : ComponentActivity() {
                         onStreamMuteChange = viewModel::setStreamAudioMuted,
                         createVideoRendererView = { ctx -> app.voiceTransport.createVideoRendererView(ctx) },
                         bindVideoRenderer = { sid, view -> app.voiceTransport.bindVideoRenderer(sid, view) },
+                        releaseVideoRendererView = { view -> app.voiceTransport.releaseVideoRendererView(view) },
                         onSelectTab = viewModel::setActiveTab,
                         onSendChatMessage = viewModel::sendChatMessage,
                         onPickImages = {

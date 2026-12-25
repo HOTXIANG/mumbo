@@ -155,6 +155,7 @@ fun ChannelTreeScreen(
     videoContent: (@Composable (trackSid: String, modifier: Modifier) -> Unit)? = null,
     createVideoRendererView: ((Context) -> View?)? = null,
     bindVideoRenderer: ((trackSid: String, rendererView: View) -> (() -> Unit)?)? = null,
+    releaseVideoRendererView: ((View) -> Unit)? = null,
     onSelectTab: (ChannelTab) -> Unit = {},
     onSendChatMessage: (String) -> Unit = {},
     onPickImages: () -> Unit = {},
@@ -200,6 +201,7 @@ fun ChannelTreeScreen(
                     trackSid = trackSid,
                     createView = createVideoRendererView,
                     bindView = bindVideoRenderer,
+                    releaseView = releaseVideoRendererView,
                     modifier = videoModifier,
                 )
             }
@@ -544,10 +546,16 @@ private fun LiveKitVideoSurface(
     trackSid: String,
     createView: (Context) -> View?,
     bindView: (trackSid: String, rendererView: View) -> (() -> Unit)?,
+    releaseView: ((View) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val rendererView = remember(context) { createView(context) } ?: return
+    DisposableEffect(rendererView) {
+        onDispose {
+            releaseView?.invoke(rendererView)
+        }
+    }
     DisposableEffect(trackSid, rendererView) {
         val detach = bindView(trackSid, rendererView)
         onDispose {

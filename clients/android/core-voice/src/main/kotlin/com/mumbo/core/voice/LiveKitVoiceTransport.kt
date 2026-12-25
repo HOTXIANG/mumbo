@@ -135,6 +135,13 @@ class LiveKitVoiceTransport(
             activeE2EEConfig?.zeroize()
             activeE2EEConfig = null
             activeE2EEKeyIndex = 0
+            // Clear prior room's LiveStage tracking maps on warm switch.
+            requestedVideoTrackSids.clear()
+            streamAudioOverrides.clear()
+            synchronized(initializedRenderers) {
+                initializedRenderers.clear()
+            }
+            videoStatsPrevBySid.clear()
             detachAndDisconnectOldRoomAsync(
                 oldRoom = existingRoom,
                 oldEventJob = oldEventJob,
@@ -154,6 +161,8 @@ class LiveKitVoiceTransport(
         _state.update {
             it.copy(
                 connectionState = VoiceConnectionState.Connecting(joinToken.roomName),
+                liveVideoTracks = emptyList(),
+                videoQoSByTrackSid = emptyMap(),
                 switchStatus = ChannelSwitchStatus(
                     generation = gen,
                     targetChannelId = joinToken.channelId,
@@ -460,7 +469,9 @@ class LiveKitVoiceTransport(
         val renderer = TextureViewRenderer(context)
         return runCatching {
             activeRoom.initVideoRenderer(renderer)
-            initializedRenderers[renderer] = activeRoom
+            synchronized(initializedRenderers) {
+                initializedRenderers[renderer] = activeRoom
+            }
             renderer
         }.getOrElse {
             runCatching { renderer.release() }
@@ -471,10 +482,15 @@ class LiveKitVoiceTransport(
     override fun bindVideoRenderer(trackSid: String, rendererView: View): (() -> Unit)? {
         val activeRoom = room ?: return null
         val renderer = rendererView as? TextureViewRenderer ?: return null
-        if (initializedRenderers[renderer] !== activeRoom) {
+        val isInitializedForRoom = synchronized(initializedRenderers) {
+            initializedRenderers[renderer] === activeRoom
+        }
+        if (!isInitializedForRoom) {
             runCatching {
                 activeRoom.initVideoRenderer(renderer)
-                initializedRenderers[renderer] = activeRoom
+                synchronized(initializedRenderers) {
+                    initializedRenderers[renderer] = activeRoom
+                }
             }.onFailure { return null }
         }
         val videoTrack = findRemoteVideoTrack(activeRoom, trackSid) ?: return null
@@ -482,6 +498,14 @@ class LiveKitVoiceTransport(
         return {
             runCatching { videoTrack.removeRenderer(renderer) }
         }
+    }
+
+    override fun releaseVideoRendererView(rendererView: View) {
+        val renderer = rendererView as? TextureViewRenderer ?: return
+        synchronized(initializedRenderers) {
+            initializedRenderers.remove(renderer)
+        }
+        runCatching { renderer.release() }
     }
 
     override suspend fun stopScreenShare() {
@@ -841,7 +865,9 @@ class LiveKitVoiceTransport(
         lastStatsTimestampMs = null
         requestedVideoTrackSids.clear()
         streamAudioOverrides.clear()
-        initializedRenderers.clear()
+        synchronized(initializedRenderers) {
+            initializedRenderers.clear()
+        }
         videoStatsPrevBySid.clear()
     }
 
@@ -1031,7 +1057,7 @@ class LiveKitVoiceTransport(
             }
 
             is RoomEvent.TrackUnsubscribed -> {
-                videoStatsPrevBySid.remove(event.publication.sid)
+                videoStatsPrevBySid.remove(event.publications.sid)
                 rebuildParticipants(sourceRoom)
                 rebuildLiveVideoTracks(sourceRoom)
             }
@@ -1072,7 +1098,8 @@ class LiveKitVoiceTransport(
             participant.audioTrackPublications.forEach { (pub, track) ->
                 if (track is RemoteAudioTrack) {
                     val isStreamAudio = pub.source == Track.Source.SCREEN_SHARE_AUDIO ||
-                        (pub.sid in streamAudioOverrides)
+                        (pub.sid in streamAudioOverrides) ||
+                        (pub.source == Track.Source.UNKNOWN && videoSids.any { it in streamAudioOverrides })
                     val volume = when {
                         deafened -> 0.0
                         isStreamAudio -> {
@@ -1115,7 +1142,7 @@ class LiveKitVoiceTransport(
                     Track.Source.CAMERA -> "camera"
                     else -> if (identity.startsWith("whip-") || identity.contains("ingress")) "whip" else "screen_share"
                 }
-                val isSubscribed = remotePub?.isSubscribed == true && track is RemoteVideoTrack
+                val isSubscribed = remotePub?.subscribed == true && track is RemoteVideoTrack
                 val dims = pub.dimensions
                 tracks.add(
                     LiveVideoTrackInfo(

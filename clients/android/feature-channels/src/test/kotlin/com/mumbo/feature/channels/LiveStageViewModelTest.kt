@@ -286,6 +286,71 @@ class LiveStageViewModelTest {
         assertTrue("TR_1" in fakeVoice.streamAudioMutedSids)
     }
 
+    @Test
+    fun `deleting active channel locally or via SSE wipes WHIP secret and prunes live state`() = runTest {
+        // 1. Local deleteChannel on active channel
+        fakeApi.liveResponses["studio"] = ChannelLiveResponse(
+            channelId = "studio",
+            roomName = "mumbo-studio",
+            streams = listOf(stream("s_del_1", "TR_DEL_1")),
+        )
+        fakeApi.nextWhipSecret = "whip_secret_delete_local"
+        joinStudioChannel()
+        viewModel.watchStream("s_del_1")
+        viewModel.openGoLiveSheet(GoLiveTab.WHIP)
+        viewModel.createWhipIngress(title = "Before Local Delete")
+        advanceUntilIdle()
+        val sessionLocal = viewModel.uiState.value.ephemeralWhipSession!!
+        assertEquals(setOf("TR_DEL_1"), fakeVoice.subscribedVideoTrackSids)
+
+        viewModel.deleteChannel("studio")
+        advanceUntilIdle()
+        assertTrue(sessionLocal.isWiped)
+        assertNull(viewModel.uiState.value.ephemeralWhipSession)
+        assertNull(viewModel.uiState.value.watchedStreamId)
+        assertTrue(viewModel.uiState.value.subscribedStreamIds.isEmpty())
+        assertTrue(viewModel.uiState.value.streamAudioOverrides.isEmpty())
+        assertFalse(viewModel.uiState.value.showGoLiveSheet)
+        assertTrue(fakeVoice.subscribedVideoTrackSids.isEmpty())
+        assertFalse(viewModel.uiState.value.liveStreamsByChannel.containsKey("studio"))
+        assertFalse(viewModel.uiState.value.liveConfigByChannel.containsKey("studio"))
+
+        // 2. Remote PublicEvent.TYPE_CHANNEL_DELETED on active channel
+        val studio = Channel(id = "studio", parentId = "root", name = "Studio A", roomName = "mumbo-studio", createdAt = "2026-12-25T00:00:00Z")
+        fakeApi.liveResponses["studio"] = ChannelLiveResponse(
+            channelId = "studio",
+            roomName = "mumbo-studio",
+            streams = listOf(stream("s_del_2", "TR_DEL_2")),
+        )
+        fakeApi.nextWhipSecret = "whip_secret_delete_sse"
+        viewModel.joinChannel(studio)
+        advanceUntilIdle()
+        viewModel.watchStream("s_del_2")
+        viewModel.openGoLiveSheet(GoLiveTab.WHIP)
+        viewModel.createWhipIngress(title = "Before SSE Delete")
+        advanceUntilIdle()
+        val sessionSse = viewModel.uiState.value.ephemeralWhipSession!!
+        assertEquals(setOf("TR_DEL_2"), fakeVoice.subscribedVideoTrackSids)
+
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 20,
+                timestamp = "2026-12-25T16:10:00Z",
+                type = PublicEvent.TYPE_CHANNEL_DELETED,
+                channelId = "studio",
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(sessionSse.isWiped)
+        assertNull(viewModel.uiState.value.ephemeralWhipSession)
+        assertNull(viewModel.uiState.value.activeChannelId)
+        assertNull(viewModel.uiState.value.watchedStreamId)
+        assertTrue(viewModel.uiState.value.subscribedStreamIds.isEmpty())
+        assertTrue(fakeVoice.subscribedVideoTrackSids.isEmpty())
+        assertFalse(viewModel.uiState.value.liveStreamsByChannel.containsKey("studio"))
+        assertFalse(viewModel.uiState.value.liveConfigByChannel.containsKey("studio"))
+    }
+
     private suspend fun joinStudioChannel() {
         viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
         testDispatcher.scheduler.advanceUntilIdle()
