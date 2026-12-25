@@ -67,5 +67,91 @@ class FakeVoiceTransportTest {
             VoiceConnectionState.Failed("network unreachable"),
             transport.state.value.connectionState,
         )
+        assertEquals(ChannelSwitchPhase.FAILED, transport.state.value.switchStatus.phase)
+    }
+
+    @Test
+    fun `same-server warm switch tracks warm count and drops prior E2EE config`() = runTest {
+        val transport = FakeVoiceTransport()
+        val rawKey = ByteArray(16) { 0x42 }
+        transport.configureE2EE(E2EEConfig(rawKeyBytes = rawKey, keySize = E2EEKeySize.BITS_128))
+
+        transport.connect(sampleToken(roomName = "mumbo-general").copy(url = "wss://voice.example.com/rtc"))
+        assertEquals(0, transport.warmSwitchCallCount)
+        assertEquals(ChannelSwitchPhase.READY, transport.state.value.switchStatus.phase)
+        assertEquals(1f, transport.state.value.switchStatus.progress, 0.0001f)
+        assertTrue(transport.state.value.e2eeEnabled)
+
+        transport.connect(
+            sampleToken(roomName = "mumbo-studio").copy(
+                url = "wss://voice.example.com:443/rtc",
+                channelId = "studio",
+            ),
+        )
+        assertEquals(1, transport.warmSwitchCallCount)
+        assertNull(transport.currentE2EEConfig)
+        assertTrue(rawKey.all { it == 0.toByte() })
+        assertFalse(transport.state.value.e2eeEnabled)
+        assertEquals("studio", transport.state.value.switchStatus.targetChannelId)
+
+        // Different origin does not count as warm switch.
+        transport.connect(
+            sampleToken(roomName = "mumbo-other").copy(
+                url = "wss://other.example.com/rtc",
+                channelId = "other",
+            ),
+        )
+        assertEquals(1, transport.warmSwitchCallCount)
+
+        transport.disconnect()
+        assertNull(transport.lastConnectedOrigin)
+        assertEquals(ChannelSwitchPhase.IDLE, transport.state.value.switchStatus.phase)
+    }
+
+    @Test
+    fun `ChannelSwitchStatus redacts JWTs keys query strings and caps length`() {
+        val jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signatureXYZ123"
+        val raw = "Failed connecting wss://host.example/rtc?access_token=$jwt Bearer $jwt\nsecret=topsecret " + "x".repeat(300)
+        val sanitized = ChannelSwitchStatus.sanitizeErrorMessage(raw, explicitSecret = "topsecret")
+
+        assertFalse(sanitized.contains(jwt))
+        assertFalse(sanitized.contains("access_token"))
+        assertFalse(sanitized.contains("topsecret"))
+        assertFalse(sanitized.contains('\n'))
+        assertTrue(sanitized.length <= ChannelSwitchStatus.MAX_ERROR_MESSAGE_LENGTH)
+
+        val status = ChannelSwitchStatus(
+            generation = 7L,
+            targetChannelId = "studio",
+            targetChannelName = "Studio A",
+            phase = ChannelSwitchPhase.FAILED,
+            progress = 0.55f,
+            errorMessage = "leaky $jwt",
+        )
+        assertFalse(status.toString().contains(jwt))
+        assertTrue(status.toString().contains("<redacted>"))
+    }
+
+    @Test
+    fun `normalizedServerOriginKey fails closed on userinfo and invalid ports`() {
+        assertEquals("wss://voice.example.com:443", normalizedServerOriginKey("WSS://Voice.Example.com/rtc"))
+        assertEquals("ws://localhost:7880", normalizedServerOriginKey("ws://localhost:7880/path"))
+        assertNull(normalizedServerOriginKey("wss://user:pass@voice.example.com/rtc"))
+        assertNull(normalizedServerOriginKey("wss://@voice.example.com/rtc"))
+        assertNull(normalizedServerOriginKey("wss://voice.example.com:0/rtc"))
+        assertNull(normalizedServerOriginKey("ftp://voice.example.com/rtc"))
+        assertNull(normalizedServerOriginKey("wss://voice.example.com\\evil"))
+        assertTrue(isSameServerOrigin("https://voice.example.com", "https://voice.example.com:443/api"))
+        assertFalse(isSameServerOrigin("ws://voice.example.com", "wss://voice.example.com"))
+    }
+
+    @Test
+    fun `cancelChannelSwitch records generation and advances transport generation`() = runTest {
+        val transport = FakeVoiceTransport()
+        val before = transport.currentSwitchGeneration
+        transport.cancelChannelSwitch(generation = before)
+        assertEquals(1, transport.cancelChannelSwitchCallCount)
+        assertEquals(before, transport.lastCancelledGeneration)
+        assertEquals(before + 1L, transport.currentSwitchGeneration)
     }
 }

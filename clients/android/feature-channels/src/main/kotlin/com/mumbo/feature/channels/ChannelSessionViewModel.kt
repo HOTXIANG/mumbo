@@ -17,6 +17,8 @@ import com.mumbo.core.network.MumboControlPlaneClient
 import com.mumbo.core.network.PublicEvent
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.isValidAttachmentId
+import com.mumbo.core.voice.ChannelSwitchPhase
+import com.mumbo.core.voice.ChannelSwitchStatus
 import com.mumbo.core.voice.E2EEConfig
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceTransport
@@ -70,6 +72,8 @@ class ChannelSessionViewModel(
     private val attachmentUploadJobs = mutableMapOf<String, Job>()
     private var sseJob: Job? = null
     private var pollingJob: Job? = null
+    private var channelSwitchGen: Long = 0L
+    private var channelSwitchJob: Job? = null
     private var lastEventId: String? = null
     private var muteBeforePtt: Boolean = false
 
@@ -78,7 +82,8 @@ class ChannelSessionViewModel(
             voiceTransport.state.collect { snapshot ->
                 var disconnectedFromActive = false
                 _uiState.update { current ->
-                    disconnectedFromActive = when (snapshot.connectionState) {
+                    val suppressDisconnect = current.switchStatus.isActive || current.switchStatus.isFailed
+                    disconnectedFromActive = !suppressDisconnect && when (snapshot.connectionState) {
                         is VoiceConnectionState.Disconnected,
                         is VoiceConnectionState.Failed,
                         -> current.connectionState is VoiceConnectionState.Connected
@@ -148,15 +153,24 @@ class ChannelSessionViewModel(
     }
 
     fun connectToServer(bookmark: ServerBookmark) {
+        val hadActiveVoice = _uiState.value.activeChannelId != null ||
+            _uiState.value.connectionState is VoiceConnectionState.Connected ||
+            _uiState.value.switchStatus.isActive
+        cancelActiveSwitch(resetStatus = true)
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         viewModelScope.launch {
+            if (hadActiveVoice) {
+                voiceTransport.disconnect()
+            }
             _uiState.update {
                 it.copy(
                     isLoading = true,
                     activeBookmark = bookmark,
+                    activeChannelId = null,
                     pendingAttachments = emptyList(),
                     attachmentMetadataById = emptyMap(),
+                    switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     feedback = null,
                 )
             }
@@ -225,6 +239,7 @@ class ChannelSessionViewModel(
     }
 
     fun disconnectFromServer() {
+        cancelActiveSwitch(resetStatus = true)
         stopEventSync()
         releasePtt()
         cancelAllAttachmentUploads()
@@ -250,6 +265,8 @@ class ChannelSessionViewModel(
                     isScreenSharing = false,
                     isRecording = false,
                     e2eeEnabled = false,
+                    isRefreshingChannels = false,
+                    switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     availableAudioDevices = emptyList(),
                     selectedAudioDeviceId = null,
                 )
@@ -260,7 +277,7 @@ class ChannelSessionViewModel(
     fun refreshChannels() {
         val client = apiClient ?: return
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true) }
+            _uiState.update { it.copy(isRefreshingChannels = true) }
             runCatching {
                 val channels = client.listChannels()
                 val presence = runCatching { client.listPresence() }.getOrDefault(emptyList())
@@ -270,11 +287,11 @@ class ChannelSessionViewModel(
                     it.copy(
                         channels = channels,
                         presenceParticipants = presence,
-                        isLoading = false,
+                        isRefreshingChannels = false,
                     )
                 }
             }.onFailure { err ->
-                _uiState.update { it.copy(isLoading = false) }
+                _uiState.update { it.copy(isRefreshingChannels = false) }
                 showFeedback(FeedbackType.Error, err.message ?: "Failed to refresh channels")
             }
         }
@@ -288,27 +305,54 @@ class ChannelSessionViewModel(
         _uiState.update { it.copy(searchQuery = query) }
     }
 
+    fun dismissChannelSwitch() {
+        val current = _uiState.value.switchStatus
+        if (current.isFailed) {
+            _uiState.update {
+                it.copy(switchStatus = ChannelSwitchStatus(generation = channelSwitchGen))
+            }
+        }
+    }
+
+    fun retryChannelSwitch() {
+        val targetId = _uiState.value.switchStatus.targetChannelId ?: return
+        val target = _uiState.value.channels.firstOrNull { it.id == targetId } ?: return
+        joinChannel(target)
+    }
+
     fun joinChannel(channel: Channel) {
         val client = apiClient ?: run {
             showFeedback(FeedbackType.Error, "Connect to a server before joining a channel.")
             return
         }
         val bookmark = _uiState.value.activeBookmark ?: return
+        // Ignore duplicate tap for the exact channel already in flight; other channels supersede (latest-wins).
+        if (_uiState.value.switchStatus.isTargeting(channel.id)) return
 
-        viewModelScope.launch {
-            // Clear prior room's token, uploads, & cached attachments before switching channels.
-            cancelAllAttachmentUploads()
-            clearSensitiveAttachmentState()
-            _uiState.update {
-                it.copy(
-                    selectedChannelId = channel.id,
-                    activeChannelId = channel.id,
-                    isLoading = true,
-                    feedback = null,
-                )
-            }
+        channelSwitchGen += 1L
+        val gen = channelSwitchGen
+        channelSwitchJob?.cancel()
+        channelSwitchJob = null
+        voiceTransport.cancelChannelSwitch()
+
+        // 0ms optimistic target highlight while keeping previous activeChannelId intact until commit.
+        _uiState.update {
+            it.copy(
+                selectedChannelId = channel.id,
+                switchStatus = ChannelSwitchStatus(
+                    generation = gen,
+                    targetChannelId = channel.id,
+                    targetChannelName = channel.name,
+                    phase = ChannelSwitchPhase.REQUESTING_TOKEN,
+                    progress = ChannelSwitchPhase.REQUESTING_TOKEN.defaultProgress,
+                ),
+                feedback = null,
+            )
+        }
+
+        channelSwitchJob = viewModelScope.launch {
             var pendingToken: String? = null
-            val result = runCatching {
+            try {
                 val joinToken = client.createChannelToken(
                     channelId = channel.id,
                     request = CreateTokenRequest(
@@ -317,36 +361,102 @@ class ChannelSessionViewModel(
                     ),
                 )
                 pendingToken = joinToken.token
+                if (gen != channelSwitchGen) return@launch
+
+                _uiState.update { current ->
+                    if (gen != channelSwitchGen) return@update current
+                    current.copy(
+                        switchStatus = ChannelSwitchStatus(
+                            generation = gen,
+                            targetChannelId = channel.id,
+                            targetChannelName = channel.name,
+                            phase = ChannelSwitchPhase.CONNECTING_MEDIA,
+                            progress = ChannelSwitchPhase.CONNECTING_MEDIA.defaultProgress,
+                        ),
+                    )
+                }
+
                 voiceTransport.connect(joinToken)
+                if (gen != channelSwitchGen) return@launch
+
+                _uiState.update { current ->
+                    if (gen != channelSwitchGen) return@update current
+                    current.copy(
+                        switchStatus = ChannelSwitchStatus(
+                            generation = gen,
+                            targetChannelId = channel.id,
+                            targetChannelName = channel.name,
+                            phase = ChannelSwitchPhase.FINALIZING,
+                            progress = ChannelSwitchPhase.FINALIZING.defaultProgress,
+                        ),
+                    )
+                }
+
+                // Clear prior room's uploads & attachment cache as the new room commits.
+                cancelAllAttachmentUploads()
+                clearSensitiveAttachmentState()
                 activeJoinToken = joinToken.token
+
                 if (_uiState.value.transmitMode == TransmitMode.PTT && !_uiState.value.isPttPressed) {
                     voiceTransport.setMuted(true)
+                    if (gen != channelSwitchGen) return@launch
                 }
-            }
-            result.onSuccess {
+
                 _uiState.update { current ->
+                    if (gen != channelSwitchGen) return@update current
                     val nextMsgs = appendSystemMessage(
                         existing = current.chatMessagesByChannel,
                         channelId = channel.id,
                         body = "Joined #${channel.name}",
                     )
                     current.copy(
-                        isLoading = false,
+                        activeChannelId = channel.id,
+                        selectedChannelId = channel.id,
                         chatMessagesByChannel = nextMsgs,
-                    )
-                }
-                showFeedback(FeedbackType.Success, "Joined ${channel.name}.")
-            }.onFailure { err ->
-                clearSensitiveAttachmentState()
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        activeChannelId = null,
-                        feedback = FeedbackMessage(
-                            FeedbackType.Error,
-                            redactToken(err.message ?: "Failed to join ${channel.name}", pendingToken),
+                        switchStatus = ChannelSwitchStatus(
+                            generation = gen,
+                            targetChannelId = channel.id,
+                            targetChannelName = channel.name,
+                            phase = ChannelSwitchPhase.READY,
+                            progress = 1f,
                         ),
                     )
+                }
+                _uiState.update { current ->
+                    if (gen != channelSwitchGen) return@update current
+                    current.copy(switchStatus = ChannelSwitchStatus(generation = gen))
+                }
+                showFeedback(FeedbackType.Success, "Joined ${channel.name}.")
+            } catch (cancel: CancellationException) {
+                if (gen != channelSwitchGen) {
+                    return@launch
+                }
+                throw cancel
+            } catch (err: Throwable) {
+                if (gen != channelSwitchGen) return@launch
+                if (_uiState.value.activeChannelId == null) {
+                    clearSensitiveAttachmentState()
+                }
+                val safeMessage = redactToken(
+                    err.message ?: "Failed to join ${channel.name}",
+                    pendingToken,
+                )
+                _uiState.update { current ->
+                    if (gen != channelSwitchGen) return@update current
+                    current.copy(
+                        switchStatus = ChannelSwitchStatus(
+                            generation = gen,
+                            targetChannelId = channel.id,
+                            targetChannelName = channel.name,
+                            phase = ChannelSwitchPhase.FAILED,
+                            progress = current.switchStatus.clampedProgress,
+                            errorMessage = safeMessage,
+                        ),
+                    )
+                }
+            } finally {
+                if (gen == channelSwitchGen) {
+                    channelSwitchJob = null
                 }
             }
         }
@@ -354,6 +464,7 @@ class ChannelSessionViewModel(
 
     fun leaveChannel() {
         val prevChannel = _uiState.value.activeChannel
+        cancelActiveSwitch(resetStatus = true)
         releasePtt()
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
@@ -374,6 +485,7 @@ class ChannelSessionViewModel(
                     isPttPressed = false,
                     mediaQoS = null,
                     pendingAttachments = emptyList(),
+                    switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     chatMessagesByChannel = nextMsgs,
                 )
             }
@@ -420,8 +532,24 @@ class ChannelSessionViewModel(
             runCatching {
                 client.deleteChannel(channelId)
             }.onSuccess {
-                if (_uiState.value.activeChannelId == channelId) {
+                val isDeletingActive = _uiState.value.activeChannelId == channelId
+                val isDeletingSwitchTarget = _uiState.value.switchStatus.targetChannelId == channelId
+                if (isDeletingActive || isDeletingSwitchTarget) {
+                    cancelActiveSwitch(resetStatus = true)
+                }
+                if (isDeletingActive) {
+                    releasePtt()
+                    cancelAllAttachmentUploads()
+                    clearSensitiveAttachmentState()
                     voiceTransport.disconnect()
+                    _uiState.update {
+                        it.copy(
+                            activeChannelId = null,
+                            mediaQoS = null,
+                            pendingAttachments = emptyList(),
+                            switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
+                        )
+                    }
                 }
                 refreshChannels()
                 showFeedback(FeedbackType.Info, "Channel deleted.")
@@ -793,6 +921,7 @@ class ChannelSessionViewModel(
     fun rotateE2EEKey(): Int? = voiceTransport.rotateE2EEKey()
 
     override fun onCleared() {
+        cancelActiveSwitch(resetStatus = false)
         stopEventSync()
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
@@ -885,6 +1014,19 @@ class ChannelSessionViewModel(
         pendingUploadSources.clear()
     }
 
+    private fun cancelActiveSwitch(resetStatus: Boolean = true) {
+        channelSwitchGen += 1L
+        val nextGen = channelSwitchGen
+        channelSwitchJob?.cancel()
+        channelSwitchJob = null
+        voiceTransport.cancelChannelSwitch()
+        if (resetStatus) {
+            _uiState.update {
+                it.copy(switchStatus = ChannelSwitchStatus(generation = nextGen))
+            }
+        }
+    }
+
     private fun clearSensitiveAttachmentState() {
         activeJoinToken = null
         attachmentCache.clear()
@@ -892,15 +1034,11 @@ class ChannelSessionViewModel(
 
     private fun redactToken(raw: String, explicitToken: String? = null): String {
         var cleaned = raw
-        val reqToken = explicitToken?.trim()
-        if (!reqToken.isNullOrEmpty()) {
-            cleaned = cleaned.replace(reqToken, "<redacted>")
-        }
         val currentToken = activeJoinToken?.trim()
         if (!currentToken.isNullOrEmpty()) {
             cleaned = cleaned.replace(currentToken, "<redacted>")
         }
-        return JWT_TOKEN_REGEX.replace(cleaned, "<redacted>")
+        return ChannelSwitchStatus.sanitizeErrorMessage(cleaned, explicitToken)
     }
 
     private fun startEventSync(client: MumboControlPlaneClient) {
@@ -1015,7 +1153,6 @@ class ChannelSessionViewModel(
 
     companion object {
         private const val PRESENCE_POLL_INTERVAL_MS = 10_000L
-        private val JWT_TOKEN_REGEX = Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
 
         fun factory(
             voiceTransport: VoiceTransport,

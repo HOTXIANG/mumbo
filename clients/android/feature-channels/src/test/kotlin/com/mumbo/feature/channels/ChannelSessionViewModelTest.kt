@@ -22,12 +22,14 @@ import com.mumbo.core.network.PublicEvent
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.voice.AudioDeviceKind
+import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.E2EEConfig
 import com.mumbo.core.voice.E2EEKeySize
 import com.mumbo.core.voice.FakeVoiceTransport
 import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.feature.channels.ui.NeoMumbleTokens
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -437,12 +439,149 @@ class ChannelSessionViewModelTest {
         assertEquals(0, cache.entryCount)
     }
 
+    @Test
+    fun `rapid channel switches A B C cancel stale requests and commit only C`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        viewModel.createChannel(parentId = "root", name = "Alpha")
+        viewModel.createChannel(parentId = "root", name = "Beta")
+        viewModel.createChannel(parentId = "root", name = "Gamma")
+        advanceUntilIdle()
+
+        val alpha = viewModel.uiState.value.channels.first { it.id == "alpha" }
+        val beta = viewModel.uiState.value.channels.first { it.id == "beta" }
+        val gamma = viewModel.uiState.value.channels.first { it.id == "gamma" }
+
+        val gateA = CompletableDeferred<Unit>()
+        val gateB = CompletableDeferred<Unit>()
+        val gateC = CompletableDeferred<Unit>()
+        fakeApi.tokenGates["alpha"] = gateA
+        fakeApi.tokenGates["beta"] = gateB
+        fakeApi.tokenGates["gamma"] = gateC
+
+        viewModel.joinChannel(alpha)
+        testScheduler.runCurrent() // Ensure alpha enters createChannelToken and suspends on gateA.
+        assertEquals("alpha", viewModel.uiState.value.switchStatus.targetChannelId)
+        assertEquals("Alpha", viewModel.uiState.value.switchStatus.targetChannelName)
+        assertEquals(ChannelSwitchPhase.REQUESTING_TOKEN, viewModel.uiState.value.switchStatus.phase)
+        assertNull(viewModel.uiState.value.activeChannelId)
+
+        viewModel.joinChannel(beta)
+        testScheduler.runCurrent() // Ensure beta enters createChannelToken and suspends on gateB.
+        assertEquals("beta", viewModel.uiState.value.switchStatus.targetChannelId)
+        assertNull(viewModel.uiState.value.activeChannelId)
+
+        viewModel.joinChannel(gamma)
+        testScheduler.runCurrent() // Ensure gamma enters createChannelToken and suspends on gateC.
+        assertEquals("gamma", viewModel.uiState.value.switchStatus.targetChannelId)
+        assertNull(viewModel.uiState.value.activeChannelId)
+
+        // Complete out of order: A -> B -> C
+        gateA.complete(Unit)
+        gateB.complete(Unit)
+        advanceUntilIdle()
+        // Neither A nor B may commit activeChannelId.
+        assertNull(viewModel.uiState.value.activeChannelId)
+        assertEquals(0, fakeVoice.connectCallCount)
+
+        gateC.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("gamma", viewModel.uiState.value.activeChannelId)
+        assertEquals(1, fakeVoice.connectCallCount)
+        assertEquals("mumbo-gamma", fakeVoice.lastJoinToken?.roomName)
+        assertEquals(ChannelSwitchPhase.IDLE, viewModel.uiState.value.switchStatus.phase)
+        assertTrue(viewModel.uiState.value.chatMessagesByChannel["gamma"].orEmpty().any { it.body == "Joined #Gamma" })
+        assertTrue(viewModel.uiState.value.chatMessagesByChannel["alpha"].orEmpty().isEmpty())
+        assertTrue(viewModel.uiState.value.chatMessagesByChannel["beta"].orEmpty().isEmpty())
+    }
+
+    @Test
+    fun `refreshChannels uses isRefreshingChannels and does not toggle global isLoading`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+
+        val refreshGate = CompletableDeferred<Unit>()
+        fakeApi.listChannelsGate = refreshGate
+
+        viewModel.refreshChannels()
+        testScheduler.runCurrent()
+
+        assertTrue(viewModel.uiState.value.isRefreshingChannels)
+        assertFalse(viewModel.uiState.value.isLoading)
+
+        refreshGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertFalse(viewModel.uiState.value.isRefreshingChannels)
+        assertFalse(viewModel.uiState.value.isLoading)
+    }
+
+    @Test
+    fun `leaveChannel cancels in-flight switch without error toast`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+
+        val general = viewModel.uiState.value.channels.first { it.id == "general" }
+        val gate = CompletableDeferred<Unit>()
+        fakeApi.tokenGates["general"] = gate
+
+        viewModel.joinChannel(general)
+        assertTrue(viewModel.uiState.value.switchStatus.isActive)
+
+        viewModel.leaveChannel()
+        assertEquals(ChannelSwitchPhase.IDLE, viewModel.uiState.value.switchStatus.phase)
+        assertTrue(fakeVoice.cancelChannelSwitchCallCount >= 1)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertNull(viewModel.uiState.value.activeChannelId)
+        assertEquals(0, fakeVoice.connectCallCount)
+        assertEquals(ChannelSwitchPhase.IDLE, viewModel.uiState.value.switchStatus.phase)
+        assertFalse(viewModel.uiState.value.feedback?.type == FeedbackType.Error)
+    }
+
+    @Test
+    fun `join failure keeps prior activeChannelId and redacts raw JWT`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        viewModel.createChannel(parentId = "root", name = "Studio A")
+        advanceUntilIdle()
+
+        val general = viewModel.uiState.value.channels.first { it.id == "general" }
+        val studio = viewModel.uiState.value.channels.first { it.id == "studio a" }
+        viewModel.joinChannel(general)
+        advanceUntilIdle()
+        assertEquals("general", viewModel.uiState.value.activeChannelId)
+
+        val secretJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzdHVkaW8ifQ.secretSig999"
+        fakeApi.tokenOverride = secretJwt
+        fakeVoice.failNextConnectWith = IllegalStateException("SFU rejected token $secretJwt")
+
+        viewModel.joinChannel(studio)
+        advanceUntilIdle()
+
+        val state = viewModel.uiState.value
+        assertEquals("general", state.activeChannelId)
+        assertEquals(ChannelSwitchPhase.FAILED, state.switchStatus.phase)
+        assertEquals("Studio A", state.switchStatus.targetChannelName)
+        assertFalse(state.switchStatus.errorMessage.orEmpty().contains(secretJwt))
+        assertTrue(state.switchStatus.errorMessage.orEmpty().contains("<redacted>"))
+        assertFalse(state.switchStatus.toString().contains(secretJwt))
+
+        viewModel.dismissChannelSwitch()
+        assertEquals(ChannelSwitchPhase.IDLE, viewModel.uiState.value.switchStatus.phase)
+    }
+
     private class FakeMumboApiClient : MumboControlPlaneClient {
         val sseEvents = MutableSharedFlow<PublicEvent>(extraBufferCapacity = 16)
         var failSseWith: Throwable? = null
         var failNextUpload: Boolean = false
         var lastSentMessage: CreateMessageRequest? = null
         var lastIfNoneMatch: String? = null
+        var listChannelsGate: CompletableDeferred<Unit>? = null
+        val tokenGates = mutableMapOf<String, CompletableDeferred<Unit>>()
+        var tokenOverride: String? = null
         private val testAttachmentId = "att_0123456789abcdef0123456789abcdef"
         private val channels = mutableListOf(
             Channel(
@@ -474,7 +613,10 @@ class ChannelSessionViewModelTest {
             channelCount = channels.size,
         )
 
-        override suspend fun listChannels(): List<Channel> = channels.toList()
+        override suspend fun listChannels(): List<Channel> {
+            listChannelsGate?.await()
+            return channels.toList()
+        }
 
         override suspend fun createChannel(request: CreateChannelRequest): Channel {
             val channel = Channel(
@@ -499,10 +641,11 @@ class ChannelSessionViewModelTest {
             channelId: String,
             request: CreateTokenRequest,
         ): JoinTokenResponse {
+            tokenGates.remove(channelId)?.await()
             val channel = channels.first { it.id == channelId }
             return JoinTokenResponse(
                 url = "ws://10.0.2.2:7880",
-                token = "jwt-test",
+                token = tokenOverride ?: "jwt-test",
                 channelId = channel.id,
                 roomName = channel.roomName,
                 identity = request.identity,
