@@ -226,3 +226,17 @@ Key baseline invariants enforced across all roadmap workstreams:
 - Keep SFrame E2EE parameters aligned across all SDKs (PBKDF2 for string passphrases vs. HKDF for raw keys; matching `ratchetSalt` / `ratchetWindowSize` / `keyRingSize` / `keySize`).
 - Keep `7881/tcp` ICE-TCP out from behind L7 TLS terminators, and preserve fail-closed E2EE mutual exclusion with server-side recording and AI Agents.
 - Preserve zero-dependency client MCP bridges and strict secret/JWT/IP redaction in logs and diagnostic event rings.
+
+---
+
+## 12. On-Device 48 kHz Neural 3A, BVC & Voice Model Manifest
+
+All clients share an OSS self-hosted, client-side architecture for 48 kHz neural 3A (hybrid linear AEC → optional neural residual AES → `DeepFilterNet3` / `RNNoise` fallback → BVC emitting $p_{\text{target}}$ → Post-VAD LUFS/RMS AGC → True-Peak Limiter) and full-tier Background Voice Cancellation (**L1** zero-enrollment, **L2a** local voiceprint cosine gate, **L2b** streaming conditional TSE + optional neural AES):
+
+- **Decision record:** [`adr/0006-on-device-neural-3a-and-bvc.md`](adr/0006-on-device-neural-3a-and-bvc.md) (Accepted, supersedes RFC `#404`).
+- **Model manifest contract:** [`../protocol/voice-models.schema.json`](../protocol/voice-models.schema.json) (JSON Schema Draft 2020-12; HTTPS-only mirror URLs without userinfo, exact lowercase SHA-256 verification, bounded `size_bytes`, `sample_rate_hz: 48000`, `additionalProperties: false`).
+- **Key boundaries & integration:**
+  - Feeds into the existing 4-fixed-track capture hook and `LKAudioBuffer` Int16-scale contract documented in [`architecture/audio-plugin-mixer-livekit.md`](architecture/audio-plugin-mixer-livekit.md).
+  - Respects the lean `core/` boundary (`#32-D1=A`) and OSS self-hosted guarantee in [`architecture/cross-platform-parity-and-livekit-fork.md`](architecture/cross-platform-parity-and-livekit-fork.md) (no Krisp Cloud dependency, no `HOTXIANG/livekit` SFU fork changes).
+  - **Voiceprint zero-upload privacy:** embeddings stay strictly local (`0600` on POSIX, non-synced Keychain on Apple, DPAPI/Credential Locker on Windows, `noBackupFilesDir` + Keystore on Android) and are never uploaded to `mumbo-server`/LiveKit SFU or logged/exposed via MCP.
+  - **Real-time safety:** SPSC lock-free worker isolation, `RTF > 0.5` automatic fallback ladder down to `RNNoise`/WebRTC NS, and automatic bypass in Hi-Res / `music_hifi` mode.

@@ -1,0 +1,415 @@
+{
+  "description": "Synthetic negative validation vectors for protocol/voice-models.schema.json (RFC 2606 example.invalid URLs only). Each case carries a complete manifest differing from a valid baseline by a single violated invariant.",
+  "schema": "../../voice-models.schema.json",
+  "cases": [
+    {
+      "name": "missing_sha256",
+      "expected_error_path": "/models/0/sha256",
+      "reason": "Every model entry must supply a 64-char lowercase hex sha256 digest.",
+      "manifest": {
+        "schema_version": 1,
+        "generated_at": "2026-12-25T00:00:00Z",
+        "default_mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/"],
+        "models": [
+          {
+            "id": "deepfilternet3.standard.48k",
+            "display_name": "DeepFilterNet3 Standard (48 kHz)",
+            "family": "deepfilternet3",
+            "tier": "standard",
+            "runtime": "tract",
+            "format": "tar_gz",
+            "license": "MIT OR Apache-2.0",
+            "size_bytes": 8388608,
+            "checksum_algorithm": "sha256",
+            "mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/deepfilternet3.standard.48k.tar.gz"],
+            "sample_rate_hz": 48000,
+            "hop_samples": 480,
+            "lookahead_samples": 960,
+            "min_client_version": "0.2.0",
+            "capabilities": {
+              "requires_far_end_ref": false,
+              "requires_voiceprint": false,
+              "emits_target_prob": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "uppercase_sha256_digest",
+      "expected_error_path": "/models/0/sha256",
+      "reason": "SHA-256 digests must be strictly lowercase hex.",
+      "manifest": {
+        "schema_version": 1,
+        "generated_at": "2026-12-25T00:00:00Z",
+        "default_mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/"],
+        "models": [
+          {
+            "id": "deepfilternet3.standard.48k",
+            "display_name": "DeepFilterNet3 Standard (48 kHz)",
+            "family": "deepfilternet3",
+            "tier": "standard",
+            "runtime": "tract",
+            "format": "tar_gz",
+            "license": "MIT OR Apache-2.0",
+            "size_bytes": 8388608,
+            "checksum_algorithm": "sha256",
+            "sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/deepfilternet3.standard.48k.tar.gz"],
+            "sample_rate_hz": 48000,
+            "hop_samples": 480,
+            "lookahead_samples": 960,
+            "min_client_version": "0.2.0",
+            "capabilities": {
+              "requires_far_end_ref": false,
+              "requires_voiceprint": false,
+              "emits_target_prob": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "short_sha256_digest",
+      "expected_error_path": "/models/0/sha256",
+      "reason": "Truncated SHA-256 digests must be rejected.",
+      "manifest": {
+        "schema_version": 1,
+        "generated_at": "2026-12-25T00:00:00Z",
+        "default_mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/"],
+        "models": [
+          {
+            "id": "deepfilternet3.standard.48k",
+            "display_name": "DeepFilterNet3 Standard (48 kHz)",
+            "family": "deepfilternet3",
+            "tier": "standard",
+            "runtime": "tract",
+            "format": "tar_gz",
+            "license": "MIT OR Apache-2.0",
+            "size_bytes": 8388608,
+            "checksum_algorithm": "sha256",
+            "sha256": "deadbeef",
+            "mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/deepfilternet3.standard.48k.tar.gz"],
+            "sample_rate_hz": 48000,
+            "hop_samples": 480,
+            "lookahead_samples": 960,
+            "min_client_version": "0.2.0",
+            "capabilities": {
+              "requires_far_end_ref": false,
+              "requires_voiceprint": false,
+              "emits_target_prob": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "non_48k_sample_rate",
+      "expected_error_path": "/models/0/sample_rate_hz",
+      "reason": "All manifest entries must expose sample_rate_hz = 48000 (sub-rate models use an explicit resampling adapter).",
+      "manifest": {
+        "schema_version": 1,
+        "generated_at": "2026-12-25T00:00:00Z",
+        "default_mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/"],
+        "models": [
+          {
+            "id": "silero.vad.v5",
+            "display_name": "Silero VAD v5",
+            "family": "silero_vad",
+            "tier": "bvc_l1",
+            "runtime": "onnx_runtime",
+            "format": "onnx",
+            "license": "MIT",
+            "size_bytes": 1887436,
+            "checksum_algorithm": "sha256",
+            "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/silero.vad.v5.onnx"],
+            "sample_rate_hz": 16000,
+            "hop_samples": 512,
+            "lookahead_samples": 0,
+            "min_client_version": "0.2.0",
+            "capabilities": {
+              "requires_far_end_ref": false,
+              "requires_voiceprint": false,
+              "emits_target_prob": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "insecure_http_mirror_url",
+      "expected_error_path": "/models/0/mirror_urls/0",
+      "reason": "Plaintext http:// mirror URLs must be rejected; HTTPS is mandatory.",
+      "manifest": {
+        "schema_version": 1,
+        "generated_at": "2026-12-25T00:00:00Z",
+        "default_mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/"],
+        "models": [
+          {
+            "id": "deepfilternet3.standard.48k",
+            "display_name": "DeepFilterNet3 Standard (48 kHz)",
+            "family": "deepfilternet3",
+            "tier": "standard",
+            "runtime": "tract",
+            "format": "tar_gz",
+            "license": "MIT OR Apache-2.0",
+            "size_bytes": 8388608,
+            "checksum_algorithm": "sha256",
+            "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "mirror_urls": ["http://models.example.invalid/mumbo/voice/v1/deepfilternet3.standard.48k.tar.gz"],
+            "sample_rate_hz": 48000,
+            "hop_samples": 480,
+            "lookahead_samples": 960,
+            "min_client_version": "0.2.0",
+            "capabilities": {
+              "requires_far_end_ref": false,
+              "requires_voiceprint": false,
+              "emits_target_prob": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "embedded_userinfo_in_mirror_url",
+      "expected_error_path": "/models/0/mirror_urls/0",
+      "reason": "Mirror URLs carrying embedded userinfo (user:pass@host) must be rejected to prevent credential leakage and SSRF confusion.",
+      "manifest": {
+        "schema_version": 1,
+        "generated_at": "2026-12-25T00:00:00Z",
+        "default_mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/"],
+        "models": [
+          {
+            "id": "deepfilternet3.standard.48k",
+            "display_name": "DeepFilterNet3 Standard (48 kHz)",
+            "family": "deepfilternet3",
+            "tier": "standard",
+            "runtime": "tract",
+            "format": "tar_gz",
+            "license": "MIT OR Apache-2.0",
+            "size_bytes": 8388608,
+            "checksum_algorithm": "sha256",
+            "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "mirror_urls": ["https://synthetic:placeholder@models.example.invalid/mumbo/voice/v1/deepfilternet3.standard.48k.tar.gz"],
+            "sample_rate_hz": 48000,
+            "hop_samples": 480,
+            "lookahead_samples": 960,
+            "min_client_version": "0.2.0",
+            "capabilities": {
+              "requires_far_end_ref": false,
+              "requires_voiceprint": false,
+              "emits_target_prob": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "path_traversal_model_id_dotdot",
+      "expected_error_path": "/models/0/id",
+      "reason": "Model IDs containing '..' path traversal sequences must be rejected.",
+      "manifest": {
+        "schema_version": 1,
+        "generated_at": "2026-12-25T00:00:00Z",
+        "default_mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/"],
+        "models": [
+          {
+            "id": "..escape.model.v1",
+            "display_name": "Traversal Test",
+            "family": "deepfilternet3",
+            "tier": "standard",
+            "runtime": "tract",
+            "format": "tar_gz",
+            "license": "MIT",
+            "size_bytes": 1024,
+            "checksum_algorithm": "sha256",
+            "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/model.tar.gz"],
+            "sample_rate_hz": 48000,
+            "hop_samples": 480,
+            "lookahead_samples": 0,
+            "min_client_version": "0.2.0",
+            "capabilities": {
+              "requires_far_end_ref": false,
+              "requires_voiceprint": false,
+              "emits_target_prob": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "path_traversal_model_id_slash",
+      "expected_error_path": "/models/0/id",
+      "reason": "Model IDs containing '/' path separators must be rejected.",
+      "manifest": {
+        "schema_version": 1,
+        "generated_at": "2026-12-25T00:00:00Z",
+        "default_mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/"],
+        "models": [
+          {
+            "id": "models/../../evil",
+            "display_name": "Slash Traversal Test",
+            "family": "deepfilternet3",
+            "tier": "standard",
+            "runtime": "tract",
+            "format": "tar_gz",
+            "license": "MIT",
+            "size_bytes": 1024,
+            "checksum_algorithm": "sha256",
+            "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/model.tar.gz"],
+            "sample_rate_hz": 48000,
+            "hop_samples": 480,
+            "lookahead_samples": 0,
+            "min_client_version": "0.2.0",
+            "capabilities": {
+              "requires_far_end_ref": false,
+              "requires_voiceprint": false,
+              "emits_target_prob": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "negative_lookahead_samples",
+      "expected_error_path": "/models/0/lookahead_samples",
+      "reason": "lookahead_samples must be non-negative (>= 0).",
+      "manifest": {
+        "schema_version": 1,
+        "generated_at": "2026-12-25T00:00:00Z",
+        "default_mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/"],
+        "models": [
+          {
+            "id": "deepfilternet3.standard.48k",
+            "display_name": "DeepFilterNet3 Standard (48 kHz)",
+            "family": "deepfilternet3",
+            "tier": "standard",
+            "runtime": "tract",
+            "format": "tar_gz",
+            "license": "MIT OR Apache-2.0",
+            "size_bytes": 8388608,
+            "checksum_algorithm": "sha256",
+            "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/deepfilternet3.standard.48k.tar.gz"],
+            "sample_rate_hz": 48000,
+            "hop_samples": 480,
+            "lookahead_samples": -480,
+            "min_client_version": "0.2.0",
+            "capabilities": {
+              "requires_far_end_ref": false,
+              "requires_voiceprint": false,
+              "emits_target_prob": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown_top_level_property",
+      "expected_error_path": "/unexpected_field",
+      "reason": "Top-level manifest enforces additionalProperties: false.",
+      "manifest": {
+        "schema_version": 1,
+        "generated_at": "2026-12-25T00:00:00Z",
+        "default_mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/"],
+        "unexpected_field": true,
+        "models": [
+          {
+            "id": "rnnoise.builtin.v1",
+            "display_name": "RNNoise Built-in Fallback",
+            "family": "rnnoise",
+            "tier": "fallback_builtin",
+            "runtime": "rnnoise",
+            "format": "builtin",
+            "license": "BSD-3-Clause",
+            "size_bytes": 87040,
+            "checksum_algorithm": "sha256",
+            "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+            "mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/rnnoise.builtin.v1.bin"],
+            "sample_rate_hz": 48000,
+            "hop_samples": 480,
+            "lookahead_samples": 0,
+            "min_client_version": "0.1.0",
+            "capabilities": {
+              "requires_far_end_ref": false,
+              "requires_voiceprint": false,
+              "emits_target_prob": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown_model_property",
+      "expected_error_path": "/models/0/upload_voiceprint_url",
+      "reason": "Model entries enforce additionalProperties: false so unauthorized fields cannot sneak in.",
+      "manifest": {
+        "schema_version": 1,
+        "generated_at": "2026-12-25T00:00:00Z",
+        "default_mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/"],
+        "models": [
+          {
+            "id": "bvc.speaker.campplus.v1",
+            "display_name": "CAM++ Speaker Embedding Extractor (L2a)",
+            "family": "campplus",
+            "tier": "bvc_l2a",
+            "runtime": "onnx_runtime",
+            "format": "onnx",
+            "license": "Apache-2.0",
+            "size_bytes": 29360128,
+            "checksum_algorithm": "sha256",
+            "sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+            "mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/bvc.speaker.campplus.v1.onnx"],
+            "sample_rate_hz": 48000,
+            "hop_samples": 480,
+            "lookahead_samples": 480,
+            "min_client_version": "0.3.0",
+            "capabilities": {
+              "requires_far_end_ref": false,
+              "requires_voiceprint": true,
+              "emits_target_prob": true
+            },
+            "upload_voiceprint_url": "https://models.example.invalid/forbidden"
+          }
+        ]
+      }
+    },
+    {
+      "name": "unsupported_checksum_algorithm",
+      "expected_error_path": "/models/0/checksum_algorithm",
+      "reason": "checksum_algorithm is locked to 'sha256'; weaker hashes like 'md5' are forbidden.",
+      "manifest": {
+        "schema_version": 1,
+        "generated_at": "2026-12-25T00:00:00Z",
+        "default_mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/"],
+        "models": [
+          {
+            "id": "deepfilternet3.standard.48k",
+            "display_name": "DeepFilterNet3 Standard (48 kHz)",
+            "family": "deepfilternet3",
+            "tier": "standard",
+            "runtime": "tract",
+            "format": "tar_gz",
+            "license": "MIT OR Apache-2.0",
+            "size_bytes": 8388608,
+            "checksum_algorithm": "md5",
+            "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/deepfilternet3.standard.48k.tar.gz"],
+            "sample_rate_hz": 48000,
+            "hop_samples": 480,
+            "lookahead_samples": 960,
+            "min_client_version": "0.2.0",
+            "capabilities": {
+              "requires_far_end_ref": false,
+              "requires_voiceprint": false,
+              "emits_target_prob": false
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
