@@ -1997,8 +1997,17 @@ public sealed partial class MainWindow : Window
             dialog = new VadOnboardingDialog(_session.VadLowerThreshold, _session.VadUpperThreshold);
             dialog.BindToStore(_session);
             _activeVadDialog = dialog;
-            _micLevelMonitor.Acquire();
-            acquiredMonitor = true;
+
+            try
+            {
+                _micLevelMonitor.Acquire();
+                acquiredMonitor = true;
+            }
+            catch (Exception monitorEx)
+            {
+                LogDiagnosticException("ShowVadOnboardingDialogAsync.MicLevelMonitor.Acquire", monitorEx);
+            }
+
             UpdateAudioMeterTimerState();
 
             ContentDialogResult? result = await ShowDialogSafeAsync(dialog);
@@ -2011,9 +2020,10 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            LogDiagnosticException("ShowVadOnboardingDialogAsync", ex);
             if (!_isClosed)
             {
-                ToastBanner.Show(ToastKind.Error, "VAD dialog error", ex.Message);
+                ToastBanner.Show(ToastKind.Error, "VAD dialog error", FormatExceptionToastMessage(ex));
             }
         }
         finally
@@ -2031,6 +2041,34 @@ public sealed partial class MainWindow : Window
 
             UpdateAudioMeterTimerState();
         }
+    }
+
+    private static void LogDiagnosticException(string context, Exception ex)
+    {
+        try
+        {
+            string logDir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Mumbo",
+                "logs");
+            System.IO.Directory.CreateDirectory(logDir);
+            string logPath = System.IO.Path.Combine(logDir, "crash.log");
+            string entry = string.Create(
+                CultureInfo.InvariantCulture,
+                $"[{DateTimeOffset.UtcNow:O}] {context}: {ex.GetType().FullName} (0x{ex.HResult:X8}): {ex.Message}{Environment.NewLine}{ex.StackTrace}{Environment.NewLine}{Environment.NewLine}");
+            System.IO.File.AppendAllText(logPath, entry);
+        }
+        catch
+        {
+            // Never throw while logging a diagnostic exception.
+        }
+    }
+
+    private static string FormatExceptionToastMessage(Exception ex)
+    {
+        string tag = string.Create(CultureInfo.InvariantCulture, $"[{ex.GetType().Name} 0x{ex.HResult:X8}]");
+        string message = ex.Message?.Trim() ?? string.Empty;
+        return string.IsNullOrEmpty(message) ? tag : $"{tag} {message}";
     }
 
     private async Task ShowCreateChannelDialogAsync(string parentId)
