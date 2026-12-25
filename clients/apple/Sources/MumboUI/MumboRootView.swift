@@ -206,12 +206,72 @@ public enum MumboMacToolbarLayout {
     }
 }
 
+/// Pure, offline-testable visibility state machine for the sidebar pull-to-reveal capsule search bar.
+public struct SidebarSearchState: Equatable, Sendable {
+    public static let pullRevealThreshold: CGFloat = 28.0
+
+    public private(set) var isRevealed: Bool
+    public private(set) var isFocused: Bool
+    public private(set) var query: String
+
+    public init(isRevealed: Bool = false, isFocused: Bool = false, query: String = "") {
+        self.isRevealed = isRevealed
+        self.isFocused = isFocused
+        self.query = query
+    }
+
+    public var shouldShowBar: Bool {
+        isRevealed || isFocused || !query.isEmpty
+    }
+
+    public mutating func handlePullOffset(_ offset: CGFloat) {
+        if offset >= Self.pullRevealThreshold {
+            isRevealed = true
+        }
+    }
+
+    public mutating func handleKeyboardFocusInvoke() {
+        isRevealed = true
+        isFocused = true
+    }
+
+    public mutating func handleFocusChanged(_ focused: Bool) {
+        isFocused = focused
+        if !focused && query.isEmpty {
+            isRevealed = false
+        }
+    }
+
+    public mutating func handleQueryChanged(_ newQuery: String) {
+        query = newQuery
+        if !newQuery.isEmpty {
+            isRevealed = true
+        } else if !isFocused {
+            isRevealed = false
+        }
+    }
+
+    public mutating func clearAndDismiss() {
+        query = ""
+        isFocused = false
+        isRevealed = false
+    }
+
+    public mutating func dismissIfEmpty() {
+        isFocused = false
+        if query.isEmpty {
+            isRevealed = false
+        }
+    }
+}
+
 /// NeoMumble-styled workspace switching between `WelcomeView`, the connected `NavigationSplitView`,
 /// and the standalone `AudioPluginMixerView` page (on iOS/iPadOS; macOS opens a dedicated `Window`).
 public struct MumboWorkspaceView: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
     @ObservedObject var rackManager: AudioPluginRackManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     #endif
@@ -235,6 +295,8 @@ public struct MumboWorkspaceView: View {
     @State private var participantPendingBioReset: MumboParticipant?
     @State private var showingLogoutConfirmation = false
     @State private var directMessageTarget: MessagesView.DirectMessageTarget?
+    @State private var movePickerParticipant: MumboParticipant?
+    @State private var searchState = SidebarSearchState()
     @FocusState private var isSearchFocused: Bool
     private let onWindowReopened: (() -> Void)?
     private let videoViewProvider: any LiveVideoViewProviding
@@ -313,12 +375,20 @@ public struct MumboWorkspaceView: View {
         .onAppear {
             store.bindPreferences(preferences)
         }
-        .onChange(of: store.isConnectedToServer) { _, connected in
-            if !connected {
-                directMessageTarget = nil
-                activePage = .channels
-            }
-        }
+        .modifier(
+            WorkspaceSearchLifecycleModifier(
+                isConnected: store.isConnectedToServer,
+                isSearchFocused: $isSearchFocused,
+                channelFilterText: store.channelFilterText,
+                animation: searchRevealAnimation,
+                searchState: $searchState,
+                onDisconnect: {
+                    directMessageTarget = nil
+                    movePickerParticipant = nil
+                    activePage = .channels
+                }
+            )
+        )
         .onReceive(NotificationCenter.default.publisher(for: .mumboFocusMainWindow)) { _ in
             if selectedChannelID == nil, let activeID = store.activeChannelID {
                 selectedChannelID = activeID
@@ -558,6 +628,42 @@ public struct MumboWorkspaceView: View {
                 }
             )
         }
+        .sheet(
+            item: Binding(
+                get: { store.pendingMovePasswordPrompt },
+                set: { if $0 == nil { store.cancelPendingMovePassword() } }
+            )
+        ) { prompt in
+            ChannelPasswordPromptSheet(
+                prompt: prompt.asChannelPasswordPrompt,
+                onSubmit: { password in
+                    await store.submitPendingMovePassword(password)
+                },
+                onCancel: {
+                    store.cancelPendingMovePassword()
+                }
+            )
+        }
+        .sheet(item: $movePickerParticipant) { participant in
+            MoveParticipantChannelPickerSheet(
+                participant: participant,
+                channels: store.channels,
+                rootChannelID: rootChannelID,
+                canMoveToChannel: { channel in
+                    store.canMoveParticipant(
+                        participant,
+                        sourceChannelID: participant.channelID,
+                        targetChannelID: channel.id
+                    )
+                },
+                onSelectDestination: { targetChannel in
+                    movePickerParticipant = nil
+                    Task {
+                        await store.moveParticipant(participant, to: targetChannel)
+                    }
+                }
+            )
+        }
         .alert(
             "Log Out & Clear Credentials?",
             isPresented: $showingLogoutConfirmation
@@ -593,11 +699,20 @@ public struct MumboWorkspaceView: View {
         let sections = store.filteredOrderedChannelSections
         return NavigationSplitView {
             VStack(spacing: 0) {
-                searchBar
+                if searchState.shouldShowBar {
+                    searchBar
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .top).combined(with: .opacity)
+                        )
+                }
                 if store.hiddenChannelCount > 0 || store.showHiddenChannels {
                     hiddenChannelsBar
                 }
-                Divider()
+                if searchState.shouldShowBar || store.hiddenChannelCount > 0 || store.showHiddenChannels {
+                    Divider()
+                }
                 ChannelTreeView(
                     nodes: sections.tree,
                     pinnedChannels: sections.pinned,
@@ -663,15 +778,41 @@ public struct MumboWorkspaceView: View {
                         openAudioMixer()
                     },
                     canModerate: store.canModerateParticipants,
+                    canMoveParticipant: { participant, sourceID, targetID in
+                        store.canMoveParticipant(
+                            participant,
+                            sourceChannelID: sourceID,
+                            targetChannelID: targetID
+                        )
+                    },
                     movingParticipant: store.moveTargetParticipant,
                     onBeginMoveParticipant: { participant in
                         store.beginMoveParticipant(participant)
                     },
+                    onPresentMovePicker: { participant in
+                        #if os(macOS)
+                        store.beginMoveParticipant(participant)
+                        #else
+                        movePickerParticipant = participant
+                        #endif
+                    },
                     onCancelMoveParticipant: {
                         store.cancelMoveParticipant()
                     },
-                    onMoveParticipantToChannel: { _, targetChannel in
-                        Task { await store.confirmMoveParticipant(to: targetChannel) }
+                    onMoveParticipantToChannel: { participant, targetChannel in
+                        if store.moveTargetParticipant?.id == participant.id {
+                            Task { await store.confirmMoveParticipant(to: targetChannel) }
+                        } else {
+                            Task { await store.moveParticipant(participant, to: targetChannel) }
+                        }
+                    },
+                    onPullOffsetChanged: { offset in
+                        guard !searchState.isRevealed else { return }
+                        if offset >= SidebarSearchState.pullRevealThreshold {
+                            withAnimation(searchRevealAnimation) {
+                                searchState.handlePullOffset(offset)
+                            }
+                        }
                     },
                     onToggleServerMute: { participant in
                         Task {
@@ -834,11 +975,10 @@ public struct MumboWorkspaceView: View {
                     Task { await store.leaveChannel() }
                 } label: {
                     Image(systemName: "phone.down.fill")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 28, height: 22)
-                        .background(Color.red, in: Capsule())
-                        .contentShape(Capsule())
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .frame(width: 28, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .help("Leave Voice Channel")
@@ -1044,6 +1184,12 @@ public struct MumboWorkspaceView: View {
         .help(tooltip)
     }
 
+    private var searchRevealAnimation: Animation {
+        reduceMotion
+            ? .easeOut(duration: 0.12)
+            : .spring(response: 0.28, dampingFraction: 0.86)
+    }
+
     private var searchBar: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
@@ -1051,27 +1197,44 @@ public struct MumboWorkspaceView: View {
             TextField("Filter channels or users", text: $store.channelFilterText)
                 .textFieldStyle(.plain)
                 .focused($isSearchFocused)
+                .accessibilityLabel("Filter channels or users")
+                #if os(macOS)
+                .onExitCommand {
+                    if store.channelFilterText.isEmpty {
+                        isSearchFocused = false
+                        withAnimation(searchRevealAnimation) {
+                            searchState.dismissIfEmpty()
+                        }
+                    } else {
+                        store.channelFilterText = ""
+                    }
+                }
+                #endif
             if !store.channelFilterText.isEmpty {
                 Button {
                     store.channelFilterText = ""
+                    if !isSearchFocused {
+                        withAnimation(searchRevealAnimation) {
+                            searchState.dismissIfEmpty()
+                        }
+                    }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Clear filter")
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.systemGray5)
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .onTapGesture {
-                    isSearchFocused = true
-                }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .modifier(SidebarSearchCapsuleModifier())
+        .contentShape(Capsule())
+        .onTapGesture {
+            isSearchFocused = true
         }
-        .padding(8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
     }
 
     private var hiddenChannelsBar: some View {
@@ -1125,6 +1288,9 @@ public struct MumboWorkspaceView: View {
             isSearchField: false,
             clearSearchFocus: {
                 isSearchFocused = false
+                withAnimation(searchRevealAnimation) {
+                    searchState.dismissIfEmpty()
+                }
             }
         )
     }
@@ -1552,6 +1718,163 @@ enum SidebarLatencyPresentation {
     static func accessibilityLabel(latencyMs: Int?) -> String? {
         guard let latencyMs else { return nil }
         return "Server latency \(latencyMs) ms"
+    }
+}
+
+private struct WorkspaceSearchLifecycleModifier: ViewModifier {
+    let isConnected: Bool
+    var isSearchFocused: FocusState<Bool>.Binding
+    let channelFilterText: String
+    let animation: Animation
+    @Binding var searchState: SidebarSearchState
+    let onDisconnect: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: isConnected) { _, connected in
+                if !connected {
+                    searchState.clearAndDismiss()
+                    isSearchFocused.wrappedValue = false
+                    onDisconnect()
+                }
+            }
+            .onChange(of: isSearchFocused.wrappedValue) { _, focused in
+                withAnimation(animation) {
+                    searchState.handleFocusChanged(focused)
+                }
+            }
+            .onChange(of: channelFilterText) { _, newValue in
+                withAnimation(animation) {
+                    searchState.handleQueryChanged(newValue)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mumboFocusSidebarSearch)) { _ in
+                guard isConnected else { return }
+                withAnimation(animation) {
+                    searchState.handleKeyboardFocusInvoke()
+                }
+                DispatchQueue.main.async {
+                    isSearchFocused.wrappedValue = true
+                }
+            }
+    }
+}
+
+private struct SidebarSearchCapsuleModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content
+                .glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            content
+                .background(Color.systemGray5, in: Capsule())
+        }
+        #else
+        content
+            .background(Color.systemGray5, in: Capsule())
+        #endif
+    }
+}
+
+/// Searchable hierarchical destination picker sheet for moving a participant to another channel.
+public struct MoveParticipantChannelPickerSheet: View {
+    public let participant: MumboParticipant
+    public let channels: [MumboChannel]
+    public let rootChannelID: String
+    public let canMoveToChannel: (MumboChannel) -> Bool
+    public let onSelectDestination: (MumboChannel) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query: String = ""
+
+    public init(
+        participant: MumboParticipant,
+        channels: [MumboChannel],
+        rootChannelID: String = "root",
+        canMoveToChannel: @escaping (MumboChannel) -> Bool,
+        onSelectDestination: @escaping (MumboChannel) -> Void
+    ) {
+        self.participant = participant
+        self.channels = channels
+        self.rootChannelID = rootChannelID
+        self.canMoveToChannel = canMoveToChannel
+        self.onSelectDestination = onSelectDestination
+    }
+
+    private var flattenedNodes: [(channel: MumboChannel, depth: Int)] {
+        let tree = MumboChannelNode.buildTree(from: channels)
+        var result: [(channel: MumboChannel, depth: Int)] = []
+        func walk(_ nodes: [MumboChannelNode], depth: Int) {
+            for node in nodes {
+                result.append((channel: node.channel, depth: depth))
+                walk(node.children, depth: depth + 1)
+            }
+        }
+        walk(tree, depth: 0)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return result }
+        return result.filter { $0.channel.name.localizedCaseInsensitiveContains(trimmed) }
+    }
+
+    public var body: some View {
+        NavigationStack {
+            List {
+                ForEach(flattenedNodes, id: \.channel.id) { entry in
+                    let channel = entry.channel
+                    let isCurrent = (channel.id == participant.channelID)
+                    let isAllowed = !isCurrent && canMoveToChannel(channel)
+                    Button {
+                        onSelectDestination(channel)
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Spacer()
+                                .frame(width: CGFloat(entry.depth) * 14)
+                            Image(systemName: "number")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(isCurrent ? .green : (isAllowed ? Color.accentColor : .secondary))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(channel.name)
+                                    .font(.body)
+                                    .foregroundStyle(isAllowed ? .primary : .secondary)
+                                if isCurrent {
+                                    Text("Current channel")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if channel.isPasswordProtected {
+                                Image(systemName: "lock.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                                    .accessibilityLabel("Password required")
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!isAllowed)
+                    .accessibilityLabel("Move \(participant.displayName) to \(channel.name)")
+                }
+            }
+            .searchable(text: $query, prompt: "Filter channels or users")
+            .navigationTitle("Move to Channel")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 320, minHeight: 380)
+        #endif
     }
 }
 

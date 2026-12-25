@@ -367,6 +367,7 @@ public extension Image {
 // MARK: - Circular User Avatar View
 
 public struct MumboAvatarView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let userID: String
     public let displayName: String
     public let size: CGFloat
@@ -375,6 +376,7 @@ public struct MumboAvatarView: View {
     public let sessionScopeGeneration: UInt64
     public let versionKey: String?
     public let isTalking: Bool
+    public let usesBarePlaceholder: Bool
     public let loadAvatar: ((String, String?) async throws -> Data?)?
 
     @State private var decodedImage: CGImage?
@@ -389,6 +391,7 @@ public struct MumboAvatarView: View {
         sessionScopeGeneration: UInt64 = 0,
         versionKey: String? = nil,
         isTalking: Bool = false,
+        usesBarePlaceholder: Bool = false,
         loadAvatar: ((String, String?) async throws -> Data?)? = nil
     ) {
         self.userID = userID
@@ -399,6 +402,7 @@ public struct MumboAvatarView: View {
         self.sessionScopeGeneration = sessionScopeGeneration
         self.versionKey = versionKey
         self.isTalking = isTalking
+        self.usesBarePlaceholder = usesBarePlaceholder
         self.loadAvatar = loadAvatar
     }
 
@@ -407,6 +411,45 @@ public struct MumboAvatarView: View {
     }
 
     public var body: some View {
+        Group {
+            if usesBarePlaceholder {
+                barePlaceholderBody
+            } else {
+                standardBody
+            }
+        }
+        .frame(width: size, height: size)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: isTalking)
+        .accessibilityLabel("\(displayName) avatar")
+        .task(id: taskKey) {
+            await fetchAndDecodeIfNeeded()
+        }
+    }
+
+    @ViewBuilder
+    private var barePlaceholderBody: some View {
+        if let decodedImage {
+            Image(cgImageDecorative: decodedImage)
+                .resizable()
+                .scaledToFill()
+                .frame(width: size, height: size)
+                .clipShape(Circle())
+                .overlay {
+                    if isTalking {
+                        Circle()
+                            .strokeBorder(Color.green, lineWidth: 1.75)
+                    }
+                }
+                .shadow(color: isTalking ? Color.green.opacity(0.68) : .clear, radius: isTalking ? 5 : 0)
+        } else {
+            Image(systemName: "person.fill")
+                .font(.system(size: max(10, size * 0.58), weight: .semibold))
+                .foregroundStyle(isTalking ? Color.green : .secondary)
+                .shadow(color: isTalking ? Color.green.opacity(0.72) : .clear, radius: isTalking ? 5 : 0)
+        }
+    }
+
+    private var standardBody: some View {
         ZStack {
             Circle()
                 .fill(isTalking ? Color.green.opacity(0.22) : Color.primary.opacity(0.08))
@@ -429,12 +472,7 @@ public struct MumboAvatarView: View {
                     lineWidth: isTalking ? 1.75 : 0.75
                 )
         }
-        .frame(width: size, height: size)
         .shadow(color: isTalking ? Color.green.opacity(0.65) : .clear, radius: isTalking ? 4 : 0)
-        .accessibilityLabel("\(displayName) avatar")
-        .task(id: taskKey) {
-            await fetchAndDecodeIfNeeded()
-        }
     }
 
     private func fetchAndDecodeIfNeeded() async {

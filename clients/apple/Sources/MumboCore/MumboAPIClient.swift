@@ -715,6 +715,38 @@ public struct MumboAPIClient: Sendable {
         return try decode(AdminModerationResponse.self, from: data)
     }
 
+    /// Moves a live participant between channels using the ACL-authorized endpoint
+    /// `POST /api/v1/channels/{id}/participants/{identity}/move`.
+    ///
+    /// Authenticates strictly via `Authorization: Bearer <active LiveKit join JWT>`.
+    /// Never sends caller identity via headers, query parameters, or request body.
+    public func moveChannelParticipant(
+        sourceChannelID: String,
+        identity: String,
+        targetChannelID: String,
+        reason: String? = nil,
+        password: String? = nil,
+        bearerToken: String
+    ) async throws -> AdminModerationResponse {
+        let encodedChannelID = Self.encodePathSegment(sourceChannelID)
+        let encodedIdentity = Self.encodePathSegment(identity)
+        let bodyData = try encoder.encode(
+            MoveChannelParticipantRequest(
+                targetChannelID: targetChannelID,
+                reason: reason,
+                password: password
+            )
+        )
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/channels/\(encodedChannelID)/participants/\(encodedIdentity)/move",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(AdminModerationResponse.self, from: data)
+    }
+
     public func adminResetUserBio(
         userID: String,
         reason: String? = nil,

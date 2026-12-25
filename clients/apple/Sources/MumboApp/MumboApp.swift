@@ -294,6 +294,13 @@ private struct MumboAppCommands: Commands {
             .keyboardShortcut("n", modifiers: .command)
             .disabled(!store.isConnectedToServer)
 
+            Button("Filter Channels…") {
+                appDelegate.reopenMainWindow()
+                NotificationCenter.default.post(name: .mumboFocusSidebarSearch, object: nil)
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .disabled(!store.isConnectedToServer)
+
             Button(store.showHiddenChannels ? "Hide Hidden Channels" : "Show Hidden Channels") {
                 store.toggleShowHiddenChannels()
             }

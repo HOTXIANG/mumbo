@@ -28,6 +28,8 @@ public enum MumboChatStyle {
     public static let bubbleVerticalPadding: CGFloat = 9
     public static let headerHorizontalPadding: CGFloat = 10
     public static let headerVerticalPadding: CGFloat = 4
+    public static let headerAvatarInset: CGFloat = MumboChatHeaderMetrics.defaultAvatarInset
+    public static let headerDefaultHeight: CGFloat = MumboChatHeaderMetrics.defaultCapsuleHeight
     public static let composerHorizontalPadding: CGFloat = 14
     public static let composerVerticalPadding: CGFloat = 10
     public static let bottomLockThreshold: CGFloat = 24.0
@@ -38,6 +40,45 @@ public enum MumboChatStyle {
     public static let oppositeBubbleMinSpacer: CGFloat = 48
     public static let composerPlusButtonSize: CGFloat = 34
     public static let composerEmbeddedSendButtonSize: CGFloat = 28
+}
+
+/// Pure geometry helper guaranteeing the circular sender avatar is strictly concentric
+/// with the outer `Capsule()` left semicircle at every Dynamic Type scale.
+public enum MumboChatHeaderMetrics {
+    public struct Metrics: Equatable, Sendable {
+        public let capsuleHeight: CGFloat
+        public let capsuleRadius: CGFloat
+        public let avatarDiameter: CGFloat
+        public let avatarRadius: CGFloat
+        public let avatarInset: CGFloat
+        public let avatarCenter: CGPoint
+    }
+
+    public static let defaultAvatarInset: CGFloat = 3.0
+    public static let defaultCapsuleHeight: CGFloat = 24.0
+    public static let defaultTrailingPadding: CGFloat = 10.0
+
+    /// Computes exact concentric pill geometry:
+    /// - Outer capsule height `H = max(contentHeight, 2 * p + 12)`
+    /// - Outer capsule corner radius `R = H / 2`
+    /// - Inner avatar diameter `D = H - 2 * p`
+    /// - Inner avatar radius `r = R - p`
+    /// - Inner avatar center `(R, R)` (exact center of outer capsule's left semicircle)
+    public static func resolve(contentHeight: CGFloat, padding: CGFloat) -> Metrics {
+        let p = max(0, padding)
+        let h = max(contentHeight, (p * 2) + 12)
+        let rOuter = h / 2
+        let d = h - (2 * p)
+        let rInner = rOuter - p
+        return Metrics(
+            capsuleHeight: h,
+            capsuleRadius: rOuter,
+            avatarDiameter: d,
+            avatarRadius: rInner,
+            avatarInset: p,
+            avatarCenter: CGPoint(x: rOuter, y: rOuter)
+        )
+    }
 }
 
 /// Pure, offline-testable layout policy for the Apple-First v2 iMessage composer.
@@ -198,6 +239,8 @@ public struct MessagesView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.scenePhase) private var scenePhase
+    @ScaledMetric(relativeTo: .caption) private var scaledHeaderAvatarInset: CGFloat = MumboChatHeaderMetrics.defaultAvatarInset
+    @ScaledMetric(relativeTo: .caption) private var scaledHeaderCapsuleHeight: CGFloat = MumboChatHeaderMetrics.defaultCapsuleHeight
 
     private static let bottomAnchorID = "mumbo-chat-bottom-anchor"
 
@@ -802,6 +845,10 @@ public struct MessagesView: View {
         let social = isMine ? nil : socialPreferences[group.senderID]
         let isFriend = social?.isFriend ?? false
         let customNote = social?.note
+        let headerMetrics = MumboChatHeaderMetrics.resolve(
+            contentHeight: scaledHeaderCapsuleHeight,
+            padding: scaledHeaderAvatarInset
+        )
         return HStack(spacing: 8) {
             if isMine && !isPM {
                 Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
@@ -817,8 +864,13 @@ public struct MessagesView: View {
                     Text(isMine ? "PM to \(group.recipientName ?? group.recipientID ?? "user")" : "PM from \(group.senderName)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.purple)
+                        .lineLimit(1)
                 } else {
-                    avatarInitial(name: group.senderName, isMine: isMine)
+                    avatarInitial(
+                        name: group.senderName,
+                        isMine: isMine,
+                        diameter: headerMetrics.avatarDiameter
+                    )
                     if isFriend {
                         Image(systemName: "heart.fill")
                             .font(.system(size: 9))
@@ -828,6 +880,7 @@ public struct MessagesView: View {
                     Text(group.senderName)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(isMine ? Color.accentColor : (isFriend ? Color.pink : .primary))
+                        .lineLimit(1)
                 }
                 if let customNote {
                     HStack(spacing: 3) {
@@ -846,9 +899,12 @@ public struct MessagesView: View {
                 Text(group.startedAt, style: .time)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
+                    .lineLimit(1)
             }
-            .padding(.horizontal, MumboChatStyle.headerHorizontalPadding)
-            .padding(.vertical, MumboChatStyle.headerVerticalPadding)
+            .padding(.leading, isPM ? MumboChatStyle.headerHorizontalPadding : headerMetrics.avatarInset)
+            .padding(.trailing, MumboChatStyle.headerHorizontalPadding)
+            .padding(.vertical, isPM ? MumboChatStyle.headerVerticalPadding : headerMetrics.avatarInset)
+            .frame(height: isPM ? nil : headerMetrics.capsuleHeight)
             .modifier(ChatGlassCapsuleModifier(isElevated: false))
 
             if !isMine || isPM {
@@ -865,12 +921,12 @@ public struct MessagesView: View {
         }
     }
 
-    private func avatarInitial(name: String, isMine: Bool) -> some View {
+    private func avatarInitial(name: String, isMine: Bool, diameter: CGFloat) -> some View {
         let initial = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased()
         return Text(initial.isEmpty ? "?" : initial)
-            .font(.system(size: 9, weight: .bold))
+            .font(.system(size: max(8, (diameter * 0.50).rounded()), weight: .bold))
             .foregroundStyle(.white)
-            .frame(width: 18, height: 18)
+            .frame(width: diameter, height: diameter)
             .background(isMine ? Color.accentColor : Color.secondary, in: Circle())
     }
 
