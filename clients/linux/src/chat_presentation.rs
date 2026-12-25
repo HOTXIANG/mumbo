@@ -75,6 +75,72 @@ pub const SINGLE_IMAGE_CORNER_RADIUS: i32 = 16;
 pub const PHOTO_STACK_CORNER_RADIUS: i32 = 18;
 pub const PHOTO_STACK_GRID_CORNER_RADIUS: i32 = 12;
 
+/// Default outer capsule height (px) for chat sender header pills (`docs/ui-reference/neomumble-chrome-v3/README.md`).
+pub const SENDER_PILL_DEFAULT_HEIGHT: f64 = 24.0;
+/// Equal leading, top, and bottom inset (px) keeping the circular avatar concentric with the capsule.
+pub const SENDER_PILL_PADDING: f64 = 3.0;
+/// Trailing horizontal padding (px) beside the sender label and timestamp.
+pub const SENDER_PILL_TRAILING_PADDING: f64 = 10.0;
+/// Minimum circular avatar diameter (px) enforced inside sender pills.
+pub const SENDER_PILL_MIN_AVATAR_DIAMETER: f64 = 12.0;
+
+/// Exact concentric circle-in-capsule metrics for chat sender header pills.
+///
+/// Guarantees `D = H - 2 * p`, `R = H / 2`, `r = R - p`, and avatar center
+/// `(R, R)` matching the outer capsule's leading semicircle center (or
+/// `(total_width - R, R)` when mirrored for outgoing/local messages).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SenderPillMetrics {
+    pub height: f64,
+    pub outer_radius: f64,
+    pub padding: f64,
+    pub trailing_padding: f64,
+    pub avatar_diameter: f64,
+    pub avatar_radius: f64,
+    pub avatar_center_x: f64,
+    pub avatar_center_y: f64,
+}
+
+impl SenderPillMetrics {
+    /// Returns the horizontal center of the circular avatar badge when mirrored
+    /// to the trailing edge of a pill with width `total_width`.
+    pub fn avatar_center_mirrored_x(&self, total_width: f64) -> f64 {
+        total_width - self.outer_radius
+    }
+}
+
+/// Computes concentric sender-pill metrics for a given `content_height` and equal inset `padding`.
+pub fn sender_pill_metrics(content_height: f64, padding: f64) -> SenderPillMetrics {
+    let p = if padding.is_finite() {
+        padding.max(0.0)
+    } else {
+        SENDER_PILL_PADDING
+    };
+    let min_height = 2.0 * p + SENDER_PILL_MIN_AVATAR_DIAMETER;
+    let h = if content_height.is_finite() {
+        content_height.max(min_height)
+    } else {
+        SENDER_PILL_DEFAULT_HEIGHT.max(min_height)
+    };
+    let r = h * 0.5;
+    let d = h - 2.0 * p;
+    SenderPillMetrics {
+        height: h,
+        outer_radius: r,
+        padding: p,
+        trailing_padding: SENDER_PILL_TRAILING_PADDING,
+        avatar_diameter: d,
+        avatar_radius: d * 0.5,
+        avatar_center_x: r,
+        avatar_center_y: r,
+    }
+}
+
+/// Returns the default `24px` concentric sender-pill metrics (`p = 3px`, `D = 18px`, `R = 12px`).
+pub fn default_sender_pill_metrics() -> SenderPillMetrics {
+    sender_pill_metrics(SENDER_PILL_DEFAULT_HEIGHT, SENDER_PILL_PADDING)
+}
+
 /// Position of a chat bubble within a consecutive same-sender message run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BubblePosition {
@@ -1120,5 +1186,34 @@ mod tests {
         assert!((end.scale_x - 1.0).abs() < 1e-9);
         assert!((end.offset_x - 0.0).abs() < 1e-9);
         assert!((end.opacity - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sender_pill_concentric_metrics_match_v3_spec() {
+        for height in [20.0, 24.0, 32.0, 40.0] {
+            let m = sender_pill_metrics(height, SENDER_PILL_PADDING);
+            assert!((m.height - height).abs() < 1e-9);
+            assert!((m.outer_radius - height * 0.5).abs() < 1e-9);
+            assert!((m.avatar_diameter - (height - 2.0 * SENDER_PILL_PADDING)).abs() < 1e-9);
+            assert!((m.avatar_radius - (m.outer_radius - m.padding)).abs() < 1e-9);
+            assert!((m.avatar_center_x - m.outer_radius).abs() < 1e-9);
+            assert!((m.avatar_center_y - m.outer_radius).abs() < 1e-9);
+            assert!((m.avatar_center_mirrored_x(140.0) - (140.0 - m.outer_radius)).abs() < 1e-9);
+            assert!((m.trailing_padding - SENDER_PILL_TRAILING_PADDING).abs() < 1e-9);
+        }
+
+        let default = default_sender_pill_metrics();
+        assert_eq!(default.height, 24.0);
+        assert_eq!(default.avatar_diameter, 18.0);
+        assert_eq!(default.avatar_center_x, 12.0);
+        assert_eq!(default.avatar_center_y, 12.0);
+
+        // Tiny / non-finite heights clamp safely to minimum concentric diameter.
+        let clamped = sender_pill_metrics(6.0, 3.0);
+        assert_eq!(clamped.height, 18.0);
+        assert_eq!(clamped.avatar_diameter, 12.0);
+        let nan_safe = sender_pill_metrics(f64::NAN, f64::INFINITY);
+        assert_eq!(nan_safe.height, 24.0);
+        assert_eq!(nan_safe.avatar_diameter, 18.0);
     }
 }
