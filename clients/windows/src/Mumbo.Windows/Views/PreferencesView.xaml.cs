@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
+using Mumbo.Core.Services;
 
 namespace Mumbo.Windows.Views;
 

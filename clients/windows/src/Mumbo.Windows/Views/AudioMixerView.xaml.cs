@@ -317,17 +317,17 @@ public sealed partial class AudioMixerView : UserControl
     {
         if (isInVoiceCall)
         {
-            LocalMonitorStatusDot.Fill = BrushAppleGreen;
+            LocalMonitorStatusDot.Fill = CreateBrush(ColorAppleGreen);
             LocalMonitorStatusText.Text = "Active Voice Call";
         }
         else if (isLocalPreviewActive)
         {
-            LocalMonitorStatusDot.Fill = BrushAppleGreen;
+            LocalMonitorStatusDot.Fill = CreateBrush(ColorAppleGreen);
             LocalMonitorStatusText.Text = "Local Monitor · Zero network uplink";
         }
         else
         {
-            LocalMonitorStatusDot.Fill = BrushMutedGray;
+            LocalMonitorStatusDot.Fill = CreateBrush(ColorMutedGray);
             LocalMonitorStatusText.Text = "Idle";
         }
     }
