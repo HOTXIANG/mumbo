@@ -308,6 +308,12 @@ public protocol VoiceTransport: AnyObject {
     var chatTransportMode: MumboChatTransportMode { get set }
 
     func connect(using joinToken: JoinTokenResponse) async throws
+    func switchChannel(
+        using joinToken: JoinTokenResponse,
+        preserveAudioSession: Bool,
+        preserveParticipantAudioSettings: Bool
+    ) async throws
+    func prepareAudioIntent(muted: Bool, deafened: Bool)
     func disconnect() async
     func configureE2EE(_ configuration: MumboE2EEConfiguration, initialKey: MumboE2EEKeyMaterial?) async throws
     func rotateE2EEKey(keyData: Data, keyIndex: Int32?) async throws -> MumboE2EEKeyRotationEvent
@@ -474,6 +480,16 @@ public extension VoiceTransport {
         try await connect(using: joinToken)
         setChannelMediaACL(mediaACL)
     }
+
+    func switchChannel(
+        using joinToken: JoinTokenResponse,
+        preserveAudioSession: Bool,
+        preserveParticipantAudioSettings: Bool
+    ) async throws {
+        try await connect(using: joinToken)
+    }
+
+    func prepareAudioIntent(muted: Bool, deafened: Bool) {}
 }
 
 /// In-memory `VoiceTransport` implementation for offline tests and previews.
@@ -638,8 +654,18 @@ public final class MockVoiceTransport: VoiceTransport {
 
     public private(set) var lastJoinToken: JoinTokenResponse?
     public private(set) var connectCallCount: Int = 0
+    public private(set) var switchChannelCallCount: Int = 0
     public private(set) var disconnectCallCount: Int = 0
+    public private(set) var setMutedCallCount: Int = 0
+    public private(set) var setDeafenedCallCount: Int = 0
+    public private(set) var lastPreserveAudioSession: Bool?
+    public private(set) var lastPreserveParticipantAudioSettings: Bool?
+    public private(set) var switchChannelHistory: [(roomName: String, preserveAudioSession: Bool, preserveParticipantAudioSettings: Bool)] = []
     public private(set) var connectionGeneration: UInt64 = 0
+    public var simulatedConnectDelayNs: UInt64 = 0
+    public var perRoomConnectDelayNs: [String: UInt64] = [:]
+    public var nextSwitchError: Error?
+    public var onConnectStarted: ((String) -> Void)?
     public private(set) var lastSwitchAck: ChannelSwitchAck?
     public private(set) var switchValidator = ChannelSwitchValidator()
     public private(set) var participantVolumes: [String: Double] = [:]
@@ -673,13 +699,58 @@ public final class MockVoiceTransport: VoiceTransport {
         self.participants = participants
     }
 
+    public func prepareAudioIntent(muted: Bool, deafened: Bool) {
+        let effectiveDeafened = isServerDeafened ? true : deafened
+        let effectiveMuted = (effectiveDeafened || isServerMuted) ? true : muted
+        isDeafened = effectiveDeafened
+        isMuted = effectiveMuted
+        if effectiveMuted || effectiveDeafened {
+            localAudioLevel = 0.0
+        }
+        setLoopbackOutputMuted(effectiveDeafened)
+    }
+
+    public func switchChannel(
+        using joinToken: JoinTokenResponse,
+        preserveAudioSession: Bool,
+        preserveParticipantAudioSettings: Bool
+    ) async throws {
+        switchChannelCallCount += 1
+        lastPreserveAudioSession = preserveAudioSession
+        lastPreserveParticipantAudioSettings = preserveParticipantAudioSettings
+        switchChannelHistory.append((
+            roomName: joinToken.roomName,
+            preserveAudioSession: preserveAudioSession,
+            preserveParticipantAudioSettings: preserveParticipantAudioSettings
+        ))
+        if let error = nextSwitchError {
+            nextSwitchError = nil
+            throw error
+        }
+        if !preserveParticipantAudioSettings {
+            participantVolumes.removeAll()
+            locallyMutedParticipantIDs.removeAll()
+        }
+        try await connect(using: joinToken)
+    }
+
     public func connect(using joinToken: JoinTokenResponse) async throws {
         if let error = nextConnectError {
             nextConnectError = nil
             throw error
         }
         connectionGeneration &+= 1
+        let expectedGeneration = connectionGeneration
         connectCallCount += 1
+        onConnectStarted?(joinToken.roomName)
+        let delayNs = perRoomConnectDelayNs[joinToken.roomName] ?? simulatedConnectDelayNs
+        if delayNs > 0 {
+            try await Task.sleep(nanoseconds: delayNs)
+            try Task.checkCancellation()
+            guard expectedGeneration == connectionGeneration else {
+                return
+            }
+        }
         microphoneCaptureActivatedCount += 1
         configuredChannelMediaACL = .audioOnly
         simulatedSFUMediaACL = nil
@@ -1225,6 +1296,7 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func setMuted(_ muted: Bool) async throws {
+        setMutedCallCount += 1
         if let mockSetMutedError {
             throw mockSetMutedError
         }
@@ -1236,6 +1308,7 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func setDeafened(_ deafened: Bool) async throws {
+        setDeafenedCallCount += 1
         if let mockSetDeafenedError {
             throw mockSetDeafenedError
         }

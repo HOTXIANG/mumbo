@@ -534,6 +534,7 @@ public struct MumboWorkspaceView: View {
                     hiddenChannelIDs: store.hiddenChannelIDs,
                     activeChannelID: store.activeChannelID,
                     selectedChannelID: selectedChannelID,
+                    switchTransition: store.channelSwitchTransition,
                     rootChannelID: rootChannelID,
                     participantsByChannel: store.participantsByChannel,
                     onSelectChannel: { channel in
@@ -1222,7 +1223,25 @@ public struct MumboWorkspaceView: View {
                 Text(channel.name)
                     .font(.headline)
                 HStack(spacing: 8) {
-                    MumboConnectionBadge(connectionState: isJoined ? store.connectionState : .disconnected)
+                    if !store.channelSwitchTransition.isIdle {
+                        ChannelSwitchStatusCapsule(
+                            transition: store.channelSwitchTransition,
+                            onRetry: {
+                                if let targetID = store.channelSwitchTransition.targetChannelID,
+                                   let target = store.channels.first(where: { $0.id == targetID }) {
+                                    Task { await store.joinChannel(target, isUserInitiated: true) }
+                                }
+                            },
+                            onDismiss: {
+                                store.dismissChannelSwitchFailure()
+                            }
+                        )
+                    } else {
+                        MumboConnectionBadge(
+                            connectionState: isJoined ? store.connectionState : .disconnected,
+                            channelDisplayName: isJoined ? channel.name : nil
+                        )
+                    }
                     if !channel.description.isEmpty {
                         Text("· \(channel.description)")
                             .font(.caption)
@@ -1321,12 +1340,24 @@ public struct MumboWorkspaceView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(store.isLoading)
+                .disabled(
+                    ChannelSwitchPresentation.isJoinButtonDisabled(
+                        channelID: channel.id,
+                        transition: store.channelSwitchTransition,
+                        isLoading: store.isLoading
+                    )
+                )
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(.regularMaterial)
+        .overlay(alignment: .bottom) {
+            if !store.channelSwitchTransition.isIdle {
+                ChannelSwitchProgressBar(transition: store.channelSwitchTransition)
+                    .padding(.horizontal, 0)
+            }
+        }
     }
 
     private func copyChannelLink(for channel: MumboChannel) {
@@ -1383,23 +1414,32 @@ public struct MumboRecordingBannerView: View {
 
 public struct MumboConnectionBadge: View {
     public let connectionState: VoiceConnectionState
+    public let channelDisplayName: String?
 
-    public init(connectionState: VoiceConnectionState) {
+    public init(connectionState: VoiceConnectionState, channelDisplayName: String? = nil) {
         self.connectionState = connectionState
+        self.channelDisplayName = channelDisplayName
     }
 
     public var body: some View {
+        let displayTarget: String? = {
+            guard let name = channelDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else {
+                return nil
+            }
+            return name
+        }()
         switch connectionState {
         case .disconnected:
             Label("Not in voice", systemImage: "bolt.slash")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         case let .connecting(roomName):
-            Label("Connecting to \(roomName)…", systemImage: "antenna.radiowaves.left.and.right")
+            Label("Connecting to \(displayTarget ?? roomName)…", systemImage: "antenna.radiowaves.left.and.right")
                 .font(.caption)
                 .foregroundStyle(.orange)
         case let .connected(roomName):
-            Label("Connected: \(roomName)", systemImage: "checkmark.circle.fill")
+            Label("Connected: \(displayTarget ?? roomName)", systemImage: "checkmark.circle.fill")
                 .font(.caption)
                 .foregroundStyle(.green)
         case let .failed(message):

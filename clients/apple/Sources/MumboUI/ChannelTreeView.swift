@@ -9,6 +9,7 @@ public struct ChannelTreeView: View {
     public let hiddenChannelIDs: Set<String>
     public let activeChannelID: String?
     public let selectedChannelID: String?
+    public let switchTransition: ChannelSwitchTransition
     public let rootChannelID: String
     public let participantsByChannel: [String: [MumboParticipant]]
     public let onSelectChannel: (MumboChannel) -> Void
@@ -66,6 +67,7 @@ public struct ChannelTreeView: View {
         hiddenChannelIDs: Set<String> = [],
         activeChannelID: String? = nil,
         selectedChannelID: String? = nil,
+        switchTransition: ChannelSwitchTransition = .idle,
         rootChannelID: String = "root",
         participantsByChannel: [String: [MumboParticipant]] = [:],
         onSelectChannel: @escaping (MumboChannel) -> Void,
@@ -119,6 +121,7 @@ public struct ChannelTreeView: View {
         self.hiddenChannelIDs = hiddenChannelIDs
         self.activeChannelID = activeChannelID
         self.selectedChannelID = selectedChannelID
+        self.switchTransition = switchTransition
         self.rootChannelID = rootChannelID
         self.participantsByChannel = participantsByChannel
         self.onSelectChannel = onSelectChannel
@@ -211,6 +214,8 @@ public struct ChannelTreeView: View {
                                 isActive: channel.id == activeChannelID,
                                 isSelected: channel.id == selectedChannelID,
                                 isMoveTarget: isMoveTarget,
+                                isSwitchingTarget: switchTransition.isTargeting(channelID: channel.id),
+                                switchProgress: switchTransition.isTargeting(channelID: channel.id) ? switchTransition.progress : 0.0,
                                 isCollapsed: false,
                                 isPinned: true,
                                 isHidden: hiddenChannelIDs.contains(channel.id),
@@ -288,6 +293,8 @@ public struct ChannelTreeView: View {
                             isActive: entry.node.id == activeChannelID,
                             isSelected: entry.node.id == selectedChannelID,
                             isMoveTarget: isMoveTarget,
+                            isSwitchingTarget: switchTransition.isTargeting(channelID: entry.node.id),
+                            switchProgress: switchTransition.isTargeting(channelID: entry.node.id) ? switchTransition.progress : 0.0,
                             isCollapsed: collapsedChannelIDs.contains(entry.node.id),
                             isPinned: pinnedChannelIDs.contains(entry.node.id),
                             isHidden: hiddenChannelIDs.contains(entry.node.id),
@@ -468,11 +475,14 @@ private struct UserPopoverTarget: Identifiable, Equatable {
 }
 
 private struct ChannelRowView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let node: MumboChannelNode
     let depth: Int
     let isActive: Bool
     let isSelected: Bool
     let isMoveTarget: Bool
+    let isSwitchingTarget: Bool
+    let switchProgress: Double
     let isCollapsed: Bool
     let isPinned: Bool
     let isHidden: Bool
@@ -541,12 +551,12 @@ private struct ChannelRowView: View {
 
                 Image(systemName: "number")
                     .font(.system(size: MumboChannelMetrics.channelIconSize, weight: .semibold))
-                    .foregroundStyle(isActive ? .green : .secondary)
+                    .foregroundStyle(isActive ? .green : (isSwitchingTarget ? Color.accentColor : .secondary))
                     .frame(width: MumboChannelMetrics.channelIconWidth, height: MumboChannelMetrics.contentHeight)
 
                 Text(node.channel.name)
                     .font(.system(size: MumboChannelMetrics.fontSize, weight: .medium))
-                    .foregroundStyle(isActive ? .green : .primary)
+                    .foregroundStyle(isActive ? .green : (isSwitchingTarget ? Color.accentColor : .primary))
                     .shadow(
                         color: isActive ? .green.opacity(0.35) : .clear,
                         radius: isActive ? 1.2 : 0,
@@ -556,6 +566,10 @@ private struct ChannelRowView: View {
                     .lineLimit(1)
 
                 Spacer()
+
+                if isSwitchingTarget {
+                    ChannelRowSwitchingIndicator(progress: switchProgress)
+                }
 
                 if isPinned {
                     Image(systemName: "pin.fill")
@@ -647,9 +661,13 @@ private struct ChannelRowView: View {
             .frame(minHeight: MumboChannelMetrics.contentHeight)
             .modifier(
                 TintedGlassRowModifier(
-                    isHighlighted: isActive || isSelected || isMoveTarget,
-                    highlightColor: isMoveTarget ? .accentColor : (isActive ? .blue : .gray)
+                    isHighlighted: isActive || isSelected || isMoveTarget || isSwitchingTarget,
+                    highlightColor: (isMoveTarget || isSwitchingTarget) ? .accentColor : (isActive ? .blue : .gray)
                 )
+            )
+            .animation(
+                reduceMotion ? nil : .easeInOut(duration: ChannelSwitchVisualTokens.transitionFadeDuration),
+                value: isSwitchingTarget
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)

@@ -317,7 +317,11 @@ public final class MumboSessionStore: ObservableObject {
     @Published public var channelFilterText: String = ""
     @Published public var toast: MumboToast?
     @Published public private(set) var isLoading: Bool = false
+    @Published public private(set) var channelSwitchTransition: ChannelSwitchTransition = .idle
     @Published public private(set) var serverLatencyMs: Int?
+    private var channelSwitchGeneration: UInt64 = 0
+    private var activeSwitchTask: Task<Bool, Never>?
+    private var activeBackgroundRefreshTask: Task<Void, Never>?
     @Published public private(set) var resolvedIdentity: MumboResolvedIdentitySummary?
     @Published public private(set) var isCredentialStoreLocked: Bool = false
     @Published public private(set) var isNetworkAvailable: Bool = true
@@ -1654,9 +1658,11 @@ public final class MumboSessionStore: ObservableObject {
             }()
 
             if isSwitchingServerOrIdentity {
+                cancelActiveChannelSwitch()
                 await stopLoopback(silent: true)
             }
             if activeChannelID != nil || connectionState != .disconnected || isSwitchingServerOrIdentity {
+                cancelActiveChannelSwitch()
                 await voiceTransport.disconnect()
                 activeChannelID = nil
             }
@@ -1704,22 +1710,29 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func refreshChannelsAndPresence() async {
-        await refreshChannelsAndPresence(silent: false)
+        await refreshChannelsAndPresence(silent: false, expectedSwitchGeneration: nil)
     }
 
-    private func refreshChannelsAndPresence(silent: Bool) async {
+    private func refreshChannelsAndPresence(
+        silent: Bool,
+        expectedSwitchGeneration: UInt64? = nil
+    ) async {
         guard let apiClient else { return }
         do {
             async let channelsTask = apiClient.listChannels()
             async let presenceTask = apiClient.fetchPresence()
             let (fetchedChannels, fetchedPresence) = try await (channelsTask, presenceTask)
             guard self.apiClient?.baseURL == apiClient.baseURL else { return }
+            if let expectedSwitchGeneration, expectedSwitchGeneration != channelSwitchGeneration {
+                return
+            }
+            guard !Task.isCancelled else { return }
             channels = fetchedChannels
             updateServerParticipants(fetchedPresence)
             syncServerModerationFromPresence()
             syncPrioritySpeakerOverridesToTransport()
         } catch {
-            if !silent {
+            if !silent, !Task.isCancelled {
                 showToast("Refresh failed: \(error.localizedDescription)", type: .error)
             }
         }
@@ -1747,6 +1760,7 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func disconnectFromServer() async {
+        cancelActiveChannelSwitch()
         stopEventStream()
         stopPresencePolling()
         await stopLoopback(silent: true)
@@ -1914,6 +1928,25 @@ public final class MumboSessionStore: ObservableObject {
         pendingPasswordPrompt = nil
     }
 
+    public func dismissChannelSwitchFailure() {
+        if channelSwitchTransition.isFailed {
+            channelSwitchTransition = channelSwitchTransition.reset(keepingGeneration: true)
+        }
+    }
+
+    private func cancelActiveChannelSwitch() {
+        activeSwitchTask?.cancel()
+        activeSwitchTask = nil
+        activeBackgroundRefreshTask?.cancel()
+        activeBackgroundRefreshTask = nil
+        channelSwitchGeneration &+= 1
+        channelSwitchTransition = ChannelSwitchTransition(
+            status: .idle,
+            generation: channelSwitchGeneration,
+            progress: 0.0
+        )
+    }
+
     @discardableResult
     private func performJoinChannel(
         _ channel: MumboChannel,
@@ -1934,9 +1967,23 @@ public final class MumboSessionStore: ObservableObject {
             return false
         }
 
-        let previousLoading = isLoading
-        isLoading = true
-        defer { isLoading = previousLoading }
+        // Cancel any superseded switch immediately (latest-wins monotonic generation).
+        activeSwitchTask?.cancel()
+        activeBackgroundRefreshTask?.cancel()
+        activeBackgroundRefreshTask = nil
+        channelSwitchGeneration &+= 1
+        let generation = channelSwitchGeneration
+        let sourceChannelID = activeChannelID
+
+        // Emit 0ms optimistic transition state before the first async suspension point.
+        // Do not flip coarse `isLoading = true` so subsequent channel clicks can supersede this switch.
+        channelSwitchTransition = ChannelSwitchTransition.begin(
+            generation: generation,
+            sourceChannelID: sourceChannelID,
+            targetChannelID: channel.id,
+            targetChannelName: channel.name,
+            nowUptimeNs: mumboMonotonicNowNs()
+        )
 
         let trimmedPassword: String? = (password?.isEmpty == false) ? password : nil
         let activeBearer: String? = {
@@ -1949,118 +1996,216 @@ public final class MumboSessionStore: ObservableObject {
             }
             return token
         }()
-        do {
-            let tokenResponse = try await apiClient.requestJoinToken(
-                channelID: channel.id,
-                request: JoinTokenRequest(
-                    identity: activeBookmark.identity,
-                    displayName: activeBookmark.displayName,
-                    password: trimmedPassword
-                ),
-                bearerToken: activeBearer
-            )
 
-            let targetDeafened = isDeafened
-            let targetMuted = transmitMode == .ptt ? true : (targetDeafened ? true : isMuted)
-
-            // Always tear down active or in-flight loopback BEFORE joining a voice channel
-            // to prevent dual-producer SPSC ring-buffer races (offline local tap + LiveKit tap)
-            // or concurrent public-channel + server-loopback Rooms.
-            if loopbackMode.isActive || isLoopbackStarting || activeLoopbackSessionID != nil {
-                await stopLoopback(silent: true)
+        let switchTask = Task { @MainActor [weak self] () -> Bool in
+            guard let self else { return false }
+            defer {
+                if self.channelSwitchGeneration == generation {
+                    self.activeSwitchTask = nil
+                }
             }
-
-            if activeChannelID != nil || connectionState != .disconnected {
-                await voiceTransport.disconnect()
-            }
-
-            // Replay server-scoped per-user volume/mute before connect() so
-            // LiveKitVoiceTransport applies them immediately upon room join
-            // and never drops them if post-connect audio toggles throw.
-            // Assign activeChannelID after replay so syncFromTransport()
-            // running while still .disconnected does not clear it.
-            await replayParticipantAudioToTransport()
-            voiceTransport.setAudioQualityPreferences(preferences.audioQualityPreferences)
-
-            activeChannelID = channel.id
-            voiceTransport.setTransmitMode(transmitMode)
-            voiceTransport.setVADConfiguration(preferences.vadConfiguration)
-            voiceTransport.setInputMicGain(preferences.inputMicGain)
-            voiceTransport.setPostVADAGCEnabled(preferences.autoGainControlEnabled)
-            if transmitMode == .ptt {
-                isMuted = true
-            }
-
-            try await voiceTransport.connect(using: tokenResponse)
-            activeJoinToken = tokenResponse.token
-            voiceTransport.setChannelMediaACL(channel.mediaACL)
-            syncPrioritySpeakerOverridesToTransport()
-            try await voiceTransport.setDeafened(targetDeafened)
-            if !targetDeafened {
-                try await voiceTransport.setMuted(targetMuted)
-            }
-            savedIntentDeafened = targetDeafened
-            savedIntentMuted = targetMuted || targetDeafened
-            persistRestoreTarget(channelID: channel.id)
-            lastClientError = nil
-            mediaError = nil
-            pendingPasswordPrompt = nil
-            if !tokenResponse.isE2EEEnabled && !voiceTransport.e2eeConfiguration.enabled {
-                e2eeStatus = .disabled
-            }
-            syncFromTransport()
-            await refreshChannelsAndPresence()
-            ttsAnnouncer.announce(.channelJoined, text: "Joined \(channel.name)")
-            showToast("Joined \(channel.name)", type: .success)
-            return true
-        } catch let MumboAPIError.httpError(statusCode, code, message) where statusCode == 409 && MumboE2EEPolicyError.allConflictCodes.contains(code) {
-            pendingPasswordPrompt = nil
-            let formatted = recordE2EEPolicyConflict(code: code, message: message)
-            if case .connected = voiceTransport.connectionState {
-                // Keep current room state if voice transport stayed connected.
-            } else {
-                activeChannelID = nil
-            }
-            syncFromTransport()
-            showToast(formatted, type: .error)
-            return false
-        } catch let MumboAPIError.httpError(statusCode, code, _) where Self.isPasswordChallengeError(statusCode: statusCode, code: code, channel: channel) {
-            if case .connected = voiceTransport.connectionState {
-                // Keep current room state if voice transport stayed connected.
-            } else {
-                activeChannelID = nil
-            }
-            syncFromTransport()
-            if isUserInitiated {
-                let isRetry = (password != nil) || (code == "invalid_channel_password")
-                let errorMessage: String? = isRetry
-                    ? "Incorrect channel password. Please try again."
-                    : nil
-                pendingPasswordPrompt = PendingChannelPasswordPrompt(
-                    channel: channel,
-                    errorMessage: errorMessage,
-                    isRetry: isRetry
+            do {
+                let tokenResponse = try await apiClient.requestJoinToken(
+                    channelID: channel.id,
+                    request: JoinTokenRequest(
+                        identity: activeBookmark.identity,
+                        displayName: activeBookmark.displayName,
+                        password: trimmedPassword
+                    ),
+                    bearerToken: activeBearer
                 )
-            } else {
-                showToast("Password required to join \(channel.name).", type: .info)
+
+                guard !Task.isCancelled, self.channelSwitchGeneration == generation else {
+                    return false
+                }
+
+                let targetDeafened = self.isDeafened
+                let targetMuted = self.transmitMode == .ptt ? true : (targetDeafened ? true : self.isMuted)
+
+                // Always tear down active or in-flight loopback BEFORE joining a voice channel
+                // to prevent dual-producer SPSC ring-buffer races (offline local tap + LiveKit tap)
+                // or concurrent public-channel + server-loopback Rooms.
+                let hadLoopback = self.loopbackMode.isActive || self.isLoopbackStarting || self.activeLoopbackSessionID != nil
+                if hadLoopback {
+                    await self.stopLoopback(silent: true)
+                    guard !Task.isCancelled, self.channelSwitchGeneration == generation else {
+                        return false
+                    }
+                }
+
+                let canUseWarmSwitch: Bool = {
+                    guard !hadLoopback else { return false }
+                    switch self.voiceTransport.connectionState {
+                    case .connected, .connecting:
+                        return true
+                    case .disconnected, .failed:
+                        return false
+                    }
+                }()
+
+                if !canUseWarmSwitch, self.voiceTransport.connectionState != .disconnected {
+                    await self.voiceTransport.disconnect()
+                    guard !Task.isCancelled, self.channelSwitchGeneration == generation else {
+                        return false
+                    }
+                }
+
+                // Advance UI phase before initiating media transport handoff.
+                self.channelSwitchTransition = self.channelSwitchTransition.advance(
+                    to: .connectingMedia,
+                    generation: generation
+                )
+
+                // Replay server-scoped per-user volume/mute before switching so
+                // LiveKitVoiceTransport applies them immediately upon room join.
+                await self.replayParticipantAudioToTransport()
+                guard !Task.isCancelled, self.channelSwitchGeneration == generation else {
+                    return false
+                }
+                self.voiceTransport.setAudioQualityPreferences(self.preferences.audioQualityPreferences)
+                self.voiceTransport.setTransmitMode(self.transmitMode)
+                self.voiceTransport.setVADConfiguration(self.preferences.vadConfiguration)
+                self.voiceTransport.setInputMicGain(self.preferences.inputMicGain)
+                self.voiceTransport.setPostVADAGCEnabled(self.preferences.autoGainControlEnabled)
+                if self.transmitMode == .ptt {
+                    self.isMuted = true
+                }
+                // Pre-apply target audio intent before connect so redundant post-connect RPCs are skipped.
+                self.voiceTransport.prepareAudioIntent(muted: targetMuted, deafened: targetDeafened)
+
+                // Preserve activeChannelID continuity during warm same-server switches;
+                // only clear/assign after connect succeeds (or on rollback if disconnected).
+                try await self.voiceTransport.switchChannel(
+                    using: tokenResponse,
+                    preserveAudioSession: canUseWarmSwitch,
+                    preserveParticipantAudioSettings: true
+                )
+
+                guard !Task.isCancelled, self.channelSwitchGeneration == generation else {
+                    return false
+                }
+
+                self.channelSwitchTransition = self.channelSwitchTransition.advance(
+                    to: .finalizing,
+                    generation: generation
+                )
+
+                self.activeChannelID = channel.id
+                self.activeJoinToken = tokenResponse.token
+                self.voiceTransport.setChannelMediaACL(channel.mediaACL)
+                self.syncPrioritySpeakerOverridesToTransport()
+
+                // Coalesce/skip redundant post-connect audio RPC round-trips when already matching.
+                if self.voiceTransport.isDeafened != targetDeafened {
+                    try await self.voiceTransport.setDeafened(targetDeafened)
+                }
+                if !targetDeafened && self.voiceTransport.isMuted != targetMuted {
+                    try await self.voiceTransport.setMuted(targetMuted)
+                }
+
+                guard !Task.isCancelled, self.channelSwitchGeneration == generation else {
+                    return false
+                }
+
+                self.savedIntentDeafened = targetDeafened
+                self.savedIntentMuted = targetMuted || targetDeafened
+                self.persistRestoreTarget(channelID: channel.id)
+                self.lastClientError = nil
+                self.mediaError = nil
+                self.pendingPasswordPrompt = nil
+                if !tokenResponse.isE2EEEnabled && !self.voiceTransport.e2eeConfiguration.enabled {
+                    self.e2eeStatus = .disabled
+                }
+                self.syncFromTransport()
+                self.channelSwitchTransition = self.channelSwitchTransition.complete(generation: generation)
+
+                // Non-blocking, generation-guarded background refresh so HTTP presence never stalls UX.
+                self.activeBackgroundRefreshTask?.cancel()
+                self.activeBackgroundRefreshTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.refreshChannelsAndPresence(silent: true, expectedSwitchGeneration: generation)
+                }
+
+                self.ttsAnnouncer.announce(.channelJoined, text: "Joined \(channel.name)")
+                self.showToast("Joined \(channel.name)", type: .success)
+                return true
+            } catch is CancellationError {
+                return false
+            } catch let MumboAPIError.httpError(statusCode, code, message) where statusCode == 409 && MumboE2EEPolicyError.allConflictCodes.contains(code) {
+                guard !Task.isCancelled, self.channelSwitchGeneration == generation else {
+                    return false
+                }
+                self.pendingPasswordPrompt = nil
+                let formatted = self.recordE2EEPolicyConflict(code: code, message: message)
+                if case .connected = self.voiceTransport.connectionState {
+                    // Keep current room state if voice transport stayed connected.
+                } else {
+                    self.activeChannelID = nil
+                }
+                self.channelSwitchTransition = self.channelSwitchTransition.fail(
+                    message: formatted,
+                    generation: generation
+                )
+                self.syncFromTransport()
+                self.showToast(formatted, type: .error)
+                return false
+            } catch let MumboAPIError.httpError(statusCode, code, _) where Self.isPasswordChallengeError(statusCode: statusCode, code: code, channel: channel) {
+                guard !Task.isCancelled, self.channelSwitchGeneration == generation else {
+                    return false
+                }
+                if case .connected = self.voiceTransport.connectionState {
+                    // Keep current room state if voice transport stayed connected.
+                } else {
+                    self.activeChannelID = nil
+                }
+                if isUserInitiated {
+                    self.channelSwitchTransition = self.channelSwitchTransition.reset(keepingGeneration: true)
+                    let isRetry = (password != nil) || (code == "invalid_channel_password")
+                    let errorMessage: String? = isRetry
+                        ? "Incorrect channel password. Please try again."
+                        : nil
+                    self.pendingPasswordPrompt = PendingChannelPasswordPrompt(
+                        channel: channel,
+                        errorMessage: errorMessage,
+                        isRetry: isRetry
+                    )
+                } else {
+                    self.channelSwitchTransition = self.channelSwitchTransition.fail(
+                        message: "Password required to join \(channel.name).",
+                        generation: generation
+                    )
+                    self.showToast("Password required to join \(channel.name).", type: .info)
+                }
+                self.syncFromTransport()
+                return false
+            } catch {
+                guard !Task.isCancelled, self.channelSwitchGeneration == generation else {
+                    return false
+                }
+                self.pendingPasswordPrompt = nil
+                let clientError = MumboClientError.from(error)
+                self.lastClientError = clientError
+                if case .connected = self.voiceTransport.connectionState {
+                    // Keep current room state if voice transport stayed connected.
+                } else {
+                    self.activeChannelID = nil
+                }
+                let reason = clientError.errorDescription ?? error.localizedDescription
+                self.channelSwitchTransition = self.channelSwitchTransition.fail(
+                    message: reason,
+                    generation: generation
+                )
+                self.syncFromTransport()
+                self.showToast("Could not join \(channel.name): \(reason)", type: .error)
+                return false
             }
-            return false
-        } catch {
-            pendingPasswordPrompt = nil
-            let clientError = MumboClientError.from(error)
-            lastClientError = clientError
-            if case .connected = voiceTransport.connectionState {
-                // Keep current room state if voice transport stayed connected.
-            } else {
-                activeChannelID = nil
-            }
-            syncFromTransport()
-            showToast("Could not join \(channel.name): \(clientError.errorDescription ?? error.localizedDescription)", type: .error)
-            return false
         }
+        activeSwitchTask = switchTask
+        return await switchTask.value
     }
 
     public func leaveChannel() async {
+        cancelActiveChannelSwitch()
         guard activeChannelID != nil || connectionState != .disconnected else { return }
         if loopbackMode.isActive {
             await stopLoopback(silent: true)
@@ -4198,7 +4343,8 @@ public final class MumboSessionStore: ObservableObject {
         syncE2EEFromTransport()
         if case .disconnected = voiceTransport.connectionState,
            voiceTransport.mediaPlaneState == .disconnected {
-            if activeChannelID != nil {
+            // Retain activeChannelID continuity during an in-flight warm switch so the UI never flashes disconnected.
+            if activeChannelID != nil, !channelSwitchTransition.isSwitching {
                 activeChannelID = nil
             }
             if isRecording {

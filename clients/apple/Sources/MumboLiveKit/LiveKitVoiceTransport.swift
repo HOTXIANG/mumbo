@@ -469,7 +469,41 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func connect(using joinToken: JoinTokenResponse) async throws {
-        try await connect(using: joinToken, preserveParticipantAudioSettings: false)
+        try await connect(
+            using: joinToken,
+            preserveParticipantAudioSettings: false,
+            preserveAudioSession: false
+        )
+    }
+
+    public func switchChannel(
+        using joinToken: JoinTokenResponse,
+        preserveAudioSession: Bool,
+        preserveParticipantAudioSettings: Bool
+    ) async throws {
+        try await connect(
+            using: joinToken,
+            preserveParticipantAudioSettings: preserveParticipantAudioSettings,
+            preserveAudioSession: preserveAudioSession
+        )
+    }
+
+    public func prepareAudioIntent(muted: Bool, deafened: Bool) {
+        let effectiveDeafened = isServerDeafened ? true : deafened
+        let effectiveMuted = (effectiveDeafened || isServerMuted) ? true : muted
+        isDeafened = effectiveDeafened
+        isMuted = effectiveMuted
+        if effectiveMuted || effectiveDeafened {
+            isIdleHardwareMuted = false
+            localAudioLevel = 0.0
+            localLevelSmoother.reset()
+        }
+        setLoopbackOutputMuted(effectiveDeafened)
+        bluetoothMuteLock.userExplicitlySetMute(effectiveMuted)
+        LiveKitAudioRackBridge.shared.inputGate.setDeafened(effectiveDeafened)
+        if !effectiveDeafened {
+            LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(effectiveMuted)
+        }
     }
 
     // MARK: - Microphone Authorization Preflight
@@ -534,7 +568,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         return inStreamAudioGatingEnabled ? true : !isMuted
     }
 
-    private func connect(using joinToken: JoinTokenResponse, preserveParticipantAudioSettings: Bool) async throws {
+    private func connect(
+        using joinToken: JoinTokenResponse,
+        preserveParticipantAudioSettings: Bool,
+        preserveAudioSession: Bool = false
+    ) async throws {
         isIdleHardwareMuted = false
         let shouldEnableMic = shouldEnableMicrophoneCapture()
         if shouldEnableMic {
@@ -569,21 +607,54 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         let previousProxy = delegateProxy
         let previousKeyProvider = e2eeKeyProvider
         let previousParticipantIDs = e2eeParticipantIDsWithKeys
-        detachNoiseCancellationProcessor()
-        LiveKitAudioRackBridge.shared.detachProcessors()
-        stopHealthWatchdog()
-        stopObservingRouteChanges()
-        stopObservingHardwareInputMuteChanges()
-        hardwareMuteSync.setCallActive(false, effectiveMuted: isEffectiveInputMuted)
-        stopQoSSamplingLoop()
-        stopMeteringLoop()
-        resetRemoteVolumeQueue()
+
+        let isSameOriginWarmSwitch: Bool = {
+            guard preserveAudioSession,
+                  previousRoom != nil,
+                  loopbackMode == .off,
+                  audioSessionCoordinator.activeLeases.contains(.activeCall),
+                  ChannelSwitchTransition.isSameServerOrigin(activeServerURL, joinToken.url) else {
+                return false
+            }
+            switch connectionState {
+            case .connected, .connecting:
+                return true
+            case .disconnected, .failed:
+                return false
+            }
+        }()
+
+        // Keep OS .activeCall lease and LiveKitAudioRackBridge delegates warm on same-server switches;
+        // perform full detach/teardown on cold connects, server/identity switches, loopback, or error recovery.
+        let preserveToken: MumboAudioPreserveToken?
+        if isSameOriginWarmSwitch {
+            preserveToken = audioSessionCoordinator.beginPreserveHandoff(from: .activeCall, to: .activeCall)
+            LiveKitAudioRackBridge.shared.resetTransientMeters()
+            stopHealthWatchdog()
+            stopObservingRouteChanges()
+            stopObservingHardwareInputMuteChanges()
+            stopQoSSamplingLoop()
+            stopMeteringLoop()
+            resetRemoteVolumeQueue()
+        } else {
+            preserveToken = nil
+            detachNoiseCancellationProcessor()
+            LiveKitAudioRackBridge.shared.detachProcessors()
+            stopHealthWatchdog()
+            stopObservingRouteChanges()
+            stopObservingHardwareInputMuteChanges()
+            hardwareMuteSync.setCallActive(false, effectiveMuted: isEffectiveInputMuted)
+            stopQoSSamplingLoop()
+            stopMeteringLoop()
+            resetRemoteVolumeQueue()
+        }
 
         let effectiveE2EE = resolveE2EEConfiguration(for: joinToken)
         let stagedKeyForConnect = hasStagedE2EEKey
         hasStagedE2EEKey = false
 
-        // Clean up any prior room's E2EE provider and prevent stale key retention/reuse across rooms.
+        // Clean up any prior room's E2EE provider synchronously BEFORE starting newRoom or
+        // overlapping teardown so zero un-zeroized key material can ever bleed across rooms.
         if let previousRoom {
             previousRoom.setE2EEEnabled(false)
         }
@@ -678,15 +749,50 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         self.connectionState = .connecting(roomName: joinToken.roomName)
 
         if let previousRoom {
-            await cleanupStructuredHandlers(on: previousRoom)
-            if let previousProxy {
-                previousRoom.remove(delegate: previousProxy)
+            if isSameOriginWarmSwitch {
+                // Synchronously detach delegate and clear transport-owned data-track references
+                // so the background teardown task only touches `previousRoom` and value snapshots.
+                cancelDataTrackSubscriptions()
+                for track in localDataTracksByName.values {
+                    track.unpublish()
+                }
+                localDataTracksByName.removeAll()
+                if let previousProxy {
+                    previousRoom.remove(delegate: previousProxy)
+                }
+                let textTopics = MumboRealtimeTopics.defaultTextTopics
+                let byteTopics = MumboRealtimeTopics.defaultByteTopics
+                let rpcMethods = Array(pendingRPCHandlers.keys)
+                let switchMethod = Self.channelSwitchRPCMethod
+                Task.detached(priority: .utility) {
+                    for topic in textTopics {
+                        await previousRoom.unregisterTextStreamHandler(for: topic)
+                    }
+                    for topic in byteTopics {
+                        await previousRoom.unregisterByteStreamHandler(for: topic)
+                    }
+                    await previousRoom.unregisterRpcMethod(MumboRealtimeTopics.rpcE2EEPublicKey)
+                    await previousRoom.unregisterRpcMethod(MumboRealtimeTopics.rpcE2EEKeyExchange)
+                    for method in rpcMethods {
+                        await previousRoom.unregisterRpcMethod(method)
+                    }
+                    await previousRoom.unregisterRpcMethod(switchMethod)
+                    await previousRoom.disconnect()
+                }
+            } else {
+                await cleanupStructuredHandlers(on: previousRoom)
+                if let previousProxy {
+                    previousRoom.remove(delegate: previousProxy)
+                }
+                await previousRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
+                await previousRoom.disconnect()
             }
-            await previousRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
-            await previousRoom.disconnect()
         }
 
         guard expectedGeneration == connectionGeneration, self.room === newRoom else {
+            if let preserveToken {
+                audioSessionCoordinator.cancelPreserveHandoff(preserveToken)
+            }
             newRoom.remove(delegate: proxy)
             await newRoom.disconnect()
             return
@@ -701,17 +807,28 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
         do {
             // 4-whitelist serial ownership handoff: reclaim any local monitor engine BEFORE LiveKit owns AudioManager.
-            // Skip coordinator mic permission gate for listen-only/deafened joins and map any permission failure
-            // to #203's MicrophonePermissionError semantics.
+            // On warm same-server switches, consume the preserve token to retain `.activeCall` without stop/reopen.
             do {
                 try audioSessionCoordinator.acquire(
                     .activeCall,
+                    preserveToken: preserveToken,
                     skipPermissionCheck: !shouldEnableMic
                 )
             } catch MumboAudioSessionError.microphonePermissionDenied {
+                if let preserveToken {
+                    audioSessionCoordinator.cancelPreserveHandoff(preserveToken)
+                }
                 throw MicrophonePermissionError.denied
             } catch MumboAudioSessionError.microphonePermissionRestricted {
+                if let preserveToken {
+                    audioSessionCoordinator.cancelPreserveHandoff(preserveToken)
+                }
                 throw MicrophonePermissionError.restricted
+            } catch {
+                if let preserveToken {
+                    audioSessionCoordinator.cancelPreserveHandoff(preserveToken)
+                }
+                throw error
             }
 
             try await newRoom.registerRpcMethod(Self.channelSwitchRPCMethod) { [weak self, weak sourceRoom = newRoom] data in
@@ -4623,7 +4740,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             switchTask?.cancel()
             switchTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                try? await self.connect(using: joinToken, preserveParticipantAudioSettings: true)
+                try? await self.connect(
+                    using: joinToken,
+                    preserveParticipantAudioSettings: true,
+                    preserveAudioSession: true
+                )
             }
 
             return encodeAck(ChannelSwitchAck.accepted(for: command))

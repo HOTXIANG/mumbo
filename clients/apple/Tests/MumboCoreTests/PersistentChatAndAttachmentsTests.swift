@@ -117,6 +117,13 @@ final class PersistentChatAndAttachmentsTests: XCTestCase {
         var requestedBefore: [String?] = []
 
         Issue325MockURLProtocol.handler = { req, _ in
+            let path = req.url?.path ?? ""
+            if path.hasSuffix("/channels") {
+                return (self.httpResponse(url: req.url!, status: 200), Data(#"{"channels":[]}"#.utf8))
+            }
+            if path.hasSuffix("/presence") {
+                return (self.httpResponse(url: req.url!, status: 200), Data(#"{"participants":[]}"#.utf8))
+            }
             let components = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)
             let before = components?.queryItems?.first(where: { $0.name == "before" })?.value
             requestedBefore.append(before)
