@@ -27,6 +27,16 @@ pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
 pub const DEFAULT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Default bounded entry budget for [`AttachmentCache`].
 pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 128;
+/// Maximum display width (px) for inline chat image attachment cards.
+pub const INLINE_IMAGE_MAX_WIDTH: u32 = 280;
+/// Maximum display height (px) for inline chat image attachment cards.
+pub const INLINE_IMAGE_MAX_HEIGHT: u32 = 240;
+/// Maximum display width (px) for pending composer attachment tiles.
+pub const PENDING_TILE_MAX_WIDTH: u32 = 84;
+/// Maximum display height (px) for pending composer attachment tiles.
+pub const PENDING_TILE_MAX_HEIGHT: u32 = 58;
+/// Minimum interactive tap target dimension (px) for image cards and tiles.
+pub const IMAGE_MIN_TAP_SIZE: u32 = 44;
 
 /// Allowlisted raster image MIME types (SVG and HTML are strictly excluded).
 pub const ALLOWED_IMAGE_MIME_TYPES: &[&str] =
@@ -396,6 +406,30 @@ pub fn compute_scaled_dimensions(width: u32, height: u32, max_dim: u32) -> (u32,
     let nw = ((f64::from(w) * scale).round() as u32).max(1).min(bound);
     let nh = ((f64::from(h) * scale).round() as u32).max(1).min(bound);
     (nw, nh)
+}
+
+/// Computes aspect-ratio-preserving display dimensions that fit within
+/// `(max_width, max_height)` without upscaling smaller images past `1×`.
+/// Returns `None` when any dimension is zero.
+pub fn compute_aspect_fit_dimensions(
+    width: u32,
+    height: u32,
+    max_width: u32,
+    max_height: u32,
+) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || max_width == 0 || max_height == 0 {
+        return None;
+    }
+    let scale = (f64::from(max_width) / f64::from(width))
+        .min(f64::from(max_height) / f64::from(height))
+        .min(1.0);
+    let fit_w = ((f64::from(width) * scale).round() as u32)
+        .max(1)
+        .min(max_width);
+    let fit_h = ((f64::from(height) * scale).round() as u32)
+        .max(1)
+        .min(max_height);
+    Some((fit_w, fit_h))
 }
 
 /// Formats a byte count matching Apple's bottom bar (`"1.4 MB"`, `"512 KB"`, `"840 B"`).
@@ -1351,5 +1385,73 @@ mod tests {
         assert_ne!(id_a, id_b);
         assert_eq!(id_a.len(), 36);
         assert_eq!(&id_a[14..15], "4");
+    }
+
+    #[test]
+    fn compute_aspect_fit_preserves_ratio_and_bounds() {
+        // 16:9 landscape scales to max width 280.
+        assert_eq!(
+            compute_aspect_fit_dimensions(
+                640,
+                360,
+                INLINE_IMAGE_MAX_WIDTH,
+                INLINE_IMAGE_MAX_HEIGHT
+            ),
+            Some((280, 158))
+        );
+        // 9:16 portrait scales to max height 240.
+        assert_eq!(
+            compute_aspect_fit_dimensions(
+                300,
+                520,
+                INLINE_IMAGE_MAX_WIDTH,
+                INLINE_IMAGE_MAX_HEIGHT
+            ),
+            Some((138, 240))
+        );
+        // Square scales to min(280, 240) = 240.
+        assert_eq!(
+            compute_aspect_fit_dimensions(
+                360,
+                360,
+                INLINE_IMAGE_MAX_WIDTH,
+                INLINE_IMAGE_MAX_HEIGHT
+            ),
+            Some((240, 240))
+        );
+        // Smaller images never upscale past 1x.
+        assert_eq!(
+            compute_aspect_fit_dimensions(120, 80, INLINE_IMAGE_MAX_WIDTH, INLINE_IMAGE_MAX_HEIGHT),
+            Some((120, 80))
+        );
+        // Pending composer tile respects 84x58 bounds.
+        assert_eq!(
+            compute_aspect_fit_dimensions(
+                640,
+                360,
+                PENDING_TILE_MAX_WIDTH,
+                PENDING_TILE_MAX_HEIGHT
+            ),
+            Some((84, 47))
+        );
+        assert_eq!(
+            compute_aspect_fit_dimensions(
+                300,
+                520,
+                PENDING_TILE_MAX_WIDTH,
+                PENDING_TILE_MAX_HEIGHT
+            ),
+            Some((33, 58))
+        );
+        // Zero dimensions rejected cleanly.
+        assert_eq!(
+            compute_aspect_fit_dimensions(0, 200, INLINE_IMAGE_MAX_WIDTH, INLINE_IMAGE_MAX_HEIGHT),
+            None
+        );
+        assert_eq!(
+            compute_aspect_fit_dimensions(200, 0, INLINE_IMAGE_MAX_WIDTH, INLINE_IMAGE_MAX_HEIGHT),
+            None
+        );
+        assert_eq!(compute_aspect_fit_dimensions(200, 200, 0, 240), None);
     }
 }

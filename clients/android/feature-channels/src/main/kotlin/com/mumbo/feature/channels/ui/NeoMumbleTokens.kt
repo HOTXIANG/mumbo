@@ -50,6 +50,19 @@ data class NeoMumblePalette(
     val orangeBadgeBackground: Color,
     val chatBubbleOutgoing: Color,
     val chatBubbleIncoming: Color,
+    val chatBubbleOutgoingStart: Color,
+    val chatBubbleOutgoingEnd: Color,
+    val chatBubbleOutgoingBorder: Color,
+    val chatBubbleIncomingGlass: Color,
+    val chatBubbleIncomingBorder: Color,
+    val chatBubbleFriendTint: Color,
+    val chatBubbleFriendBorder: Color,
+    val chatBubblePmTint: Color,
+    val chatBubblePmBorder: Color,
+    val chatBubbleFailedTint: Color,
+    val chatBubbleFailedBorder: Color,
+    val chatGlassPillBackground: Color,
+    val chatGlassPillBorder: Color,
     val systemGray2: Color,
     val systemGray3: Color,
     val systemGray4: Color,
@@ -101,6 +114,22 @@ object NeoMumbleTokens {
     val CountBadgeMinHeight: Dp = 20.dp
     val MinTouchTarget: Dp = 44.dp
 
+    // Split-view sidebar bounds (`docs/ui-reference/titlebar-menubar-window-close/README.md`)
+    val SidebarMinWidth: Dp = 240.dp
+    val SidebarMaxWidth: Dp = 400.dp
+
+    // Chat Liquid Glass & aspect-ratio media metrics (`docs/ui-reference/chat-liquid-glass-quicklook/README.md`)
+    val ChatBubbleCornerRadius: Dp = 18.dp
+    val ChatImageCornerRadius: Dp = 16.dp
+    val ChatImageMaxWidth: Dp = 280.dp
+    val ChatImageMaxHeight: Dp = 240.dp
+    val ChatPendingTileMaxWidth: Dp = 84.dp
+    val ChatPendingTileMaxHeight: Dp = 58.dp
+    val ChatPendingTileCornerRadius: Dp = 12.dp
+    val ChatComposerControlSize: Dp = 34.dp
+    val ChatComposerFieldCornerRadius: Dp = 20.dp
+    val ChatOppositeBubbleMinSpacer: Dp = 48.dp
+
     // Latency thresholds (`design-tokens.md` §3.2)
     const val PING_GOOD_MAX_MS = 125.0
     const val PING_FAIR_MAX_MS = 250.0
@@ -143,8 +172,21 @@ object NeoMumbleTokens {
         countBadgeBackground = Color.White.copy(alpha = 0.14f),
         countBadgeContent = Color(0xFFE5E5EA),
         orangeBadgeBackground = Color(0xFFFF9F0A).copy(alpha = 0.22f),
-        chatBubbleOutgoing = Color(0xFF0A84FF),
+        chatBubbleOutgoing = Color(0xFF148AFF),
         chatBubbleIncoming = Color(0xFF2C2C2E),
+        chatBubbleOutgoingStart = Color(0xFF148AFF),
+        chatBubbleOutgoingEnd = Color(0xFF0570F5),
+        chatBubbleOutgoingBorder = Color.White.copy(alpha = 0.22f),
+        chatBubbleIncomingGlass = Color(0xFF2C2C2E).copy(alpha = 0.88f),
+        chatBubbleIncomingBorder = Color.White.copy(alpha = 0.12f),
+        chatBubbleFriendTint = Color(0xFFFF375F).copy(alpha = 0.18f),
+        chatBubbleFriendBorder = Color(0xFFFF375F).copy(alpha = 0.36f),
+        chatBubblePmTint = Color(0xFFBF5AF2).copy(alpha = 0.18f),
+        chatBubblePmBorder = Color(0xFFBF5AF2).copy(alpha = 0.42f),
+        chatBubbleFailedTint = Color(0xFFFF453A).copy(alpha = 0.18f),
+        chatBubbleFailedBorder = Color(0xFFFF453A).copy(alpha = 0.48f),
+        chatGlassPillBackground = Color(0xFF2C2C2E).copy(alpha = 0.82f),
+        chatGlassPillBorder = Color.White.copy(alpha = 0.12f),
         systemGray2 = Color(0xFF8E8E93).copy(alpha = 0.65f),
         systemGray3 = Color(0xFF8E8E93).copy(alpha = 0.50f),
         systemGray4 = Color(0xFF8E8E93).copy(alpha = 0.35f),
@@ -189,8 +231,21 @@ object NeoMumbleTokens {
         countBadgeBackground = Color.Black.copy(alpha = 0.09f),
         countBadgeContent = Color(0xFF3C3C43),
         orangeBadgeBackground = Color(0xFFFF9500).copy(alpha = 0.18f),
-        chatBubbleOutgoing = Color(0xFF007AFF),
+        chatBubbleOutgoing = Color(0xFF148AFF),
         chatBubbleIncoming = Color(0xFFE9E9EB),
+        chatBubbleOutgoingStart = Color(0xFF148AFF),
+        chatBubbleOutgoingEnd = Color(0xFF0570F5),
+        chatBubbleOutgoingBorder = Color.White.copy(alpha = 0.30f),
+        chatBubbleIncomingGlass = Color(0xFFE9E9EC).copy(alpha = 0.88f),
+        chatBubbleIncomingBorder = Color.Black.copy(alpha = 0.08f),
+        chatBubbleFriendTint = Color(0xFFFF2D55).copy(alpha = 0.12f),
+        chatBubbleFriendBorder = Color(0xFFFF2D55).copy(alpha = 0.36f),
+        chatBubblePmTint = Color(0xFFAF52DE).copy(alpha = 0.12f),
+        chatBubblePmBorder = Color(0xFFAF52DE).copy(alpha = 0.42f),
+        chatBubbleFailedTint = Color(0xFFFF3B30).copy(alpha = 0.12f),
+        chatBubbleFailedBorder = Color(0xFFFF3B30).copy(alpha = 0.48f),
+        chatGlassPillBackground = Color.White.copy(alpha = 0.86f),
+        chatGlassPillBorder = Color.Black.copy(alpha = 0.08f),
         systemGray2 = Color(0xFF8E8E93).copy(alpha = 0.65f),
         systemGray3 = Color(0xFF8E8E93).copy(alpha = 0.50f),
         systemGray4 = Color(0xFF8E8E93).copy(alpha = 0.35f),

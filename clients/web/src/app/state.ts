@@ -303,6 +303,11 @@ export const SPLIT_DEACTIVATE_WIDTH_PX = 602;
 export const SPLIT_ACTIVATE_WIDTH_PX = 626;
 export const MIXER_SIDEBAR_BREAKPOINT_PX = 680;
 export const CHAT_AUTO_SCROLL_THRESHOLD_PX = 24;
+export const CHAT_IMAGE_MAX_WIDTH_PX = 280;
+export const CHAT_IMAGE_MAX_HEIGHT_PX = 240;
+export const CHAT_PENDING_IMAGE_MAX_WIDTH_PX = 84;
+export const CHAT_PENDING_IMAGE_MAX_HEIGHT_PX = 58;
+export const CHAT_IMAGE_MIN_TAP_PX = 44;
 export const CHAT_OPTIMISTIC_TIMEOUT_MS = 15_000;
 export const VOLUME_SNAP_TARGET = 1.0;
 export const VOLUME_SNAP_TOLERANCE = 0.025;
@@ -1035,4 +1040,50 @@ export function collectChannelGalleryAttachmentIds(
     }
   }
   return validateAttachmentIds(rawIds, Number.MAX_SAFE_INTEGER);
+}
+
+export interface ImagePreviewSize {
+  width: number;
+  height: number;
+}
+
+/**
+ * Computes aspect-ratio-preserving bounded dimensions for inline and pending
+ * chat image previews, mirroring Apple `MumboImageAspectSizer`.
+ * Guards against invalid metadata and never upscales small images past 1×.
+ */
+export function computeImagePreviewSize(
+  naturalWidth: number | null | undefined,
+  naturalHeight: number | null | undefined,
+  options: {
+    maxWidth?: number;
+    maxHeight?: number;
+    allowUpscale?: boolean;
+  } = {},
+): ImagePreviewSize | null {
+  const maxWidth = options.maxWidth ?? CHAT_IMAGE_MAX_WIDTH_PX;
+  const maxHeight = options.maxHeight ?? CHAT_IMAGE_MAX_HEIGHT_PX;
+  if (
+    typeof naturalWidth !== "number" ||
+    typeof naturalHeight !== "number" ||
+    !Number.isFinite(naturalWidth) ||
+    !Number.isFinite(naturalHeight) ||
+    !Number.isFinite(maxWidth) ||
+    !Number.isFinite(maxHeight) ||
+    naturalWidth <= 0 ||
+    naturalHeight <= 0 ||
+    maxWidth <= 0 ||
+    maxHeight <= 0
+  ) {
+    return null;
+  }
+
+  let scale = Math.min(maxWidth / naturalWidth, maxHeight / naturalHeight);
+  if (!options.allowUpscale) {
+    scale = Math.min(scale, 1);
+  }
+  return {
+    width: Math.max(1, Math.round(naturalWidth * scale)),
+    height: Math.max(1, Math.round(naturalHeight * scale)),
+  };
 }

@@ -5,24 +5,69 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
     <UserControl.Resources>
-        <!-- Self-contained NeoMumble dark glass fallbacks (independent compilation) -->
-        <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#CC161618" />
-        <SolidColorBrush x:Key="PaneHeaderBgBrush" Color="#CC1E1E22" />
-        <SolidColorBrush x:Key="PaneComposerShellBgBrush" Color="#B32B2D31" />
-        <SolidColorBrush x:Key="PaneSubtleBorderBrush" Color="#1FFFFFFF" />
-        <SolidColorBrush x:Key="PanePrimaryTextBrush" Color="#FFF5F5F7" />
-        <SolidColorBrush x:Key="PaneSecondaryTextBrush" Color="#FFA1A1AA" />
-        <SolidColorBrush x:Key="PaneTertiaryTextBrush" Color="#808E8E93" />
-        <SolidColorBrush x:Key="PaneAccentBlueBrush" Color="#FF0A84FF" />
-        <SolidColorBrush x:Key="PaneUnreadPillBgBrush" Color="#D90A84FF" />
-        <SolidColorBrush x:Key="PaneUnreadPillBorderBrush" Color="#4D64D2FF" />
-        <SolidColorBrush x:Key="PaneEmptyBadgeBgBrush" Color="#1FFFFFFF" />
-        <SolidColorBrush x:Key="PaneDropOverlayBgBrush" Color="#D90A84FF" />
-        <SolidColorBrush x:Key="PaneAttachIconBrush" Color="#FFA1A1AA" />
+        <!-- Self-contained Light/Dark NeoMumble Liquid Glass chat tokens (#473/#474) -->
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="PaneHeaderBgBrush" Color="#E6F5F5F7" />
+                    <SolidColorBrush x:Key="PaneComposerFieldBgBrush" Color="#E8EFEFF4" />
+                    <SolidColorBrush x:Key="PaneComposerButtonBgBrush" Color="#E8EFEFF4" />
+                    <SolidColorBrush x:Key="PaneComposerBorderBrush" Color="#1A000000" />
+                    <SolidColorBrush x:Key="PaneSubtleBorderBrush" Color="#14000000" />
+                    <SolidColorBrush x:Key="PanePrimaryTextBrush" Color="#FF1C1C1E" />
+                    <SolidColorBrush x:Key="PaneSecondaryTextBrush" Color="#993C3C43" />
+                    <SolidColorBrush x:Key="PaneTertiaryTextBrush" Color="#663C3C43" />
+                    <SolidColorBrush x:Key="PaneAccentBlueBrush" Color="#FF0570F5" />
+                    <SolidColorBrush x:Key="PaneUnreadPillBgBrush" Color="#E6FFFFFF" />
+                    <SolidColorBrush x:Key="PaneUnreadPillBorderBrush" Color="#14000000" />
+                    <SolidColorBrush x:Key="PaneUnreadPillFgBrush" Color="#FF1C1C1E" />
+                    <SolidColorBrush x:Key="PaneEmptyBadgeBgBrush" Color="#14000000" />
+                    <SolidColorBrush x:Key="PaneDropOverlayBgBrush" Color="#D90A84FF" />
+                    <SolidColorBrush x:Key="PaneAttachIconBrush" Color="#FF1C1C1E" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#CC161618" />
+                    <SolidColorBrush x:Key="PaneHeaderBgBrush" Color="#CC1E1E22" />
+                    <SolidColorBrush x:Key="PaneComposerFieldBgBrush" Color="#CC2C2C30" />
+                    <SolidColorBrush x:Key="PaneComposerButtonBgBrush" Color="#CC2C2C30" />
+                    <SolidColorBrush x:Key="PaneComposerBorderBrush" Color="#24FFFFFF" />
+                    <SolidColorBrush x:Key="PaneSubtleBorderBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="PanePrimaryTextBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="PaneSecondaryTextBrush" Color="#FFA1A1AA" />
+                    <SolidColorBrush x:Key="PaneTertiaryTextBrush" Color="#80EBEBF5" />
+                    <SolidColorBrush x:Key="PaneAccentBlueBrush" Color="#FF0A84FF" />
+                    <SolidColorBrush x:Key="PaneUnreadPillBgBrush" Color="#CC2C2C30" />
+                    <SolidColorBrush x:Key="PaneUnreadPillBorderBrush" Color="#24FFFFFF" />
+                    <SolidColorBrush x:Key="PaneUnreadPillFgBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="PaneEmptyBadgeBgBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="PaneDropOverlayBgBrush" Color="#D90A84FF" />
+                    <SolidColorBrush x:Key="PaneAttachIconBrush" Color="#FFF5F5F7" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Default">
+                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#CC161618" />
+                    <SolidColorBrush x:Key="PaneHeaderBgBrush" Color="#CC1E1E22" />
+                    <SolidColorBrush x:Key="PaneComposerFieldBgBrush" Color="#CC2C2C30" />
+                    <SolidColorBrush x:Key="PaneComposerButtonBgBrush" Color="#CC2C2C30" />
+                    <SolidColorBrush x:Key="PaneComposerBorderBrush" Color="#24FFFFFF" />
+                    <SolidColorBrush x:Key="PaneSubtleBorderBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="PanePrimaryTextBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="PaneSecondaryTextBrush" Color="#FFA1A1AA" />
+                    <SolidColorBrush x:Key="PaneTertiaryTextBrush" Color="#80EBEBF5" />
+                    <SolidColorBrush x:Key="PaneAccentBlueBrush" Color="#FF0A84FF" />
+                    <SolidColorBrush x:Key="PaneUnreadPillBgBrush" Color="#CC2C2C30" />
+                    <SolidColorBrush x:Key="PaneUnreadPillBorderBrush" Color="#24FFFFFF" />
+                    <SolidColorBrush x:Key="PaneUnreadPillFgBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="PaneEmptyBadgeBgBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="PaneDropOverlayBgBrush" Color="#D90A84FF" />
+                    <SolidColorBrush x:Key="PaneAttachIconBrush" Color="#FFF5F5F7" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
     </UserControl.Resources>
 
     <Grid x:Name="PaneRootGrid"
-          Background="{StaticResource PaneCanvasBgBrush}"
+          Background="{ThemeResource PaneCanvasBgBrush}"
           RowSpacing="0"
           AllowDrop="True"
           DragOver="PaneRootGrid_DragOver"
@@ -31,14 +76,13 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <!-- Row 0: Channel Header Bar -->
         <Border Grid.Row="0"
                 Padding="16,10"
-                Background="{StaticResource PaneHeaderBgBrush}"
-                BorderBrush="{StaticResource PaneSubtleBorderBrush}"
+                Background="{ThemeResource PaneHeaderBgBrush}"
+                BorderBrush="{ThemeResource PaneSubtleBorderBrush}"
                 BorderThickness="0,0,0,1">
             <Grid ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
@@ -51,32 +95,32 @@
                         <TextBlock Text="#"
                                    FontSize="16"
                                    FontWeight="SemiBold"
-                                   Foreground="{StaticResource PaneSecondaryTextBrush}"
+                                   Foreground="{ThemeResource PaneSecondaryTextBrush}"
                                    VerticalAlignment="Center" />
                         <TextBlock x:Name="ChannelNameText"
                                    Text="No channel selected"
                                    FontSize="15"
                                    FontWeight="SemiBold"
-                                   Foreground="{StaticResource PanePrimaryTextBrush}"
+                                   Foreground="{ThemeResource PanePrimaryTextBrush}"
                                    TextTrimming="CharacterEllipsis"
                                    VerticalAlignment="Center" />
                     </StackPanel>
                     <TextBlock x:Name="ChannelTopicText"
                                FontSize="12"
-                               Foreground="{StaticResource PaneSecondaryTextBrush}"
+                               Foreground="{ThemeResource PaneSecondaryTextBrush}"
                                TextTrimming="CharacterEllipsis"
                                MaxLines="1"
                                Visibility="Collapsed" />
                 </StackPanel>
 
-                <!-- Unread Badge / Jump-to-Latest Pill (visible when scrolled up) -->
+                <!-- Unread Badge / Jump-to-Latest Floating Capsule Pill -->
                 <Button x:Name="JumpToLatestButton"
                         Grid.Column="1"
                         VerticalAlignment="Center"
-                        Padding="10,5"
-                        CornerRadius="14"
-                        Background="{StaticResource PaneUnreadPillBgBrush}"
-                        BorderBrush="{StaticResource PaneUnreadPillBorderBrush}"
+                        Padding="12,5"
+                        CornerRadius="16"
+                        Background="{ThemeResource PaneUnreadPillBgBrush}"
+                        BorderBrush="{ThemeResource PaneUnreadPillBorderBrush}"
                         BorderThickness="1"
                         Visibility="Collapsed"
                         ToolTipService.ToolTip="Jump to latest messages"
@@ -84,19 +128,19 @@
                     <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                         <FontIcon Glyph="&#xE74B;"
                                   FontSize="11"
-                                  Foreground="White"
+                                  Foreground="{ThemeResource PaneUnreadPillFgBrush}"
                                   VerticalAlignment="Center" />
                         <TextBlock x:Name="JumpToLatestText"
                                    Text="Jump to latest"
                                    FontSize="11"
                                    FontWeight="SemiBold"
-                                   Foreground="White"
+                                   Foreground="{ThemeResource PaneUnreadPillFgBrush}"
                                    VerticalAlignment="Center" />
                         <Border x:Name="UnreadCountBadge"
                                 Visibility="Collapsed"
-                                CornerRadius="8"
+                                CornerRadius="9"
                                 Padding="6,1"
-                                Background="#40FFFFFF"
+                                Background="{ThemeResource PaneAccentBlueBrush}"
                                 VerticalAlignment="Center">
                             <TextBlock x:Name="UnreadCountText"
                                        Text="0"
@@ -109,89 +153,92 @@
             </Grid>
         </Border>
 
-        <!-- Row 1: Scrollable Chat Bubble Feed & Empty State -->
-        <ScrollViewer x:Name="MessagesScrollViewer"
-                      Grid.Row="1"
-                      VerticalScrollBarVisibility="Auto"
-                      HorizontalScrollBarVisibility="Disabled"
-                      ViewChanged="MessagesScrollViewer_ViewChanged">
-            <Grid>
-                <!-- Empty State Placeholder -->
-                <StackPanel x:Name="EmptyStatePanel"
-                            Spacing="8"
-                            Padding="24,48"
-                            MaxWidth="360"
-                            HorizontalAlignment="Center"
-                            VerticalAlignment="Center">
-                    <Border Width="48"
-                            Height="48"
-                            CornerRadius="14"
-                            HorizontalAlignment="Center"
-                            Background="{StaticResource PaneEmptyBadgeBgBrush}"
-                            BorderBrush="{StaticResource PaneSubtleBorderBrush}"
-                            BorderThickness="1">
-                        <FontIcon Glyph="&#xE8BD;"
-                                  FontSize="22"
-                                  Foreground="{StaticResource PaneSecondaryTextBrush}"
-                                  HorizontalAlignment="Center"
-                                  VerticalAlignment="Center" />
-                    </Border>
-                    <TextBlock x:Name="EmptyStateTitleText"
-                               Text="No messages yet"
-                               FontSize="14"
-                               FontWeight="SemiBold"
-                               Foreground="{StaticResource PanePrimaryTextBrush}"
-                               HorizontalAlignment="Center"
-                               TextAlignment="Center" />
-                    <TextBlock x:Name="EmptyStateSubtitleText"
-                               Text="Join a channel to chat with participants in this room."
-                               FontSize="12"
-                               Foreground="{StaticResource PaneSecondaryTextBrush}"
-                               HorizontalAlignment="Center"
-                               TextAlignment="Center"
-                               TextWrapping="Wrap" />
-                </StackPanel>
-
-                <!-- Chat Bubble Stack -->
-                <StackPanel x:Name="MessagesListPanel"
-                            Spacing="10"
-                            Padding="16,14,16,16"
-                            VerticalAlignment="Top" />
-            </Grid>
-        </ScrollViewer>
-
-        <!-- Row 2: Bottom Glass Multiline Composer -->
-        <Border Grid.Row="2"
-                Padding="14,10"
-                Background="{StaticResource PaneHeaderBgBrush}"
-                BorderBrush="{StaticResource PaneSubtleBorderBrush}"
-                BorderThickness="0,1,0,0">
-            <StackPanel Spacing="8">
-                <!-- Pending Attachment Thumbnail Strip (56 x 56, CornerRadius 8) -->
-                <ScrollViewer x:Name="PendingAttachmentsStrip"
-                              HorizontalScrollBarVisibility="Auto"
-                              HorizontalScrollMode="Auto"
-                              VerticalScrollBarVisibility="Disabled"
-                              VerticalScrollMode="Disabled"
-                              Visibility="Collapsed">
-                    <StackPanel x:Name="PendingAttachmentsPanel"
-                                Orientation="Horizontal"
+        <!-- Row 1: Scrollable Chat Feed with Floating Liquid Glass Composer Overlay (no hard divider) -->
+        <Grid Grid.Row="1">
+            <ScrollViewer x:Name="MessagesScrollViewer"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
+                          ViewChanged="MessagesScrollViewer_ViewChanged">
+                <Grid>
+                    <!-- Empty State Placeholder -->
+                    <StackPanel x:Name="EmptyStatePanel"
                                 Spacing="8"
-                                Padding="2,2,2,4" />
-                </ScrollViewer>
+                                Padding="24,48,24,104"
+                                MaxWidth="360"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center">
+                        <Border Width="48"
+                                Height="48"
+                                CornerRadius="14"
+                                HorizontalAlignment="Center"
+                                Background="{ThemeResource PaneEmptyBadgeBgBrush}"
+                                BorderBrush="{ThemeResource PaneSubtleBorderBrush}"
+                                BorderThickness="1">
+                            <FontIcon Glyph="&#xE8BD;"
+                                      FontSize="22"
+                                      Foreground="{ThemeResource PaneSecondaryTextBrush}"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                        </Border>
+                        <TextBlock x:Name="EmptyStateTitleText"
+                                   Text="No messages yet"
+                                   FontSize="14"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource PanePrimaryTextBrush}"
+                                   HorizontalAlignment="Center"
+                                   TextAlignment="Center" />
+                        <TextBlock x:Name="EmptyStateSubtitleText"
+                                   Text="Join a channel to chat with participants in this room."
+                                   FontSize="12"
+                                   Foreground="{ThemeResource PaneSecondaryTextBrush}"
+                                   HorizontalAlignment="Center"
+                                   TextAlignment="Center"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
 
-                <Border CornerRadius="20"
-                        Padding="6,4,5,4"
-                        Background="{StaticResource PaneComposerShellBgBrush}"
-                        BorderBrush="{StaticResource PaneSubtleBorderBrush}"
-                        BorderThickness="1">
-                    <Grid ColumnSpacing="6">
+                    <!-- Chat Bubble Stack (extra bottom padding lets latest message sit above floating composer) -->
+                    <StackPanel x:Name="MessagesListPanel"
+                                Spacing="12"
+                                Padding="16,12,16,74"
+                                VerticalAlignment="Top" />
+                </Grid>
+            </ScrollViewer>
+
+            <!-- Floating Rounded Liquid Glass Composer Bar with Soft Bottom Fade (No Hard Divider) -->
+            <Border x:Name="ComposerOverlayBorder"
+                    VerticalAlignment="Bottom"
+                    Padding="14,18,14,10"
+                    BorderThickness="0">
+                <Border.Background>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                        <GradientStop x:Name="ComposerFadeStopTop" Color="#00161618" Offset="0.0" />
+                        <GradientStop x:Name="ComposerFadeStopMid" Color="#BF161618" Offset="0.45" />
+                        <GradientStop x:Name="ComposerFadeStopBottom" Color="#F2161618" Offset="1.0" />
+                    </LinearGradientBrush>
+                </Border.Background>
+
+                <StackPanel Spacing="8">
+                    <!-- Pending Attachment Thumbnail Strip (max 84x58, Stretch=Uniform, CornerRadius 12) -->
+                    <ScrollViewer x:Name="PendingAttachmentsStrip"
+                                  HorizontalScrollBarVisibility="Auto"
+                                  HorizontalScrollMode="Auto"
+                                  VerticalScrollBarVisibility="Disabled"
+                                  VerticalScrollMode="Disabled"
+                                  Visibility="Collapsed">
+                        <StackPanel x:Name="PendingAttachmentsPanel"
+                                    Orientation="Horizontal"
+                                    Spacing="8"
+                                    Padding="2,2,2,4" />
+                    </ScrollViewer>
+
+                    <Grid ColumnSpacing="8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
+                        <!-- Circular 34x34 Glass Attach Button -->
                         <Button x:Name="AttachImageButton"
                                 Grid.Column="0"
                                 Width="34"
@@ -199,47 +246,59 @@
                                 Padding="0"
                                 CornerRadius="17"
                                 VerticalAlignment="Bottom"
-                                Background="Transparent"
-                                BorderThickness="0"
+                                Background="{ThemeResource PaneComposerButtonBgBrush}"
+                                BorderBrush="{ThemeResource PaneComposerBorderBrush}"
+                                BorderThickness="1"
                                 IsEnabled="False"
                                 AutomationProperties.Name="Attach image"
                                 ToolTipService.ToolTip="Attach image (Ctrl+V to paste)"
                                 Click="AttachImageButton_Click">
                             <FontIcon Glyph="&#xEB9F;"
                                       FontSize="15"
-                                      Foreground="{StaticResource PaneAttachIconBrush}"
+                                      Foreground="{ThemeResource PaneAttachIconBrush}"
                                       HorizontalAlignment="Center"
                                       VerticalAlignment="Center" />
                         </Button>
 
-                        <TextBox x:Name="ComposerTextBox"
-                                 Grid.Column="1"
-                                 AcceptsReturn="True"
-                                 TextWrapping="Wrap"
-                                 MaxHeight="120"
-                                 MinHeight="34"
-                                 FontSize="13"
-                                 BorderThickness="0"
-                                 Background="Transparent"
-                                 Foreground="{StaticResource PanePrimaryTextBrush}"
-                                 PlaceholderForeground="{StaticResource PaneTertiaryTextBrush}"
-                                 PlaceholderText="Join a channel to send messages..."
-                                 IsEnabled="False"
-                                 VerticalAlignment="Center"
-                                 TextChanged="ComposerTextBox_TextChanged"
-                                 PreviewKeyDown="ComposerTextBox_PreviewKeyDown">
-                            <TextBox.Resources>
-                                <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
-                                <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
-                                <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
-                                <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="Transparent" />
-                                <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
-                                <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
-                                <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
-                                <SolidColorBrush x:Key="TextControlBorderBrushDisabled" Color="Transparent" />
-                            </TextBox.Resources>
-                        </TextBox>
+                        <!-- Rounded Glass Capsule Text Field -->
+                        <Border x:Name="ComposerFieldBorder"
+                                Grid.Column="1"
+                                CornerRadius="20"
+                                MinHeight="34"
+                                Padding="14,1,14,1"
+                                Background="{ThemeResource PaneComposerFieldBgBrush}"
+                                BorderBrush="{ThemeResource PaneComposerBorderBrush}"
+                                BorderThickness="1">
+                            <TextBox x:Name="ComposerTextBox"
+                                     AcceptsReturn="True"
+                                     TextWrapping="Wrap"
+                                     MaxHeight="120"
+                                     MinHeight="30"
+                                     FontSize="13"
+                                     Padding="0,5,0,5"
+                                     BorderThickness="0"
+                                     Background="Transparent"
+                                     Foreground="{ThemeResource PanePrimaryTextBrush}"
+                                     PlaceholderForeground="{ThemeResource PaneTertiaryTextBrush}"
+                                     PlaceholderText="Join a channel to send messages..."
+                                     IsEnabled="False"
+                                     VerticalAlignment="Center"
+                                     TextChanged="ComposerTextBox_TextChanged"
+                                     PreviewKeyDown="ComposerTextBox_PreviewKeyDown">
+                                <TextBox.Resources>
+                                    <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
+                                    <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                                    <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                                    <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="Transparent" />
+                                    <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
+                                    <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
+                                    <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
+                                    <SolidColorBrush x:Key="TextControlBorderBrushDisabled" Color="Transparent" />
+                                </TextBox.Resources>
+                            </TextBox>
+                        </Border>
 
+                        <!-- Circular 34x34 Send Button (vibrant blue gradient when enabled, muted glass when disabled) -->
                         <Button x:Name="SendButton"
                                 Grid.Column="2"
                                 Width="34"
@@ -247,29 +306,32 @@
                                 Padding="0"
                                 CornerRadius="17"
                                 VerticalAlignment="Bottom"
-                                Background="{StaticResource PaneAccentBlueBrush}"
-                                BorderThickness="0"
+                                Background="{ThemeResource PaneComposerButtonBgBrush}"
+                                BorderBrush="{ThemeResource PaneComposerBorderBrush}"
+                                BorderThickness="1"
                                 IsEnabled="False"
+                                AutomationProperties.Name="Send message"
                                 ToolTipService.ToolTip="Send message (Enter)"
                                 Click="SendButton_Click">
-                            <FontIcon Glyph="&#xE724;"
-                                      FontSize="13"
-                                      Foreground="White"
+                            <FontIcon x:Name="SendButtonIcon"
+                                      Glyph="&#xE74A;"
+                                      FontSize="14"
+                                      Foreground="{ThemeResource PaneTertiaryTextBrush}"
                                       HorizontalAlignment="Center"
                                       VerticalAlignment="Center" />
                         </Button>
                     </Grid>
-                </Border>
-            </StackPanel>
-        </Border>
+                </StackPanel>
+            </Border>
+        </Grid>
 
         <!-- Drag-and-Drop Visual Overlay -->
         <Border x:Name="DropOverlay"
                 Grid.Row="0"
-                Grid.RowSpan="3"
+                Grid.RowSpan="2"
                 Margin="12"
                 CornerRadius="16"
-                Background="{StaticResource PaneDropOverlayBgBrush}"
+                Background="{ThemeResource PaneDropOverlayBgBrush}"
                 BorderBrush="White"
                 BorderThickness="1"
                 IsHitTestVisible="False"

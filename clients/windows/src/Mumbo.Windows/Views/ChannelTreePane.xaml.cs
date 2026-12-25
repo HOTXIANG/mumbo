@@ -72,6 +72,7 @@ public sealed partial class ChannelTreePane : UserControl
     private int _openFlyoutCount;
     private bool _pendingRebuild;
     private bool _animationsEnabled = true;
+    private bool _showHiddenChannels = true;
 
     public ChannelTreePane()
     {
@@ -108,6 +109,22 @@ public sealed partial class ChannelTreePane : UserControl
 
     /// <summary>Current channel switch phase used to render inline switching indicators.</summary>
     public ChannelSwitchPhase? SwitchPhase { get; private set; }
+
+    /// <summary>When false, channels marked hidden are excluded unless active or explicitly searched.</summary>
+    public bool ShowHiddenChannels
+    {
+        get => _showHiddenChannels;
+        set
+        {
+            if (_showHiddenChannels == value)
+            {
+                return;
+            }
+
+            _showHiddenChannels = value;
+            RebuildOrUpdateInPlace(forceRebuild: true);
+        }
+    }
 
     /// <summary>Gets or sets the live case-insensitive search/filter query.</summary>
     public string SearchQuery
@@ -248,6 +265,7 @@ public sealed partial class ChannelTreePane : UserControl
             .Append(SwitchingChannelId ?? string.Empty).Append('|')
             .Append(SwitchPhase?.ToWireName() ?? string.Empty).Append('|')
             .Append(_animationsEnabled ? '1' : '0').Append('|')
+            .Append(_showHiddenChannels ? '1' : '0').Append('|')
             .Append(_searchQuery.Trim()).Append('|');
 
         foreach (ChannelNode root in _channelTree)
@@ -354,6 +372,12 @@ public sealed partial class ChannelTreePane : UserControl
         ref int visibleChannelCount)
     {
         Channel channel = node.Channel;
+        bool isActive = string.Equals(channel.Id, ActiveChannelId, StringComparison.Ordinal);
+        if (!_showHiddenChannels && !isFiltering && channel.Hidden == true && !isActive)
+        {
+            return false;
+        }
+
         IReadOnlyList<ParticipantState> allParticipants = GetParticipants(channel.Id);
 
         bool channelMatches = !isFiltering

@@ -11,11 +11,14 @@
 //!     per-user audio popover (`0%-300%` magnetic snap, local mute, reset),
 //!     create-child-channel row, and PTT hold button when connected.
 //! - **Right content pane**:
-//!   - HeaderBar with glass capsule audio pill (`Deafen` red, `Mute` orange/red,
-//!     `Disconnect` / `Leave` red capsule).
+//!   - HeaderBar with minimal 3-button voice pill (`Mute`, `Deafen`, `Leave`
+//!     only when in voice) plus a single `...` overflow menu carrying all
+//!     secondary actions (`Audio Mixer`, `Preferences`, `Connection Stats`,
+//!     `Create Channel`, `Refresh Channels`, `Disconnect`).
 //!   - Empty `"No Server Connected"` card when disconnected.
-//!   - Selected channel header strip, grouped message bubbles with centered
-//!     system notices, glass composer capsule, and slim voice-status banner.
+//!   - Selected channel header strip, NeoMumble rounded Liquid Glass message
+//!     bubbles (18px radius, aspect-ratio-preserving image previews, centered
+//!     system-event pills), floating capsule composer dock, and slim voice banner.
 //! - **Preferences window** (`adw::PreferencesWindow`): General (Appearance,
 //!   Close-to-Tray) and Audio & VAD (lazy device pickers, gain, transmit mode,
 //!   PTT shortcut, detection mode, live Cairo 3-zone VAD meter, thresholds,
@@ -48,9 +51,11 @@ use mumbo_voice::{formatted_dbfs, AudioDeviceKind};
 
 use crate::api::{should_clear_last_event_id, DecodedSseEvent, MumboApiClient, StdSseTransport};
 use crate::attachments::{
-    generate_client_msg_id, is_valid_attachment_id, AttachmentCache, AttachmentVariant,
-    CreateMessageRequest, MessageFormat, PendingAttachmentItem, PendingAttachmentStatus,
-    ALLOWED_IMAGE_MIME_TYPES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_UPLOAD_BYTES,
+    compute_aspect_fit_dimensions, generate_client_msg_id, is_valid_attachment_id, AttachmentCache,
+    AttachmentVariant, CreateMessageRequest, MessageFormat, PendingAttachmentItem,
+    PendingAttachmentStatus, ALLOWED_IMAGE_MIME_TYPES, IMAGE_MIN_TAP_SIZE, INLINE_IMAGE_MAX_HEIGHT,
+    INLINE_IMAGE_MAX_WIDTH, MAX_ATTACHMENTS_PER_MESSAGE, MAX_UPLOAD_BYTES, PENDING_TILE_MAX_HEIGHT,
+    PENDING_TILE_MAX_WIDTH,
 };
 use crate::hotkey::{PttReleaseReason, PttSource};
 use crate::image_gallery::{
@@ -279,74 +284,215 @@ const NEOMUMBLE_CSS: &str = r#"
     border: 1px solid rgba(255, 59, 48, 0.90);
 }
 
+.mumbo-sidebar {
+    min-width: 240px;
+}
+
+.mumbo-menu-item {
+    border-radius: 8px;
+    padding: 6px 10px;
+}
+
+.mumbo-sender-pill {
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+.mumbo-dark .mumbo-sender-pill {
+    background-color: rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: rgba(245, 245, 247, 0.88);
+}
+.mumbo-light .mumbo-sender-pill {
+    background-color: rgba(255, 255, 255, 0.78);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    color: rgba(28, 28, 30, 0.86);
+}
+
 .mumbo-system-pill {
     border-radius: 999px;
-    padding: 3px 12px;
+    padding: 5px 14px;
     font-size: 11px;
-    opacity: 0.80;
 }
 .mumbo-dark .mumbo-system-pill {
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: rgba(245, 245, 247, 0.80);
 }
 .mumbo-light .mumbo-system-pill {
-    background-color: rgba(0, 0, 0, 0.06);
+    background-color: rgba(255, 255, 255, 0.78);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    color: rgba(28, 28, 30, 0.78);
 }
 .mumbo-msg-outgoing {
-    border-radius: 16px;
-    padding: 8px 12px;
-    background-color: #0a84ff;
+    border-radius: 18px;
+    padding: 9px 14px;
+    background-color: #0d82ff;
+    background-image: linear-gradient(180deg, #148aff 0%, #0570f5 100%);
     color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    box-shadow: 0 2px 6px rgba(5, 112, 245, 0.24);
+}
+.mumbo-msg-outgoing link {
+    color: #ffffff;
+    text-decoration: underline;
 }
 .mumbo-msg-incoming {
-    border-radius: 16px;
-    padding: 8px 12px;
+    border-radius: 18px;
+    padding: 9px 14px;
 }
 .mumbo-dark .mumbo-msg-incoming {
-    background-color: rgba(255, 255, 255, 0.10);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: rgba(255, 255, 255, 0.11);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #f5f5f7;
 }
 .mumbo-light .mumbo-msg-incoming {
-    background-color: rgba(255, 255, 255, 0.88);
+    background-color: rgba(255, 255, 255, 0.84);
     border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    color: #1c1c1e;
+}
+.mumbo-msg-friend {
+    border-radius: 18px;
+    padding: 9px 14px;
+}
+.mumbo-dark .mumbo-msg-friend {
+    background-color: rgba(255, 55, 95, 0.22);
+    border: 1px solid rgba(255, 55, 95, 0.36);
+    color: #f5f5f7;
+}
+.mumbo-light .mumbo-msg-friend {
+    background-color: rgba(255, 45, 85, 0.12);
+    border: 1px solid rgba(255, 45, 85, 0.36);
+    box-shadow: 0 1px 4px rgba(255, 45, 85, 0.08);
+    color: #1c1c1e;
+}
+.mumbo-msg-dm {
+    border-radius: 18px;
+    padding: 9px 14px;
+}
+.mumbo-dark .mumbo-msg-dm {
+    background-color: rgba(175, 82, 222, 0.22);
+    border: 1px solid rgba(191, 90, 242, 0.42);
+    color: #f5f5f7;
+}
+.mumbo-light .mumbo-msg-dm {
+    background-color: rgba(175, 82, 222, 0.12);
+    border: 1px solid rgba(175, 82, 222, 0.42);
+    box-shadow: 0 1px 4px rgba(175, 82, 222, 0.08);
+    color: #1c1c1e;
+}
+.mumbo-msg-failed {
+    border-radius: 18px;
+    padding: 9px 14px;
+}
+.mumbo-dark .mumbo-msg-failed {
+    background-color: rgba(255, 69, 58, 0.22);
+    border: 1px solid rgba(255, 69, 58, 0.48);
+    color: #f5f5f7;
+}
+.mumbo-light .mumbo-msg-failed {
+    background-color: rgba(255, 59, 48, 0.12);
+    border: 1px solid rgba(255, 59, 48, 0.48);
+    color: #1c1c1e;
+}
+.mumbo-composer-dock {
+    padding: 0;
+}
+.mumbo-dark .mumbo-composer-dock {
+    background-image: linear-gradient(180deg, rgba(22, 22, 24, 0.0) 0%, rgba(22, 22, 24, 0.86) 65%);
+}
+.mumbo-light .mumbo-composer-dock {
+    background-image: linear-gradient(180deg, rgba(245, 245, 247, 0.0) 0%, rgba(245, 245, 247, 0.90) 65%);
 }
 .mumbo-composer-capsule {
+    border-radius: 22px;
+    padding: 0;
+}
+.mumbo-composer-icon-btn {
+    min-width: 34px;
+    min-height: 34px;
     border-radius: 999px;
-    padding: 4px 10px;
+    padding: 0;
 }
-.mumbo-dark .mumbo-composer-capsule {
-    background-color: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+.mumbo-dark .mumbo-composer-icon-btn {
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #f5f5f7;
 }
-.mumbo-light .mumbo-composer-capsule {
+.mumbo-light .mumbo-composer-icon-btn {
     background-color: rgba(255, 255, 255, 0.88);
     border: 1px solid rgba(0, 0, 0, 0.10);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+    color: #1c1c1e;
+}
+.mumbo-composer-field {
+    border-radius: 20px;
+    min-height: 34px;
+    padding: 4px 14px;
+    box-shadow: none;
+}
+.mumbo-dark .mumbo-composer-field {
+    background-color: rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #f5f5f7;
+}
+.mumbo-light .mumbo-composer-field {
+    background-color: rgba(255, 255, 255, 0.88);
+    border: 1px solid rgba(0, 0, 0, 0.10);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    color: #1c1c1e;
+}
+.mumbo-composer-field:focus-within {
+    border: 1.5px solid rgba(10, 132, 255, 0.55);
+}
+.mumbo-composer-send-btn {
+    min-width: 34px;
+    min-height: 34px;
+    border-radius: 999px;
+    padding: 0;
+    background-color: #0d82ff;
+    background-image: linear-gradient(180deg, #148aff 0%, #0570f5 100%);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    box-shadow: 0 2px 6px rgba(5, 112, 245, 0.32);
+}
+.mumbo-composer-send-btn:disabled {
+    background-image: none;
+    box-shadow: none;
+    opacity: 0.45;
 }
 .mumbo-drop-active {
     border: 1.5px solid #0a84ff;
     background-color: rgba(10, 132, 255, 0.08);
 }
 .mumbo-attach-card {
-    border-radius: 12px;
+    border-radius: 16px;
     padding: 0;
-    min-width: 220px;
-    min-height: 150px;
+    min-width: 44px;
+    min-height: 44px;
     overflow: hidden;
 }
 .mumbo-dark .mumbo-attach-card {
-    background-color: rgba(58, 58, 60, 0.90);
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    background-color: rgba(58, 58, 60, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.24);
 }
 .mumbo-light .mumbo-attach-card {
-    background-color: rgba(229, 229, 234, 0.95);
+    background-color: rgba(255, 255, 255, 0.72);
     border: 1px solid rgba(0, 0, 0, 0.10);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
 }
 .mumbo-pending-strip {
     padding: 4px 0;
 }
 .mumbo-pending-thumb {
-    border-radius: 8px;
-    min-width: 56px;
-    min-height: 56px;
+    border-radius: 12px;
+    min-width: 44px;
+    min-height: 44px;
     overflow: hidden;
 }
 .mumbo-dark .mumbo-pending-thumb {
@@ -922,6 +1068,7 @@ struct Widgets {
     deafen_button: gtk::ToggleButton,
     disconnect_button: gtk::Button,
     refresh_button: gtk::Button,
+    create_channel_menu_button: gtk::Button,
     audio_pill: gtk::Box,
     ptt_button: gtk::Button,
     voice_banner: gtk::Box,
@@ -932,7 +1079,6 @@ struct Widgets {
     loopback_banner_rtt: gtk::Label,
     loopback_banner_prefs: gtk::Button,
     loopback_banner_stop: gtk::Button,
-    mixer_toggle_button: gtk::ToggleButton,
     switch_progress_bar: gtk::ProgressBar,
     switch_status_pill: gtk::Box,
     switch_status_spinner: gtk::Spinner,
@@ -1118,6 +1264,8 @@ pub fn build_main_window(app: &adw::Application) {
     sidebar_stack.set_visible_child_name("welcome");
 
     let sidebar_toolbar = adw::ToolbarView::new();
+    sidebar_toolbar.add_css_class("mumbo-sidebar");
+    sidebar_toolbar.set_size_request(240, -1);
     sidebar_toolbar.add_top_bar(&sidebar_header);
     sidebar_toolbar.set_content(Some(&sidebar_stack));
 
@@ -1126,28 +1274,33 @@ pub fn build_main_window(app: &adw::Application) {
         .child(&sidebar_toolbar)
         .build();
 
-    // Decluttered content titlebar matching Apple benchmark (at most 6 controls):
-    // [Mute] [Deafen] [Leave*] [Audio Mixer] [Preferences] [More].
+    // Minimal 3-button titlebar + single overflow menu (`...`) matching Apple #472/#474:
+    // [Mute] [Deafen] [Leave*] [...]
     let content_title = adw::WindowTitle::new("Mumbo", "Welcome");
     let content_header = adw::HeaderBar::new();
     content_header.set_title_widget(Some(&content_title));
 
-    let server_info_button = gtk::Button::with_label("Connection Stats & Server Info");
-    server_info_button.add_css_class("flat");
-    let refresh_button = gtk::Button::with_label("Refresh Channels");
-    refresh_button.add_css_class("flat");
+    let mixer_menu_button = make_overflow_menu_button("Audio Mixer…", false);
+    let preferences_menu_button = make_overflow_menu_button("Preferences…", false);
+    preferences_menu_button.set_tooltip_text(Some("Preferences (Ctrl+,)"));
+    let server_info_button = make_overflow_menu_button("Connection Stats & Server Info", false);
+    let create_channel_menu_button = make_overflow_menu_button("Create Channel", false);
+    create_channel_menu_button.set_sensitive(false);
+    let refresh_button = make_overflow_menu_button("Refresh Channels", false);
     refresh_button.set_sensitive(false);
-    let disconnect_button = gtk::Button::with_label("Disconnect from Server");
-    disconnect_button.add_css_class("flat");
-    disconnect_button.add_css_class("destructive-action");
+    let disconnect_button = make_overflow_menu_button("Disconnect from Server", true);
     disconnect_button.set_sensitive(false);
 
-    let more_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let more_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
     more_menu_box.set_margin_start(6);
     more_menu_box.set_margin_end(6);
     more_menu_box.set_margin_top(6);
     more_menu_box.set_margin_bottom(6);
+    more_menu_box.append(&mixer_menu_button);
+    more_menu_box.append(&preferences_menu_button);
     more_menu_box.append(&server_info_button);
+    more_menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    more_menu_box.append(&create_channel_menu_button);
     more_menu_box.append(&refresh_button);
     more_menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     more_menu_box.append(&disconnect_button);
@@ -1155,18 +1308,9 @@ pub fn build_main_window(app: &adw::Application) {
     more_popover.set_child(Some(&more_menu_box));
     let more_button = gtk::MenuButton::new();
     more_button.set_icon_name("view-more-symbolic");
-    more_button.set_tooltip_text(Some("More"));
+    more_button.set_tooltip_text(Some("More Actions"));
     more_button.set_popover(Some(&more_popover));
     content_header.pack_end(&more_button);
-
-    let settings_button = gtk::Button::from_icon_name("emblem-system-symbolic");
-    settings_button.set_tooltip_text(Some("Preferences (Ctrl+,)"));
-    content_header.pack_end(&settings_button);
-
-    let mixer_toggle_button = gtk::ToggleButton::new();
-    mixer_toggle_button.set_icon_name("multimedia-volume-control-symbolic");
-    mixer_toggle_button.set_tooltip_text(Some("Audio Plugin Mixer"));
-    content_header.pack_end(&mixer_toggle_button);
 
     let loopback_banner = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     loopback_banner.add_css_class("accent");
@@ -1340,10 +1484,10 @@ pub fn build_main_window(app: &adw::Application) {
     channel_strip.append(&join_button);
     channel_strip.append(&delete_button);
 
-    let messages_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let messages_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
     messages_box.set_margin_start(16);
     messages_box.set_margin_end(16);
-    messages_box.set_margin_top(10);
+    messages_box.set_margin_top(12);
     messages_box.set_margin_bottom(12);
 
     let messages_scroll = gtk::ScrolledWindow::new();
@@ -1353,8 +1497,8 @@ pub fn build_main_window(app: &adw::Application) {
 
     let pending_attachments_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     pending_attachments_box.add_css_class("mumbo-pending-strip");
-    pending_attachments_box.set_margin_start(16);
-    pending_attachments_box.set_margin_end(16);
+    pending_attachments_box.set_margin_start(14);
+    pending_attachments_box.set_margin_end(14);
 
     let pending_attachments_scroll = gtk::ScrolledWindow::new();
     pending_attachments_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
@@ -1365,27 +1509,36 @@ pub fn build_main_window(app: &adw::Application) {
     let attach_button = gtk::Button::from_icon_name("image-x-generic-symbolic");
     attach_button.set_tooltip_text(Some("Attach image (PNG, JPEG, WebP, GIF)"));
     attach_button.add_css_class("flat");
-    attach_button.add_css_class("circular");
+    attach_button.add_css_class("mumbo-composer-icon-btn");
+    attach_button.set_size_request(34, 34);
+    attach_button.set_valign(gtk::Align::Center);
 
     let message_entry = gtk::Entry::new();
     message_entry.set_placeholder_text(Some("Type a message…"));
     message_entry.set_hexpand(true);
-    message_entry.add_css_class("flat");
+    message_entry.set_has_frame(false);
+    message_entry.add_css_class("mumbo-composer-field");
 
     let message_send_button = gtk::Button::from_icon_name("go-up-symbolic");
     message_send_button.set_tooltip_text(Some("Send message"));
-    message_send_button.add_css_class("circular");
-    message_send_button.add_css_class("suggested-action");
+    message_send_button.add_css_class("mumbo-composer-send-btn");
+    message_send_button.set_size_request(34, 34);
+    message_send_button.set_valign(gtk::Align::Center);
 
     let composer_capsule = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     composer_capsule.add_css_class("mumbo-composer-capsule");
-    composer_capsule.set_margin_start(16);
-    composer_capsule.set_margin_end(16);
-    composer_capsule.set_margin_top(6);
-    composer_capsule.set_margin_bottom(8);
+    composer_capsule.set_margin_start(14);
+    composer_capsule.set_margin_end(14);
+    composer_capsule.set_margin_top(10);
+    composer_capsule.set_margin_bottom(10);
     composer_capsule.append(&attach_button);
     composer_capsule.append(&message_entry);
     composer_capsule.append(&message_send_button);
+
+    let composer_dock = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    composer_dock.add_css_class("mumbo-composer-dock");
+    composer_dock.append(&pending_attachments_scroll);
+    composer_dock.append(&composer_capsule);
 
     let voice_banner_icon = gtk::Image::from_icon_name("audio-input-microphone-symbolic");
     let voice_banner_label = gtk::Label::new(Some(
@@ -1402,8 +1555,7 @@ pub fn build_main_window(app: &adw::Application) {
     detail_pane.append(&channel_strip);
     detail_pane.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     detail_pane.append(&messages_scroll);
-    detail_pane.append(&pending_attachments_scroll);
-    detail_pane.append(&composer_capsule);
+    detail_pane.append(&composer_dock);
     detail_pane.append(&voice_banner);
 
     let content_stack = gtk::Stack::new();
@@ -1425,8 +1577,8 @@ pub fn build_main_window(app: &adw::Application) {
     let split_view = adw::NavigationSplitView::builder()
         .sidebar(&sidebar_page)
         .content(&content_page)
-        .min_sidebar_width(260.0)
-        .max_sidebar_width(380.0)
+        .min_sidebar_width(240.0)
+        .max_sidebar_width(400.0)
         .build();
 
     let toast_overlay = adw::ToastOverlay::new();
@@ -1477,6 +1629,7 @@ pub fn build_main_window(app: &adw::Application) {
         deafen_button,
         disconnect_button,
         refresh_button,
+        create_channel_menu_button,
         audio_pill,
         ptt_button,
         voice_banner,
@@ -1487,7 +1640,6 @@ pub fn build_main_window(app: &adw::Application) {
         loopback_banner_rtt,
         loopback_banner_prefs,
         loopback_banner_stop,
-        mixer_toggle_button,
         switch_progress_bar,
         switch_status_pill,
         switch_status_spinner,
@@ -1633,7 +1785,8 @@ pub fn build_main_window(app: &adw::Application) {
         &save_bookmark_button,
         &create_button,
         &search_entry,
-        &settings_button,
+        &mixer_menu_button,
+        &preferences_menu_button,
         &server_info_button,
         &more_popover,
     );
@@ -1968,6 +2121,19 @@ fn wire_app_actions(app: &adw::Application, ctx: &Rc<UiContext>) {
     app.set_accels_for_action("app.quit", &["<Ctrl>q"]);
 }
 
+fn make_overflow_menu_button(label: &str, destructive: bool) -> gtk::Button {
+    let lbl = gtk::Label::new(Some(label));
+    lbl.set_xalign(0.0);
+    let btn = gtk::Button::new();
+    btn.set_child(Some(&lbl));
+    btn.add_css_class("flat");
+    btn.add_css_class("mumbo-menu-item");
+    if destructive {
+        btn.add_css_class("destructive-action");
+    }
+    btn
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wire_signals(
     ctx: &Rc<UiContext>,
@@ -1975,15 +2141,40 @@ fn wire_signals(
     save_bookmark_button: &gtk::Button,
     create_button: &gtk::Button,
     search_entry: &gtk::SearchEntry,
-    settings_button: &gtk::Button,
+    mixer_menu_button: &gtk::Button,
+    preferences_menu_button: &gtk::Button,
     server_info_button: &gtk::Button,
     more_popover: &gtk::Popover,
 ) {
-    // Preferences button.
+    // Audio Mixer action inside the titlebar overflow menu.
+    let ctx_mx = Rc::clone(ctx);
+    let pop_mx = more_popover.clone();
+    mixer_menu_button.connect_clicked(move |_| {
+        pop_mx.popdown();
+        present_audio_mixer_window(&ctx_mx);
+    });
+
+    // Preferences action inside the titlebar overflow menu.
     let ctx_p = Rc::clone(ctx);
-    settings_button.connect_clicked(move |_| {
+    let pop_pref = more_popover.clone();
+    preferences_menu_button.connect_clicked(move |_| {
+        pop_pref.popdown();
         present_preferences_window(&ctx_p, PreferencesTab::General);
     });
+
+    // Create Channel action inside the titlebar overflow menu.
+    let ctx_new_ch = Rc::clone(ctx);
+    let pop_new_ch = more_popover.clone();
+    ctx.widgets
+        .create_channel_menu_button
+        .connect_clicked(move |_| {
+            pop_new_ch.popdown();
+            ctx_new_ch
+                .widgets
+                .sidebar_stack
+                .set_visible_child_name("channels");
+            ctx_new_ch.widgets.new_channel_entry.grab_focus();
+        });
 
     // Server Info action inside the titlebar More popover.
     let ctx_info = Rc::clone(ctx);
@@ -2008,31 +2199,6 @@ fn wire_signals(
             .use_markup(false)
             .build();
         ctx_info.widgets.toast_overlay.add_toast(widget);
-    });
-
-    // Standalone Audio Mixer singleton window toggle.
-    let ctx_mx = Rc::clone(ctx);
-    ctx.widgets.mixer_toggle_button.connect_toggled(move |btn| {
-        if ctx_mx.syncing_mixer.get() {
-            return;
-        }
-        if btn.is_active() {
-            present_audio_mixer_window(&ctx_mx);
-        } else {
-            let existing = ctx_mx
-                .mixer_widgets
-                .borrow()
-                .as_ref()
-                .map(|mw| mw.window.clone());
-            if let Some(win) = existing {
-                win.close();
-            } else if let Ok(mut state) = ctx_mx.session.lock() {
-                state.close_audio_mixer();
-                let snap = state.snapshot();
-                drop(state);
-                apply_snapshot(&ctx_mx, snap);
-            }
-        }
     });
 
     // Save bookmark button.
@@ -3838,6 +4004,9 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     ctx.widgets
         .refresh_button
         .set_sensitive(snapshot.is_connected);
+    ctx.widgets
+        .create_channel_menu_button
+        .set_sensitive(snapshot.is_connected);
     ctx.widgets.audio_pill.set_visible(true);
 
     let subtitle = if let Some(info) = &snapshot.server_info {
@@ -3861,11 +4030,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     )));
     *ctx.syncing_audio.borrow_mut() = false;
 
-    // Sync standalone Audio Mixer window toggle state and widgets.
-    let mixer_open = ctx.mixer_widgets.borrow().is_some();
-    ctx.syncing_mixer.set(true);
-    ctx.widgets.mixer_toggle_button.set_active(mixer_open);
-    ctx.syncing_mixer.set(false);
+    // Sync standalone Audio Mixer window widgets.
     sync_mixer_widgets(ctx, &snapshot);
 
     let lb_active = snapshot.loopback.mode.is_active();
@@ -4656,23 +4821,44 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
             } else {
                 gtk::Align::Start
             });
+            if msg.is_local {
+                group.set_margin_start(48);
+            } else {
+                group.set_margin_end(48);
+            }
 
             if show_header {
-                let header = gtk::Label::new(Some(&format!(
-                    "{} · {}",
-                    msg.sender_display_name, msg.timestamp_label
-                )));
-                header.add_css_class("caption");
-                header.add_css_class("dim-label");
-                header.set_xalign(if msg.is_local { 1.0 } else { 0.0 });
+                let header_text = if msg.is_direct {
+                    if msg.is_local {
+                        let peer = msg.direct_peer.as_deref().unwrap_or("User");
+                        format!("PM to {peer} · {}", msg.timestamp_label)
+                    } else {
+                        format!(
+                            "PM from {} · {}",
+                            msg.sender_display_name, msg.timestamp_label
+                        )
+                    }
+                } else {
+                    format!("{} · {}", msg.sender_display_name, msg.timestamp_label)
+                };
+                let header = gtk::Label::new(Some(&header_text));
+                header.add_css_class("mumbo-sender-pill");
+                header.set_halign(if msg.is_local {
+                    gtk::Align::End
+                } else {
+                    gtk::Align::Start
+                });
                 group.append(&header);
             }
 
             if !msg.body.is_empty() {
                 let bubble = gtk::Label::new(Some(&msg.body));
                 bubble.set_wrap(true);
+                bubble.set_selectable(true);
                 bubble.set_xalign(0.0);
-                bubble.add_css_class(if msg.is_local {
+                bubble.add_css_class(if msg.is_direct {
+                    "mumbo-msg-dm"
+                } else if msg.is_local {
                     "mumbo-msg-outgoing"
                 } else {
                     "mumbo-msg-incoming"
@@ -4763,20 +4949,55 @@ fn build_attachment_card(
     gallery_ids: &[String],
     initial_index: usize,
 ) -> gtk::Button {
+    let (server_url, identity, api_client, bearer_token, known_dims) = match ctx.session.lock() {
+        Ok(guard) => {
+            let (url, id) = guard
+                .active_bookmark()
+                .map(|b| (b.base_url.clone(), b.identity.clone()))
+                .unwrap_or_default();
+            let dims = guard
+                .attachment_metadata_map()
+                .get(attachment_id)
+                .map(|m| (m.width, m.height));
+            (
+                url,
+                id,
+                guard.api_client(),
+                guard.active_join_token().map(str::to_string),
+                dims,
+            )
+        }
+        Err(_) => (String::new(), String::new(), None, None, None),
+    };
+
+    let (init_w, init_h) = known_dims
+        .and_then(|(w, h)| {
+            compute_aspect_fit_dimensions(w, h, INLINE_IMAGE_MAX_WIDTH, INLINE_IMAGE_MAX_HEIGHT)
+        })
+        .unwrap_or((180, 135));
+    let has_known_dims = known_dims
+        .and_then(|(w, h)| {
+            compute_aspect_fit_dimensions(w, h, INLINE_IMAGE_MAX_WIDTH, INLINE_IMAGE_MAX_HEIGHT)
+        })
+        .is_some();
+
     let button = gtk::Button::new();
     button.add_css_class("mumbo-attach-card");
     button.add_css_class("flat");
-    button.set_size_request(220, 150);
+    button.set_size_request(
+        init_w.max(IMAGE_MIN_TAP_SIZE) as i32,
+        init_h.max(IMAGE_MIN_TAP_SIZE) as i32,
+    );
     button.set_overflow(gtk::Overflow::Hidden);
     button.set_tooltip_text(Some("Click to open full-screen gallery"));
 
     let overlay = gtk::Overlay::new();
-    overlay.set_size_request(220, 150);
+    overlay.set_size_request(init_w as i32, init_h as i32);
 
     let picture = gtk::Picture::new();
-    picture.set_content_fit(gtk::ContentFit::Cover);
+    picture.set_content_fit(gtk::ContentFit::Contain);
     picture.set_can_shrink(true);
-    picture.set_size_request(220, 150);
+    picture.set_size_request(init_w as i32, init_h as i32);
     picture.set_visible(false);
     overlay.set_child(Some(&picture));
 
@@ -4803,24 +5024,10 @@ fn build_attachment_card(
 
     button.set_child(Some(&overlay));
 
-    let (server_url, identity, api_client, bearer_token) = match ctx.session.lock() {
-        Ok(guard) => {
-            let (url, id) = guard
-                .active_bookmark()
-                .map(|b| (b.base_url.clone(), b.identity.clone()))
-                .unwrap_or_default();
-            (
-                url,
-                id,
-                guard.api_client(),
-                guard.active_join_token().map(str::to_string),
-            )
-        }
-        Err(_) => (String::new(), String::new(), None, None),
-    };
-
     let expected_cache_gen = ctx.attachment_cache.generation();
     let cache_for_cb = Arc::clone(&ctx.attachment_cache);
+    let btn_done = button.clone();
+    let overlay_done = overlay.clone();
     let pic_done = picture.clone();
     let spin_done = spinner.clone();
     let fail_done = fail_box.clone();
@@ -4841,6 +5048,21 @@ fn build_attachment_card(
             match res {
                 Ok((bytes, mime)) => {
                     if let Some(tex) = texture_from_bytes(&bytes, Some(&mime)) {
+                        if !has_known_dims {
+                            if let Some((fit_w, fit_h)) = compute_aspect_fit_dimensions(
+                                tex.width().max(0) as u32,
+                                tex.height().max(0) as u32,
+                                INLINE_IMAGE_MAX_WIDTH,
+                                INLINE_IMAGE_MAX_HEIGHT,
+                            ) {
+                                pic_done.set_size_request(fit_w as i32, fit_h as i32);
+                                overlay_done.set_size_request(fit_w as i32, fit_h as i32);
+                                btn_done.set_size_request(
+                                    fit_w.max(IMAGE_MIN_TAP_SIZE) as i32,
+                                    fit_h.max(IMAGE_MIN_TAP_SIZE) as i32,
+                                );
+                            }
+                        }
                         pic_done.set_paintable(Some(&tex));
                         pic_done.set_visible(true);
                         fail_done.set_visible(false);
@@ -4920,20 +5142,41 @@ fn rebuild_pending_attachments(ctx: &Rc<UiContext>) {
 
     ctx.widgets.pending_attachments_scroll.set_visible(true);
     for item in &items {
+        let decoded_tex = if !item.compressed_bytes.is_empty() {
+            texture_from_bytes(&item.compressed_bytes, Some(&item.mime_type))
+        } else {
+            None
+        };
+        let (src_w, src_h) = if item.width > 0 && item.height > 0 {
+            (item.width, item.height)
+        } else if let Some(ref tex) = decoded_tex {
+            (tex.width().max(0) as u32, tex.height().max(0) as u32)
+        } else {
+            (0, 0)
+        };
+        let (tile_w, tile_h) = compute_aspect_fit_dimensions(
+            src_w,
+            src_h,
+            PENDING_TILE_MAX_WIDTH,
+            PENDING_TILE_MAX_HEIGHT,
+        )
+        .unwrap_or((58, 58));
+
         let overlay = gtk::Overlay::new();
         overlay.add_css_class("mumbo-pending-thumb");
-        overlay.set_size_request(56, 56);
+        overlay.set_size_request(
+            tile_w.max(IMAGE_MIN_TAP_SIZE) as i32,
+            tile_h.max(IMAGE_MIN_TAP_SIZE) as i32,
+        );
         overlay.set_overflow(gtk::Overflow::Hidden);
         overlay.set_tooltip_text(Some(&item.filename));
 
         let thumb = gtk::Picture::new();
-        thumb.set_content_fit(gtk::ContentFit::Cover);
+        thumb.set_content_fit(gtk::ContentFit::Contain);
         thumb.set_can_shrink(true);
-        thumb.set_size_request(56, 56);
-        if !item.compressed_bytes.is_empty() {
-            if let Some(tex) = texture_from_bytes(&item.compressed_bytes, Some(&item.mime_type)) {
-                thumb.set_paintable(Some(&tex));
-            }
+        thumb.set_size_request(tile_w as i32, tile_h as i32);
+        if let Some(ref tex) = decoded_tex {
+            thumb.set_paintable(Some(tex));
         }
         overlay.set_child(Some(&thumb));
 
