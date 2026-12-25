@@ -25,6 +25,10 @@ bvc-l2b-onnx = []
 # Strictly outside `default = []` so default CI builds stay offline and free
 # of C++ ONNX Runtime dependencies.
 neural-aes-onnx = []
+# Optional L2a local speaker-embedding extractor hook (ADR 0006, Issue #434).
+# Strictly outside `default = []` so default CI builds stay offline and free
+# of C++ ONNX Runtime dependencies.
+bvc-l2a-onnx = []
 # Optional on-device neural noise suppression feature gates (ADR 0006, Issue #432).
 # Kept strictly outside `default = []` so default CI stays offline, zero-weight,
 # and free of C++ ONNX Runtime / HDF5 / heavy inference crates.
