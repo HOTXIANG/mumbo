@@ -2493,11 +2493,22 @@ public final class MumboSessionStore: ObservableObject {
 
     // MARK: - 4-Whitelist Audio Ownership Leases
 
+    public var microphonePermissionStatus: MumboAudioPermissionStatus {
+        audioSessionCoordinator.currentPermissionStatus
+    }
+
     public func acquireAudioLease(
         _ lease: MumboAudioOwnershipLease,
         preserveToken: MumboAudioPreserveToken? = nil
     ) throws {
         try audioSessionCoordinator.acquire(lease, preserveToken: preserveToken)
+    }
+
+    public func acquireAudioLeaseWithPermissionCheck(
+        _ lease: MumboAudioOwnershipLease,
+        preserveToken: MumboAudioPreserveToken? = nil
+    ) async throws {
+        try await audioSessionCoordinator.acquireWithPermissionCheck(lease, preserveToken: preserveToken)
     }
 
     public func releaseAudioLease(_ lease: MumboAudioOwnershipLease) {
@@ -2516,6 +2527,10 @@ public final class MumboSessionStore: ObservableObject {
 
     public func enterVADOnboarding(preserveToken: MumboAudioPreserveToken? = nil) throws {
         try audioSessionCoordinator.enterVADOnboarding(preserveToken: preserveToken)
+    }
+
+    public func enterVADOnboardingWithPermissionCheck(preserveToken: MumboAudioPreserveToken? = nil) async throws {
+        try await audioSessionCoordinator.acquireWithPermissionCheck(.vadOnboarding, preserveToken: preserveToken)
     }
 
     public func exitVADOnboarding(unconsumedToken: MumboAudioPreserveToken? = nil) {
@@ -4128,7 +4143,9 @@ public final class MumboSessionStore: ObservableObject {
         if isDeafened != previousDeafened {
             voiceTransport.setLoopbackOutputMuted(isDeafened)
         }
-        let nextLocalAudioLevel = (isMuted || isDeafened || isServerMuted || isServerDeafened || isChannelUplinkPausedForLoopback) ? Float(0.0) : voiceTransport.localAudioLevel
+        let isLocalMonitorOnly = (audioSessionCoordinator.currentMode == .localMonitor)
+        let suppressLocalLevel = !isLocalMonitorOnly && (isMuted || isDeafened || isServerMuted || isServerDeafened || isChannelUplinkPausedForLoopback)
+        let nextLocalAudioLevel = suppressLocalLevel ? Float(0.0) : voiceTransport.localAudioLevel
         if localAudioLevel != nextLocalAudioLevel {
             localAudioLevel = nextLocalAudioLevel
         }

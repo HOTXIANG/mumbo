@@ -27,10 +27,15 @@ private struct MumboPresetDocument: FileDocument {
 public struct AudioPluginMixerView: View {
     @ObservedObject var rackManager: AudioPluginRackManager
     @ObservedObject var store: MumboSessionStore
+    public let backTitle: String
+    public let onBack: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedTrack: MumboTrackKey = .input
     @State private var meterSnapshot: MumboAudioRackMeterSnapshot = .empty
+    @State private var audioMode: MumboAudioSessionCategoryMode = .idleAmbient
+    @State private var isMixerVisible = false
+    @State private var permissionErrorMessage: String?
     @State private var showingPicker = false
     @State private var editingPlugin: MumboTrackPlugin?
     @State private var showingSavePresetAlert = false
@@ -42,9 +47,16 @@ public struct AudioPluginMixerView: View {
     @State private var categoryOverridePlugin: MumboTrackPlugin?
     @State private var customCategoryName: String = ""
 
-    public init(rackManager: AudioPluginRackManager, store: MumboSessionStore) {
+    public init(
+        rackManager: AudioPluginRackManager,
+        store: MumboSessionStore,
+        backTitle: String = "Channels",
+        onBack: (() -> Void)? = nil
+    ) {
         self.rackManager = rackManager
         self.store = store
+        self.backTitle = backTitle
+        self.onBack = onBack
     }
 
     private var trackKey: String { selectedTrack.rawKey }
@@ -53,45 +65,33 @@ public struct AudioPluginMixerView: View {
     private var canRestorePrevious: Bool { rackManager.canRestorePreviousChain(for: trackKey) }
 
     public var body: some View {
-        NavigationStack {
-            Group {
-                #if os(macOS)
-                HStack(spacing: 0) {
-                    trackSidebar
-                        .frame(width: 220)
-                    Divider()
-                    detailPane
-                }
-                #else
-                VStack(spacing: 0) {
-                    compactTrackStrip
-                    Divider()
-                    detailPane
-                }
-                #endif
+        VStack(spacing: 0) {
+            standaloneHeader
+            Divider()
+
+            if let permissionErrorMessage {
+                permissionBanner(message: permissionErrorMessage)
             }
-            .background(Color.secondarySystemBackground)
-            .navigationTitle("Audio Plugin Mixer")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        showingPicker = true
-                    } label: {
-                        Label("Add Plugin", systemImage: "plus")
+
+            GeometryReader { proxy in
+                if proxy.size.width >= 680 {
+                    HStack(spacing: 0) {
+                        trackSidebar
+                            .frame(width: 228)
+                        Divider()
+                        detailPane
                     }
-                    .disabled(slots.count >= MumboAudioRackConfig.maxInsertSlots)
+                } else {
+                    VStack(spacing: 0) {
+                        compactTrackStrip
+                        Divider()
+                        detailPane
+                    }
                 }
             }
         }
-        #if os(macOS)
-        .frame(minWidth: 760, minHeight: 540)
-        #endif
+        .background(Color.secondarySystemBackground)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: $showingPicker) {
             AudioPluginPickerSheet(rackManager: rackManager, trackKey: trackKey) { discovered in
                 Task { await rackManager.addPlugin(discovered, to: trackKey) }
@@ -157,14 +157,143 @@ public struct AudioPluginMixerView: View {
             }
             while !Task.isCancelled {
                 meterSnapshot = store.voiceTransport.rackMeterSnapshot
+                audioMode = store.audioSessionCoordinator.currentMode
                 try? await Task.sleep(for: .milliseconds(40))
             }
         }
         .onAppear {
-            try? store.acquireAudioLease(.audioMixer)
+            isMixerVisible = true
+            audioMode = store.audioSessionCoordinator.currentMode
+            activateMixerLease()
         }
         .onDisappear {
+            isMixerVisible = false
             store.releaseAudioLease(.audioMixer)
+        }
+    }
+
+    // MARK: - Standalone Page Header & Permission Guidance
+
+    private var audioModeLabel: String {
+        switch audioMode {
+        case .localMonitor: return "Local Monitor"
+        case .activeVoiceCall: return "In Call"
+        case .idleAmbient: return "Mic Idle"
+        }
+    }
+
+    private var audioModeDotColor: Color {
+        switch audioMode {
+        case .localMonitor, .activeVoiceCall: return .green
+        case .idleAmbient: return .secondary
+        }
+    }
+
+    private var standaloneHeader: some View {
+        HStack(spacing: 12) {
+            Button {
+                InteractionFeedback.action()
+                if let onBack {
+                    onBack()
+                } else {
+                    dismiss()
+                }
+            } label: {
+                Label(backTitle, systemImage: "chevron.left")
+                    .font(.subheadline.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityLabel("Back to \(backTitle)")
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Audio Plugin Mixer")
+                    .font(.headline)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(audioModeDotColor)
+                        .frame(width: 7, height: 7)
+                    Text(audioModeLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if audioMode == .localMonitor {
+                        Text("· Zero network uplink")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+
+            Spacer()
+
+            Button {
+                showingPicker = true
+            } label: {
+                Label("Add Plugin", systemImage: "plus")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(slots.count >= MumboAudioRackConfig.maxInsertSlots)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.regularMaterial)
+    }
+
+    private func permissionBanner(message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.14))
+    }
+
+    private func activateMixerLease() {
+        switch store.microphonePermissionStatus {
+        case .granted:
+            do {
+                try store.acquireAudioLease(.audioMixer)
+                audioMode = store.audioSessionCoordinator.currentMode
+                permissionErrorMessage = nil
+            } catch {
+                permissionErrorMessage = error.localizedDescription
+            }
+        case .denied:
+            permissionErrorMessage = "Microphone access is denied. Enable Microphone permission in System Settings → Privacy & Security → Microphone for live IN metering."
+        case .restricted:
+            permissionErrorMessage = "Microphone access is restricted by system policy. You can still configure plugin chains and presets."
+        case .undetermined:
+            permissionErrorMessage = nil
+            Task { @MainActor in
+                do {
+                    try await store.acquireAudioLeaseWithPermissionCheck(.audioMixer)
+                    if !isMixerVisible {
+                        store.releaseAudioLease(.audioMixer)
+                        return
+                    }
+                    audioMode = store.audioSessionCoordinator.currentMode
+                    permissionErrorMessage = nil
+                } catch MumboAudioSessionError.microphonePermissionDenied {
+                    if isMixerVisible {
+                        permissionErrorMessage = "Microphone access was denied. Enable Microphone permission in System Settings → Privacy & Security → Microphone for live IN metering."
+                    }
+                } catch MumboAudioSessionError.microphonePermissionRestricted {
+                    if isMixerVisible {
+                        permissionErrorMessage = "Microphone access is restricted by system policy. You can still configure plugin chains and presets."
+                    }
+                } catch {
+                    if isMixerVisible {
+                        permissionErrorMessage = error.localizedDescription
+                    }
+                }
+            }
         }
     }
 
@@ -374,7 +503,14 @@ public struct AudioPluginMixerView: View {
             }
         }
         .padding(14)
-        .modifier(GlassEffectModifier(cornerRadius: 12))
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+        )
     }
 
     private func masterBusSidechainSection(for track: MumboTrackKey) -> some View {
@@ -641,7 +777,14 @@ public struct AudioPluginMixerView: View {
             )
         }
         .padding(12)
-        .modifier(GlassEffectModifier(cornerRadius: 12))
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+        )
     }
 
     private func trackMeter(label: String, level: Float, activeCount: Int) -> some View {
@@ -720,7 +863,14 @@ public struct AudioPluginMixerView: View {
             }
         }
         .padding(14)
-        .modifier(GlassEffectModifier(cornerRadius: 12))
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+        )
     }
 
     private func pluginSlotRow(index: Int, plugin: MumboTrackPlugin) -> some View {
@@ -910,7 +1060,7 @@ public struct AudioPluginMixerView: View {
                         }
                     }
                 } label: {
-                    Label("Restore Previous Chain", systemImage: "arrow.uturn.backward")
+                    Label("Restore", systemImage: "arrow.uturn.backward")
                 }
                 .disabled(!canRestorePrevious)
                 .help("Restore the chain snapshot captured before the last preset was applied.")

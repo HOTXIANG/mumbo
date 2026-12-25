@@ -151,18 +151,25 @@ public struct MumboRootView: View {
     }
 }
 
-/// NeoMumble-styled workspace switching between `WelcomeView` and the connected `NavigationSplitView`.
+/// Primary destination displayed inside `MumboWorkspaceView`.
+public enum MumboWorkspacePage: String, CaseIterable, Equatable, Hashable, Sendable {
+    case channels
+    case audioMixer
+}
+
+/// NeoMumble-styled workspace switching between `WelcomeView`, the connected `NavigationSplitView`,
+/// and the standalone `AudioPluginMixerView` page.
 public struct MumboWorkspaceView: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
     @ObservedObject var rackManager: AudioPluginRackManager
 
     @State private var selectedChannelID: String?
+    @State private var activePage: MumboWorkspacePage
     @State private var parentForNewChannel: MumboChannel?
     @State private var channelToEdit: MumboChannel?
     @State private var channelForInfo: MumboChannel?
     @State private var channelPendingDelete: MumboChannel?
-    @State private var showingAudioMixer = false
     @State private var showingConnectionStats = false
     @State private var showingPreferences = false
     @State private var preferencesTab: MumboPreferencesTab = .profile
@@ -180,11 +187,13 @@ public struct MumboWorkspaceView: View {
         store: MumboSessionStore,
         preferences: MumboPreferencesStore? = nil,
         rackManager: AudioPluginRackManager? = nil,
+        initialPage: MumboWorkspacePage = .channels,
         onWindowReopened: (() -> Void)? = nil
     ) {
         self.store = store
         self.preferences = preferences ?? MumboPreferencesStore()
         self.rackManager = rackManager ?? .shared
+        self._activePage = State(initialValue: initialPage)
         self.onWindowReopened = onWindowReopened
     }
 
@@ -210,6 +219,8 @@ public struct MumboWorkspaceView: View {
         ZStack(alignment: .top) {
             if store.isConnectedToServer {
                 connectedSplitView
+            } else if activePage == .audioMixer {
+                audioMixerPage
             } else {
                 WelcomeView(store: store, preferences: preferences)
             }
@@ -247,6 +258,7 @@ public struct MumboWorkspaceView: View {
         .onChange(of: store.isConnectedToServer) { _, connected in
             if !connected {
                 directMessageTarget = nil
+                activePage = .channels
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .mumboFocusMainWindow)) { _ in
@@ -265,8 +277,10 @@ public struct MumboWorkspaceView: View {
             preferencesTab = .audio
             showingPreferences = true
         }
-        .sheet(isPresented: $showingAudioMixer) {
-            AudioPluginMixerView(rackManager: rackManager, store: store)
+        .onReceive(NotificationCenter.default.publisher(for: .mumboOpenAudioMixer)) { _ in
+            showingPreferences = false
+            activePage = .audioMixer
+            onWindowReopened?()
         }
         .sheet(isPresented: $showingConnectionStats) {
             UserStatsView(store: store)
@@ -277,7 +291,11 @@ public struct MumboWorkspaceView: View {
                 preferences: preferences,
                 rackManager: rackManager,
                 initialTab: preferencesTab,
-                selectedTab: $preferencesTab
+                selectedTab: $preferencesTab,
+                onOpenAudioMixer: {
+                    showingPreferences = false
+                    activePage = .audioMixer
+                }
             )
         }
         .sheet(isPresented: $showingStreamsPanel) {
@@ -479,9 +497,11 @@ public struct MumboWorkspaceView: View {
                     participantsByChannel: store.participantsByChannel,
                     onSelectChannel: { channel in
                         selectedChannelID = channel.id
+                        activePage = .channels
                     },
                     onJoinChannel: { channel in
                         selectedChannelID = channel.id
+                        activePage = .channels
                         Task { await store.joinChannel(channel, isUserInitiated: true) }
                     },
                     onCreateSubchannel: { parent in
@@ -518,7 +538,7 @@ public struct MumboWorkspaceView: View {
                         Task { await store.resetParticipantAudio(id: id) }
                     },
                     onOpenAudioMixer: { _ in
-                        showingAudioMixer = true
+                        activePage = .audioMixer
                     },
                     canModerate: store.canModerateParticipants,
                     movingParticipant: store.moveTargetParticipant,
@@ -662,11 +682,13 @@ public struct MumboWorkspaceView: View {
                     .accessibilityLabel("Moderation Console")
 
                     Button {
-                        showingAudioMixer = true
+                        activePage = (activePage == .audioMixer) ? .channels : .audioMixer
                     } label: {
                         Image(systemName: "waveform.path.ecg")
+                            .foregroundStyle(activePage == .audioMixer ? Color.accentColor : Color.primary)
                     }
                     .help("Audio Plugin Mixer")
+                    .accessibilityLabel("Audio Plugin Mixer")
 
                     Button {
                         showingConnectionStats = true
@@ -715,8 +737,23 @@ public struct MumboWorkspaceView: View {
                 }
             }
         } detail: {
-            detailView
+            if activePage == .audioMixer {
+                audioMixerPage
+            } else {
+                detailView
+            }
         }
+    }
+
+    private var audioMixerPage: some View {
+        AudioPluginMixerView(
+            rackManager: rackManager,
+            store: store,
+            backTitle: store.isConnectedToServer ? "Channels" : "Back",
+            onBack: {
+                activePage = .channels
+            }
+        )
     }
 
     private enum ToolbarAudioControl {

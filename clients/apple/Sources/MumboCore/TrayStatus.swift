@@ -6,6 +6,7 @@ public extension Notification.Name {
     static let mumboFocusMainWindow = Notification.Name("com.mumbo.apple.focusMainWindow")
     static let mumboOpenPreferences = Notification.Name("com.mumbo.apple.openPreferences")
     static let mumboOpenAudioSettings = Notification.Name("com.mumbo.apple.openAudioSettings")
+    static let mumboOpenAudioMixer = Notification.Name("com.mumbo.apple.openAudioMixer")
 }
 
 // MARK: - macOS 5-State Menu Bar Tray Model & Reducer

@@ -84,13 +84,14 @@ public struct PreferencesView: View {
     @ObservedObject var rackManager: AudioPluginRackManager
     private let logBuffer: MumboDiagnosticsLogBuffer
     private let externalSelectedTab: Binding<MumboPreferencesTab>?
+    private let onOpenAudioMixer: (() -> Void)?
 
     @Environment(\.openURL) private var openURL
 
     @State private var internalSelectedTab: MumboPreferencesTab
     @State private var iosNavigationPath: [MumboPreferencesTab]
     @State private var isAudioTabVisible = false
-    @State private var showingMixer = false
+    @State private var audioPermissionErrorMessage: String?
     @State private var showingE2EESettings = false
     @State private var showingTTSSettings = false
     @State private var showingLogoutConfirmation = false
@@ -111,13 +112,15 @@ public struct PreferencesView: View {
         rackManager: AudioPluginRackManager,
         logBuffer: MumboDiagnosticsLogBuffer = .shared,
         initialTab: MumboPreferencesTab = .profile,
-        selectedTab: Binding<MumboPreferencesTab>? = nil
+        selectedTab: Binding<MumboPreferencesTab>? = nil,
+        onOpenAudioMixer: (() -> Void)? = nil
     ) {
         self.store = store
         self.preferences = preferences
         self.rackManager = rackManager
         self.logBuffer = logBuffer
         self.externalSelectedTab = selectedTab
+        self.onOpenAudioMixer = onOpenAudioMixer
         let resolvedInitial = selectedTab?.wrappedValue ?? initialTab
         self._internalSelectedTab = State(initialValue: resolvedInitial)
         self._iosNavigationPath = State(initialValue: resolvedInitial == .profile ? [] : [resolvedInitial])
@@ -257,15 +260,12 @@ public struct PreferencesView: View {
             }
             #endif
         }
-        .sheet(isPresented: $showingMixer) {
-            AudioPluginMixerView(rackManager: rackManager, store: store)
-        }
         .sheet(isPresented: $showingE2EESettings) {
             E2EESettingsSheet(store: store)
         }
         .sheet(item: $pendingVADToken, onDismiss: {
             if isAudioTabVisible {
-                try? store.acquireAudioLease(.inputSettings)
+                activateInputSettingsLease()
             }
         }) { token in
             VADOnboardingView(
@@ -430,8 +430,8 @@ public struct PreferencesView: View {
                     }
                 }
 
-                if store.activeChannelID == nil {
-                    Text("Join a voice channel to populate LiveKit audio devices and live metering.")
+                if store.activeChannelID == nil && store.inputDevices.isEmpty {
+                    Text("Join a voice channel to populate LiveKit audio devices.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -533,6 +533,19 @@ public struct PreferencesView: View {
             }
 
             Section(l10n("Microphone Meter")) {
+                if let audioPermissionErrorMessage {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(audioPermissionErrorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
                 VStack(alignment: .leading, spacing: 6) {
                     AudioBarView(
                         level: store.localAudioLevel,
@@ -541,7 +554,7 @@ public struct PreferencesView: View {
                         height: 20
                     )
                     HStack {
-                        Text(store.isMuted ? "Muted" : "Live input")
+                        Text(microphoneMeterStatusLabel)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -749,7 +762,7 @@ public struct PreferencesView: View {
             if store.selectedInputDeviceChannelCount > 0 {
                 preferences.clampInputChannelMapping(forDeviceChannelCount: store.selectedInputDeviceChannelCount)
             }
-            try? store.acquireAudioLease(.inputSettings)
+            activateInputSettingsLease()
         }
         .onChange(of: store.selectedInputDeviceID) { _, _ in
             if store.selectedInputDeviceChannelCount > 0 {
@@ -759,6 +772,63 @@ public struct PreferencesView: View {
         .onDisappear {
             isAudioTabVisible = false
             store.releaseAudioLease(.inputSettings)
+        }
+    }
+
+    private var microphoneMeterStatusLabel: String {
+        if store.audioSessionCoordinator.currentMode == .localMonitor {
+            return "Local monitor (no uplink)"
+        }
+        return store.isMuted ? "Muted" : "Live input"
+    }
+
+    private func activateInputSettingsLease() {
+        switch store.microphonePermissionStatus {
+        case .granted:
+            do {
+                try store.acquireAudioLease(.inputSettings)
+                audioPermissionErrorMessage = nil
+            } catch {
+                audioPermissionErrorMessage = error.localizedDescription
+            }
+        case .denied:
+            audioPermissionErrorMessage = "Microphone access is denied. Enable Microphone permission in System Settings → Privacy & Security → Microphone for live metering."
+        case .restricted:
+            audioPermissionErrorMessage = "Microphone access is restricted by system policy. You can still adjust audio preferences manually."
+        case .undetermined:
+            audioPermissionErrorMessage = nil
+            Task { @MainActor in
+                do {
+                    try await store.acquireAudioLeaseWithPermissionCheck(.inputSettings)
+                    if !isAudioTabVisible {
+                        store.releaseAudioLease(.inputSettings)
+                        return
+                    }
+                    audioPermissionErrorMessage = nil
+                } catch MumboAudioSessionError.microphonePermissionDenied {
+                    if isAudioTabVisible {
+                        audioPermissionErrorMessage = "Microphone access was denied. Enable Microphone permission in System Settings → Privacy & Security → Microphone for live metering."
+                    }
+                } catch MumboAudioSessionError.microphonePermissionRestricted {
+                    if isAudioTabVisible {
+                        audioPermissionErrorMessage = "Microphone access is restricted by system policy. You can still adjust audio preferences manually."
+                    }
+                } catch {
+                    if isAudioTabVisible {
+                        audioPermissionErrorMessage = error.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+
+    private func openStandaloneAudioMixer() {
+        InteractionFeedback.action()
+        if let onOpenAudioMixer {
+            onOpenAudioMixer()
+        } else {
+            NotificationCenter.default.post(name: .mumboOpenAudioMixer, object: nil)
+            NotificationCenter.default.post(name: .mumboFocusMainWindow, object: nil)
         }
     }
 
@@ -796,7 +866,7 @@ public struct PreferencesView: View {
                 }
 
                 Button {
-                    showingMixer = true
+                    openStandaloneAudioMixer()
                 } label: {
                     Label(l10n("Open Audio Plugin Mixer…"), systemImage: "slider.horizontal.3")
                 }

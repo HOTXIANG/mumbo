@@ -18,6 +18,7 @@ public struct VADOnboardingView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var didConsumeToken = false
     @State private var didFinishOnboarding = false
+    @State private var isViewVisible = false
     @State private var permissionErrorMessage: String?
 
     public init(
@@ -186,9 +187,11 @@ public struct VADOnboardingView: View {
         .frame(minWidth: 460, minHeight: 540)
         #endif
         .onAppear {
+            isViewVisible = true
             activateLeaseIfNeeded()
         }
         .onDisappear {
+            isViewVisible = false
             store.exitVADOnboarding(unconsumedToken: didConsumeToken ? nil : preserveToken)
             didConsumeToken = false
         }
@@ -213,13 +216,50 @@ public struct VADOnboardingView: View {
     }
 
     private func activateLeaseIfNeeded() {
-        do {
-            try store.enterVADOnboarding(preserveToken: preserveToken)
-            didConsumeToken = (preserveToken != nil)
-            permissionErrorMessage = nil
-        } catch {
+        switch store.microphonePermissionStatus {
+        case .granted:
+            do {
+                try store.enterVADOnboarding(preserveToken: preserveToken)
+                didConsumeToken = (preserveToken != nil)
+                permissionErrorMessage = nil
+            } catch {
+                didConsumeToken = false
+                permissionErrorMessage = error.localizedDescription
+            }
+        case .denied:
             didConsumeToken = false
-            permissionErrorMessage = error.localizedDescription
+            permissionErrorMessage = "Microphone access is denied. Enable Microphone permission in System Settings → Privacy & Security → Microphone to tune live voice activity."
+        case .restricted:
+            didConsumeToken = false
+            permissionErrorMessage = "Microphone access is restricted by system policy. You can still adjust thresholds manually and continue."
+        case .undetermined:
+            permissionErrorMessage = nil
+            Task { @MainActor in
+                do {
+                    try await store.enterVADOnboardingWithPermissionCheck(preserveToken: preserveToken)
+                    if !isViewVisible {
+                        store.exitVADOnboarding(unconsumedToken: nil)
+                        return
+                    }
+                    didConsumeToken = (preserveToken != nil)
+                    permissionErrorMessage = nil
+                } catch MumboAudioSessionError.microphonePermissionDenied {
+                    didConsumeToken = false
+                    if isViewVisible {
+                        permissionErrorMessage = "Microphone access was denied. Enable Microphone permission in System Settings → Privacy & Security → Microphone to tune live voice activity."
+                    }
+                } catch MumboAudioSessionError.microphonePermissionRestricted {
+                    didConsumeToken = false
+                    if isViewVisible {
+                        permissionErrorMessage = "Microphone access is restricted by system policy. You can still adjust thresholds manually and continue."
+                    }
+                } catch {
+                    didConsumeToken = false
+                    if isViewVisible {
+                        permissionErrorMessage = error.localizedDescription
+                    }
+                }
+            }
         }
     }
 
