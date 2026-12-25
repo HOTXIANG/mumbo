@@ -3634,10 +3634,12 @@ impl VoiceTransport for MockVoiceTransport {
 }
 
 pub mod bvc_tse;
+pub mod bvc_voiceprint_store;
 pub mod capture_pipeline;
 pub mod dsp;
 pub mod ffi;
 pub mod lufs_agc;
+pub mod neural_aes;
 
 pub use dsp::*;
 

@@ -18,6 +18,10 @@ livekit = ["dep:livekit", "dep:tokio", "dep:tokio-stream"]
 # Optional L2b streaming conditional TSE ONNX execution backend gate (ADR 0006,
 # Issue #435). Kept strictly outside `default = []` so offline CI stays lean.
 bvc-l2b-onnx = []
+# Optional neural residual acoustic echo suppressor (ADR 0006, Issue #447).
+# Strictly outside `default = []` so default CI builds stay offline and free
+# of C++ ONNX Runtime dependencies.
+neural-aes-onnx = []
 
 [dependencies]
 mumbo-core = { path = "../mumbo-core", default-features = false }
