@@ -1,8 +1,46 @@
 import MumboCore
 import SwiftUI
+import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
 #endif
+
+/// Transferable payload for dragging a participant between channels.
+public struct MumboDraggedParticipant: Codable, Equatable, Hashable, Sendable, Transferable {
+    public let participantID: String
+    public let sourceChannelID: String
+
+    public init(participantID: String, sourceChannelID: String) {
+        self.participantID = participantID
+        self.sourceChannelID = sourceChannelID
+    }
+
+    public func canDrop(onto targetChannelID: String) -> Bool {
+        !participantID.isEmpty && !sourceChannelID.isEmpty && targetChannelID != sourceChannelID
+    }
+
+    public static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: .json)
+    }
+}
+
+/// Design tokens for the v3 avatar-only talking indicator in `ChannelTreeView`.
+public enum MumboTalkingAvatarStyle {
+    public static let usesBarePlaceholder: Bool = true
+    public static let rendersFullRowTalkingBackground: Bool = false
+    public static let rendersFullRowTalkingBorder: Bool = false
+    public static let ringLineWidth: CGFloat = 1.75
+    public static let silhouetteGlowOpacity: Double = 0.72
+    public static let avatarRingGlowOpacity: Double = 0.68
+    public static let glowRadius: CGFloat = 5.0
+}
+
+private struct ChannelTreeScrollOffsetPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
 
 /// Coordinates clearing sidebar search focus and resigning AppKit first responder
 /// when clicking non-interactive blank space inside the sidebar.
@@ -92,10 +130,13 @@ public struct ChannelTreeView: View {
     public let onResetParticipantAudio: ((String) -> Void)?
     public let onOpenAudioMixer: ((MumboParticipant) -> Void)?
     public let canModerate: Bool
+    public let canMoveParticipant: ((MumboParticipant, String, String?) -> Bool)?
     public let movingParticipant: MumboParticipant?
     public let onBeginMoveParticipant: ((MumboParticipant) -> Void)?
+    public let onPresentMovePicker: ((MumboParticipant) -> Void)?
     public let onCancelMoveParticipant: (() -> Void)?
     public let onMoveParticipantToChannel: ((MumboParticipant, MumboChannel) -> Void)?
+    public let onPullOffsetChanged: ((CGFloat) -> Void)?
     public let onToggleServerMute: ((MumboParticipant) -> Void)?
     public let onToggleServerDeafen: ((MumboParticipant) -> Void)?
     public let onTogglePrioritySpeaker: ((MumboParticipant) -> Void)?
@@ -161,10 +202,13 @@ public struct ChannelTreeView: View {
         onResetParticipantAudio: ((String) -> Void)? = nil,
         onOpenAudioMixer: ((MumboParticipant) -> Void)? = nil,
         canModerate: Bool = false,
+        canMoveParticipant: ((MumboParticipant, String, String?) -> Bool)? = nil,
         movingParticipant: MumboParticipant? = nil,
         onBeginMoveParticipant: ((MumboParticipant) -> Void)? = nil,
+        onPresentMovePicker: ((MumboParticipant) -> Void)? = nil,
         onCancelMoveParticipant: (() -> Void)? = nil,
         onMoveParticipantToChannel: ((MumboParticipant, MumboChannel) -> Void)? = nil,
+        onPullOffsetChanged: ((CGFloat) -> Void)? = nil,
         onToggleServerMute: ((MumboParticipant) -> Void)? = nil,
         onToggleServerDeafen: ((MumboParticipant) -> Void)? = nil,
         onTogglePrioritySpeaker: ((MumboParticipant) -> Void)? = nil,
@@ -222,10 +266,13 @@ public struct ChannelTreeView: View {
         self.onResetParticipantAudio = onResetParticipantAudio
         self.onOpenAudioMixer = onOpenAudioMixer
         self.canModerate = canModerate
+        self.canMoveParticipant = canMoveParticipant
         self.movingParticipant = movingParticipant
         self.onBeginMoveParticipant = onBeginMoveParticipant
+        self.onPresentMovePicker = onPresentMovePicker
         self.onCancelMoveParticipant = onCancelMoveParticipant
         self.onMoveParticipantToChannel = onMoveParticipantToChannel
+        self.onPullOffsetChanged = onPullOffsetChanged
         self.onToggleServerMute = onToggleServerMute
         self.onToggleServerDeafen = onToggleServerDeafen
         self.onTogglePrioritySpeaker = onTogglePrioritySpeaker
@@ -263,6 +310,9 @@ public struct ChannelTreeView: View {
             GeometryReader { geometry in
                 ScrollView {
                     channelTreeStack
+                        .background(alignment: .top) {
+                            scrollOffsetProbe
+                        }
                         .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .topLeading)
                         .background {
                             Color.clear
@@ -272,11 +322,22 @@ public struct ChannelTreeView: View {
                                 }
                         }
                 }
+                .coordinateSpace(name: Self.scrollCoordinateSpaceName)
+                .onPreferenceChange(ChannelTreeScrollOffsetPreferenceKey.self) { offset in
+                    onPullOffsetChanged?(max(0, offset))
+                }
                 .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty))
             }
             #else
             ScrollView {
                 channelTreeStack
+                    .background(alignment: .top) {
+                        scrollOffsetProbe
+                    }
+            }
+            .coordinateSpace(name: Self.scrollCoordinateSpaceName)
+            .onPreferenceChange(ChannelTreeScrollOffsetPreferenceKey.self) { offset in
+                onPullOffsetChanged?(max(0, offset))
             }
             .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty))
             #endif
@@ -295,6 +356,35 @@ public struct ChannelTreeView: View {
             }
         }
         .animation(.spring(response: 0.25, dampingFraction: 0.86), value: movingParticipant?.id)
+    }
+
+    private static let scrollCoordinateSpaceName = "mumbo-channel-tree-scroll"
+
+    private var scrollOffsetProbe: some View {
+        GeometryReader { proxy in
+            Color.clear
+                .preference(
+                    key: ChannelTreeScrollOffsetPreferenceKey.self,
+                    value: proxy.frame(in: .named(Self.scrollCoordinateSpaceName)).minY
+                )
+        }
+        .frame(height: 0)
+        .allowsHitTesting(false)
+    }
+
+    private func resolveDraggedParticipant(_ payload: MumboDraggedParticipant, onto targetChannel: MumboChannel) -> Bool {
+        guard payload.canDrop(onto: targetChannel.id),
+              let onMoveParticipantToChannel else {
+            return false
+        }
+        let participant = participantsByChannel[payload.sourceChannelID]?.first(where: { $0.id == payload.participantID })
+            ?? participantsByChannel.values.lazy.flatMap({ $0 }).first(where: { $0.id == payload.participantID })
+        guard let participant else { return false }
+        let allowed = canMoveParticipant?(participant, payload.sourceChannelID, targetChannel.id)
+            ?? (participant.isSelf || canModerate)
+        guard allowed else { return false }
+        onMoveParticipantToChannel(participant, targetChannel)
+        return true
     }
 
     private func handleBlankAreaTap() {
@@ -366,7 +456,13 @@ public struct ChannelTreeView: View {
                                 onResetParticipantAudio: onResetParticipantAudio,
                                 onOpenAudioMixer: onOpenAudioMixer,
                                 canModerate: canModerate,
+                                canMoveParticipant: canMoveParticipant,
                                 onBeginMoveParticipant: onBeginMoveParticipant,
+                                onPresentMovePicker: onPresentMovePicker,
+                                onDropParticipant: { payload in
+                                    resolveDraggedParticipant(payload, onto: channel)
+                                },
+                                isDragEnabled: onMoveParticipantToChannel != nil,
                                 onToggleServerMute: onToggleServerMute,
                                 onToggleServerDeafen: onToggleServerDeafen,
                                 onTogglePrioritySpeaker: onTogglePrioritySpeaker,
@@ -475,7 +571,13 @@ public struct ChannelTreeView: View {
                             onResetParticipantAudio: onResetParticipantAudio,
                             onOpenAudioMixer: onOpenAudioMixer,
                             canModerate: canModerate,
+                            canMoveParticipant: canMoveParticipant,
                             onBeginMoveParticipant: onBeginMoveParticipant,
+                            onPresentMovePicker: onPresentMovePicker,
+                            onDropParticipant: { payload in
+                                resolveDraggedParticipant(payload, onto: channel)
+                            },
+                            isDragEnabled: onMoveParticipantToChannel != nil,
                             onToggleServerMute: onToggleServerMute,
                             onToggleServerDeafen: onToggleServerDeafen,
                             onTogglePrioritySpeaker: onTogglePrioritySpeaker,
@@ -626,7 +728,11 @@ private struct ChannelRowView: View {
     let onResetParticipantAudio: ((String) -> Void)?
     let onOpenAudioMixer: ((MumboParticipant) -> Void)?
     let canModerate: Bool
+    let canMoveParticipant: ((MumboParticipant, String, String?) -> Bool)?
     let onBeginMoveParticipant: ((MumboParticipant) -> Void)?
+    let onPresentMovePicker: ((MumboParticipant) -> Void)?
+    let onDropParticipant: ((MumboDraggedParticipant) -> Bool)?
+    let isDragEnabled: Bool
     let onToggleServerMute: ((MumboParticipant) -> Void)?
     let onToggleServerDeafen: ((MumboParticipant) -> Void)?
     let onTogglePrioritySpeaker: ((MumboParticipant) -> Void)?
@@ -653,6 +759,12 @@ private struct ChannelRowView: View {
     let onLoadUserProfile: ((String) async throws -> MumboUserProfile)?
     let onLoadUserAvatar: ((String, String?) async throws -> Data?)?
     let onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)?
+
+    @State private var isDropTargeted: Bool = false
+
+    private var isHighlightedForDrop: Bool {
+        isMoveTarget || isDropTargeted
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -789,8 +901,8 @@ private struct ChannelRowView: View {
             .frame(minHeight: MumboChannelMetrics.contentHeight)
             .modifier(
                 TintedGlassRowModifier(
-                    isHighlighted: isActive || isSelected || isMoveTarget || isSwitchingTarget,
-                    highlightColor: (isMoveTarget || isSwitchingTarget) ? .accentColor : (isActive ? .blue : .gray)
+                    isHighlighted: isActive || isSelected || isHighlightedForDrop || isSwitchingTarget,
+                    highlightColor: (isHighlightedForDrop || isSwitchingTarget) ? .accentColor : (isActive ? .blue : .gray)
                 )
             )
             .animation(
@@ -799,10 +911,21 @@ private struct ChannelRowView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(isMoveTarget ? Color.accentColor.opacity(0.65) : .clear, style: StrokeStyle(lineWidth: 1.25, dash: [5, 3]))
+                    .strokeBorder(
+                        isDropTargeted ? Color.accentColor : (isMoveTarget ? Color.accentColor.opacity(0.65) : .clear),
+                        style: StrokeStyle(lineWidth: isDropTargeted ? 1.75 : 1.25, dash: isDropTargeted ? [] : [5, 3])
+                    )
             )
             .contentShape(Rectangle())
             .opacity(isHidden ? 0.55 : 1.0)
+            .dropDestination(for: MumboDraggedParticipant.self) { items, _ in
+                guard let payload = items.first, payload.canDrop(onto: node.channel.id) else {
+                    return false
+                }
+                return onDropParticipant?(payload) ?? false
+            } isTargeted: { targeted in
+                isDropTargeted = targeted
+            }
             .onTapGesture(count: 2, perform: onJoin)
             .onTapGesture(count: 1, perform: onSelect)
             .contextMenu {
@@ -915,7 +1038,12 @@ private struct ChannelRowView: View {
                         { handler(participant) }
                     },
                     canModerate: canModerate,
+                    canMove: canMoveParticipant?(participant, participant.channelID, nil) ?? (participant.isSelf || canModerate),
+                    isDragEnabled: isDragEnabled,
                     onBeginMove: onBeginMoveParticipant.map { handler in
+                        { handler(participant) }
+                    },
+                    onPresentMovePicker: onPresentMovePicker.map { handler in
                         { handler(participant) }
                     },
                     onToggleServerMute: onToggleServerMute.map { handler in
@@ -977,7 +1105,10 @@ private struct UserRowView: View {
     let onResetAudio: (() -> Void)?
     let onOpenAudioMixer: (() -> Void)?
     let canModerate: Bool
+    let canMove: Bool
+    let isDragEnabled: Bool
     let onBeginMove: (() -> Void)?
+    let onPresentMovePicker: (() -> Void)?
     let onToggleServerMute: (() -> Void)?
     let onToggleServerDeafen: (() -> Void)?
     let onTogglePrioritySpeaker: (() -> Void)?
@@ -1035,20 +1166,14 @@ private struct UserRowView: View {
     }
 
     private var rowBackgroundFill: Color {
-        if participant.effectiveIsTalking {
-            return Color.green.opacity(0.11)
-        }
-        if isFriendHighlighted {
+        if isFriendHighlighted && !participant.effectiveIsTalking {
             return Color.pink.opacity(0.08)
         }
         return .clear
     }
 
     private var rowBorderStroke: Color {
-        if participant.effectiveIsTalking {
-            return Color.green.opacity(0.28)
-        }
-        if isFriendHighlighted {
+        if isFriendHighlighted && !participant.effectiveIsTalking {
             return Color.pink.opacity(0.24)
         }
         return .clear
@@ -1134,6 +1259,12 @@ private struct UserRowView: View {
         )
         .animation(.easeOut(duration: 0.10), value: participant.effectiveIsTalking)
         .contentShape(Rectangle())
+        .modifier(
+            ConditionalParticipantDragModifier(
+                isEnabled: isDragEnabled && canMove,
+                participant: participant
+            )
+        )
         .onTapGesture {
             if hasAudioControls {
                 activePopoverKind = .audio
@@ -1303,14 +1434,24 @@ private struct UserRowView: View {
                     Label("Audio Settings…", systemImage: "slider.horizontal.3")
                 }
             }
-            if canModerate {
-                if hasAudioControls {
+            if canMove, (onPresentMovePicker != nil || onBeginMove != nil) {
+                if hasAudioControls || hasSocialControls {
                     Divider()
                 }
-                if !participant.isSelf, let onBeginMove {
-                    Button(action: onBeginMove) {
-                        Label("Move to Channel…", systemImage: "arrow.right.arrow.left")
+                Button {
+                    if let onPresentMovePicker {
+                        onPresentMovePicker()
+                    } else {
+                        onBeginMove?()
                     }
+                } label: {
+                    Label("Move to Channel…", systemImage: "arrow.right.arrow.left")
+                }
+                .accessibilityLabel("Move \(participant.displayName) to channel")
+            }
+            if canModerate {
+                if hasAudioControls || (canMove && (onPresentMovePicker != nil || onBeginMove != nil)) {
+                    Divider()
                 }
                 if !participant.isSelf, let onToggleServerMute {
                     Button(action: onToggleServerMute) {
@@ -1428,7 +1569,43 @@ private struct UserRowView: View {
     }
 }
 
+private struct ConditionalParticipantDragModifier: ViewModifier {
+    let isEnabled: Bool
+    let participant: MumboParticipant
+
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.draggable(
+                MumboDraggedParticipant(
+                    participantID: participant.id,
+                    sourceChannelID: participant.channelID
+                )
+            ) {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text(participant.displayName)
+                        .font(.system(size: MumboChannelMetrics.fontSize, weight: .medium))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.regularMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1)
+                )
+                .accessibilityLabel("Move \(participant.displayName) to channel")
+            }
+        } else {
+            content
+        }
+    }
+}
+
 private struct TalkingAvatarView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let userID: String
     let displayName: String
     let isTalking: Bool
@@ -1449,22 +1626,20 @@ private struct TalkingAvatarView: View {
                 sessionScopeGeneration: sessionScopeGeneration,
                 versionKey: avatarVersionKey,
                 isTalking: isTalking,
+                usesBarePlaceholder: MumboTalkingAvatarStyle.usesBarePlaceholder,
                 loadAvatar: loadAvatar
             )
-            .animation(.easeOut(duration: 0.10), value: isTalking)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: isTalking)
         } else {
-            ZStack {
-                Circle()
-                    .fill(isTalking ? Color.green.opacity(0.22) : .clear)
-                Circle()
-                    .strokeBorder(isTalking ? Color.green : .clear, lineWidth: 1.75)
-                Image(systemName: "person.fill")
-                    .font(.system(size: MumboChannelMetrics.iconSize))
-                    .foregroundStyle(isTalking ? Color.green : .gray)
-            }
-            .shadow(color: isTalking ? Color.green.opacity(0.72) : .clear, radius: isTalking ? 5 : 0)
-            .frame(width: MumboChannelMetrics.contentHeight, height: MumboChannelMetrics.contentHeight, alignment: .center)
-            .animation(.easeOut(duration: 0.10), value: isTalking)
+            Image(systemName: "person.fill")
+                .font(.system(size: MumboChannelMetrics.iconSize, weight: .semibold))
+                .foregroundStyle(isTalking ? Color.green : .secondary)
+                .shadow(
+                    color: isTalking ? Color.green.opacity(MumboTalkingAvatarStyle.silhouetteGlowOpacity) : .clear,
+                    radius: isTalking ? MumboTalkingAvatarStyle.glowRadius : 0
+                )
+                .frame(width: MumboChannelMetrics.contentHeight, height: MumboChannelMetrics.contentHeight, alignment: .center)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: isTalking)
         }
     }
 }

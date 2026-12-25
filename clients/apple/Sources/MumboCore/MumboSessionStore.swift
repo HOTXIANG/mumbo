@@ -236,6 +236,7 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var hiddenChannelIDs: Set<String> = []
     @Published public private(set) var showHiddenChannels: Bool = false
     @Published public private(set) var pendingPasswordPrompt: PendingChannelPasswordPrompt?
+    @Published public private(set) var pendingMovePasswordPrompt: PendingChannelMovePasswordPrompt?
     @Published public private(set) var chatMessagesByChannel: [String: [MumboChatMessage]] = [:]
     @Published public private(set) var chatHistoryCursorByChannel: [String: String] = [:]
     @Published public private(set) var chatHistoryHasMoreByChannel: [String: Bool] = [:]
@@ -2288,6 +2289,7 @@ public final class MumboSessionStore: ObservableObject {
         pinnedChannelIDs = []
         hiddenChannelIDs = []
         pendingPasswordPrompt = nil
+        pendingMovePasswordPrompt = nil
         channelMediaACL = .audioOnly
         isScreenShareEnabled = false
         isCameraEnabled = false
@@ -2407,6 +2409,7 @@ public final class MumboSessionStore: ObservableObject {
 
     public func cancelPendingChannelPassword() {
         pendingPasswordPrompt = nil
+        pendingMovePasswordPrompt = nil
     }
 
     public func dismissChannelSwitchFailure() {
@@ -6130,6 +6133,226 @@ public final class MumboSessionStore: ObservableObject {
         moveTargetParticipant = nil
     }
 
+    public func cancelPendingMovePassword() {
+        pendingMovePasswordPrompt = nil
+    }
+
+    @discardableResult
+    public func submitPendingMovePassword(_ password: String) async -> Bool {
+        guard let prompt = pendingMovePasswordPrompt else { return false }
+        return await moveParticipant(
+            prompt.participant,
+            to: prompt.targetChannel,
+            reason: prompt.reason,
+            password: password
+        )
+    }
+
+    /// Returns whether the local user is allowed to move `participant` from `sourceChannelID`
+    /// to `targetChannelID`.
+    /// - Moving self is always allowed (unless `targetChannelID` matches the source channel).
+    /// - Moving another user requires either `canModerateParticipants` (admin fallback) or
+    ///   holding the `move` ACL permission on **both** the source and target channels.
+    public func canMoveParticipant(
+        _ participant: MumboParticipant,
+        sourceChannelID: String? = nil,
+        targetChannelID: String? = nil
+    ) -> Bool {
+        let resolvedSourceID = sourceChannelID ?? participant.channelID
+        if let targetChannelID, targetChannelID == resolvedSourceID {
+            return false
+        }
+        if participant.isSelf {
+            return true
+        }
+        if canModerateParticipants {
+            return true
+        }
+        guard let sourceChannel = channels.first(where: { $0.id == resolvedSourceID }),
+              sourceChannel.myPermissions?.move == true else {
+            return false
+        }
+        if let targetChannelID {
+            guard let targetChannel = channels.first(where: { $0.id == targetChannelID }),
+                  targetChannel.myPermissions?.move == true else {
+                return false
+            }
+            return true
+        }
+        return channels.contains { $0.id != resolvedSourceID && $0.myPermissions?.move == true }
+    }
+
+    /// Returns whether moving `participant` to any destination channel is currently possible.
+    public func canMoveAnyParticipant(in participantChannelID: String? = nil) -> Bool {
+        if canModerateParticipants {
+            return true
+        }
+        if let participantChannelID {
+            guard let source = channels.first(where: { $0.id == participantChannelID }),
+                  source.myPermissions?.move == true else {
+                return false
+            }
+            return channels.contains { $0.id != participantChannelID && $0.myPermissions?.move == true }
+        }
+        return channels.filter { $0.myPermissions?.move == true }.count >= 2
+    }
+
+    /// Formats an API error from `POST /api/v1/channels/{id}/participants/{identity}/move`
+    /// without exposing sensitive credentials or passwords.
+    public static func describeMoveError(_ error: Error) -> String {
+        guard case let MumboAPIError.httpError(statusCode, code, message) = error else {
+            return "Move failed: \(error.localizedDescription)"
+        }
+        switch (statusCode, code) {
+        case (400, "invalid_channel_id"):
+            return "Invalid source or target channel."
+        case (400, "invalid_identity"):
+            return "Invalid participant identity."
+        case (400, "invalid_reason"):
+            return "Move reason must be 256 characters or fewer."
+        case (400, "invalid_request"):
+            return message.isEmpty ? "Invalid move request." : message
+        case (401, "unauthorized"):
+            return "Your voice session expired. Rejoin a channel and try again."
+        case (403, "move_permission_denied"):
+            return "You need Move permission on both the source and target channels."
+        case (403, "permission_denied"):
+            return "That participant does not have permission to enter the target channel."
+        case (403, "user_deactivated"):
+            return "That account is deactivated and cannot be moved."
+        case (403, "channel_password_required"):
+            return "Target channel requires a password."
+        case (403, "invalid_channel_password"):
+            return "Incorrect target channel password."
+        case (403, "forbidden"):
+            return message.isEmpty ? "Move forbidden." : message
+        case (404, "channel_not_found"):
+            return "Target channel was not found."
+        case (404, "participant_not_found"):
+            return "Participant is no longer in the source channel."
+        case (409, "channel_full"):
+            return "Target channel is full."
+        case (409, "rpc_switch_rejected"):
+            return "The participant's client rejected the channel switch."
+        case (429, "rate_limited"):
+            return "Too many move requests. Please wait a moment and try again."
+        case (501, "livekit_rpc_unsupported"):
+            return "Server does not support moving participants in this mode."
+        case (502, "livekit_error"):
+            return "Media server error while moving participant."
+        case (503, "auth_unavailable"), (503, "livekit_unavailable"):
+            return "Server is temporarily unavailable. Please try again."
+        case (504, "rpc_timeout"):
+            return "Move timed out waiting for the participant's client."
+        default:
+            return message.isEmpty ? "Move failed (HTTP \(statusCode): \(code))." : message
+        }
+    }
+
+    /// Moves `participant` to `targetChannel`.
+    /// - For self (`participant.isSelf`), delegates directly to `joinChannel`.
+    /// - For other participants, calls `POST /api/v1/channels/{id}/participants/{identity}/move`
+    ///   with `Authorization: Bearer <activeJoinToken>` and validates
+    ///   `(sessionScopeGeneration, currentServerKey, activeBookmark?.identity, activeJoinToken)`
+    ///   before updating any local state. Never logs passwords or tokens.
+    @discardableResult
+    public func moveParticipant(
+        _ participant: MumboParticipant,
+        to targetChannel: MumboChannel,
+        reason: String? = nil,
+        password: String? = nil
+    ) async -> Bool {
+        guard participant.channelID != targetChannel.id else {
+            return false
+        }
+        if participant.isSelf {
+            await joinChannel(targetChannel, password: password, isUserInitiated: true)
+            return activeChannelID == targetChannel.id
+        }
+        guard let apiClient else {
+            moderationError = "Not connected to a server."
+            showToast("Not connected to a server.", type: .error)
+            return false
+        }
+        guard let token = activeJoinToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty else {
+            if canModerateParticipants {
+                return await moderateMoveParticipant(participant, to: targetChannel, reason: reason)
+            }
+            let message = "Join a voice channel before moving participants."
+            moderationError = message
+            showToast(message, type: .error)
+            return false
+        }
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let expectedToken = activeJoinToken
+        let sourceChannelID = participant.channelID
+        do {
+            _ = try await apiClient.moveChannelParticipant(
+                sourceChannelID: sourceChannelID,
+                identity: participant.id,
+                targetChannelID: targetChannel.id,
+                reason: reason,
+                password: password,
+                bearerToken: token
+            )
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == expectedToken else {
+                return false
+            }
+            if pendingMovePasswordPrompt?.participant.id == participant.id &&
+                pendingMovePasswordPrompt?.targetChannel.id == targetChannel.id {
+                pendingMovePasswordPrompt = nil
+            }
+            moderationError = nil
+            await refreshChannelsAndPresence()
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == expectedToken else {
+                return false
+            }
+            showToast("Moved \(participant.displayName) to \(targetChannel.name)", type: .success)
+            return true
+        } catch {
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == expectedToken else {
+                return false
+            }
+            if case let MumboAPIError.httpError(statusCode, code, _) = error,
+               statusCode == 403,
+               code == "move_permission_denied",
+               canModerateParticipants {
+                return await moderateMoveParticipant(participant, to: targetChannel, reason: reason)
+            }
+            if case let MumboAPIError.httpError(statusCode, code, _) = error,
+               statusCode == 403,
+               (code == "channel_password_required" || code == "invalid_channel_password") {
+                let isRetry = (code == "invalid_channel_password")
+                let promptError = isRetry ? "Incorrect target channel password. Please try again." : nil
+                pendingMovePasswordPrompt = PendingChannelMovePasswordPrompt(
+                    participant: participant,
+                    targetChannel: targetChannel,
+                    reason: reason,
+                    errorMessage: promptError,
+                    isRetry: isRetry
+                )
+                moderationError = promptError ?? "Target channel requires a password."
+                return false
+            }
+            let message = Self.describeMoveError(error)
+            moderationError = message
+            showToast(message, type: .error)
+            return false
+        }
+    }
+
     @discardableResult
     public func confirmMoveParticipant(
         to targetChannel: MumboChannel,
@@ -6137,6 +6360,13 @@ public final class MumboSessionStore: ObservableObject {
     ) async -> Bool {
         guard let participant = moveTargetParticipant else { return false }
         moveTargetParticipant = nil
+        if participant.isSelf {
+            return await moveParticipant(participant, to: targetChannel, reason: reason)
+        }
+        if let token = activeJoinToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !token.isEmpty {
+            return await moveParticipant(participant, to: targetChannel, reason: reason)
+        }
         return await moderateMoveParticipant(participant, to: targetChannel, reason: reason)
     }
 
@@ -6157,6 +6387,10 @@ public final class MumboSessionStore: ObservableObject {
             moderationError = "Unable to resolve participant's current room."
             return false
         }
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let expectedToken = activeJoinToken
         do {
             _ = try await apiClient.adminMoveParticipant(
                 roomName: roomName,
@@ -6166,10 +6400,28 @@ public final class MumboSessionStore: ObservableObject {
                 bearerToken: adminBearerToken,
                 csrfToken: adminSession?.csrfToken
             )
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == expectedToken else {
+                return false
+            }
             await refreshChannelsAndPresence()
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == expectedToken else {
+                return false
+            }
             showToast("Moved \(participant.displayName) to \(targetChannel.name)", type: .success)
             return true
         } catch {
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == expectedToken else {
+                return false
+            }
             moderationError = "Move failed: \(error.localizedDescription)"
             showToast("Failed to move \(participant.displayName)", type: .error)
             return false

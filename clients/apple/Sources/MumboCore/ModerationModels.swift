@@ -128,6 +128,39 @@ public struct AdminMoveRequest: Codable, Equatable, Sendable {
     }
 }
 
+public struct MoveChannelParticipantRequest: Codable, Equatable, Sendable {
+    public let targetChannelID: String
+    public let reason: String?
+    public let password: String?
+
+    enum CodingKeys: String, CodingKey {
+        case targetChannelID = "target_channel_id"
+        case reason
+        case password
+    }
+
+    public init(
+        targetChannelID: String,
+        reason: String? = nil,
+        password: String? = nil
+    ) {
+        self.targetChannelID = targetChannelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil
+        if let password, !password.isEmpty {
+            self.password = password
+        } else {
+            self.password = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(targetChannelID, forKey: .targetChannelID)
+        try container.encodeIfPresent(reason, forKey: .reason)
+        try container.encodeIfPresent(password, forKey: .password)
+    }
+}
+
 public struct AdminModerationResponse: Codable, Equatable, Sendable {
     public let roomName: String
     public let identity: String
@@ -719,6 +752,7 @@ public enum ACLPermission: String, Codable, Hashable, Sendable, CaseIterable, Id
     case screenShareAudio = "screen_share_audio"
     case camera
     case writeACL = "write_acl"
+    case move
 
     public var id: String { rawValue }
 
@@ -732,6 +766,7 @@ public enum ACLPermission: String, Codable, Hashable, Sendable, CaseIterable, Id
         case .screenShareAudio: return "Share System Audio"
         case .camera: return "Camera Video"
         case .writeACL: return "Manage ACL"
+        case .move: return "Move Participants"
         }
     }
 
@@ -745,6 +780,7 @@ public enum ACLPermission: String, Codable, Hashable, Sendable, CaseIterable, Id
         case .screenShareAudio: return "speaker.wave.2.fill"
         case .camera: return "video.fill"
         case .writeACL: return "lock.shield.fill"
+        case .move: return "arrow.right.arrow.left"
         }
     }
 }

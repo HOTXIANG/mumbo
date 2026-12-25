@@ -154,6 +154,7 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
     public let screenShareAudio: Bool
     public let camera: Bool
     public let writeACL: Bool
+    public let move: Bool
 
     enum CodingKeys: String, CodingKey {
         case traverse
@@ -164,6 +165,7 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         case screenShareAudio = "screen_share_audio"
         case camera
         case writeACL = "write_acl"
+        case move
     }
 
     public init(
@@ -174,7 +176,8 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         screenShare: Bool = false,
         screenShareAudio: Bool = false,
         camera: Bool = false,
-        writeACL: Bool = false
+        writeACL: Bool = false,
+        move: Bool = false
     ) {
         self.traverse = traverse
         self.enter = enter
@@ -184,6 +187,20 @@ public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
         self.screenShareAudio = screenShareAudio
         self.camera = camera
         self.writeACL = writeACL
+        self.move = move
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.traverse = try container.decode(Bool.self, forKey: .traverse)
+        self.enter = try container.decode(Bool.self, forKey: .enter)
+        self.speak = try container.decode(Bool.self, forKey: .speak)
+        self.textMessage = try container.decode(Bool.self, forKey: .textMessage)
+        self.screenShare = try container.decode(Bool.self, forKey: .screenShare)
+        self.screenShareAudio = try container.decode(Bool.self, forKey: .screenShareAudio)
+        self.camera = try container.decode(Bool.self, forKey: .camera)
+        self.writeACL = try container.decode(Bool.self, forKey: .writeACL)
+        self.move = try container.decodeIfPresent(Bool.self, forKey: .move) ?? false
     }
 }
 
@@ -3209,6 +3226,37 @@ public struct PendingChannelPasswordPrompt: Identifiable, Equatable, Sendable {
 
     public init(channel: MumboChannel, errorMessage: String? = nil, isRetry: Bool = false) {
         self.channel = channel
+        self.errorMessage = errorMessage
+        self.isRetry = isRetry
+    }
+}
+
+public struct PendingChannelMovePasswordPrompt: Identifiable, Equatable, Sendable {
+    public var id: String { "\(participant.id)->\(targetChannel.id)" }
+    public let participant: MumboParticipant
+    public let targetChannel: MumboChannel
+    public let reason: String?
+    public let errorMessage: String?
+    public let isRetry: Bool
+
+    public var asChannelPasswordPrompt: PendingChannelPasswordPrompt {
+        PendingChannelPasswordPrompt(
+            channel: targetChannel,
+            errorMessage: errorMessage,
+            isRetry: isRetry
+        )
+    }
+
+    public init(
+        participant: MumboParticipant,
+        targetChannel: MumboChannel,
+        reason: String? = nil,
+        errorMessage: String? = nil,
+        isRetry: Bool = false
+    ) {
+        self.participant = participant
+        self.targetChannel = targetChannel
+        self.reason = reason
         self.errorMessage = errorMessage
         self.isRetry = isRetry
     }
