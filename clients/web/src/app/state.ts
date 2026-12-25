@@ -28,6 +28,14 @@ import {
   DEFAULT_VOICE_BITRATE_BPS,
   clampBitrateBps,
 } from "../livekit-transport.ts";
+import {
+  bubbleShowsTail,
+  computeBubblePosition,
+  computeEffectiveShowsTail,
+  formatTimeSeparatorLabel,
+  shouldInsertTimeSeparator,
+} from "./imessage.ts";
+import type { BubblePosition } from "./imessage.ts";
 import { INITIAL_LOOPBACK_STATE } from "../loopback.ts";
 import type { LoopbackStateSnapshot } from "../loopback.ts";
 
@@ -263,6 +271,17 @@ export interface ChatMessageEntry {
   sentAtIso: string;
   status: ChatDeliveryStatus;
   errorMessage?: string;
+  variant?: "friend" | "pm";
+}
+
+export interface ChatMessageGroupItem {
+  entry: ChatMessageEntry;
+  showTimestamp: boolean;
+  timeLabel: string;
+  position: BubblePosition;
+  showsTail: boolean;
+  effectiveShowsTail: boolean;
+  isLatestSentOutgoing: boolean;
 }
 
 export interface ChatMessageGroup {
@@ -271,11 +290,8 @@ export interface ChatMessageGroup {
   senderId: string;
   senderName: string;
   isSelf: boolean;
-  items: Array<{
-    entry: ChatMessageEntry;
-    showTimestamp: boolean;
-    timeLabel: string;
-  }>;
+  timeSeparatorLabel: string | null;
+  items: ChatMessageGroupItem[];
 }
 
 export interface ParticipantAudioPreference {
@@ -318,6 +334,7 @@ export interface WebAppViewState {
   channelQuery: string;
   collapsedChannelIds: string[];
   messagesByChannel: Record<string, ChatMessageEntry[]>;
+  typingParticipantsByChannel?: Record<string, string[]>;
   attachmentsById: Record<string, Attachment>;
   pendingAttachmentsByChannel: Record<string, PendingAttachmentState[]>;
   participantAudio: Record<string, ParticipantAudioPreference>;
@@ -1100,12 +1117,33 @@ export function formatShortTime(iso: string): string {
  * Groups consecutive messages from the same sender into visual bubbles and shows
  * timestamps only when crossing a minute boundary or at the end of a group
  * (per screens-catalog.md §5). Adjacent identical system events are deduplicated.
+ * Also computes iMessage bubble positions (`single`/`first`/`middle`/`last`),
+ * curved tail visibility (suppressed when followed by image attachments in the
+ * same message), centered time-separator headers (>= 15 min / day change), and
+ * the latest sent outgoing message eligible for a "Delivered" caption.
  */
 export function groupChatMessages(
   entries: readonly ChatMessageEntry[],
   selfIdentity: string | null,
+  now: Date = new Date(),
 ): ChatMessageGroup[] {
+  let latestSentOutgoingId: string | null = null;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const e = entries[i];
+    if (
+      e.kind === "chat" &&
+      selfIdentity !== null &&
+      e.senderId === selfIdentity &&
+      e.status === "sent"
+    ) {
+      latestSentOutgoingId = e.id;
+      break;
+    }
+  }
+
   const groups: ChatMessageGroup[] = [];
+  let lastTimestampIso: string | null = null;
+
   for (const entry of entries) {
     if (entry.kind === "system") {
       const prev = groups[groups.length - 1];
@@ -1118,14 +1156,43 @@ export function groupChatMessages(
         senderId: "system",
         senderName: "System",
         isSelf: false,
-        items: [{ entry, showTimestamp: false, timeLabel: formatShortTime(entry.sentAtIso) }],
+        timeSeparatorLabel: null,
+        items: [
+          {
+            entry,
+            showTimestamp: false,
+            timeLabel: formatShortTime(entry.sentAtIso),
+            position: "single",
+            showsTail: false,
+            effectiveShowsTail: false,
+            isLatestSentOutgoing: false,
+          },
+        ],
       });
       continue;
     }
 
+    const needsSeparator = shouldInsertTimeSeparator(lastTimestampIso, entry.sentAtIso);
     const prev = groups[groups.length - 1];
-    if (prev && prev.kind === "chat" && prev.senderId === entry.senderId) {
-      prev.items.push({ entry, showTimestamp: false, timeLabel: formatShortTime(entry.sentAtIso) });
+    const canAppendToPrev =
+      !needsSeparator &&
+      prev &&
+      prev.kind === "chat" &&
+      prev.senderId === entry.senderId &&
+      prev.items[0]?.entry.variant === entry.variant;
+
+    const item: ChatMessageGroupItem = {
+      entry,
+      showTimestamp: false,
+      timeLabel: formatShortTime(entry.sentAtIso),
+      position: "single",
+      showsTail: true,
+      effectiveShowsTail: true,
+      isLatestSentOutgoing: entry.id === latestSentOutgoingId,
+    };
+
+    if (canAppendToPrev) {
+      prev.items.push(item);
     } else {
       groups.push({
         key: `grp-${entry.id}`,
@@ -1133,16 +1200,24 @@ export function groupChatMessages(
         senderId: entry.senderId,
         senderName: entry.senderName,
         isSelf: selfIdentity !== null && entry.senderId === selfIdentity,
-        items: [{ entry, showTimestamp: false, timeLabel: formatShortTime(entry.sentAtIso) }],
+        timeSeparatorLabel: needsSeparator ? formatTimeSeparatorLabel(entry.sentAtIso, now) : null,
+        items: [item],
       });
     }
+    lastTimestampIso = entry.sentAtIso;
   }
 
   for (const group of groups) {
     if (group.kind !== "chat") continue;
-    for (let i = 0; i < group.items.length; i += 1) {
+    const count = group.items.length;
+    for (let i = 0; i < count; i += 1) {
       const curr = group.items[i];
       const next = group.items[i + 1];
+      const position = computeBubblePosition(i, count);
+      const hasAttachments = Boolean(curr.entry.attachmentIds && curr.entry.attachmentIds.length > 0);
+      curr.position = position;
+      curr.showsTail = bubbleShowsTail(position);
+      curr.effectiveShowsTail = computeEffectiveShowsTail(position, hasAttachments);
       if (!next) {
         curr.showTimestamp = true;
       } else if (formatMinuteKey(curr.entry.sentAtIso) !== formatMinuteKey(next.entry.sentAtIso)) {

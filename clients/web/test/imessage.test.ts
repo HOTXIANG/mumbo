@@ -1,0 +1,435 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+
+import {
+  BLANK_AREA_INTERACTIVE_SELECTOR,
+  IMESSAGE_BUBBLE_METRICS,
+  IMESSAGE_PHOTO_STACK_METRICS,
+  bubbleShowsTail,
+  clampStackIndex,
+  clampTimestampSwipeOffset,
+  classifyClipboardPaste,
+  computeBubblePosition,
+  computeEffectiveShowsTail,
+  computeQuickLookMorphOrigin,
+  cycleStackIndex,
+  formatTimeSeparatorLabel,
+  getBubbleCornerRadii,
+  getPhotoStackLayerTransform,
+  getVisibleStackLayers,
+  shouldBlockQuickLookSpaceKey,
+  shouldBlurOnBlankAreaClick,
+  shouldCommitStackSwipe,
+  shouldHandleGalleryKey,
+  shouldInsertTimeSeparator,
+  shouldTrackTimestampSwipe,
+} from "../src/app/imessage.ts";
+import { groupChatMessages } from "../src/app/state.ts";
+import type { ChatMessageEntry } from "../src/app/state.ts";
+
+const WEB_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+test("bubble grouping positions, corner radii (LTR/RTL), and tail suppression match Apple spec", () => {
+  assert.equal(computeBubblePosition(0, 0), "single");
+  assert.equal(computeBubblePosition(0, 1), "single");
+  assert.equal(computeBubblePosition(0, 3), "first");
+  assert.equal(computeBubblePosition(1, 3), "middle");
+  assert.equal(computeBubblePosition(2, 3), "last");
+
+  assert.equal(bubbleShowsTail("single"), true);
+  assert.equal(bubbleShowsTail("first"), false);
+  assert.equal(bubbleShowsTail("middle"), false);
+  assert.equal(bubbleShowsTail("last"), true);
+
+  // Tail suppressed when followed by attachments in the same message.
+  assert.equal(computeEffectiveShowsTail("single", true), false);
+  assert.equal(computeEffectiveShowsTail("last", true), false);
+  assert.equal(computeEffectiveShowsTail("last", false), true);
+
+  // Incoming (.leading, LTR) corner matrix
+  assert.deepEqual(getBubbleCornerRadii("single", false), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 });
+  assert.deepEqual(getBubbleCornerRadii("first", false), { topLeft: 18, topRight: 18, bottomLeft: 5, bottomRight: 18 });
+  assert.deepEqual(getBubbleCornerRadii("middle", false), { topLeft: 5, topRight: 18, bottomLeft: 5, bottomRight: 18 });
+  assert.deepEqual(getBubbleCornerRadii("last", false), { topLeft: 5, topRight: 18, bottomLeft: 18, bottomRight: 18 });
+
+  // Outgoing (.trailing, LTR) corner matrix
+  assert.deepEqual(getBubbleCornerRadii("single", true), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 18 });
+  assert.deepEqual(getBubbleCornerRadii("first", true), { topLeft: 18, topRight: 18, bottomLeft: 18, bottomRight: 5 });
+  assert.deepEqual(getBubbleCornerRadii("middle", true), { topLeft: 18, topRight: 5, bottomLeft: 18, bottomRight: 5 });
+  assert.deepEqual(getBubbleCornerRadii("last", true), { topLeft: 18, topRight: 5, bottomLeft: 18, bottomRight: 18 });
+
+  // RTL horizontal mirroring
+  assert.deepEqual(getBubbleCornerRadii("first", true, true), { topLeft: 18, topRight: 18, bottomLeft: 5, bottomRight: 18 });
+  assert.deepEqual(getBubbleCornerRadii("middle", false, true), { topLeft: 18, topRight: 5, bottomLeft: 18, bottomRight: 5 });
+});
+
+test("time separators insert on first message, >= 15 min gap, and day changes", () => {
+  assert.equal(shouldInsertTimeSeparator(null, "2026-12-25T10:00:00"), true);
+  assert.equal(shouldInsertTimeSeparator("2026-12-25T10:00:00", "2026-12-25T10:14:59"), false);
+  assert.equal(shouldInsertTimeSeparator("2026-12-25T10:00:00", "2026-12-25T10:15:00"), true);
+  assert.equal(shouldInsertTimeSeparator("2026-12-25T23:55:00", "2026-12-26T00:02:00"), true);
+
+  const now = new Date(2026, 11, 25, 18, 0, 0);
+  const todayIso = new Date(2026, 11, 25, 9, 5, 0).toISOString();
+  const yesterdayIso = new Date(2026, 11, 24, 21, 30, 0).toISOString();
+  const threeDaysAgoIso = new Date(2026, 11, 22, 14, 15, 0).toISOString();
+  const oldIso = new Date(2026, 10, 3, 8, 45, 0).toISOString();
+
+  assert.equal(formatTimeSeparatorLabel(todayIso, now), "Today 09:05");
+  assert.equal(formatTimeSeparatorLabel(yesterdayIso, now), "Yesterday 21:30");
+  assert.equal(formatTimeSeparatorLabel(threeDaysAgoIso, now), "Tuesday 14:15");
+  assert.equal(formatTimeSeparatorLabel(oldIso, now), "Nov 3, 08:45");
+});
+
+test("groupChatMessages computes positions, tail suppression, separators, variants, and Delivered marker", () => {
+  const now = new Date(2026, 11, 25, 15, 0, 0);
+  const entries: ChatMessageEntry[] = [
+    {
+      id: "m1",
+      channelId: "lobby",
+      kind: "chat",
+      senderId: "maya",
+      senderName: "Maya",
+      body: "First",
+      sentAtIso: new Date(2026, 11, 25, 10, 0, 0).toISOString(),
+      status: "sent",
+      variant: "friend",
+    },
+    {
+      id: "m2",
+      channelId: "lobby",
+      kind: "chat",
+      senderId: "maya",
+      senderName: "Maya",
+      body: "Second",
+      sentAtIso: new Date(2026, 11, 25, 10, 1, 0).toISOString(),
+      status: "sent",
+      variant: "friend",
+    },
+    {
+      id: "m3",
+      channelId: "lobby",
+      kind: "chat",
+      senderId: "maya",
+      senderName: "Maya",
+      body: "After 20 min gap",
+      sentAtIso: new Date(2026, 11, 25, 10, 21, 0).toISOString(),
+      status: "sent",
+      variant: "pm",
+    },
+    {
+      id: "m4",
+      channelId: "lobby",
+      kind: "chat",
+      senderId: "me",
+      senderName: "Me",
+      body: "Sent with image",
+      attachmentIds: ["att_0123456789abcdef0123456789abcdef"],
+      sentAtIso: new Date(2026, 11, 25, 10, 22, 0).toISOString(),
+      status: "sent",
+    },
+    {
+      id: "m5",
+      channelId: "lobby",
+      kind: "chat",
+      senderId: "me",
+      senderName: "Me",
+      body: "Latest sent",
+      sentAtIso: new Date(2026, 11, 25, 10, 23, 0).toISOString(),
+      status: "sent",
+    },
+    {
+      id: "m6",
+      channelId: "lobby",
+      kind: "chat",
+      senderId: "me",
+      senderName: "Me",
+      body: "Still sending",
+      sentAtIso: new Date(2026, 11, 25, 10, 23, 5).toISOString(),
+      status: "pending",
+    },
+  ];
+
+  const groups = groupChatMessages(entries, "me", now);
+  assert.equal(groups.length, 3);
+  assert.equal(groups[0].timeSeparatorLabel, "Today 10:00");
+  assert.equal(groups[0].items[0].position, "first");
+  assert.equal(groups[0].items[0].effectiveShowsTail, false);
+  assert.equal(groups[0].items[1].position, "last");
+  assert.equal(groups[0].items[1].effectiveShowsTail, true);
+
+  // Gap >= 15 min creates new group with centered separator
+  assert.equal(groups[1].timeSeparatorLabel, "Today 10:21");
+  assert.equal(groups[1].items[0].position, "single");
+
+  // Outgoing group: attachment suppresses tail, Delivered only on latest sent
+  assert.equal(groups[2].isSelf, true);
+  assert.equal(groups[2].items[0].position, "first");
+  assert.equal(groups[2].items[0].effectiveShowsTail, false);
+  assert.equal(groups[2].items[0].isLatestSentOutgoing, false);
+  assert.equal(groups[2].items[1].position, "middle");
+  assert.equal(groups[2].items[1].isLatestSentOutgoing, true);
+  assert.equal(groups[2].items[2].position, "last");
+  assert.equal(groups[2].items[2].isLatestSentOutgoing, false);
+});
+
+test("Photo Stack bounds clamping, shrinking arrays, layer transforms, and swipe guards", () => {
+  // Shrinking array clamps cleanly without out-of-bounds
+  assert.equal(clampStackIndex(4, 2), 1);
+  assert.equal(clampStackIndex(-5, 3), 0);
+  assert.equal(clampStackIndex(Number.NaN, 3), 0);
+  assert.equal(clampStackIndex(2, 0), 0);
+
+  assert.equal(cycleStackIndex(3, 1, 4, true), 0);
+  assert.equal(cycleStackIndex(0, -1, 4, true), 3);
+  assert.equal(cycleStackIndex(3, 1, 4, false), 3);
+  assert.equal(cycleStackIndex(0, -1, 4, false), 0);
+  // Current index beyond shrunk array length
+  assert.equal(cycleStackIndex(9, 0, 2, true), 1);
+  assert.equal(cycleStackIndex(9, 1, 2, true), 0);
+
+  const ids = ["a", "b", "c", "d", "e", "f"];
+  const layers = getVisibleStackLayers(ids, 4);
+  assert.equal(layers.length, IMESSAGE_PHOTO_STACK_METRICS.maxVisibleLayers);
+  assert.deepEqual(
+    layers.map((l) => l.id),
+    ["e", "f", "a", "b"],
+  );
+  assert.equal(layers[0].isFront, true);
+  assert.equal(layers[1].isFront, false);
+
+  // Shrinking from 6 to 2 while activeIndex was 5
+  const shrunk = getVisibleStackLayers(["x", "y"], 5);
+  assert.deepEqual(
+    shrunk.map((l) => l.id),
+    ["y", "x"],
+  );
+  assert.deepEqual(getVisibleStackLayers([], 0), []);
+
+  // Normal vs Reduced Motion fan transforms
+  assert.deepEqual(getPhotoStackLayerTransform(0, false), {
+    rotateDeg: 0,
+    translateX: 0,
+    translateY: 0,
+    scale: 1,
+  });
+  assert.equal(getPhotoStackLayerTransform(1, false).rotateDeg, -4.5);
+  assert.equal(getPhotoStackLayerTransform(2, false).rotateDeg, 4.8);
+  assert.equal(getPhotoStackLayerTransform(3, false).rotateDeg, -3.2);
+  assert.deepEqual(getPhotoStackLayerTransform(2, true), {
+    rotateDeg: 0,
+    translateX: 8,
+    translateY: 6,
+    scale: 1,
+  });
+
+  // Swipe commit & timestamp collision guard
+  assert.equal(shouldCommitStackSwipe(-60, 10), 1);
+  assert.equal(shouldCommitStackSwipe(60, 10), -1);
+  assert.equal(shouldCommitStackSwipe(-30, 0), 0);
+  assert.equal(shouldCommitStackSwipe(-60, 60), 0);
+
+  assert.equal(shouldTrackTimestampSwipe(-25, 4, false), true);
+  assert.equal(shouldTrackTimestampSwipe(-25, 4, true), false);
+  assert.equal(shouldTrackTimestampSwipe(25, 4, false), false);
+  assert.equal(clampTimestampSwipeOffset(-200), -IMESSAGE_BUBBLE_METRICS.swipeTimestampRevealMaxPx);
+  assert.equal(clampTimestampSwipeOffset(20), 0);
+});
+
+test("Quick Look Space gating, gallery keys, IME safety, and morph origin geometry", () => {
+  // Blocked in text inputs / composer / search / IME / modifiers
+  assert.equal(shouldBlockQuickLookSpaceKey({ targetTag: "textarea" }), true);
+  assert.equal(shouldBlockQuickLookSpaceKey({ targetTag: "INPUT" }), true);
+  assert.equal(shouldBlockQuickLookSpaceKey({ targetTag: "select" }), true);
+  assert.equal(shouldBlockQuickLookSpaceKey({ targetIsContentEditable: true }), true);
+  assert.equal(shouldBlockQuickLookSpaceKey({ targetRole: "textbox" }), true);
+  assert.equal(shouldBlockQuickLookSpaceKey({ targetRole: "searchbox" }), true);
+  assert.equal(shouldBlockQuickLookSpaceKey({ targetRole: "combobox" }), true);
+  assert.equal(shouldBlockQuickLookSpaceKey({ isComposing: true }), true);
+  assert.equal(shouldBlockQuickLookSpaceKey({ keyCode: 229 }), true);
+  assert.equal(shouldBlockQuickLookSpaceKey({ hasModifier: true }), true);
+
+  // Allowed on buttons / stack cards / non-editable elements
+  assert.equal(shouldBlockQuickLookSpaceKey({ targetTag: "button" }), false);
+  assert.equal(shouldBlockQuickLookSpaceKey({ targetTag: "div", targetRole: "group" }), false);
+
+  // Gallery key handling
+  assert.equal(shouldHandleGalleryKey({ key: "Escape" }), "close");
+  assert.equal(shouldHandleGalleryKey({ key: " ", code: "Space" }), "close");
+  assert.equal(shouldHandleGalleryKey({ key: " ", code: "Space", repeat: true }), "none");
+  assert.equal(shouldHandleGalleryKey({ key: " ", code: "Space", isComposing: true }), "none");
+  assert.equal(shouldHandleGalleryKey({ key: "ArrowLeft", keyCode: 229 }), "none");
+  assert.equal(shouldHandleGalleryKey({ key: "ArrowLeft" }), "prev");
+  assert.equal(shouldHandleGalleryKey({ key: "ArrowRight" }), "next");
+  assert.equal(shouldHandleGalleryKey({ key: "+" }), "zoom_in");
+  assert.equal(shouldHandleGalleryKey({ key: "-" }), "zoom_out");
+  assert.equal(shouldHandleGalleryKey({ key: "0" }), "zoom_reset");
+
+  // Morph origin math
+  const morph = computeQuickLookMorphOrigin(
+    { left: 100, top: 200, width: 200, height: 150 },
+    { width: 1000, height: 800 },
+  );
+  assert.ok(morph);
+  assert.equal(morph.translateX, -300);
+  assert.equal(morph.translateY, -125);
+  assert.ok(morph.scale >= 0.18 && morph.scale <= 0.95);
+  assert.equal(computeQuickLookMorphOrigin(null, { width: 1000, height: 800 }), null);
+});
+
+test("classifyClipboardPaste deduplicates items/files and preserves mixed text/non-image paste", () => {
+  const imgA = { name: "snap.png", size: 1024, type: "image/png", lastModified: 100 };
+  const imgADup = { name: "snap.png", size: 1024, type: "image/png", lastModified: 100 };
+  const pdf = { name: "doc.pdf", size: 4096, type: "application/pdf", lastModified: 200 };
+
+  // Image duplicated in both items and files -> deduped to 1, preventDefault = true
+  const deduped = classifyClipboardPaste({
+    items: [{ kind: "file", type: "image/png", getAsFile: () => imgA }],
+    files: [imgADup],
+    getData: () => "",
+  });
+  assert.equal(deduped.imageFiles.length, 1);
+  assert.equal(deduped.nonImageFiles.length, 0);
+  assert.equal(deduped.shouldPreventDefault, true);
+
+  // Plain text paste -> never prevented
+  const plainText = classifyClipboardPaste({
+    items: [{ kind: "string", type: "text/plain", getAsFile: () => null }],
+    files: [],
+    getData: () => "hello world",
+  });
+  assert.equal(plainText.imageFiles.length, 0);
+  assert.equal(plainText.hasPlainText, true);
+  assert.equal(plainText.shouldPreventDefault, false);
+
+  // Mixed text + non-image file -> text NEVER swallowed
+  const mixedNonImage = classifyClipboardPaste({
+    items: [
+      { kind: "string", type: "text/plain", getAsFile: () => null },
+      { kind: "file", type: "application/pdf", getAsFile: () => pdf },
+    ],
+    files: [pdf],
+    getData: () => "check this document",
+  });
+  assert.equal(mixedNonImage.imageFiles.length, 0);
+  assert.equal(mixedNonImage.nonImageFiles.length, 1);
+  assert.equal(mixedNonImage.hasPlainText, true);
+  assert.equal(mixedNonImage.shouldPreventDefault, false);
+
+  // Image + filename echo in text/plain -> treated as image-only
+  const filenameEcho = classifyClipboardPaste({
+    items: [
+      { kind: "string", type: "text/plain", getAsFile: () => null },
+      { kind: "file", type: "image/png", getAsFile: () => imgA },
+    ],
+    files: [imgADup],
+    getData: () => "snap.png",
+  });
+  assert.equal(filenameEcho.imageFiles.length, 1);
+  assert.equal(filenameEcho.shouldPreventDefault, true);
+
+  // Image + real text -> queue image AND preserve text
+  const imageWithRealText = classifyClipboardPaste({
+    items: [
+      { kind: "string", type: "text/plain", getAsFile: () => null },
+      { kind: "file", type: "image/png", getAsFile: () => imgA },
+    ],
+    files: [],
+    getData: () => "Look at this awesome view",
+  });
+  assert.equal(imageWithRealText.imageFiles.length, 1);
+  assert.equal(imageWithRealText.hasPlainText, true);
+  assert.equal(imageWithRealText.shouldPreventDefault, false);
+
+  // Null clipboard handled safely
+  assert.deepEqual(classifyClipboardPaste(null), {
+    imageFiles: [],
+    nonImageFiles: [],
+    hasPlainText: false,
+    plainText: "",
+    shouldPreventDefault: false,
+  });
+});
+
+test("blank-area blur guards links, buttons, bubbles, cards, selection, and drags", () => {
+  assert.equal(
+    shouldBlurOnBlankAreaClick({
+      isElement: true,
+      matchesInteractiveSelector: false,
+      hasActiveTextSelection: false,
+      dragDistancePx: 0,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldBlurOnBlankAreaClick({
+      isElement: true,
+      matchesInteractiveSelector: true,
+      hasActiveTextSelection: false,
+      dragDistancePx: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldBlurOnBlankAreaClick({
+      isElement: true,
+      matchesInteractiveSelector: false,
+      hasActiveTextSelection: true,
+      dragDistancePx: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldBlurOnBlankAreaClick({
+      isElement: true,
+      matchesInteractiveSelector: false,
+      hasActiveTextSelection: false,
+      dragDistancePx: 12,
+    }),
+    false,
+  );
+
+  for (const required of [
+    "button",
+    "a",
+    "input",
+    "textarea",
+    ".chat-bubble",
+    ".chat-attachment-card",
+    ".chat-photo-stack",
+    ".chat-composer",
+    ".image-gallery-backdrop",
+  ]) {
+    assert.ok(
+      BLANK_AREA_INTERACTIVE_SELECTOR.includes(required),
+      `Expected blank-area guard selector to include ${required}`,
+    );
+  }
+});
+
+test("repository invariants: single RTT dot, #474 3-button titlebar, no Paste button, PTT guard, zero-CDN", () => {
+  const channelTreeSrc = readFileSync(join(WEB_ROOT, "src/app/ChannelTreePane.tsx"), "utf8");
+  assert.equal(channelTreeSrc.includes("serverRttMs"), false);
+  assert.equal(channelTreeSrc.includes("rtt-dot"), false);
+
+  const appSrc = readFileSync(join(WEB_ROOT, "src/app/App.tsx"), "utf8");
+  const rttDotMatches = appSrc.match(/class=\{`rtt-dot/g) ?? [];
+  assert.equal(rttDotMatches.length, 1, "Connected shell must render exactly one .rtt-dot");
+  assert.ok(appSrc.includes("isQuickLookBlockingSpace"), "PTT Space handler must yield to Quick Look");
+  assert.ok(appSrc.includes("toolbar-pill-group"), "#474 minimal 3-button pill group must remain");
+  assert.ok(appSrc.includes("toolbar-more-menu"), "#474 single More menu must remain");
+
+  const chatSrc = readFileSync(join(WEB_ROOT, "src/app/ChatPane.tsx"), "utf8");
+  assert.equal(/Paste image/i.test(chatSrc), false, "Must NOT render a standalone Paste image button");
+
+  const cssSrc = readFileSync(join(WEB_ROOT, "src/styles/theme.css"), "utf8");
+  assert.ok(cssSrc.includes("opacity: 0.45 !important"), "Reduced-motion typing dots must use 0.45 opacity");
+  assert.ok(cssSrc.includes(".chat-typing-reduced-label"), "Reduced-motion typing caption must exist");
+  assert.equal(/https?:\/\/fonts\.googleapis|cdn\.jsdelivr|unpkg\.com|cdnjs\.cloudflare/i.test(cssSrc), false);
+
+  const indexHtml = readFileSync(join(WEB_ROOT, "index.html"), "utf8");
+  assert.equal(/https?:\/\//i.test(indexHtml), false, "index.html must stay strictly zero-CDN");
+});

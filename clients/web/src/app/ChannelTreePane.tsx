@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { ChannelNode, PresenceParticipant } from "../index.ts";
 import {
   buildFilteredChannelTree,
@@ -9,6 +9,7 @@ import {
   isChannelFull,
 } from "./state.ts";
 import type { WebAppViewState } from "./state.ts";
+import { isBlankAreaDomTarget, shouldBlurOnBlankAreaClick } from "./imessage.ts";
 import {
   IconBroadcast,
   IconChevronDown,
@@ -48,6 +49,7 @@ export function ChannelTreePane({
     x: number;
     y: number;
   } | null>(null);
+  const pointerDownPosRef = useRef<{ x: number; y: number; blank: boolean } | null>(null);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -238,7 +240,39 @@ export function ChannelTreePane({
   };
 
   return (
-    <section class="channels-pane" aria-label="Channels">
+    <section
+      class="channels-pane"
+      aria-label="Channels"
+      onPointerDown={(e) => {
+        pointerDownPosRef.current = {
+          x: e.clientX,
+          y: e.clientY,
+          blank: isBlankAreaDomTarget(e.target),
+        };
+      }}
+      onClick={(e) => {
+        const down = pointerDownPosRef.current;
+        pointerDownPosRef.current = null;
+        const selectionText = typeof window !== "undefined" ? (window.getSelection()?.toString() ?? "") : "";
+        const dragDistancePx = down
+          ? Math.hypot(e.clientX - down.x, e.clientY - down.y)
+          : 0;
+        if (
+          shouldBlurOnBlankAreaClick({
+            isElement: e.target instanceof Element,
+            matchesInteractiveSelector: !isBlankAreaDomTarget(e.target),
+            hasActiveTextSelection: selectionText.length > 0,
+            dragDistancePx,
+          }) &&
+          (!down || down.blank)
+        ) {
+          const active = typeof document !== "undefined" ? document.activeElement : null;
+          if (active instanceof HTMLElement && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+            active.blur();
+          }
+        }
+      }}
+    >
       <div class="pane-search-wrap">
         <span class="pane-search-icon">
           <IconSearch />
