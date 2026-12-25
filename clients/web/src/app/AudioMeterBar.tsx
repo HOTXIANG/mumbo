@@ -7,8 +7,10 @@
  * NEVER render on the main workspace toolbar, channel tree, or sidebar footer.
  */
 
+import { formattedDbfs } from "./state.ts";
+
 interface AudioMeterBarProps {
-  /** Normalized live level in [0, 1]. */
+  /** Normalized live level in [0, 1] on the logarithmic [-60, 0] dBFS scale. */
   level: number;
   /** Normalized lower ("Silence Below") threshold in [0, 1]. */
   lowerThreshold: number;
@@ -20,6 +22,8 @@ interface AudioMeterBarProps {
   muted?: boolean;
   /** Whether the post-VAD gate is currently open. */
   gateOpen?: boolean;
+  /** Optional inline readout showing dBFS alongside %. */
+  showReadout?: boolean;
   /** Accessible label for screen readers. */
   label?: string;
 }
@@ -36,6 +40,7 @@ export function AudioMeterBar({
   heightPx = 20,
   muted = false,
   gateOpen = false,
+  showReadout = false,
   label = "Microphone input level",
 }: AudioMeterBarProps) {
   const safeLower = clamp01(lowerThreshold);
@@ -44,10 +49,12 @@ export function AudioMeterBar({
   const levelPct = Math.round(safeLevel * 100);
   const lowerPct = Math.round(safeLower * 100);
   const upperPct = Math.round(safeUpper * 100);
+  const levelDbfsText = formattedDbfs(safeLevel, { showInfinityAtFloor: true });
+  const valueText = `${levelDbfsText} (${levelPct}%)`;
 
   const trackBg = `linear-gradient(90deg, rgba(255, 69, 58, 0.20) 0% ${lowerPct}%, rgba(255, 214, 10, 0.22) ${lowerPct}% ${upperPct}%, rgba(48, 209, 88, 0.22) ${upperPct}% 100%)`;
 
-  return (
+  const bar = (
     <div
       class={`audio-meter-track${gateOpen && !muted ? " gate-open" : ""}`}
       style={{ height: `${heightPx}px`, background: trackBg }}
@@ -56,6 +63,7 @@ export function AudioMeterBar({
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={levelPct}
+      aria-valuetext={valueText}
     >
       <div
         class={`audio-meter-fill${muted ? " muted" : ""}`}
@@ -71,6 +79,14 @@ export function AudioMeterBar({
         style={{ left: `${upperPct}%` }}
         aria-hidden="true"
       />
+    </div>
+  );
+
+  if (!showReadout) return bar;
+  return (
+    <div class="audio-meter-wrap">
+      {bar}
+      <span class="audio-meter-readout mono-val">{valueText}</span>
     </div>
   );
 }

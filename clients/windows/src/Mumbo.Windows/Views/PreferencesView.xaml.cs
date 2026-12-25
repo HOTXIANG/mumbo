@@ -112,12 +112,16 @@ public sealed partial class PreferencesView : UserControl
 
     private readonly List<DevicePickerItem> _inputItems = [];
     private readonly List<DevicePickerItem> _outputItems = [];
+    private readonly List<BitratePickerItem> _bitrateItems = [];
 
     private PreferencesTab _selectedTab = PreferencesTab.General;
     private PreferencesTransmitMode _transmitMode = PreferencesTransmitMode.VoiceActivity;
     private PreferencesVadDetectionMode _vadDetectionMode = PreferencesVadDetectionMode.Amplitude;
     private float _vadLowerThreshold = VadMeterZones.DefaultLowerThreshold;
     private float _vadUpperThreshold = VadMeterZones.DefaultUpperThreshold;
+    private uint _audioBitrateBps = AudioQualityDefaults.DefaultBitrateBps;
+    private bool _hiResAudioEnabled;
+    private bool _autoGainControlEnabled = true;
     private float _lastBgLowerThreshold = float.NaN;
     private float _lastBgUpperThreshold = float.NaN;
     private int _vadHoldMilliseconds = 100;
@@ -151,9 +155,13 @@ public sealed partial class PreferencesView : UserControl
         SetVersionInfo(defaultVersion);
 
         PopulateDefaultDevicePickers();
+        PopulateAudioBitratePicker(_audioBitrateBps);
+        UpdateAudioQualityVisuals();
         UpdateTabSelectionVisuals();
         UpdateTransmitModeVisuals();
         UpdateVadDetectionModeVisuals();
+        VadLowerSlider.Value = Math.Round(_vadLowerThreshold * 100.0);
+        VadUpperSlider.Value = Math.Round(_vadUpperThreshold * 100.0);
         UpdateVadNumericReadouts();
         UpdateVadMeterVisuals();
 
@@ -220,6 +228,15 @@ public sealed partial class PreferencesView : UserControl
     /// <summary>Raised when the loopback monitor gain slider changes (0.0 to 1.0).</summary>
     public event EventHandler<double>? LoopbackGainChanged;
 
+    /// <summary>Raised when the user selects a target Opus audio bitrate in bps.</summary>
+    public event EventHandler<uint>? AudioBitrateChanged;
+
+    /// <summary>Raised when the user toggles Hi-Res Audio mode.</summary>
+    public event EventHandler<bool>? HiResAudioChanged;
+
+    /// <summary>Raised when the user toggles speech-only post-VAD Auto Gain Control.</summary>
+    public event EventHandler<bool>? AutoGainControlChanged;
+
     /// <summary>Gets the currently selected tab.</summary>
     public PreferencesTab SelectedTab => _selectedTab;
 
@@ -249,8 +266,9 @@ public sealed partial class PreferencesView : UserControl
     {
         ArgumentNullException.ThrowIfNull(devices);
 
+        string normalizedSelection = AudioDeviceInfo.PickerSelection(selectedDeviceId, devices);
         if (_hasPopulatedInputDevices
-            && string.Equals(_lastInputSelectedId, selectedDeviceId, StringComparison.Ordinal)
+            && string.Equals(_lastInputSelectedId, normalizedSelection, StringComparison.Ordinal)
             && DeviceItemsMatch(_inputItems, devices))
         {
             return;
@@ -260,8 +278,8 @@ public sealed partial class PreferencesView : UserControl
         try
         {
             _inputItems.Clear();
-            string defaultLabel = BuildDefaultDeviceLabel(devices);
-            _inputItems.Add(new DevicePickerItem(null, defaultLabel));
+            string defaultLabel = AudioDeviceInfo.SystemDefaultDisplayLabel(devices);
+            _inputItems.Add(new DevicePickerItem(AudioDeviceInfo.SystemDefaultId, defaultLabel));
 
             foreach (AudioDeviceInfo device in devices)
             {
@@ -273,9 +291,9 @@ public sealed partial class PreferencesView : UserControl
 
             InputDeviceComboBox.ItemsSource = null;
             InputDeviceComboBox.ItemsSource = _inputItems;
-            InputDeviceComboBox.SelectedIndex = FindSelectedIndex(_inputItems, selectedDeviceId);
+            InputDeviceComboBox.SelectedIndex = FindSelectedIndex(_inputItems, normalizedSelection);
             InputDeviceCountText.Text = FormatDeviceCount(devices.Count, "microphone", "microphones");
-            _lastInputSelectedId = selectedDeviceId;
+            _lastInputSelectedId = normalizedSelection;
             _hasPopulatedInputDevices = true;
         }
         finally
@@ -289,8 +307,9 @@ public sealed partial class PreferencesView : UserControl
     {
         ArgumentNullException.ThrowIfNull(devices);
 
+        string normalizedSelection = AudioDeviceInfo.PickerSelection(selectedDeviceId, devices);
         if (_hasPopulatedOutputDevices
-            && string.Equals(_lastOutputSelectedId, selectedDeviceId, StringComparison.Ordinal)
+            && string.Equals(_lastOutputSelectedId, normalizedSelection, StringComparison.Ordinal)
             && DeviceItemsMatch(_outputItems, devices))
         {
             return;
@@ -300,8 +319,8 @@ public sealed partial class PreferencesView : UserControl
         try
         {
             _outputItems.Clear();
-            string defaultLabel = BuildDefaultDeviceLabel(devices);
-            _outputItems.Add(new DevicePickerItem(null, defaultLabel));
+            string defaultLabel = AudioDeviceInfo.SystemDefaultDisplayLabel(devices);
+            _outputItems.Add(new DevicePickerItem(AudioDeviceInfo.SystemDefaultId, defaultLabel));
 
             foreach (AudioDeviceInfo device in devices)
             {
@@ -313,9 +332,9 @@ public sealed partial class PreferencesView : UserControl
 
             OutputDeviceComboBox.ItemsSource = null;
             OutputDeviceComboBox.ItemsSource = _outputItems;
-            OutputDeviceComboBox.SelectedIndex = FindSelectedIndex(_outputItems, selectedDeviceId);
+            OutputDeviceComboBox.SelectedIndex = FindSelectedIndex(_outputItems, normalizedSelection);
             OutputDeviceCountText.Text = FormatDeviceCount(devices.Count, "output device", "output devices");
-            _lastOutputSelectedId = selectedDeviceId;
+            _lastOutputSelectedId = normalizedSelection;
             _hasPopulatedOutputDevices = true;
         }
         finally
@@ -333,7 +352,7 @@ public sealed partial class PreferencesView : UserControl
             return false;
         }
 
-        string expectedDefault = BuildDefaultDeviceLabel(incoming);
+        string expectedDefault = AudioDeviceInfo.SystemDefaultDisplayLabel(incoming);
         if (!string.Equals(currentItems[0].DisplayName, expectedDefault, StringComparison.Ordinal))
         {
             return false;
@@ -649,7 +668,7 @@ public sealed partial class PreferencesView : UserControl
             IsAboveOpenThreshold: level >= vadUpper,
             IsAboveCloseThreshold: level >= vadLower,
             Percentage: pct));
-        LoopbackLevelPercentText.Text = $"{pct}%";
+        LoopbackLevelPercentText.Text = $"{AudioMeterModel.FormatDbfs(level, showInfinityAtFloor: true)} ({pct}%)";
 
         if (isServer && telemetry is not null)
         {
@@ -784,6 +803,96 @@ public sealed partial class PreferencesView : UserControl
         await TriggerRefreshDevicesAsync();
     }
 
+    /// <summary>Updates Opus bitrate, Hi-Res Audio, and post-VAD AGC controls without firing change events.</summary>
+    public void SetAudioQuality(uint bitrateBps, bool hiResAudioEnabled, bool autoGainControlEnabled)
+    {
+        uint clamped = bitrateBps == 0
+            ? AudioQualityDefaults.DefaultBitrateBps
+            : AudioQualityDefaults.ClampBitrateBps(bitrateBps);
+
+        _isUpdatingControls = true;
+        try
+        {
+            _audioBitrateBps = clamped;
+            _hiResAudioEnabled = hiResAudioEnabled;
+            _autoGainControlEnabled = autoGainControlEnabled;
+
+            PopulateAudioBitratePicker(clamped);
+            HiResAudioToggle.IsOn = hiResAudioEnabled;
+            AutoGainControlToggle.IsOn = autoGainControlEnabled;
+            UpdateAudioQualityVisuals();
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+    }
+
+    private void PopulateAudioBitratePicker(uint selectedBitrateBps)
+    {
+        IReadOnlyList<uint> tiers = AudioQualityDefaults.SelectableBitrateTiersBps(selectedBitrateBps);
+        _bitrateItems.Clear();
+        int selectedIndex = 0;
+        for (int i = 0; i < tiers.Count; i++)
+        {
+            uint bps = tiers[i];
+            _bitrateItems.Add(new BitratePickerItem(bps, AudioQualityDefaults.FormatBitrateTierLabel(bps)));
+            if (bps == selectedBitrateBps)
+            {
+                selectedIndex = i;
+            }
+        }
+
+        AudioBitrateComboBox.ItemsSource = null;
+        AudioBitrateComboBox.ItemsSource = _bitrateItems;
+        AudioBitrateComboBox.SelectedIndex = selectedIndex;
+    }
+
+    private void UpdateAudioQualityVisuals()
+    {
+        AutoGainControlToggle.IsEnabled = !_hiResAudioEnabled;
+        AutoGainControlDescriptionText.Text = _hiResAudioEnabled
+            ? "Automatically bypassed in Hi-Res Audio mode to preserve full dynamic range."
+            : "Applies speech-only gain leveling after the VAD gate so continuous speech never decays below threshold. Pre-VAD capture AGC is always off.";
+    }
+
+    private void AudioBitrateComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        if (AudioBitrateComboBox.SelectedItem is BitratePickerItem item)
+        {
+            _audioBitrateBps = item.BitrateBps;
+            AudioBitrateChanged?.Invoke(this, item.BitrateBps);
+        }
+    }
+
+    private void HiResAudioToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        _hiResAudioEnabled = HiResAudioToggle.IsOn;
+        UpdateAudioQualityVisuals();
+        HiResAudioChanged?.Invoke(this, _hiResAudioEnabled);
+    }
+
+    private void AutoGainControlToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        _autoGainControlEnabled = AutoGainControlToggle.IsOn;
+        AutoGainControlChanged?.Invoke(this, _autoGainControlEnabled);
+    }
+
     private void InputDeviceComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_isUpdatingControls)
@@ -793,7 +902,8 @@ public sealed partial class PreferencesView : UserControl
 
         if (InputDeviceComboBox.SelectedItem is DevicePickerItem item)
         {
-            InputDeviceSelected?.Invoke(this, item.DeviceId);
+            string? selected = AudioDeviceInfo.IsSystemDefaultSelection(item.DeviceId) ? null : item.DeviceId;
+            InputDeviceSelected?.Invoke(this, selected);
         }
     }
 
@@ -806,7 +916,8 @@ public sealed partial class PreferencesView : UserControl
 
         if (OutputDeviceComboBox.SelectedItem is DevicePickerItem item)
         {
-            OutputDeviceSelected?.Invoke(this, item.DeviceId);
+            string? selected = AudioDeviceInfo.IsSystemDefaultSelection(item.DeviceId) ? null : item.DeviceId;
+            OutputDeviceSelected?.Invoke(this, selected);
         }
     }
 
@@ -1155,8 +1266,8 @@ public sealed partial class PreferencesView : UserControl
 
     private void UpdateVadNumericReadouts()
     {
-        VadLowerValueText.Text = $"{(int)Math.Round(_vadLowerThreshold * 100f)}%";
-        VadUpperValueText.Text = $"{(int)Math.Round(_vadUpperThreshold * 100f)}%";
+        VadLowerValueText.Text = $"{AudioMeterModel.FormatDbfs(_vadLowerThreshold)} ({(int)Math.Round(_vadLowerThreshold * 100f)}%)";
+        VadUpperValueText.Text = $"{AudioMeterModel.FormatDbfs(_vadUpperThreshold)} ({(int)Math.Round(_vadUpperThreshold * 100f)}%)";
         VadHoldValueText.Text = $"{_vadHoldMilliseconds}ms";
     }
 
@@ -1177,7 +1288,7 @@ public sealed partial class PreferencesView : UserControl
             VadBgGreenCol.Width = new GridLength(Math.Max(1.0 - zones.ClampedUpper, 0.001), GridUnitType.Star);
         }
 
-        VadLevelPercentText.Text = $"{zones.Percentage}%";
+        VadLevelPercentText.Text = $"{AudioMeterModel.FormatDbfs(_currentInputLevel, showInfinityAtFloor: true)} ({zones.Percentage}%)";
 
         if (safeWidth <= 0)
         {
@@ -1240,17 +1351,9 @@ public sealed partial class PreferencesView : UserControl
         banner.Visibility = Visibility.Visible;
     }
 
-    private static string BuildDefaultDeviceLabel(IReadOnlyList<AudioDeviceInfo> devices)
-    {
-        AudioDeviceInfo? defaultDevice = devices.FirstOrDefault(d => d.IsDefault);
-        return defaultDevice is not null
-            ? $"System Default ({defaultDevice.Name})"
-            : "System Default";
-    }
-
     private static int FindSelectedIndex(IReadOnlyList<DevicePickerItem> items, string? selectedDeviceId)
     {
-        if (string.IsNullOrWhiteSpace(selectedDeviceId))
+        if (AudioDeviceInfo.IsSystemDefaultSelection(selectedDeviceId))
         {
             return 0;
         }
@@ -1309,7 +1412,12 @@ public sealed partial class PreferencesView : UserControl
     private static SolidColorBrush BrushFromArgb(byte a, byte r, byte g, byte b) =>
         new(global::Windows.UI.Color.FromArgb(a, r, g, b));
 
-    private sealed record DevicePickerItem(string? DeviceId, string DisplayName)
+    private sealed record DevicePickerItem(string DeviceId, string DisplayName)
+    {
+        public override string ToString() => DisplayName;
+    }
+
+    private sealed record BitratePickerItem(uint BitrateBps, string DisplayName)
     {
         public override string ToString() => DisplayName;
     }

@@ -34,8 +34,20 @@ pub use mumbo_core::vad::{compute_rms_level_i16, VadConfig, VadGate, VadGateStat
 pub const DEFAULT_AUDIO_SAMPLE_RATE_HZ: u32 = 48_000;
 /// Minimum Opus target bitrate in bits per second across Mumbo presets.
 pub const MIN_OPUS_BITRATE_BPS: u64 = 12_000;
+/// Default Opus target bitrate for standard voice channels (128 kbps).
+pub const DEFAULT_VOICE_BITRATE_BPS: u64 = 128_000;
 /// RFC 6716 Opus maximum bitrate ceiling in bits per second.
 pub const MAX_OPUS_BITRATE_BPS: u64 = 510_000;
+/// Selectable Opus bitrate tiers (bps) matching Apple `AudioProfilePreset.supportedBitrateTiersBps`.
+pub const SUPPORTED_BITRATE_TIERS_BPS: [u64; 8] = [
+    32_000, 64_000, 96_000, 128_000, 192_000, 256_000, 320_000, 510_000,
+];
+
+/// Clamps an Opus target bitrate to `[MIN_OPUS_BITRATE_BPS, MAX_OPUS_BITRATE_BPS]`.
+#[inline]
+pub fn clamp_bitrate_bps(raw: u64) -> u64 {
+    raw.clamp(MIN_OPUS_BITRATE_BPS, MAX_OPUS_BITRATE_BPS)
+}
 
 /// Channel-level audio quality and resilience preset aligned with
 /// `server/internal/channel/audio_profile.go` and
@@ -152,8 +164,21 @@ fn default_sample_rate_hz() -> u32 {
 impl AudioProfilePreset {
     /// Returns the bitrate clamped to `[MIN_OPUS_BITRATE_BPS, MAX_OPUS_BITRATE_BPS]`.
     pub fn clamped_bitrate_bps(&self) -> u64 {
-        self.max_bitrate_bps
-            .clamp(MIN_OPUS_BITRATE_BPS, MAX_OPUS_BITRATE_BPS)
+        clamp_bitrate_bps(self.max_bitrate_bps)
+    }
+
+    /// Effective policy ceiling when applying a user-selected target bitrate.
+    /// Respects `low_bandwidth` caps and any server-supplied ceiling lower than
+    /// the profile default; otherwise allows adjustment up to `510_000` bps.
+    pub fn policy_max_bitrate_bps(&self) -> u64 {
+        let clamped = self.clamped_bitrate_bps();
+        if self.profile == AudioProfile::LowBandwidth
+            || clamped < self.profile.preset().max_bitrate_bps
+        {
+            clamped
+        } else {
+            MAX_OPUS_BITRATE_BPS
+        }
     }
 
     /// Mirrors LiveKit's `TF_NO_DTX` flag when DTX is disabled.
@@ -206,12 +231,28 @@ impl AudioPublishParams {
     }
 
     /// Resolves publish parameters from [`VoiceMediaOptions`], preferring an
-    /// explicit `audio_preset` when present.
+    /// explicit `audio_preset` when present and layering user-selected
+    /// `target_bitrate_bps` / `hi_res_audio` without violating channel ceilings.
     pub fn from_media_options(options: &VoiceMediaOptions) -> Self {
-        match &options.audio_preset {
-            Some(preset) => Self::from_preset(preset),
-            None => Self::from_profile(options.audio_profile),
+        let preset = match &options.audio_preset {
+            Some(preset) => preset.clone(),
+            None => options.audio_profile.preset(),
+        };
+        let mut params = Self::from_preset(&preset);
+        let ceiling = preset.policy_max_bitrate_bps();
+        if let Some(target_bps) = options.target_bitrate_bps {
+            params.max_bitrate_bps = clamp_bitrate_bps(target_bps).min(ceiling);
+        } else {
+            params.max_bitrate_bps = params.max_bitrate_bps.min(ceiling);
         }
+        if options.hi_res_audio {
+            params.dtx = false;
+            params.red = true;
+            params.in_band_fec = true;
+            params.channels = 2;
+            params.sample_rate_hz = DEFAULT_AUDIO_SAMPLE_RATE_HZ;
+        }
+        params
     }
 }
 
@@ -1462,8 +1503,124 @@ pub enum TransmitMode {
     Ptt,
 }
 
+/// Soft-knee limiter knee threshold matching Apple `MumboMicGainLimiter.knee`.
+pub const MIC_SOFT_LIMIT_KNEE: f32 = 0.9;
+
+/// Applies soft-knee limiting to a normalized sample so output stays finite in
+/// `[-1.0, 1.0]` (matching Apple `MumboMicGainLimiter.softLimit`).
+#[inline]
+pub fn soft_limit_sample(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let abs_x = sample.abs();
+    if abs_x <= MIC_SOFT_LIMIT_KNEE {
+        return sample;
+    }
+    let headroom = 1.0 - MIC_SOFT_LIMIT_KNEE;
+    let excess = abs_x - MIC_SOFT_LIMIT_KNEE;
+    let denom = headroom + excess;
+    if !denom.is_finite() || denom <= 0.0 {
+        return if sample >= 0.0 { 1.0 } else { -1.0 };
+    }
+    let limited = MIC_SOFT_LIMIT_KNEE + headroom * (excess / denom);
+    if !limited.is_finite() {
+        return if sample >= 0.0 { 1.0 } else { -1.0 };
+    }
+    let signed = if sample >= 0.0 { limited } else { -limited };
+    signed.clamp(-1.0, 1.0)
+}
+
+/// Configuration for the lock-free, speech-only post-VAD AGC stage, matching
+/// Apple's `MumboPostVADAGCConfig`.
+///
+/// Design invariants:
+/// - Runs strictly after the VAD gate opens (`gate_open == true`).
+/// - Averages RMS envelope only during active speech; completely freezes during
+///   closed-gate silence, mute, or deafen.
+/// - Applies smooth attack/release gain slewing bounded to `[min_gain, max_gain]`,
+///   followed by [`soft_limit_sample`] and non-finite sanitization.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PostVadAgcConfig {
+    pub target_rms: f32,
+    pub min_gain: f32,
+    pub max_gain: f32,
+    pub envelope_time_s: f32,
+    pub attack_time_s: f32,
+    pub release_time_s: f32,
+}
+
+impl Default for PostVadAgcConfig {
+    fn default() -> Self {
+        Self {
+            target_rms: 0.18,
+            min_gain: 0.25,
+            max_gain: 4.0,
+            envelope_time_s: 0.12,
+            attack_time_s: 0.08,
+            release_time_s: 0.35,
+        }
+    }
+}
+
+impl PostVadAgcConfig {
+    /// Minimum RMS amplitude treated as speech energy (`-120 dBFS`).
+    pub const MIN_SPEECH_RMS: f32 = 1.0e-6;
+
+    /// Returns a sanitized copy with finite, bounded parameters.
+    pub fn sanitized(&self) -> Self {
+        let target_rms = if self.target_rms.is_finite() {
+            self.target_rms.clamp(0.01, 0.85)
+        } else {
+            0.18
+        };
+        let min_gain = if self.min_gain.is_finite() {
+            self.min_gain.clamp(0.05, 1.0)
+        } else {
+            0.25
+        };
+        let max_gain = if self.max_gain.is_finite() {
+            self.max_gain.clamp(min_gain, 8.0)
+        } else {
+            4.0
+        };
+        let envelope_time_s = if self.envelope_time_s.is_finite() {
+            self.envelope_time_s.clamp(0.01, 2.0)
+        } else {
+            0.12
+        };
+        let attack_time_s = if self.attack_time_s.is_finite() {
+            self.attack_time_s.clamp(0.005, 2.0)
+        } else {
+            0.08
+        };
+        let release_time_s = if self.release_time_s.is_finite() {
+            self.release_time_s.clamp(0.01, 5.0)
+        } else {
+            0.35
+        };
+        Self {
+            target_rms,
+            min_gain,
+            max_gain,
+            envelope_time_s,
+            attack_time_s,
+            release_time_s,
+        }
+    }
+}
+
+/// Telemetry snapshot of the post-VAD AGC stage.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PostVadAgcSnapshot {
+    pub enabled: bool,
+    pub active: bool,
+    pub envelope_rms: f32,
+    pub gain: f32,
+}
+
 /// Zero-allocation-per-frame local capture gate combining [`VadGate`], PTT
-/// state, and the `deafened => muted` safety invariant.
+/// state, speech-only post-VAD AGC, and the `deafened => muted` safety invariant.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioTransmitGate {
     vad_gate: VadGate,
@@ -1471,6 +1628,12 @@ pub struct AudioTransmitGate {
     ptt_active: bool,
     muted: bool,
     deafened: bool,
+    post_vad_agc_enabled: bool,
+    post_vad_agc_config: PostVadAgcConfig,
+    agc_initialized: bool,
+    agc_envelope_rms: f32,
+    agc_current_gain: f32,
+    agc_active: bool,
 }
 
 impl Default for AudioTransmitGate {
@@ -1488,7 +1651,49 @@ impl AudioTransmitGate {
             ptt_active: false,
             muted: false,
             deafened: false,
+            post_vad_agc_enabled: false,
+            post_vad_agc_config: PostVadAgcConfig::default(),
+            agc_initialized: false,
+            agc_envelope_rms: 0.0,
+            agc_current_gain: 1.0,
+            agc_active: false,
         }
+    }
+
+    /// Enables or disables the speech-only post-VAD AGC stage.
+    /// Disabling resets the envelope and gain back to unity (`1.0`).
+    pub fn set_post_vad_agc_enabled(&mut self, enabled: bool) {
+        if self.post_vad_agc_enabled && !enabled {
+            self.reset_post_vad_agc();
+        }
+        self.post_vad_agc_enabled = enabled;
+    }
+
+    /// Returns whether post-VAD AGC is enabled on this gate.
+    pub fn is_post_vad_agc_enabled(&self) -> bool {
+        self.post_vad_agc_enabled
+    }
+
+    /// Updates post-VAD AGC parameters (sanitized).
+    pub fn set_post_vad_agc_config(&mut self, config: PostVadAgcConfig) {
+        self.post_vad_agc_config = config.sanitized();
+    }
+
+    /// Returns the current post-VAD AGC snapshot.
+    pub fn post_vad_agc_snapshot(&self) -> PostVadAgcSnapshot {
+        PostVadAgcSnapshot {
+            enabled: self.post_vad_agc_enabled,
+            active: self.agc_active,
+            envelope_rms: self.agc_envelope_rms,
+            gain: self.agc_current_gain,
+        }
+    }
+
+    fn reset_post_vad_agc(&mut self) {
+        self.agc_initialized = false;
+        self.agc_envelope_rms = 0.0;
+        self.agc_current_gain = 1.0;
+        self.agc_active = false;
     }
 
     pub fn vad_config(&self) -> VadConfig {
@@ -1572,10 +1777,12 @@ impl AudioTransmitGate {
         self.sync_flags(options.muted, options.deafened);
     }
 
-    /// Clears transient session state on disconnect while preserving `vad_config`.
+    /// Clears transient session state on disconnect while preserving `vad_config`
+    /// and `post_vad_agc_config`.
     pub fn reset_session(&mut self) {
         self.ptt_active = false;
         self.vad_gate.reset();
+        self.reset_post_vad_agc();
     }
 
     /// Returns `true` when the active transmit gate is currently open.
@@ -1611,19 +1818,84 @@ impl AudioTransmitGate {
 
     /// Gates a PCM16 capture frame strictly in place with zero heap allocation.
     ///
-    /// Leaves `samples` intact (passthrough) when transmitting, or fills the
-    /// slice with zeroes (silence) when gated closed.
+    /// Uses the standardized logarithmic dBFS curve ([`compute_pcm_level_i16`])
+    /// so VAD threshold comparisons match the UI meter 1:1. When post-VAD AGC is
+    /// enabled, its envelope and gain update strictly while the gate is open on
+    /// active speech and remain completely frozen during closed-gate silence.
     pub fn process_pcm_frame_in_place(&mut self, samples: &mut [i16], delta_ms: f64) -> bool {
         let level = if self.deafened || self.muted || self.mode == TransmitMode::Ptt {
             0.0
         } else {
-            compute_rms_level_i16(samples)
+            compute_pcm_level_i16(samples)
         };
         let transmit = self.evaluate_frame(level, delta_ms);
         if !transmit {
             samples.fill(0);
+            self.agc_active = false;
+            return false;
         }
-        transmit
+        if self.post_vad_agc_enabled && !samples.is_empty() {
+            let raw_rms = compute_rms_level_i16(samples);
+            let cfg = self.post_vad_agc_config;
+            let dt = if delta_ms.is_finite() && delta_ms > 0.0 {
+                (delta_ms / 1000.0) as f32
+            } else {
+                0.01
+            };
+            if raw_rms.is_finite() && raw_rms > PostVadAgcConfig::MIN_SPEECH_RMS {
+                if !self.agc_initialized {
+                    self.agc_envelope_rms = raw_rms;
+                    self.agc_initialized = true;
+                } else {
+                    let env_alpha = dt / (cfg.envelope_time_s + dt);
+                    let next_env =
+                        self.agc_envelope_rms + env_alpha * (raw_rms - self.agc_envelope_rms);
+                    self.agc_envelope_rms = if next_env.is_finite() && next_env > 0.0 {
+                        next_env
+                    } else {
+                        raw_rms
+                    };
+                }
+                let desired_raw = cfg.target_rms / self.agc_envelope_rms;
+                let desired_gain = if desired_raw.is_finite() {
+                    desired_raw.clamp(cfg.min_gain, cfg.max_gain)
+                } else {
+                    1.0
+                };
+                let tau = if desired_gain < self.agc_current_gain {
+                    cfg.attack_time_s
+                } else {
+                    cfg.release_time_s
+                };
+                let gain_alpha = dt / (tau + dt);
+                let next_gain =
+                    self.agc_current_gain + gain_alpha * (desired_gain - self.agc_current_gain);
+                self.agc_current_gain = if next_gain.is_finite() {
+                    next_gain.clamp(cfg.min_gain, cfg.max_gain)
+                } else {
+                    1.0
+                };
+            }
+            let active_gain = if self.agc_current_gain.is_finite() {
+                self.agc_current_gain.clamp(cfg.min_gain, cfg.max_gain)
+            } else {
+                1.0
+            };
+            for sample in samples.iter_mut() {
+                let norm = (*sample as f32) / 32_768.0;
+                let limited = soft_limit_sample(norm * active_gain);
+                let scaled = (limited * 32_767.0).round();
+                *sample = if scaled.is_finite() {
+                    scaled.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+                } else {
+                    0
+                };
+            }
+            self.agc_active = true;
+        } else {
+            self.agc_active = false;
+        }
+        true
     }
 }
 
@@ -2172,8 +2444,64 @@ pub fn compute_peak_level_i16(samples: &[i16]) -> f32 {
     ((max_abs as f32) / 32_768.0).clamp(0.0, 1.0)
 }
 
-/// Computes a blended normalized RMS/peak audio level in `[0.0, 1.0]` for PCM16
-/// samples with zero heap allocation (`0.7 * rms + 0.3 * peak`).
+/// Minimum decibel floor for normalized dBFS meter and VAD scaling (`-60.0 dBFS` -> `0.0`).
+pub const METER_FLOOR_DBFS: f32 = -60.0;
+/// Maximum decibel ceiling for normalized dBFS meter and VAD scaling (`0.0 dBFS` -> `1.0`).
+pub const METER_CEILING_DBFS: f32 = 0.0;
+/// Minimum linear amplitude clamped before `log10` so silence and denormals stay finite (`-120 dBFS`).
+pub const MIN_LOG_AMPLITUDE: f32 = 1.0e-6;
+/// Default normalized VAD close/silence threshold on the log dBFS scale (`-45 dBFS`).
+pub const DEFAULT_VAD_LOWER_THRESHOLD_DBFS: f32 = 0.25;
+/// Default normalized VAD open/speech threshold on the log dBFS scale (`-30 dBFS`).
+pub const DEFAULT_VAD_UPPER_THRESHOLD_DBFS: f32 = 0.50;
+
+/// Converts a normalized `[0.0, 1.0]` meter or VAD level to dBFS (`[-60.0, 0.0]`).
+/// Non-finite inputs sanitize safely to [`METER_FLOOR_DBFS`].
+#[inline]
+pub fn normalized_to_dbfs(normalized: f32) -> f32 {
+    if !normalized.is_finite() {
+        return METER_FLOOR_DBFS;
+    }
+    let clamped = normalized.clamp(0.0, 1.0);
+    METER_FLOOR_DBFS + clamped * (METER_CEILING_DBFS - METER_FLOOR_DBFS)
+}
+
+/// Converts a decibel value in `[-60.0, 0.0] dBFS` to the normalized `[0.0, 1.0]` scale.
+/// Non-finite inputs sanitize safely to `0.0`.
+#[inline]
+pub fn dbfs_to_normalized(dbfs: f32) -> f32 {
+    if !dbfs.is_finite() {
+        return 0.0;
+    }
+    ((dbfs - METER_FLOOR_DBFS) / (METER_CEILING_DBFS - METER_FLOOR_DBFS)).clamp(0.0, 1.0)
+}
+
+/// Converts a linear amplitude (`[0.0, 1.0]`) onto the normalized logarithmic dBFS scale
+/// covering `[-60.0 dBFS, 0.0 dBFS] -> [0.0, 1.0]` (`0 dBFS` = `1.0`).
+/// Zero, negative, and non-finite inputs sanitize fail-safe to `0.0`.
+#[inline]
+pub fn amplitude_to_normalized_dbfs(amplitude: f32) -> f32 {
+    if !amplitude.is_finite() || amplitude <= 0.0 {
+        return 0.0;
+    }
+    let clamped = amplitude.clamp(MIN_LOG_AMPLITUDE, 1.0);
+    let dbfs = 20.0 * clamped.log10();
+    dbfs_to_normalized(dbfs)
+}
+
+/// Formats a normalized `[0.0, 1.0]` meter or VAD threshold level as a human-readable dBFS label.
+pub fn formatted_dbfs(normalized: f32, show_infinity_at_floor: bool) -> String {
+    let clamped = sanitize_audio_level(normalized);
+    if show_infinity_at_floor && clamped <= 0.0 {
+        return "-∞ dBFS".to_string();
+    }
+    let db = normalized_to_dbfs(clamped).round() as i32;
+    format!("{db} dBFS")
+}
+
+/// Computes normalized logarithmic dBFS audio level in `[0.0, 1.0]` mapped over
+/// `[-60.0 dBFS, 0.0 dBFS]` from PCM16 samples with zero heap allocation,
+/// matching Apple `MumboAudioDSPHelpers.displayMeterLevel(rms:peak:)`.
 #[inline]
 pub fn compute_pcm_level_i16(samples: &[i16]) -> f32 {
     if samples.is_empty() {
@@ -2181,7 +2509,7 @@ pub fn compute_pcm_level_i16(samples: &[i16]) -> f32 {
     }
     let rms = compute_rms_level_i16(samples);
     let peak = compute_peak_level_i16(samples);
-    sanitize_audio_level(rms * 0.7 + peak * 0.3)
+    amplitude_to_normalized_dbfs(rms.max(peak))
 }
 
 /// Applies asymmetric attack/release exponential smoothing to an audio level.
@@ -2552,6 +2880,12 @@ pub struct VoiceMediaOptions {
     pub auto_reconnect: bool,
     #[serde(default)]
     pub force_relay: bool,
+    /// Optional user-selected target Opus bitrate in bps (`12_000..=510_000`, default `128_000`).
+    #[serde(default)]
+    pub target_bitrate_bps: Option<u64>,
+    /// Enables Hi-Res audio publish options (`48 kHz`, stereo, `dtx: false`, `red: true`, `in_band_fec: true`).
+    #[serde(default)]
+    pub hi_res_audio: bool,
 }
 
 impl VoiceMediaOptions {
@@ -2561,6 +2895,23 @@ impl VoiceMediaOptions {
             IceTransportPolicy::Relay
         } else {
             IceTransportPolicy::All
+        }
+    }
+
+    /// Returns whether speech-only post-VAD AGC should run for these options.
+    /// Automatically bypassed in Hi-Res Audio and `music_hifi` channel profiles.
+    pub fn effective_post_vad_agc(&self) -> bool {
+        self.auto_gain_control
+            && !self.hi_res_audio
+            && self.audio_profile != AudioProfile::MusicHiFi
+    }
+
+    /// Returns whether WebRTC capture echo cancellation / noise suppression should run.
+    pub fn effective_voice_processing(&self) -> (bool, bool) {
+        if self.hi_res_audio || self.audio_profile == AudioProfile::MusicHiFi {
+            (false, false)
+        } else {
+            (self.echo_cancellation, self.noise_suppression)
         }
     }
 }
@@ -2582,6 +2933,8 @@ impl Default for VoiceMediaOptions {
             allow_video: false,
             auto_reconnect: true,
             force_relay: false,
+            target_bitrate_bps: None,
+            hi_res_audio: false,
         }
     }
 }
@@ -2863,6 +3216,18 @@ pub trait VoiceTransport: Send + Sync {
         Ok(())
     }
 
+    /// Updates user-selectable audio quality options (`target_bitrate_bps`,
+    /// `hi_res_audio`, and speech-only post-VAD `auto_gain_control`).
+    /// Connected transports republish when encoding parameters change.
+    fn set_audio_quality(
+        &mut self,
+        _target_bitrate_bps: Option<u64>,
+        _hi_res_audio: bool,
+        _auto_gain_control: bool,
+    ) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
     /// Returns the current participant roster known to the transport.
     fn participants(&self) -> Vec<ParticipantState>;
 
@@ -3140,6 +3505,18 @@ impl VoiceTransport for MockVoiceTransport {
     ) -> Result<(), VoiceError> {
         self.options.auto_reconnect = auto_reconnect;
         self.options.force_relay = force_relay;
+        Ok(())
+    }
+
+    fn set_audio_quality(
+        &mut self,
+        target_bitrate_bps: Option<u64>,
+        hi_res_audio: bool,
+        auto_gain_control: bool,
+    ) -> Result<(), VoiceError> {
+        self.options.target_bitrate_bps = target_bitrate_bps.map(clamp_bitrate_bps);
+        self.options.hi_res_audio = hi_res_audio;
+        self.options.auto_gain_control = auto_gain_control;
         Ok(())
     }
 
@@ -3751,14 +4128,20 @@ mod tests {
 
     #[test]
     fn audio_transmit_gate_in_place_vad_ptt_and_deafen_implies_muted() {
-        let mut gate = AudioTransmitGate::new(VadConfig::new(0.10, 0.25, 100.0, 2));
+        // Log-dBFS thresholds: 0.25 = -45 dBFS, 0.50 = -30 dBFS.
+        let mut gate = AudioTransmitGate::new(VadConfig::new(
+            DEFAULT_VAD_LOWER_THRESHOLD_DBFS,
+            DEFAULT_VAD_UPPER_THRESHOLD_DBFS,
+            100.0,
+            2,
+        ));
 
-        // Silent frame is zeroed in place.
-        let mut silent = [500_i16; 160];
+        // Very quiet frame (~-66 dBFS, amp=16/32768) is below -45 dBFS and zeroed in place.
+        let mut silent = [16_i16; 160];
         assert!(!gate.process_pcm_frame_in_place(&mut silent, 20.0));
         assert!(silent.iter().all(|&s| s == 0));
 
-        // First loud frame attacks (still gated closed and zeroed).
+        // First loud frame (half-scale ~-6 dBFS) attacks (still gated closed and zeroed).
         let mut loud1 = [16_384_i16; 160];
         assert!(!gate.process_pcm_frame_in_place(&mut loud1, 20.0));
         assert_eq!(
@@ -3775,11 +4158,11 @@ mod tests {
         assert_eq!(gate.vad_state(), VadGateState::Speaking);
         assert!(loud2.iter().all(|&s| s == 16_384));
 
-        // Low frame enters Hold and still passes through.
-        let mut quiet_hold = [1_000_i16; 160];
+        // Quiet frame (~-50 dBFS, amp=100/32768) is below -45 dBFS, enters Hold and passes through.
+        let mut quiet_hold = [100_i16; 160];
         assert!(gate.process_pcm_frame_in_place(&mut quiet_hold, 40.0));
         assert_eq!(gate.vad_state(), VadGateState::Hold { elapsed_ms: 40.0 });
-        assert!(quiet_hold.iter().all(|&s| s == 1_000));
+        assert!(quiet_hold.iter().all(|&s| s == 100));
 
         // Deafen implies muted, resets VAD gate, and zeroes frame immediately.
         gate.set_deafened(true);
@@ -3809,6 +4192,98 @@ mod tests {
         let mut ptt_off = [1_234_i16; 160];
         assert!(!gate.process_pcm_frame_in_place(&mut ptt_off, 20.0));
         assert!(ptt_off.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn post_vad_agc_boosts_quiet_speech_and_freezes_during_closed_gate_silence() {
+        let mut gate = AudioTransmitGate::new(VadConfig::new(
+            DEFAULT_VAD_LOWER_THRESHOLD_DBFS,
+            DEFAULT_VAD_UPPER_THRESHOLD_DBFS,
+            40.0,
+            2,
+        ));
+        gate.set_post_vad_agc_enabled(true);
+
+        // Quiet speech (~-26 dBFS, amp=1638/32768 = 0.05 RMS) is well above -30 dBFS VAD open threshold.
+        let mut attack = [1_638_i16; 480];
+        assert!(!gate.process_pcm_frame_in_place(&mut attack, 10.0));
+        assert!(attack.iter().all(|&s| s == 0));
+        assert_eq!(gate.post_vad_agc_snapshot().gain, 1.0);
+
+        let mut open = [1_638_i16; 480];
+        assert!(gate.process_pcm_frame_in_place(&mut open, 10.0));
+        assert!(gate.post_vad_agc_snapshot().active);
+        let gain_after_open = gate.post_vad_agc_snapshot().gain;
+        assert!(
+            gain_after_open > 1.0,
+            "expected post-VAD AGC to boost quiet speech, got {gain_after_open}"
+        );
+
+        for _ in 0..40 {
+            let mut frame = [1_638_i16; 480];
+            assert!(gate.process_pcm_frame_in_place(&mut frame, 10.0));
+        }
+        let settled = gate.post_vad_agc_snapshot();
+        assert!(
+            settled.gain > 2.5,
+            "expected settled gain > 2.5, got {}",
+            settled.gain
+        );
+        assert!(settled.envelope_rms > 0.0);
+
+        // Drive past hold into closed-gate silence (~-66 dBFS).
+        for _ in 0..20 {
+            let mut silence = [16_i16; 480];
+            let _ = gate.process_pcm_frame_in_place(&mut silence, 10.0);
+        }
+        assert!(!gate.is_gate_open());
+        let frozen_start = gate.post_vad_agc_snapshot();
+        assert!(!frozen_start.active);
+
+        // Extended closed-gate silence must keep envelope and gain strictly frozen.
+        for _ in 0..100 {
+            let mut silence = [16_i16; 480];
+            assert!(!gate.process_pcm_frame_in_place(&mut silence, 10.0));
+        }
+        let frozen_end = gate.post_vad_agc_snapshot();
+        assert_eq!(frozen_end.envelope_rms, frozen_start.envelope_rms);
+        assert_eq!(frozen_end.gain, frozen_start.gain);
+    }
+
+    #[test]
+    fn audio_publish_params_default_128k_hi_res_and_low_bandwidth_cap() {
+        let defaults = VoiceMediaOptions::default();
+        assert_eq!(
+            AudioPublishParams::from_media_options(&defaults).max_bitrate_bps,
+            128_000
+        );
+        assert!(defaults.effective_post_vad_agc());
+
+        let custom = VoiceMediaOptions {
+            target_bitrate_bps: Some(320_000),
+            hi_res_audio: true,
+            ..VoiceMediaOptions::default()
+        };
+        let params = AudioPublishParams::from_media_options(&custom);
+        assert_eq!(params.max_bitrate_bps, 320_000);
+        assert!(!params.dtx);
+        assert!(params.red);
+        assert!(params.in_band_fec);
+        assert_eq!(params.channels, 2);
+        assert_eq!(params.sample_rate_hz, 48_000);
+        assert!(!custom.effective_post_vad_agc());
+        assert_eq!(custom.effective_voice_processing(), (false, false));
+
+        // Low-bandwidth channel policy strictly caps user bitrate at 12 kbps.
+        let low_bw = VoiceMediaOptions {
+            audio_profile: AudioProfile::LowBandwidth,
+            target_bitrate_bps: Some(510_000),
+            ..VoiceMediaOptions::default()
+        };
+        assert_eq!(
+            AudioPublishParams::from_media_options(&low_bw).max_bitrate_bps,
+            12_000
+        );
     }
 
     #[test]
@@ -4189,15 +4664,33 @@ mod tests {
         assert_eq!(compute_pcm_level_i16(&[]), 0.0);
         assert_eq!(compute_pcm_level_i16(&[0; 160]), 0.0);
 
-        // Constant half-scale => RMS=0.5, peak=0.5 => blended=0.5.
+        // Constant half-scale (0.5 amplitude) => ~-6.02 dBFS => ~0.90 normalized on [-60, 0] dBFS.
         let half = compute_pcm_level_i16(&[16_384; 160]);
-        assert!((half - 0.5).abs() < 1e-3, "expected ~0.5, got {half}");
+        let expected_half = amplitude_to_normalized_dbfs(0.5);
+        assert!(
+            (half - expected_half).abs() < 1e-3 && half > 0.89 && half < 0.91,
+            "expected ~{expected_half} (~-6 dBFS), got {half}"
+        );
 
-        // Full-scale negative minimum must not overflow i16::abs.
+        // Full-scale negative minimum must not overflow i16::abs and maps to 1.0 (0 dBFS).
         let full = compute_pcm_level_i16(&[i16::MIN; 160]);
-        assert!((full - 1.0).abs() < 1e-3, "expected ~1.0, got {full}");
+        assert!(
+            (full - 1.0).abs() < 1e-3,
+            "expected ~1.0 (0 dBFS), got {full}"
+        );
 
-        // Transient spike elevates blended level above pure RMS.
+        // -30 dBFS (~0.03162 linear) maps to ~0.50; -60 dBFS (~0.001 linear) maps to 0.0.
+        assert!((dbfs_to_normalized(-45.0) - 0.25).abs() < 1e-5);
+        assert!((dbfs_to_normalized(-30.0) - 0.50).abs() < 1e-5);
+        assert!((amplitude_to_normalized_dbfs(0.031_622_78) - 0.50).abs() < 1e-3);
+        assert_eq!(amplitude_to_normalized_dbfs(0.001), 0.0);
+        assert_eq!(amplitude_to_normalized_dbfs(f32::NAN), 0.0);
+        assert_eq!(amplitude_to_normalized_dbfs(-0.5), 0.0);
+        assert_eq!(formatted_dbfs(0.0, true), "-∞ dBFS");
+        assert_eq!(formatted_dbfs(0.5, false), "-30 dBFS");
+        assert_eq!(formatted_dbfs(1.0, false), "0 dBFS");
+
+        // Transient spike elevates dBFS meter above pure linear RMS.
         let mut spike = vec![0i16; 160];
         spike[0] = i16::MAX;
         assert!(compute_pcm_level_i16(&spike) > compute_rms_level_i16(&spike));

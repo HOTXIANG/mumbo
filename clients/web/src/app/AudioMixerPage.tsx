@@ -4,6 +4,7 @@ import {
   VOLUME_MAX,
   VOLUME_MIN,
   computeMixerTrackDisplayLevel,
+  formattedDbfs,
 } from "./state.ts";
 import type { MixerTrackId, MixerTrackState, WebAppViewState } from "./state.ts";
 import { AudioMeterBar } from "./AudioMeterBar.tsx";
@@ -74,6 +75,7 @@ export function AudioMixerPage({
 
   const selectedLevel = computeMixerTrackDisplayLevel(selectedTrack, rawInputLevel);
   const selectedLevelPct = Math.round(selectedLevel * 100);
+  const selectedLevelDbfs = formattedDbfs(selectedLevel, { showInfinityAtFloor: true });
   const selectedGainPct = Math.round(selectedTrack.gain * 100);
 
   return (
@@ -191,7 +193,7 @@ export function AudioMixerPage({
               <div class="prefs-slider-header">
                 <span class="mixer-section-label">Track Meter</span>
                 <span class="mono-val">
-                  {selectedTrack.muted ? "Muted" : `${selectedLevelPct}%`}
+                  {selectedTrack.muted ? "Muted" : `${selectedLevelDbfs} (${selectedLevelPct}%)`}
                 </span>
               </div>
               <AudioMeterBar

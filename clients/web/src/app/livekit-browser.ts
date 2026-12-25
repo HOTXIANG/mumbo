@@ -32,7 +32,29 @@ function toLiveKitRoomOptions(options: LiveKitRoomOptions): RoomOptions {
     };
   }
   if (options.audioCaptureDefaults) {
-    mapped.audioCaptureDefaults = options.audioCaptureDefaults;
+    mapped.audioCaptureDefaults = {
+      ...options.audioCaptureDefaults,
+      // Pre-VAD capture AGC must stay disabled unconditionally.
+      autoGainControl: false,
+    };
+  }
+  if (options.audioPublishDefaults) {
+    const pub = options.audioPublishDefaults;
+    const mappedPub: NonNullable<RoomOptions["publishDefaults"]> = {};
+    if (typeof pub.dtx === "boolean") mappedPub.dtx = pub.dtx;
+    if (typeof pub.red === "boolean") mappedPub.red = pub.red;
+    if (typeof pub.forceStereo === "boolean") mappedPub.forceStereo = pub.forceStereo;
+    if (
+      pub.audioPreset &&
+      typeof pub.audioPreset === "object" &&
+      "maxBitrate" in pub.audioPreset &&
+      typeof (pub.audioPreset as { maxBitrate?: unknown }).maxBitrate === "number"
+    ) {
+      mappedPub.audioPreset = {
+        maxBitrate: (pub.audioPreset as { maxBitrate: number }).maxBitrate,
+      };
+    }
+    mapped.publishDefaults = mappedPub;
   }
   return mapped;
 }

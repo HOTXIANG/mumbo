@@ -10,6 +10,7 @@ import {
   MumboWebClientMCPBridge,
   MUMBO_REALTIME_TOPICS,
   MUMBO_STREAM_LIMITS,
+  clampBitrateBps,
   resolveLocalSpeakingState,
 } from "../index.ts";
 import type {
@@ -45,14 +46,20 @@ import {
   applyPublicEvent,
   clampSilenceHoldMs,
   clampVadThresholds,
+  isSystemDefaultDeviceId,
+  loadAudioPreferences,
+  resolveSelectedDeviceId,
   sanitizeIdentity,
+  saveAudioPreferences,
   snapVolumeGain,
 } from "./state.ts";
 import type {
+  AudioPreferencesState,
   ChatMessageEntry,
   MixerTrackId,
   MixerTrackState,
   PreferencesTab,
+  StorageLike,
   ThemePreference,
   ToastNotice,
   ToastTone,
@@ -73,6 +80,7 @@ export interface MumboWebClientControllerOptions {
   initialHref?: string;
   localMicPreview?: LocalMicPreviewController;
   localMicPreviewDeps?: LocalMicPreviewDeps;
+  storage?: StorageLike | null;
 }
 
 export class MumboWebClientController {
@@ -83,6 +91,7 @@ export class MumboWebClientController {
   private readonly localLoopback: WebAudioLocalLoopbackEngine;
   private readonly serverLoopback: DualRoomServerLoopbackEngine | null;
   private readonly localMicPreview: LocalMicPreviewController;
+  private readonly storage: StorageLike | null | undefined;
   private readonly listeners = new Set<(state: WebAppViewState) => void>();
   private readonly toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingChatTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -113,8 +122,29 @@ export class MumboWebClientController {
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
     this.mcpBridge = new MumboWebClientMCPBridge({ platform: "web" });
     this.localLoopback = new WebAudioLocalLoopbackEngine();
+    this.storage = options.storage;
+    const initialAudioPrefs = loadAudioPreferences(this.storage);
+    this.state = {
+      ...this.state,
+      audioPrefs: initialAudioPrefs,
+    };
     this.localMicPreview =
       options.localMicPreview ?? new LocalMicPreviewController(options.localMicPreviewDeps);
+    this.localMicPreview.setInputGain(initialAudioPrefs.inputGain);
+    this.localMicPreview.setVadThresholds({
+      lower: initialAudioPrefs.vadLowerThreshold,
+      upper: initialAudioPrefs.vadUpperThreshold,
+      holdMs: initialAudioPrefs.vadSilenceHoldMs,
+    });
+    if (initialAudioPrefs.inputDeviceId) {
+      void this.localMicPreview.setInputDeviceId(initialAudioPrefs.inputDeviceId);
+    }
+    this.transport.setInputDeviceId?.(initialAudioPrefs.inputDeviceId);
+    void this.transport.setAudioQuality?.({
+      targetBitrateBps: initialAudioPrefs.audioBitrateBps,
+      hiResAudioEnabled: initialAudioPrefs.hiResAudioEnabled,
+      autoGainControlEnabled: initialAudioPrefs.autoGainControlEnabled,
+    });
     this.serverLoopback = options.roomFactory
       ? new DualRoomServerLoopbackEngine(options.roomFactory, (telemetry) => {
           if (this.state.loopback.mode === "server") {
@@ -156,7 +186,31 @@ export class MumboWebClientController {
       this.handleExtendedSnapshot(ext);
     });
     this.unsubMicPreview = this.localMicPreview.subscribe((preview) => {
-      this.patch({ localMicPreview: preview });
+      let nextAudioPrefs = this.state.audioPrefs;
+      let prefsChanged = false;
+      if (
+        preview.inputDevices.length > 0 &&
+        nextAudioPrefs.inputDeviceId !== null &&
+        resolveSelectedDeviceId(nextAudioPrefs.inputDeviceId, preview.inputDevices) === null
+      ) {
+        nextAudioPrefs = { ...nextAudioPrefs, inputDeviceId: null };
+        prefsChanged = true;
+        this.transport.setInputDeviceId?.(null);
+      }
+      if (
+        preview.outputDevices.length > 0 &&
+        nextAudioPrefs.outputDeviceId !== null &&
+        resolveSelectedDeviceId(nextAudioPrefs.outputDeviceId, preview.outputDevices) === null
+      ) {
+        nextAudioPrefs = { ...nextAudioPrefs, outputDeviceId: null };
+        prefsChanged = true;
+      }
+      if (prefsChanged) {
+        saveAudioPreferences(nextAudioPrefs, this.storage);
+        this.patch({ localMicPreview: preview, audioPrefs: nextAudioPrefs });
+      } else {
+        this.patch({ localMicPreview: preview });
+      }
     });
   }
 
@@ -240,53 +294,80 @@ export class MumboWebClientController {
     this.patch({ mixerTracks: DEFAULT_MIXER_TRACKS.map((t) => ({ ...t })) });
   }
 
+  private updateAudioPrefs(partial: Partial<AudioPreferencesState>): AudioPreferencesState {
+    const next: AudioPreferencesState = {
+      ...this.state.audioPrefs,
+      ...partial,
+      vadThresholdScaleVersion: this.state.audioPrefs.vadThresholdScaleVersion,
+    };
+    saveAudioPreferences(next, this.storage);
+    this.patch({ audioPrefs: next });
+    return next;
+  }
+
   async setInputDeviceId(deviceId: string | null): Promise<void> {
-    const normalized = deviceId && deviceId.trim().length > 0 ? deviceId.trim() : null;
-    this.patch({
-      audioPrefs: { ...this.state.audioPrefs, inputDeviceId: normalized },
-    });
+    const normalized = isSystemDefaultDeviceId(deviceId) ? null : deviceId!.trim();
+    this.updateAudioPrefs({ inputDeviceId: normalized });
+    this.transport.setInputDeviceId?.(normalized);
     await this.localMicPreview.setInputDeviceId(normalized);
   }
 
   setOutputDeviceId(deviceId: string | null): void {
-    const normalized = deviceId && deviceId.trim().length > 0 ? deviceId.trim() : null;
-    this.patch({
-      audioPrefs: { ...this.state.audioPrefs, outputDeviceId: normalized },
-    });
+    const normalized = isSystemDefaultDeviceId(deviceId) ? null : deviceId!.trim();
+    this.updateAudioPrefs({ outputDeviceId: normalized });
   }
 
   setInputGain(rawGain: number): void {
     const inputGain = snapVolumeGain(rawGain);
     this.localMicPreview.setInputGain(inputGain);
-    this.patch({
-      audioPrefs: { ...this.state.audioPrefs, inputGain },
-    });
+    this.updateAudioPrefs({ inputGain });
   }
 
   setVadThresholds(rawLower: number, rawUpper: number): void {
     const { lower, upper } = clampVadThresholds(rawLower, rawUpper);
     this.localMicPreview.setVadThresholds({ lower, upper });
-    this.patch({
-      audioPrefs: {
-        ...this.state.audioPrefs,
-        vadLowerThreshold: lower,
-        vadUpperThreshold: upper,
-      },
+    this.updateAudioPrefs({
+      vadLowerThreshold: lower,
+      vadUpperThreshold: upper,
     });
   }
 
   setVadSilenceHoldMs(rawMs: number): void {
     const vadSilenceHoldMs = clampSilenceHoldMs(rawMs);
     this.localMicPreview.setVadThresholds({ holdMs: vadSilenceHoldMs });
-    this.patch({
-      audioPrefs: { ...this.state.audioPrefs, vadSilenceHoldMs },
-    });
+    this.updateAudioPrefs({ vadSilenceHoldMs });
   }
 
   setOutputVolume(rawVolume: number): void {
     const outputVolume = snapVolumeGain(rawVolume);
-    this.patch({
-      audioPrefs: { ...this.state.audioPrefs, outputVolume },
+    this.updateAudioPrefs({ outputVolume });
+  }
+
+  setAudioBitrateBps(rawBps: number): void {
+    const audioBitrateBps = clampBitrateBps(rawBps);
+    const next = this.updateAudioPrefs({ audioBitrateBps });
+    void this.transport.setAudioQuality?.({
+      targetBitrateBps: next.audioBitrateBps,
+      hiResAudioEnabled: next.hiResAudioEnabled,
+      autoGainControlEnabled: next.autoGainControlEnabled,
+    });
+  }
+
+  setHiResAudioEnabled(enabled: boolean): void {
+    const next = this.updateAudioPrefs({ hiResAudioEnabled: Boolean(enabled) });
+    void this.transport.setAudioQuality?.({
+      targetBitrateBps: next.audioBitrateBps,
+      hiResAudioEnabled: next.hiResAudioEnabled,
+      autoGainControlEnabled: next.autoGainControlEnabled,
+    });
+  }
+
+  setAutoGainControlEnabled(enabled: boolean): void {
+    const next = this.updateAudioPrefs({ autoGainControlEnabled: Boolean(enabled) });
+    void this.transport.setAudioQuality?.({
+      targetBitrateBps: next.audioBitrateBps,
+      hiResAudioEnabled: next.hiResAudioEnabled,
+      autoGainControlEnabled: next.autoGainControlEnabled,
     });
   }
 

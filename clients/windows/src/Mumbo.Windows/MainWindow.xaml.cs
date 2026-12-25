@@ -19,10 +19,10 @@ using WinRT.Interop;
 namespace Mumbo.Windows;
 
 /// <summary>
-/// Primary WinUI 3 shell integrating the NeoMumble modular views and Apple-style toolbar:
+/// Primary WinUI 3 shell integrating the NeoMumble modular views and Apple-style titlebar:
 /// WelcomeView (disconnected), responsive split ChannelTreePane + MessagesPane (connected),
-/// standalone AudioMixerPage, FloatingPttControl, GlassToastBanner,
-/// PreferencesWindow (unified audio/VAD/loopback settings), VadOnboardingDialog,
+/// standalone AudioMixerWindow, FloatingPttControl, GlassToastBanner,
+/// PreferencesWindow (unified audio/bitrate/Hi-Res/AGC/VAD/loopback settings), VadOnboardingDialog,
 /// ConnectionStatsDialog, ChannelEditDialog, and UserAudioSettingsFlyout.
 /// </summary>
 public sealed partial class MainWindow : Window
@@ -42,16 +42,10 @@ public sealed partial class MainWindow : Window
     private readonly AudioMeterModel _audioMeterModel = new();
     private readonly Stopwatch _meterClock = Stopwatch.StartNew();
 
-    private enum WorkspacePage
-    {
-        Channels,
-        AudioMixer,
-    }
-
     private PreferencesWindow? _preferencesWindow;
+    private AudioMixerWindow? _audioMixerWindow;
     private VadOnboardingDialog? _activeVadDialog;
     private DispatcherQueueTimer? _audioMeterTimer;
-    private WorkspacePage _activePage = WorkspacePage.Channels;
 
     private int _uiUpdatePending;
     private int _needsFullUiUpdate;
@@ -217,10 +211,6 @@ public sealed partial class MainWindow : Window
         ToastBanner.Dismissed += ToastBanner_Dismissed;
         FloatingPtt.PttPressed += FloatingPtt_PttPressed;
         FloatingPtt.PttReleased += FloatingPtt_PttReleased;
-
-        AudioMixerPage.TrackChanged += MixerView_TrackChanged;
-        AudioMixerPage.ResetRequested += MixerView_ResetRequested;
-        AudioMixerPage.BackRequested += AudioMixerPage_BackRequested;
     }
 
     private void UnwireChildViewEvents()
@@ -246,10 +236,6 @@ public sealed partial class MainWindow : Window
         ToastBanner.Dismissed -= ToastBanner_Dismissed;
         FloatingPtt.PttPressed -= FloatingPtt_PttPressed;
         FloatingPtt.PttReleased -= FloatingPtt_PttReleased;
-
-        AudioMixerPage.TrackChanged -= MixerView_TrackChanged;
-        AudioMixerPage.ResetRequested -= MixerView_ResetRequested;
-        AudioMixerPage.BackRequested -= AudioMixerPage_BackRequested;
     }
 
     private void RegisterDefaultPttHotKey()
@@ -313,6 +299,20 @@ public sealed partial class MainWindow : Window
             try
             {
                 prefWin.Close();
+            }
+            catch
+            {
+                // Ignore close errors during shutdown.
+            }
+        }
+
+        if (_audioMixerWindow is not null)
+        {
+            AudioMixerWindow mixerWin = _audioMixerWindow;
+            _audioMixerWindow = null;
+            try
+            {
+                mixerWin.Close();
             }
             catch
             {
@@ -490,7 +490,10 @@ public sealed partial class MainWindow : Window
             or nameof(MumboSessionStore.SelectedOutputDeviceId)
             or nameof(MumboSessionStore.AudioDeviceStatusMessage)
             or nameof(MumboSessionStore.LastAudioDeviceError)
-            or nameof(MumboSessionStore.IsRefreshingAudioDevices))
+            or nameof(MumboSessionStore.IsRefreshingAudioDevices)
+            or nameof(MumboSessionStore.AudioBitrateBps)
+            or nameof(MumboSessionStore.HiResAudioEnabled)
+            or nameof(MumboSessionStore.AutoGainControlEnabled))
         {
             Interlocked.Exchange(ref _needsAudioDeviceSync, 1);
         }
@@ -543,29 +546,22 @@ public sealed partial class MainWindow : Window
     private void UpdateUi()
     {
         bool connected = _session.IsConnected;
-        bool showingMixer = _activePage == WorkspacePage.AudioMixer;
 
-        WelcomeView.Visibility = (!showingMixer && !connected) ? Visibility.Visible : Visibility.Collapsed;
+        WelcomeView.Visibility = !connected ? Visibility.Visible : Visibility.Collapsed;
         WelcomeView.SetBusy(_session.IsBusy);
-        ConnectedWorkspaceGrid.Visibility = (!showingMixer && connected) ? Visibility.Visible : Visibility.Collapsed;
-        AudioMixerPage.Visibility = showingMixer ? Visibility.Visible : Visibility.Collapsed;
-        if (showingMixer)
-        {
-            AudioMixerPage.SetBackNavigationLabel(connected);
-        }
+        ConnectedWorkspaceGrid.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
 
         BottomVoiceStrip.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
-        SidebarToggleButton.Visibility = connected && !showingMixer ? Visibility.Visible : Visibility.Collapsed;
-        DisconnectButton.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
+        SidebarToggleButton.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
+        MoreRefreshMenuItem.IsEnabled = connected && !_session.IsBusy;
+        MoreNewChannelMenuItem.IsEnabled = connected && !_session.IsBusy;
+        MoreDisconnectMenuItem.IsEnabled = connected;
         RefreshButton.IsEnabled = connected && !_session.IsBusy;
         NewChannelButton.IsEnabled = connected && !_session.IsBusy;
 
         UpdateToolbarState(connected);
         UpdateLoopbackUi();
-        if (!showingMixer)
-        {
-            ApplyWorkspaceSplitLayout();
-        }
+        ApplyWorkspaceSplitLayout();
 
         if (!connected)
         {
@@ -677,11 +673,15 @@ public sealed partial class MainWindow : Window
             MuteButton,
             (serverMuted || serverDeafened) ? "Server Muted" : (muted ? "Unmute microphone" : "Mute microphone"));
 
-        bool showingMixer = _activePage == WorkspacePage.AudioMixer;
+        bool inVoice = _session.VoiceState != VoiceConnectionState.Disconnected;
+        LeaveVoiceButton.Visibility = inVoice ? Visibility.Visible : Visibility.Collapsed;
+        LeaveVoiceButton.IsEnabled = inVoice && !_session.IsBusy;
+
+        bool showingMixer = _audioMixerWindow is not null;
         MixerButton.Background = showingMixer
             ? NeoMumbleThemeHelper.CreateBrushWithOpacity(NeoMumbleThemeHelper.GetSemanticBlue(theme), 0.25)
             : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-        ToolTipService.SetToolTip(MixerButton, showingMixer ? "Back to Channels" : "Audio Mixer");
+        ToolTipService.SetToolTip(MixerButton, showingMixer ? "Focus Audio Mixer" : "Audio Mixer");
 
         ForceReleaseHotKeyPttIfNeeded(connected, muted);
 
@@ -689,6 +689,10 @@ public sealed partial class MainWindow : Window
         {
             _preferencesWindow.View.SetTransmitMode(_session.TransmitMode);
             _preferencesWindow.View.SetDeafened(deafened);
+            _preferencesWindow.View.SetAudioQuality(
+                _session.AudioBitrateBps,
+                _session.HiResAudioEnabled,
+                _session.AutoGainControlEnabled);
         }
     }
 
@@ -776,15 +780,12 @@ public sealed partial class MainWindow : Window
         bool canJoinSelected = selectedChannel is not null;
         if (inVoice)
         {
-            JoinLeaveVoiceButton.IsEnabled = !_session.IsBusy;
-            JoinLeaveVoiceButton.Background = NeoMumbleThemeHelper.CreateBrushWithOpacity(
-                NeoMumbleThemeHelper.GetSemanticRed(theme), 0.85);
-            JoinLeaveVoiceIcon.Glyph = "\uE778";
-            JoinLeaveVoiceText.Text = "Leave";
-            ToolTipService.SetToolTip(JoinLeaveVoiceButton, "Leave active voice channel");
+            // Leave action is hosted in the top titlebar capsule (matching Apple benchmark).
+            JoinLeaveVoiceButton.Visibility = Visibility.Collapsed;
         }
         else
         {
+            JoinLeaveVoiceButton.Visibility = Visibility.Visible;
             JoinLeaveVoiceButton.IsEnabled = canJoinSelected && !_session.IsBusy;
             JoinLeaveVoiceButton.Background = NeoMumbleThemeHelper.CreateBrush(
                 NeoMumbleThemeHelper.GetSemanticBlue(theme));
@@ -900,7 +901,7 @@ public sealed partial class MainWindow : Window
             || _localMicPreviewLeaseCount > 0
             || _preferencesWindow is not null
             || _activeVadDialog is not null
-            || _activePage == WorkspacePage.AudioMixer;
+            || _audioMixerWindow is not null;
         if (needsMeter)
         {
             if (!_audioMeterTimer.IsRunning)
@@ -965,16 +966,17 @@ public sealed partial class MainWindow : Window
             _activeVadDialog.SetMicPermissionWarning(micWarning);
         }
 
-        if (_activePage == WorkspacePage.AudioMixer)
+        if (_audioMixerWindow is not null)
         {
-            AudioMixerPage.SetAudioMonitorStatus(inCallActive, isPreviewOpen);
-            AudioMixerPage.SetMicPermissionWarning(micWarning);
-            AudioMixerPage.UpdateTrackLevel(AudioMixerView.InputTrackKey, snapshot.Level);
+            AudioMixerView mixerView = _audioMixerWindow.View;
+            mixerView.SetAudioMonitorStatus(inCallActive, isPreviewOpen);
+            mixerView.SetMicPermissionWarning(micWarning);
+            mixerView.UpdateTrackLevel(AudioMixerView.InputTrackKey, snapshot.Level);
             foreach (ParticipantState p in _session.Participants)
             {
                 if (!p.IsLocal)
                 {
-                    AudioMixerPage.UpdateTrackLevel(p.Identity, p.AudioLevel);
+                    mixerView.UpdateTrackLevel(p.Identity, p.AudioLevel);
                 }
             }
         }
@@ -1036,6 +1038,10 @@ public sealed partial class MainWindow : Window
         PreferencesView view = _preferencesWindow.View;
         view.UpdateInputDevices(_session.InputDevices, _session.SelectedInputDeviceId);
         view.UpdateOutputDevices(_session.OutputDevices, _session.SelectedOutputDeviceId);
+        view.SetAudioQuality(
+            _session.AudioBitrateBps,
+            _session.HiResAudioEnabled,
+            _session.AutoGainControlEnabled);
         view.SetDevicesLoading(_session.IsRefreshingAudioDevices);
 
         if (!string.IsNullOrWhiteSpace(_session.LastAudioDeviceError))
@@ -1050,12 +1056,12 @@ public sealed partial class MainWindow : Window
 
     private void SyncMixerParticipants()
     {
-        if (_activePage != WorkspacePage.AudioMixer || _isClosed)
+        if (_audioMixerWindow is null || _isClosed)
         {
             return;
         }
 
-        AudioMixerPage.SetRemoteUsers(_session.Participants);
+        _audioMixerWindow.View.SetRemoteUsers(_session.Participants);
     }
 
     private async Task<ContentDialogResult?> ShowDialogSafeAsync(ContentDialog dialog)
@@ -1144,20 +1150,8 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void MixerButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (_activePage == WorkspacePage.AudioMixer)
-        {
-            SetWorkspacePage(WorkspacePage.Channels);
-        }
-        else
-        {
-            SetWorkspacePage(WorkspacePage.AudioMixer);
-        }
-    }
-
-    private void AudioMixerPage_BackRequested(object? sender, EventArgs e) =>
-        SetWorkspacePage(WorkspacePage.Channels);
+    private void MixerButton_Click(object sender, RoutedEventArgs e) =>
+        OpenAudioMixerWindow();
 
     private async void StatsButton_Click(object sender, RoutedEventArgs e)
     {
@@ -1451,7 +1445,7 @@ public sealed partial class MainWindow : Window
         flyoutContent.OpenInMixerRequested += (_, args) =>
         {
             flyout.Hide();
-            SetWorkspacePage(WorkspacePage.AudioMixer, args.ParticipantIdentity);
+            OpenAudioMixerWindow(args.ParticipantIdentity);
         };
 
         flyout.ShowAt(ChannelTreePane);
@@ -1555,6 +1549,10 @@ public sealed partial class MainWindow : Window
         view.SetTransmitMode(_session.TransmitMode);
         view.SetVadThresholds(_session.VadLowerThreshold, _session.VadUpperThreshold);
         view.SetDeafened(_session.IsDeafened || _session.IsLocalServerDeafened);
+        view.SetAudioQuality(
+            _session.AudioBitrateBps,
+            _session.HiResAudioEnabled,
+            _session.AutoGainControlEnabled);
         view.UpdateInputDevices(_session.InputDevices, _session.SelectedInputDeviceId);
         view.UpdateOutputDevices(_session.OutputDevices, _session.SelectedOutputDeviceId);
         view.UpdateLoopbackState(
@@ -1580,6 +1578,9 @@ public sealed partial class MainWindow : Window
         view.SelectedTabChanged += PreferencesView_SelectedTabChanged;
         view.InputDeviceSelected += PreferencesView_InputDeviceSelected;
         view.OutputDeviceSelected += PreferencesView_OutputDeviceSelected;
+        view.AudioBitrateChanged += PreferencesView_AudioBitrateChanged;
+        view.HiResAudioChanged += PreferencesView_HiResAudioChanged;
+        view.AutoGainControlChanged += PreferencesView_AutoGainControlChanged;
         view.TransmitModeChanged += PreferencesView_TransmitModeChanged;
         view.VadThresholdsChanged += PreferencesView_VadThresholdsChanged;
         view.VadTutorialRequested += PreferencesView_VadTutorialRequested;
@@ -1593,6 +1594,9 @@ public sealed partial class MainWindow : Window
             view.SelectedTabChanged -= PreferencesView_SelectedTabChanged;
             view.InputDeviceSelected -= PreferencesView_InputDeviceSelected;
             view.OutputDeviceSelected -= PreferencesView_OutputDeviceSelected;
+            view.AudioBitrateChanged -= PreferencesView_AudioBitrateChanged;
+            view.HiResAudioChanged -= PreferencesView_HiResAudioChanged;
+            view.AutoGainControlChanged -= PreferencesView_AutoGainControlChanged;
             view.TransmitModeChanged -= PreferencesView_TransmitModeChanged;
             view.VadThresholdsChanged -= PreferencesView_VadThresholdsChanged;
             view.VadTutorialRequested -= PreferencesView_VadTutorialRequested;
@@ -1763,6 +1767,78 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void PreferencesView_AudioBitrateChanged(object? sender, uint bitrateBps)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            await _session.SetAudioBitrateBpsAsync(bitrateBps);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                _preferencesWindow?.View.SetAudioQuality(
+                    _session.AudioBitrateBps,
+                    _session.HiResAudioEnabled,
+                    _session.AutoGainControlEnabled);
+                ToastBanner.Show(ToastKind.Error, "Bitrate update failed", ex.Message);
+            }
+        }
+    }
+
+    private async void PreferencesView_HiResAudioChanged(object? sender, bool enabled)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            await _session.SetHiResAudioEnabledAsync(enabled);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                _preferencesWindow?.View.SetAudioQuality(
+                    _session.AudioBitrateBps,
+                    _session.HiResAudioEnabled,
+                    _session.AutoGainControlEnabled);
+                ToastBanner.Show(ToastKind.Error, "Hi-Res Audio toggle failed", ex.Message);
+            }
+        }
+    }
+
+    private async void PreferencesView_AutoGainControlChanged(object? sender, bool enabled)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            await _session.SetAutoGainControlEnabledAsync(enabled);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                _preferencesWindow?.View.SetAudioQuality(
+                    _session.AudioBitrateBps,
+                    _session.HiResAudioEnabled,
+                    _session.AutoGainControlEnabled);
+                ToastBanner.Show(ToastKind.Error, "AGC toggle failed", ex.Message);
+            }
+        }
+    }
+
     private async void PreferencesView_TransmitModeChanged(object? sender, PreferencesTransmitMode mode)
     {
         if (_isClosed)
@@ -1828,43 +1904,88 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void SetWorkspacePage(WorkspacePage page, string? focusParticipantIdentity = null)
+    private void OpenAudioMixerWindow(string? focusParticipantIdentity = null)
     {
         if (_isClosed)
         {
             return;
         }
 
-        if (page == WorkspacePage.AudioMixer)
+        if (_audioMixerWindow is not null)
         {
-            _activePage = WorkspacePage.AudioMixer;
-            AudioMixerPage.SetBackNavigationLabel(_session.IsConnected);
-            AudioMixerPage.SetRemoteUsers(_session.Participants);
+            _audioMixerWindow.View.SetRemoteUsers(_session.Participants);
             if (!string.IsNullOrWhiteSpace(focusParticipantIdentity))
             {
-                AudioMixerPage.SelectTrack(focusParticipantIdentity);
+                _audioMixerWindow.View.SelectTrack(focusParticipantIdentity);
             }
 
-            if (!_mixerHoldsMicPreview)
-            {
-                _mixerHoldsMicPreview = true;
-                AcquireLocalMicPreview();
-            }
+            _audioMixerWindow.Activate();
+            return;
         }
-        else
+
+        var window = new AudioMixerWindow();
+        AudioMixerView view = window.View;
+        view.ShowsBackButton = false;
+        view.SetRemoteUsers(_session.Participants);
+        view.SetAudioMonitorStatus(_session.VoiceState == VoiceConnectionState.Connected, _localMicPreviewLeaseCount > 0);
+        if (!string.IsNullOrWhiteSpace(focusParticipantIdentity))
         {
-            _activePage = WorkspacePage.Channels;
+            view.SelectTrack(focusParticipantIdentity);
+        }
+
+        view.TrackChanged += MixerView_TrackChanged;
+        view.ResetRequested += MixerView_ResetRequested;
+
+        window.Closed += (_, _) =>
+        {
+            view.TrackChanged -= MixerView_TrackChanged;
+            view.ResetRequested -= MixerView_ResetRequested;
+
+            if (ReferenceEquals(_audioMixerWindow, window))
+            {
+                _audioMixerWindow = null;
+            }
+
             if (_mixerHoldsMicPreview)
             {
                 _mixerHoldsMicPreview = false;
                 ReleaseLocalMicPreview();
             }
 
-            AudioMixerPage.SetMicPermissionWarning(null);
-            AudioMixerPage.UpdateTrackLevel(AudioMixerView.InputTrackKey, 0f);
-        }
+            UpdateToolbarState(_session.IsConnected);
+            UpdateAudioMeterTimerState();
+        };
 
-        UpdateUi();
+        try
+        {
+            _audioMixerWindow = window;
+            if (!_mixerHoldsMicPreview)
+            {
+                _mixerHoldsMicPreview = true;
+                AcquireLocalMicPreview();
+            }
+
+            UpdateToolbarState(_session.IsConnected);
+            UpdateAudioMeterTimerState();
+            window.Activate();
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_audioMixerWindow, window))
+            {
+                _audioMixerWindow = null;
+            }
+
+            if (_mixerHoldsMicPreview)
+            {
+                _mixerHoldsMicPreview = false;
+                ReleaseLocalMicPreview();
+            }
+
+            UpdateToolbarState(_session.IsConnected);
+            UpdateAudioMeterTimerState();
+            ToastBanner.Show(ToastKind.Error, "Audio Mixer error", ex.Message);
+        }
     }
 
     private void MixerView_TrackChanged(object? sender, AudioMixerTrackChangedEventArgs e)
@@ -2034,8 +2155,8 @@ public sealed partial class MainWindow : Window
         {
             ReleaseLocalMicPreview();
         }
-        AudioMixerPage.SetMicPermissionWarning(null);
-        AudioMixerPage.UpdateTrackLevel(AudioMixerView.InputTrackKey, 0f);
+        _audioMixerWindow?.View.SetMicPermissionWarning(null);
+        _audioMixerWindow?.View.UpdateTrackLevel(AudioMixerView.InputTrackKey, 0f);
         UpdateAudioMeterTimerState();
     }
 

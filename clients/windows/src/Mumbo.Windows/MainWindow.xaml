@@ -109,23 +109,11 @@
                         </StackPanel>
                     </Button>
 
-                    <!-- Right: Audio Controls, Mixer, Stats, Preferences, Disconnect -->
+                    <!-- Right: Decluttered Titlebar (Mute, Deafen, Leave, Audio Mixer, Preferences, More) -->
                     <StackPanel Grid.Column="2"
                                 Orientation="Horizontal"
                                 Spacing="6"
                                 VerticalAlignment="Center">
-                        <ToggleButton x:Name="DeafenButton"
-                                      MinWidth="40"
-                                      Height="28"
-                                      Padding="8,0"
-                                      CornerRadius="8"
-                                      ToolTipService.ToolTip="Deafen / Undeafen"
-                                      Click="DeafenButton_Click">
-                            <FontIcon x:Name="DeafenIcon"
-                                      Glyph="&#xE767;"
-                                      FontSize="15" />
-                        </ToggleButton>
-
                         <ToggleButton x:Name="MuteButton"
                                       MinWidth="40"
                                       Height="28"
@@ -138,6 +126,38 @@
                                       FontSize="15" />
                         </ToggleButton>
 
+                        <ToggleButton x:Name="DeafenButton"
+                                      MinWidth="40"
+                                      Height="28"
+                                      Padding="8,0"
+                                      CornerRadius="8"
+                                      ToolTipService.ToolTip="Deafen / Undeafen"
+                                      Click="DeafenButton_Click">
+                            <FontIcon x:Name="DeafenIcon"
+                                      Glyph="&#xE767;"
+                                      FontSize="15" />
+                        </ToggleButton>
+
+                        <Button x:Name="LeaveVoiceButton"
+                                Height="28"
+                                Padding="10,0"
+                                CornerRadius="14"
+                                Background="{ThemeResource NeoRedGlassCapsuleBrush}"
+                                Foreground="White"
+                                BorderThickness="0"
+                                Visibility="Collapsed"
+                                AutomationProperties.Name="Leave voice channel"
+                                ToolTipService.ToolTip="Leave active voice channel"
+                                Click="JoinLeaveVoiceButton_Click">
+                            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                <FontIcon Glyph="&#xE778;" FontSize="12" Foreground="White" />
+                                <TextBlock Text="Leave"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="White" />
+                            </StackPanel>
+                        </Button>
+
                         <Button x:Name="MixerButton"
                                 Width="34"
                                 Height="28"
@@ -149,43 +169,59 @@
                             <FontIcon Glyph="&#xE9E9;" FontSize="14" />
                         </Button>
 
-                        <Button x:Name="StatsButton"
-                                Width="34"
-                                Height="28"
-                                Padding="0"
-                                CornerRadius="8"
-                                ToolTipService.ToolTip="Connection Statistics"
-                                Click="StatsButton_Click">
-                            <FontIcon Glyph="&#xE9D2;" FontSize="14" />
-                        </Button>
-
                         <Button x:Name="PreferencesButton"
                                 Width="34"
                                 Height="28"
                                 Padding="0"
                                 CornerRadius="8"
-                                ToolTipService.ToolTip="Preferences (Audio Devices, VAD, Loopback, Hotkeys)"
+                                ToolTipService.ToolTip="Preferences (Audio Devices, Bitrate, Hi-Res, AGC, VAD, Loopback)"
+                                AutomationProperties.Name="Preferences"
                                 Click="PreferencesButton_Click">
                             <FontIcon Glyph="&#xE713;" FontSize="14" />
                         </Button>
 
-                        <Button x:Name="DisconnectButton"
+                        <Button x:Name="MoreButton"
+                                Width="34"
                                 Height="28"
-                                Padding="10,0"
-                                CornerRadius="14"
-                                Background="{ThemeResource NeoRedGlassCapsuleBrush}"
-                                Foreground="White"
-                                BorderThickness="0"
-                                Visibility="Collapsed"
-                                ToolTipService.ToolTip="Disconnect from server"
-                                Click="DisconnectButton_Click">
-                            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                <FontIcon Glyph="&#xE7E8;" FontSize="12" Foreground="White" />
-                                <TextBlock Text="Disconnect"
-                                           FontSize="11"
-                                           FontWeight="SemiBold"
-                                           Foreground="White" />
-                            </StackPanel>
+                                Padding="0"
+                                CornerRadius="8"
+                                ToolTipService.ToolTip="More actions"
+                                AutomationProperties.Name="More actions">
+                            <FontIcon Glyph="&#xE712;" FontSize="14" />
+                            <Button.Flyout>
+                                <MenuFlyout Placement="BottomEdgeAlignedRight">
+                                    <MenuFlyoutItem x:Name="MoreStatsMenuItem"
+                                                    Text="Connection Statistics"
+                                                    Click="StatsButton_Click">
+                                        <MenuFlyoutItem.Icon>
+                                            <FontIcon Glyph="&#xE9D2;" />
+                                        </MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
+                                    <MenuFlyoutItem x:Name="MoreRefreshMenuItem"
+                                                    Text="Refresh Channels"
+                                                    Click="RefreshButton_Click">
+                                        <MenuFlyoutItem.Icon>
+                                            <FontIcon Glyph="&#xE72C;" />
+                                        </MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
+                                    <MenuFlyoutItem x:Name="MoreNewChannelMenuItem"
+                                                    Text="Create Channel"
+                                                    Click="NewChannelButton_Click">
+                                        <MenuFlyoutItem.Icon>
+                                            <FontIcon Glyph="&#xE710;" />
+                                        </MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
+                                    <MenuFlyoutSeparator />
+                                    <MenuFlyoutItem x:Name="MoreDisconnectMenuItem"
+                                                    Text="Disconnect from Server"
+                                                    Foreground="{ThemeResource NeoSemanticRedBrush}"
+                                                    Click="DisconnectButton_Click">
+                                        <MenuFlyoutItem.Icon>
+                                            <FontIcon Glyph="&#xE7E8;" Foreground="{ThemeResource NeoSemanticRedBrush}" />
+                                        </MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
+                                </MenuFlyout>
+                            </Button.Flyout>
                         </Button>
                     </StackPanel>
                 </Grid>
@@ -261,7 +297,7 @@
                 </Grid>
             </Border>
 
-            <!-- Row 2: Main Content (WelcomeView, Split ChannelTree + Messages, or Standalone AudioMixerPage) -->
+            <!-- Row 2: Main Content (WelcomeView or Split ChannelTree + Messages; Audio Mixer opens in standalone window) -->
             <Grid Grid.Row="2">
                 <views:WelcomeView x:Name="WelcomeView" />
 
@@ -284,9 +320,6 @@
                     <views:MessagesPane x:Name="MessagesPane"
                                         Grid.Column="2" />
                 </Grid>
-
-                <views:AudioMixerView x:Name="AudioMixerPage"
-                                      Visibility="Collapsed" />
             </Grid>
 
             <!-- Row 3: Compact Active-Voice Status Strip (visible when connected) -->

@@ -208,8 +208,8 @@ public sealed record VadMeterZones(
     double GreenFillWidth,
     int Percentage)
 {
-    public const float DefaultLowerThreshold = 0.08f;
-    public const float DefaultUpperThreshold = 0.25f;
+    public const float DefaultLowerThreshold = 0.25f;
+    public const float DefaultUpperThreshold = 0.50f;
     public const float MinThresholdGap = 0.05f;
 
     public static VadMeterZones Compute(double level, double lower, double upper, double totalWidth)
@@ -427,7 +427,127 @@ public sealed record AudioDeviceInfo(
     [property: JsonPropertyName("name")] string Name,
     [property: JsonPropertyName("kind")] string Kind,
     [property: JsonPropertyName("index")] int Index = 0,
-    [property: JsonPropertyName("is_default")] bool IsDefault = false);
+    [property: JsonPropertyName("is_default")] bool IsDefault = false)
+{
+    /// <summary>
+    /// Stable picker sentinel representing the OS system default audio route.
+    /// Mirrors <c>MumboAudioDevice.systemDefaultID</c> on Apple.
+    /// </summary>
+    public const string SystemDefaultId = "__mumbo_system_default__";
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="id"/> represents the System Default sentinel
+    /// (<see langword="null"/>, empty/whitespace, or <see cref="SystemDefaultId"/>).
+    /// </summary>
+    public static bool IsSystemDefaultSelection(string? id) =>
+        string.IsNullOrWhiteSpace(id) || string.Equals(id.Trim(), SystemDefaultId, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Returns the concrete picker identifier matching either a present device ID or <see cref="SystemDefaultId"/>,
+    /// ensuring device ComboBoxes never render blank when devices are missing or unplugged.
+    /// </summary>
+    public static string PickerSelection(string? selectedId, IReadOnlyList<AudioDeviceInfo> devices)
+    {
+        if (IsSystemDefaultSelection(selectedId))
+        {
+            return SystemDefaultId;
+        }
+
+        string trimmed = selectedId!.Trim();
+        return devices.Any(d => string.Equals(d.Id, trimmed, StringComparison.Ordinal))
+            ? trimmed
+            : SystemDefaultId;
+    }
+
+    /// <summary>
+    /// Normalizes a stored/transport device ID against <paramref name="devices"/>,
+    /// returning <see langword="null"/> (follow System Default) when unset, sentinel, or unplugged.
+    /// </summary>
+    public static string? ResolveSelectedDeviceId(string? selectedId, IReadOnlyList<AudioDeviceInfo> devices)
+    {
+        string picked = PickerSelection(selectedId, devices);
+        return string.Equals(picked, SystemDefaultId, StringComparison.Ordinal) ? null : picked;
+    }
+
+    /// <summary>Resolves the effective hardware device currently in use for the given selection.</summary>
+    public static AudioDeviceInfo? ResolveEffectiveDevice(string? selectedId, IReadOnlyList<AudioDeviceInfo> devices)
+    {
+        string? resolvedId = ResolveSelectedDeviceId(selectedId, devices);
+        if (resolvedId is not null)
+        {
+            AudioDeviceInfo? match = devices.FirstOrDefault(d => string.Equals(d.Id, resolvedId, StringComparison.Ordinal));
+            if (match is not null)
+            {
+                return match;
+            }
+        }
+
+        return devices.FirstOrDefault(d => d.IsDefault) ?? (devices.Count > 0 ? devices[0] : null);
+    }
+
+    /// <summary>
+    /// Display label for the top "System Default" picker option, including the active OS default
+    /// device name when a concrete hardware name is available.
+    /// </summary>
+    public static string SystemDefaultDisplayLabel(IReadOnlyList<AudioDeviceInfo> devices)
+    {
+        AudioDeviceInfo? defaultDevice = devices.FirstOrDefault(d => d.IsDefault);
+        if (defaultDevice is null)
+        {
+            return "System Default";
+        }
+
+        string trimmed = defaultDevice.Name.Trim();
+        string lowered = trimmed.ToLowerInvariant();
+        if (string.IsNullOrEmpty(trimmed) || lowered == "default" || lowered == "system default")
+        {
+            return "System Default";
+        }
+
+        return $"System Default ({trimmed})";
+    }
+}
+
+/// <summary>
+/// Shared Opus bitrate tiers and audio quality defaults aligned with the Apple benchmark
+/// and <c>core/crates/mumbo-voice</c> (<c>128_000</c> bps default, <c>12–510 kbps</c> range).
+/// </summary>
+public static class AudioQualityDefaults
+{
+    public const uint MinOpusBitrateBps = 12_000;
+    public const uint DefaultBitrateBps = 128_000;
+    public const uint MaxOpusBitrateBps = 510_000;
+
+    public static IReadOnlyList<uint> SupportedBitrateTiersBps { get; } =
+    [
+        32_000,
+        64_000,
+        96_000,
+        128_000,
+        192_000,
+        256_000,
+        320_000,
+        510_000,
+    ];
+
+    public static uint ClampBitrateBps(uint rawBps) =>
+        Math.Clamp(rawBps, MinOpusBitrateBps, MaxOpusBitrateBps);
+
+    public static IReadOnlyList<uint> SelectableBitrateTiersBps(uint currentBitrateBps)
+    {
+        var tiers = new SortedSet<uint>(SupportedBitrateTiersBps)
+        {
+            ClampBitrateBps(currentBitrateBps == 0 ? DefaultBitrateBps : currentBitrateBps),
+        };
+        return tiers.ToArray();
+    }
+
+    public static string FormatBitrateTierLabel(uint bps)
+    {
+        uint kbps = (uint)Math.Round(bps / 1_000.0);
+        return bps == DefaultBitrateBps ? $"{kbps} kbps (Default)" : $"{kbps} kbps";
+    }
+}
 
 /// <summary>Enumerated audio input/output devices and active selections from <c>mumbo-voice</c>.</summary>
 public sealed record AudioDeviceList(
