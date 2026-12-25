@@ -52,6 +52,7 @@ import type { WebTransmitMode, WebVoiceSessionSnapshot } from "../session.ts";
 import {
   CHAT_OPTIMISTIC_TIMEOUT_MS,
   DEFAULT_MIXER_TRACKS,
+  INITIAL_CHANNEL_SWITCH_STATE,
   INITIAL_WEB_APP_STATE,
   TOAST_CHAT_DURATION_MS,
   TOAST_SYSTEM_DURATION_MS,
@@ -64,11 +65,13 @@ import {
   loadAudioPreferences,
   resolveSelectedDeviceId,
   sanitizeIdentity,
+  sanitizeSwitchErrorMessage,
   saveAudioPreferences,
   snapVolumeGain,
 } from "./state.ts";
 import type {
   AudioPreferencesState,
+  ChannelSwitchState,
   ChatMessageEntry,
   MixerTrackId,
   MixerTrackState,
@@ -139,6 +142,10 @@ export class MumboWebClientController {
   private rawActiveSpeakerIds: string[] = [];
   private disposed = false;
   private serverConnectGen = 0;
+  private channelSwitchGen = 0;
+  private sessionConnectClaimGen = 0;
+  private channelSwitchAbort: AbortController | null = null;
+  private channelSwitchResetTimer: ReturnType<typeof setTimeout> | null = null;
   private loopbackGen = 0;
   private nextToastId = 1;
   private nextMsgSeq = 1;
@@ -614,19 +621,41 @@ export class MumboWebClientController {
 
   async refreshServerData(): Promise<void> {
     if (!this.api || !this.state.serverConnected) return;
+    const gen = this.serverConnectGen;
     try {
       const startMs = performance.now();
       const [channels, participants] = await Promise.all([
         this.api.listChannels(),
         this.api.listPresence(),
       ]);
+      if (gen !== this.serverConnectGen || this.disposed || !this.state.serverConnected) {
+        return;
+      }
       const serverRttMs = Math.max(0, Math.round(performance.now() - startMs));
       this.patch({ channels, participants, serverRttMs });
       this.syncMcpChannels(channels);
     } catch (err) {
+      if (gen !== this.serverConnectGen || this.disposed || !this.state.serverConnected) {
+        return;
+      }
       const message = err instanceof Error ? err.message : "Failed to refresh channels";
       this.pushToast("error", "Sync error", message);
     }
+  }
+
+  dismissChannelSwitchError(): void {
+    if (this.state.channelSwitch.phase !== "failed") return;
+    this.clearChannelSwitchResetTimer();
+    this.setChannelSwitchState({
+      ...INITIAL_CHANNEL_SWITCH_STATE,
+      generation: this.channelSwitchGen,
+    });
+  }
+
+  async retryChannelSwitch(): Promise<boolean> {
+    const targetId = this.state.channelSwitch.targetChannelId;
+    if (!targetId) return false;
+    return this.joinChannel(targetId);
   }
 
   async joinChannel(channelId?: string): Promise<boolean> {
@@ -641,23 +670,68 @@ export class MumboWebClientController {
     }
     const displayName = this.state.displayName.trim() || "Web Guest";
     const identity = this.state.identity.trim() || sanitizeIdentity(displayName);
+    const targetChannelName = this.resolveChannelName(targetId);
+
+    this.clearChannelSwitchResetTimer();
+    this.channelSwitchAbort?.abort();
+    const abortController = new AbortController();
+    this.channelSwitchAbort = abortController;
+    const gen = ++this.channelSwitchGen;
+
+    // 0ms optimistic target highlight & phase capsule before any async work suspends.
     this.patch({
       selectedChannelId: targetId,
       displayName,
       identity,
+      channelSwitch: {
+        generation: gen,
+        targetChannelId: targetId,
+        targetChannelName,
+        phase: "requesting_token",
+        progress: 0.15,
+        errorMessage: null,
+      },
     });
 
+    const isStale = () =>
+      gen !== this.channelSwitchGen || abortController.signal.aborted || this.disposed;
+
     let pendingToken: string | null = null;
+    let replacedActiveSession = false;
     try {
       await this.stopLoopback();
+      if (isStale()) return false;
       await this.localMicPreview.suspendForVoiceCall();
-      const join = await this.api.requestJoinToken(targetId, {
-        identity,
-        display_name: displayName,
-      });
+      if (isStale()) return false;
+
+      const join = await this.raceWithAbort(
+        this.api.requestJoinToken(targetId, {
+          identity,
+          display_name: displayName,
+        }),
+        abortController.signal,
+      );
+      if (isStale()) {
+        pendingToken = null;
+        return false;
+      }
+
       pendingToken = join.token;
+      const resolvedName = this.resolveChannelName(join.channel_id);
+      this.setChannelSwitchState({
+        generation: gen,
+        targetChannelId: join.channel_id,
+        targetChannelName: resolvedName,
+        phase: "connecting_media",
+        progress: 0.55,
+        errorMessage: null,
+      });
+
       this.clearStreamHandlers();
       this.clearAttachmentSessionState(false);
+      replacedActiveSession = true;
+      this.sessionConnectClaimGen = gen;
+
       await this.session.connect({
         url: join.url,
         token: join.token,
@@ -666,32 +740,103 @@ export class MumboWebClientController {
         identity: join.identity,
         display_name: join.display_name,
       });
+      if (isStale()) {
+        pendingToken = null;
+        if (this.sessionConnectClaimGen === gen) {
+          this.sessionConnectClaimGen = 0;
+          try {
+            if (this.channelSwitchAbort !== null && this.channelSwitchGen > gen) {
+              await this.transport.disconnect({ preserveE2EE: true });
+            } else {
+              await this.session.disconnect();
+            }
+          } catch {
+            // Swallow teardown errors from cancelled switch.
+          }
+        }
+        return false;
+      }
+
+      this.setChannelSwitchState({
+        generation: gen,
+        targetChannelId: join.channel_id,
+        targetChannelName: resolvedName,
+        phase: "finalizing",
+        progress: 0.9,
+        errorMessage: null,
+      });
+
       // Keep the active join JWT strictly in memory for authenticated attachment requests.
       this.activeJoinToken = join.token;
       this.registerChatStreamHandlers(join.channel_id);
+      if (this.channelSwitchAbort === abortController) {
+        this.channelSwitchAbort = null;
+      }
       this.patch({
         joinedChannelId: join.channel_id,
         joinedRoomName: join.room_name,
         e2eeEnabled: Boolean(join.e2ee_enabled),
+        channelSwitch: {
+          generation: gen,
+          targetChannelId: join.channel_id,
+          targetChannelName: resolvedName,
+          phase: "ready",
+          progress: 1.0,
+          errorMessage: null,
+        },
       });
-      const channelName = this.resolveChannelName(join.channel_id);
-      this.appendSystemMessage(join.channel_id, `Joined ${channelName} as ${join.display_name}`);
-      this.pushToast("success", `Joined ${channelName}`);
+      this.scheduleChannelSwitchIdleReset(gen);
+      this.appendSystemMessage(join.channel_id, `Joined ${resolvedName} as ${join.display_name}`);
+      this.pushToast("success", `Joined ${resolvedName}`);
       return true;
     } catch (err) {
+      if (isStale()) {
+        pendingToken = null;
+        return false;
+      }
+      if (this.channelSwitchAbort === abortController) {
+        this.channelSwitchAbort = null;
+      }
       const tokenToRedact = pendingToken ?? this.activeJoinToken;
-      this.activeJoinToken = null;
-      await this.localMicPreview.resumeFromVoiceCall();
-      const message = redactSecretsFromError(
+      if (replacedActiveSession || !this.state.joinedChannelId) {
+        this.activeJoinToken = null;
+      }
+      if (replacedActiveSession) {
+        if (this.sessionConnectClaimGen === gen) {
+          this.sessionConnectClaimGen = 0;
+        }
+        this.patch({
+          joinedChannelId: null,
+          joinedRoomName: null,
+          e2eeEnabled: false,
+        });
+        await this.localMicPreview.resumeFromVoiceCall();
+      } else if (!this.state.joinedChannelId) {
+        await this.localMicPreview.resumeFromVoiceCall();
+      }
+      const message = sanitizeSwitchErrorMessage(
         err instanceof Error ? err.message : "Unable to join channel",
         [tokenToRedact],
       );
+      this.setChannelSwitchState({
+        generation: gen,
+        targetChannelId: targetId,
+        targetChannelName,
+        phase: "failed",
+        progress: 0.55,
+        errorMessage: message,
+      });
       this.pushToast("error", "Join failed", message);
       return false;
     }
   }
 
   async leaveChannel(): Promise<void> {
+    this.clearChannelSwitchResetTimer();
+    this.channelSwitchGen += 1;
+    this.sessionConnectClaimGen = 0;
+    this.channelSwitchAbort?.abort();
+    this.channelSwitchAbort = null;
     await this.stopLoopback();
     const prevChannelId = this.state.joinedChannelId;
     this.clearStreamHandlers();
@@ -706,6 +851,10 @@ export class MumboWebClientController {
     this.patch({
       joinedChannelId: null,
       joinedRoomName: null,
+      channelSwitch: {
+        ...INITIAL_CHANNEL_SWITCH_STATE,
+        generation: this.channelSwitchGen,
+      },
       e2eeEnabled: false,
       qos: null,
       connectionQuality: "unknown",
@@ -722,18 +871,21 @@ export class MumboWebClientController {
   }
 
   async disconnectServer(): Promise<void> {
+    this.clearChannelSwitchResetTimer();
+    this.channelSwitchGen += 1;
+    this.sessionConnectClaimGen = 0;
+    this.channelSwitchAbort?.abort();
+    this.channelSwitchAbort = null;
     await this.stopLoopback();
     await this.localMicPreview.stopAll();
     this.serverConnectGen += 1;
     this.stopEventStream();
     this.clearStreamHandlers();
     this.clearAttachmentSessionState(true);
-    if (this.state.connectionState.status !== "disconnected") {
-      try {
-        await this.session.disconnect();
-      } catch {
-        // Ignore teardown errors.
-      }
+    try {
+      await this.session.disconnect();
+    } catch {
+      // Ignore teardown errors.
     }
     this.api = null;
     this.mcpBridge.setMediaQoS(null);
@@ -747,6 +899,10 @@ export class MumboWebClientController {
       participants: [],
       joinedChannelId: null,
       joinedRoomName: null,
+      channelSwitch: {
+        ...INITIAL_CHANNEL_SWITCH_STATE,
+        generation: this.channelSwitchGen,
+      },
       qos: null,
       activeSpeakerIds: [],
       isLocalSpeaking: false,
@@ -1474,6 +1630,11 @@ export class MumboWebClientController {
       this.unloadHandler = undefined;
     }
     void this.stopLoopback();
+    this.clearChannelSwitchResetTimer();
+    this.channelSwitchGen += 1;
+    this.sessionConnectClaimGen = 0;
+    this.channelSwitchAbort?.abort();
+    this.channelSwitchAbort = null;
     this.stopEventStream();
     this.clearStreamHandlers();
     this.clearAttachmentSessionState(true);
@@ -1601,6 +1762,14 @@ export class MumboWebClientController {
       snap.connection_state.status === "disconnected" || snap.is_muted || snap.is_deafened
         ? false
         : this.state.localGateOpen;
+    const isSwitchInFlight =
+      this.state.channelSwitch.phase === "requesting_token" ||
+      this.state.channelSwitch.phase === "connecting_media" ||
+      this.state.channelSwitch.phase === "finalizing";
+    const preserveJoinedDuringSwitch =
+      isSwitchInFlight &&
+      this.state.joinedChannelId !== null &&
+      snap.connection_state.status !== "connected";
     const nextPartial: Partial<WebAppViewState> = {
       connectionState: snap.connection_state,
       isMuted: snap.is_muted,
@@ -1608,8 +1777,16 @@ export class MumboWebClientController {
       transmitMode: snap.transmit_mode,
       isPttPressed: snap.is_ptt_pressed,
       localGateOpen: nextLocalGateOpen,
-      joinedChannelId: snap.connection_state.status === "disconnected" ? null : (snap.channel_id ?? this.state.joinedChannelId),
-      joinedRoomName: snap.connection_state.status === "disconnected" ? null : (snap.room_name ?? this.state.joinedRoomName),
+      joinedChannelId: preserveJoinedDuringSwitch
+        ? this.state.joinedChannelId
+        : snap.connection_state.status === "disconnected"
+          ? null
+          : (snap.channel_id ?? this.state.joinedChannelId),
+      joinedRoomName: preserveJoinedDuringSwitch
+        ? this.state.joinedRoomName
+        : snap.connection_state.status === "disconnected"
+          ? null
+          : (snap.room_name ?? this.state.joinedRoomName),
     };
     const isLocalSpeaking = this.computeLocalSpeaking(nextPartial);
     const activeSpeakerIds = this.filterSpeakersForLocalState(
@@ -1917,6 +2094,53 @@ export class MumboWebClientController {
     } catch {
       // Non-fatal debug bridge sync error.
     }
+  }
+
+  private setChannelSwitchState(channelSwitch: ChannelSwitchState): void {
+    this.patch({ channelSwitch });
+  }
+
+  private clearChannelSwitchResetTimer(): void {
+    if (this.channelSwitchResetTimer !== null) {
+      clearTimeout(this.channelSwitchResetTimer);
+      this.channelSwitchResetTimer = null;
+    }
+  }
+
+  private scheduleChannelSwitchIdleReset(generation: number): void {
+    this.clearChannelSwitchResetTimer();
+    this.channelSwitchResetTimer = setTimeout(() => {
+      this.channelSwitchResetTimer = null;
+      if (this.disposed || generation !== this.channelSwitchGen) return;
+      if (this.state.channelSwitch.phase === "ready") {
+        this.setChannelSwitchState({
+          ...INITIAL_CHANNEL_SWITCH_STATE,
+          generation,
+        });
+      }
+    }, 280);
+  }
+
+  private raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) {
+      return Promise.reject(new Error("Channel switch cancelled"));
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        reject(new Error("Channel switch cancelled"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
   }
 
   private patch(partial: Partial<WebAppViewState>): void {

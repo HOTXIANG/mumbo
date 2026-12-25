@@ -44,6 +44,11 @@ export function ChannelTreePane({
   const collapsed = new Set(state.collapsedChannelIds);
   const speaking = new Set(state.activeSpeakerIds);
   const hasQuery = state.channelQuery.trim().length > 0;
+  const isSwitchActive =
+    state.channelSwitch.phase === "requesting_token" ||
+    state.channelSwitch.phase === "connecting_media" ||
+    state.channelSwitch.phase === "finalizing";
+  const switchingTargetId = isSwitchActive ? state.channelSwitch.targetChannelId : null;
 
   const renderNode = (node: ChannelNode, depth: number) => {
     const ch = node.channel;
@@ -52,6 +57,7 @@ export function ChannelTreePane({
     const isExpanded = hasQuery || !collapsed.has(ch.id);
     const isSelected = state.selectedChannelId === ch.id;
     const isCurrent = state.joinedChannelId === ch.id;
+    const isSwitching = switchingTargetId === ch.id;
     const full = isChannelFull(ch, members.length);
     const profileBadge = formatAudioProfileBadge(ch.audio_profile);
     const countLabel = ch.max_users > 0 ? `${members.length}/${ch.max_users}` : `${members.length}`;
@@ -59,7 +65,7 @@ export function ChannelTreePane({
     return (
       <div key={ch.id} class="channel-branch">
         <div
-          class={`channel-row${isCurrent ? " current" : isSelected ? " selected" : ""}`}
+          class={`channel-row${isCurrent ? " current" : isSelected ? " selected" : ""}${isSwitching ? " switching" : ""}`}
           style={{ paddingLeft: `calc(var(--row-pad-h) + ${depth} * var(--indent-unit))` }}
           onClick={() => onSelectChannel(ch.id)}
           onDblClick={() => onJoinChannel(ch.id)}
@@ -99,6 +105,10 @@ export function ChannelTreePane({
             {ch.name}
           </span>
 
+          {isSwitching && (
+            <span class="channel-row-spinner" aria-hidden="true" />
+          )}
+
           {ch.e2ee_enabled && (
             <span class="channel-badge e2ee" title={`E2EE: ${ch.e2ee_mode ?? "enabled"}`}>
               <IconLock />
@@ -108,7 +118,7 @@ export function ChannelTreePane({
 
           <span class={`channel-count${full ? " full" : ""}`}>{countLabel}</span>
 
-          {isSelected && !isCurrent && (
+          {isSelected && !isCurrent && !isSwitching && (
             <button
               type="button"
               class="channel-join-btn"

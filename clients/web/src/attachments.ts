@@ -793,8 +793,12 @@ export function formatAttachmentDimensions(width: number, height: number): strin
   return `${safeW.toLocaleString("en-US")} × ${safeH.toLocaleString("en-US")}`;
 }
 
+const SECRET_KV_RE =
+  /((?:^|[\s?&#;,{(\[])["']?(?:x-api-key|access_token|refresh_token|id_token|client_secret|api_secret|api_key|stream_key|token|jwt|secret|password|key|sig)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&"',;})\]#]+)/gi;
+
 /**
- * Redacts raw bearer JWTs or explicitly supplied secret strings from error messages.
+ * Redacts raw bearer JWTs, URL query/fragment/key-value secrets, or explicitly
+ * supplied secret strings from error messages.
  */
 export function redactSecretsFromError(
   message: string,
@@ -810,6 +814,18 @@ export function redactSecretsFromError(
   out = out.replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");
   // Redact JWT-like three-segment tokens.
   out = out.replace(/eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, "[REDACTED]");
+  // Redact URL query/fragment and key-value secrets (?token=, #sig=, [token=], token="a b", etc.).
+  out = out.replace(SECRET_KV_RE, (_match, prefix: string, value: string) => {
+    if (
+      value.length >= 2 &&
+      ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'")))
+    ) {
+      const q = value[0];
+      return `${prefix}${q}[REDACTED]${q}`;
+    }
+    return `${prefix}[REDACTED]`;
+  });
   return out;
 }
 

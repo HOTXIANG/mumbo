@@ -17,7 +17,7 @@ import type {
   ServerInfo,
   WebConnectionState,
 } from "../index.ts";
-import { validateAttachmentIds } from "../attachments.ts";
+import { redactSecretsFromError, validateAttachmentIds } from "../attachments.ts";
 import type { WebTransmitMode } from "../session.ts";
 import { buildChannelTree, filterChannelTree } from "../index.ts";
 import {
@@ -36,6 +36,64 @@ export type PreferencesTab = "general" | "audio";
 export type MixerTrackId = "in" | "mon" | "m1" | "m2";
 export type ChatDeliveryStatus = "sent" | "pending" | "failed";
 export type PendingAttachmentStatus = "compressing" | "uploading" | "uploaded" | "failed";
+export type ChannelSwitchPhase =
+  | "idle"
+  | "requesting_token"
+  | "connecting_media"
+  | "finalizing"
+  | "ready"
+  | "failed";
+
+export interface ChannelSwitchState {
+  generation: number;
+  targetChannelId: string | null;
+  targetChannelName: string | null;
+  phase: ChannelSwitchPhase;
+  progress: number;
+  errorMessage: string | null;
+}
+
+export const CHANNEL_SWITCH_ERROR_MAX_LEN = 240;
+
+export const INITIAL_CHANNEL_SWITCH_STATE: Readonly<ChannelSwitchState> = Object.freeze({
+  generation: 0,
+  targetChannelId: null,
+  targetChannelName: null,
+  phase: "idle",
+  progress: 0,
+  errorMessage: null,
+});
+
+export function formatChannelSwitchPhaseLabel(phase: ChannelSwitchPhase): string {
+  switch (phase) {
+    case "requesting_token":
+      return "Preparing…";
+    case "connecting_media":
+      return "Connecting…";
+    case "finalizing":
+      return "Finalizing…";
+    case "ready":
+      return "Connected";
+    case "failed":
+      return "Switch failed";
+    default:
+      return "";
+  }
+}
+
+export function sanitizeSwitchErrorMessage(
+  raw: string,
+  secrets: readonly (string | null | undefined)[] = [],
+): string {
+  const redacted = redactSecretsFromError(raw, secrets)
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  const fallback = redacted.length > 0 ? redacted : "Unable to switch channel.";
+  return fallback.length > CHANNEL_SWITCH_ERROR_MAX_LEN
+    ? `${fallback.slice(0, CHANNEL_SWITCH_ERROR_MAX_LEN - 1)}…`
+    : fallback;
+}
 
 export interface PendingAttachmentState {
   localId: string;
@@ -210,6 +268,7 @@ export interface WebAppViewState {
   selectedChannelId: string | null;
   joinedChannelId: string | null;
   joinedRoomName: string | null;
+  channelSwitch: ChannelSwitchState;
   connectionState: WebConnectionState;
   isMuted: boolean;
   isDeafened: boolean;
@@ -565,6 +624,7 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   selectedChannelId: null,
   joinedChannelId: null,
   joinedRoomName: null,
+  channelSwitch: { ...INITIAL_CHANNEL_SWITCH_STATE },
   connectionState: { status: "disconnected" },
   isMuted: false,
   isDeafened: false,

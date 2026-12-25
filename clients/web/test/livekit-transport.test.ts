@@ -665,3 +665,258 @@ test("processPostVADAGCFrame averages speech only, freezes during closed-gate si
   assert.equal(disabled.state.currentGain, 1.0);
   assert.equal(disabled.output[2], 0);
 });
+
+test("LiveKitWebVoiceTransport overlaps room connect without blocking on slow old-room disconnect and isolates stale events", async () => {
+  const rooms: FakeRoom[] = [];
+  let resolveOldDisconnect!: () => void;
+  let rejectOldDisconnect: ((err: Error) => void) | undefined;
+
+  const factory: LiveKitRoomFactory = {
+    createRoom: () => {
+      const room = new FakeRoom();
+      rooms.push(room);
+      return room;
+    },
+  };
+
+  const transport = new LiveKitWebVoiceTransport({ roomFactory: factory });
+  const phases: Array<{ phase: string | undefined; target: string | null | undefined; channel: string | null }> = [];
+  transport.subscribeExtended((ext) => {
+    phases.push({
+      phase: ext.switch_phase,
+      target: ext.switch_target_channel_id,
+      channel: ext.channel_id,
+    });
+  });
+
+  // Connect room A first.
+  await transport.connect({
+    url: "wss://lk.example.com",
+    token: "tok-room-a-secret",
+    channel_id: "ch-a",
+    room_name: "mumbo-a",
+    identity: "alice",
+    display_name: "Alice",
+  });
+  assert.equal(rooms.length, 1);
+  assert.equal(transport.getExtendedSnapshot().switch_phase, "ready");
+  assert.equal(transport.getExtendedSnapshot().switch_target_channel_id, null);
+
+  // Make room A disconnect stall and later reject.
+  const roomA = rooms[0];
+  let roomADisconnectStarted = false;
+  roomA.disconnect = () =>
+    new Promise<void>((resolve, reject) => {
+      roomADisconnectStarted = true;
+      resolveOldDisconnect = resolve;
+      rejectOldDisconnect = reject;
+    });
+
+  // Switch to room B: must NOT block waiting for room A disconnect.
+  await transport.connect({
+    url: "wss://lk.example.com",
+    token: "tok-room-b-secret",
+    channel_id: "ch-b",
+    room_name: "mumbo-b",
+    identity: "alice",
+    display_name: "Alice",
+  });
+
+  assert.equal(roomADisconnectStarted, true);
+  assert.equal(rooms.length, 2);
+  assert.equal(transport.getSnapshot().channel_id, "ch-b");
+  assert.equal(transport.getSnapshot().room_name, "mumbo-b");
+  assert.equal(transport.getSnapshot().connection_state.status, "connected");
+  assert.equal(transport.getExtendedSnapshot().switch_phase, "ready");
+  assert.ok(phases.some((p) => p.phase === "connecting_media" && p.target === "ch-b"));
+
+  // Late events from detached room A must NOT mutate active room B snapshot.
+  roomA.emit("recordingStatusChanged", true);
+  roomA.emit("activeSpeakersChanged", [{ identity: "stale-speaker" }]);
+  roomA.emit("connectionQualityChanged", "lost", { identity: "alice" });
+  roomA.emit("disconnected", 2); // DUPLICATE_IDENTITY on old room
+  const afterStale = transport.getExtendedSnapshot();
+  assert.equal(afterStale.connection_state.status, "connected");
+  assert.equal(afterStale.channel_id, "ch-b");
+  assert.equal(afterStale.room_name, "mumbo-b");
+  assert.equal(afterStale.is_recording, false);
+  assert.equal(afterStale.connection_quality, "unknown");
+  assert.deepEqual(afterStale.active_speaker_identities, []);
+  assert.equal(afterStale.duplicate_identity_kicked, false);
+
+  // Rejecting old room A teardown must be swallowed cleanly.
+  rejectOldDisconnect?.(new Error("old room teardown boom"));
+  await Promise.resolve();
+  resolveOldDisconnect?.();
+
+  // Explicit disconnect() MUST await room B teardown synchronously and clear switch state.
+  const roomB = rooms[1];
+  let roomBDisconnected = false;
+  roomB.disconnect = async () => {
+    await new Promise((r) => setTimeout(r, 15));
+    roomBDisconnected = true;
+  };
+  await transport.disconnect();
+  assert.equal(roomBDisconnected, true);
+  assert.equal(transport.getSnapshot().connection_state.status, "disconnected");
+  assert.equal(transport.getSnapshot().channel_id, null);
+  assert.equal(transport.getExtendedSnapshot().switch_phase, "idle");
+  assert.equal(transport.getExtendedSnapshot().switch_target_channel_id, null);
+});
+
+test("LiveKitWebVoiceTransport isolates E2EE keyProvider per room and never reuses across switches or failures", async () => {
+  const createdProviders: FakeKeyProvider[] = [];
+  const capturedOptions: LiveKitRoomOptions[] = [];
+  const rooms: FakeRoom[] = [];
+  let shouldFailConnect = false;
+
+  const factory: LiveKitRoomFactory = {
+    createRoom: (options) => {
+      capturedOptions.push(options);
+      const room = new FakeRoom();
+      const origConnect = room.connect.bind(room);
+      room.connect = async (url, token) => {
+        if (shouldFailConnect) {
+          throw new Error("media handshake failed");
+        }
+        return origConnect(url, token);
+      };
+      rooms.push(room);
+      return room;
+    },
+    createKeyProvider: () => {
+      const kp = new FakeKeyProvider();
+      createdProviders.push(kp);
+      return kp;
+    },
+    createE2EEWorker: () => ({ kind: "mock-e2ee-worker" }),
+  };
+
+  const transport = new LiveKitWebVoiceTransport({
+    roomFactory: factory,
+    e2ee: {
+      mode: "sframe_shared_key",
+      key: "shared-secret-key",
+    },
+  });
+
+  await transport.connect({
+    url: "wss://lk.example.com",
+    token: "tok-1",
+    channel_id: "ch-1",
+    room_name: "mumbo-1",
+    identity: "alice",
+    display_name: "Alice",
+  });
+  await transport.connect({
+    url: "wss://lk.example.com",
+    token: "tok-2",
+    channel_id: "ch-2",
+    room_name: "mumbo-2",
+    identity: "alice",
+    display_name: "Alice",
+  });
+
+  assert.equal(createdProviders.length, 2);
+  assert.notEqual(createdProviders[0], createdProviders[1]);
+  assert.notEqual(
+    capturedOptions[0].encryption?.keyProvider,
+    capturedOptions[1].encryption?.keyProvider,
+  );
+  assert.equal(createdProviders[0].calls.length, 1);
+  assert.equal(createdProviders[1].calls.length, 1);
+
+  // Failing connect must drop the keyProvider and expose switch_phase: "failed".
+  shouldFailConnect = true;
+  await assert.rejects(
+    transport.connect({
+      url: "wss://lk.example.com",
+      token: "tok-3",
+      channel_id: "ch-3",
+      room_name: "mumbo-3",
+      identity: "alice",
+      display_name: "Alice",
+    }),
+    /media handshake failed/,
+  );
+  assert.equal(createdProviders.length, 3);
+  assert.equal(transport.getExtendedSnapshot().switch_phase, "failed");
+  assert.equal(transport.getExtendedSnapshot().switch_target_channel_id, "ch-3");
+  assert.equal(transport.getExtendedSnapshot().e2ee_enabled, false);
+
+  // Binary key buffer must be zeroized and e2eeMeta reset on explicit disconnect().
+  const rawKeyBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+  shouldFailConnect = false;
+  const binTransport = new LiveKitWebVoiceTransport({
+    roomFactory: factory,
+    e2ee: {
+      mode: "sframe_shared_key",
+      key: rawKeyBytes,
+    },
+  });
+  await binTransport.connect({
+    url: "wss://lk.example.com",
+    token: "tok-bin",
+    channel_id: "ch-bin",
+    room_name: "mumbo-bin",
+    identity: "alice",
+    display_name: "Alice",
+  });
+  assert.equal(binTransport.getExtendedSnapshot().e2ee_enabled, true);
+  assert.equal(rawKeyBytes.some((b) => b !== 0), true);
+
+  await binTransport.disconnect();
+  assert.equal(binTransport.getExtendedSnapshot().e2ee_enabled, false);
+  assert.equal(binTransport.getExtendedSnapshot().e2ee_key_derivation, null);
+  assert.equal(rawKeyBytes.every((b) => b === 0), true);
+
+  // Raw ArrayBuffer must also be zeroized on explicit disconnect().
+  const rawBuf = new ArrayBuffer(16);
+  const rawBufView = new Uint8Array(rawBuf);
+  rawBufView.fill(0xab);
+  const bufTransport = new LiveKitWebVoiceTransport({
+    roomFactory: factory,
+    e2ee: {
+      mode: "sframe_shared_key",
+      key: rawBuf,
+    },
+  });
+  await bufTransport.connect({
+    url: "wss://lk.example.com",
+    token: "tok-buf",
+    channel_id: "ch-buf",
+    room_name: "mumbo-buf",
+    identity: "alice",
+    display_name: "Alice",
+  });
+  assert.equal(bufTransport.getExtendedSnapshot().e2ee_enabled, true);
+  await bufTransport.disconnect();
+  assert.equal(bufTransport.getExtendedSnapshot().e2ee_enabled, false);
+  assert.equal(bufTransport.getExtendedSnapshot().e2ee_key_derivation, null);
+  assert.equal(rawBufView.every((b) => b === 0), true);
+
+  // Missing keyProvider/worker throw path must reset e2ee_enabled and keyDerivation.
+  const noWorkerTransport = new LiveKitWebVoiceTransport({
+    roomFactory: {
+      createRoom: () => new FakeRoom(),
+    },
+    e2ee: {
+      mode: "sframe_shared_key",
+      key: "missing-worker-secret",
+    },
+  });
+  await assert.rejects(
+    noWorkerTransport.connect({
+      url: "wss://lk.example.com",
+      token: "tok-no-worker",
+      channel_id: "ch-nw",
+      room_name: "mumbo-nw",
+      identity: "alice",
+      display_name: "Alice",
+    }),
+    /ExternalE2EEKeyProvider/,
+  );
+  assert.equal(noWorkerTransport.getExtendedSnapshot().e2ee_enabled, false);
+  assert.equal(noWorkerTransport.getExtendedSnapshot().e2ee_key_derivation, null);
+  assert.equal(noWorkerTransport.getExtendedSnapshot().switch_phase, "failed");
+});
