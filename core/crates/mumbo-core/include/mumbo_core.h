@@ -14,6 +14,10 @@
  *   with mumbo_core_free_string().
  * - Opaque ClientMcpHandle* pointers returned by mumbo_core_mcp_create() MUST
  *   be released with mumbo_core_mcp_destroy().
+ * - Opaque ModelRegistryHandle* pointers returned by
+ *   mumbo_core_model_registry_create() MUST be released with
+ *   mumbo_core_model_registry_destroy(), and all non-null char* results from
+ *   mumbo_core_model_registry_* MUST be released with mumbo_core_free_string().
  * - Voice-handle VAD/PTT controls (mumbo_voice_set_vad_config,
  *   mumbo_voice_set_ptt_active) are exported by libmumbo_voice and declared in
  *   core/crates/mumbo-voice/include/mumbo_voice.h.
@@ -36,6 +40,12 @@ extern "C" {
 #define MUMBO_CORE_ERR_NULL (-1)
 #define MUMBO_CORE_ERR_EXHAUSTED (-2)
 #define MUMBO_CORE_ERR_INTERNAL (-5)
+#define MUMBO_CORE_ERR_INVALID_INPUT (-10)
+#define MUMBO_CORE_ERR_NOT_FOUND (-11)
+#define MUMBO_CORE_ERR_CHECKSUM (-12)
+#define MUMBO_CORE_ERR_QUOTA (-13)
+#define MUMBO_CORE_ERR_IN_USE (-14)
+#define MUMBO_CORE_ERR_IO (-15)
 
 /**
  * Returns the static crate version string as a NUL-terminated UTF-8 pointer.
@@ -199,6 +209,118 @@ const char *mumbo_core_sniff_image_mime(const uint8_t *data, size_t len);
  * Passing NULL is a safe no-op. Each non-null handle must be destroyed at most once.
  */
 void mumbo_core_mcp_destroy(ClientMcpHandle *handle);
+
+/**
+ * Opaque handle owning a thread-safe on-demand voice ModelRegistry instance.
+ */
+typedef struct ModelRegistryHandle ModelRegistryHandle;
+
+/**
+ * Creates a new voice model registry handle backed by cache_dir_utf8 with a
+ * maximum cache size of max_cache_bytes.
+ *
+ * Returns NULL on null pointer, invalid UTF-8, invalid directory, I/O error,
+ * or internal panic. Free non-null handles with mumbo_core_model_registry_destroy().
+ */
+ModelRegistryHandle *mumbo_core_model_registry_create(
+    const char *cache_dir_utf8,
+    uint64_t max_cache_bytes
+);
+
+/**
+ * Destroys a handle previously returned by mumbo_core_model_registry_create().
+ * Passing NULL is a safe no-op. Each non-null handle must be destroyed at most once.
+ */
+void mumbo_core_model_registry_destroy(ModelRegistryHandle *handle);
+
+/**
+ * Parses, validates, and activates a voice model manifest JSON payload
+ * conforming to protocol/voice-models.schema.json.
+ *
+ * Returns MUMBO_CORE_OK (0) on success, or MUMBO_CORE_ERR_* on failure.
+ */
+int32_t mumbo_core_model_registry_load_manifest_json(
+    ModelRegistryHandle *handle,
+    const char *manifest_json
+);
+
+/**
+ * Returns a heap-allocated JSON array of ModelStatus objects for all models
+ * in the currently loaded manifest.
+ *
+ * Returns NULL on null handle, poisoned mutex, or internal panic.
+ * Free non-null results with mumbo_core_free_string().
+ */
+char *mumbo_core_model_registry_list_json(const ModelRegistryHandle *handle);
+
+/**
+ * Returns a heap-allocated JSON ModelStatus object for model_id_utf8.
+ *
+ * Returns NULL on null pointers, invalid UTF-8, unknown model ID, or panic.
+ * Free non-null results with mumbo_core_free_string().
+ */
+char *mumbo_core_model_registry_get_status_json(
+    const ModelRegistryHandle *handle,
+    const char *model_id_utf8
+);
+
+/**
+ * Verifies the SHA-256 digest of the file at path_utf8 in constant time
+ * against expected_sha256_hex (64 lowercase hex characters).
+ *
+ * Returns MUMBO_CORE_OK (0) on match, MUMBO_CORE_ERR_CHECKSUM (-12) on
+ * mismatch, or another MUMBO_CORE_ERR_* code on invalid input / I/O error.
+ */
+int32_t mumbo_core_model_registry_verify_sha256_file(
+    const char *path_utf8,
+    const char *expected_sha256_hex
+);
+
+/**
+ * Atomically installs model_id_utf8 from a pre-downloaded local file at
+ * source_path_utf8, verifying exact size, SHA-256 digest, and cache quota.
+ *
+ * Returns MUMBO_CORE_OK (0) on success, or MUMBO_CORE_ERR_* on failure.
+ */
+int32_t mumbo_core_model_registry_install_from_file(
+    ModelRegistryHandle *handle,
+    const char *model_id_utf8,
+    const char *source_path_utf8
+);
+
+/**
+ * Uninstalls model_id_utf8 if installed and not actively pinned.
+ *
+ * Returns MUMBO_CORE_OK (0) on success, MUMBO_CORE_ERR_IN_USE (-14) if
+ * actively pinned, or another MUMBO_CORE_ERR_* code on failure.
+ */
+int32_t mumbo_core_model_registry_uninstall(
+    ModelRegistryHandle *handle,
+    const char *model_id_utf8
+);
+
+/**
+ * Updates the maximum cache size in bytes and evicts unpinned installed models
+ * in LRU order until usage fits within max_cache_bytes.
+ *
+ * Returns MUMBO_CORE_OK (0) on success, or MUMBO_CORE_ERR_QUOTA (-13) if
+ * pinned models alone exceed max_cache_bytes.
+ */
+int32_t mumbo_core_model_registry_set_cache_limit(
+    ModelRegistryHandle *handle,
+    uint64_t max_cache_bytes
+);
+
+/**
+ * Resolves and SHA-256-verifies the local filesystem path for an installed model.
+ *
+ * Returns NULL on null pointers, invalid UTF-8, missing/tampered file, or panic.
+ * Free non-null results with mumbo_core_free_string().
+ */
+char *mumbo_core_model_registry_get_resolved_path(
+    const ModelRegistryHandle *handle,
+    const char *model_id_utf8
+);
 
 #ifdef __cplusplus
 }
