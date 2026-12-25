@@ -111,6 +111,23 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private bool _isSidebarCollapsed;
     private bool _isScreenShareEnabled;
     private bool _isCameraEnabled;
+    private readonly Dictionary<string, IReadOnlyList<LiveStream>> _liveStreamsByChannel =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ChannelLiveResponse> _liveConfigByChannel =
+        new(StringComparer.Ordinal);
+    private readonly List<string> _subscribedStreamIds = [];
+    private readonly Dictionary<string, float> _streamAudioOverrides =
+        new(StringComparer.Ordinal);
+    private string? _watchedStreamId;
+    private bool _autoWatchLive;
+    private string _screenSharePreset = LiveStageConstants.Preset720p30;
+    private bool _screenShareIncludeCursor = true;
+    private string? _localScreenShareError;
+    private LiveTracksSnapshot _liveTracksSnapshot = LiveTracksSnapshot.Empty;
+    private EphemeralWhipSession? _ephemeralWhipSession;
+    private bool _isGoLiveDialogOpen;
+    private bool _isWhipBusy;
+    private string? _whipError;
     private const double DefaultVadSilenceHoldMs = 100.0;
 
     private float _localAudioLevel;
@@ -343,6 +360,149 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     {
         get => _isCameraEnabled;
         private set => SetProperty(ref _isCameraEnabled, value);
+    }
+
+    /// <summary>Sanitized active live streams grouped by channel ID.</summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<LiveStream>> LiveStreamsByChannel
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _liveStreamsByChannel.ToDictionary(
+                    kv => kv.Key,
+                    kv => (IReadOnlyList<LiveStream>)kv.Value.ToList(),
+                    StringComparer.Ordinal);
+            }
+        }
+    }
+
+    /// <summary>Per-channel live capability metadata returned by <c>GET /api/v1/channels/{id}/live</c>.</summary>
+    public IReadOnlyDictionary<string, ChannelLiveResponse> LiveConfigByChannel
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return new Dictionary<string, ChannelLiveResponse>(_liveConfigByChannel, StringComparer.Ordinal);
+            }
+        }
+    }
+
+    /// <summary>Currently focused remote stream/track identifier in <c>LiveStageView</c>, if any.</summary>
+    public string? WatchedStreamId
+    {
+        get => _watchedStreamId;
+        private set => SetProperty(ref _watchedStreamId, value);
+    }
+
+    /// <summary>Currently subscribed remote stream/track identifiers (capped at max concurrent streams).</summary>
+    public IReadOnlyList<string> SubscribedStreamIds
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return [.. _subscribedStreamIds];
+            }
+        }
+    }
+
+    /// <summary>Whether entering a channel automatically subscribes to live streams (default <see langword="false"/>).</summary>
+    public bool AutoWatchLive
+    {
+        get => _autoWatchLive;
+        set => SetProperty(ref _autoWatchLive, value);
+    }
+
+    /// <summary>Independent per-stream audio volume overrides in <c>[0.0, 1.0]</c>.</summary>
+    public IReadOnlyDictionary<string, float> StreamAudioOverrides
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return new Dictionary<string, float>(_streamAudioOverrides, StringComparer.Ordinal);
+            }
+        }
+    }
+
+    /// <summary>Selected preset for local screen-share publishing (<c>720p30</c> or <c>1080p60</c>).</summary>
+    public string ScreenSharePreset
+    {
+        get => _screenSharePreset;
+        set
+        {
+            if (LiveStageConstants.IsValidScreenSharePreset(value))
+            {
+                SetProperty(ref _screenSharePreset, value);
+            }
+        }
+    }
+
+    /// <summary>Whether the cursor is captured in local screen-share publishing.</summary>
+    public bool ScreenShareIncludeCursor
+    {
+        get => _screenShareIncludeCursor;
+        set => SetProperty(ref _screenShareIncludeCursor, value);
+    }
+
+    /// <summary>Latest redacted error from local screen-share publishing, if any.</summary>
+    public string? LocalScreenShareError
+    {
+        get => _localScreenShareError;
+        private set => SetProperty(ref _localScreenShareError, value);
+    }
+
+    /// <summary>Latest redacted track snapshot polled from the voice transport.</summary>
+    public LiveTracksSnapshot LiveTracksSnapshot
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _liveTracksSnapshot;
+            }
+        }
+    }
+
+    /// <summary>
+    /// In-memory-only one-time WHIP session holding the ephemeral <c>stream_key</c> and <c>whip_url</c>.
+    /// Automatically wiped on Stop, Reset, dialog close, channel switch, reconnect, leave, disconnect, server switch, and dispose.
+    /// </summary>
+    public EphemeralWhipSession? EphemeralWhipSession
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _ephemeralWhipSession;
+            }
+        }
+    }
+
+    public bool IsGoLiveDialogOpen
+    {
+        get => _isGoLiveDialogOpen;
+        set
+        {
+            if (SetProperty(ref _isGoLiveDialogOpen, value) && !value)
+            {
+                WipeEphemeralWhipSession();
+            }
+        }
+    }
+
+    public bool IsWhipBusy
+    {
+        get => _isWhipBusy;
+        private set => SetProperty(ref _isWhipBusy, value);
+    }
+
+    public string? WhipError
+    {
+        get => _whipError;
+        private set => SetProperty(ref _whipError, value);
     }
 
     public float VadLowerThreshold => Volatile.Read(ref _vadLowerThreshold);
@@ -1260,14 +1420,903 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             return false;
         }
 
-        IsScreenShareEnabled = !IsScreenShareEnabled;
-        PushToast(
-            IsScreenShareEnabled ? "Screen share requested" : "Screen share stopped",
-            IsScreenShareEnabled
-                ? $"Screen share state active for #{channel.Name}. Media publishing requires native LiveKit video track support."
-                : $"Stopped screen share for #{channel.Name}.",
-            ToastSeverity.Info);
-        return IsScreenShareEnabled;
+        bool next = !IsScreenShareEnabled;
+        var options = new ScreenSharePresetOptions(_screenSharePreset, _screenShareIncludeCursor);
+        Task<int> task = _transport.SetScreenShareEnabledAsync(next, next ? options : null, CancellationToken.None);
+        if (task.IsCompletedSuccessfully)
+        {
+            int status = task.Result;
+            if (status == MumboVoiceNative.StatusOk)
+            {
+                IsScreenShareEnabled = next;
+                LocalScreenShareError = null;
+                RefreshLiveTracksSnapshot();
+                PushToast(
+                    next ? "Screen share active" : "Screen share stopped",
+                    next
+                        ? $"Sharing screen in #{channel.Name} ({options.Preset}, video only)."
+                        : $"Stopped screen share for #{channel.Name}.",
+                    ToastSeverity.Info);
+            }
+            else
+            {
+                string err = DescribeNativeStageError(status);
+                LocalScreenShareError = err;
+                PushToast("Screen share failed", err, ToastSeverity.Error);
+            }
+
+            return IsScreenShareEnabled;
+        }
+
+        _ = CompleteToggleScreenShareAsync(task, next, channel.Name, options.Preset);
+        return next;
+    }
+
+    private async Task CompleteToggleScreenShareAsync(
+        Task<int> task,
+        bool next,
+        string channelName,
+        string preset)
+    {
+        try
+        {
+            int status = await task.ConfigureAwait(false);
+            if (IsDisposed())
+            {
+                return;
+            }
+
+            if (status == MumboVoiceNative.StatusOk)
+            {
+                IsScreenShareEnabled = next;
+                LocalScreenShareError = null;
+                RefreshLiveTracksSnapshot();
+                PushToast(
+                    next ? "Screen share active" : "Screen share stopped",
+                    next
+                        ? $"Sharing screen in #{channelName} ({preset}, video only)."
+                        : $"Stopped screen share for #{channelName}.",
+                    ToastSeverity.Info);
+            }
+            else
+            {
+                string err = DescribeNativeStageError(status);
+                LocalScreenShareError = err;
+                PushToast("Screen share failed", err, ToastSeverity.Error);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (!IsDisposed())
+            {
+                LocalScreenShareError = ex.Message;
+                PushToast("Screen share failed", ex.Message, ToastSeverity.Error);
+            }
+        }
+    }
+
+    /// <summary>Returns sanitized active live streams for <paramref name="channelId"/>.</summary>
+    public IReadOnlyList<LiveStream> GetLiveStreamsForChannel(string? channelId)
+    {
+        if (string.IsNullOrEmpty(channelId))
+        {
+            return [];
+        }
+
+        lock (_stateSync)
+        {
+            return _liveStreamsByChannel.TryGetValue(channelId, out IReadOnlyList<LiveStream>? streams)
+                ? streams
+                : [];
+        }
+    }
+
+    /// <summary>Returns cached channel live capability metadata for <paramref name="channelId"/>, if fetched.</summary>
+    public ChannelLiveResponse? GetLiveConfigForChannel(string? channelId)
+    {
+        if (string.IsNullOrEmpty(channelId))
+        {
+            return null;
+        }
+
+        lock (_stateSync)
+        {
+            return _liveConfigByChannel.TryGetValue(channelId, out ChannelLiveResponse? cfg) ? cfg : null;
+        }
+    }
+
+    /// <summary>Returns the count of active live streams in <paramref name="channelId"/>.</summary>
+    public int GetLiveStreamCountForChannel(string? channelId) =>
+        GetLiveStreamsForChannel(channelId).Count;
+
+    /// <summary>Returns the effective independent stream audio volume in <c>[0.0, 1.0]</c>.</summary>
+    public float GetStreamAudioVolume(string? trackSidOrKey)
+    {
+        if (!string.IsNullOrWhiteSpace(trackSidOrKey))
+        {
+            lock (_stateSync)
+            {
+                if (_streamAudioOverrides.TryGetValue(trackSidOrKey.Trim(), out float overridden))
+                {
+                    return overridden;
+                }
+            }
+        }
+
+        return LiveTracksSnapshot.DefaultScreenAudioVolume;
+    }
+
+    /// <summary>Returns the reported backend identifier for screen/WHIP audio volume control.</summary>
+    public string GetScreenAudioVolumeBackend(string? trackSid = null)
+    {
+        LiveTracksSnapshot snapshot = LiveTracksSnapshot;
+        if (!string.IsNullOrWhiteSpace(trackSid))
+        {
+            LiveScreenAudioTrackSnapshot? match = snapshot.ScreenAudioTracks.FirstOrDefault(
+                t => string.Equals(t.TrackSid, trackSid.Trim(), StringComparison.Ordinal));
+            if (match is not null && !string.IsNullOrWhiteSpace(match.VolumeBackend))
+            {
+                return match.VolumeBackend;
+            }
+        }
+
+        return snapshot.ScreenAudioTracks.FirstOrDefault()?.VolumeBackend
+            ?? LiveStageConstants.HardMuteAndSoftwareGainPendingBackend;
+    }
+
+    /// <summary>Refreshes and caches the latest <see cref="LiveTracksSnapshot"/> from the transport.</summary>
+    public LiveTracksSnapshot RefreshLiveTracksSnapshot()
+    {
+        LiveTracksSnapshot next = _transport.GetLiveTracksSnapshot() ?? LiveTracksSnapshot.Empty;
+        bool changed = false;
+        lock (_stateSync)
+        {
+            if (!Equals(_liveTracksSnapshot, next))
+            {
+                _liveTracksSnapshot = next;
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            OnPropertyChanged(nameof(LiveTracksSnapshot));
+        }
+
+        return next;
+    }
+
+    /// <summary>Polls a decoded RGBA8888 frame for a subscribed remote video track directly from the transport.</summary>
+    public VideoFramePollStatus TryPollVideoFrameRgba(
+        string trackSid,
+        Span<byte> destination,
+        out VideoFrameMetadata metadata) =>
+        _transport.TryPollVideoFrameRgba(trackSid, destination, out metadata);
+
+    /// <summary>Fetches sanitized live streams and capability metadata from <c>GET /api/v1/channels/{id}/live</c>.</summary>
+    public async Task<ChannelLiveResponse> RefreshChannelLiveStreamsAsync(
+        string channelId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        MumboApiClient client = RequireClient();
+        string? token = string.Equals(GetActiveJoinTokenChannelId(), channelId, StringComparison.Ordinal)
+            ? GetActiveJoinToken()
+            : null;
+        ChannelLiveResponse response = await client.GetChannelLiveStreamsAsync(
+            channelId, token, cancellationToken).ConfigureAwait(false);
+
+        ApplyChannelLiveResponse(response);
+        if (_autoWatchLive && string.Equals(ActiveChannelId, channelId, StringComparison.Ordinal))
+        {
+            int limit = Math.Max(1, Math.Min(response.MaxConcurrentStreams, LiveStageConstants.MaxConcurrentStreams));
+            foreach (LiveStream stream in response.Streams)
+            {
+                if (!stream.HasVideo || !stream.IsActive)
+                {
+                    continue;
+                }
+
+                if (SubscribedStreamIds.Count >= limit)
+                {
+                    break;
+                }
+
+                await WatchStreamAsync(stream.EffectiveKey, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        return response;
+    }
+
+    /// <summary>
+    /// Enables or disables Track 1 direct screen sharing via <see cref="IVoiceTransport.SetScreenShareEnabledAsync"/>.
+    /// Video-only capture limitation of Rust <c>DesktopCapturer</c> applies.
+    /// </summary>
+    public async Task<bool> SetScreenShareEnabledAsync(
+        bool enabled,
+        ScreenSharePresetOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        Channel? channel = ActiveChannel;
+        if (enabled && (VoiceState != VoiceConnectionState.Connected || channel is null))
+        {
+            const string msg = "Join a voice channel before sharing your screen.";
+            LocalScreenShareError = msg;
+            PushToast("Screen share unavailable", msg, ToastSeverity.Warning);
+            return false;
+        }
+
+        if (enabled && channel is not null && !channel.AllowScreenShare)
+        {
+            string msg = $"#{channel.Name} does not allow screen sharing.";
+            LocalScreenShareError = msg;
+            PushToast("Screen share disabled", msg, ToastSeverity.Warning);
+            return false;
+        }
+
+        ScreenSharePresetOptions effective = options ?? new ScreenSharePresetOptions(_screenSharePreset, _screenShareIncludeCursor);
+        if (enabled && !LiveStageConstants.IsValidScreenSharePreset(effective.Preset))
+        {
+            const string msg = "Screen share preset must be 720p30 or 1080p60.";
+            LocalScreenShareError = msg;
+            PushToast("Invalid preset", msg, ToastSeverity.Error);
+            return false;
+        }
+
+        if (enabled)
+        {
+            ScreenSharePreset = effective.Preset;
+            ScreenShareIncludeCursor = effective.IncludeCursor;
+        }
+
+        int status = await _transport.SetScreenShareEnabledAsync(enabled, enabled ? effective : null, cancellationToken)
+            .ConfigureAwait(false);
+        if (status != MumboVoiceNative.StatusOk)
+        {
+            string err = DescribeNativeStageError(status);
+            LocalScreenShareError = err;
+            PushToast("Screen share failed", err, ToastSeverity.Error);
+            return IsScreenShareEnabled;
+        }
+
+        LocalScreenShareError = null;
+        IsScreenShareEnabled = enabled;
+        RefreshLiveTracksSnapshot();
+        if (channel is not null)
+        {
+            PushToast(
+                enabled ? "Screen share active" : "Screen share stopped",
+                enabled
+                    ? $"Sharing screen in #{channel.Name} ({effective.Preset}, video only)."
+                    : $"Stopped screen share for #{channel.Name}.",
+                ToastSeverity.Info);
+        }
+
+        return enabled;
+    }
+
+    /// <summary>Subscribes to a remote stream/track on demand (capped at 2 concurrent streams).</summary>
+    public async Task<bool> WatchStreamAsync(
+        string streamOrTrackId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(streamOrTrackId))
+        {
+            return false;
+        }
+
+        string trimmed = streamOrTrackId.Trim();
+        string resolvedTrackSid = ResolveTrackSidForStreamKey(trimmed);
+
+        int maxAllowed = GetEffectiveMaxConcurrentStreams();
+        bool alreadySubscribed;
+        int currentCount;
+        lock (_stateSync)
+        {
+            alreadySubscribed = _subscribedStreamIds.Exists(id => string.Equals(id, trimmed, StringComparison.Ordinal))
+                || _subscribedStreamIds.Exists(id => string.Equals(id, resolvedTrackSid, StringComparison.Ordinal));
+            currentCount = _subscribedStreamIds.Count;
+        }
+
+        if (alreadySubscribed)
+        {
+            WatchedStreamId = resolvedTrackSid;
+            return true;
+        }
+
+        if (currentCount >= maxAllowed)
+        {
+            PushToast(
+                "Stream limit reached",
+                $"You can watch at most {maxAllowed} live streams at the same time. Stop one to watch another.",
+                ToastSeverity.Warning);
+            return false;
+        }
+
+        int status = await _transport.SetVideoTrackSubscribedAsync(resolvedTrackSid, true, cancellationToken)
+            .ConfigureAwait(false);
+        if (status == MumboVoiceNative.ErrLimit)
+        {
+            PushToast(
+                "Stream limit reached",
+                $"You can watch at most {maxAllowed} live streams at the same time.",
+                ToastSeverity.Warning);
+            return false;
+        }
+
+        if (status != MumboVoiceNative.StatusOk)
+        {
+            PushToast("Unable to watch stream", DescribeNativeStageError(status), ToastSeverity.Error);
+            return false;
+        }
+
+        lock (_stateSync)
+        {
+            if (!_subscribedStreamIds.Exists(id => string.Equals(id, resolvedTrackSid, StringComparison.Ordinal)))
+            {
+                _subscribedStreamIds.Add(resolvedTrackSid);
+            }
+        }
+
+        WatchedStreamId = resolvedTrackSid;
+        OnPropertyChanged(nameof(SubscribedStreamIds));
+        RefreshLiveTracksSnapshot();
+        return true;
+    }
+
+    /// <summary>Stops watching a specific stream/track, or all subscribed streams when <paramref name="streamOrTrackId"/> is null/empty.</summary>
+    public async Task StopWatchingStreamAsync(
+        string? streamOrTrackId = null,
+        CancellationToken cancellationToken = default)
+    {
+        List<string> toUnsubscribe;
+        lock (_stateSync)
+        {
+            if (string.IsNullOrWhiteSpace(streamOrTrackId))
+            {
+                toUnsubscribe = [.. _subscribedStreamIds];
+            }
+            else
+            {
+                string trimmed = streamOrTrackId.Trim();
+                string resolved = ResolveTrackSidForStreamKey(trimmed);
+                toUnsubscribe = _subscribedStreamIds
+                    .Where(id => string.Equals(id, trimmed, StringComparison.Ordinal)
+                        || string.Equals(id, resolved, StringComparison.Ordinal))
+                    .ToList();
+                if (toUnsubscribe.Count == 0)
+                {
+                    toUnsubscribe.Add(resolved);
+                }
+            }
+        }
+
+        foreach (string trackSid in toUnsubscribe)
+        {
+            _ = await _transport.SetVideoTrackSubscribedAsync(trackSid, false, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        string? nextFocus = null;
+        bool changed = false;
+        lock (_stateSync)
+        {
+            foreach (string trackSid in toUnsubscribe)
+            {
+                changed |= _subscribedStreamIds.Remove(trackSid);
+            }
+
+            if (_subscribedStreamIds.Count == 0)
+            {
+                nextFocus = null;
+            }
+            else if (_watchedStreamId is null || !_subscribedStreamIds.Exists(id => string.Equals(id, _watchedStreamId, StringComparison.Ordinal)))
+            {
+                nextFocus = _subscribedStreamIds[0];
+            }
+            else
+            {
+                nextFocus = _watchedStreamId;
+            }
+        }
+
+        WatchedStreamId = nextFocus;
+        if (changed)
+        {
+            OnPropertyChanged(nameof(SubscribedStreamIds));
+        }
+
+        RefreshLiveTracksSnapshot();
+    }
+
+    /// <summary>Switches the focused primary stream among currently subscribed streams.</summary>
+    public void FocusWatchedStream(string streamOrTrackId)
+    {
+        if (string.IsNullOrWhiteSpace(streamOrTrackId))
+        {
+            return;
+        }
+
+        string resolved = ResolveTrackSidForStreamKey(streamOrTrackId.Trim());
+        lock (_stateSync)
+        {
+            if (!_subscribedStreamIds.Exists(id => string.Equals(id, resolved, StringComparison.Ordinal)))
+            {
+                return;
+            }
+        }
+
+        WatchedStreamId = resolved;
+    }
+
+    /// <summary>
+    /// Sets independent playback volume for a screen_share_audio / WHIP audio track in <c>[0.0, 1.0]</c>
+    /// without modifying voice channel mute/deafen or participant mic volume.
+    /// </summary>
+    public async Task<int> SetStreamAudioVolumeAsync(
+        string? trackSid,
+        float volume,
+        CancellationToken cancellationToken = default)
+    {
+        float clamped = LiveStageConstants.ClampScreenAudioVolume(volume);
+        string? normalized = string.IsNullOrWhiteSpace(trackSid) ? null : trackSid.Trim();
+        int status = await _transport.SetScreenAudioVolumeAsync(normalized, clamped, cancellationToken)
+            .ConfigureAwait(false);
+        if (status == MumboVoiceNative.StatusOk)
+        {
+            lock (_stateSync)
+            {
+                if (normalized is not null)
+                {
+                    _streamAudioOverrides[normalized] = clamped;
+                }
+            }
+
+            OnPropertyChanged(nameof(StreamAudioOverrides));
+            RefreshLiveTracksSnapshot();
+        }
+
+        return status;
+    }
+
+    /// <summary>
+    /// Creates an ephemeral WHIP ingress endpoint for the currently joined channel.
+    /// Fails closed on E2EE channels and never persists, logs, or toasts <c>stream_key</c> or <c>whip_url</c>.
+    /// </summary>
+    public async Task<EphemeralWhipSession?> CreateWhipIngressAsync(
+        string? title = null,
+        string preset = LiveStageConstants.PresetBypass,
+        string? password = null,
+        CancellationToken cancellationToken = default)
+    {
+        MumboApiClient client = RequireClient();
+        Channel? channel = ActiveChannel;
+        string? joinToken = GetActiveJoinToken();
+        if (VoiceState != VoiceConnectionState.Connected || channel is null || string.IsNullOrEmpty(joinToken))
+        {
+            const string msg = "Join a voice channel before creating a WHIP stream.";
+            WhipError = msg;
+            PushToast("WHIP unavailable", msg, ToastSeverity.Warning);
+            return null;
+        }
+
+        ChannelLiveResponse? liveCfg = GetLiveConfigForChannel(channel.Id);
+        if (channel.E2eeEnabled || (liveCfg is not null && liveCfg.E2eeEnabled))
+        {
+            const string msg = "WHIP ingest is unavailable in end-to-end encrypted channels. Use Quick Share instead.";
+            WhipError = msg;
+            PushToast("Disabled in E2EE channel", msg, ToastSeverity.Warning);
+            return null;
+        }
+
+        string normalizedPreset = string.IsNullOrWhiteSpace(preset)
+            ? LiveStageConstants.PresetBypass
+            : preset.Trim();
+        if (!LiveStageConstants.IsValidWhipPreset(normalizedPreset))
+        {
+            const string msg = "Invalid live preset. Choose bypass, 720p30, or 1080p60.";
+            WhipError = msg;
+            PushToast("Invalid preset", msg, ToastSeverity.Error);
+            return null;
+        }
+
+        string? normalizedTitle = string.IsNullOrWhiteSpace(title) ? null : title.Trim();
+        if (!LiveStageConstants.IsValidWhipTitle(normalizedTitle))
+        {
+            string msg = $"Stream title must be {LiveStageConstants.MaxWhipTitleRunes} characters or fewer.";
+            WhipError = msg;
+            PushToast("Invalid title", msg, ToastSeverity.Error);
+            return null;
+        }
+
+        string? memoryPassword = string.IsNullOrEmpty(password) ? null : password;
+        IsWhipBusy = true;
+        WhipError = null;
+        WipeEphemeralWhipSession();
+        try
+        {
+            CreateWhipIngressResponse response = await client.CreateWhipIngressAsync(
+                channel.Id,
+                joinToken,
+                new CreateWhipIngressRequest(
+                    Title: normalizedTitle,
+                    Preset: normalizedPreset,
+                    Password: memoryPassword),
+                cancellationToken).ConfigureAwait(false);
+
+            // Abort storing the secret if user disconnected or switched rooms while in flight.
+            if (IsDisposed()
+                || VoiceState != VoiceConnectionState.Connected
+                || !string.Equals(ActiveChannelId, channel.Id, StringComparison.Ordinal))
+            {
+                try
+                {
+                    _ = await client.DeleteWhipIngressAsync(
+                        channel.Id, joinToken, response.IngressId, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort cleanup of orphaned ingress.
+                }
+
+                return null;
+            }
+
+            var session = new EphemeralWhipSession(response);
+            lock (_stateSync)
+            {
+                _ephemeralWhipSession?.Wipe();
+                _ephemeralWhipSession = session;
+            }
+
+            OnPropertyChanged(nameof(EphemeralWhipSession));
+            PushToast("WHIP endpoint ready", "One-time stream key generated. Copy it before closing the dialog.", ToastSeverity.Success);
+            return session;
+        }
+        catch (MumboApiException ex)
+        {
+            string friendly = MapLiveApiError(ex);
+            WhipError = friendly;
+            PushToast("WHIP creation failed", friendly, ToastSeverity.Error);
+            return null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            string safe = ChannelSwitchStatus.SanitizeError(ex.Message);
+            WhipError = safe;
+            PushToast("WHIP creation failed", safe, ToastSeverity.Error);
+            return null;
+        }
+        finally
+        {
+            IsWhipBusy = false;
+        }
+    }
+
+    /// <summary>Deletes the active WHIP ingress endpoint (if any) and unconditionally wipes the in-memory secret.</summary>
+    public async Task StopWhipIngressAsync(CancellationToken cancellationToken = default)
+    {
+        EphemeralWhipSession? session;
+        lock (_stateSync)
+        {
+            session = _ephemeralWhipSession;
+        }
+
+        string? ingressId = session?.IngressId;
+        string? channelId = session?.ChannelId;
+        string? joinToken = GetActiveJoinToken();
+        MumboApiClient? client = _apiClient;
+
+        IsWhipBusy = true;
+        try
+        {
+            if (client is not null
+                && !string.IsNullOrEmpty(joinToken)
+                && !string.IsNullOrEmpty(ingressId)
+                && !string.IsNullOrEmpty(channelId))
+            {
+                _ = await client.DeleteWhipIngressAsync(channelId, joinToken, ingressId, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            WhipError = null;
+            PushToast("WHIP stream stopped", "Ingress endpoint deleted and stream key cleared from memory.", ToastSeverity.Info);
+        }
+        catch (MumboApiException ex)
+        {
+            string friendly = MapLiveApiError(ex);
+            WhipError = friendly;
+            PushToast("Stop WHIP failed", friendly, ToastSeverity.Error);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            string safe = ChannelSwitchStatus.SanitizeError(ex.Message);
+            WhipError = safe;
+            PushToast("Stop WHIP failed", safe, ToastSeverity.Error);
+        }
+        finally
+        {
+            WipeEphemeralWhipSession();
+            IsWhipBusy = false;
+        }
+    }
+
+    /// <summary>Stops any active WHIP ingress endpoint, wipes its secret, and creates a fresh endpoint.</summary>
+    public async Task<EphemeralWhipSession?> ResetWhipIngressAsync(
+        string? title = null,
+        string preset = LiveStageConstants.PresetBypass,
+        string? password = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (EphemeralWhipSession is not null)
+        {
+            await StopWhipIngressAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            WipeEphemeralWhipSession();
+        }
+
+        return await CreateWhipIngressAsync(title, preset, password, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Closes the Go Live dialog and immediately zeroizes any held WHIP secret.</summary>
+    public void CloseGoLiveDialog()
+    {
+        IsGoLiveDialogOpen = false;
+        WipeEphemeralWhipSession();
+        WhipError = null;
+    }
+
+    /// <summary>Cryptographically zeroizes and releases the in-memory WHIP session immediately.</summary>
+    public void WipeEphemeralWhipSession()
+    {
+        EphemeralWhipSession? existing;
+        lock (_stateSync)
+        {
+            existing = _ephemeralWhipSession;
+            _ephemeralWhipSession = null;
+        }
+
+        if (existing is not null)
+        {
+            existing.Wipe();
+            OnPropertyChanged(nameof(EphemeralWhipSession));
+        }
+    }
+
+    /// <summary>Maps control-plane live/WHIP error codes to concise user-facing messages.</summary>
+    public static string MapLiveApiError(MumboApiException ex)
+    {
+        ArgumentNullException.ThrowIfNull(ex);
+        return ex.ErrorCode switch
+        {
+            "e2ee_ingress_forbidden" => "WHIP ingest is disabled in end-to-end encrypted channels. Use Quick Share instead.",
+            "live_stream_limit_reached" => "This channel has reached its maximum number of concurrent live streams.",
+            "screen_share_forbidden" => "You do not have permission to broadcast in this channel.",
+            "channel_password_required" => "This channel requires a password to start a WHIP stream.",
+            "invalid_channel_password" => "The channel password you entered is incorrect.",
+            "ingress_unavailable" => "WHIP live streaming is currently unavailable on this server.",
+            "ingress_error" => "The streaming ingress service encountered an error. Please try again.",
+            "invalid_live_preset" => "Invalid stream preset. Select bypass, 720p30, or 1080p60.",
+            "ingress_not_found" => "This WHIP stream endpoint no longer exists.",
+            "invalid_request" => "The stream request was invalid. Check title length and preset.",
+            "unauthorized" => "Your channel session expired. Rejoin the channel and try again.",
+            "forbidden" => "You do not have permission to perform this live stream action.",
+            _ => ChannelSwitchStatus.SanitizeError(ex.Message),
+        };
+    }
+
+    private static string DescribeNativeStageError(int statusCode) => statusCode switch
+    {
+        MumboVoiceNative.ErrLimit => "Maximum of 2 concurrent live streams reached.",
+        MumboVoiceNative.ErrInvalidArg => "Screen sharing is not permitted or the preset is invalid.",
+        MumboVoiceNative.ErrJson => "Invalid screen share configuration payload.",
+        MumboVoiceNative.ErrTransport => "Screen share capture is unavailable or voice transport is disconnected.",
+        MumboVoiceNative.ErrNull => "Voice transport handle is not initialized.",
+        _ => $"Live stage operation failed (code {statusCode}).",
+    };
+
+    private int GetEffectiveMaxConcurrentStreams()
+    {
+        string? channelId = ActiveChannelId;
+        ChannelLiveResponse? cfg = GetLiveConfigForChannel(channelId);
+        int serverMax = cfg is { MaxConcurrentStreams: > 0 }
+            ? cfg.MaxConcurrentStreams
+            : LiveStageConstants.MaxConcurrentStreams;
+        return Math.Max(1, Math.Min(serverMax, LiveStageConstants.MaxConcurrentStreams));
+    }
+
+    private string ResolveTrackSidForStreamKey(string key)
+    {
+        lock (_stateSync)
+        {
+            foreach (IReadOnlyList<LiveStream> list in _liveStreamsByChannel.Values)
+            {
+                LiveStream? match = list.FirstOrDefault(s =>
+                    string.Equals(s.StreamId, key, StringComparison.Ordinal)
+                    || string.Equals(s.TrackSid, key, StringComparison.Ordinal));
+                if (match is not null && !string.IsNullOrWhiteSpace(match.TrackSid))
+                {
+                    return match.TrackSid;
+                }
+            }
+        }
+
+        return key;
+    }
+
+    private void ApplyChannelLiveResponse(ChannelLiveResponse response)
+    {
+        List<LiveStream> active = (response.Streams ?? [])
+            .Where(s => s.IsActive)
+            .ToList();
+        lock (_stateSync)
+        {
+            _liveConfigByChannel[response.ChannelId] = response;
+            _liveStreamsByChannel[response.ChannelId] = active;
+        }
+
+        OnPropertyChanged(nameof(LiveConfigByChannel));
+        OnPropertyChanged(nameof(LiveStreamsByChannel));
+    }
+
+    private void UpsertLiveStream(LiveStream stream)
+    {
+        if (string.IsNullOrWhiteSpace(stream.ChannelId) || string.IsNullOrWhiteSpace(stream.StreamId))
+        {
+            return;
+        }
+
+        lock (_stateSync)
+        {
+            var next = _liveStreamsByChannel.TryGetValue(stream.ChannelId, out IReadOnlyList<LiveStream>? existing)
+                ? existing.ToList()
+                : [];
+            int index = next.FindIndex(s => string.Equals(s.StreamId, stream.StreamId, StringComparison.Ordinal));
+            if (index >= 0)
+            {
+                next[index] = stream;
+            }
+            else
+            {
+                next.Add(stream);
+            }
+
+            _liveStreamsByChannel[stream.ChannelId] = next;
+        }
+
+        OnPropertyChanged(nameof(LiveStreamsByChannel));
+    }
+
+    private string? RemoveLiveStream(LiveStream stream, out bool listChanged)
+    {
+        listChanged = false;
+        if (string.IsNullOrWhiteSpace(stream.ChannelId) || string.IsNullOrWhiteSpace(stream.StreamId))
+        {
+            return null;
+        }
+
+        string? removedTrackKey = null;
+        lock (_stateSync)
+        {
+            if (_liveStreamsByChannel.TryGetValue(stream.ChannelId, out IReadOnlyList<LiveStream>? existing))
+            {
+                LiveStream? match = existing.FirstOrDefault(s =>
+                    string.Equals(s.StreamId, stream.StreamId, StringComparison.Ordinal));
+                if (match is not null)
+                {
+                    removedTrackKey = !string.IsNullOrWhiteSpace(match.TrackSid)
+                        ? match.TrackSid
+                        : (!string.IsNullOrWhiteSpace(stream.TrackSid) ? stream.TrackSid : stream.StreamId);
+                    var next = existing.Where(s =>
+                        !string.Equals(s.StreamId, stream.StreamId, StringComparison.Ordinal)).ToList();
+                    if (next.Count == 0)
+                    {
+                        _liveStreamsByChannel.Remove(stream.ChannelId);
+                    }
+                    else
+                    {
+                        _liveStreamsByChannel[stream.ChannelId] = next;
+                    }
+
+                    listChanged = true;
+                }
+            }
+        }
+
+        return removedTrackKey ?? (!string.IsNullOrWhiteSpace(stream.TrackSid) ? stream.TrackSid : stream.StreamId);
+    }
+
+    private void ResetLiveStageLocalState(bool clearChannelStreams)
+    {
+        List<string> toUnsubscribe;
+        bool hadSubs;
+        bool hadOverrides;
+        bool hadStreams = false;
+        lock (_stateSync)
+        {
+            toUnsubscribe = [.. _subscribedStreamIds];
+            hadSubs = _subscribedStreamIds.Count > 0;
+            _subscribedStreamIds.Clear();
+            hadOverrides = _streamAudioOverrides.Count > 0;
+            _streamAudioOverrides.Clear();
+            _liveTracksSnapshot = LiveTracksSnapshot.Empty;
+            if (clearChannelStreams)
+            {
+                hadStreams = _liveStreamsByChannel.Count > 0 || _liveConfigByChannel.Count > 0;
+                _liveStreamsByChannel.Clear();
+                _liveConfigByChannel.Clear();
+            }
+        }
+
+        foreach (string trackSid in toUnsubscribe)
+        {
+            try
+            {
+                _ = _transport.SetVideoTrackSubscribedAsync(trackSid, false, CancellationToken.None);
+            }
+            catch
+            {
+                // Best-effort unsubscribe during cleanup.
+            }
+        }
+
+        if (_isScreenShareEnabled)
+        {
+            try
+            {
+                _ = _transport.SetScreenShareEnabledAsync(false, null, CancellationToken.None);
+            }
+            catch
+            {
+                // Best-effort stop during cleanup.
+            }
+
+            IsScreenShareEnabled = false;
+        }
+
+        LocalScreenShareError = null;
+        WatchedStreamId = null;
+        if (hadSubs)
+        {
+            OnPropertyChanged(nameof(SubscribedStreamIds));
+        }
+
+        if (hadOverrides)
+        {
+            OnPropertyChanged(nameof(StreamAudioOverrides));
+        }
+
+        if (hadStreams)
+        {
+            OnPropertyChanged(nameof(LiveStreamsByChannel));
+            OnPropertyChanged(nameof(LiveConfigByChannel));
+        }
+
+        OnPropertyChanged(nameof(LiveTracksSnapshot));
+    }
+
+    private async Task RefreshChannelLiveStreamsSilentAsync(string channelId, ulong generation)
+    {
+        try
+        {
+            if (IsDisposed() || !IsCurrentSwitchGeneration(generation, CancellationToken.None))
+            {
+                return;
+            }
+
+            await RefreshChannelLiveStreamsAsync(channelId, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Keep existing live stream state if server does not support /live or returns transient error.
+        }
     }
 
     public bool ToggleCamera()
@@ -1781,6 +2830,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     {
         ArgumentNullException.ThrowIfNull(bookmark);
         CancelActiveSwitch();
+        WipeEphemeralWhipSession();
+        ResetLiveStageLocalState(clearChannelStreams: true);
         ClearJoinTokenAndAttachmentState();
         _activeVoiceServerUrl = null;
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
@@ -1833,6 +2884,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
         CancelActiveSwitch();
+        WipeEphemeralWhipSession();
+        ResetLiveStageLocalState(clearChannelStreams: true);
         ClearJoinTokenAndAttachmentState();
         _activeVoiceServerUrl = null;
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
@@ -1918,6 +2971,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             if (ActiveChannelId == channelId || SwitchingChannelId == channelId)
             {
                 CancelActiveSwitch();
+                WipeEphemeralWhipSession();
+                ResetLiveStageLocalState(clearChannelStreams: false);
                 ClearJoinTokenAndAttachmentState();
                 _activeVoiceServerUrl = null;
                 await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
@@ -2118,6 +3173,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             {
                 if (_transport.ConnectionState != VoiceConnectionState.Disconnected)
                 {
+                    WipeEphemeralWhipSession();
+                    ResetLiveStageLocalState(clearChannelStreams: false);
                     ClearJoinTokenAndAttachmentState();
                     await _transport.DisconnectAsync(switchToken).ConfigureAwait(false);
                     if (!IsCurrentSwitchGeneration(generation, switchToken))
@@ -2153,6 +3210,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 warmAudioRetained: warmSwitchAllowed);
 
             // Atomically swap join token and clear prior room's attachment cache to prevent cross-room leakage.
+            WipeEphemeralWhipSession();
+            ResetLiveStageLocalState(clearChannelStreams: false);
             ClearJoinTokenAndAttachmentState();
             SetActiveJoinToken(token.Token, channelId);
             _activeVoiceServerUrl = token.Url;
@@ -2192,6 +3251,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             CompleteChannelSwitch(generation);
             _ = RefreshChannelsSilentAsync(client, generation);
+            _ = RefreshChannelLiveStreamsSilentAsync(channelId, generation);
         }
         catch (OperationCanceledException)
         {
@@ -2243,6 +3303,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public async Task LeaveChannelAsync(CancellationToken cancellationToken = default)
     {
         CancelActiveSwitch();
+        WipeEphemeralWhipSession();
+        ResetLiveStageLocalState(clearChannelStreams: false);
         ClearJoinTokenAndAttachmentState();
         _activeVoiceServerUrl = null;
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
@@ -2639,6 +3701,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _activeJoinToken = null;
             _activeJoinTokenChannelId = null;
             _participantAudioPreferences.Clear();
+            _ephemeralWhipSession?.Wipe();
+            _ephemeralWhipSession = null;
+            _liveStreamsByChannel.Clear();
+            _liveConfigByChannel.Clear();
+            _subscribedStreamIds.Clear();
+            _streamAudioOverrides.Clear();
+            _liveTracksSnapshot = LiveTracksSnapshot.Empty;
         }
         Interlocked.Increment(ref _attachmentSessionEpoch);
         _attachmentCache.Clear();
@@ -2815,7 +3884,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private async Task HandleServerEventAsync(
+    internal async Task HandleServerEventAsync(
         ServerEvent ev,
         SynchronizationContext? uiContext,
         CancellationToken cancellationToken)
@@ -2839,6 +3908,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     if (ActiveChannelId == deletedId || SwitchingChannelId == deletedId)
                     {
                         CancelActiveSwitch();
+                        WipeEphemeralWhipSession();
+                        ResetLiveStageLocalState(clearChannelStreams: false);
                         ClearJoinTokenAndAttachmentState();
                         _activeVoiceServerUrl = null;
                         await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
@@ -2851,6 +3922,53 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 if (ev.Participants is { } participants)
                 {
                     DispatchStateUpdate(uiContext, () => ApplyServerParticipants(participants));
+                }
+
+                break;
+
+            case "live_stream_started":
+            case "live_stream_updated":
+                if (ev.LiveStream is { } updatedStream)
+                {
+                    DispatchStateUpdate(uiContext, () => UpsertLiveStream(updatedStream));
+                    if (ev.Type == "live_stream_started"
+                        && _autoWatchLive
+                        && updatedStream.HasVideo
+                        && updatedStream.IsActive
+                        && string.Equals(ActiveChannelId, updatedStream.ChannelId, StringComparison.Ordinal)
+                        && SubscribedStreamIds.Count < GetEffectiveMaxConcurrentStreams())
+                    {
+                        await WatchStreamAsync(updatedStream.EffectiveKey, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                break;
+
+            case "live_stream_ended":
+                if (ev.LiveStream is { } endedStream)
+                {
+                    // Remove synchronously under _stateSync so removedKey is always resolved even
+                    // when uiContext.Post executes asynchronously on the WinUI DispatcherQueue.
+                    string? removedKey = RemoveLiveStream(endedStream, out bool listChanged);
+                    if (listChanged)
+                    {
+                        DispatchStateUpdate(uiContext, () => OnPropertyChanged(nameof(LiveStreamsByChannel)));
+                    }
+
+                    if (!string.IsNullOrEmpty(removedKey))
+                    {
+                        bool wasWatched;
+                        lock (_stateSync)
+                        {
+                            wasWatched = _subscribedStreamIds.Exists(id => string.Equals(id, removedKey, StringComparison.Ordinal))
+                                || _subscribedStreamIds.Exists(id => string.Equals(id, endedStream.StreamId, StringComparison.Ordinal));
+                        }
+
+                        if (wasWatched)
+                        {
+                            await StopWatchingStreamAsync(removedKey, cancellationToken).ConfigureAwait(false);
+                        }
+                    }
                 }
 
                 break;
@@ -3633,6 +4751,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             if (!preserveDuringWarmSwitch)
             {
+                WipeEphemeralWhipSession();
+                ResetLiveStageLocalState(clearChannelStreams: false);
                 ClearJoinTokenAndAttachmentState();
                 _activeVoiceServerUrl = null;
                 IsScreenShareEnabled = false;
@@ -3640,6 +4760,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 ResetLocalCaptureVad(rebuild: false);
                 SetLocalAudioLevel(0f);
             }
+        }
+        else if (voiceState == VoiceConnectionState.Reconnecting)
+        {
+            // Wipe one-time WHIP stream keys on same-server reconnect as well.
+            WipeEphemeralWhipSession();
+            ResetLocalCaptureVad(rebuild: false);
         }
         else if (voiceState != VoiceConnectionState.Connected
             || _transport.IsMuted

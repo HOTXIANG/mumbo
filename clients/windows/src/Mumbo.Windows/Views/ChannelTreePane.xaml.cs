@@ -31,6 +31,7 @@ public sealed partial class ChannelTreePane : UserControl
     private static readonly SolidColorBrush BrushYellow = BrushFromArgb(0xFF, 0xFF, 0xD6, 0x0A);
     private static readonly SolidColorBrush BrushOrange = BrushFromArgb(0xFF, 0xFF, 0x9F, 0x0A);
     private static readonly SolidColorBrush BrushRed = BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A);
+    private static readonly SolidColorBrush BrushLiveRed = BrushFromArgb(0xFF, 0xEB, 0x38, 0x45);
     private static readonly SolidColorBrush BrushBlue = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushIndigo = BrushFromArgb(0xFF, 0x5E, 0x5C, 0xE6);
     private static readonly SolidColorBrush BrushCyan = BrushFromArgb(0xFF, 0x64, 0xD2, 0xFF);
@@ -66,6 +67,8 @@ public sealed partial class ChannelTreePane : UserControl
     private IReadOnlyList<ChannelNode> _channelTree = [];
     private IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>> _participantsByChannel =
         new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
+    private IReadOnlyDictionary<string, int> _liveStreamCountsByChannel =
+        new Dictionary<string, int>(StringComparer.Ordinal);
     private string _searchQuery = string.Empty;
     private string _lastStructuralSignature = string.Empty;
     private bool _isUpdatingSearchBox;
@@ -96,6 +99,12 @@ public sealed partial class ChannelTreePane : UserControl
 
     /// <summary>Raised when the user picks Local Mute / Local Unmute from a participant's context menu.</summary>
     public event EventHandler<ParticipantState>? ParticipantMuteToggleRequested;
+
+    /// <summary>Raised when the user picks Go Live… from the active channel's context menu.</summary>
+    public event EventHandler<Channel>? GoLiveRequested;
+
+    /// <summary>Raised when the user picks Watch Live from a channel's context menu.</summary>
+    public event EventHandler<Channel>? WatchLiveRequested;
 
     /// <summary>Currently active voice channel ID highlighted in semantic green.</summary>
     public string? ActiveChannelId { get; private set; }
@@ -151,13 +160,16 @@ public sealed partial class ChannelTreePane : UserControl
         string? selectedChannelId = null,
         string? switchingChannelId = null,
         ChannelSwitchPhase? switchPhase = null,
-        bool animationsEnabled = true)
+        bool animationsEnabled = true,
+        IReadOnlyDictionary<string, int>? liveStreamCounts = null)
     {
         ArgumentNullException.ThrowIfNull(channelTree);
 
         _channelTree = channelTree;
         _participantsByChannel = participantsByChannel
             ?? new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
+        _liveStreamCountsByChannel = liveStreamCounts
+            ?? new Dictionary<string, int>(StringComparer.Ordinal);
         ActiveChannelId = activeChannelId;
         SelectedChannelId = selectedChannelId;
         SwitchingChannelId = switchingChannelId;
@@ -262,9 +274,11 @@ public sealed partial class ChannelTreePane : UserControl
     {
         Channel ch = node.Channel;
         bool collapsed = _collapsedChannelIds.Contains(ch.Id);
+        int liveCount = GetLiveStreamCount(ch.Id);
         sb.Append("C:").Append(depth).Append(':').Append(ch.Id).Append(':')
             .Append(ch.Name).Append(':').Append(ch.Description).Append(':')
             .Append(ch.MaxUsers).Append(':')
+            .Append(liveCount).Append(':')
             .Append(ch.E2eeEnabled ? '1' : '0')
             .Append(ch.AllowScreenShare ? '1' : '0')
             .Append(ch.AllowVideo ? '1' : '0')
@@ -582,6 +596,47 @@ public sealed partial class ChannelTreePane : UserControl
             }
         }
 
+        int liveCount = GetLiveStreamCount(channel.Id);
+        if (liveCount > 0)
+        {
+            var liveDot = new Ellipse
+            {
+                Width = 5,
+                Height = 5,
+                Fill = new SolidColorBrush(Colors.White),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var liveText = new TextBlock
+            {
+                Text = LiveStageConstants.FormatLiveBadgeText(liveCount),
+                FontSize = 9,
+                FontWeight = FontWeights.Bold,
+                CharacterSpacing = 30,
+                Foreground = new SolidColorBrush(Colors.White),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var liveContent = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            liveContent.Children.Add(liveDot);
+            liveContent.Children.Add(liveText);
+            var liveBadge = new Border
+            {
+                Padding = new Thickness(6, 1, 6, 1),
+                CornerRadius = new CornerRadius(999),
+                Background = BrushLiveRed,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = liveContent,
+            };
+            string a11yLive = LiveStageConstants.FormatLiveAccessibilityLabel(liveCount);
+            AutomationProperties.SetName(liveBadge, a11yLive);
+            ToolTipService.SetToolTip(liveBadge, a11yLive);
+            badges.Children.Add(liveBadge);
+        }
+
         if (channel.E2eeEnabled)
         {
             var lockIcon = new FontIcon
@@ -647,7 +702,7 @@ public sealed partial class ChannelTreePane : UserControl
         grid.Children.Add(badges);
 
         card.Child = grid;
-        card.ContextFlyout = BuildChannelContextFlyout(channel, isActive);
+        card.ContextFlyout = BuildChannelContextFlyout(channel, isActive, liveCount);
         card.Tapped += (_, _) =>
         {
             if (!string.Equals(SelectedChannelId, channel.Id, StringComparison.Ordinal))
@@ -669,7 +724,10 @@ public sealed partial class ChannelTreePane : UserControl
         return card;
     }
 
-    private MenuFlyout BuildChannelContextFlyout(Channel channel, bool isActive)
+    private int GetLiveStreamCount(string channelId) =>
+        _liveStreamCountsByChannel.TryGetValue(channelId, out int count) && count > 0 ? count : 0;
+
+    private MenuFlyout BuildChannelContextFlyout(Channel channel, bool isActive, int liveCount)
     {
         var flyout = new MenuFlyout();
         AttachFlyoutLifecycle(flyout);
@@ -681,6 +739,28 @@ public sealed partial class ChannelTreePane : UserControl
         };
         joinItem.Click += (_, _) => ChannelJoinRequested?.Invoke(this, channel);
         flyout.Items.Add(joinItem);
+
+        if (isActive)
+        {
+            var goLiveItem = new MenuFlyoutItem
+            {
+                Text = "Go Live…",
+                Icon = new FontIcon { Glyph = "\uE93E", Foreground = BrushLiveRed },
+            };
+            goLiveItem.Click += (_, _) => GoLiveRequested?.Invoke(this, channel);
+            flyout.Items.Add(goLiveItem);
+        }
+
+        if (liveCount > 0)
+        {
+            var watchLiveItem = new MenuFlyoutItem
+            {
+                Text = "Watch Live",
+                Icon = new FontIcon { Glyph = "\uE7F4", Foreground = BrushLiveRed },
+            };
+            watchLiveItem.Click += (_, _) => WatchLiveRequested?.Invoke(this, channel);
+            flyout.Items.Add(watchLiveItem);
+        }
 
         var editItem = new MenuFlyoutItem
         {

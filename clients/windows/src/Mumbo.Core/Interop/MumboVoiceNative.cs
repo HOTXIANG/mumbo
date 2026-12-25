@@ -11,7 +11,7 @@ namespace Mumbo.Core.Interop;
 /// <list type="bullet">
 ///   <item><see cref="mumbo_voice_version"/> returns a static UTF-8 pointer and must never be freed.</item>
 ///   <item>Opaque handles returned by <see cref="mumbo_voice_create"/> must be released with <see cref="mumbo_voice_destroy"/>.</item>
-///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/>, <see cref="mumbo_voice_qos_json"/>, <see cref="mumbo_voice_list_audio_devices_json"/>, <see cref="mumbo_voice_poll_channel_switch_json"/>, <see cref="mumbo_voice_switch_status_json"/>, and <see cref="mumbo_voice_handle_channel_switch_rpc"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
+///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/>, <see cref="mumbo_voice_qos_json"/>, <see cref="mumbo_voice_list_audio_devices_json"/>, <see cref="mumbo_voice_poll_channel_switch_json"/>, <see cref="mumbo_voice_switch_status_json"/>, <see cref="mumbo_voice_handle_channel_switch_rpc"/>, and <see cref="mumbo_voice_live_tracks_json"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
 /// </list>
 /// </remarks>
 public static partial class MumboVoiceNative
@@ -23,6 +23,39 @@ public static partial class MumboVoiceNative
 
     /// <summary>SFrame E2EE input mode for raw binary key bytes (HKDF).</summary>
     public const int E2eeInputRawBytes = 1;
+
+    /// <summary>Operation succeeded (<c>MUMBO_VOICE_OK</c>).</summary>
+    public const int StatusOk = 0;
+
+    /// <summary>No unread video frame is currently available (<c>MUMBO_VOICE_NO_FRAME</c>).</summary>
+    public const int StatusNoFrame = 1;
+
+    /// <summary>Null handle or pointer argument (<c>MUMBO_VOICE_ERR_NULL</c>).</summary>
+    public const int ErrNull = -1;
+
+    /// <summary>Invalid UTF-8 input (<c>MUMBO_VOICE_ERR_UTF8</c>).</summary>
+    public const int ErrUtf8 = -2;
+
+    /// <summary>JSON parse or serialization error (<c>MUMBO_VOICE_ERR_JSON</c>).</summary>
+    public const int ErrJson = -3;
+
+    /// <summary>Transport, disconnect, or capture backend error (<c>MUMBO_VOICE_ERR_TRANSPORT</c>).</summary>
+    public const int ErrTransport = -4;
+
+    /// <summary>Internal native error (<c>MUMBO_VOICE_ERR_INTERNAL</c>).</summary>
+    public const int ErrInternal = -5;
+
+    /// <summary>Invalid argument or policy refusal (<c>MUMBO_VOICE_ERR_INVALID_ARG</c>).</summary>
+    public const int ErrInvalidArg = -6;
+
+    /// <summary>Channel switch RPC rejected (<c>MUMBO_VOICE_ERR_RPC_REJECTED</c>).</summary>
+    public const int ErrRpcRejected = -7;
+
+    /// <summary>Concurrent subscribed video track limit exceeded (<c>MUMBO_VOICE_ERR_LIMIT</c>).</summary>
+    public const int ErrLimit = -8;
+
+    /// <summary>Destination buffer is smaller than <c>height * stride</c> (<c>MUMBO_VOICE_ERR_BUFFER_TOO_SMALL</c>).</summary>
+    public const int ErrBufferTooSmall = -9;
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_version")]
     private static partial nint mumbo_voice_version();
@@ -154,6 +187,38 @@ public static partial class MumboVoiceNative
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_local_mic_preview_level")]
     private static partial float mumbo_voice_local_mic_preview_level(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_live_tracks_json")]
+    private static partial nint mumbo_voice_live_tracks_json(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_video_track_subscribed")]
+    private static partial int mumbo_voice_set_video_track_subscribed(
+        nint handle,
+        nint trackSidUtf8,
+        [MarshalAs(UnmanagedType.I1)] bool subscribed);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_poll_video_frame_rgba")]
+    private static partial int mumbo_voice_poll_video_frame_rgba(
+        nint handle,
+        nint trackSidUtf8,
+        nint dstPtr,
+        nuint dstLen,
+        out uint outWidth,
+        out uint outHeight,
+        out uint outStride,
+        out long outTimestampUs);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_screen_audio_volume")]
+    private static partial int mumbo_voice_set_screen_audio_volume(
+        nint handle,
+        nint trackSidUtf8,
+        float volume);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_screen_share_enabled")]
+    private static partial int mumbo_voice_set_screen_share_enabled(
+        nint handle,
+        [MarshalAs(UnmanagedType.I1)] bool enabled,
+        nint presetJsonUtf8);
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_free_string")]
     private static partial void mumbo_voice_free_string(nint ptr);
@@ -625,6 +690,143 @@ public static partial class MumboVoiceNative
 
         float level = mumbo_voice_local_mic_preview_level(handle);
         return float.IsFinite(level) ? Math.Clamp(level, 0f, 1f) : 0f;
+    }
+
+    /// <summary>
+    /// Queries the strictly redacted <c>LiveTracksSnapshot</c> JSON from <paramref name="handle"/>.
+    /// Native strings are freed via <c>mumbo_voice_free_string</c>.
+    /// </summary>
+    public static string? GetLiveTracksJson(nint handle) =>
+        ReadAndFreeNativeString(handle == nint.Zero ? nint.Zero : mumbo_voice_live_tracks_json(handle));
+
+    /// <summary>
+    /// Explicitly subscribes or unsubscribes a remote video track by <c>track_sid</c>.
+    /// Returns <see cref="StatusOk"/> (0) on success, <see cref="ErrLimit"/> (-8) when more than 2 tracks are requested,
+    /// or another negative error code on failure.
+    /// </summary>
+    public static int SetVideoTrackSubscribed(nint handle, string trackSid, bool subscribed)
+    {
+        if (handle == nint.Zero || string.IsNullOrWhiteSpace(trackSid))
+        {
+            return handle == nint.Zero ? ErrNull : ErrInvalidArg;
+        }
+
+        nint sidPtr = AllocUtf8OrZero(trackSid);
+        try
+        {
+            return mumbo_voice_set_video_track_subscribed(handle, sidPtr, subscribed);
+        }
+        finally
+        {
+            if (sidPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(sidPtr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Polls the latest decoded frame for a subscribed remote video track into a caller-owned
+    /// tightly packed RGBA8888 (<c>[R, G, B, A]</c>) buffer.
+    /// </summary>
+    public static unsafe int PollVideoFrameRgba(
+        nint handle,
+        string trackSid,
+        Span<byte> destination,
+        out uint width,
+        out uint height,
+        out uint stride,
+        out long timestampUs)
+    {
+        width = 0;
+        height = 0;
+        stride = 0;
+        timestampUs = 0;
+        if (handle == nint.Zero)
+        {
+            return ErrNull;
+        }
+
+        if (string.IsNullOrWhiteSpace(trackSid))
+        {
+            return ErrInvalidArg;
+        }
+
+        nint sidPtr = AllocUtf8OrZero(trackSid);
+        try
+        {
+            fixed (byte* dstPtr = destination)
+            {
+                return mumbo_voice_poll_video_frame_rgba(
+                    handle,
+                    sidPtr,
+                    destination.IsEmpty ? nint.Zero : (nint)dstPtr,
+                    (nuint)destination.Length,
+                    out width,
+                    out height,
+                    out stride,
+                    out timestampUs);
+            }
+        }
+        finally
+        {
+            if (sidPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(sidPtr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Sets independent playback volume for a screen_share_audio / WHIP audio track in <c>[0.0, 1.0]</c>.
+    /// Passing <see langword="null"/> or empty <paramref name="trackSid"/> updates the default volume.
+    /// Non-finite values fall back to <c>1.0</c>.
+    /// </summary>
+    public static int SetScreenAudioVolume(nint handle, string? trackSid, float volume)
+    {
+        if (handle == nint.Zero)
+        {
+            return ErrNull;
+        }
+
+        float clamped = float.IsFinite(volume) ? Math.Clamp(volume, 0f, 1f) : 1f;
+        nint sidPtr = AllocUtf8OrZero(trackSid);
+        try
+        {
+            return mumbo_voice_set_screen_audio_volume(handle, sidPtr, clamped);
+        }
+        finally
+        {
+            if (sidPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(sidPtr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Enables or disables local screen-share video publishing with an optional JSON config
+    /// matching <c>ScreenSharePublishConfig</c> (<c>{"preset":"720p30"|"1080p60","include_cursor":bool,"source_id":u64|null}</c>).
+    /// </summary>
+    public static int SetScreenShareEnabled(nint handle, bool enabled, string? presetJson = null)
+    {
+        if (handle == nint.Zero)
+        {
+            return ErrNull;
+        }
+
+        nint presetPtr = AllocUtf8OrZero(presetJson);
+        try
+        {
+            return mumbo_voice_set_screen_share_enabled(handle, enabled, presetPtr);
+        }
+        finally
+        {
+            if (presetPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(presetPtr);
+            }
+        }
     }
 
     private static string? ReadAndFreeNativeString(nint ptr)
