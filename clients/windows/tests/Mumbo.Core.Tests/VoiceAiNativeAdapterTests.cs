@@ -345,4 +345,151 @@ public sealed class VoiceAiNativeAdapterTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    private sealed class DeferredSynchronizationContext : SynchronizationContext
+    {
+        private readonly Queue<(SendOrPostCallback Callback, object? State)> _posted = new();
+
+        public override void Post(SendOrPostCallback d, object? state) => _posted.Enqueue((d, state));
+
+        public void DrainAll()
+        {
+            while (_posted.Count > 0)
+            {
+                (SendOrPostCallback callback, object? state) = _posted.Dequeue();
+                callback(state);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task StartDownloadDoesNotRaceWithDeferredSynchronizationContextProgress()
+    {
+        string tempDir = CreateTempDir();
+        SynchronizationContext? previousContext = SynchronizationContext.Current;
+        var deferredContext = new DeferredSynchronizationContext();
+        try
+        {
+            byte[] payload = Encoding.UTF8.GetBytes("synthetic-model-bytes");
+            VoiceModelManifest manifest = CreateSingleModelManifest(VoiceModelIds.DeepFilterNet3Standard48k, payload);
+            var interop = new FakeNativeRegistryInterop();
+            var reportedPhases = new List<VoiceModelDownloadPhase>();
+
+            using var backend = new NativeVoiceAiBackend(
+                cacheDirectory: tempDir,
+                manifest: manifest,
+                registryInterop: interop,
+                artifactDownloader: (model, _, destPath, progress, _) =>
+                {
+                    File.WriteAllBytes(destPath, payload);
+                    progress?.Report(new VoiceModelDownloadState(model.Id, VoiceModelDownloadPhase.Downloading, payload.Length, payload.Length, 1.0));
+                    return Task.FromResult(destPath);
+                },
+                clock: () => FixedNow);
+
+            Task<VoiceModelDownloadState> downloadTask;
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(deferredContext);
+                var callerProgress = new Progress<VoiceModelDownloadState>(state => reportedPhases.Add(state.Phase));
+                downloadTask = backend.StartDownloadAsync(
+                    VoiceModelIds.DeepFilterNet3Standard48k,
+                    progress: callerProgress);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(previousContext);
+            }
+
+            VoiceModelDownloadState installed = await downloadTask;
+            Assert.Equal(VoiceModelDownloadPhase.Installed, installed.Phase);
+
+            interop.NextUninstallResult = MumboCoreNative.CoreErrInUse;
+            Assert.False(backend.DeleteModel(VoiceModelIds.DeepFilterNet3Standard48k));
+            Assert.Equal("model_in_use", backend.GetDownloadState(VoiceModelIds.DeepFilterNet3Standard48k).ErrorCode);
+
+            // Draining deferred SynchronizationContext callbacks must not overwrite the error state.
+            deferredContext.DrainAll();
+
+            VoiceModelDownloadState afterDrain = backend.GetDownloadState(VoiceModelIds.DeepFilterNet3Standard48k);
+            Assert.Equal("model_in_use", afterDrain.ErrorCode);
+            Assert.Contains(VoiceModelDownloadPhase.Downloading, reportedPhases);
+            Assert.Contains(VoiceModelDownloadPhase.Installed, reportedPhases);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previousContext);
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task LateProgressReportAfterDownloadOrDeleteCannotOverwriteFinalState()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            byte[] payload = Encoding.UTF8.GetBytes("synthetic-model-bytes");
+            VoiceModelManifest manifest = CreateSingleModelManifest(VoiceModelIds.DeepFilterNet3Standard48k, payload);
+            var interop = new FakeNativeRegistryInterop();
+            IProgress<VoiceModelDownloadState>? capturedProgress = null;
+            var forwardedUpdates = new List<VoiceModelDownloadState>();
+            var callerProgress = new SyncCaptureProgress(forwardedUpdates.Add);
+
+            using var backend = new NativeVoiceAiBackend(
+                cacheDirectory: tempDir,
+                manifest: manifest,
+                registryInterop: interop,
+                artifactDownloader: async (_, _, destPath, progress, ct) =>
+                {
+                    capturedProgress = progress;
+                    await File.WriteAllBytesAsync(destPath, payload, ct);
+                    return destPath;
+                },
+                clock: () => FixedNow);
+
+            VoiceModelDownloadState installed = await backend.StartDownloadAsync(
+                VoiceModelIds.DeepFilterNet3Standard48k,
+                progress: callerProgress);
+            Assert.Equal(VoiceModelDownloadPhase.Installed, installed.Phase);
+            Assert.NotNull(capturedProgress);
+
+            int countAfterInstall = forwardedUpdates.Count;
+            capturedProgress!.Report(new VoiceModelDownloadState(
+                VoiceModelIds.DeepFilterNet3Standard48k,
+                VoiceModelDownloadPhase.Downloading,
+                payload.Length / 2,
+                payload.Length,
+                0.5));
+
+            VoiceModelDownloadState afterLateInstallReport = backend.GetDownloadState(VoiceModelIds.DeepFilterNet3Standard48k);
+            Assert.Equal(VoiceModelDownloadPhase.Installed, afterLateInstallReport.Phase);
+            Assert.Equal(countAfterInstall, forwardedUpdates.Count);
+
+            interop.NextUninstallResult = MumboCoreNative.CoreErrInUse;
+            Assert.False(backend.DeleteModel(VoiceModelIds.DeepFilterNet3Standard48k));
+            Assert.Equal("model_in_use", backend.GetDownloadState(VoiceModelIds.DeepFilterNet3Standard48k).ErrorCode);
+
+            capturedProgress.Report(new VoiceModelDownloadState(
+                VoiceModelIds.DeepFilterNet3Standard48k,
+                VoiceModelDownloadPhase.Downloading,
+                payload.Length,
+                payload.Length,
+                1.0));
+
+            VoiceModelDownloadState afterLateDeleteReport = backend.GetDownloadState(VoiceModelIds.DeepFilterNet3Standard48k);
+            Assert.Equal("model_in_use", afterLateDeleteReport.ErrorCode);
+            Assert.Equal(countAfterInstall, forwardedUpdates.Count);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private sealed class SyncCaptureProgress(Action<VoiceModelDownloadState> onReport)
+        : IProgress<VoiceModelDownloadState>
+    {
+        public void Report(VoiceModelDownloadState value) => onReport(value);
+    }
 }
