@@ -506,6 +506,7 @@ public sealed partial class MainWindow : Window
             or nameof(MumboSessionStore.AudioDeviceStatusMessage)
             or nameof(MumboSessionStore.LastAudioDeviceError)
             or nameof(MumboSessionStore.IsRefreshingAudioDevices)
+            or nameof(MumboSessionStore.AudioQualityProfile)
             or nameof(MumboSessionStore.AudioBitrateBps)
             or nameof(MumboSessionStore.HiResAudioEnabled)
             or nameof(MumboSessionStore.AutoGainControlEnabled))
@@ -714,7 +715,8 @@ public sealed partial class MainWindow : Window
             _preferencesWindow.View.SetAudioQuality(
                 _session.AudioBitrateBps,
                 _session.HiResAudioEnabled,
-                _session.AutoGainControlEnabled);
+                _session.AutoGainControlEnabled,
+                _session.AudioQualityProfile);
         }
     }
 
@@ -1221,7 +1223,8 @@ public sealed partial class MainWindow : Window
         view.SetAudioQuality(
             _session.AudioBitrateBps,
             _session.HiResAudioEnabled,
-            _session.AutoGainControlEnabled);
+            _session.AutoGainControlEnabled,
+            _session.AudioQualityProfile);
         view.SetDevicesLoading(_session.IsRefreshingAudioDevices);
 
         if (!string.IsNullOrWhiteSpace(_session.LastAudioDeviceError))
@@ -1751,7 +1754,8 @@ public sealed partial class MainWindow : Window
         view.SetAudioQuality(
             _session.AudioBitrateBps,
             _session.HiResAudioEnabled,
-            _session.AutoGainControlEnabled);
+            _session.AutoGainControlEnabled,
+            _session.AudioQualityProfile);
         view.UpdateInputDevices(_session.InputDevices, _session.SelectedInputDeviceId);
         view.UpdateOutputDevices(_session.OutputDevices, _session.SelectedOutputDeviceId);
         view.UpdateLoopbackState(
@@ -1777,6 +1781,7 @@ public sealed partial class MainWindow : Window
         view.SelectedTabChanged += PreferencesView_SelectedTabChanged;
         view.InputDeviceSelected += PreferencesView_InputDeviceSelected;
         view.OutputDeviceSelected += PreferencesView_OutputDeviceSelected;
+        view.AudioProfileChanged += PreferencesView_AudioProfileChanged;
         view.AudioBitrateChanged += PreferencesView_AudioBitrateChanged;
         view.HiResAudioChanged += PreferencesView_HiResAudioChanged;
         view.AutoGainControlChanged += PreferencesView_AutoGainControlChanged;
@@ -1793,6 +1798,7 @@ public sealed partial class MainWindow : Window
             view.SelectedTabChanged -= PreferencesView_SelectedTabChanged;
             view.InputDeviceSelected -= PreferencesView_InputDeviceSelected;
             view.OutputDeviceSelected -= PreferencesView_OutputDeviceSelected;
+            view.AudioProfileChanged -= PreferencesView_AudioProfileChanged;
             view.AudioBitrateChanged -= PreferencesView_AudioBitrateChanged;
             view.HiResAudioChanged -= PreferencesView_HiResAudioChanged;
             view.AutoGainControlChanged -= PreferencesView_AutoGainControlChanged;
@@ -1966,6 +1972,31 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void PreferencesView_AudioProfileChanged(object? sender, AudioQualityProfile profile)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            await _session.SetAudioQualityProfileAsync(profile);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                _preferencesWindow?.View.SetAudioQuality(
+                    _session.AudioBitrateBps,
+                    _session.HiResAudioEnabled,
+                    _session.AutoGainControlEnabled,
+                    _session.AudioQualityProfile);
+                ToastBanner.Show(ToastKind.Error, "Audio profile update failed", ex.Message);
+            }
+        }
+    }
+
     private async void PreferencesView_AudioBitrateChanged(object? sender, uint bitrateBps)
     {
         if (_isClosed)
@@ -1984,7 +2015,8 @@ public sealed partial class MainWindow : Window
                 _preferencesWindow?.View.SetAudioQuality(
                     _session.AudioBitrateBps,
                     _session.HiResAudioEnabled,
-                    _session.AutoGainControlEnabled);
+                    _session.AutoGainControlEnabled,
+                    _session.AudioQualityProfile);
                 ToastBanner.Show(ToastKind.Error, "Bitrate update failed", ex.Message);
             }
         }
@@ -2008,7 +2040,8 @@ public sealed partial class MainWindow : Window
                 _preferencesWindow?.View.SetAudioQuality(
                     _session.AudioBitrateBps,
                     _session.HiResAudioEnabled,
-                    _session.AutoGainControlEnabled);
+                    _session.AutoGainControlEnabled,
+                    _session.AudioQualityProfile);
                 ToastBanner.Show(ToastKind.Error, "Hi-Res Audio toggle failed", ex.Message);
             }
         }
@@ -2032,7 +2065,8 @@ public sealed partial class MainWindow : Window
                 _preferencesWindow?.View.SetAudioQuality(
                     _session.AudioBitrateBps,
                     _session.HiResAudioEnabled,
-                    _session.AutoGainControlEnabled);
+                    _session.AutoGainControlEnabled,
+                    _session.AudioQualityProfile);
                 ToastBanner.Show(ToastKind.Error, "AGC toggle failed", ex.Message);
             }
         }

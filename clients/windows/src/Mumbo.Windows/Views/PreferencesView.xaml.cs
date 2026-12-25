@@ -112,6 +112,7 @@ public sealed partial class PreferencesView : UserControl
 
     private readonly List<DevicePickerItem> _inputItems = [];
     private readonly List<DevicePickerItem> _outputItems = [];
+    private readonly List<ProfilePickerItem> _profileItems = [];
     private readonly List<BitratePickerItem> _bitrateItems = [];
 
     private PreferencesTab _selectedTab = PreferencesTab.General;
@@ -119,6 +120,7 @@ public sealed partial class PreferencesView : UserControl
     private PreferencesVadDetectionMode _vadDetectionMode = PreferencesVadDetectionMode.Amplitude;
     private float _vadLowerThreshold = VadMeterZones.DefaultLowerThreshold;
     private float _vadUpperThreshold = VadMeterZones.DefaultUpperThreshold;
+    private AudioQualityProfile _audioQualityProfile = AudioQualityProfile.Voice;
     private uint _audioBitrateBps = AudioQualityDefaults.DefaultBitrateBps;
     private bool _hiResAudioEnabled;
     private bool _autoGainControlEnabled = true;
@@ -155,6 +157,7 @@ public sealed partial class PreferencesView : UserControl
         SetVersionInfo(defaultVersion);
 
         PopulateDefaultDevicePickers();
+        PopulateAudioProfilePicker(_audioQualityProfile);
         PopulateAudioBitratePicker(_audioBitrateBps);
         UpdateAudioQualityVisuals();
         UpdateTabSelectionVisuals();
@@ -227,6 +230,9 @@ public sealed partial class PreferencesView : UserControl
 
     /// <summary>Raised when the loopback monitor gain slider changes (0.0 to 1.0).</summary>
     public event EventHandler<double>? LoopbackGainChanged;
+
+    /// <summary>Raised when the user selects an audio quality profile preset.</summary>
+    public event EventHandler<AudioQualityProfile>? AudioProfileChanged;
 
     /// <summary>Raised when the user selects a target Opus audio bitrate in bps.</summary>
     public event EventHandler<uint>? AudioBitrateChanged;
@@ -803,21 +809,31 @@ public sealed partial class PreferencesView : UserControl
         await TriggerRefreshDevicesAsync();
     }
 
-    /// <summary>Updates Opus bitrate, Hi-Res Audio, and post-VAD AGC controls without firing change events.</summary>
-    public void SetAudioQuality(uint bitrateBps, bool hiResAudioEnabled, bool autoGainControlEnabled)
+    /// <summary>Updates Opus bitrate, Hi-Res Audio, post-VAD AGC, and profile controls without firing change events.</summary>
+    public void SetAudioQuality(
+        uint bitrateBps,
+        bool hiResAudioEnabled,
+        bool autoGainControlEnabled,
+        AudioQualityProfile? profile = null)
     {
         uint clamped = bitrateBps == 0
             ? AudioQualityDefaults.DefaultBitrateBps
             : AudioQualityDefaults.ClampBitrateBps(bitrateBps);
+        AudioQualityProfile resolvedProfile = profile ?? AudioQualityDefaults.InferProfile(clamped, hiResAudioEnabled);
+        uint kbps = (uint)Math.Round(clamped / 1_000.0);
 
         _isUpdatingControls = true;
         try
         {
+            _audioQualityProfile = resolvedProfile;
             _audioBitrateBps = clamped;
             _hiResAudioEnabled = hiResAudioEnabled;
             _autoGainControlEnabled = autoGainControlEnabled;
 
+            SelectAudioProfile(resolvedProfile);
             PopulateAudioBitratePicker(clamped);
+            CustomBitrateSlider.Value = kbps;
+            CustomBitrateValueText.Text = string.Create(CultureInfo.InvariantCulture, $"{kbps} kbps");
             HiResAudioToggle.IsOn = hiResAudioEnabled;
             AutoGainControlToggle.IsOn = autoGainControlEnabled;
             VoiceEnhancementCard.SetHiResMode(hiResAudioEnabled);
@@ -827,6 +843,50 @@ public sealed partial class PreferencesView : UserControl
         finally
         {
             _isUpdatingControls = false;
+        }
+    }
+
+    private void PopulateAudioProfilePicker(AudioQualityProfile selectedProfile)
+    {
+        _profileItems.Clear();
+        AudioQualityProfile[] profiles =
+        [
+            AudioQualityProfile.LowBandwidth,
+            AudioQualityProfile.Voice,
+            AudioQualityProfile.MusicHiFi,
+            AudioQualityProfile.Custom,
+        ];
+        int selectedIndex = 1;
+        for (int i = 0; i < profiles.Length; i++)
+        {
+            AudioQualityProfile p = profiles[i];
+            _profileItems.Add(new ProfilePickerItem(p, AudioQualityDefaults.FormatProfileLabel(p)));
+            if (p == selectedProfile)
+            {
+                selectedIndex = i;
+            }
+        }
+
+        AudioProfileComboBox.ItemsSource = null;
+        AudioProfileComboBox.ItemsSource = _profileItems;
+        AudioProfileComboBox.SelectedIndex = selectedIndex;
+    }
+
+    private void SelectAudioProfile(AudioQualityProfile profile)
+    {
+        if (_profileItems.Count == 0)
+        {
+            PopulateAudioProfilePicker(profile);
+            return;
+        }
+
+        for (int i = 0; i < _profileItems.Count; i++)
+        {
+            if (_profileItems[i].Profile == profile)
+            {
+                AudioProfileComboBox.SelectedIndex = i;
+                return;
+            }
         }
     }
 
@@ -856,6 +916,27 @@ public sealed partial class PreferencesView : UserControl
         AutoGainControlDescriptionText.Text = _hiResAudioEnabled
             ? "Automatically bypassed in Hi-Res Audio mode to preserve full dynamic range."
             : "Applies speech-only gain leveling after the VAD gate so continuous speech never decays below threshold. Pre-VAD capture AGC is always off.";
+        bool effectiveAgc = !_hiResAudioEnabled && _autoGainControlEnabled;
+        AudioQualitySummaryText.Text = AudioQualityDefaults.FormatEffectiveSummary(
+            _audioQualityProfile,
+            _audioBitrateBps,
+            _hiResAudioEnabled,
+            effectiveAgc);
+    }
+
+    private void AudioProfileComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        if (AudioProfileComboBox.SelectedItem is ProfilePickerItem item && item.Profile != _audioQualityProfile)
+        {
+            _audioQualityProfile = item.Profile;
+            UpdateAudioQualityVisuals();
+            AudioProfileChanged?.Invoke(this, item.Profile);
+        }
     }
 
     private void AudioBitrateComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -867,9 +948,62 @@ public sealed partial class PreferencesView : UserControl
 
         if (AudioBitrateComboBox.SelectedItem is BitratePickerItem item)
         {
-            _audioBitrateBps = item.BitrateBps;
-            AudioBitrateChanged?.Invoke(this, item.BitrateBps);
+            uint bps = AudioQualityDefaults.ClampBitrateBps(item.BitrateBps);
+            if (bps == _audioBitrateBps)
+            {
+                return;
+            }
+
+            uint kbps = (uint)Math.Round(bps / 1_000.0);
+            _isUpdatingControls = true;
+            try
+            {
+                _audioBitrateBps = bps;
+                _audioQualityProfile = AudioQualityDefaults.InferProfile(bps, _hiResAudioEnabled);
+                SelectAudioProfile(_audioQualityProfile);
+                CustomBitrateSlider.Value = kbps;
+                CustomBitrateValueText.Text = string.Create(CultureInfo.InvariantCulture, $"{kbps} kbps");
+                UpdateAudioQualityVisuals();
+            }
+            finally
+            {
+                _isUpdatingControls = false;
+            }
+
+            AudioBitrateChanged?.Invoke(this, bps);
         }
+    }
+
+    private void CustomBitrateSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        uint kbps = (uint)Math.Clamp(Math.Round(e.NewValue), 12, 510);
+        uint bps = AudioQualityDefaults.ClampBitrateBps(kbps * 1_000u);
+        if (bps == _audioBitrateBps)
+        {
+            return;
+        }
+
+        _isUpdatingControls = true;
+        try
+        {
+            _audioBitrateBps = bps;
+            _audioQualityProfile = AudioQualityDefaults.InferProfile(bps, _hiResAudioEnabled);
+            SelectAudioProfile(_audioQualityProfile);
+            PopulateAudioBitratePicker(bps);
+            CustomBitrateValueText.Text = string.Create(CultureInfo.InvariantCulture, $"{kbps} kbps");
+            UpdateAudioQualityVisuals();
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+
+        AudioBitrateChanged?.Invoke(this, bps);
     }
 
     private void HiResAudioToggle_Toggled(object sender, RoutedEventArgs e)
@@ -879,9 +1013,20 @@ public sealed partial class PreferencesView : UserControl
             return;
         }
 
-        _hiResAudioEnabled = HiResAudioToggle.IsOn;
-        VoiceEnhancementCard.SetHiResMode(_hiResAudioEnabled);
-        UpdateAudioQualityVisuals();
+        _isUpdatingControls = true;
+        try
+        {
+            _hiResAudioEnabled = HiResAudioToggle.IsOn;
+            _audioQualityProfile = AudioQualityDefaults.InferProfile(_audioBitrateBps, _hiResAudioEnabled);
+            SelectAudioProfile(_audioQualityProfile);
+            VoiceEnhancementCard.SetHiResMode(_hiResAudioEnabled);
+            UpdateAudioQualityVisuals();
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+
         HiResAudioChanged?.Invoke(this, _hiResAudioEnabled);
     }
 
@@ -894,6 +1039,7 @@ public sealed partial class PreferencesView : UserControl
 
         _autoGainControlEnabled = AutoGainControlToggle.IsOn;
         VoiceEnhancementCard.SetPostVadAgcEnabled(_autoGainControlEnabled);
+        UpdateAudioQualityVisuals();
         AutoGainControlChanged?.Invoke(this, _autoGainControlEnabled);
     }
 
@@ -1417,6 +1563,11 @@ public sealed partial class PreferencesView : UserControl
         new(global::Windows.UI.Color.FromArgb(a, r, g, b));
 
     private sealed record DevicePickerItem(string DeviceId, string DisplayName)
+    {
+        public override string ToString() => DisplayName;
+    }
+
+    private sealed record ProfilePickerItem(AudioQualityProfile Profile, string DisplayName)
     {
         public override string ToString() => DisplayName;
     }

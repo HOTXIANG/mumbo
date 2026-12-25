@@ -363,6 +363,7 @@ pub unsafe extern "C" fn mumbo_voice_connect(
                 deafened: current.deafened,
                 auto_reconnect: current.auto_reconnect,
                 force_relay: current.force_relay,
+                audio_profile: current.audio_profile,
                 target_bitrate_bps: current.target_bitrate_bps,
                 hi_res_audio: current.hi_res_audio,
                 auto_gain_control: current.auto_gain_control,
@@ -1619,6 +1620,7 @@ pub unsafe extern "C" fn mumbo_voice_switch_connect(
                 deafened: current.deafened,
                 auto_reconnect: current.auto_reconnect,
                 force_relay: current.force_relay,
+                audio_profile: current.audio_profile,
                 target_bitrate_bps: current.target_bitrate_bps,
                 hi_res_audio: current.hi_res_audio,
                 auto_gain_control: current.auto_gain_control,
@@ -3447,6 +3449,118 @@ mod tests {
                 read_and_free(mumbo_voice_state_json(handle))["target_bitrate_bps"],
                 128_000
             );
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_connect_deserializes_audio_profile_bitrate_and_hi_res_options() {
+        let handle = mumbo_voice_create();
+        assert!(!handle.is_null());
+        unsafe {
+            let cases = [
+                ("low_bandwidth", 64_000_u64, false, 12_000_u64),
+                ("voice", 1_000_u64, false, 12_000_u64),
+                ("voice", 192_000_u64, false, 192_000_u64),
+                ("music_hifi", 999_999_u64, true, 510_000_u64),
+                ("music_hifi", 256_000_u64, true, 256_000_u64),
+            ];
+
+            for (profile, requested_bps, hi_res, expected_bps) in cases {
+                let connect_json = CString::new(
+                    serde_json::json!({
+                        "url": "ws://127.0.0.1:7880",
+                        "token": "join-tok-redacted",
+                        "channel_id": "ch-audio",
+                        "room_name": "mumbo-audio",
+                        "identity": "alice",
+                        "display_name": "Alice",
+                        "options": {
+                            "muted": false,
+                            "deafened": false,
+                            "echo_cancellation": true,
+                            "noise_suppression": true,
+                            "auto_gain_control": true,
+                            "e2ee_enabled": false,
+                            "e2ee_mode": "none",
+                            "audio_profile": profile,
+                            "allow_screen_share": false,
+                            "allow_video": false,
+                            "auto_reconnect": true,
+                            "force_relay": false,
+                            "target_bitrate_bps": requested_bps,
+                            "hi_res_audio": hi_res
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+
+                assert_eq!(
+                    mumbo_voice_connect(handle, connect_json.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+                let state = read_and_free(mumbo_voice_state_json(handle));
+                assert_eq!(state["audio_profile"], profile);
+                assert_eq!(state["target_bitrate_bps"], expected_bps);
+                assert_eq!(state["hi_res_audio"], hi_res);
+                assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_OK);
+            }
+
+            // Reconnecting without explicit `options` carries over audio_profile.
+            let carryover_json = CString::new(
+                serde_json::json!({
+                    "url": "ws://127.0.0.1:7880",
+                    "token": "join-tok-redacted",
+                    "channel_id": "ch-audio-2",
+                    "room_name": "mumbo-audio-2",
+                    "identity": "alice",
+                    "display_name": "Alice"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, carryover_json.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let carried = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(carried["audio_profile"], "music_hifi");
+            assert_eq!(carried["target_bitrate_bps"], 256_000);
+            assert_eq!(carried["hi_res_audio"], true);
+
+            // Warm channel switch without explicit `options` also carries over audio_profile.
+            let ch_id = CString::new("ch-audio-3").unwrap();
+            let room_name = CString::new("mumbo-audio-3").unwrap();
+            let server_url = CString::new("ws://127.0.0.1:7880").unwrap();
+            let gen = mumbo_voice_switch_begin(
+                handle,
+                ch_id.as_ptr(),
+                room_name.as_ptr(),
+                server_url.as_ptr(),
+            );
+            assert!(gen >= 1);
+            let switch_json = CString::new(
+                serde_json::json!({
+                    "url": "ws://127.0.0.1:7880",
+                    "token": "join-tok-redacted",
+                    "channel_id": "ch-audio-3",
+                    "room_name": "mumbo-audio-3",
+                    "identity": "alice",
+                    "display_name": "Alice"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_switch_connect(handle, gen, switch_json.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let switched = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(switched["audio_profile"], "music_hifi");
+            assert_eq!(switched["target_bitrate_bps"], 256_000);
+            assert_eq!(switched["hi_res_audio"], true);
 
             mumbo_voice_destroy(handle);
         }

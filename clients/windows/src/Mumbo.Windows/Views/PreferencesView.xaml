@@ -781,13 +781,48 @@
                                        FontWeight="SemiBold"
                                        Foreground="{ThemeResource PrefPrimaryTextBrush}" />
 
-                            <!-- Audio Bitrate Picker -->
+                            <!-- Audio Quality Profile Picker -->
                             <Grid ColumnSpacing="16" RowSpacing="4">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="160" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock Grid.Row="0" Grid.Column="0"
+                                           Text="Audio Quality Profile:"
+                                           FontSize="13"
+                                           HorizontalAlignment="Right"
+                                           VerticalAlignment="Center"
+                                           Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                <ComboBox x:Name="AudioProfileComboBox"
+                                          Grid.Row="0" Grid.Column="1"
+                                          MinWidth="220"
+                                          HorizontalAlignment="Left"
+                                          AutomationProperties.Name="Audio Quality Profile"
+                                          SelectionChanged="AudioProfileComboBox_SelectionChanged" />
+                                <TextBlock x:Name="AudioQualitySummaryText"
+                                           Grid.Row="1" Grid.Column="1"
+                                           Text="Voice · 128 kbps Opus · Mono 48 kHz · Voice · Post-VAD AGC On"
+                                           FontSize="11"
+                                           FontFamily="Consolas"
+                                           TextWrapping="Wrap"
+                                           Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            </Grid>
+
+                            <Border Height="1" Background="{ThemeResource PrefDividerBrush}" />
+
+                            <!-- Audio Bitrate Picker -->
+                            <Grid ColumnSpacing="16" RowSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="160" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
@@ -804,7 +839,38 @@
                                           HorizontalAlignment="Left"
                                           AutomationProperties.Name="Audio Bitrate"
                                           SelectionChanged="AudioBitrateComboBox_SelectionChanged" />
-                                <TextBlock Grid.Row="1" Grid.Column="1"
+
+                                <TextBlock Grid.Row="1" Grid.Column="0"
+                                           Text="Custom Opus Bitrate:"
+                                           FontSize="13"
+                                           HorizontalAlignment="Right"
+                                           VerticalAlignment="Center"
+                                           Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                <Grid Grid.Row="1" Grid.Column="1" ColumnSpacing="10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="72" />
+                                    </Grid.ColumnDefinitions>
+                                    <Slider x:Name="CustomBitrateSlider"
+                                            Grid.Column="0"
+                                            Minimum="12"
+                                            Maximum="510"
+                                            Value="128"
+                                            StepFrequency="1"
+                                            IsThumbToolTipEnabled="False"
+                                            AutomationProperties.Name="Custom Opus Bitrate"
+                                            ValueChanged="CustomBitrateSlider_ValueChanged" />
+                                    <TextBlock x:Name="CustomBitrateValueText"
+                                               Grid.Column="1"
+                                               Text="128 kbps"
+                                               FontSize="12"
+                                               FontFamily="Consolas"
+                                               TextAlignment="Right"
+                                               VerticalAlignment="Center"
+                                               Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                </Grid>
+
+                                <TextBlock Grid.Row="2" Grid.Column="1"
                                            Text="48 kHz Opus (12–510 kbps). Changes update live while connected; channels with a lower policy ceiling cap the effective bitrate."
                                            FontSize="11"
                                            TextWrapping="Wrap"
