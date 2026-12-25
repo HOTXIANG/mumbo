@@ -58,7 +58,8 @@ interface LoopbackPanelProps {
   onSelectMode: (mode: LoopbackMode) => void;
   onGainChange: (gain: number) => void;
   onStop: () => void;
-  onClose: () => void;
+  onClose?: () => void;
+  embedded?: boolean;
 }
 
 export function LoopbackPanel({
@@ -69,6 +70,7 @@ export function LoopbackPanel({
   onGainChange,
   onStop,
   onClose,
+  embedded = false,
 }: LoopbackPanelProps) {
   const isActive = loopback.mode !== "off";
   const isServer = loopback.mode === "server";
@@ -78,18 +80,25 @@ export function LoopbackPanel({
   const levelPct = Math.round(level * 100);
 
   return (
-    <section class="loopback-card" aria-label="Audio Loopback Test">
-      <div class="loopback-card-header">
-        <strong>Audio Loopback Test</strong>
-        <button
-          type="button"
-          class="btn-ghost"
-          aria-label="Close loopback panel"
-          onClick={onClose}
-        >
-          <IconClose size={13} />
-        </button>
-      </div>
+    <section
+      class={embedded ? "loopback-embedded" : "loopback-card"}
+      aria-label="Audio Loopback Test"
+    >
+      {!embedded && (
+        <div class="loopback-card-header">
+          <strong>Audio Loopback Test</strong>
+          {onClose && (
+            <button
+              type="button"
+              class="btn-ghost"
+              aria-label="Close loopback panel"
+              onClick={onClose}
+            >
+              <IconClose size={13} />
+            </button>
+          )}
+        </div>
+      )}
 
       <div class="loopback-segmented" role="group" aria-label="Loopback mode selector">
         <button

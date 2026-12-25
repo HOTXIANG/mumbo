@@ -31,6 +31,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private readonly Func<nint, string?> _listAudioDevicesNative;
     private readonly Func<nint, string?, int> _setInputDeviceNative;
     private readonly Func<nint, string?, int> _setOutputDeviceNative;
+    private readonly Func<nint, int> _startLocalMicPreviewNative;
+    private readonly Func<nint, int> _stopLocalMicPreviewNative;
+    private readonly Func<nint, bool> _isLocalMicPreviewActiveNative;
+    private readonly Func<nint, float> _localMicPreviewLevelNative;
     private readonly Func<string?>? _stateJsonProvider;
     private readonly Func<JoinTokenResponse, int>? _connectHandler;
     private readonly Func<int>? _disconnectHandler;
@@ -55,6 +59,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private bool _isMuted;
     private bool _isDeafened;
     private bool _isTransmitting;
+    private bool _isPttActive;
+    private bool _isPostVadGateOpen;
+    private bool _localMicPreviewActive;
+    private float _localMicPreviewLevel;
     private LoopbackMode _loopbackMode = LoopbackMode.Off;
     private double _loopbackGain = LoopbackDefaults.DefaultGain;
     private bool _loopbackUplinkPaused;
@@ -70,6 +78,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _listAudioDevicesNative = MumboVoiceNative.ListAudioDevicesJson;
         _setInputDeviceNative = MumboVoiceNative.SetInputDevice;
         _setOutputDeviceNative = MumboVoiceNative.SetOutputDevice;
+        _startLocalMicPreviewNative = MumboVoiceNative.StartLocalMicPreview;
+        _stopLocalMicPreviewNative = MumboVoiceNative.StopLocalMicPreview;
+        _isLocalMicPreviewActiveNative = MumboVoiceNative.IsLocalMicPreviewActive;
+        _localMicPreviewLevelNative = MumboVoiceNative.GetLocalMicPreviewLevel;
         _pollInterval = DefaultPollInterval;
     }
 
@@ -81,7 +93,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<string?>? stateJsonProvider = null,
         Func<nint, string?>? listAudioDevicesNative = null,
         Func<nint, string?, int>? setInputDeviceNative = null,
-        Func<nint, string?, int>? setOutputDeviceNative = null)
+        Func<nint, string?, int>? setOutputDeviceNative = null,
+        Func<nint, int>? startLocalMicPreviewNative = null,
+        Func<nint, int>? stopLocalMicPreviewNative = null,
+        Func<nint, bool>? isLocalMicPreviewActiveNative = null,
+        Func<nint, float>? localMicPreviewLevelNative = null)
     {
         _handle = handle;
         _connectNative = connectNative ?? throw new ArgumentNullException(nameof(connectNative));
@@ -90,6 +106,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _listAudioDevicesNative = listAudioDevicesNative ?? (_ => null);
         _setInputDeviceNative = setInputDeviceNative ?? ((_, _) => 0);
         _setOutputDeviceNative = setOutputDeviceNative ?? ((_, _) => 0);
+        _startLocalMicPreviewNative = startLocalMicPreviewNative ?? (_ => 0);
+        _stopLocalMicPreviewNative = stopLocalMicPreviewNative ?? (_ => 0);
+        _isLocalMicPreviewActiveNative = isLocalMicPreviewActiveNative ?? (_ => false);
+        _localMicPreviewLevelNative = localMicPreviewLevelNative ?? (_ => 0f);
         _stateJsonProvider = stateJsonProvider ?? (() => null);
         _pollInterval = DefaultPollInterval;
     }
@@ -103,6 +123,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _listAudioDevicesNative = _ => null;
         _setInputDeviceNative = (_, _) => 0;
         _setOutputDeviceNative = (_, _) => 0;
+        _startLocalMicPreviewNative = _ => 0;
+        _stopLocalMicPreviewNative = _ => 0;
+        _isLocalMicPreviewActiveNative = _ => false;
+        _localMicPreviewLevelNative = _ => 0f;
         _pollInterval = DefaultPollInterval;
         _fallback.StateChanged += OnFallbackStateChanged;
     }
@@ -117,7 +141,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<bool, int>? setTransmittingHandler = null,
         Func<nint, string?>? listAudioDevicesNative = null,
         Func<nint, string?, int>? setInputDeviceNative = null,
-        Func<nint, string?, int>? setOutputDeviceNative = null)
+        Func<nint, string?, int>? setOutputDeviceNative = null,
+        Func<nint, int>? startLocalMicPreviewNative = null,
+        Func<nint, int>? stopLocalMicPreviewNative = null,
+        Func<nint, bool>? isLocalMicPreviewActiveNative = null,
+        Func<nint, float>? localMicPreviewLevelNative = null)
     {
         _connectNative = MumboVoiceNative.Connect;
         _disconnectNative = MumboVoiceNative.Disconnect;
@@ -125,6 +153,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _listAudioDevicesNative = listAudioDevicesNative ?? (_ => null);
         _setInputDeviceNative = setInputDeviceNative ?? ((_, _) => 0);
         _setOutputDeviceNative = setOutputDeviceNative ?? ((_, _) => 0);
+        _startLocalMicPreviewNative = startLocalMicPreviewNative ?? (_ => 0);
+        _stopLocalMicPreviewNative = stopLocalMicPreviewNative ?? (_ => 0);
+        _isLocalMicPreviewActiveNative = isLocalMicPreviewActiveNative ?? (_ => false);
+        _localMicPreviewLevelNative = localMicPreviewLevelNative ?? (_ => 0f);
         _stateJsonProvider = stateJsonProvider ?? throw new ArgumentNullException(nameof(stateJsonProvider));
         TimeSpan resolvedInterval = pollInterval ?? DefaultPollInterval;
         if (resolvedInterval <= TimeSpan.Zero)
@@ -246,6 +278,69 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             lock (_sync)
             {
                 return _isTransmitting;
+            }
+        }
+    }
+
+    public bool IsPttActive
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback is MockVoiceTransport mock && mock.IsPttActive;
+            }
+
+            lock (_sync)
+            {
+                return _isPttActive;
+            }
+        }
+    }
+
+    public bool IsLocalMicPreviewActive
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.IsLocalMicPreviewActive;
+            }
+
+            lock (_sync)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+
+                return _localMicPreviewActive || (_handle != nint.Zero && _isLocalMicPreviewActiveNative(_handle));
+            }
+        }
+    }
+
+    public float LocalMicPreviewLevel
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.LocalMicPreviewLevel;
+            }
+
+            lock (_sync)
+            {
+                if (_disposed || !_localMicPreviewActive)
+                {
+                    return 0f;
+                }
+
+                if (_handle != nint.Zero)
+                {
+                    return SanitizeAudioLevel(_localMicPreviewLevelNative(_handle));
+                }
+
+                return _localMicPreviewLevel;
             }
         }
     }
@@ -485,12 +580,16 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     _activeChannelId = token.ChannelId;
                     _activeRoomName = token.RoomName;
                     _localIdentity = token.Identity;
+                    _isPttActive = false;
+                    _isPostVadGateOpen = false;
+                    _localMicPreviewActive = false;
+                    _localMicPreviewLevel = 0f;
                     _nativeParticipants =
                     [
                         new ParticipantState(
                             Identity: token.Identity,
                             DisplayName: string.IsNullOrWhiteSpace(token.DisplayName) ? token.Identity : token.DisplayName,
-                            IsSpeaking: _isTransmitting && !_isMuted,
+                            IsSpeaking: false,
                             IsMuted: _isMuted,
                             IsDeafened: _isDeafened,
                             IsLocal: true),
@@ -563,6 +662,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _activeRoomName = null;
                 _localIdentity = null;
                 _isTransmitting = false;
+                _isPttActive = false;
+                _isPostVadGateOpen = false;
+                _localMicPreviewActive = false;
+                _localMicPreviewLevel = 0f;
                 _localAudioLevel = 0f;
                 _lastSnapshotJson = null;
                 _nativeParticipants = [];
@@ -602,6 +705,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 if (muted)
                 {
                     _isTransmitting = false;
+                    _isPttActive = false;
+                    _isPostVadGateOpen = false;
                     _localAudioLevel = 0f;
                 }
 
@@ -643,6 +748,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 {
                     _isMuted = true;
                     _isTransmitting = false;
+                    _isPttActive = false;
+                    _isPostVadGateOpen = false;
                     _localAudioLevel = 0f;
                 }
 
@@ -687,6 +794,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _isTransmitting = effective;
                 if (!effective)
                 {
+                    _isPostVadGateOpen = false;
                     _localAudioLevel = 0f;
                 }
 
@@ -726,8 +834,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     _loopbackMode = LoopbackMode.Local;
                     _loopbackUplinkPaused = true;
                     _isTransmitting = false;
+                    _isPttActive = false;
+                    _isPostVadGateOpen = false;
                     _localAudioLevel = 0f;
                     _loopbackTelemetry = null;
+                    UpdateLocalParticipantLocked();
                 }
                 else if (_loopbackMode == LoopbackMode.Local)
                 {
@@ -787,10 +898,13 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _loopbackMode = LoopbackMode.Server;
                 _loopbackUplinkPaused = true;
                 _isTransmitting = false;
+                _isPttActive = false;
+                _isPostVadGateOpen = false;
                 _localAudioLevel = 0f;
                 _loopbackTelemetry = new LoopbackTelemetry(
                     AudioCodec: "opus",
                     AudioProfile: session.AudioProfile);
+                UpdateLocalParticipantLocked();
                 _lastSnapshotJson = null;
             }
         }, cancellationToken).ConfigureAwait(false);
@@ -857,6 +971,81 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 }
 
                 _loopbackGain = clamped;
+                _lastSnapshotJson = null;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        RaiseStateChanged();
+    }
+
+    public async Task StartLocalMicPreviewAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            await _fallback.StartLocalMicPreviewAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                ThrowIfDisposed();
+                int code = _startLocalMicPreviewNative(_handle);
+                if (code != 0)
+                {
+                    string? detail = ExtractNativeLastErrorLocked();
+                    throw new InvalidOperationException(
+                        string.IsNullOrWhiteSpace(detail)
+                            ? $"mumbo_voice_start_local_mic_preview failed with code {code}."
+                            : $"mumbo_voice_start_local_mic_preview failed (code {code}): {detail}");
+                }
+
+                _localMicPreviewActive = _isLocalMicPreviewActiveNative(_handle);
+                _lastSnapshotJson = null;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        RaiseStateChanged();
+    }
+
+    public async Task StopLocalMicPreviewAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            await _fallback.StopLocalMicPreviewAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                ThrowIfDisposed();
+                int code = _stopLocalMicPreviewNative(_handle);
+                if (code != 0)
+                {
+                    string? detail = ExtractNativeLastErrorLocked();
+                    throw new InvalidOperationException(
+                        string.IsNullOrWhiteSpace(detail)
+                            ? $"mumbo_voice_stop_local_mic_preview failed with code {code}."
+                            : $"mumbo_voice_stop_local_mic_preview failed (code {code}): {detail}");
+                }
+
+                _localMicPreviewActive = _isLocalMicPreviewActiveNative(_handle);
+                if (!_localMicPreviewActive)
+                {
+                    _localMicPreviewLevel = 0f;
+                }
+
                 _lastSnapshotJson = null;
             }
         }, cancellationToken).ConfigureAwait(false);
@@ -1153,6 +1342,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             bool muted = ReadOptionalBool(root, "muted");
             bool deafened = ReadOptionalBool(root, "deafened");
             bool transmitting = ReadOptionalBool(root, "transmitting");
+            bool pttActive = ReadOptionalBool(root, "ptt_active");
+            bool localMicPreviewActive = ReadOptionalBool(root, "local_mic_preview_active");
+            float rawLocalMicPreviewLevel = ReadOptionalFloat(root, "local_mic_preview_level");
+            float localMicPreviewLevel = localMicPreviewActive ? rawLocalMicPreviewLevel : 0f;
             float rawLocalAudioLevel = ReadOptionalFloat(root, "local_audio_level");
             float localAudioLevel = connectionState == VoiceConnectionState.Disconnected
                 || muted
@@ -1160,6 +1353,12 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 || !transmitting
                 ? 0f
                 : rawLocalAudioLevel;
+            LoopbackMode loopbackMode = LoopbackDefaults.ParseWireName(ReadOptionalString(root, "loopback_mode"));
+            double loopbackGain = root.TryGetProperty("loopback_gain", out JsonElement lbGainEl)
+                && lbGainEl.TryGetDouble(out double parsedGain)
+                ? LoopbackDefaults.ClampGain(parsedGain)
+                : LoopbackDefaults.DefaultGain;
+            bool loopbackUplinkPaused = ReadOptionalBool(root, "loopback_uplink_paused");
             string? localIdentity = !string.IsNullOrWhiteSpace(snapshotIdentity)
                 ? snapshotIdentity
                 : fallbackLocalIdentity;
@@ -1193,20 +1392,28 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     bool isLocal = !string.IsNullOrWhiteSpace(localIdentity)
                         && string.Equals(identity, localIdentity, StringComparison.Ordinal);
                     float audioLevel = ReadOptionalFloat(item, "audio_level");
+                    bool rawIsSpeaking = ReadOptionalBool(item, "is_speaking");
                     bool isSpeaking;
-                    if (isLocal && (muted || deafened || isMuted || isDeafened))
+                    if (isLocal)
                     {
-                        audioLevel = 0f;
-                        isSpeaking = false;
-                    }
-                    else
-                    {
-                        isSpeaking = ReadOptionalBool(item, "is_speaking")
-                            || (isLocal && transmitting && !isMuted && !isDeafened);
-                        if (isLocal && !transmitting && !ReadOptionalBool(item, "is_speaking"))
+                        isSpeaking = LocalSpeakingResolver.Resolve(
+                            connectionState: connectionState,
+                            isMuted: muted || isMuted,
+                            isDeafened: deafened || isDeafened,
+                            isLoopbackActive: loopbackMode != LoopbackMode.Off,
+                            isTransmitting: transmitting,
+                            isPostVadGateOpen: rawIsSpeaking,
+                            isLoopbackUplinkPaused: loopbackUplinkPaused,
+                            transmitMode: TransmitMode.VoiceActivity,
+                            isPttActive: pttActive);
+                        if (muted || deafened || isMuted || isDeafened || (!transmitting && !rawIsSpeaking))
                         {
                             audioLevel = 0f;
                         }
+                    }
+                    else
+                    {
+                        isSpeaking = rawIsSpeaking;
                     }
 
                     participantsByIdentity[identity] = new ParticipantState(
@@ -1225,12 +1432,6 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 .ThenBy(p => p.Identity, StringComparer.Ordinal)
                 .ToArray();
 
-            LoopbackMode loopbackMode = LoopbackDefaults.ParseWireName(ReadOptionalString(root, "loopback_mode"));
-            double loopbackGain = root.TryGetProperty("loopback_gain", out JsonElement lbGainEl)
-                && lbGainEl.TryGetDouble(out double parsedGain)
-                ? LoopbackDefaults.ClampGain(parsedGain)
-                : LoopbackDefaults.DefaultGain;
-            bool loopbackUplinkPaused = ReadOptionalBool(root, "loopback_uplink_paused");
             float rawLoopbackLevel = ReadOptionalFloat(root, "loopback_audio_level");
             float loopbackAudioLevel = loopbackMode == LoopbackMode.Off || deafened ? 0f : rawLoopbackLevel;
             LoopbackTelemetry? loopbackTelemetry = null;
@@ -1260,7 +1461,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 LoopbackGain: loopbackGain,
                 LoopbackUplinkPaused: loopbackUplinkPaused,
                 LoopbackAudioLevel: loopbackAudioLevel,
-                LoopbackTelemetry: loopbackTelemetry);
+                LoopbackTelemetry: loopbackTelemetry,
+                PttActive: pttActive,
+                LocalMicPreviewActive: localMicPreviewActive,
+                LocalMicPreviewLevel: localMicPreviewLevel);
             return true;
         }
     }
@@ -1295,6 +1499,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _activeRoomName = null;
                 _localIdentity = null;
                 _isTransmitting = false;
+                _isPttActive = false;
+                _isPostVadGateOpen = false;
+                _localMicPreviewActive = false;
+                _localMicPreviewLevel = 0f;
                 _localAudioLevel = 0f;
                 _lastSnapshotJson = null;
                 _nativeParticipants = [];
@@ -1377,7 +1585,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             _activeRoomName = null;
             _localIdentity = null;
             _isTransmitting = false;
+            _isPttActive = false;
+            _isPostVadGateOpen = false;
             _localAudioLevel = 0f;
+            _localMicPreviewActive = snapshot.LocalMicPreviewActive;
+            _localMicPreviewLevel = snapshot.LocalMicPreviewLevel;
             _nativeParticipants = [];
             shouldStopPolling = true;
             return;
@@ -1392,6 +1604,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         string? nextIdentity = !string.IsNullOrWhiteSpace(snapshot.Identity)
             ? snapshot.Identity
             : _localIdentity;
+        bool nextPostVadGateOpen = snapshot.Participants.FirstOrDefault(p => p.IsLocal)?.IsSpeaking ?? false;
 
         if (_connectionState != snapshot.ConnectionState
             || !string.Equals(_activeChannelId, nextChannelId, StringComparison.Ordinal)
@@ -1400,6 +1613,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             || _isMuted != snapshot.Muted
             || _isDeafened != snapshot.Deafened
             || _isTransmitting != snapshot.Transmitting
+            || _isPttActive != snapshot.PttActive
+            || _isPostVadGateOpen != nextPostVadGateOpen
+            || _localMicPreviewActive != snapshot.LocalMicPreviewActive
+            || !AudioLevelsEqual(_localMicPreviewLevel, snapshot.LocalMicPreviewLevel)
             || !AudioLevelsEqual(_localAudioLevel, snapshot.LocalAudioLevel)
             || _loopbackMode != snapshot.LoopbackMode
             || Math.Abs(_loopbackGain - snapshot.LoopbackGain) > 0.001
@@ -1415,6 +1632,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             _isMuted = snapshot.Muted;
             _isDeafened = snapshot.Deafened;
             _isTransmitting = snapshot.Transmitting;
+            _isPttActive = snapshot.PttActive;
+            _isPostVadGateOpen = nextPostVadGateOpen;
+            _localMicPreviewActive = snapshot.LocalMicPreviewActive;
+            _localMicPreviewLevel = snapshot.LocalMicPreviewLevel;
             _localAudioLevel = snapshot.LocalAudioLevel;
             _loopbackMode = snapshot.LoopbackMode;
             _loopbackGain = snapshot.LoopbackGain;
@@ -1699,11 +1920,20 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
     private void UpdateLocalParticipantLocked()
     {
+        bool canSpeak = LocalSpeakingResolver.Resolve(
+            connectionState: _connectionState,
+            isMuted: _isMuted,
+            isDeafened: _isDeafened,
+            isLoopbackActive: _loopbackMode != LoopbackMode.Off,
+            isTransmitting: _isTransmitting,
+            isPostVadGateOpen: _isPostVadGateOpen,
+            isLoopbackUplinkPaused: _loopbackUplinkPaused,
+            transmitMode: TransmitMode.VoiceActivity,
+            isPttActive: _isPttActive);
         var updated = new ParticipantState[_nativeParticipants.Count];
         for (int i = 0; i < _nativeParticipants.Count; i++)
         {
             ParticipantState current = _nativeParticipants[i];
-            bool canSpeak = _isTransmitting && !_isMuted && !_isDeafened;
             updated[i] = current.IsLocal
                 ? current with
                 {
@@ -1763,5 +1993,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         double LoopbackGain = LoopbackDefaults.DefaultGain,
         bool LoopbackUplinkPaused = false,
         float LoopbackAudioLevel = 0f,
-        LoopbackTelemetry? LoopbackTelemetry = null);
+        LoopbackTelemetry? LoopbackTelemetry = null,
+        bool PttActive = false,
+        bool LocalMicPreviewActive = false,
+        float LocalMicPreviewLevel = 0f);
 }

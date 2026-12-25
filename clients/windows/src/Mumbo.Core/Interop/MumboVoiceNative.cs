@@ -114,6 +114,19 @@ public static partial class MumboVoiceNative
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_loopback_gain")]
     private static partial int mumbo_voice_set_loopback_gain(nint handle, float gain);
 
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_start_local_mic_preview")]
+    private static partial int mumbo_voice_start_local_mic_preview(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_stop_local_mic_preview")]
+    private static partial int mumbo_voice_stop_local_mic_preview(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_is_local_mic_preview_active")]
+    [return: MarshalAs(UnmanagedType.I1)]
+    private static partial bool mumbo_voice_is_local_mic_preview_active(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_local_mic_preview_level")]
+    private static partial float mumbo_voice_local_mic_preview_level(nint handle);
+
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_free_string")]
     private static partial void mumbo_voice_free_string(nint ptr);
 
@@ -470,6 +483,30 @@ public static partial class MumboVoiceNative
     /// <summary>Sets loopback monitoring playback gain in [0.0, 1.0].</summary>
     public static int SetLoopbackGain(nint handle, float gain) =>
         handle == nint.Zero ? -1 : mumbo_voice_set_loopback_gain(handle, gain);
+
+    /// <summary>Acquires a local-only microphone preview lease (zero room uplink).</summary>
+    public static int StartLocalMicPreview(nint handle) =>
+        handle == nint.Zero ? -1 : mumbo_voice_start_local_mic_preview(handle);
+
+    /// <summary>Releases a local-only microphone preview lease.</summary>
+    public static int StopLocalMicPreview(nint handle) =>
+        handle == nint.Zero ? -1 : mumbo_voice_stop_local_mic_preview(handle);
+
+    /// <summary>Returns whether a local-only microphone preview lease is currently active.</summary>
+    public static bool IsLocalMicPreviewActive(nint handle) =>
+        handle != nint.Zero && mumbo_voice_is_local_mic_preview_active(handle);
+
+    /// <summary>Returns the latest normalized local-only microphone preview level in [0.0, 1.0].</summary>
+    public static float GetLocalMicPreviewLevel(nint handle)
+    {
+        if (handle == nint.Zero)
+        {
+            return 0f;
+        }
+
+        float level = mumbo_voice_local_mic_preview_level(handle);
+        return float.IsFinite(level) ? Math.Clamp(level, 0f, 1f) : 0f;
+    }
 
     private static string? ReadAndFreeNativeString(nint ptr)
     {

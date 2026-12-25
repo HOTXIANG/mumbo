@@ -67,6 +67,16 @@ public interface IVoiceTransport
 
     Task SetLoopbackGainAsync(double gain, CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
+
+    bool IsLocalMicPreviewActive => false;
+
+    float LocalMicPreviewLevel => 0f;
+
+    Task StartLocalMicPreviewAsync(CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+
+    Task StopLocalMicPreviewAsync(CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
 }
 
 /// <summary>
@@ -121,7 +131,19 @@ public sealed class MockVoiceTransport : IVoiceTransport
 
     public LoopbackTelemetry? LoopbackTelemetry { get; private set; }
 
+    public bool IsLocalMicPreviewActive => _localMicPreviewLeaseCount > 0;
+
+    public float LocalMicPreviewLevel => IsLocalMicPreviewActive ? _localMicPreviewLevel : 0f;
+
+    public bool IsPostVadGateOpen { get; private set; }
+
+    public bool IsPttActive { get; private set; }
+
+    public TransmitMode LocalTransmitMode { get; private set; } = TransmitMode.VoiceActivity;
+
     private float _loopbackAudioLevel;
+    private int _localMicPreviewLeaseCount;
+    private float _localMicPreviewLevel;
 
     public IReadOnlyList<ParticipantState> Participants => _participants.AsReadOnly();
 
@@ -178,11 +200,13 @@ public sealed class MockVoiceTransport : IVoiceTransport
         ArgumentNullException.ThrowIfNull(token);
         cancellationToken.ThrowIfCancellationRequested();
 
-        // Always stop any active loopback before joining a normal channel.
+        // Always stop any active loopback and local mic preview before joining a normal channel.
         LoopbackMode = LoopbackMode.Off;
         IsLoopbackUplinkPaused = false;
         _loopbackAudioLevel = 0f;
         LoopbackTelemetry = null;
+        _localMicPreviewLeaseCount = 0;
+        _localMicPreviewLevel = 0f;
 
         ConnectionState = VoiceConnectionState.Connected;
         ActiveChannelId = token.ChannelId;
@@ -191,7 +215,7 @@ public sealed class MockVoiceTransport : IVoiceTransport
         _participants.Add(new ParticipantState(
             Identity: token.Identity,
             DisplayName: string.IsNullOrWhiteSpace(token.DisplayName) ? token.Identity : token.DisplayName,
-            IsSpeaking: IsTransmitting && !IsMuted,
+            IsSpeaking: ResolveLocalSpeaking(),
             IsMuted: IsMuted,
             IsDeafened: IsDeafened,
             IsLocal: true));
@@ -208,10 +232,14 @@ public sealed class MockVoiceTransport : IVoiceTransport
         ActiveChannelId = null;
         ActiveRoomName = null;
         IsTransmitting = false;
+        IsPostVadGateOpen = false;
+        IsPttActive = false;
         LoopbackMode = LoopbackMode.Off;
         IsLoopbackUplinkPaused = false;
         _loopbackAudioLevel = 0f;
         LoopbackTelemetry = null;
+        _localMicPreviewLeaseCount = 0;
+        _localMicPreviewLevel = 0f;
         _participants.Clear();
 
         RaiseStateChanged();
@@ -321,8 +349,70 @@ public sealed class MockVoiceTransport : IVoiceTransport
         return Task.CompletedTask;
     }
 
+    public Task StartLocalMicPreviewAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        _localMicPreviewLeaseCount++;
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    public Task StopLocalMicPreviewAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_localMicPreviewLeaseCount > 0)
+        {
+            _localMicPreviewLeaseCount--;
+            if (_localMicPreviewLeaseCount == 0)
+            {
+                _localMicPreviewLevel = 0f;
+            }
+        }
+
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Updates the simulated local mic preview level for offline testing.</summary>
+    public void SetSimulatedLocalMicPreviewLevel(float level)
+    {
+        _localMicPreviewLevel = float.IsFinite(level) ? Math.Clamp(level, 0f, 1f) : 0f;
+        RaiseStateChanged();
+    }
+
+    /// <summary>Updates the simulated post-VAD gate state for offline testing.</summary>
+    public void SetPostVadGateOpen(bool open)
+    {
+        IsPostVadGateOpen = open;
+        UpdateLocalParticipant();
+        RaiseStateChanged();
+    }
+
+    /// <summary>Updates the simulated PTT active state and transmit mode for offline testing.</summary>
+    public void SetLocalGateState(TransmitMode mode, bool isPttActive, bool isPostVadGateOpen)
+    {
+        LocalTransmitMode = mode;
+        IsPttActive = isPttActive;
+        IsPostVadGateOpen = isPostVadGateOpen;
+        UpdateLocalParticipant();
+        RaiseStateChanged();
+    }
+
+    private bool ResolveLocalSpeaking() =>
+        LocalSpeakingResolver.Resolve(
+            connectionState: ConnectionState,
+            isMuted: IsMuted,
+            isDeafened: IsDeafened,
+            isLoopbackActive: LoopbackMode != LoopbackMode.Off,
+            isTransmitting: IsTransmitting,
+            isPostVadGateOpen: IsPostVadGateOpen,
+            isLoopbackUplinkPaused: IsLoopbackUplinkPaused,
+            transmitMode: LocalTransmitMode,
+            isPttActive: IsPttActive);
+
     private void UpdateLocalParticipant()
     {
+        bool isSpeaking = ResolveLocalSpeaking();
         for (int i = 0; i < _participants.Count; i++)
         {
             if (_participants[i].IsLocal)
@@ -332,7 +422,7 @@ public sealed class MockVoiceTransport : IVoiceTransport
                 {
                     IsMuted = IsMuted,
                     IsDeafened = IsDeafened,
-                    IsSpeaking = IsTransmitting && !IsMuted,
+                    IsSpeaking = isSpeaking,
                 };
             }
         }

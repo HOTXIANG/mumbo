@@ -101,6 +101,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private float _vadLowerThreshold = VadMeterZones.DefaultLowerThreshold;
     private float _vadUpperThreshold = VadMeterZones.DefaultUpperThreshold;
     private TransmitMode _transmitMode = TransmitMode.VoiceActivity;
+    private bool _isLocalPttActive;
     private ToastMessage? _latestToast;
     private CancellationTokenSource? _eventStreamCts;
     private Task? _eventStreamTask;
@@ -122,6 +123,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private bool _lastIsTransmitting;
     private bool _lastIsLocalServerMuted;
     private bool _lastIsLocalServerDeafened;
+    private bool _lastIsLocalSpeaking;
+    private bool _lastReportedLocalMicPreviewActive;
+    private float _lastReportedLocalMicPreviewLevel;
     private float _lastReportedLocalAudioLevel;
     private IReadOnlyList<ParticipantState> _lastParticipantsSnapshot = [];
     private LoopbackMode _lastReportedLoopbackMode = LoopbackMode.Off;
@@ -363,6 +367,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public bool IsServerLoopbackAvailable => LoopbackServerDisabledReason is null;
 
     public bool IsTransmitting => _transport.IsTransmitting;
+
+    public bool IsLocalMicPreviewActive => _transport.IsLocalMicPreviewActive;
+
+    public float LocalMicPreviewLevel => _transport.LocalMicPreviewLevel;
+
+    public bool IsLocalSpeaking => ResolveLocalSpeaking(GetLocalParticipant());
 
     public float LocalAudioLevel =>
         _transport is NativeVoiceTransport native
@@ -1218,6 +1228,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         SelectedChannelId = null;
         IsScreenShareEnabled = false;
         IsCameraEnabled = false;
+        _isLocalPttActive = false;
         SetLocalAudioLevel(0f);
         lock (_stateSync)
         {
@@ -1342,6 +1353,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
+            if (_transport.IsLocalMicPreviewActive)
+            {
+                await _transport.StopLocalMicPreviewAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             await _transport.ConnectAsync(token, cancellationToken).ConfigureAwait(false);
             SelectedChannelId = channelId;
             if (_transmitMode == TransmitMode.VoiceActivity && !_transport.IsMuted && !_transport.IsDeafened)
@@ -1384,6 +1400,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         string? previousName = ActiveChannel?.Name;
         IsScreenShareEnabled = false;
         IsCameraEnabled = false;
+        _isLocalPttActive = false;
         SetLocalAudioLevel(0f);
         await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(previousChannelId))
@@ -1396,8 +1413,27 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     {
         if (SetProperty(ref _transmitMode, mode))
         {
+            if (mode != TransmitMode.PushToTalk)
+            {
+                _isLocalPttActive = false;
+            }
+
             await SyncTransmitModeAsync(mode, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    public async Task StartLocalMicPreviewAsync(CancellationToken cancellationToken = default)
+    {
+        await _transport.StartLocalMicPreviewAsync(cancellationToken).ConfigureAwait(false);
+        OnPropertyChanged(nameof(IsLocalMicPreviewActive));
+        OnPropertyChanged(nameof(LocalMicPreviewLevel));
+    }
+
+    public async Task StopLocalMicPreviewAsync(CancellationToken cancellationToken = default)
+    {
+        await _transport.StopLocalMicPreviewAsync(cancellationToken).ConfigureAwait(false);
+        OnPropertyChanged(nameof(IsLocalMicPreviewActive));
+        OnPropertyChanged(nameof(LocalMicPreviewLevel));
     }
 
     public async Task ToggleMuteAsync(CancellationToken cancellationToken = default)
@@ -1432,9 +1468,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         if (active && (_transport.IsMuted || _transport.IsDeafened || IsLocalServerMuted || IsLocalServerDeafened))
         {
+            _isLocalPttActive = false;
             return;
         }
 
+        _isLocalPttActive = active;
         await TrySetTransmittingAsync(active, cancellationToken).ConfigureAwait(false);
     }
 
@@ -2099,11 +2137,23 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     && audioPreferences.TryGetValue(participant.Identity, out ParticipantAudioPreference? foundPref)
                     ? foundPref
                     : null;
+                bool resolvedSpeaking = isLocal
+                    ? LocalSpeakingResolver.Resolve(
+                        connectionState: voiceState,
+                        isMuted: participant.IsMuted,
+                        isDeafened: participant.IsDeafened,
+                        isLoopbackActive: false,
+                        isTransmitting: participant.IsSpeaking,
+                        isPostVadGateOpen: participant.IsSpeaking,
+                        isServerMuted: participant.IsServerMuted || serverMuted,
+                        isServerDeafened: participant.IsServerDeafened || serverDeafened)
+                    : participant.IsSpeaking;
                 bucket[participant.Identity] = participant with
                 {
                     DisplayName = string.IsNullOrWhiteSpace(participant.DisplayName)
                         ? participant.Identity
                         : participant.DisplayName,
+                    IsSpeaking = resolvedSpeaking,
                     IsLocal = isLocal,
                     IsServerMuted = participant.IsServerMuted || serverMuted,
                     IsServerDeafened = participant.IsServerDeafened || serverDeafened,
@@ -2402,6 +2452,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         bool isTransmitting = _transport.IsTransmitting;
         bool isLocalServerMuted = IsLocalServerMuted;
         bool isLocalServerDeafened = IsLocalServerDeafened;
+        bool isLocalSpeaking = IsLocalSpeaking;
+        bool localMicPreviewActive = _transport.IsLocalMicPreviewActive;
+        float localMicPreviewLevel = _transport.LocalMicPreviewLevel;
         float localAudioLevel = LocalAudioLevel;
         IReadOnlyList<ParticipantState> participants = _transport.Participants;
 
@@ -2446,6 +2499,24 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         {
             _lastIsLocalServerDeafened = isLocalServerDeafened;
             OnPropertyChanged(nameof(IsLocalServerDeafened));
+        }
+
+        if (_lastIsLocalSpeaking != isLocalSpeaking)
+        {
+            _lastIsLocalSpeaking = isLocalSpeaking;
+            OnPropertyChanged(nameof(IsLocalSpeaking));
+        }
+
+        if (_lastReportedLocalMicPreviewActive != localMicPreviewActive)
+        {
+            _lastReportedLocalMicPreviewActive = localMicPreviewActive;
+            OnPropertyChanged(nameof(IsLocalMicPreviewActive));
+        }
+
+        if (!AudioLevelsEqual(Volatile.Read(ref _lastReportedLocalMicPreviewLevel), localMicPreviewLevel))
+        {
+            Volatile.Write(ref _lastReportedLocalMicPreviewLevel, localMicPreviewLevel);
+            OnPropertyChanged(nameof(LocalMicPreviewLevel));
         }
 
         if (!AudioLevelsEqual(Volatile.Read(ref _lastReportedLocalAudioLevel), localAudioLevel))
@@ -2503,6 +2574,25 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         return true;
+    }
+
+    private bool ResolveLocalSpeaking(ParticipantState? localParticipant)
+    {
+        bool pttActive = _isLocalPttActive
+            || (_transport is NativeVoiceTransport native && native.IsPttActive)
+            || (_transport is MockVoiceTransport mock && mock.IsPttActive);
+        return LocalSpeakingResolver.Resolve(
+            connectionState: _transport.ConnectionState,
+            isMuted: _transport.IsMuted || (localParticipant?.IsMuted ?? false),
+            isDeafened: _transport.IsDeafened || (localParticipant?.IsDeafened ?? false),
+            isLoopbackActive: _loopbackMode != LoopbackMode.Off,
+            isTransmitting: _transport.IsTransmitting,
+            isPostVadGateOpen: localParticipant?.IsSpeaking ?? false,
+            isServerMuted: localParticipant?.IsServerMuted ?? false,
+            isServerDeafened: localParticipant?.IsServerDeafened ?? false,
+            isLoopbackUplinkPaused: _isLoopbackUplinkPaused,
+            transmitMode: _transmitMode,
+            isPttActive: pttActive);
     }
 
     private ParticipantState? GetLocalParticipant()

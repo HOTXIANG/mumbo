@@ -1,0 +1,481 @@
+import { useEffect } from "preact/hooks";
+import type { LoopbackMode } from "../loopback.ts";
+import type { WebTransmitMode } from "../session.ts";
+import type { PreferencesTab, ThemePreference, WebAppViewState } from "./state.ts";
+import { VAD_HOLD_MAX_MS, VAD_HOLD_MIN_MS, VOLUME_MAX, VOLUME_MIN } from "./state.ts";
+import { AudioMeterBar } from "./AudioMeterBar.tsx";
+import { LoopbackPanel } from "./LoopbackPanel.tsx";
+import {
+  IconAlert,
+  IconClose,
+  IconLock,
+  IconMoon,
+  IconSettings,
+  IconSliders,
+  IconSun,
+  IconWaveform,
+} from "./Icons.tsx";
+
+interface PreferencesModalProps {
+  state: WebAppViewState;
+  serverLoopbackDisabledReason: string | null;
+  onSelectTab: (tab: PreferencesTab) => void;
+  onThemeChange: (theme: ThemePreference) => void;
+  onInputDeviceChange: (deviceId: string | null) => void;
+  onOutputDeviceChange: (deviceId: string | null) => void;
+  onInputGainChange: (gain: number) => void;
+  onVadThresholdsChange: (lower: number, upper: number) => void;
+  onVadSilenceHoldChange: (holdMs: number) => void;
+  onTransmitModeChange: (mode: WebTransmitMode) => void;
+  onOutputVolumeChange: (volume: number) => void;
+  onLoopbackModeChange: (mode: LoopbackMode) => void;
+  onLoopbackGainChange: (gain: number) => void;
+  onLoopbackStop: () => void;
+  onOpenMixer: () => void;
+  onClose: () => void;
+}
+
+function previewStatusLabel(state: WebAppViewState): string {
+  if (state.isMuted || state.isDeafened) return "Muted";
+  switch (state.localMicPreview.status) {
+    case "active":
+      return state.localMicPreview.gateOpen ? "Live input · Gate open" : "Live input";
+    case "starting":
+      return "Opening microphone…";
+    case "denied":
+      return "Permission denied";
+    case "error":
+      return "Mic unavailable";
+    case "suspended":
+      return "Active voice call";
+    default:
+      return "Standby";
+  }
+}
+
+export function PreferencesModal({
+  state,
+  serverLoopbackDisabledReason,
+  onSelectTab,
+  onThemeChange,
+  onInputDeviceChange,
+  onOutputDeviceChange,
+  onInputGainChange,
+  onVadThresholdsChange,
+  onVadSilenceHoldChange,
+  onTransmitModeChange,
+  onOutputVolumeChange,
+  onLoopbackModeChange,
+  onLoopbackGainChange,
+  onLoopbackStop,
+  onOpenMixer,
+  onClose,
+}: PreferencesModalProps) {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  const audio = state.audioPrefs;
+  const preview = state.localMicPreview;
+  const inputGainPct = Math.round(audio.inputGain * 100);
+  const outputVolPct = Math.round(audio.outputVolume * 100);
+  const levelPct = Math.round(
+    (state.isMuted || state.isDeafened ? 0 : preview.level) * 100,
+  );
+  const lowerPct = Math.round(audio.vadLowerThreshold * 100);
+  const upperPct = Math.round(audio.vadUpperThreshold * 100);
+  const showPermissionBanner =
+    preview.status === "denied" || preview.status === "error";
+
+  return (
+    <div
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Preferences"
+      onClick={onClose}
+    >
+      <div class="prefs-modal" onClick={(e) => e.stopPropagation()}>
+        <header class="prefs-header">
+          <div class="prefs-title">
+            <IconSettings size={16} />
+            <h2>Preferences</h2>
+          </div>
+
+          <div class="prefs-tabs" role="tablist" aria-label="Preference categories">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={state.preferencesTab === "general"}
+              class={`prefs-tab-btn${state.preferencesTab === "general" ? " active" : ""}`}
+              onClick={() => onSelectTab("general")}
+            >
+              <IconSun size={13} />
+              <span>General</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={state.preferencesTab === "audio"}
+              class={`prefs-tab-btn${state.preferencesTab === "audio" ? " active" : ""}`}
+              onClick={() => onSelectTab("audio")}
+            >
+              <IconSliders size={13} />
+              <span>Audio</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="btn-ghost"
+            onClick={onClose}
+            aria-label="Close preferences"
+          >
+            <IconClose size={14} />
+          </button>
+        </header>
+
+        <div class="prefs-body">
+          {state.preferencesTab === "general" ? (
+            <div class="prefs-section-stack" role="tabpanel" aria-label="General preferences">
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">Appearance</h3>
+                <div class="prefs-segmented" role="group" aria-label="Theme selection">
+                  {(["system", "light", "dark"] as ThemePreference[]).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      class={`prefs-seg-btn${state.theme === mode ? " active" : ""}`}
+                      aria-pressed={state.theme === mode}
+                      onClick={() => onThemeChange(mode)}
+                    >
+                      {mode === "dark" ? <IconMoon size={12} /> : <IconSun size={12} />}
+                      <span>
+                        {mode === "system" ? "System" : mode === "light" ? "Light" : "Dark"}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">Connection</h3>
+                <div class="prefs-kv-row">
+                  <span>Server</span>
+                  <strong>{state.serverInfo?.name ?? "Disconnected"}</strong>
+                </div>
+                <div class="prefs-kv-row">
+                  <span>Control Plane</span>
+                  <span class="mono-val">{state.serverUrl}</span>
+                </div>
+                <div class="prefs-kv-row">
+                  <span>Control RTT</span>
+                  <span class="mono-val">
+                    {state.serverRttMs !== null ? `${state.serverRttMs} ms` : "—"}
+                  </span>
+                </div>
+                {state.serverInfo?.version && (
+                  <div class="prefs-kv-row">
+                    <span>Server Version</span>
+                    <span class="mono-val">{state.serverInfo.version}</span>
+                  </div>
+                )}
+              </section>
+
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">Security &amp; Encryption</h3>
+                <div class="prefs-kv-row">
+                  <span>Media Encryption</span>
+                  <span class={state.e2eeEnabled ? "tone-good" : ""}>
+                    {state.e2eeEnabled ? (
+                      <>
+                        <IconLock size={11} /> SFrame E2EE Active
+                      </>
+                    ) : (
+                      "DTLS/SRTP Transport"
+                    )}
+                  </span>
+                </div>
+                <p class="prefs-caption">
+                  All audio, VAD, transmit mode, and loopback settings are consolidated in the
+                  Audio tab.
+                </p>
+              </section>
+            </div>
+          ) : (
+            <div class="prefs-section-stack" role="tabpanel" aria-label="Audio preferences">
+              {showPermissionBanner && (
+                <div class="permission-banner" role="alert">
+                  <IconAlert size={15} />
+                  <span>
+                    {preview.permissionError ??
+                      "Microphone access is blocked. You can still adjust thresholds and mixer settings."}
+                  </span>
+                </div>
+              )}
+
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">Audio Devices</h3>
+                <div class="prefs-form-row">
+                  <label for="prefs-input-device">Input Device</label>
+                  <select
+                    id="prefs-input-device"
+                    class="glass-input prefs-select"
+                    value={audio.inputDeviceId ?? ""}
+                    onChange={(e) => {
+                      const val = (e.currentTarget as HTMLSelectElement).value;
+                      onInputDeviceChange(val || null);
+                    }}
+                  >
+                    <option value="">System Default</option>
+                    {preview.inputDevices.map((dev) => (
+                      <option key={dev.deviceId} value={dev.deviceId}>
+                        {dev.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div class="prefs-form-row">
+                  <label for="prefs-output-device">Output Device</label>
+                  <select
+                    id="prefs-output-device"
+                    class="glass-input prefs-select"
+                    value={audio.outputDeviceId ?? ""}
+                    onChange={(e) => {
+                      const val = (e.currentTarget as HTMLSelectElement).value;
+                      onOutputDeviceChange(val || null);
+                    }}
+                  >
+                    <option value="">System Default</option>
+                    {preview.outputDevices.map((dev) => (
+                      <option key={dev.deviceId} value={dev.deviceId}>
+                        {dev.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div class="prefs-kv-row">
+                  <span>Sample Rate</span>
+                  <span class="mono-val">48 kHz (locked)</span>
+                </div>
+              </section>
+
+              <section class="prefs-card">
+                <div class="prefs-card-header-row">
+                  <h3 class="prefs-card-title">Microphone Meter</h3>
+                  <span class="prefs-meter-status">
+                    {previewStatusLabel(state)} · <span class="mono-val">{levelPct}%</span>
+                  </span>
+                </div>
+
+                <AudioMeterBar
+                  level={preview.level}
+                  lowerThreshold={audio.vadLowerThreshold}
+                  upperThreshold={audio.vadUpperThreshold}
+                  heightPx={20}
+                  muted={state.isMuted || state.isDeafened}
+                  gateOpen={preview.gateOpen}
+                  label="Microphone live input level"
+                />
+
+                <div class="prefs-slider-block">
+                  <div class="prefs-slider-header">
+                    <label for="prefs-input-gain">Input Mic Gain</label>
+                    <div class="prefs-slider-val-row">
+                      <span class={`mono-val${inputGainPct === 100 ? " tone-accent" : ""}`}>
+                        {inputGainPct}%
+                      </span>
+                      {inputGainPct !== 100 && (
+                        <button
+                          type="button"
+                          class="prefs-reset-btn"
+                          onClick={() => onInputGainChange(1.0)}
+                        >
+                          100%
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <input
+                    id="prefs-input-gain"
+                    type="range"
+                    min={VOLUME_MIN}
+                    max={VOLUME_MAX}
+                    step={0.05}
+                    value={audio.inputGain}
+                    onInput={(e) =>
+                      onInputGainChange(Number((e.currentTarget as HTMLInputElement).value))
+                    }
+                  />
+                  {inputGainPct > 100 && (
+                    <span class="prefs-caption">
+                      Boost above 100% applies soft limiting to prevent digital clipping.
+                    </span>
+                  )}
+                </div>
+
+                <div class="prefs-slider-block">
+                  <div class="prefs-slider-header">
+                    <label for="prefs-vad-lower">Silence Below</label>
+                    <span class="mono-val">{lowerPct}%</span>
+                  </div>
+                  <input
+                    id="prefs-vad-lower"
+                    type="range"
+                    min={0}
+                    max={0.95}
+                    step={0.01}
+                    value={audio.vadLowerThreshold}
+                    onInput={(e) =>
+                      onVadThresholdsChange(
+                        Number((e.currentTarget as HTMLInputElement).value),
+                        audio.vadUpperThreshold,
+                      )
+                    }
+                  />
+                </div>
+
+                <div class="prefs-slider-block">
+                  <div class="prefs-slider-header">
+                    <label for="prefs-vad-upper">Speech Above</label>
+                    <span class="mono-val">{upperPct}%</span>
+                  </div>
+                  <input
+                    id="prefs-vad-upper"
+                    type="range"
+                    min={0.02}
+                    max={1}
+                    step={0.01}
+                    value={audio.vadUpperThreshold}
+                    onInput={(e) =>
+                      onVadThresholdsChange(
+                        audio.vadLowerThreshold,
+                        Number((e.currentTarget as HTMLInputElement).value),
+                      )
+                    }
+                  />
+                </div>
+
+                <div class="prefs-slider-block">
+                  <div class="prefs-slider-header">
+                    <label for="prefs-vad-hold">Silence Hold</label>
+                    <span class="mono-val">{audio.vadSilenceHoldMs} ms</span>
+                  </div>
+                  <input
+                    id="prefs-vad-hold"
+                    type="range"
+                    min={VAD_HOLD_MIN_MS}
+                    max={VAD_HOLD_MAX_MS}
+                    step={10}
+                    value={audio.vadSilenceHoldMs}
+                    onInput={(e) =>
+                      onVadSilenceHoldChange(Number((e.currentTarget as HTMLInputElement).value))
+                    }
+                  />
+                </div>
+              </section>
+
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">Transmit Mode</h3>
+                <div class="prefs-segmented" role="group" aria-label="Transmit mode">
+                  <button
+                    type="button"
+                    class={`prefs-seg-btn${state.transmitMode === "vad" ? " active" : ""}`}
+                    aria-pressed={state.transmitMode === "vad"}
+                    onClick={() => onTransmitModeChange("vad")}
+                  >
+                    Voice Activity
+                  </button>
+                  <button
+                    type="button"
+                    class={`prefs-seg-btn${state.transmitMode === "ptt" ? " active" : ""}`}
+                    aria-pressed={state.transmitMode === "ptt"}
+                    onClick={() => onTransmitModeChange("ptt")}
+                  >
+                    Push to Talk
+                  </button>
+                </div>
+                <p class="prefs-caption">
+                  {state.transmitMode === "ptt"
+                    ? "Hold Space or the floating PTT button to open the microphone gate."
+                    : "Automatically opens transmission when input crosses the Speech Above threshold."}
+                </p>
+              </section>
+
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">Output</h3>
+                <div class="prefs-slider-block">
+                  <div class="prefs-slider-header">
+                    <label for="prefs-output-volume">Output Volume</label>
+                    <div class="prefs-slider-val-row">
+                      <span class={`mono-val${outputVolPct === 100 ? " tone-accent" : ""}`}>
+                        {outputVolPct}%
+                      </span>
+                      {outputVolPct !== 100 && (
+                        <button
+                          type="button"
+                          class="prefs-reset-btn"
+                          onClick={() => onOutputVolumeChange(1.0)}
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <input
+                    id="prefs-output-volume"
+                    type="range"
+                    min={VOLUME_MIN}
+                    max={VOLUME_MAX}
+                    step={0.01}
+                    value={audio.outputVolume}
+                    onInput={(e) =>
+                      onOutputVolumeChange(Number((e.currentTarget as HTMLInputElement).value))
+                    }
+                  />
+                </div>
+              </section>
+
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">Audio Loopback Test</h3>
+                <LoopbackPanel
+                  embedded
+                  loopback={state.loopback}
+                  isDeafened={state.isDeafened}
+                  serverDisabledReason={serverLoopbackDisabledReason}
+                  onSelectMode={onLoopbackModeChange}
+                  onGainChange={onLoopbackGainChange}
+                  onStop={onLoopbackStop}
+                />
+              </section>
+
+              <section class="prefs-card">
+                <div class="prefs-card-header-row">
+                  <div>
+                    <h3 class="prefs-card-title">Audio Rack</h3>
+                    <p class="prefs-caption">
+                      Open the standalone multi-track mixer page for IN, MON, M1, and M2 routing.
+                    </p>
+                  </div>
+                  <button type="button" class="btn-glass-pill" onClick={onOpenMixer}>
+                    <IconWaveform size={13} />
+                    <span>Open Audio Plugin Mixer…</span>
+                  </button>
+                </div>
+              </section>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

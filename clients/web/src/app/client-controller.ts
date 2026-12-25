@@ -10,6 +10,7 @@ import {
   MumboWebClientMCPBridge,
   MUMBO_REALTIME_TOPICS,
   MUMBO_STREAM_LIMITS,
+  resolveLocalSpeakingState,
 } from "../index.ts";
 import type {
   Channel,
@@ -37,20 +38,32 @@ import {
 import type { WebTransmitMode, WebVoiceSessionSnapshot } from "../session.ts";
 import {
   CHAT_OPTIMISTIC_TIMEOUT_MS,
+  DEFAULT_MIXER_TRACKS,
   INITIAL_WEB_APP_STATE,
   TOAST_CHAT_DURATION_MS,
   TOAST_SYSTEM_DURATION_MS,
   applyPublicEvent,
+  clampSilenceHoldMs,
+  clampVadThresholds,
   sanitizeIdentity,
   snapVolumeGain,
 } from "./state.ts";
 import type {
   ChatMessageEntry,
+  MixerTrackId,
+  MixerTrackState,
+  PreferencesTab,
   ThemePreference,
   ToastNotice,
   ToastTone,
   WebAppViewState,
+  WorkspacePage,
 } from "./state.ts";
+import { LocalMicPreviewController } from "./local-mic-preview.ts";
+import type { LocalMicPreviewDeps } from "./local-mic-preview.ts";
+
+export const PREFERENCES_AUDIO_LEASE = "preferences:audio";
+export const AUDIO_MIXER_LEASE = "audio-mixer";
 
 export interface MumboWebClientControllerOptions {
   transport: LiveKitWebVoiceTransport;
@@ -58,6 +71,8 @@ export interface MumboWebClientControllerOptions {
   fetchImpl?: typeof fetch;
   attachMcpBridge?: boolean;
   initialHref?: string;
+  localMicPreview?: LocalMicPreviewController;
+  localMicPreviewDeps?: LocalMicPreviewDeps;
 }
 
 export class MumboWebClientController {
@@ -67,6 +82,7 @@ export class MumboWebClientController {
   private readonly mcpBridge: MumboWebClientMCPBridge;
   private readonly localLoopback: WebAudioLocalLoopbackEngine;
   private readonly serverLoopback: DualRoomServerLoopbackEngine | null;
+  private readonly localMicPreview: LocalMicPreviewController;
   private readonly listeners = new Set<(state: WebAppViewState) => void>();
   private readonly toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingChatTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -74,7 +90,13 @@ export class MumboWebClientController {
 
   private api: MumboAPIClient | null = null;
   private eventStream: MumboEventStreamClient | null = null;
-  private state: WebAppViewState = { ...INITIAL_WEB_APP_STATE };
+  private state: WebAppViewState = {
+    ...INITIAL_WEB_APP_STATE,
+    audioPrefs: { ...INITIAL_WEB_APP_STATE.audioPrefs },
+    localMicPreview: { ...INITIAL_WEB_APP_STATE.localMicPreview, inputDevices: [], outputDevices: [] },
+    mixerTracks: DEFAULT_MIXER_TRACKS.map((t) => ({ ...t })),
+  };
+  private rawActiveSpeakerIds: string[] = [];
   private disposed = false;
   private serverConnectGen = 0;
   private loopbackGen = 0;
@@ -82,6 +104,7 @@ export class MumboWebClientController {
   private nextMsgSeq = 1;
   private unsubSession?: () => void;
   private unsubExtended?: () => void;
+  private unsubMicPreview?: () => void;
   private unloadHandler?: () => void;
 
   constructor(options: MumboWebClientControllerOptions) {
@@ -90,6 +113,8 @@ export class MumboWebClientController {
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
     this.mcpBridge = new MumboWebClientMCPBridge({ platform: "web" });
     this.localLoopback = new WebAudioLocalLoopbackEngine();
+    this.localMicPreview =
+      options.localMicPreview ?? new LocalMicPreviewController(options.localMicPreviewDeps);
     this.serverLoopback = options.roomFactory
       ? new DualRoomServerLoopbackEngine(options.roomFactory, (telemetry) => {
           if (this.state.loopback.mode === "server") {
@@ -100,6 +125,7 @@ export class MumboWebClientController {
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       this.unloadHandler = () => {
         void this.stopLoopback();
+        void this.localMicPreview.stopAll();
       };
       window.addEventListener("pagehide", this.unloadHandler);
       window.addEventListener("beforeunload", this.unloadHandler);
@@ -129,6 +155,9 @@ export class MumboWebClientController {
     this.unsubExtended = this.transport.subscribeExtended((ext) => {
       this.handleExtendedSnapshot(ext);
     });
+    this.unsubMicPreview = this.localMicPreview.subscribe((preview) => {
+      this.patch({ localMicPreview: preview });
+    });
   }
 
   getState(): WebAppViewState {
@@ -150,6 +179,173 @@ export class MumboWebClientController {
 
   setTheme(theme: ThemePreference): void {
     this.patch({ theme });
+  }
+
+  openPreferences(tab: PreferencesTab = "general"): void {
+    this.patch({ preferencesOpen: true, preferencesTab: tab });
+    this.syncLocalMicPreviewLeases();
+    if (tab === "audio") {
+      void this.localMicPreview.refreshDevices();
+    }
+  }
+
+  closePreferences(): void {
+    this.patch({ preferencesOpen: false });
+    this.syncLocalMicPreviewLeases();
+  }
+
+  setPreferencesTab(tab: PreferencesTab): void {
+    if (this.state.preferencesTab === tab) return;
+    this.patch({ preferencesTab: tab });
+    this.syncLocalMicPreviewLeases();
+    if (tab === "audio" && this.state.preferencesOpen) {
+      void this.localMicPreview.refreshDevices();
+    }
+  }
+
+  setWorkspacePage(page: WorkspacePage): void {
+    if (this.state.workspacePage === page) return;
+    this.patch({ workspacePage: page });
+    this.syncLocalMicPreviewLeases();
+    if (page === "mixer") {
+      void this.localMicPreview.refreshDevices();
+    }
+  }
+
+  toggleMixerPage(): void {
+    this.setWorkspacePage(this.state.workspacePage === "mixer" ? "channels" : "mixer");
+  }
+
+  selectMixerTrack(trackId: MixerTrackId): void {
+    this.patch({ selectedMixerTrackId: trackId });
+  }
+
+  updateMixerTrack(
+    trackId: MixerTrackId,
+    partial: Partial<Pick<MixerTrackState, "gain" | "muted" | "bypassed">>,
+  ): void {
+    const mixerTracks = this.state.mixerTracks.map((track) => {
+      if (track.id !== trackId) return track;
+      return {
+        ...track,
+        gain: partial.gain !== undefined ? snapVolumeGain(partial.gain) : track.gain,
+        muted: partial.muted !== undefined ? partial.muted : track.muted,
+        bypassed: partial.bypassed !== undefined ? partial.bypassed : track.bypassed,
+      };
+    });
+    this.patch({ mixerTracks });
+  }
+
+  resetMixerTracks(): void {
+    this.patch({ mixerTracks: DEFAULT_MIXER_TRACKS.map((t) => ({ ...t })) });
+  }
+
+  async setInputDeviceId(deviceId: string | null): Promise<void> {
+    const normalized = deviceId && deviceId.trim().length > 0 ? deviceId.trim() : null;
+    this.patch({
+      audioPrefs: { ...this.state.audioPrefs, inputDeviceId: normalized },
+    });
+    await this.localMicPreview.setInputDeviceId(normalized);
+  }
+
+  setOutputDeviceId(deviceId: string | null): void {
+    const normalized = deviceId && deviceId.trim().length > 0 ? deviceId.trim() : null;
+    this.patch({
+      audioPrefs: { ...this.state.audioPrefs, outputDeviceId: normalized },
+    });
+  }
+
+  setInputGain(rawGain: number): void {
+    const inputGain = snapVolumeGain(rawGain);
+    this.localMicPreview.setInputGain(inputGain);
+    this.patch({
+      audioPrefs: { ...this.state.audioPrefs, inputGain },
+    });
+  }
+
+  setVadThresholds(rawLower: number, rawUpper: number): void {
+    const { lower, upper } = clampVadThresholds(rawLower, rawUpper);
+    this.localMicPreview.setVadThresholds({ lower, upper });
+    this.patch({
+      audioPrefs: {
+        ...this.state.audioPrefs,
+        vadLowerThreshold: lower,
+        vadUpperThreshold: upper,
+      },
+    });
+  }
+
+  setVadSilenceHoldMs(rawMs: number): void {
+    const vadSilenceHoldMs = clampSilenceHoldMs(rawMs);
+    this.localMicPreview.setVadThresholds({ holdMs: vadSilenceHoldMs });
+    this.patch({
+      audioPrefs: { ...this.state.audioPrefs, vadSilenceHoldMs },
+    });
+  }
+
+  setOutputVolume(rawVolume: number): void {
+    const outputVolume = snapVolumeGain(rawVolume);
+    this.patch({
+      audioPrefs: { ...this.state.audioPrefs, outputVolume },
+    });
+  }
+
+  async refreshAudioDevices(): Promise<void> {
+    await this.localMicPreview.refreshDevices();
+  }
+
+  /**
+   * Updates the post-VAD / post-PTT capture gate state and strictly resolves
+   * `isLocalSpeaking` via `resolveLocalSpeakingState(...)`.
+   */
+  setLocalAudioGateState(params: { isGateOpen?: boolean; isProcessorActive?: boolean }): boolean {
+    const localGateOpen = params.isGateOpen ?? this.state.localGateOpen;
+    const isLocalProcessorActive = params.isProcessorActive ?? this.state.isLocalProcessorActive;
+    // Update local fields before notifying transport so any synchronous extended snapshot sees them.
+    this.state = {
+      ...this.state,
+      localGateOpen,
+      isLocalProcessorActive,
+    };
+    this.transport.setLocalAudioGateState?.({
+      isGateOpen: localGateOpen,
+      isProcessorActive: isLocalProcessorActive,
+      loopbackMode: this.state.loopback.mode,
+      transmitMode: this.state.transmitMode,
+      isPttPressed: this.state.isPttPressed,
+    });
+    const isLocalSpeaking = this.computeLocalSpeaking({
+      localGateOpen,
+      isLocalProcessorActive,
+    });
+    const activeSpeakerIds = this.filterSpeakersForLocalState(
+      this.rawActiveSpeakerIds,
+      isLocalSpeaking,
+    );
+    this.patch({
+      localGateOpen,
+      isLocalProcessorActive,
+      isLocalSpeaking,
+      activeSpeakerIds,
+    });
+    return isLocalSpeaking;
+  }
+
+  private syncLocalMicPreviewLeases(): void {
+    const wantsPrefsAudio = this.state.preferencesOpen && this.state.preferencesTab === "audio";
+    const wantsMixer = this.state.workspacePage === "mixer";
+
+    if (wantsPrefsAudio) {
+      this.localMicPreview.acquire(PREFERENCES_AUDIO_LEASE);
+    } else {
+      this.localMicPreview.release(PREFERENCES_AUDIO_LEASE);
+    }
+
+    if (wantsMixer) {
+      this.localMicPreview.acquire(AUDIO_MIXER_LEASE);
+    } else {
+      this.localMicPreview.release(AUDIO_MIXER_LEASE);
+    }
   }
 
   setServerUrl(serverUrl: string): void {
@@ -320,6 +516,7 @@ export class MumboWebClientController {
 
     try {
       await this.stopLoopback();
+      await this.localMicPreview.suspendForVoiceCall();
       const join = await this.api.requestJoinToken(targetId, {
         identity,
         display_name: displayName,
@@ -344,6 +541,7 @@ export class MumboWebClientController {
       this.pushToast("success", `Joined ${channelName}`);
       return true;
     } catch (err) {
+      await this.localMicPreview.resumeFromVoiceCall();
       const message = err instanceof Error ? err.message : "Unable to join channel";
       this.pushToast("error", "Join failed", message);
       return false;
@@ -360,6 +558,7 @@ export class MumboWebClientController {
       // Ignore disconnect errors during teardown.
     }
     this.mcpBridge.setMediaQoS(null);
+    this.rawActiveSpeakerIds = [];
     this.patch({
       joinedChannelId: null,
       joinedRoomName: null,
@@ -367,8 +566,11 @@ export class MumboWebClientController {
       qos: null,
       connectionQuality: "unknown",
       activeSpeakerIds: [],
+      isLocalSpeaking: false,
+      localGateOpen: false,
       isRecording: false,
     });
+    await this.localMicPreview.resumeFromVoiceCall();
     if (prevChannelId) {
       this.appendSystemMessage(prevChannelId, `Left ${this.resolveChannelName(prevChannelId)}`);
     }
@@ -377,6 +579,7 @@ export class MumboWebClientController {
 
   async disconnectServer(): Promise<void> {
     await this.stopLoopback();
+    await this.localMicPreview.stopAll();
     this.serverConnectGen += 1;
     this.stopEventStream();
     this.clearStreamHandlers();
@@ -389,6 +592,7 @@ export class MumboWebClientController {
     }
     this.api = null;
     this.mcpBridge.setMediaQoS(null);
+    this.rawActiveSpeakerIds = [];
     this.patch({
       serverConnected: false,
       serverConnecting: false,
@@ -400,6 +604,10 @@ export class MumboWebClientController {
       joinedRoomName: null,
       qos: null,
       activeSpeakerIds: [],
+      isLocalSpeaking: false,
+      localGateOpen: false,
+      workspacePage: "channels",
+      preferencesOpen: false,
       isRecording: false,
       e2eeEnabled: false,
       connectionQuality: "unknown",
@@ -577,11 +785,22 @@ export class MumboWebClientController {
   }
 
   private patchLoopback(partial: Partial<LoopbackStateSnapshot>): void {
+    const loopback = {
+      ...this.state.loopback,
+      ...partial,
+    };
+    this.transport.setLocalAudioGateState?.({
+      loopbackMode: loopback.mode,
+    });
+    const isLocalSpeaking = this.computeLocalSpeaking({ loopback });
+    const activeSpeakerIds = this.filterSpeakersForLocalState(
+      this.rawActiveSpeakerIds,
+      isLocalSpeaking,
+    );
     this.patch({
-      loopback: {
-        ...this.state.loopback,
-        ...partial,
-      },
+      loopback,
+      isLocalSpeaking,
+      activeSpeakerIds,
     });
   }
 
@@ -714,6 +933,8 @@ export class MumboWebClientController {
     this.clearStreamHandlers();
     this.unsubSession?.();
     this.unsubExtended?.();
+    this.unsubMicPreview?.();
+    this.localMicPreview.dispose();
     this.session.dispose();
     for (const timer of this.toastTimers.values()) clearTimeout(timer);
     this.toastTimers.clear();
@@ -794,22 +1015,85 @@ export class MumboWebClientController {
     }
   }
 
+  private computeLocalSpeaking(overrides?: Partial<WebAppViewState>): boolean {
+    const s = overrides ? { ...this.state, ...overrides } : this.state;
+    return resolveLocalSpeakingState({
+      connectionStatus: s.connectionState.status,
+      isMicrophoneEnabled: !s.isMuted,
+      isChannelUplinkPaused: s.loopback.uplinkPaused,
+      loopbackMode: s.loopback.mode,
+      isLocallyMuted: s.isMuted,
+      isLocallyDeafened: s.isDeafened,
+      transmitMode: s.transmitMode,
+      isPttActive: s.isPttPressed,
+      isProcessorActive: s.isLocalProcessorActive,
+      isGateOpen: s.localGateOpen,
+    });
+  }
+
+  private filterSpeakersForLocalState(
+    speakerIds: readonly string[],
+    isLocalSpeaking: boolean,
+  ): string[] {
+    const localId = this.state.identity;
+    const filtered = localId
+      ? speakerIds.filter((id) => id !== localId)
+      : [...speakerIds];
+    if (localId && isLocalSpeaking) {
+      filtered.push(localId);
+    }
+    return filtered;
+  }
+
   private handleSessionSnapshot(snap: WebVoiceSessionSnapshot): void {
-    this.patch({
+    this.transport.setLocalAudioGateState?.({
+      transmitMode: snap.transmit_mode,
+      isPttPressed: snap.is_ptt_pressed,
+      loopbackMode: this.state.loopback.mode,
+    });
+    const nextLocalGateOpen =
+      snap.connection_state.status === "disconnected" || snap.is_muted || snap.is_deafened
+        ? false
+        : this.state.localGateOpen;
+    const nextPartial: Partial<WebAppViewState> = {
       connectionState: snap.connection_state,
       isMuted: snap.is_muted,
       isDeafened: snap.is_deafened,
       transmitMode: snap.transmit_mode,
       isPttPressed: snap.is_ptt_pressed,
+      localGateOpen: nextLocalGateOpen,
       joinedChannelId: snap.connection_state.status === "disconnected" ? null : (snap.channel_id ?? this.state.joinedChannelId),
       joinedRoomName: snap.connection_state.status === "disconnected" ? null : (snap.room_name ?? this.state.joinedRoomName),
+    };
+    const isLocalSpeaking = this.computeLocalSpeaking(nextPartial);
+    const activeSpeakerIds = this.filterSpeakersForLocalState(
+      this.rawActiveSpeakerIds,
+      isLocalSpeaking,
+    );
+    this.patch({
+      ...nextPartial,
+      isLocalSpeaking,
+      activeSpeakerIds,
     });
   }
 
   private handleExtendedSnapshot(ext: LiveKitExtendedSnapshot): void {
+    this.rawActiveSpeakerIds = [...ext.active_speaker_identities];
+    const isLocalSpeaking = this.computeLocalSpeaking({
+      connectionState: ext.connection_state,
+      isMuted: ext.is_muted,
+      isDeafened: ext.is_deafened,
+      transmitMode: ext.transmit_mode,
+      isPttPressed: ext.is_ptt_pressed,
+    });
+    const activeSpeakerIds = this.filterSpeakersForLocalState(
+      this.rawActiveSpeakerIds,
+      isLocalSpeaking,
+    );
     this.patch({
       isRecording: ext.is_recording,
-      activeSpeakerIds: ext.active_speaker_identities,
+      isLocalSpeaking,
+      activeSpeakerIds,
       connectionQuality: ext.connection_quality,
       e2eeEnabled: ext.e2ee_enabled,
     });

@@ -481,6 +481,8 @@ struct SharedRoomState {
     selected_output_device_id: Option<String>,
     last_audio_error: Option<String>,
     input_gate: AudioTransmitGate,
+    input_gate_processed: bool,
+    loopback_active: bool,
     e2ee: E2eeSessionController,
     channel_switch_validator: ChannelSwitchValidator,
     channel_switch_inbox: ChannelSwitchInbox,
@@ -504,6 +506,8 @@ impl SharedRoomState {
             selected_output_device_id: None,
             last_audio_error: None,
             input_gate: AudioTransmitGate::new(VadConfig::default()),
+            input_gate_processed: false,
+            loopback_active: false,
             e2ee: E2eeSessionController::new(),
             channel_switch_validator: ChannelSwitchValidator::default(),
             channel_switch_inbox: ChannelSwitchInbox::default(),
@@ -578,6 +582,8 @@ impl SharedRoomState {
         self.transmitting = false;
         self.recording_active = false;
         self.input_gate.reset_session();
+        self.input_gate_processed = false;
+        self.loopback_active = false;
         self.e2ee.clear_and_zeroize();
         self.channel_switch_validator.reset();
         self.channel_switch_inbox.clear();
@@ -927,6 +933,7 @@ pub struct LiveKitVoiceAdapter {
     local_meter_suppressed: Arc<AtomicBool>,
     e2ee_key_provider: Option<KeyProvider>,
     loopback: LoopbackRuntime,
+    mic_preview: LocalMicPreviewController,
 }
 
 /// Active local or dual-peer LiveKit SFU loopback state inside [`LiveKitVoiceAdapter`].
@@ -1031,6 +1038,7 @@ impl LiveKitVoiceAdapter {
             local_meter_suppressed: Arc::new(AtomicBool::new(true)),
             e2ee_key_provider: None,
             loopback: LoopbackRuntime::new(),
+            mic_preview: LocalMicPreviewController::new(),
         }
     }
 
@@ -1595,6 +1603,9 @@ impl LiveKitVoiceAdapter {
             self.loopback.active_session_id = None;
             self.loopback.uplink_paused = false;
             self.loopback.mode = LoopbackMode::Off;
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.loopback_active = false;
+            }
         }
         Ok(())
     }
@@ -1605,6 +1616,7 @@ impl LiveKitVoiceAdapter {
         if let Ok(mut shared) = self.shared.lock() {
             shared.transmitting = false;
             shared.recording_active = false;
+            shared.loopback_active = true;
             shared.sync_local_participant();
         }
         self.sync_local_meter_suppression();
@@ -1818,6 +1830,7 @@ impl LiveKitVoiceAdapter {
         };
         let (muted, deafened) = (shared.options.muted, shared.options.deafened);
         shared.input_gate.sync_flags(muted, deafened);
+        shared.input_gate_processed = true;
         shared
             .input_gate
             .process_pcm_frame_in_place(samples, delta_ms)
@@ -1897,9 +1910,10 @@ impl LiveKitVoiceAdapter {
         params: VoiceJoinParams,
         options: VoiceMediaOptions,
     ) -> Result<(), VoiceError> {
-        // Always tear down any active loopback session before joining a normal channel
-        // to avoid dual-producer mic capture races.
+        // Always tear down any active loopback or local mic preview lease before
+        // joining a normal channel to avoid dual-producer mic capture races.
         self.stop_loopback_async().await;
+        self.mic_preview.force_stop();
         {
             let shared = self
                 .shared
@@ -3115,16 +3129,35 @@ async fn run_room_event_loop(
                     state.options.muted || state.options.deafened || !state.transmitting;
                 state.server_speakers.clear();
                 for (id, level) in &speaker_map {
-                    if local_id.as_deref() == Some(id.as_str()) && local_suppressed {
+                    if local_id.as_deref() == Some(id.as_str()) {
+                        // Never allow lagged server `ActiveSpeakersChanged` to light up
+                        // the local participant's talking state.
                         continue;
                     }
                     state.server_speakers.insert(id.clone(), (true, *level));
                 }
+                let local_speaking = resolve_local_speaking(LocalSpeakingInputs {
+                    connected: matches!(state.state, VoiceConnectionState::Connected),
+                    is_muted: state.options.muted,
+                    is_deafened: state.options.deafened,
+                    transmitting: state.transmitting,
+                    loopback_active: state.loopback_active,
+                    transmit_mode: state.input_gate.mode(),
+                    ptt_active: state.input_gate.is_ptt_active(),
+                    processor_active: true,
+                    gate_open: if state.input_gate_processed {
+                        state.input_gate.is_open()
+                    } else {
+                        state.transmitting
+                    },
+                });
                 for p in &mut state.participants {
                     let is_local = local_id.as_deref() == Some(p.identity.as_str());
-                    if is_local && local_suppressed {
-                        p.is_speaking = false;
-                        p.audio_level = 0.0;
+                    if is_local {
+                        p.is_speaking = local_speaking;
+                        if local_suppressed || state.loopback_active {
+                            p.audio_level = 0.0;
+                        }
                     } else if let Some(&level) = speaker_map.get(&p.identity) {
                         p.is_speaking = true;
                         p.audio_level = level;
@@ -3304,8 +3337,27 @@ impl VoiceTransport for LiveKitVoiceAdapter {
         let connected = matches!(shared.state, VoiceConnectionState::Connected);
         let now_ms = meter_now_ms(shared.meter_origin);
         let local_id = shared.active_join.as_ref().map(|j| j.identity.as_str());
-        let local_suppressed =
-            !connected || shared.options.muted || shared.options.deafened || !shared.transmitting;
+        let loopback_active = shared.loopback_active || self.loopback.mode != LoopbackMode::Off;
+        let local_suppressed = !connected
+            || shared.options.muted
+            || shared.options.deafened
+            || !shared.transmitting
+            || loopback_active;
+        let local_speaking = resolve_local_speaking(LocalSpeakingInputs {
+            connected,
+            is_muted: shared.options.muted,
+            is_deafened: shared.options.deafened,
+            transmitting: shared.transmitting,
+            loopback_active,
+            transmit_mode: shared.input_gate.mode(),
+            ptt_active: shared.input_gate.is_ptt_active(),
+            processor_active: true,
+            gate_open: if shared.input_gate_processed {
+                shared.input_gate.is_open()
+            } else {
+                shared.transmitting
+            },
+        });
         let deafened = shared.options.deafened;
 
         shared
@@ -3319,12 +3371,10 @@ impl VoiceTransport for LiveKitVoiceAdapter {
                     .copied()
                     .unwrap_or((p.is_speaking, p.audio_level));
                 let (level, speaking) = if local_id == Some(p.identity.as_str()) {
-                    self.local_meter.fused_state(
-                        now_ms,
-                        server_speaking,
-                        server_level,
-                        local_suppressed,
-                    )
+                    let (meter_level, _) =
+                        self.local_meter
+                            .fused_state(now_ms, false, server_level, local_suppressed);
+                    (meter_level, local_speaking)
                 } else {
                     self.remote_audio.fused_participant_state(
                         &p.identity,
@@ -3601,6 +3651,28 @@ impl VoiceTransport for LiveKitVoiceAdapter {
                 Err(err)
             }
         }
+    }
+
+    fn start_local_mic_preview(&mut self) -> Result<bool, VoiceError> {
+        let selected = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|s| s.selected_input_device_id.clone());
+        self.mic_preview.set_input_device(selected.as_deref());
+        Ok(self.mic_preview.acquire())
+    }
+
+    fn stop_local_mic_preview(&mut self) -> Result<bool, VoiceError> {
+        Ok(self.mic_preview.release())
+    }
+
+    fn is_local_mic_preview_active(&self) -> bool {
+        self.mic_preview.is_active()
+    }
+
+    fn local_mic_preview_level(&self) -> f32 {
+        self.mic_preview.level()
     }
 }
 
