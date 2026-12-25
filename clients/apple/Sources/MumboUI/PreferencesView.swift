@@ -768,6 +768,8 @@ public struct PreferencesView: View {
                     .foregroundStyle(.secondary)
             }
 
+            VoiceEnhancementSettingsSection(store: store, preferences: preferences)
+
             Section(l10n("Audio Loopback Test")) {
                 AudioLoopbackSectionView(store: store, preferences: preferences)
             }

@@ -41,6 +41,26 @@ public enum LiveKitAudioProfileMapper {
         )
     }
 
+    /// Hybrid Apple `VoiceProcessingIO` (VPIO) capture options for ADR 0006 neural 3A / BVC tiers.
+    /// Keeps linear AEC active for non-Hi-Res voice tiers, disables WebRTC NS when a neural NS tier
+    /// is active (`.pluginOptional`), and unconditionally keeps WebRTC pre-VAD capture AGC `false`.
+    public static func makeHybridVPIOCaptureOptions(from config: AudioProcessingConfig) -> AudioCaptureOptions {
+        let isBypassed = config.profile == .musicHiFi || config.voiceEnhancementTier == .off
+        let linearAEC = !isBypassed && config.echoCancellation && config.voiceEnhancementTier.usesLinearAEC
+        let webRTCNS = !isBypassed && config.effectiveWebRTCNoiseSuppression && config.voiceEnhancementTier.usesWebRTCNoiseSuppression
+        return AudioCaptureOptions(
+            echoCancellation: linearAEC,
+            autoGainControl: false,
+            noiseSuppression: webRTCNS,
+            highpassFilter: !isBypassed && config.highpassFilter,
+            typingNoiseDetection: false,
+            echoCancellationMode: .automatic,
+            autoGainControlMode: .automatic,
+            noiseSuppressionMode: .automatic,
+            highpassFilterMode: .automatic
+        )
+    }
+
     /// Returns the effective target Opus bitrate clamped to `[12_000, 510_000]` bps
     /// and respecting an optional lower channel policy ceiling.
     public static func effectiveBitrateBps(
