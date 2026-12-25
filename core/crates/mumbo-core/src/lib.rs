@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+pub mod attachments;
 pub mod channel_switch;
 pub mod credentials;
 pub mod mcp;
@@ -13,6 +14,7 @@ pub mod preset_v2;
 pub mod recovery;
 pub mod vad;
 
+pub use attachments::*;
 pub use preset_v2::*;
 
 /// Response payload from `GET /healthz`.
@@ -260,6 +262,8 @@ pub struct ChatMessage {
     pub reply_to_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
     pub created_at: String,
 }
 
@@ -276,6 +280,8 @@ pub struct CreateMessageRequest {
     pub format: MessageFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
 }
 
 /// Response payload from posting a channel or direct message.
@@ -1732,6 +1738,62 @@ pub mod ffi {
         result.unwrap_or(std::ptr::null_mut())
     }
 
+    /// Validates whether `id_utf8` matches the canonical attachment ID format
+    /// (`^att_[0-9a-f]{32}$`, lowercase hex only).
+    ///
+    /// Returns `false` on null pointers, invalid UTF-8, malformed IDs, or internal panic.
+    ///
+    /// # Safety
+    ///
+    /// `id_utf8` must be either null or a valid pointer to a NUL-terminated
+    /// UTF-8 C string for the duration of the call.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_validate_attachment_id(id_utf8: *const c_char) -> bool {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if id_utf8.is_null() {
+                return false;
+            }
+            let Ok(raw_id) = CStr::from_ptr(id_utf8).to_str() else {
+                return false;
+            };
+            attachments::is_valid_attachment_id(raw_id)
+        }));
+        result.unwrap_or(false)
+    }
+
+    /// Sniffs the image MIME type from raw magic bytes and returns a static
+    /// NUL-terminated UTF-8 string (`"image/png"`, `"image/jpeg"`, `"image/webp"`,
+    /// or `"image/gif"`).
+    ///
+    /// Returns null for null pointers, empty/truncated/unrecognized buffers,
+    /// SVG/HTML/executables, or internal panic. The caller must NOT free the
+    /// returned pointer.
+    ///
+    /// # Safety
+    ///
+    /// If `data` is non-null and `len > 0`, `data` must point to at least `len`
+    /// contiguous, initialized, readable bytes for the duration of the call.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_sniff_image_mime(
+        data: *const u8,
+        len: usize,
+    ) -> *const c_char {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if data.is_null() || len == 0 {
+                return std::ptr::null();
+            }
+            let bytes = std::slice::from_raw_parts(data, len);
+            match attachments::sniff_image_mime(bytes) {
+                Some("image/png") => c"image/png".as_ptr(),
+                Some("image/jpeg") => c"image/jpeg".as_ptr(),
+                Some("image/webp") => c"image/webp".as_ptr(),
+                Some("image/gif") => c"image/gif".as_ptr(),
+                _ => std::ptr::null(),
+            }
+        }));
+        result.unwrap_or(std::ptr::null())
+    }
+
     /// Destroys a handle previously returned by [`mumbo_core_mcp_create`].
     ///
     /// # Safety
@@ -2640,10 +2702,12 @@ mod tests {
             body: "hi".to_string(),
             format: MessageFormat::Plain,
             reply_to_id: None,
+            attachment_ids: Vec::new(),
         };
         let v = serde_json::to_value(&req).expect("serialize CreateMessageRequest");
         assert_eq!(v["format"], "plain");
         assert!(v.get("sender_identity").is_none());
+        assert!(v.get("attachment_ids").is_none());
     }
 
     #[test]
