@@ -1,6 +1,8 @@
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Models;
 using Mumbo.Windows.Services;
@@ -9,15 +11,18 @@ namespace Mumbo.Windows.Views;
 
 /// <summary>
 /// Full-screen dark lightbox modal replicating NeoMumble's <c>FullScreenImageGalleryView</c>
-/// (<c>docs/ui-reference/neomumble/screenshots/macos-image-gallery-{light,dark}.png</c>).
-/// Supports <c>1x-4x</c> zoom (double-click toggles <c>1x/2x</c>), <c>Left</c>/<c>Right</c>/<c>Esc</c>
-/// keyboard navigation, retry on failure, metadata footer, and full resource cleanup on close.
+/// (<c>docs/ui-reference/neomumble/screenshots/macos-image-gallery-{light,dark}.png</c>) and
+/// Space Quick Look preview (<c>docs/ui-reference/imessage-chat/</c>).
+/// Supports <c>1x-4x</c> zoom (double-click toggles <c>1x/2x</c>), <c>Left</c>/<c>Right</c>/<c>Space</c>/<c>Esc</c>
+/// keyboard navigation, scale-morph open/close transitions from <c>OriginBounds</c> (opacity-only when
+/// <c>UISettings.AnimationsEnabled == false</c>), retry on failure, metadata footer, and full cleanup on close.
 /// </summary>
 public sealed partial class ImageGalleryDialog : ContentDialog
 {
     private readonly IReadOnlyList<string> _attachmentIds;
     private readonly Func<string, AttachmentResponse?> _metadataProvider;
     private readonly Func<string, AttachmentVariant, CancellationToken, Task<byte[]>> _loadDataAsync;
+    private readonly global::Windows.Foundation.Rect? _originBounds;
     private readonly Action? _onCleanup;
     private readonly Dictionary<string, BitmapImage> _loadedImages = new(StringComparer.Ordinal);
     private readonly HashSet<string> _failedIds = new(StringComparer.Ordinal);
@@ -25,25 +30,27 @@ public sealed partial class ImageGalleryDialog : ContentDialog
     private CancellationTokenSource? _loadCts;
     private int _currentIndex;
     private bool _cleanedUp;
+    private bool _isClosing;
+    private bool _animationsEnabled = true;
 
     public ImageGalleryDialog(
         IReadOnlyList<string> attachmentIds,
         int initialIndex,
         Func<string, AttachmentResponse?> metadataProvider,
         Func<string, AttachmentVariant, CancellationToken, Task<byte[]>> loadDataAsync,
-        Action? onCleanup = null)
+        Action? onCleanup = null,
+        global::Windows.Foundation.Rect? originBounds = null)
     {
         ArgumentNullException.ThrowIfNull(attachmentIds);
         ArgumentNullException.ThrowIfNull(metadataProvider);
         ArgumentNullException.ThrowIfNull(loadDataAsync);
 
         _attachmentIds = attachmentIds.ToArray();
-        _currentIndex = _attachmentIds.Count == 0
-            ? 0
-            : Math.Clamp(initialIndex, 0, _attachmentIds.Count - 1);
+        _currentIndex = PhotoStackMath.ClampIndex(initialIndex, _attachmentIds.Count);
         _metadataProvider = metadataProvider;
         _loadDataAsync = loadDataAsync;
         _onCleanup = onCleanup;
+        _originBounds = originBounds;
 
         InitializeComponent();
         UpdateChrome();
@@ -54,9 +61,23 @@ public sealed partial class ImageGalleryDialog : ContentDialog
             ? _attachmentIds[_currentIndex]
             : null;
 
+    private static bool ReadOsAnimationsEnabled()
+    {
+        try
+        {
+            return new global::Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
     private async void ImageGalleryDialog_Opened(ContentDialog sender, ContentDialogOpenedEventArgs args)
     {
+        _animationsEnabled = ReadOsAnimationsEnabled();
         GalleryRootGrid.Focus(FocusState.Programmatic);
+        PlayOpenTransition();
         UpdateChrome();
         if (CurrentAttachmentId is string id)
         {
@@ -71,6 +92,27 @@ public sealed partial class ImageGalleryDialog : ContentDialog
 
     private void ImageGalleryDialog_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        bool hasModifiers = HasActiveModifierKeys();
+        string? keyName = e.Key switch
+        {
+            global::Windows.System.VirtualKey.Space => "Space",
+            global::Windows.System.VirtualKey.Escape => "Escape",
+            _ => null,
+        };
+
+        if (keyName is not null
+            && QuickLookKeyboardGuard.ShouldCloseQuickLookOnKey(keyName, isImeComposing: false, hasModifiers))
+        {
+            CloseGallery();
+            e.Handled = true;
+            return;
+        }
+
+        if (!QuickLookKeyboardGuard.ShouldHandleQuickLookNavigation(isImeComposing: false, hasModifiers))
+        {
+            return;
+        }
+
         switch (e.Key)
         {
             case global::Windows.System.VirtualKey.Left:
@@ -80,11 +122,6 @@ public sealed partial class ImageGalleryDialog : ContentDialog
 
             case global::Windows.System.VirtualKey.Right:
                 StepImage(1);
-                e.Handled = true;
-                break;
-
-            case global::Windows.System.VirtualKey.Escape:
-                CloseGallery();
                 e.Handled = true;
                 break;
         }
@@ -122,18 +159,85 @@ public sealed partial class ImageGalleryDialog : ContentDialog
             targetZoom <= 1.05f ? 0.0 : null,
             targetZoom <= 1.05f ? 0.0 : null,
             targetZoom,
-            disableAnimation: false);
+            disableAnimation: !_animationsEnabled);
+    }
+
+    private void PlayOpenTransition()
+    {
+        var sb = new Storyboard();
+        var fade = new DoubleAnimation
+        {
+            From = 0.0,
+            To = 1.0,
+            Duration = TimeSpan.FromMilliseconds(_animationsEnabled ? 200 : 150),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+        Storyboard.SetTarget(fade, GalleryRootGrid);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+        sb.Children.Add(fade);
+
+        if (_animationsEnabled)
+        {
+            (double startScale, double offsetX, double offsetY) = ComputeOriginTransform();
+            var ease = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.16 };
+            var duration = TimeSpan.FromMilliseconds(240);
+
+            var sx = new DoubleAnimation { From = startScale, To = 1.0, Duration = duration, EasingFunction = ease };
+            Storyboard.SetTarget(sx, GalleryScaleTransform);
+            Storyboard.SetTargetProperty(sx, "ScaleX");
+            sb.Children.Add(sx);
+
+            var sy = new DoubleAnimation { From = startScale, To = 1.0, Duration = duration, EasingFunction = ease };
+            Storyboard.SetTarget(sy, GalleryScaleTransform);
+            Storyboard.SetTargetProperty(sy, "ScaleY");
+            sb.Children.Add(sy);
+
+            var tx = new DoubleAnimation { From = offsetX, To = 0.0, Duration = duration, EasingFunction = ease };
+            Storyboard.SetTarget(tx, GalleryTranslateTransform);
+            Storyboard.SetTargetProperty(tx, "X");
+            sb.Children.Add(tx);
+
+            var ty = new DoubleAnimation { From = offsetY, To = 0.0, Duration = duration, EasingFunction = ease };
+            Storyboard.SetTarget(ty, GalleryTranslateTransform);
+            Storyboard.SetTargetProperty(ty, "Y");
+            sb.Children.Add(ty);
+        }
+
+        sb.Begin();
+    }
+
+    private (double Scale, double OffsetX, double OffsetY) ComputeOriginTransform()
+    {
+        if (_originBounds is not { Width: > 0, Height: > 0 } origin || XamlRoot is null)
+        {
+            return (0.92, 0.0, 12.0);
+        }
+
+        double viewW = Math.Max(1.0, XamlRoot.Size.Width);
+        double viewH = Math.Max(1.0, XamlRoot.Size.Height);
+        double originCx = origin.X + origin.Width * 0.5;
+        double originCy = origin.Y + origin.Height * 0.5;
+        double dx = Math.Clamp((originCx - viewW * 0.5) * 0.45, -240.0, 240.0);
+        double dy = Math.Clamp((originCy - viewH * 0.5) * 0.45, -180.0, 180.0);
+        double approxDialogW = Math.Max(GalleryRootGrid.ActualWidth, GalleryRootGrid.MinWidth);
+        double scale = Math.Clamp(origin.Width / approxDialogW, 0.45, 0.94);
+        return (scale, dx, dy);
     }
 
     private async void StepImage(int delta)
     {
+        if (_attachmentIds.Count == 0)
+        {
+            return;
+        }
+
         int next = _currentIndex + delta;
         if (next < 0 || next >= _attachmentIds.Count)
         {
             return;
         }
 
-        _currentIndex = next;
+        _currentIndex = PhotoStackMath.ClampIndex(next, _attachmentIds.Count);
         ZoomScrollViewer.ChangeView(0.0, 0.0, 1.0f, disableAnimation: true);
         UpdateChrome();
 
@@ -147,7 +251,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
     {
         CounterText.Text = _attachmentIds.Count == 0
             ? "Gallery"
-            : $"{_currentIndex + 1} / {_attachmentIds.Count}";
+            : PhotoStackMath.FormatCounterBadge(_currentIndex, _attachmentIds.Count);
 
         bool hasMultiple = _attachmentIds.Count > 1;
         PrevButton.Visibility = hasMultiple ? Visibility.Visible : Visibility.Collapsed;
@@ -250,8 +354,67 @@ public sealed partial class ImageGalleryDialog : ContentDialog
 
     private void CloseGallery()
     {
-        Cleanup();
-        Hide();
+        if (_isClosing || _cleanedUp)
+        {
+            return;
+        }
+
+        _isClosing = true;
+
+        var sb = new Storyboard();
+        var duration = TimeSpan.FromMilliseconds(_animationsEnabled ? 140 : 100);
+        var fade = new DoubleAnimation
+        {
+            To = 0.0,
+            Duration = duration,
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn },
+        };
+        Storyboard.SetTarget(fade, GalleryRootGrid);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+        sb.Children.Add(fade);
+
+        if (_animationsEnabled)
+        {
+            (double endScale, double offsetX, double offsetY) = ComputeOriginTransform();
+            var sx = new DoubleAnimation { To = endScale, Duration = duration, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+            Storyboard.SetTarget(sx, GalleryScaleTransform);
+            Storyboard.SetTargetProperty(sx, "ScaleX");
+            sb.Children.Add(sx);
+
+            var sy = new DoubleAnimation { To = endScale, Duration = duration, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+            Storyboard.SetTarget(sy, GalleryScaleTransform);
+            Storyboard.SetTargetProperty(sy, "ScaleY");
+            sb.Children.Add(sy);
+
+            var tx = new DoubleAnimation { To = offsetX, Duration = duration, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+            Storyboard.SetTarget(tx, GalleryTranslateTransform);
+            Storyboard.SetTargetProperty(tx, "X");
+            sb.Children.Add(tx);
+
+            var ty = new DoubleAnimation { To = offsetY, Duration = duration, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
+            Storyboard.SetTarget(ty, GalleryTranslateTransform);
+            Storyboard.SetTargetProperty(ty, "Y");
+            sb.Children.Add(ty);
+        }
+
+        sb.Completed += (_, _) =>
+        {
+            Cleanup();
+            Hide();
+        };
+        sb.Begin();
+    }
+
+    private static bool HasActiveModifierKeys()
+    {
+        static bool IsDown(global::Windows.System.VirtualKey key) =>
+            (InputKeyboardSource.GetKeyStateForCurrentThread(key) & global::Windows.UI.Core.CoreVirtualKeyStates.Down) ==
+            global::Windows.UI.Core.CoreVirtualKeyStates.Down;
+
+        return IsDown(global::Windows.System.VirtualKey.Control)
+            || IsDown(global::Windows.System.VirtualKey.Menu)
+            || IsDown(global::Windows.System.VirtualKey.LeftWindows)
+            || IsDown(global::Windows.System.VirtualKey.RightWindows);
     }
 
     private void CancelActiveLoad()
