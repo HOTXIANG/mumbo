@@ -1709,13 +1709,17 @@ impl MumboSessionState {
             list.push(cursor.clone());
             changed = true;
         }
-        if is_self && changed {
-            if cursor.unread_count == 0 {
-                self.channel_unread_counts.remove(ch);
-            } else {
-                self.channel_unread_counts
-                    .insert(ch.to_string(), cursor.unread_count);
+        if is_self {
+            if changed {
+                if cursor.unread_count == 0 {
+                    self.channel_unread_counts.remove(ch);
+                } else {
+                    self.channel_unread_counts
+                        .insert(ch.to_string(), cursor.unread_count);
+                }
             }
+            // Always record self cursor monotonically (even if `changed == false`)
+            // so a replayed/SSE-first cursor never leaves `last_reported` behind.
             self.record_reported_channel_read_cursor(ch, msg_id, cursor.last_read_seq);
         }
         changed
@@ -3105,6 +3109,7 @@ impl MumboSessionState {
                         else {
                             return false;
                         };
+                        let is_self = self.local_identity() == Some(reader);
                         let list = self.channel_read_cursors.entry(ch.to_string()).or_default();
                         let mut changed = false;
                         if let Some(existing) =
@@ -3131,6 +3136,13 @@ impl MumboSessionState {
                                 updated_at: payload.updated_at.clone(),
                             });
                             changed = true;
+                        }
+                        if is_self {
+                            self.record_reported_channel_read_cursor(
+                                ch,
+                                msg_id,
+                                payload.last_read_seq,
+                            );
                         }
                         if changed {
                             self.event_sequence_applied =
@@ -3555,14 +3567,11 @@ impl MumboSessionState {
             Ok(false) => Ok(false),
             Ok(true) => {
                 self.stop_live_media_and_wipe_whip();
-                let mut previous_token = self.active_join_token.clone();
-                let token_changed = previous_token.as_deref() != Some(token.token.as_str());
-                if let Some(ref mut prev) = previous_token {
-                    mumbo_voice::zeroize_string(prev);
-                }
+                let token_changed = self.active_join_token.as_deref() != Some(token.token.as_str());
+                let had_token = self.active_join_token.is_some();
                 self.clear_active_join_token();
                 self.active_join_token = Some(token.token.clone());
-                if token_changed {
+                if token_changed && !had_token {
                     self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
                 }
                 self.active_voice_url = Some(token.url.clone());
@@ -5750,5 +5759,78 @@ mod tests {
             session.channel_read_cursor_summary("root", "srv-1", Some(1)),
             0
         );
+    }
+
+    #[test]
+    fn self_read_cursor_updated_sse_advances_reported_cursor_and_prevents_put_loop() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let bookmark = ServerBookmark {
+            id: "local".to_string(),
+            name: "Local".to_string(),
+            base_url: "http://127.0.0.1:8080".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+        };
+        let info = ServerInfo {
+            name: "Test".to_string(),
+            version: "1".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "ws://127.0.0.1:7880".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 1,
+            mcp_endpoint: None,
+        };
+        let channels = vec![Channel {
+            id: "root".to_string(),
+            parent_id: None,
+            name: "Lobby".to_string(),
+            description: String::new(),
+            room_name: "mumbo-root".to_string(),
+            position: 0,
+            max_users: 0,
+            allow_screen_share: false,
+            allow_video: true,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            temporary: false,
+            has_password: false,
+            created_at: "2026-12-25T00:00:00Z".to_string(),
+            my_permissions: None,
+        }];
+        let client = MumboApiClient::new("http://127.0.0.1:8080").unwrap();
+        session
+            .apply_connected(client, bookmark, info, channels, Vec::new(), 5)
+            .expect("connected");
+
+        assert!(session.should_report_channel_read_cursor("root", "msg-5", Some(5)));
+
+        // Server self `read_cursor_updated` SSE arrives before PUT response locks session.
+        assert!(
+            session.apply_sse_event(&DecodedSseEvent::ReadCursorUpdated {
+                event: crate::api::ReadCursorUpdatedEvent {
+                    id: 10,
+                    timestamp: "2026-12-25T01:02:00Z".to_string(),
+                    event_type: "read_cursor_updated".to_string(),
+                    channel_id: Some("root".to_string()),
+                    room_name: None,
+                    identity: Some("alice".to_string()),
+                    read_cursor: crate::api::ReadCursorUpdatedPayload {
+                        scope: ReadCursorScope::Channel,
+                        identity: "alice".to_string(),
+                        channel_id: Some("root".to_string()),
+                        peer_identity: None,
+                        last_read_message_id: "msg-5".to_string(),
+                        last_read_seq: Some(5),
+                        updated_at: "2026-12-25T01:02:00Z".to_string(),
+                    },
+                },
+            })
+        );
+
+        // Must NOT re-arm PUT for msg-5 (or any older message).
+        assert!(!session.should_report_channel_read_cursor("root", "msg-5", Some(5)));
+        assert!(!session.should_report_channel_read_cursor("root", "msg-4", Some(4)));
+        // Newer message msg-6 still arms cleanly.
+        assert!(session.should_report_channel_read_cursor("root", "msg-6", Some(6)));
     }
 }

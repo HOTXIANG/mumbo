@@ -626,7 +626,7 @@ impl SseParser {
                 self.cur_data.push_str(raw_value);
                 self.has_data = true;
             }
-            "id" if !raw_value.contains('\0') && is_valid_numeric_event_id(raw_value) => {
+            "id" if is_valid_numeric_event_id(raw_value) => {
                 self.last_event_id = Some(raw_value.to_string());
             }
             _ => {

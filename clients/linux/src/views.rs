@@ -1331,6 +1331,13 @@ struct Widgets {
 }
 
 type SseStopSlot = Arc<Mutex<Option<(u64, u64, Arc<AtomicBool>)>>>;
+type ReadCursorTarget = (String, String, u64, u64);
+
+#[derive(Default)]
+struct ReadCursorThrottle {
+    in_flight: Option<ReadCursorTarget>,
+    backoff: HashMap<ReadCursorTarget, (u32, Instant)>,
+}
 
 struct UiContext {
     session: Arc<Mutex<MumboSessionState>>,
@@ -1346,7 +1353,8 @@ struct UiContext {
     last_sse_scope_gen: Cell<u64>,
     read_cursor_debounce_source: Rc<RefCell<Option<glib::SourceId>>>,
     read_cursor_debounce_gen: Rc<Cell<u64>>,
-    read_cursor_debounce_target: Rc<RefCell<Option<(String, String, u64, u64)>>>,
+    read_cursor_debounce_target: Rc<RefCell<Option<ReadCursorTarget>>>,
+    read_cursor_throttle: Arc<Mutex<ReadCursorThrottle>>,
     last_history_scope_gen: Cell<u64>,
     photo_stack_interaction_lock: Rc<Cell<bool>>,
     syncing_audio: RefCell<bool>,
@@ -1984,6 +1992,7 @@ pub fn build_main_window(app: &adw::Application) {
         read_cursor_debounce_source: Rc::new(RefCell::new(None)),
         read_cursor_debounce_gen: Rc::new(Cell::new(0)),
         read_cursor_debounce_target: Rc::new(RefCell::new(None)),
+        read_cursor_throttle: Arc::new(Mutex::new(ReadCursorThrottle::default())),
         last_history_scope_gen: Cell::new(0),
         photo_stack_interaction_lock: Rc::new(Cell::new(false)),
         syncing_audio: RefCell::new(false),
@@ -2853,6 +2862,7 @@ fn wire_signals(
                     && guard.session_scope_generation() == scope_gen
                     && guard.server_key() == server_key
                     && guard.local_identity().map(str::to_string) == identity
+                    && guard.active_join_token().map(str::to_string) == token
                 {
                     guard.set_refreshing(false);
                 }
@@ -4745,6 +4755,10 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.widgets.leave_button.set_sensitive(false);
         ctx.last_live_fetch_channel.borrow_mut().take();
         cancel_read_cursor_debounce(ctx);
+        if let Ok(mut th) = ctx.read_cursor_throttle.lock() {
+            th.in_flight = None;
+            th.backoff.clear();
+        }
         ctx.photo_stack_interaction_lock.set(false);
         ctx.last_sse_epoch.set(0);
         ctx.last_sse_scope_gen.set(0);
@@ -4837,6 +4851,10 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         || scope != *ctx.last_cache_scope.borrow()
     {
         cancel_read_cursor_debounce(ctx);
+        if let Ok(mut th) = ctx.read_cursor_throttle.lock() {
+            th.in_flight = None;
+            th.backoff.clear();
+        }
         ctx.photo_stack_interaction_lock.set(false);
         ctx.attachment_cache.clear();
         ctx.last_cache_epoch.set(epoch);
@@ -7109,6 +7127,17 @@ fn schedule_channel_read_cursor_update(
     }
 
     let target = (channel_id.to_string(), msg_id.clone(), epoch, scope_gen);
+    // Avoid overlapping PUTs or unbounded retries on failed PUTs.
+    if let Ok(th) = ctx.read_cursor_throttle.lock() {
+        if th.in_flight.as_ref() == Some(&target) {
+            return;
+        }
+        if let Some((_, retry_at)) = th.backoff.get(&target) {
+            if Instant::now() < *retry_at {
+                return;
+            }
+        }
+    }
     // Avoid starving an already-scheduled 350ms debounce timer on unrelated
     // 50ms voice-level or presence snapshots.
     if ctx.read_cursor_debounce_target.borrow().as_ref() == Some(&target)
@@ -7119,7 +7148,7 @@ fn schedule_channel_read_cursor_update(
 
     cancel_read_cursor_debounce(ctx);
     let my_gen = ctx.read_cursor_debounce_gen.get();
-    *ctx.read_cursor_debounce_target.borrow_mut() = Some(target);
+    *ctx.read_cursor_debounce_target.borrow_mut() = Some(target.clone());
 
     let session = Arc::clone(&ctx.session);
     let tx = ctx.tx.clone();
@@ -7127,49 +7156,101 @@ fn schedule_channel_read_cursor_update(
     let source_slot = Rc::clone(&ctx.read_cursor_debounce_source);
     let gen_slot = Rc::clone(&ctx.read_cursor_debounce_gen);
     let target_slot = Rc::clone(&ctx.read_cursor_debounce_target);
+    let throttle = Arc::clone(&ctx.read_cursor_throttle);
     let source_id = glib::timeout_add_local_once(Duration::from_millis(350), move || {
         if gen_slot.get() != my_gen {
             return;
         }
         let _ = source_slot.borrow_mut().take();
         let _ = target_slot.borrow_mut().take();
-        let (client, cur_epoch, cur_scope_gen, server_key, identity, token, start_ev_seq) =
-            match session.lock() {
-                Ok(guard) => {
-                    let Some(c) = guard.api_client() else {
-                        return;
-                    };
-                    let Some(tok) = guard.active_join_token().map(str::to_string) else {
-                        return;
-                    };
-                    if guard.connection_epoch() != epoch
-                        || guard.session_scope_generation() != scope_gen
-                        || !guard.should_report_channel_read_cursor(&ch, &msg_id, msg_seq)
-                    {
-                        return;
-                    }
-                    (
-                        c,
-                        guard.connection_epoch(),
-                        guard.session_scope_generation(),
-                        guard.server_key(),
-                        guard.local_identity().map(str::to_string),
-                        tok,
-                        guard.event_sequence_applied(),
-                    )
+        if let Ok(mut th) = throttle.lock() {
+            if th.in_flight.as_ref() == Some(&target) {
+                return;
+            }
+            if let Some((_, retry_at)) = th.backoff.get(&target) {
+                if Instant::now() < *retry_at {
+                    return;
                 }
-                Err(_) => return,
-            };
+            }
+            th.in_flight = Some(target.clone());
+        }
+        let (client, cur_epoch, cur_scope_gen, server_key, identity, token) = match session.lock() {
+            Ok(guard) => {
+                let Some(c) = guard.api_client() else {
+                    if let Ok(mut th) = throttle.lock() {
+                        if th.in_flight.as_ref() == Some(&target) {
+                            th.in_flight = None;
+                        }
+                    }
+                    return;
+                };
+                let Some(tok) = guard.active_join_token().map(str::to_string) else {
+                    if let Ok(mut th) = throttle.lock() {
+                        if th.in_flight.as_ref() == Some(&target) {
+                            th.in_flight = None;
+                        }
+                    }
+                    return;
+                };
+                if guard.connection_epoch() != epoch
+                    || guard.session_scope_generation() != scope_gen
+                    || !guard.should_report_channel_read_cursor(&ch, &msg_id, msg_seq)
+                {
+                    if let Ok(mut th) = throttle.lock() {
+                        if th.in_flight.as_ref() == Some(&target) {
+                            th.in_flight = None;
+                        }
+                    }
+                    return;
+                }
+                (
+                    c,
+                    guard.connection_epoch(),
+                    guard.session_scope_generation(),
+                    guard.server_key(),
+                    guard.local_identity().map(str::to_string),
+                    tok,
+                )
+            }
+            Err(_) => {
+                if let Ok(mut th) = throttle.lock() {
+                    if th.in_flight.as_ref() == Some(&target) {
+                        th.in_flight = None;
+                    }
+                }
+                return;
+            }
+        };
         let req = SetReadCursorRequest {
             identity: None,
-            last_read_message_id: msg_id,
+            last_read_message_id: msg_id.clone(),
         };
         std::thread::spawn(move || {
-            // Only record last_reported_channel_cursor after PUT succeeds
-            // (inside apply_channel_read_cursor) so HTTP failures retry cleanly.
-            let Ok(cursor) = client.put_channel_read_cursor(&ch, &token, &req) else {
+            let result = client.put_channel_read_cursor(&ch, &token, &req);
+            let Ok(cursor) = result else {
+                if let Ok(mut th) = throttle.lock() {
+                    if th.in_flight.as_ref() == Some(&target) {
+                        th.in_flight = None;
+                    }
+                    let attempts = th
+                        .backoff
+                        .get(&target)
+                        .map(|(n, _)| n.saturating_add(1))
+                        .unwrap_or(1);
+                    let delay_secs = (2u64 << attempts.saturating_sub(1).min(4)).min(30);
+                    th.backoff.insert(
+                        target,
+                        (attempts, Instant::now() + Duration::from_secs(delay_secs)),
+                    );
+                }
                 return;
             };
+            if let Ok(mut th) = throttle.lock() {
+                if th.in_flight.as_ref() == Some(&target) {
+                    th.in_flight = None;
+                }
+                th.backoff.remove(&target);
+            }
             let snapshot = match session.lock() {
                 Ok(mut guard) => {
                     if guard.connection_epoch() != cur_epoch
@@ -7177,10 +7258,17 @@ fn schedule_channel_read_cursor_update(
                         || guard.server_key() != server_key
                         || guard.local_identity().map(str::to_string) != identity
                         || guard.active_join_token().map(str::to_string) != Some(token)
-                        || guard.event_sequence_applied() != start_ev_seq
                     {
                         return;
                     }
+                    // Unconditionally record acknowledged self cursor even if a self
+                    // `read_cursor_updated` SSE arrived first and bumped `event_sequence_applied`.
+                    guard.record_reported_channel_read_cursor(&ch, &msg_id, msg_seq);
+                    guard.record_reported_channel_read_cursor(
+                        &ch,
+                        &cursor.last_read_message_id,
+                        cursor.last_read_seq,
+                    );
                     if !guard.apply_channel_read_cursor(&cursor) {
                         return;
                     }
