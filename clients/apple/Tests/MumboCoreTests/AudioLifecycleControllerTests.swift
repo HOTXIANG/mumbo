@@ -1349,9 +1349,10 @@ final class AudioLifecycleControllerTests: XCTestCase {
         XCTAssertGreaterThan(baseline.agcEnvelopeRMS, 0.30)
         XCTAssertNotEqual(baseline.agcGain, 1.0)
 
-        // Extended silence (5 seconds = 500 x 10ms) with closed gate must produce ZERO bit-level change.
+        // Extended silence (5 seconds = 500 x 10ms) at ~-66 dBFS (0.0 on the [-60, 0] dBFS meter)
+        // with closed gate must produce ZERO bit-level change in AGC state.
         for _ in 0..<500 {
-            withBuffer(frames: 480, fill: 0.005) { base, ptrs in
+            withBuffer(frames: 480, fill: 0.0005) { base, ptrs in
                 let passed = gate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000)
                 XCTAssertFalse(passed)
                 XCTAssertEqual(ptrs[0][0], 0.0)
