@@ -3,9 +3,11 @@ import { test } from "node:test";
 
 import {
   AUDIO_PREFS_STORAGE_KEY,
+  CHANNEL_SWITCH_ERROR_MAX_LEN,
   DEFAULT_AUDIO_PREFERENCES,
   DEFAULT_VAD_LOWER_THRESHOLD,
   DEFAULT_VAD_UPPER_THRESHOLD,
+  INITIAL_CHANNEL_SWITCH_STATE,
   INITIAL_WEB_APP_STATE,
   SPLIT_ACTIVATE_WIDTH_PX,
   SPLIT_DEACTIVATE_WIDTH_PX,
@@ -23,6 +25,7 @@ import {
   dbfsToNormalized,
   displayMeterLevelDbfs,
   formatAudioProfileBadge,
+  formatChannelSwitchPhaseLabel,
   formatQoSRows,
   formattedDbfs,
   getInitials,
@@ -34,13 +37,22 @@ import {
   normalizedToDbfs,
   resolveSelectedDeviceId,
   sanitizeIdentity,
+  sanitizeSwitchErrorMessage,
   saveAudioPreferences,
   snapVolumeGain,
   systemDefaultDeviceLabel,
   tokenizeSafeMessageLinks,
 } from "../src/app/state.ts";
+import { MumboWebClientController } from "../src/app/client-controller.ts";
+import { LiveKitWebVoiceTransport } from "../src/livekit-transport.ts";
 import type { AudioDeviceOption, ChatMessageEntry, PendingAttachmentState, StorageLike } from "../src/app/state.ts";
-import type { Channel, PresenceParticipant } from "../src/index.ts";
+import type {
+  Channel,
+  LiveKitEventHandler,
+  LiveKitRoomFactory,
+  LiveKitRoomLike,
+  PresenceParticipant,
+} from "../src/index.ts";
 
 const SAMPLE_CHANNELS: Channel[] = [
   {
@@ -467,4 +479,250 @@ test("chat state supports attachmentIds, pendingAttachmentsByChannel, and compos
   assert.equal(groups.length, 1);
   assert.deepEqual(groups[0].items[0].entry.attachmentIds, [attA]);
   assert.deepEqual(collectChannelGalleryAttachmentIds(entries), [attA, attB]);
+});
+
+test("channelSwitch initial state, phase labels, and error redaction/cap match Apple benchmark", () => {
+  assert.deepEqual(INITIAL_WEB_APP_STATE.channelSwitch, INITIAL_CHANNEL_SWITCH_STATE);
+  assert.equal(INITIAL_CHANNEL_SWITCH_STATE.phase, "idle");
+  assert.equal(INITIAL_CHANNEL_SWITCH_STATE.generation, 0);
+  assert.equal(INITIAL_CHANNEL_SWITCH_STATE.progress, 0);
+  assert.equal(formatChannelSwitchPhaseLabel("requesting_token"), "Preparing…");
+  assert.equal(formatChannelSwitchPhaseLabel("connecting_media"), "Connecting…");
+  assert.equal(formatChannelSwitchPhaseLabel("finalizing"), "Finalizing…");
+  assert.equal(formatChannelSwitchPhaseLabel("ready"), "Connected");
+  assert.equal(formatChannelSwitchPhaseLabel("failed"), "Switch failed");
+  assert.equal(formatChannelSwitchPhaseLabel("idle"), "");
+
+  const fakeJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.signaturepart";
+  const cleaned = sanitizeSwitchErrorMessage(
+    `Join failed\nwith token ${fakeJwt}\tand Bearer secretTok123\n${"x".repeat(400)}`,
+    ["secretTok123"],
+  );
+  assert.equal(cleaned.includes("\n"), false);
+  assert.equal(cleaned.includes("\t"), false);
+  assert.equal(cleaned.includes(fakeJwt), false);
+  assert.equal(cleaned.includes("secretTok123"), false);
+  assert.ok(cleaned.length <= CHANNEL_SWITCH_ERROR_MAX_LEN);
+});
+
+class MockSwitchRoom implements LiveKitRoomLike {
+  disconnectCalls = 0;
+  connectCalls: Array<{ url: string; token: string }> = [];
+  private readonly handlers = new Map<string, Set<LiveKitEventHandler>>();
+  readonly localParticipant = {
+    identity: "alice",
+    audioTrackPublications: new Map(),
+    setMicrophoneEnabled: async () => {},
+  };
+
+  async connect(url: string, token: string): Promise<void> {
+    this.connectCalls.push({ url, token });
+  }
+  async disconnect(): Promise<void> {
+    this.disconnectCalls += 1;
+  }
+  on(event: string, handler: LiveKitEventHandler): void {
+    const set = this.handlers.get(event) ?? new Set<LiveKitEventHandler>();
+    set.add(handler);
+    this.handlers.set(event, set);
+  }
+  off(event: string, handler: LiveKitEventHandler): void {
+    this.handlers.get(event)?.delete(handler);
+  }
+}
+
+test("MumboWebClientController enforces A->B->C latest-wins switching and non-blocking serverConnectGen-guarded refresh", async () => {
+  const rooms: MockSwitchRoom[] = [];
+  const roomFactory: LiveKitRoomFactory = {
+    createRoom: () => {
+      const r = new MockSwitchRoom();
+      rooms.push(r);
+      return r;
+    },
+  };
+
+  const pendingTokenResolvers = new Map<string, (res: Response) => void>();
+  const slowRefreshResolvers: Array<(res: Response) => void> = [];
+  let refreshCount = 0;
+
+  const jsonResponse = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+
+  const channels: Channel[] = [
+    {
+      id: "ch-a",
+      parent_id: null,
+      name: "Studio A",
+      description: "",
+      position: 0,
+      max_users: 0,
+      room_name: "mumbo-studio-a",
+      created_at: "2026-12-25T00:00:00Z",
+    },
+    {
+      id: "ch-b",
+      parent_id: null,
+      name: "Studio B",
+      description: "",
+      position: 1,
+      max_users: 0,
+      room_name: "mumbo-studio-b",
+      created_at: "2026-12-25T00:00:00Z",
+    },
+    {
+      id: "ch-c",
+      parent_id: null,
+      name: "Voice Lounge",
+      description: "",
+      position: 2,
+      max_users: 0,
+      room_name: "mumbo-voice-lounge",
+      created_at: "2026-12-25T00:00:00Z",
+    },
+  ];
+
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith("/healthz")) return jsonResponse({ status: "ok" });
+    if (url.endsWith("/api/v1/server")) {
+      return jsonResponse({ name: "Demo Server", root_channel_id: "ch-a" });
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      refreshCount += 1;
+      if (refreshCount > 1) {
+        return new Promise<Response>((resolve) => {
+          slowRefreshResolvers.push(resolve);
+        });
+      }
+      return jsonResponse({ channels });
+    }
+    if (url.endsWith("/api/v1/presence")) {
+      return jsonResponse({ participants: [] });
+    }
+    const tokenMatch = url.match(/\/api\/v1\/channels\/([^/]+)\/token$/);
+    if (tokenMatch) {
+      const chId = decodeURIComponent(tokenMatch[1]);
+      return new Promise<Response>((resolve) => {
+        pendingTokenResolvers.set(chId, resolve);
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  const transport = new LiveKitWebVoiceTransport({ roomFactory });
+  const controller = new MumboWebClientController({
+    transport,
+    fetchImpl,
+    storage: null,
+  });
+
+  try {
+    controller.setDisplayName("Alice");
+    const connected = await controller.connectToServer("http://127.0.0.1:8080");
+    assert.equal(connected, true);
+
+    const waitForTokenRequest = async (channelId: string): Promise<void> => {
+      for (let i = 0; i < 50; i += 1) {
+        if (pendingTokenResolvers.has(channelId)) return;
+        await new Promise((r) => setTimeout(r, 1));
+      }
+      throw new Error(`Timed out waiting for token request for ${channelId}`);
+    };
+
+    // Kick off rapid A -> B -> C switches, letting each reach requestJoinToken so
+    // stale in-flight tokens actually resolve out of order against the winner C.
+    const switchA = controller.joinChannel("ch-a");
+    assert.equal(controller.getState().channelSwitch.phase, "requesting_token");
+    assert.equal(controller.getState().channelSwitch.targetChannelId, "ch-a");
+    assert.equal(controller.getState().channelSwitch.targetChannelName, "Studio A");
+    await waitForTokenRequest("ch-a");
+
+    const switchB = controller.joinChannel("ch-b");
+    assert.equal(controller.getState().channelSwitch.targetChannelId, "ch-b");
+    await waitForTokenRequest("ch-b");
+
+    const switchC = controller.joinChannel("ch-c");
+    assert.equal(controller.getState().channelSwitch.targetChannelId, "ch-c");
+    assert.equal(controller.getState().channelSwitch.targetChannelName, "Voice Lounge");
+    await waitForTokenRequest("ch-c");
+
+    // Start a slow refresh mid-switch; it must NOT block C or clear channelSwitch.
+    const refreshPromise = controller.refreshServerData();
+    assert.equal(controller.getState().channelSwitch.phase, "requesting_token");
+    assert.equal(controller.getState().channelSwitch.targetChannelId, "ch-c");
+
+    // Resolve stale A and B tokens out of order after C starts.
+    pendingTokenResolvers.get("ch-a")?.(
+      jsonResponse({
+        url: "wss://lk.example.com",
+        token: "tok-a",
+        channel_id: "ch-a",
+        room_name: "mumbo-studio-a",
+        identity: "alice",
+        display_name: "Alice",
+      }),
+    );
+    pendingTokenResolvers.get("ch-b")?.(
+      jsonResponse({
+        url: "wss://lk.example.com",
+        token: "tok-b",
+        channel_id: "ch-b",
+        room_name: "mumbo-studio-b",
+        identity: "alice",
+        display_name: "Alice",
+      }),
+    );
+    assert.equal(await switchA, false);
+    assert.equal(await switchB, false);
+    assert.equal(rooms.length, 0);
+
+    // Now resolve winning C token.
+    pendingTokenResolvers.get("ch-c")?.(
+      jsonResponse({
+        url: "wss://lk.example.com",
+        token: "tok-c",
+        channel_id: "ch-c",
+        room_name: "mumbo-voice-lounge",
+        identity: "alice",
+        display_name: "Alice",
+      }),
+    );
+    assert.equal(await switchC, true);
+    assert.equal(rooms.length, 1);
+    assert.equal(controller.getState().joinedChannelId, "ch-c");
+    assert.equal(controller.getState().joinedRoomName, "mumbo-voice-lounge");
+    assert.equal(controller.getState().channelSwitch.phase, "ready");
+    assert.equal(controller.getState().channelSwitch.targetChannelName, "Voice Lounge");
+
+    // Disconnect server BEFORE slow refresh resolves: stale refresh must be discarded.
+    await controller.disconnectServer();
+    assert.equal(controller.getState().channelSwitch.phase, "idle");
+    assert.equal(controller.getState().serverConnected, false);
+    assert.equal(controller.getState().channels.length, 0);
+
+    assert.equal(slowRefreshResolvers.length, 1);
+    slowRefreshResolvers[0](
+      jsonResponse({
+        channels: [
+          {
+            id: "stale",
+            parent_id: null,
+            name: "Stale Channel",
+            description: "",
+            position: 0,
+            max_users: 0,
+            room_name: "mumbo-stale",
+            created_at: "2026-12-25T00:00:00Z",
+          },
+        ],
+      }),
+    );
+    await refreshPromise;
+    assert.equal(controller.getState().channels.length, 0);
+  } finally {
+    controller.dispose();
+  }
 });

@@ -600,6 +600,13 @@ export function resolveLocalSpeakingState(input: LocalSpeakingStateInput): boole
   }
 }
 
+export type TransportSwitchPhase =
+  | "idle"
+  | "connecting_media"
+  | "finalizing"
+  | "ready"
+  | "failed";
+
 export interface LiveKitExtendedSnapshot extends WebVoiceSessionSnapshot {
   is_recording: boolean;
   is_local_speaking: boolean;
@@ -608,6 +615,8 @@ export interface LiveKitExtendedSnapshot extends WebVoiceSessionSnapshot {
   duplicate_identity_kicked: boolean;
   e2ee_enabled: boolean;
   e2ee_key_derivation: E2EEKeyDerivation | null;
+  switch_phase?: TransportSwitchPhase;
+  switch_target_channel_id?: string | null;
 }
 
 export interface LiveKitWebVoiceTransportOptions {
@@ -1172,6 +1181,9 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   private audioQuality: AudioQualitySettings = { ...DEFAULT_AUDIO_QUALITY_SETTINGS };
   private selectedInputDeviceId: string | null = null;
   private qosTimer: ReturnType<typeof setInterval> | null = null;
+  private connectGeneration = 0;
+  private switchPhase: TransportSwitchPhase = "idle";
+  private switchTargetChannelId: string | null = null;
 
   constructor(options: LiveKitWebVoiceTransportOptions) {
     this.roomFactory = options.roomFactory;
@@ -1279,6 +1291,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       duplicate_identity_kicked: this.duplicateIdentityKicked,
       e2ee_enabled: this.e2eeMeta.enabled,
       e2ee_key_derivation: this.e2eeMeta.keyDerivation,
+      switch_phase: this.switchPhase,
+      switch_target_channel_id: this.switchTargetChannelId,
     };
   }
 
@@ -1362,8 +1376,13 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   }
 
   async connect(params: WebVoiceJoinParams): Promise<void> {
-    if (this.room) {
-      await this.disconnect();
+    const generation = ++this.connectGeneration;
+
+    // Detach any existing room synchronously and tear it down asynchronously
+    // so the new room handshake starts immediately without waiting on old-room close.
+    const oldRoom = this.detachActiveRoom();
+    if (oldRoom) {
+      this.fireAndForgetRoomDisconnect(oldRoom);
     }
 
     this.duplicateIdentityKicked = false;
@@ -1372,6 +1391,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     this.activeSpeakerIdentities = [];
     this.isGateOpen = false;
     this.isRecording = false;
+    this.switchPhase = "connecting_media";
+    this.switchTargetChannelId = params.channel_id;
 
     const roomOptions = buildLiveKitRoomOptions({
       ...this.baseRoomOptions,
@@ -1386,10 +1407,13 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       },
     });
 
+    // Enforce strict E2EE key provider isolation: never reuse a keyProvider across rooms.
+    this.keyProvider = null;
+    let localKeyProvider: ExternalE2EEKeyProviderLike | null = null;
     if (this.e2eeConfig && this.e2eeConfig.mode !== "none") {
       this.e2eeMeta = validateE2EEConfig(this.e2eeConfig);
       if (this.roomFactory.createKeyProvider) {
-        this.keyProvider = this.roomFactory.createKeyProvider({
+        localKeyProvider = this.roomFactory.createKeyProvider({
           sharedKey: this.e2eeConfig.mode === "sframe_shared_key",
           ratchetSalt: this.e2eeConfig.ratchetSalt,
           ratchetWindowSize: this.e2eeMeta.ratchetWindowSize,
@@ -1398,20 +1422,23 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       }
       const worker =
         this.e2eeConfig.workerFactory?.() ?? this.roomFactory.createE2EEWorker?.();
-      if (!this.keyProvider || !worker) {
+      if (!localKeyProvider || !worker) {
+        this.switchPhase = "failed";
+        this.emit();
         throw new Error(
           "E2EE requires both an ExternalE2EEKeyProvider and an e2ee-worker instance",
         );
       }
+      this.keyProvider = localKeyProvider;
       roomOptions.encryption = {
-        keyProvider: this.keyProvider,
+        keyProvider: localKeyProvider,
         worker,
       };
     }
 
     const room = this.roomFactory.createRoom(roomOptions);
     this.room = room;
-    this.bindRoomEvents(room);
+    this.bindRoomEvents(room, generation);
 
     this.snapshot = {
       ...this.snapshot,
@@ -1424,20 +1451,46 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     this.emit();
 
     try {
-      if (this.e2eeConfig && this.e2eeMeta.enabled && this.keyProvider && this.e2eeConfig.key !== undefined) {
-        await this.keyProvider.setKey(this.e2eeConfig.key, undefined, this.e2eeMeta.keyIndex);
+      if (
+        this.e2eeConfig &&
+        this.e2eeMeta.enabled &&
+        localKeyProvider &&
+        this.e2eeConfig.key !== undefined
+      ) {
+        await localKeyProvider.setKey(this.e2eeConfig.key, undefined, this.e2eeMeta.keyIndex);
+        if (generation !== this.connectGeneration || this.room !== room) {
+          this.fireAndForgetRoomDisconnect(room);
+          return;
+        }
         await room.setE2EEEnabled?.(true);
+        if (generation !== this.connectGeneration || this.room !== room) {
+          this.fireAndForgetRoomDisconnect(room);
+          return;
+        }
       }
       await room.connect(params.url, params.token);
+      if (generation !== this.connectGeneration || this.room !== room) {
+        this.fireAndForgetRoomDisconnect(room);
+        return;
+      }
       this.isRecording = Boolean(room.isRecording);
+      this.switchPhase = "finalizing";
       this.snapshot = {
         ...this.snapshot,
         connection_state: { status: "connected", room_name: params.room_name },
       };
-      this.startQoSPolling();
+      this.startQoSPolling(room, generation);
+      this.switchPhase = "ready";
+      this.switchTargetChannelId = null;
       this.emit();
     } catch (err) {
-      this.cleanupRoomResources();
+      if (generation !== this.connectGeneration || this.room !== room) {
+        this.fireAndForgetRoomDisconnect(room);
+        return;
+      }
+      this.detachActiveRoom();
+      this.switchPhase = "failed";
+      this.switchTargetChannelId = params.channel_id;
       const message = err instanceof Error ? err.message : String(err);
       this.snapshot = {
         ...this.snapshot,
@@ -1449,8 +1502,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   }
 
   async disconnect(): Promise<void> {
-    const room = this.room;
-    this.cleanupRoomResources();
+    this.connectGeneration += 1;
+    const room = this.detachActiveRoom();
     if (room) {
       await room.disconnect(true);
     }
@@ -1458,6 +1511,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     this.rawActiveSpeakerIdentities = [];
     this.activeSpeakerIdentities = [];
     this.isGateOpen = false;
+    this.switchPhase = "idle";
+    this.switchTargetChannelId = null;
     this.snapshot = {
       ...this.snapshot,
       connection_state: { status: "disconnected" },
@@ -1528,11 +1583,13 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   }
 
   async collectMediaQoS(): Promise<MediaQoSSnapshot> {
+    const room = this.room;
+    const generation = this.connectGeneration;
     const tracks = new Set<LiveKitTrackLike>([
       ...this.subscribedTracks.values(),
       ...this.localTracks.values(),
     ]);
-    const localPubs = this.room?.localParticipant?.audioTrackPublications;
+    const localPubs = room?.localParticipant?.audioTrackPublications;
     if (localPubs) {
       for (const pub of localPubs.values()) {
         if (pub.track) tracks.add(pub.track);
@@ -1550,7 +1607,9 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       connectionQuality: this.connectionQuality,
       now: this.now,
     });
-    this.onQoSUpdate?.(snapshot);
+    if (this.room === room && this.connectGeneration === generation) {
+      this.onQoSUpdate?.(snapshot);
+    }
     return snapshot;
   }
 
@@ -1643,10 +1702,16 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     };
   }
 
-  private bindRoomEvents(room: LiveKitRoomLike): void {
+  private bindRoomEvents(room: LiveKitRoomLike, generation: number): void {
     const on = (event: string, handler: LiveKitEventHandler): void => {
-      room.on(event, handler);
-      this.boundHandlers.push({ event, handler });
+      const guarded: LiveKitEventHandler = (...args) => {
+        if (this.room !== room || this.connectGeneration !== generation) {
+          return;
+        }
+        handler(...args);
+      };
+      room.on(event, guarded);
+      this.boundHandlers.push({ event, handler: guarded });
     };
 
     on("connected", () => {
@@ -1692,6 +1757,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       this.isGateOpen = false;
       if (duplicate) {
         this.duplicateIdentityKicked = true;
+        this.switchPhase = "failed";
+        this.switchTargetChannelId = null;
         this.snapshot = {
           ...this.snapshot,
           connection_state: {
@@ -1702,6 +1769,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
           room_name: null,
         };
       } else {
+        this.switchPhase = "idle";
+        this.switchTargetChannelId = null;
         this.snapshot = {
           ...this.snapshot,
           connection_state: { status: "disconnected" },
@@ -1829,7 +1898,17 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     this.activeSpeakerIdentities = filtered;
   }
 
-  private cleanupRoomResources(): void {
+  private fireAndForgetRoomDisconnect(room: LiveKitRoomLike): void {
+    try {
+      void Promise.resolve(room.disconnect(true)).catch(() => {
+        // Swallow async teardown errors from superseded rooms.
+      });
+    } catch {
+      // Swallow synchronous teardown errors from superseded rooms.
+    }
+  }
+
+  private detachActiveRoom(): LiveKitRoomLike | null {
     this.stopQoSPolling();
     const room = this.room;
     if (room && typeof room.off === "function") {
@@ -1839,15 +1918,24 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     }
     this.boundHandlers.length = 0;
     this.room = null;
+    this.keyProvider = null;
     this.subscribedTracks.clear();
     this.localTracks.clear();
     this.mixer.detachAll();
+    return room;
   }
 
-  private startQoSPolling(): void {
+  private cleanupRoomResources(): void {
+    this.detachActiveRoom();
+  }
+
+  private startQoSPolling(room: LiveKitRoomLike, generation: number): void {
     this.stopQoSPolling();
     if (this.qosPollIntervalMs <= 0) return;
     this.qosTimer = setInterval(() => {
+      if (this.room !== room || this.connectGeneration !== generation) {
+        return;
+      }
       void this.collectMediaQoS();
     }, this.qosPollIntervalMs);
   }

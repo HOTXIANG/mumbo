@@ -4,6 +4,7 @@ import type { MumboWebClientController } from "./client-controller.ts";
 import {
   classifyLatencyTone,
   computeSplitViewEnabled,
+  formatChannelSwitchPhaseLabel,
 } from "./state.ts";
 import type { CompactPane, ThemePreference, WebAppViewState } from "./state.ts";
 import { WelcomeView } from "./WelcomeView.tsx";
@@ -238,6 +239,14 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   const inVoice = state.connectionState.status === "connected";
   const failedVoice =
     state.connectionState.status === "failed" ? state.connectionState.message : null;
+  const sw = state.channelSwitch;
+  const showSwitchBar = sw.phase !== "idle";
+  const switchPct = Math.max(0, Math.min(100, Math.round(sw.progress * 100)));
+  const switchDisplayName =
+    sw.targetChannelName ??
+    state.channels.find((c) => c.id === sw.targetChannelId)?.name ??
+    "channel";
+  const switchIsFailed = sw.phase === "failed";
 
   return (
     <div class="app-shell">
@@ -359,6 +368,69 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           </div>
         </div>
       </header>
+
+      {showSwitchBar && (
+        <div class="switch-transition-chrome">
+          <div
+            class="switch-progress-bar"
+            role="progressbar"
+            aria-label="Channel switch progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={switchPct}
+          >
+            <div
+              class={`switch-progress-fill${switchIsFailed ? " failed" : ""}`}
+              style={{ width: `${switchIsFailed ? Math.max(switchPct, 25) : switchPct}%` }}
+            />
+          </div>
+
+          <div class="switch-status-wrap">
+            <div
+              class={`switch-status-pill${switchIsFailed ? " failed" : ""}`}
+              role="status"
+              aria-live="polite"
+            >
+              {switchIsFailed ? (
+                <>
+                  <span class="switch-pill-alert" aria-hidden="true">
+                    <IconAlert size={13} />
+                  </span>
+                  <span class="switch-pill-error">
+                    Switch to {switchDisplayName} failed:{" "}
+                    {sw.errorMessage || "Unable to switch channel."}
+                  </span>
+                  <button
+                    type="button"
+                    class="switch-pill-retry"
+                    aria-label="Retry switching channel"
+                    onClick={() => void controller.retryChannelSwitch()}
+                  >
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    class="switch-pill-dismiss"
+                    aria-label="Dismiss channel switch error"
+                    onClick={() => controller.dismissChannelSwitchError()}
+                  >
+                    <IconClose size={12} />
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span class="channel-row-spinner" aria-hidden="true" />
+                  <span class="switch-pill-target">{switchDisplayName}</span>
+                  <span class="switch-pill-phase">
+                    {formatChannelSwitchPhaseLabel(sw.phase)}
+                  </span>
+                  <span class="switch-pill-percent">{switchPct}%</span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       <LoopbackBanner
         loopback={state.loopback}
