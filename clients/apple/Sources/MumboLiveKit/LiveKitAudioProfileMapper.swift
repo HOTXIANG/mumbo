@@ -38,17 +38,30 @@ public enum LiveKitAudioProfileMapper {
         )
     }
 
+    /// Returns the effective target Opus bitrate clamped to `[12_000, 510_000]` bps
+    /// and respecting an optional lower channel policy ceiling.
+    public static func effectiveBitrateBps(
+        for config: AudioProcessingConfig,
+        policyCeilingBps: Int? = nil
+    ) -> Int {
+        let clamped = AudioProfilePreset.clampBitrateBps(config.maxBitrateBps)
+        if let policyCeilingBps {
+            return min(clamped, AudioProfilePreset.clampBitrateBps(policyCeilingBps))
+        }
+        return clamped
+    }
+
     /// Note: LiveKit Swift SDK v2 `AudioPublishOptions` has no explicit `stereo`
-    /// parameter; actual stereo transmission depends on dual-channel capture and
-    /// Opus SDP (`stereo=1` / `sprop-stereo=1`) negotiation.
+    /// parameter; the SDK's `mungeOpusStereoForAllAudio` only declares `stereo=1`
+    /// on the receive side for single-PC offers. Actual stereo uplink depends on
+    /// dual-channel capture and `sprop-stereo=1` / Opus SDP negotiation.
+    /// When `config.dtx == false`, LiveKit emits `TF_NO_DTX` on publish.
     public static func makePublishOptions(
         from config: AudioProcessingConfig,
-        streamName: String? = nil
+        streamName: String? = nil,
+        policyCeilingBps: Int? = nil
     ) -> AudioPublishOptions {
-        let clampedBitrate = max(
-            AudioProfilePreset.minOpusBitrateBps,
-            min(AudioProfilePreset.maxOpusBitrateBps, config.maxBitrateBps)
-        )
+        let clampedBitrate = effectiveBitrateBps(for: config, policyCeilingBps: policyCeilingBps)
         return AudioPublishOptions(
             encoding: AudioEncoding(maxBitrate: clampedBitrate),
             dtx: config.dtx,
@@ -57,10 +70,13 @@ public enum LiveKitAudioProfileMapper {
         )
     }
 
-    public static func makeRoomOptions(from config: AudioProcessingConfig) -> RoomOptions {
+    public static func makeRoomOptions(
+        from config: AudioProcessingConfig,
+        policyCeilingBps: Int? = nil
+    ) -> RoomOptions {
         RoomOptions(
             defaultAudioCaptureOptions: makeCaptureOptions(from: config),
-            defaultAudioPublishOptions: makePublishOptions(from: config)
+            defaultAudioPublishOptions: makePublishOptions(from: config, policyCeilingBps: policyCeilingBps)
         )
     }
 

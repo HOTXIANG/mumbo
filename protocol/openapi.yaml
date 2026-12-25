@@ -6742,7 +6742,7 @@ components:
       default: voice
       description: |
         Channel-level audio quality and resilience preset:
-        - `voice` (default): 48 kHz mono Opus (32 kbps) with DTX, RED, in-band FEC, and recommended WebRTC AEC/NS/AGC.
+        - `voice` (default): 48 kHz mono Opus (128 kbps) with DTX, RED, in-band FEC, and recommended WebRTC AEC/NS/AGC.
         - `low_bandwidth`: 48 kHz mono Opus (12 kbps) with DTX, RED, in-band FEC, and recommended WebRTC AEC/NS/AGC.
         - `music_hifi`: 48 kHz stereo Opus (256 kbps, up to 510 kbps ceiling) with DTX disabled (`TF_NO_DTX`), RED, in-band FEC, and recommended NS/AGC off for DAW rack compatibility.
         Note: Krisp NC/BVC is a LiveKit Cloud-only licensed feature and is not required by any preset.
@@ -6769,6 +6769,9 @@ components:
           type: integer
           minimum: 12000
           maximum: 510000
+          default: 128000
+          example: 128000
+          description: Target maximum Opus bitrate in bps (defaults to 128000 for `voice`; up to 510000 ceiling for Hi-Res audio).
         stereo:
           type: boolean
         dtx:

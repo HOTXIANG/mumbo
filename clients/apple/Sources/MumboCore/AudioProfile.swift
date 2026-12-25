@@ -23,7 +23,7 @@ public enum ChannelAudioProfile: String, Codable, CaseIterable, Equatable, Hasha
         case .voice:
             return AudioProfilePreset(
                 profile: .voice,
-                maxBitrateBps: 32_000,
+                maxBitrateBps: AudioProfilePreset.defaultVoiceBitrateBps,
                 stereo: false,
                 dtx: true,
                 red: true,
@@ -62,6 +62,18 @@ public enum ChannelAudioProfile: String, Codable, CaseIterable, Equatable, Hasha
                 recommendedAGC: false,
                 noiseCancellationMode: .none
             )
+        }
+    }
+
+    /// Maximum client-selectable Opus bitrate allowed by this channel profile policy.
+    /// `low_bandwidth` caps at its preset ceiling (`12 kbps`), while `voice` and `music_hifi`
+    /// allow user adjustment up to the RFC 6716 Opus ceiling (`510 kbps`).
+    public var policyMaxBitrateBps: Int {
+        switch self {
+        case .lowBandwidth:
+            return preset.maxBitrateBps
+        case .voice, .musicHiFi:
+            return AudioProfilePreset.maxOpusBitrateBps
         }
     }
 
@@ -116,7 +128,15 @@ public struct NoiseCancellationCapabilities: Equatable, Sendable {
 public struct AudioProfilePreset: Codable, Equatable, Hashable, Sendable {
     public static let defaultSampleRateHz = 48_000
     public static let minOpusBitrateBps = 12_000
+    public static let defaultVoiceBitrateBps = 128_000
     public static let maxOpusBitrateBps = 510_000
+    public static let supportedBitrateTiersBps: [Int] = [
+        32_000, 64_000, 96_000, 128_000, 192_000, 256_000, 320_000, 510_000
+    ]
+
+    public static func clampBitrateBps(_ raw: Int) -> Int {
+        max(minOpusBitrateBps, min(maxOpusBitrateBps, raw))
+    }
 
     public let profile: ChannelAudioProfile
     public let maxBitrateBps: Int
@@ -132,6 +152,17 @@ public struct AudioProfilePreset: Codable, Equatable, Hashable, Sendable {
 
     /// Mirrors LiveKit's `TF_NO_DTX` audio track feature flag when DTX is disabled.
     public var disableDTX: Bool { !dtx }
+
+    /// Effective policy ceiling when applying a user-selected target bitrate.
+    /// Respects `low_bandwidth` caps and any server-supplied ceiling lower than the profile default;
+    /// otherwise allows adjustment up to `maxOpusBitrateBps` (`510_000` bps).
+    public var policyMaxBitrateBps: Int {
+        let clamped = Self.clampBitrateBps(maxBitrateBps)
+        if profile == .lowBandwidth || clamped < profile.preset.maxBitrateBps {
+            return clamped
+        }
+        return Self.maxOpusBitrateBps
+    }
 
     enum CodingKeys: String, CodingKey {
         case profile
@@ -174,6 +205,26 @@ public struct AudioProfilePreset: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// User-selected audio fidelity preferences layered onto channel presets without
+/// violating channel policy ceilings.
+public struct UserAudioQualityPreferences: Codable, Equatable, Hashable, Sendable {
+    public static let `default` = UserAudioQualityPreferences()
+
+    public var targetBitrateBps: Int
+    public var hiResAudioEnabled: Bool
+    public var voiceProcessingEnabled: Bool
+
+    public init(
+        targetBitrateBps: Int = AudioProfilePreset.defaultVoiceBitrateBps,
+        hiResAudioEnabled: Bool = false,
+        voiceProcessingEnabled: Bool = true
+    ) {
+        self.targetBitrateBps = AudioProfilePreset.clampBitrateBps(targetBitrateBps)
+        self.hiResAudioEnabled = hiResAudioEnabled
+        self.voiceProcessingEnabled = voiceProcessingEnabled
+    }
+}
+
 /// LiveKit-independent audio capture, encoding, and noise cancellation configuration.
 public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
     public var profile: ChannelAudioProfile
@@ -186,6 +237,21 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
     public var stereo: Bool
     public var dtx: Bool
     public var red: Bool
+    public var inBandFEC: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case profile
+        case noiseCancellationMode
+        case echoCancellation
+        case noiseSuppression
+        case autoGainControl
+        case highpassFilter
+        case maxBitrateBps
+        case stereo
+        case dtx
+        case red
+        case inBandFEC
+    }
 
     /// Mirrors LiveKit's `TF_NO_DTX` track feature flag.
     public var disableDTX: Bool { !dtx }
@@ -209,10 +275,11 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
         noiseSuppression: Bool = true,
         autoGainControl: Bool = true,
         highpassFilter: Bool = false,
-        maxBitrateBps: Int = 32_000,
+        maxBitrateBps: Int = AudioProfilePreset.defaultVoiceBitrateBps,
         stereo: Bool = false,
         dtx: Bool = true,
-        red: Bool = true
+        red: Bool = true,
+        inBandFEC: Bool = true
     ) {
         self.profile = profile
         self.noiseCancellationMode = noiseCancellationMode
@@ -220,13 +287,28 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
         self.noiseSuppression = noiseSuppression
         self.autoGainControl = autoGainControl
         self.highpassFilter = highpassFilter
-        self.maxBitrateBps = max(
-            AudioProfilePreset.minOpusBitrateBps,
-            min(AudioProfilePreset.maxOpusBitrateBps, maxBitrateBps)
-        )
+        self.maxBitrateBps = AudioProfilePreset.clampBitrateBps(maxBitrateBps)
         self.stereo = stereo
         self.dtx = dtx
         self.red = red
+        self.inBandFEC = inBandFEC
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            profile: try container.decode(ChannelAudioProfile.self, forKey: .profile),
+            noiseCancellationMode: try container.decode(NoiseCancellationMode.self, forKey: .noiseCancellationMode),
+            echoCancellation: try container.decode(Bool.self, forKey: .echoCancellation),
+            noiseSuppression: try container.decode(Bool.self, forKey: .noiseSuppression),
+            autoGainControl: try container.decode(Bool.self, forKey: .autoGainControl),
+            highpassFilter: try container.decode(Bool.self, forKey: .highpassFilter),
+            maxBitrateBps: try container.decode(Int.self, forKey: .maxBitrateBps),
+            stereo: try container.decode(Bool.self, forKey: .stereo),
+            dtx: try container.decode(Bool.self, forKey: .dtx),
+            red: try container.decode(Bool.self, forKey: .red),
+            inBandFEC: try container.decodeIfPresent(Bool.self, forKey: .inBandFEC) ?? true
+        )
     }
 
     /// Builds a configuration from a `ChannelAudioProfile` preset, with an optional NC mode override.
@@ -252,7 +334,8 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
             maxBitrateBps: p.maxBitrateBps,
             stereo: p.stereo,
             dtx: p.dtx,
-            red: p.red
+            red: p.red,
+            inBandFEC: p.inBandFEC
         )
     }
 
@@ -278,7 +361,8 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
             maxBitrateBps: p.maxBitrateBps,
             stereo: p.stereo,
             dtx: p.dtx,
-            red: p.red
+            red: p.red,
+            inBandFEC: p.inBandFEC
         )
     }
 
@@ -294,14 +378,50 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
             maxBitrateBps: maxBitrateBps,
             stereo: stereo,
             dtx: dtx,
-            red: red
+            red: red,
+            inBandFEC: inBandFEC
         )
     }
 
+    /// Applies user target bitrate, Hi-Res Audio mode, and voice processing toggle
+    /// onto this base configuration while respecting any lower channel policy ceiling.
+    public func applyingUserPreferences(
+        _ preferences: UserAudioQualityPreferences,
+        policyCeilingBps: Int? = nil
+    ) -> AudioProcessingConfig {
+        let effectiveCeiling = policyCeilingBps.map(AudioProfilePreset.clampBitrateBps) ?? profile.policyMaxBitrateBps
+        let clampedBitrate = min(AudioProfilePreset.clampBitrateBps(preferences.targetBitrateBps), effectiveCeiling)
+        var next = normalized()
+        next.maxBitrateBps = clampedBitrate
+
+        if preferences.hiResAudioEnabled {
+            next.stereo = true
+            next.dtx = false
+            next.red = true
+            next.inBandFEC = true
+            next.echoCancellation = false
+            next.noiseSuppression = false
+            next.autoGainControl = false
+            next.noiseCancellationMode = .none
+        } else if !preferences.voiceProcessingEnabled {
+            next.echoCancellation = false
+            next.noiseSuppression = false
+            next.autoGainControl = false
+            if next.noiseCancellationMode == .webrtcNS {
+                next.noiseCancellationMode = .none
+            }
+        }
+        return next
+    }
+
     /// Whether switching from `self` to `other` requires updating LiveKit publish options
-    /// (`maxBitrateBps`, `dtx`, or `red`).
+    /// (`maxBitrateBps`, `dtx`, `red`, `stereo`, or `inBandFEC`).
     public func requiresRepublish(comparedTo other: AudioProcessingConfig) -> Bool {
-        maxBitrateBps != other.maxBitrateBps || dtx != other.dtx || red != other.red
+        maxBitrateBps != other.maxBitrateBps
+            || dtx != other.dtx
+            || red != other.red
+            || stereo != other.stereo
+            || inBandFEC != other.inBandFEC
     }
 
     /// Resolves the effective configuration when connecting with a `JoinTokenResponse`.
@@ -319,6 +439,100 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
             return .preset(profile, noiseCancellationMode: preservedPluginMode)
         }
         return normalized()
+    }
+
+    /// Resolves the effective configuration for a `JoinTokenResponse` and layers optional
+    /// user audio quality preferences on top while respecting the channel policy ceiling.
+    public func resolved(
+        for joinToken: JoinTokenResponse,
+        userPreferences: UserAudioQualityPreferences?
+    ) -> AudioProcessingConfig {
+        let base = resolved(for: joinToken)
+        guard let userPreferences else { return base }
+        let ceiling = joinToken.audioPreset?.policyMaxBitrateBps
+            ?? joinToken.audioProfile?.policyMaxBitrateBps
+            ?? base.profile.policyMaxBitrateBps
+        return base.applyingUserPreferences(userPreferences, policyCeilingBps: ceiling)
+    }
+}
+
+/// Serializes dynamic audio track republishes across rapid preference changes
+/// (e.g. `A -> B -> A`) and invalidates `lastPublishedConfig` before disabling
+/// the microphone so cancellation, errors, or superseded tasks can never leave
+/// an unmuted call silently stuck with the microphone disabled.
+@MainActor
+public final class AudioRepublishCoordinator {
+    public private(set) var lastPublishedConfig: AudioProcessingConfig?
+    public private(set) var generation: UInt64 = 0
+    private var inFlightTask: Task<Void, Never>?
+
+    public init() {}
+
+    public func markPublished(_ config: AudioProcessingConfig?) {
+        lastPublishedConfig = config?.normalized()
+    }
+
+    public func reset() {
+        generation &+= 1
+        inFlightTask?.cancel()
+        inFlightTask = nil
+        lastPublishedConfig = nil
+    }
+
+    public func needsRepublish(for config: AudioProcessingConfig) -> Bool {
+        let normalized = config.normalized()
+        return lastPublishedConfig?.requiresRepublish(comparedTo: normalized) ?? true
+    }
+
+    /// Cancels any previous task, awaits its completion to prevent interleaved
+    /// disable/enable calls, and runs `operation` only if it is still the latest
+    /// generation.
+    @discardableResult
+    public func enqueue(
+        _ operation: @escaping @MainActor (UInt64) async -> Void
+    ) -> Task<Void, Never> {
+        generation &+= 1
+        let expectedGeneration = generation
+        let previous = inFlightTask
+        previous?.cancel()
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, expectedGeneration == self.generation else { return }
+            await operation(expectedGeneration)
+        }
+        inFlightTask = task
+        return task
+    }
+
+    public func republishIfNeeded(
+        target config: AudioProcessingConfig,
+        expectedGeneration: UInt64?,
+        canPublish: @MainActor () -> Bool,
+        disableMicrophone: @MainActor () async throws -> Void,
+        enableMicrophone: @MainActor (AudioProcessingConfig) async throws -> Void
+    ) async throws {
+        let normalized = config.normalized()
+        if let expectedGeneration, expectedGeneration != generation {
+            return
+        }
+        guard canPublish(), needsRepublish(for: normalized) else {
+            return
+        }
+        // Clear lastPublishedConfig BEFORE disabling the microphone so any
+        // error, cancellation, or subsequent A -> B -> A switch is guaranteed
+        // to see needsRepublish == true and re-enable the microphone.
+        lastPublishedConfig = nil
+        try await disableMicrophone()
+        guard canPublish() else {
+            return
+        }
+        if let expectedGeneration, expectedGeneration != generation {
+            return
+        }
+        try await enableMicrophone(normalized)
+        if expectedGeneration == nil || expectedGeneration == generation {
+            lastPublishedConfig = normalized
+        }
     }
 }
 

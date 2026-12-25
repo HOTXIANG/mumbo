@@ -336,6 +336,7 @@ public protocol VoiceTransport: AnyObject {
     func setGlobalOutputVolume(_ volume: Double)
     func setSpeakerOutputPreferred(_ preferred: Bool)
     func setAudioProcessingConfig(_ config: AudioProcessingConfig) async throws
+    func setAudioQualityPreferences(_ preferences: UserAudioQualityPreferences)
     func setNoiseCancellationProvider(_ provider: (any NoiseCancellationProvider)?) async
     func sendChatMessage(_ text: String) async throws
     func sendTextStream(
@@ -413,6 +414,8 @@ public extension VoiceTransport {
     func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {}
 
     func setPrioritySpeakerOverrides(_ participantIDs: Set<String>) {}
+
+    func setAudioQualityPreferences(_ preferences: UserAudioQualityPreferences) {}
 
     var isRecording: Bool { false }
 
@@ -512,6 +515,9 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var selectedOutputDeviceID: String? = "default-out"
     public var rackMeterSnapshot: MumboAudioRackMeterSnapshot = .empty
     public private(set) var audioProcessingConfig: AudioProcessingConfig = .preset(.voice)
+    private var baseChannelAudioProcessingConfig: AudioProcessingConfig = .preset(.voice)
+    private var activePolicyCeilingBps: Int?
+    public private(set) var lastAudioQualityPreferences: UserAudioQualityPreferences?
     public private(set) var noiseCancellationProvider: (any NoiseCancellationProvider)?
     public private(set) var appliedAudioProcessingConfigs: [AudioProcessingConfig] = []
     public private(set) var microphoneCaptureActivatedCount: Int = 0
@@ -678,7 +684,15 @@ public final class MockVoiceTransport: VoiceTransport {
         screenShareCaptureBackend = nil
         lastScreenShareIncludeAppAudio = false
         remoteVideoTracks.removeAll()
-        let resolvedConfig = audioProcessingConfig.resolved(for: joinToken)
+        let baseConfig = audioProcessingConfig.resolved(for: joinToken)
+        baseChannelAudioProcessingConfig = baseConfig
+        activePolicyCeilingBps = joinToken.audioPreset?.policyMaxBitrateBps
+            ?? joinToken.audioProfile?.policyMaxBitrateBps
+            ?? baseConfig.profile.policyMaxBitrateBps
+        let resolvedConfig = audioProcessingConfig.resolved(
+            for: joinToken,
+            userPreferences: lastAudioQualityPreferences
+        )
         audioProcessingConfig = resolvedConfig
         appliedAudioProcessingConfigs.append(resolvedConfig)
         participantVolumesAtLastConnect = participantVolumes
@@ -749,6 +763,8 @@ public final class MockVoiceTransport: VoiceTransport {
         connectionGeneration &+= 1
         disconnectCallCount += 1
         lastJoinToken = nil
+        activePolicyCeilingBps = nil
+        baseChannelAudioProcessingConfig = .preset(.voice)
         localAudioLevel = 0.0
         configuredChannelMediaACL = .audioOnly
         simulatedSFUMediaACL = nil
@@ -1098,6 +1114,8 @@ public final class MockVoiceTransport: VoiceTransport {
             return false
         }
         lastJoinToken = nil
+        activePolicyCeilingBps = nil
+        baseChannelAudioProcessingConfig = .preset(.voice)
         localAudioLevel = 0.0
         lastDisconnectReason = reason
         mediaPlaneState = .disconnected
@@ -1417,8 +1435,20 @@ public final class MockVoiceTransport: VoiceTransport {
 
     public func setAudioProcessingConfig(_ config: AudioProcessingConfig) async throws {
         let normalized = config.normalized()
+        baseChannelAudioProcessingConfig = normalized
         audioProcessingConfig = normalized
         appliedAudioProcessingConfigs.append(normalized)
+        onStateChange?()
+    }
+
+    public func setAudioQualityPreferences(_ preferences: UserAudioQualityPreferences) {
+        lastAudioQualityPreferences = preferences
+        let updated = baseChannelAudioProcessingConfig.applyingUserPreferences(
+            preferences,
+            policyCeilingBps: activePolicyCeilingBps
+        )
+        audioProcessingConfig = updated
+        appliedAudioProcessingConfigs.append(updated)
         onStateChange?()
     }
 

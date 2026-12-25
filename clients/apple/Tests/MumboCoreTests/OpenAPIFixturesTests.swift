@@ -72,7 +72,7 @@ final class OpenAPIFixturesTests: XCTestCase {
         XCTAssertEqual(decoded.identity, "alice")
         XCTAssertEqual(decoded.token, "synthetic-test-token-not-a-jwt")
         XCTAssertEqual(decoded.audioProfile, .voice)
-        XCTAssertEqual(decoded.audioPreset?.maxBitrateBps, 32_000)
+        XCTAssertEqual(decoded.audioPreset?.maxBitrateBps, 128_000)
         XCTAssertEqual(decoded.audioPreset?.sampleRateHz, 48_000)
         XCTAssertEqual(decoded.audioPreset?.noiseCancellationMode, .webrtcNS)
         XCTAssertEqual(decoded.serverTime, "2026-12-24T12:00:00Z")

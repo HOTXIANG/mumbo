@@ -908,6 +908,19 @@ public final class MumboSessionStore: ObservableObject {
             }
             .store(in: &preferencesCancellables)
 
+        preferences.$audioBitrateBps
+            .combineLatest(preferences.$hiResAudioEnabled, preferences.$voiceProcessingEnabled)
+            .sink { [weak self] bitrateBps, hiResEnabled, voiceProcessingEnabled in
+                self?.voiceTransport.setAudioQualityPreferences(
+                    UserAudioQualityPreferences(
+                        targetBitrateBps: bitrateBps,
+                        hiResAudioEnabled: hiResEnabled,
+                        voiceProcessingEnabled: voiceProcessingEnabled
+                    )
+                )
+            }
+            .store(in: &preferencesCancellables)
+
         preferences.$ttsEnabled
             .combineLatest(preferences.$ttsEnabledEvents, preferences.$ttsAutoDetectLanguage)
             .sink { [weak self] enabled, events, autoDetect in
@@ -932,6 +945,7 @@ public final class MumboSessionStore: ObservableObject {
         voiceTransport.setVADConfiguration(preferences.vadConfiguration)
         voiceTransport.setInputMicGain(preferences.inputMicGain)
         voiceTransport.setInputChannelMapping(preferences.inputChannelMapping)
+        voiceTransport.setAudioQualityPreferences(preferences.audioQualityPreferences)
         if transmitMode != preferences.transmitMode {
             transmitMode = preferences.transmitMode
         } else {
@@ -1959,6 +1973,7 @@ public final class MumboSessionStore: ObservableObject {
             // Assign activeChannelID after replay so syncFromTransport()
             // running while still .disconnected does not clear it.
             await replayParticipantAudioToTransport()
+            voiceTransport.setAudioQualityPreferences(preferences.audioQualityPreferences)
 
             activeChannelID = channel.id
             voiceTransport.setTransmitMode(transmitMode)

@@ -736,7 +736,30 @@ public struct PreferencesView: View {
             }
 
             Section(l10n("Voice Processing")) {
+                Picker("Audio Bitrate", selection: $preferences.audioBitrateBps) {
+                    ForEach(preferences.selectableAudioBitrateTiersBps, id: \.self) { bps in
+                        Text(MumboPreferencesStore.audioBitrateTierLabel(for: bps))
+                            .tag(bps)
+                    }
+                }
+                Text("48 kHz Opus (12–510 kbps). Changes update live while connected; channels with a lower policy ceiling cap the effective bitrate.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                Toggle("Hi-Res Audio", isOn: $preferences.hiResAudioEnabled)
+                if preferences.hiResAudioEnabled {
+                    Text("Enables stereo 48 kHz, DTX off (TF_NO_DTX), RED & in-band FEC on, and bypasses voice AEC/NS/AGC. Pair with 256–510 kbps for full fidelity.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
                 Toggle(l10n("Echo Cancellation / Noise Suppression"), isOn: $preferences.voiceProcessingEnabled)
+                    .disabled(preferences.hiResAudioEnabled)
+                if preferences.hiResAudioEnabled {
+                    Text("Bypassed automatically while Hi-Res Audio is enabled.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section(l10n("Audio Loopback Test")) {

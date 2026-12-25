@@ -29,7 +29,7 @@ final class AudioProfileTests: XCTestCase {
     func testChannelAudioProfilePresetsAndDAWSafety() {
         let voice = ChannelAudioProfile.voice.preset
         XCTAssertEqual(voice.sampleRateHz, 48_000)
-        XCTAssertEqual(voice.maxBitrateBps, 32_000)
+        XCTAssertEqual(voice.maxBitrateBps, 128_000)
         XCTAssertFalse(voice.stereo)
         XCTAssertTrue(voice.dtx)
         XCTAssertFalse(voice.disableDTX)
@@ -171,5 +171,271 @@ final class AudioProfileTests: XCTestCase {
         XCTAssertEqual(transport.audioProcessingConfig.profile, .lowBandwidth)
         XCTAssertEqual(transport.audioProcessingConfig.maxBitrateBps, 12_000)
         XCTAssertTrue(transport.audioProcessingConfig.dtx)
+    }
+
+    func testUserAudioQualityPreferencesHiResCeilingAndRepublish() {
+        let baseVoice = AudioProcessingConfig.preset(.voice)
+        XCTAssertEqual(baseVoice.maxBitrateBps, 128_000)
+        XCTAssertTrue(baseVoice.inBandFEC)
+
+        // Clamp user target bitrate to valid Opus range [12_000, 510_000].
+        let ultraHigh = baseVoice.applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 900_000, hiResAudioEnabled: false, voiceProcessingEnabled: true)
+        )
+        XCTAssertEqual(ultraHigh.maxBitrateBps, 510_000)
+        XCTAssertTrue(baseVoice.requiresRepublish(comparedTo: ultraHigh))
+
+        let tooLow = baseVoice.applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 4_000, hiResAudioEnabled: false, voiceProcessingEnabled: true)
+        )
+        XCTAssertEqual(tooLow.maxBitrateBps, 12_000)
+
+        // Respect low_bandwidth channel policy ceiling.
+        let lowBase = AudioProcessingConfig.preset(.lowBandwidth)
+        let capped = lowBase.applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 320_000, hiResAudioEnabled: true, voiceProcessingEnabled: true),
+            policyCeilingBps: ChannelAudioProfile.lowBandwidth.policyMaxBitrateBps
+        )
+        XCTAssertEqual(capped.maxBitrateBps, 12_000)
+        XCTAssertTrue(capped.stereo)
+        XCTAssertFalse(capped.dtx)
+        XCTAssertTrue(capped.disableDTX)
+        XCTAssertTrue(capped.red)
+        XCTAssertTrue(capped.inBandFEC)
+        XCTAssertFalse(capped.echoCancellation)
+        XCTAssertFalse(capped.noiseSuppression)
+        XCTAssertFalse(capped.autoGainControl)
+        XCTAssertEqual(capped.noiseCancellationMode, .none)
+
+        // Respect tighter server-supplied preset ceiling lower than profile default.
+        let customPreset = AudioProfilePreset(
+            profile: .voice,
+            maxBitrateBps: 64_000,
+            stereo: false,
+            dtx: true,
+            red: true,
+            inBandFEC: true,
+            sampleRateHz: 48_000,
+            recommendedAEC: true,
+            recommendedNS: true,
+            recommendedAGC: true,
+            noiseCancellationMode: .webrtcNS
+        )
+        XCTAssertEqual(customPreset.policyMaxBitrateBps, 64_000)
+        let serverCapped = AudioProcessingConfig.from(preset: customPreset).applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 256_000),
+            policyCeilingBps: customPreset.policyMaxBitrateBps
+        )
+        XCTAssertEqual(serverCapped.maxBitrateBps, 64_000)
+
+        // Hi-Res Audio enables stereo, disables DTX, enables RED/in-band FEC, bypasses AEC/NS/AGC.
+        let hiRes = baseVoice.applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 320_000, hiResAudioEnabled: true, voiceProcessingEnabled: true)
+        )
+        XCTAssertEqual(hiRes.maxBitrateBps, 320_000)
+        XCTAssertTrue(hiRes.stereo)
+        XCTAssertFalse(hiRes.dtx)
+        XCTAssertTrue(hiRes.disableDTX)
+        XCTAssertTrue(hiRes.red)
+        XCTAssertTrue(hiRes.inBandFEC)
+        XCTAssertFalse(hiRes.echoCancellation)
+        XCTAssertFalse(hiRes.noiseSuppression)
+        XCTAssertFalse(hiRes.autoGainControl)
+        XCTAssertEqual(hiRes.noiseCancellationMode, .none)
+        XCTAssertTrue(hiRes.isDAWSafe)
+
+        // Toggling stereo or inBandFEC alone requires republish.
+        var stereoOnly = baseVoice
+        stereoOnly.stereo = true
+        XCTAssertTrue(baseVoice.requiresRepublish(comparedTo: stereoOnly))
+        var fecOnly = baseVoice
+        fecOnly.inBandFEC = false
+        XCTAssertTrue(baseVoice.requiresRepublish(comparedTo: fecOnly))
+
+        // voiceProcessingEnabled=false bypasses AEC/NS/AGC while preserving pluginOptional NC mode.
+        let pluginBase = AudioProcessingConfig.preset(.voice, noiseCancellationMode: .pluginOptional)
+        let vpOff = pluginBase.applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 128_000, hiResAudioEnabled: false, voiceProcessingEnabled: false)
+        )
+        XCTAssertFalse(vpOff.echoCancellation)
+        XCTAssertFalse(vpOff.noiseSuppression)
+        XCTAssertFalse(vpOff.autoGainControl)
+        XCTAssertEqual(vpOff.noiseCancellationMode, .pluginOptional)
+    }
+
+    func testAudioProcessingConfigDecodesLegacyJSONWithoutInBandFEC() throws {
+        let legacyJSON = Data("""
+        {
+          "profile": "voice",
+          "noiseCancellationMode": "webrtc_ns",
+          "echoCancellation": true,
+          "noiseSuppression": true,
+          "autoGainControl": true,
+          "highpassFilter": false,
+          "maxBitrateBps": 128000,
+          "stereo": false,
+          "dtx": true,
+          "red": true
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(AudioProcessingConfig.self, from: legacyJSON)
+        XCTAssertEqual(decoded.maxBitrateBps, 128_000)
+        XCTAssertTrue(decoded.inBandFEC)
+    }
+
+    @MainActor
+    func testAudioRepublishCoordinatorRapidABASwitchNeverLeavesMicDisabled() async {
+        let coordinator = AudioRepublishCoordinator()
+        let configA = AudioProcessingConfig.preset(.voice)
+        let configB = configA.applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 320_000, hiResAudioEnabled: true)
+        )
+        coordinator.markPublished(configA)
+
+        var micEnabled = true
+        var events: [String] = []
+        var disableCallCount = 0
+        var enteredFirstDisable = false
+        var firstDisableEnteredContinuation: CheckedContinuation<Void, Never>?
+        var releaseFirstDisableContinuation: CheckedContinuation<Void, Never>?
+
+        // Task 1: A -> B, suspends inside disableMicrophone().
+        coordinator.enqueue { expectedGen in
+            try? await coordinator.republishIfNeeded(
+                target: configB,
+                expectedGeneration: expectedGen,
+                canPublish: { true },
+                disableMicrophone: {
+                    disableCallCount += 1
+                    micEnabled = false
+                    events.append("disable-\(disableCallCount)")
+                    if disableCallCount == 1 {
+                        enteredFirstDisable = true
+                        firstDisableEnteredContinuation?.resume()
+                        firstDisableEnteredContinuation = nil
+                        await withCheckedContinuation { cont in
+                            releaseFirstDisableContinuation = cont
+                        }
+                    }
+                },
+                enableMicrophone: { cfg in
+                    micEnabled = true
+                    events.append("enable-\(cfg.maxBitrateBps)")
+                }
+            )
+        }
+
+        // Wait until Task 1 has invalidated lastPublishedConfig and entered disableMicrophone().
+        if !enteredFirstDisable {
+            await withCheckedContinuation { cont in
+                firstDisableEnteredContinuation = cont
+            }
+        }
+        XCTAssertNil(coordinator.lastPublishedConfig)
+        XCTAssertFalse(micEnabled)
+
+        // Task 2: B -> A while Task 1 is suspended.
+        let task2 = coordinator.enqueue { expectedGen in
+            try? await coordinator.republishIfNeeded(
+                target: configA,
+                expectedGeneration: expectedGen,
+                canPublish: { true },
+                disableMicrophone: {
+                    disableCallCount += 1
+                    micEnabled = false
+                    events.append("disable-\(disableCallCount)")
+                },
+                enableMicrophone: { cfg in
+                    micEnabled = true
+                    events.append("enable-\(cfg.maxBitrateBps)")
+                }
+            )
+        }
+
+        // Release Task 1; it must abort without enabling B, and Task 2 must restore A.
+        releaseFirstDisableContinuation?.resume()
+        await task2.value
+
+        XCTAssertTrue(micEnabled)
+        XCTAssertEqual(coordinator.lastPublishedConfig, configA)
+        XCTAssertEqual(events, ["disable-1", "disable-2", "enable-128000"])
+    }
+
+    @MainActor
+    func testAudioRepublishCoordinatorInvalidatesOnErrorAndMute() async {
+        struct SyntheticError: Error {}
+        let coordinator = AudioRepublishCoordinator()
+        let configA = AudioProcessingConfig.preset(.voice)
+        let configB = AudioProcessingConfig.preset(.musicHiFi)
+        var micEnabled = true
+        var canPublish = true
+
+        // Error during disable clears lastPublishedConfig so retry runs.
+        coordinator.markPublished(configA)
+        do {
+            try await coordinator.republishIfNeeded(
+                target: configB,
+                expectedGeneration: nil,
+                canPublish: { canPublish },
+                disableMicrophone: {
+                    micEnabled = false
+                    throw SyntheticError()
+                },
+                enableMicrophone: { _ in micEnabled = true }
+            )
+            XCTFail("expected SyntheticError")
+        } catch is SyntheticError {
+            XCTAssertNil(coordinator.lastPublishedConfig)
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+
+        // Retrying configA after failed disable must re-enable the microphone.
+        try? await coordinator.republishIfNeeded(
+            target: configA,
+            expectedGeneration: nil,
+            canPublish: { canPublish },
+            disableMicrophone: { micEnabled = false },
+            enableMicrophone: { _ in micEnabled = true }
+        )
+        XCTAssertTrue(micEnabled)
+        XCTAssertEqual(coordinator.lastPublishedConfig, configA)
+
+        // Error during enable also leaves lastPublishedConfig nil.
+        do {
+            try await coordinator.republishIfNeeded(
+                target: configB,
+                expectedGeneration: nil,
+                canPublish: { canPublish },
+                disableMicrophone: { micEnabled = false },
+                enableMicrophone: { _ in throw SyntheticError() }
+            )
+            XCTFail("expected SyntheticError")
+        } catch is SyntheticError {
+            XCTAssertNil(coordinator.lastPublishedConfig)
+            XCTAssertFalse(micEnabled)
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+
+        // If user mutes or disconnects mid-disable, enableMicrophone is not called.
+        coordinator.markPublished(configA)
+        var enableCalled = false
+        try? await coordinator.republishIfNeeded(
+            target: configB,
+            expectedGeneration: nil,
+            canPublish: { canPublish },
+            disableMicrophone: {
+                micEnabled = false
+                canPublish = false
+            },
+            enableMicrophone: { _ in
+                enableCalled = true
+                micEnabled = true
+            }
+        )
+        XCTAssertFalse(enableCalled)
+        XCTAssertFalse(micEnabled)
+        XCTAssertNil(coordinator.lastPublishedConfig)
     }
 }

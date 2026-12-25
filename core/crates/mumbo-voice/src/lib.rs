@@ -103,7 +103,7 @@ impl AudioProfile {
             },
             Self::Voice => AudioProfilePreset {
                 profile: Self::Voice,
-                max_bitrate_bps: 32_000,
+                max_bitrate_bps: 128_000,
                 stereo: false,
                 dtx: true,
                 red: true,
@@ -3825,7 +3825,7 @@ mod tests {
         assert!(AudioProfile::parse("ultra_hifi").is_err());
 
         let voice = AudioPublishParams::from_profile(AudioProfile::Voice);
-        assert_eq!(voice.max_bitrate_bps, 32_000);
+        assert_eq!(voice.max_bitrate_bps, 128_000);
         assert_eq!(voice.channels, 1);
         assert!(voice.dtx);
         assert!(voice.red);
