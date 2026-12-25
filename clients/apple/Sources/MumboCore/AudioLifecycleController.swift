@@ -843,6 +843,10 @@ public final class MumboAudioSessionCoordinator: @unchecked Sendable {
         queue.sync { state.isMicrophoneActive }
     }
 
+    public var currentPermissionStatus: MumboAudioPermissionStatus {
+        driver.currentPermissionStatus()
+    }
+
     /// Acquires a lease synchronously after fast-failing on denied/restricted permissions.
     /// Set `skipPermissionCheck: true` for listen-only/deafened call joins that do not capture mic audio.
     public func acquire(

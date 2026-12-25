@@ -3,6 +3,7 @@ import Foundation
 import AVFoundation
 #endif
 #if os(macOS)
+import AudioToolbox
 import CoreAudio
 #endif
 import LiveKit
@@ -177,7 +178,39 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var remoteVideoTracks: [RemoteVideoTrackInfo] = []
     public private(set) var currentMediaQoS: MediaQoSSnapshot?
     public var rackMeterSnapshot: MumboAudioRackMeterSnapshot {
-        LiveKitAudioRackBridge.shared.meterSnapshot()
+        let base = LiveKitAudioRackBridge.shared.meterSnapshot()
+        #if os(macOS) || os(iOS)
+        if room == nil,
+           audioSessionCoordinator.currentMode == .localMonitor,
+           let mon = localMonitorDriver?.levelSnapshot(),
+           mon.hasFrames {
+            return MumboAudioRackMeterSnapshot(
+                inputRMS: mon.rms,
+                inputPeak: mon.peak,
+                outputRMS: base.outputRMS,
+                outputPeak: base.outputPeak,
+                activeInputPlugins: base.activeInputPlugins,
+                activeMasterPlugins: base.activeMasterPlugins,
+                sampleRateHz: mon.sampleRateHz,
+                bufferFrames: mon.frameCount,
+                sidetoneRMS: base.sidetoneRMS,
+                sidetonePeak: base.sidetonePeak,
+                activeSidetonePlugins: base.activeSidetonePlugins,
+                masterBus2RMS: base.masterBus2RMS,
+                masterBus2Peak: base.masterBus2Peak,
+                activeMasterBus2Plugins: base.activeMasterBus2Plugins,
+                sidetoneEnabled: base.sidetoneEnabled,
+                masterBus1Enabled: base.masterBus1Enabled,
+                masterBus2Enabled: base.masterBus2Enabled,
+                inputPreFaderRMS: mon.rms,
+                masterBus1DuckGain: base.masterBus1DuckGain,
+                masterBus2DuckGain: base.masterBus2DuckGain,
+                masterBus1SidechainActive: base.masterBus1SidechainActive,
+                masterBus2SidechainActive: base.masterBus2SidechainActive
+            )
+        }
+        #endif
+        return base
     }
     public private(set) var audioProcessingConfig: AudioProcessingConfig = .preset(.voice)
     public private(set) var e2eeState: MumboE2EEState = .disabled {
@@ -345,13 +378,22 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private let localLoopbackEngineHolder = LoopbackEngineHolder()
     #endif
     private let localLoopbackRenderAtomics = LoopbackRenderAtomics(defaultGain: Float(MumboLoopbackDefaults.defaultGain))
+    #if os(macOS) || os(iOS)
+    private let localMonitorDriver: LocalMonitorAudioEngineDriver?
+    #endif
+    private var localMonitorMeteringTask: Task<Void, Never>?
+    private var lastLocalMonitorPollUptimeNs: UInt64 = 0
+    private var isObservingAudioDevices: Bool = false
     private let streamConcurrencyGate = MumboStreamConcurrencyGate(maxConcurrent: MumboStreamLimits.maxConcurrentStreams)
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
     deinit {
         reconnectBackgroundTask.end()
+        localMonitorMeteringTask?.cancel()
+        audioSessionCoordinator.setModeChangeHandler(nil)
         #if os(macOS) || os(iOS)
+        localMonitorDriver?.stopLocalMonitor()
         localLoopbackEngineHolder.stopAndDetach()
         #endif
     }
@@ -362,17 +404,40 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         backgroundTaskDriver: (any MumboBackgroundTaskDriver)? = nil
     ) {
         self.connectionOptions = connectionOptions
+        #if os(macOS) || os(iOS)
+        let ownedMonitorDriver: LocalMonitorAudioEngineDriver? = audioSessionCoordinator == nil
+            ? LocalMonitorAudioEngineDriver(
+                inputGate: LiveKitAudioRackBridge.shared.inputGate,
+                inputChannelMapping: LiveKitAudioRackBridge.shared.inputChannelMapping
+            )
+            : nil
+        self.localMonitorDriver = ownedMonitorDriver
+        if let audioSessionCoordinator {
+            self.audioSessionCoordinator = audioSessionCoordinator
+        } else if let ownedMonitorDriver {
+            self.audioSessionCoordinator = MumboAudioSessionCoordinator(driver: ownedMonitorDriver)
+        } else {
+            self.audioSessionCoordinator = MumboAudioSessionCoordinator()
+        }
+        #else
+        self.audioSessionCoordinator = audioSessionCoordinator ?? MumboAudioSessionCoordinator()
+        #endif
+
         #if os(iOS)
-        self.audioSessionCoordinator = audioSessionCoordinator ?? MumboAudioSessionCoordinator(driver: IOSAVAudioSessionDriver())
         self.reconnectBackgroundTask = MumboReconnectBackgroundTaskController(
             driver: backgroundTaskDriver ?? IOSBackgroundTaskDriver()
         )
         #else
-        self.audioSessionCoordinator = audioSessionCoordinator ?? MumboAudioSessionCoordinator()
         self.reconnectBackgroundTask = MumboReconnectBackgroundTaskController(
             driver: backgroundTaskDriver
         )
         #endif
+
+        self.audioSessionCoordinator.setModeChangeHandler { [weak self] mode in
+            Task { @MainActor [weak self] in
+                self?.handleAudioSessionModeChanged(mode)
+            }
+        }
     }
 
     public static func makeConnectOptions(from options: VoiceConnectionOptions) -> ConnectOptions {
@@ -2008,6 +2073,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             return
         }
         manager.inputDevice = device
+        #if os(macOS) || os(iOS)
+        localMonitorDriver?.setPreferredInputDeviceUID(device.isDefault ? nil : device.deviceId)
+        #endif
         refreshAudioDevices()
         syncInputChannelMappingToBridge()
         routeChangeDebouncer.setBaseline(currentRouteFingerprint())
@@ -3190,6 +3258,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     // MARK: - Audio Devices & Route-Change Debounce
 
     private func startObservingAudioDevices() {
+        guard !isObservingAudioDevices else { return }
+        isObservingAudioDevices = true
         AudioManager.shared.onDeviceUpdate = { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleAudioDeviceUpdate()
@@ -3198,6 +3268,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     private func stopObservingAudioDevices() {
+        isObservingAudioDevices = false
         AudioManager.shared.onDeviceUpdate = nil
         routeDebounceTask?.cancel()
         routeDebounceTask = nil
@@ -3473,6 +3544,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     private func startMeteringLoop() {
+        stopLocalMonitorMeteringLoop()
         stopMeteringLoop()
         lastMeterPollUptimeNs = mumboMonotonicNowNs()
         meteringTask = Task { [weak self] in
@@ -3489,6 +3561,88 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         meteringTask = nil
         resetMeteringState()
     }
+
+    // MARK: - Local Monitor Metering (Zero Network Uplink)
+
+    private func handleAudioSessionModeChanged(_ mode: MumboAudioSessionCategoryMode) {
+        switch mode {
+        case .localMonitor:
+            guard room == nil else {
+                stopLocalMonitorMeteringLoop()
+                return
+            }
+            startObservingAudioDevices()
+            refreshAudioDevices()
+            startLocalMonitorMeteringLoop()
+        case .activeVoiceCall:
+            stopLocalMonitorMeteringLoop()
+        case .idleAmbient:
+            stopLocalMonitorMeteringLoop()
+            localLevelSmoother.reset()
+            if room == nil {
+                stopObservingAudioDevices()
+                if localAudioLevel != 0.0 {
+                    localAudioLevel = 0.0
+                    onStateChange?()
+                }
+            }
+        }
+    }
+
+    private func startLocalMonitorMeteringLoop() {
+        stopLocalMonitorMeteringLoop()
+        #if os(macOS) || os(iOS)
+        guard localMonitorDriver != nil else { return }
+        lastLocalMonitorPollUptimeNs = mumboMonotonicNowNs()
+        localMonitorMeteringTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.meteringInterval)
+                guard !Task.isCancelled, let self else { break }
+                guard self.room == nil,
+                      self.audioSessionCoordinator.currentMode == .localMonitor,
+                      let driver = self.localMonitorDriver else {
+                    break
+                }
+                self.pollLocalMonitorLevel(from: driver)
+            }
+        }
+        #endif
+    }
+
+    private func stopLocalMonitorMeteringLoop() {
+        localMonitorMeteringTask?.cancel()
+        localMonitorMeteringTask = nil
+        lastLocalMonitorPollUptimeNs = 0
+    }
+
+    #if os(macOS) || os(iOS)
+    private func pollLocalMonitorLevel(from driver: LocalMonitorAudioEngineDriver) {
+        let nowNs = mumboMonotonicNowNs()
+        let deltaTime: TimeInterval
+        if lastLocalMonitorPollUptimeNs > 0 && nowNs > lastLocalMonitorPollUptimeNs {
+            deltaTime = min(0.25, max(0.005, Double(nowNs - lastLocalMonitorPollUptimeNs) / 1_000_000_000.0))
+        } else {
+            deltaTime = 0.033
+        }
+        lastLocalMonitorPollUptimeNs = nowNs
+
+        let snap = driver.levelSnapshot()
+        let rawLocal = snap.hasFrames
+            ? MumboAudioDSPHelpers.displayMeterLevel(rms: snap.rms, peak: snap.peak)
+            : 0.0
+        let result = localLevelSmoother.update(
+            rawLevel: rawLocal,
+            deltaTimeSeconds: deltaTime,
+            isHardMuted: false,
+            externalSpeaking: false,
+            gateOpen: false
+        )
+        if result.levelChanged || abs(localAudioLevel - result.level) >= 0.005 {
+            localAudioLevel = result.level
+            onStateChange?()
+        }
+    }
+    #endif
 
     private func resolveLocalTalkingState(
         in room: Room,
@@ -4974,9 +5128,155 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     }
 }
 
-#if os(iOS)
-private final class IOSAVAudioSessionDriver: MumboAudioSessionDriver, @unchecked Sendable {
-    func startLocalMonitor() throws {
+#if os(macOS) || os(iOS)
+/// Lock-free atomic snapshot published by `LocalMonitorAudioEngineDriver`'s input tap callback.
+public struct MumboLocalMonitorLevelSnapshot: Equatable, Sendable {
+    public let rms: Float
+    public let peak: Float
+    public let sampleRateHz: Int
+    public let frameCount: Int
+    public let hasFrames: Bool
+
+    public static let empty = MumboLocalMonitorLevelSnapshot(
+        rms: 0.0,
+        peak: 0.0,
+        sampleRateHz: 48_000,
+        frameCount: 0,
+        hasFrames: false
+    )
+}
+
+/// Real-time-safe atomic level storage owned independently of `AVAudioEngine` so an in-flight
+/// input tap callback can never race a deallocated driver (`#317` UAF prevention).
+private final class LocalMonitorLevelSlots: @unchecked Sendable {
+    private let rmsBits: UnsafeMutablePointer<Int32>
+    private let peakBits: UnsafeMutablePointer<Int32>
+    private let sampleRateAtomic: UnsafeMutablePointer<Int32>
+    private let frameCountAtomic: UnsafeMutablePointer<Int32>
+    private let hasFramesFlag: UnsafeMutablePointer<Int32>
+
+    init() {
+        rmsBits = .allocate(capacity: 1)
+        rmsBits.initialize(to: 0)
+        peakBits = .allocate(capacity: 1)
+        peakBits.initialize(to: 0)
+        sampleRateAtomic = .allocate(capacity: 1)
+        sampleRateAtomic.initialize(to: 48_000)
+        frameCountAtomic = .allocate(capacity: 1)
+        frameCountAtomic.initialize(to: 0)
+        hasFramesFlag = .allocate(capacity: 1)
+        hasFramesFlag.initialize(to: 0)
+    }
+
+    deinit {
+        rmsBits.deinitialize(count: 1)
+        rmsBits.deallocate()
+        peakBits.deinitialize(count: 1)
+        peakBits.deallocate()
+        sampleRateAtomic.deinitialize(count: 1)
+        sampleRateAtomic.deallocate()
+        frameCountAtomic.deinitialize(count: 1)
+        frameCountAtomic.deallocate()
+        hasFramesFlag.deinitialize(count: 1)
+        hasFramesFlag.deallocate()
+    }
+
+    func store(rms: Float, peak: Float, sampleRateHz: Int, frameCount: Int) {
+        let safeRMS = rms.isFinite ? max(0.0, min(1.0, rms)) : 0.0
+        let safePeak = peak.isFinite ? max(0.0, min(1.0, peak)) : 0.0
+        let safeRate = Int32(max(8_000, min(Int(Int32.max), sampleRateHz)))
+        let safeFrames = Int32(max(0, min(Int(Int32.max), frameCount)))
+        MumboLockFreeAtomics.storeFloat(safeRMS, to: rmsBits)
+        MumboLockFreeAtomics.storeFloat(safePeak, to: peakBits)
+        MumboLockFreeAtomics.storeInt32(safeRate, to: sampleRateAtomic)
+        MumboLockFreeAtomics.storeInt32(safeFrames, to: frameCountAtomic)
+        MumboLockFreeAtomics.storeBool(true, to: hasFramesFlag)
+    }
+
+    func reset() {
+        MumboLockFreeAtomics.storeFloat(0.0, to: rmsBits)
+        MumboLockFreeAtomics.storeFloat(0.0, to: peakBits)
+        MumboLockFreeAtomics.storeInt32(0, to: frameCountAtomic)
+        MumboLockFreeAtomics.storeBool(false, to: hasFramesFlag)
+    }
+
+    func snapshot() -> MumboLocalMonitorLevelSnapshot {
+        MumboLocalMonitorLevelSnapshot(
+            rms: MumboLockFreeAtomics.loadFloat(rmsBits),
+            peak: MumboLockFreeAtomics.loadFloat(peakBits),
+            sampleRateHz: Int(max(8_000, MumboLockFreeAtomics.loadInt32(sampleRateAtomic))),
+            frameCount: Int(max(0, MumboLockFreeAtomics.loadInt32(frameCountAtomic))),
+            hasFrames: MumboLockFreeAtomics.loadBool(hasFramesFlag)
+        )
+    }
+}
+
+/// Real `AVAudioEngine`-backed local-monitor microphone driver for both macOS and iOS.
+///
+/// Safety invariants:
+/// - **Zero network uplink:** Never touches LiveKit `Room`, `LocalParticipant`, or `AudioManager`.
+/// - **No feedback loop:** Never connects `inputNode` to `mainMixerNode` or `outputNode`.
+/// - **UAF & double-producer prevention:** Always executes `removeTap(onBus: 0)` and `engine.stop()`
+///   before replacing, reconfiguring, or releasing `AVAudioEngine`; the tap closure captures only
+///   lock-free `LocalMonitorLevelSlots`, `MumboInStreamAudioGate`, and `MumboAtomicInputChannelMapping`.
+public final class LocalMonitorAudioEngineDriver: MumboAudioSessionDriver, @unchecked Sendable {
+    private static let tapBufferSize: AVAudioFrameCount = 1024
+
+    private let controlLock = NSLock()
+    private let inputGate: MumboInStreamAudioGate
+    private let inputChannelMapping: MumboAtomicInputChannelMapping
+    private let levelSlots = LocalMonitorLevelSlots()
+    private var engine: AVAudioEngine?
+    private var hasInputTap: Bool = false
+    private var isRunning: Bool = false
+    private var preferredInputDeviceUID: String?
+    private var activeInputDeviceUID: String?
+
+    public init(
+        inputGate: MumboInStreamAudioGate = MumboInStreamAudioGate(),
+        inputChannelMapping: MumboAtomicInputChannelMapping = MumboAtomicInputChannelMapping()
+    ) {
+        self.inputGate = inputGate
+        self.inputChannelMapping = inputChannelMapping
+    }
+
+    deinit {
+        stopLocalMonitor()
+    }
+
+    public func levelSnapshot() -> MumboLocalMonitorLevelSnapshot {
+        levelSlots.snapshot()
+    }
+
+    public func setPreferredInputDeviceUID(_ uid: String?) {
+        let normalized = (uid?.isEmpty == false) ? uid : nil
+        controlLock.lock()
+        defer { controlLock.unlock() }
+
+        let changed = (preferredInputDeviceUID != normalized)
+        preferredInputDeviceUID = normalized
+        guard changed && isRunning else { return }
+        // Restart strictly while holding `controlLock` so a concurrent `stopLocalMonitor()`
+        // or `enterActiveCallMode()` can never race and get re-started in `.idleAmbient`.
+        try? startEngineLocked(targetUID: normalized)
+    }
+
+    public func startLocalMonitor() throws {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+
+        let targetUID = preferredInputDeviceUID
+        if isRunning && activeInputDeviceUID == targetUID {
+            return
+        }
+
+        try startEngineLocked(targetUID: targetUID)
+    }
+
+    private func startEngineLocked(targetUID: String?) throws {
+        stopEngineLocked()
+
+        #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
             .playAndRecord,
@@ -4984,38 +5284,235 @@ private final class IOSAVAudioSessionDriver: MumboAudioSessionDriver, @unchecked
             options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
         )
         try session.setActive(true)
+        #endif
+
+        let newEngine = AVAudioEngine()
+        let inputNode = newEngine.inputNode
+
+        #if os(macOS)
+        if let targetUID,
+           let deviceID = Self.audioDeviceID(forUID: targetUID),
+           let audioUnit = inputNode.audioUnit {
+            var mutableDeviceID = deviceID
+            _ = AudioUnitSetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &mutableDeviceID,
+                UInt32(MemoryLayout<AudioDeviceID>.size)
+            )
+        }
+        #endif
+
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            #if os(iOS)
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            #endif
+            throw MumboAudioSessionError.driverFailure("No audio input hardware available.")
+        }
+
+        let capturedSlots = levelSlots
+        let capturedGate = inputGate
+        let capturedMapping = inputChannelMapping
+        // Capture only lock-free retained boxes; never capture `self` in the RT tap callback.
+        inputNode.installTap(onBus: 0, bufferSize: Self.tapBufferSize, format: nil) { buffer, _ in
+            let frameCount = Int(buffer.frameLength)
+            let channelCount = Int(buffer.format.channelCount)
+            guard frameCount > 0, channelCount > 0 else { return }
+
+            let mapping = capturedMapping.load()
+            let gain = capturedGate.inputGain
+
+            if let floatChannels = buffer.floatChannelData {
+                let levels = Self.computeMappedLevels(
+                    channels: floatChannels,
+                    channelCount: channelCount,
+                    frameCount: frameCount,
+                    mapping: mapping,
+                    gain: gain
+                )
+                capturedSlots.store(
+                    rms: levels.rms,
+                    peak: levels.peak,
+                    sampleRateHz: Int(buffer.format.sampleRate.rounded()),
+                    frameCount: frameCount
+                )
+            } else {
+                capturedSlots.store(
+                    rms: 0.0,
+                    peak: 0.0,
+                    sampleRateHz: Int(buffer.format.sampleRate.rounded()),
+                    frameCount: frameCount
+                )
+            }
+        }
+
+        newEngine.prepare()
+        do {
+            try newEngine.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            newEngine.stop()
+            levelSlots.reset()
+            #if os(iOS)
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            #endif
+            throw MumboAudioSessionError.driverFailure(error.localizedDescription)
+        }
+
+        engine = newEngine
+        hasInputTap = true
+        isRunning = true
+        activeInputDeviceUID = targetUID
     }
 
-    func stopLocalMonitor() {
-        let session = AVAudioSession.sharedInstance()
-        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+    public func stopLocalMonitor() {
+        controlLock.lock()
+        let wasRunning = isRunning
+        stopEngineLocked()
+        controlLock.unlock()
+
+        #if os(iOS)
+        if wasRunning {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        #endif
     }
 
-    func enterActiveCallMode() throws {
-        // LiveKit AudioManager takes over active voice session after local monitor stops.
+    public func enterActiveCallMode() throws {
+        // Coordinator stops local monitor serially before entering active call; keep defensive teardown.
+        controlLock.lock()
+        stopEngineLocked()
+        controlLock.unlock()
     }
 
-    func leaveActiveCallMode() {
+    public func leaveActiveCallMode() {
         // Hand control back to coordinator reconciliation.
     }
 
-    func deactivateToAmbient() {
+    public func deactivateToAmbient() {
+        controlLock.lock()
+        stopEngineLocked()
+        controlLock.unlock()
+
+        #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
         try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
     }
 
-    func currentPermissionStatus() -> MumboAudioPermissionStatus {
+    public func currentPermissionStatus() -> MumboAudioPermissionStatus {
+        #if os(iOS)
         switch AVAudioApplication.shared.recordPermission {
         case .granted: return .granted
         case .denied: return .denied
         case .undetermined: return .undetermined
         @unknown default: return .denied
         }
+        #else
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return .granted
+        case .denied: return .denied
+        case .restricted: return .restricted
+        case .notDetermined: return .undetermined
+        @unknown default: return .denied
+        }
+        #endif
     }
 
-    func requestMicrophonePermission() async -> Bool {
+    public func requestMicrophonePermission() async -> Bool {
+        #if os(iOS)
         await AVAudioApplication.requestRecordPermission()
+        #else
+        await AVCaptureDevice.requestAccess(for: .audio)
+        #endif
     }
+
+    /// Computes gain-adjusted, soft-limited RMS/peak obeying `MumboInputChannelMapping` with zero allocations.
+    public static func computeMappedLevels(
+        channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int,
+        mapping: MumboInputChannelMapping,
+        gain: Float
+    ) -> (rms: Float, peak: Float) {
+        MumboAudioDSPHelpers.computeMappedLevels(
+            channels: channels,
+            channelCount: channelCount,
+            frameCount: frameCount,
+            mapping: mapping,
+            gain: gain
+        )
+    }
+
+    private func stopEngineLocked() {
+        let currentEngine = engine
+        let installedTap = hasInputTap
+        engine = nil
+        hasInputTap = false
+        isRunning = false
+        activeInputDeviceUID = nil
+
+        if let currentEngine {
+            if installedTap {
+                currentEngine.inputNode.removeTap(onBus: 0)
+            }
+            currentEngine.stop()
+        }
+        levelSlots.reset()
+    }
+
+    #if os(macOS)
+    private static func audioDeviceID(forUID deviceUID: String) -> AudioDeviceID? {
+        var propertyAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &propertyAddress,
+            0,
+            nil,
+            &dataSize
+        ) == noErr, dataSize > 0 else {
+            return nil
+        }
+
+        let deviceCount = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = [AudioDeviceID](repeating: 0, count: deviceCount)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &propertyAddress,
+            0,
+            nil,
+            &dataSize,
+            &deviceIDs
+        ) == noErr else {
+            return nil
+        }
+
+        for deviceID in deviceIDs {
+            var uidAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceUID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var uidRef: Unmanaged<CFString>?
+            var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            guard AudioObjectGetPropertyData(deviceID, &uidAddress, 0, nil, &uidSize, &uidRef) == noErr,
+                  let uid = uidRef?.takeRetainedValue() as String?,
+                  uid == deviceUID else {
+                continue
+            }
+            return deviceID
+        }
+        return nil
+    }
+    #endif
 }
 #endif

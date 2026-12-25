@@ -585,6 +585,76 @@ public enum MumboAudioDSPHelpers {
         return max(-1.0, min(1.0, sample))
     }
 
+    /// Computes gain-adjusted, soft-limited RMS and peak for local monitor capture honoring
+    /// `MumboInputChannelMapping` with zero heap allocations and NaN/±Inf sanitization.
+    public static func computeMappedLevels(
+        channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int,
+        mapping: MumboInputChannelMapping,
+        gain: Float
+    ) -> (rms: Float, peak: Float) {
+        guard channelCount > 0, frameCount > 0 else { return (0.0, 0.0) }
+        let safeGain = MumboMicGainLimiter.sanitizeGain(gain)
+        var sumSquares: Double = 0.0
+        var peak: Float = 0.0
+        var sampleCount: Int = 0
+
+        switch mapping.mode {
+        case .stereoMix:
+            for ch in 0..<channelCount {
+                let buf = channels[ch]
+                for i in 0..<frameCount {
+                    let raw = buf[i]
+                    let normalized = raw.isFinite ? raw : 0.0
+                    let limited = MumboMicGainLimiter.apply(normalizedSample: normalized, gain: safeGain)
+                    let absVal = abs(limited)
+                    if absVal > peak { peak = absVal }
+                    sumSquares += Double(limited * limited)
+                }
+            }
+            sampleCount = channelCount * frameCount
+
+        case .mono:
+            let idx = MumboInputChannelMapping.clampIndex(mapping.monoChannel, deviceChannelCount: channelCount) - 1
+            let buf = channels[idx]
+            for i in 0..<frameCount {
+                let raw = buf[i]
+                let normalized = raw.isFinite ? raw : 0.0
+                let limited = MumboMicGainLimiter.apply(normalizedSample: normalized, gain: safeGain)
+                let absVal = abs(limited)
+                if absVal > peak { peak = absVal }
+                sumSquares += Double(limited * limited)
+            }
+            sampleCount = frameCount
+
+        case .stereoPair:
+            let leftIdx = MumboInputChannelMapping.clampIndex(mapping.stereoLeftChannel, deviceChannelCount: channelCount) - 1
+            let rightIdx = MumboInputChannelMapping.clampIndex(mapping.stereoRightChannel, deviceChannelCount: channelCount) - 1
+            let srcL = channels[leftIdx]
+            let srcR = channels[rightIdx]
+            for i in 0..<frameCount {
+                let rawL = srcL[i]
+                let rawR = srcR[i]
+                let l = MumboMicGainLimiter.apply(normalizedSample: rawL.isFinite ? rawL : 0.0, gain: safeGain)
+                let r = MumboMicGainLimiter.apply(normalizedSample: rawR.isFinite ? rawR : 0.0, gain: safeGain)
+                let absL = abs(l)
+                let absR = abs(r)
+                if absL > peak { peak = absL }
+                if absR > peak { peak = absR }
+                sumSquares += Double(l * l + r * r)
+            }
+            sampleCount = frameCount * 2
+        }
+
+        guard sampleCount > 0 else { return (0.0, 0.0) }
+        let rms = Float((sumSquares / Double(sampleCount)).squareRoot())
+        return (
+            rms: rms.isFinite ? max(0.0, min(1.0, rms)) : 0.0,
+            peak: peak.isFinite ? max(0.0, min(1.0, peak)) : 0.0
+        )
+    }
+
     /// Blends dry and wet normalized samples safely, guarding against NaN / ±Inf.
     @inline(__always)
     public static func blendDryWet(
