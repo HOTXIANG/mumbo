@@ -6,6 +6,8 @@ This directory defines the wire contract between the Mumbo Go control plane (`se
 
 - [`openapi.yaml`](./openapi.yaml) — OpenAPI 3.1.0 specification for the Mumbo HTTP Control Plane API v1 (including `/mcp` Streamable HTTP endpoint).
 - [`mcp.yaml`](./mcp.yaml) — Canonical Model Context Protocol (MCP `2025-03-26`) specification for both `mumbo-server` and the unified client debug bridges.
+- [`voice-models.schema.json`](./voice-models.schema.json) — JSON Schema Draft 2020-12 contract for on-demand 48 kHz neural 3A / BVC voice model manifests ([ADR 0006](../docs/adr/0006-on-device-neural-3a-and-bvc.md)). Enforces strict `additionalProperties: false`, lowercase SHA-256 checksums, bounded `size_bytes`, path-traversal-safe `id` slugs, and HTTPS-only mirror URLs with no embedded userinfo.
+- [`fixtures/voice-models/`](./fixtures/voice-models/) — Synthetic valid manifest ([`manifest.sample.json`](./fixtures/voice-models/manifest.sample.json)) and negative test vectors ([`invalid-cases.json`](./fixtures/voice-models/invalid-cases.json)) using RFC 2606 `example.invalid` URLs only. Voiceprint embeddings remain strictly device-only and are never carried in `openapi.yaml` or `mcp.yaml`.
 
 ## Architecture Split
 

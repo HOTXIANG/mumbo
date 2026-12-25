@@ -1,0 +1,220 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-25T00:00:00Z",
+  "default_mirror_urls": [
+    "https://models.example.invalid/mumbo/voice/v1/",
+    "https://mirror.example.invalid/mumbo/voice/v1/"
+  ],
+  "models": [
+    {
+      "id": "rnnoise.builtin.v1",
+      "display_name": "RNNoise Built-in Fallback",
+      "family": "rnnoise",
+      "tier": "fallback_builtin",
+      "runtime": "rnnoise",
+      "format": "builtin",
+      "license": "BSD-3-Clause",
+      "size_bytes": 87040,
+      "checksum_algorithm": "sha256",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "mirror_urls": [
+        "https://models.example.invalid/mumbo/voice/v1/rnnoise.builtin.v1.bin"
+      ],
+      "sample_rate_hz": 48000,
+      "hop_samples": 480,
+      "lookahead_samples": 0,
+      "min_client_version": "0.1.0",
+      "capabilities": {
+        "requires_far_end_ref": false,
+        "requires_voiceprint": false,
+        "emits_target_prob": true,
+        "supports_streaming": true,
+        "requires_resampling_adapter": false,
+        "local_only": true,
+        "bundled_builtin": true
+      },
+      "deprecated": false,
+      "notes": "Synthetic fixture digest and RFC 2606 URL. Compiled directly into base installers as the zero-download 48 kHz fallback path."
+    },
+    {
+      "id": "deepfilternet3.standard.48k",
+      "display_name": "DeepFilterNet3 Standard (48 kHz)",
+      "family": "deepfilternet3",
+      "tier": "standard",
+      "runtime": "tract",
+      "format": "tar_gz",
+      "license": "MIT OR Apache-2.0",
+      "size_bytes": 8388608,
+      "checksum_algorithm": "sha256",
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+      "mirror_urls": [
+        "https://models.example.invalid/mumbo/voice/v1/deepfilternet3.standard.48k.tar.gz",
+        "https://mirror.example.invalid/mumbo/voice/v1/deepfilternet3.standard.48k.tar.gz"
+      ],
+      "sample_rate_hz": 48000,
+      "hop_samples": 480,
+      "lookahead_samples": 960,
+      "min_client_version": "0.2.0",
+      "capabilities": {
+        "requires_far_end_ref": false,
+        "requires_voiceprint": false,
+        "emits_target_prob": false,
+        "supports_streaming": true,
+        "requires_resampling_adapter": false,
+        "local_only": true,
+        "bundled_builtin": false
+      },
+      "notes": "Synthetic fixture (~8 MB). Standard Studio AI 48 kHz neural denoiser executed via libDF + tract."
+    },
+    {
+      "id": "deepfilternet3.ll.48k",
+      "display_name": "DeepFilterNet3 Low-Latency (48 kHz)",
+      "family": "deepfilternet3",
+      "tier": "low_latency",
+      "runtime": "tract",
+      "format": "tar_gz",
+      "license": "MIT OR Apache-2.0",
+      "size_bytes": 36700160,
+      "checksum_algorithm": "sha256",
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "mirror_urls": [
+        "https://models.example.invalid/mumbo/voice/v1/deepfilternet3.ll.48k.tar.gz",
+        "https://mirror.example.invalid/mumbo/voice/v1/deepfilternet3.ll.48k.tar.gz"
+      ],
+      "sample_rate_hz": 48000,
+      "hop_samples": 480,
+      "lookahead_samples": 480,
+      "min_client_version": "0.2.0",
+      "capabilities": {
+        "requires_far_end_ref": false,
+        "requires_voiceprint": false,
+        "emits_target_prob": false,
+        "supports_streaming": true,
+        "requires_resampling_adapter": false,
+        "local_only": true,
+        "bundled_builtin": false
+      },
+      "notes": "Synthetic fixture (~35 MB). Reduced-lookahead DeepFilterNet3 variant (~20 ms total algorithmic delay)."
+    },
+    {
+      "id": "silero.vad.v5",
+      "display_name": "Silero VAD v5 (48 kHz Adapter)",
+      "family": "silero_vad",
+      "tier": "bvc_l1",
+      "runtime": "onnx_runtime",
+      "format": "onnx",
+      "license": "MIT",
+      "size_bytes": 1887436,
+      "checksum_algorithm": "sha256",
+      "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "mirror_urls": [
+        "https://models.example.invalid/mumbo/voice/v1/silero.vad.v5.onnx",
+        "https://mirror.example.invalid/mumbo/voice/v1/silero.vad.v5.onnx"
+      ],
+      "sample_rate_hz": 48000,
+      "hop_samples": 480,
+      "lookahead_samples": 0,
+      "min_client_version": "0.2.0",
+      "capabilities": {
+        "requires_far_end_ref": false,
+        "requires_voiceprint": false,
+        "emits_target_prob": true,
+        "supports_streaming": true,
+        "requires_resampling_adapter": true,
+        "local_only": true,
+        "bundled_builtin": false
+      },
+      "notes": "Synthetic fixture (~1.8 MB). Accepts 48 kHz hops via a deterministic 3:1 low-pass resampling adapter to the model's native 16 kHz / 512-sample window."
+    },
+    {
+      "id": "bvc.speaker.campplus.v1",
+      "display_name": "CAM++ Speaker Embedding Extractor (L2a)",
+      "family": "campplus",
+      "tier": "bvc_l2a",
+      "runtime": "onnx_runtime",
+      "format": "onnx",
+      "license": "Apache-2.0",
+      "size_bytes": 29360128,
+      "checksum_algorithm": "sha256",
+      "sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+      "mirror_urls": [
+        "https://models.example.invalid/mumbo/voice/v1/bvc.speaker.campplus.v1.onnx",
+        "https://mirror.example.invalid/mumbo/voice/v1/bvc.speaker.campplus.v1.onnx"
+      ],
+      "sample_rate_hz": 48000,
+      "hop_samples": 480,
+      "lookahead_samples": 480,
+      "min_client_version": "0.3.0",
+      "capabilities": {
+        "requires_far_end_ref": false,
+        "requires_voiceprint": true,
+        "emits_target_prob": true,
+        "supports_streaming": true,
+        "requires_resampling_adapter": true,
+        "local_only": true,
+        "bundled_builtin": false
+      },
+      "notes": "Synthetic fixture. Local-only voiceprint enrollment and sliding-window cosine similarity gate for BVC L2a; embeddings never leave device."
+    },
+    {
+      "id": "bvc.tse.streaming.v1",
+      "display_name": "Streaming Conditional TSE (L2b)",
+      "family": "tse",
+      "tier": "bvc_l2b_tse",
+      "runtime": "onnx_runtime",
+      "format": "onnx",
+      "license": "Apache-2.0",
+      "size_bytes": 41943040,
+      "checksum_algorithm": "sha256",
+      "sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+      "mirror_urls": [
+        "https://models.example.invalid/mumbo/voice/v1/bvc.tse.streaming.v1.onnx",
+        "https://mirror.example.invalid/mumbo/voice/v1/bvc.tse.streaming.v1.onnx"
+      ],
+      "sample_rate_hz": 48000,
+      "hop_samples": 480,
+      "lookahead_samples": 480,
+      "min_client_version": "0.3.0",
+      "capabilities": {
+        "requires_far_end_ref": false,
+        "requires_voiceprint": true,
+        "emits_target_prob": true,
+        "supports_streaming": true,
+        "requires_resampling_adapter": true,
+        "local_only": true,
+        "bundled_builtin": false
+      },
+      "notes": "Synthetic fixture. Streaming Target Speaker Extraction conditioned on local voiceprint embedding to isolate target talker during overlapping speech."
+    },
+    {
+      "id": "neural.aes.residual.v1",
+      "display_name": "Neural Residual Echo Suppressor (AES)",
+      "family": "neural_aes",
+      "tier": "neural_aes",
+      "runtime": "onnx_runtime",
+      "format": "onnx",
+      "license": "MIT OR Apache-2.0",
+      "size_bytes": 12582912,
+      "checksum_algorithm": "sha256",
+      "sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+      "mirror_urls": [
+        "https://models.example.invalid/mumbo/voice/v1/neural.aes.residual.v1.onnx",
+        "https://mirror.example.invalid/mumbo/voice/v1/neural.aes.residual.v1.onnx"
+      ],
+      "sample_rate_hz": 48000,
+      "hop_samples": 480,
+      "lookahead_samples": 480,
+      "min_client_version": "0.3.0",
+      "capabilities": {
+        "requires_far_end_ref": true,
+        "requires_voiceprint": false,
+        "emits_target_prob": false,
+        "supports_streaming": true,
+        "requires_resampling_adapter": false,
+        "local_only": true,
+        "bundled_builtin": false
+      },
+      "notes": "Synthetic fixture. Optional neural residual echo suppressor placed immediately after linear adaptive AEC3; requires far-end playout reference."
+    }
+  ]
+}
