@@ -3328,11 +3328,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         CancelActiveSwitch();
         WipeEphemeralWhipSession();
         ResetLiveStageLocalState(clearChannelStreams: true);
-        ClearJoinTokenAndAttachmentState();
+        await StopEventStreamAsync().ConfigureAwait(false);
+        ClearJoinTokenAndAttachmentState(restartEventStream: false);
         _activeVoiceServerUrl = null;
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
         await StopPresencePollingAsync().ConfigureAwait(false);
-        await StopEventStreamAsync().ConfigureAwait(false);
         await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
         _apiClient = null;
         _lastEventId = null;
@@ -4219,10 +4219,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
             catch (ObjectDisposedException)
             {
-                // Already disposed by StopEventStreamAsync.
+                // Already disposed by owning stream task.
             }
-
-            cts.Dispose();
         }
     }
 
@@ -4236,15 +4234,33 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         var cts = new CancellationTokenSource();
+        CancellationToken streamToken = cts.Token;
         CancellationTokenSource? previous = Interlocked.Exchange(ref _eventStreamCts, cts);
         if (previous is not null)
         {
-            previous.Cancel();
-            previous.Dispose();
+            try
+            {
+                previous.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed by previous stream task.
+            }
         }
 
         SynchronizationContext? uiContext = SynchronizationContext.Current;
-        _eventStreamTask = Task.Run(() => RunEventStreamLoopAsync(client, uiContext, cts.Token));
+        _eventStreamTask = Task.Run(async () =>
+        {
+            try
+            {
+                await RunEventStreamLoopAsync(client, uiContext, streamToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.CompareExchange(ref _eventStreamCts, null, cts);
+                cts.Dispose();
+            }
+        });
     }
 
     private void RestartEventStreamIfTokenChanged()
@@ -4301,8 +4317,6 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 // Expected on disconnect/shutdown.
             }
         }
-
-        cts?.Dispose();
     }
 
     private async Task RunEventStreamLoopAsync(
@@ -5141,7 +5155,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private void ClearJoinTokenAndAttachmentState()
+    private void ClearJoinTokenAndAttachmentState(bool restartEventStream = true)
     {
         Interlocked.Increment(ref _attachmentSessionEpoch);
         lock (_stateSync)
@@ -5158,7 +5172,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         _attachmentCache.Clear();
-        RestartEventStreamIfTokenChanged();
+        if (restartEventStream)
+        {
+            RestartEventStreamIfTokenChanged();
+        }
     }
 
     private async Task SyncTransmitModeSafeAsync(TransmitMode mode)
@@ -6414,6 +6431,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private static void CancelAndClearDebounceCtsLocked(Dictionary<string, CancellationTokenSource> map)
     {
+        // Only cancel and clear here; each owning debounce task disposes its own CTS in finally
+        // to avoid ObjectDisposedException races when reading cts.Token concurrently.
         foreach (CancellationTokenSource cts in map.Values)
         {
             try
@@ -6423,8 +6442,6 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             catch (ObjectDisposedException)
             {
             }
-
-            cts.Dispose();
         }
 
         map.Clear();
@@ -6465,6 +6482,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             if (!advances && !sameCursor)
             {
                 return false;
+            }
+
+            if (sameCursor && existing.LastReadSeq is not null && cursor.LastReadSeq is null)
+            {
+                // Preserve known sequence metadata instead of overwriting with null seq.
+                cursor = cursor with { LastReadSeq = existing.LastReadSeq };
             }
         }
 
@@ -6993,24 +7016,30 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             if (_channelCursorDebounceCts.TryGetValue(trimmedChannel, out CancellationTokenSource? prevCts))
             {
-                prevCts.Cancel();
-                prevCts.Dispose();
+                try
+                {
+                    prevCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
 
             cts = new CancellationTokenSource();
             _channelCursorDebounceCts[trimmedChannel] = cts;
         }
 
+        CancellationToken token = cts.Token;
         _ = Task.Run(async () =>
         {
             try
             {
                 if (delay > TimeSpan.Zero)
                 {
-                    await Task.Delay(delay, cts.Token).ConfigureAwait(false);
+                    await Task.Delay(delay, token).ConfigureAwait(false);
                 }
 
-                await FlushChannelReadCursorAsync(trimmedChannel, trimmedMsg, seq, scope, cts.Token).ConfigureAwait(false);
+                await FlushChannelReadCursorAsync(trimmedChannel, trimmedMsg, seq, scope, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -7133,24 +7162,30 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             if (_directCursorDebounceCts.TryGetValue(trimmedPeer, out CancellationTokenSource? prevCts))
             {
-                prevCts.Cancel();
-                prevCts.Dispose();
+                try
+                {
+                    prevCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
 
             cts = new CancellationTokenSource();
             _directCursorDebounceCts[trimmedPeer] = cts;
         }
 
+        CancellationToken token = cts.Token;
         _ = Task.Run(async () =>
         {
             try
             {
                 if (delay > TimeSpan.Zero)
                 {
-                    await Task.Delay(delay, cts.Token).ConfigureAwait(false);
+                    await Task.Delay(delay, token).ConfigureAwait(false);
                 }
 
-                await FlushDirectReadCursorAsync(trimmedPeer, trimmedMsg, seq, scope, cts.Token).ConfigureAwait(false);
+                await FlushDirectReadCursorAsync(trimmedPeer, trimmedMsg, seq, scope, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {

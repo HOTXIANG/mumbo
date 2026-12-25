@@ -59,9 +59,9 @@ public sealed partial class ChannelTreePane : UserControl
     private static readonly SolidColorBrush BrushPillBg = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
     private static readonly SolidColorBrush BrushAvatarBg = BrushFromArgb(0xFF, 0x32, 0x34, 0x3A);
     private static readonly SolidColorBrush BrushSubtleBorder = BrushFromArgb(0x26, 0xFF, 0xFF, 0xFF);
-    // Unread badge colors: Light uses #005EC4 (6.18:1 WCAG contrast vs #FFFFFF >= 4.5:1).
+    // Unread badge colors: Light #005EC4 (6.18:1) and Dark #0066CC (5.57:1) both meet WCAG AA >= 4.5:1 vs #FFFFFF.
     private static readonly SolidColorBrush BrushUnreadLightBg = BrushFromArgb(0xFF, 0x00, 0x5E, 0xC4);
-    private static readonly SolidColorBrush BrushUnreadDarkBg = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush BrushUnreadDarkBg = BrushFromArgb(0xFF, 0x00, 0x66, 0xCC);
     private static readonly SolidColorBrush BrushWhite = new(Colors.White);
     private static readonly SolidColorBrush BrushTransparent = new(Colors.Transparent);
 

@@ -72,7 +72,103 @@ public sealed class ReadReceiptsAndMonitorTests
         Assert.True(ReadReceiptPolicy.ShouldAdvance("m1", 1, "m2", 2));
         Assert.False(ReadReceiptPolicy.ShouldAdvance("m2", 2, "m2", 2));
         Assert.False(ReadReceiptPolicy.ShouldAdvance("m3", 3, "m2", 2));
+        Assert.False(ReadReceiptPolicy.ShouldAdvance("m10", 10, "m2", null));
+        Assert.True(ReadReceiptPolicy.ShouldAdvance("m1", null, "m2", null));
         Assert.False(ReadReceiptPolicy.ShouldAdvance("m1", 1, "   ", null));
+    }
+
+    [Fact]
+    public async Task SessionStore_RapidFireReadCursorMarks_CancelWithoutObjectDisposedException()
+    {
+        var unobserved = new List<Exception>();
+        void Handler(object? _, UnobservedTaskExceptionEventArgs e)
+        {
+            string details = e.Exception.ToString();
+            if (details.Contains("MumboSessionStore", StringComparison.Ordinal))
+            {
+                lock (unobserved)
+                {
+                    unobserved.Add(e.Exception);
+                }
+            }
+
+            e.SetObserved();
+        }
+
+        TaskScheduler.UnobservedTaskException += Handler;
+        try
+        {
+            var putCount = 0;
+            var transport = new MockVoiceTransport();
+            using var http = new HttpClient(new StubHandler((req, _) =>
+            {
+                string path = req.RequestUri!.AbsolutePath;
+                if (path == "/healthz") return Task.FromResult(JsonResp(HttpStatusCode.OK, new HealthResponse("ok")));
+                if (path == "/api/v1/server") return Task.FromResult(JsonResp(HttpStatusCode.OK, new ServerInfo("Test", "0.1", "1", LiveKitUrl, "root", 1)));
+                if (path == "/api/v1/channels") return Task.FromResult(JsonResp(HttpStatusCode.OK, new ChannelsResponse([new Channel("root", null, "Root", "", 0, 0, "mumbo-root", "2026-12-26T00:00:00Z")])));
+                if (path == "/api/v1/presence") return Task.FromResult(JsonResp(HttpStatusCode.OK, new PresenceResponse([])));
+                if (path == "/api/v1/channels/root/token") return Task.FromResult(JsonResp(HttpStatusCode.OK, new JoinTokenResponse(LiveKitUrl, JoinJwtA, "root", "mumbo-root", "alice", "Alice", "2026-12-27T00:00:00Z")));
+                if (path == "/api/v1/channels/root/messages") return Task.FromResult(JsonResp(HttpStatusCode.OK, new MessageListResponse([], HasMore: false)));
+                if (path == "/api/v1/channels/root/read-cursor")
+                {
+                    Interlocked.Increment(ref putCount);
+                    return Task.FromResult(JsonResp(HttpStatusCode.OK, new ReadCursor("alice", "root", "m-50", 0, "2026-12-26T00:00:00Z", LastReadSeq: 50)));
+                }
+
+                if (path == "/api/v1/direct-messages/bob/read-cursor")
+                {
+                    Interlocked.Increment(ref putCount);
+                    return Task.FromResult(JsonResp(HttpStatusCode.OK, new DirectReadCursorResponse("bob", new DirectReadCursor("alice", "bob", "dm-50", 0, 50, "2026-12-26T00:00:00Z"))));
+                }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            }));
+
+            using var store = new MumboSessionStore(
+                transport,
+                clientFactory: url => new MumboApiClient(url, http),
+                presencePollInterval: TimeSpan.FromMinutes(10));
+            store.ReadCursorDebounceDelay = TimeSpan.FromMilliseconds(20);
+
+            await store.ConnectAsync(new ServerBookmark("srv-1", "Test", "http://127.0.0.1:8080", "alice", "Alice"));
+            await store.JoinChannelAsync("root");
+
+            for (int i = 1; i <= 50; i++)
+            {
+                store.MarkChannelMessageRead("root", $"m-{i}", i);
+                store.MarkDirectMessageRead("bob", $"dm-{i}", i);
+            }
+
+            await Task.Delay(120);
+            await store.DisconnectAsync();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
+            lock (unobserved)
+            {
+                Assert.Empty(unobserved);
+            }
+
+            Assert.InRange(putCount, 1, 10);
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= Handler;
+        }
+    }
+
+    [Fact]
+    public void CreateChannelRequestAndJoinTokenResponse_MatchOpenApiWithoutReadCursorFields()
+    {
+        Assert.Null(typeof(CreateChannelRequest).GetProperty("UnreadCount"));
+        Assert.Null(typeof(CreateChannelRequest).GetProperty("LastReadMessageId"));
+        Assert.Null(typeof(JoinTokenResponse).GetProperty("UnreadCount"));
+        Assert.Null(typeof(JoinTokenResponse).GetProperty("LastReadMessageId"));
+
+        string createJson = JsonSerializer.Serialize(new CreateChannelRequest("root", "General"));
+        Assert.DoesNotContain("unread_count", createJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("last_read_message_id", createJson, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

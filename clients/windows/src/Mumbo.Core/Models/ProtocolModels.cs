@@ -88,9 +88,7 @@ public sealed record CreateChannelRequest(
     [property: JsonPropertyName("e2ee_enabled")] bool E2eeEnabled = false,
     [property: JsonPropertyName("e2ee_mode")] string E2eeMode = "none",
     [property: JsonPropertyName("allow_screen_share")] bool AllowScreenShare = false,
-    [property: JsonPropertyName("allow_video")] bool AllowVideo = false,
-    [property: JsonPropertyName("unread_count")] int? UnreadCount = null,
-    [property: JsonPropertyName("last_read_message_id")] string? LastReadMessageId = null);
+    [property: JsonPropertyName("allow_video")] bool AllowVideo = false);
 
 /// <summary>Request payload for POST /api/v1/channels/{id}/token.</summary>
 public sealed record JoinTokenRequest(
@@ -110,9 +108,7 @@ public sealed record JoinTokenResponse(
     [property: JsonPropertyName("e2ee_enabled")] bool E2eeEnabled = false,
     [property: JsonPropertyName("e2ee_mode")] string E2eeMode = "none",
     [property: JsonPropertyName("allow_screen_share")] bool AllowScreenShare = false,
-    [property: JsonPropertyName("allow_video")] bool AllowVideo = false,
-    [property: JsonPropertyName("unread_count")] int? UnreadCount = null,
-    [property: JsonPropertyName("last_read_message_id")] string? LastReadMessageId = null);
+    [property: JsonPropertyName("allow_video")] bool AllowVideo = false);
 
 /// <summary>Error detail inside <see cref="ApiErrorEnvelope"/>.</summary>
 public sealed record ApiErrorDetail(
@@ -484,6 +480,12 @@ public static class ReadReceiptPolicy
         if (currentSeq is null && candidateSeq is ulong positiveCandSeq && positiveCandSeq > 0)
         {
             return true;
+        }
+
+        // Never regress when currentSeq is known and candidate omits sequence metadata.
+        if (currentSeq is not null && candidateSeq is null)
+        {
+            return false;
         }
 
         return !string.Equals(trimmedCandidate, trimmedCurrent, StringComparison.Ordinal)
