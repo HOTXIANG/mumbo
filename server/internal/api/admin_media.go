@@ -274,18 +274,33 @@ func (s *Server) handleAdminCreateIngress(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+
+	actor, role := adminActor(r)
+	roomName := strings.TrimSpace(req.RoomName)
+	// Fail-closed: never allow server-side Ingress on E2EE channels.
+	if s.channels != nil && roomName != "" {
+		if ch, ok := s.channels.GetByRoomName(roomName); ok && ch.E2EEEnabled {
+			s.recordAudit(r, actor, role, "admin.ingress.create", roomName, "e2ee_enabled", "denied", map[string]any{
+				"channel_id":   ch.ID,
+				"room_name":    roomName,
+				"e2ee_enabled": true,
+			})
+			writeError(w, http.StatusConflict, "e2ee_ingress_forbidden", "cannot create ingress endpoint on an E2EE-enabled channel")
+			return
+		}
+	}
+
 	if s.ingress == nil {
 		writeError(w, http.StatusServiceUnavailable, "ingress_unavailable", "LiveKit Ingress manager is not configured")
 		return
 	}
 
-	actor, role := adminActor(r)
 	ctx, cancel := context.WithTimeout(r.Context(), roomCallTimeout)
 	defer cancel()
 	snap, err := s.ingress.CreateIngress(ctx, livekit.CreateIngressRequest{
 		InputType:           req.InputType,
 		Name:                req.Name,
-		RoomName:            req.RoomName,
+		RoomName:            roomName,
 		ParticipantIdentity: req.ParticipantIdentity,
 		ParticipantName:     req.ParticipantName,
 		ParticipantMetadata: req.ParticipantMetadata,

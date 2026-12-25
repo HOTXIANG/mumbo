@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -172,6 +173,14 @@ const (
 	DefaultAuthAllowLocalAccounts = true
 	// DefaultAuthRateLimitPerMin is the default per-IP rate limit for /api/v1/auth/session and /refresh.
 	DefaultAuthRateLimitPerMin = 30
+	// DefaultIngressPublicWHIPURL keeps the public WHIP base URL override empty by default.
+	DefaultIngressPublicWHIPURL = ""
+	// DefaultLiveMaxConcurrentStreams is the default maximum number of concurrent
+	// live streams allowed per channel.
+	DefaultLiveMaxConcurrentStreams = 2
+	// DefaultLiveWHIPIdleTTL is the default idle expiration window for unused WHIP
+	// ingress endpoints. Set to 0 to disable background orphan GC.
+	DefaultLiveWHIPIdleTTL = 30 * time.Minute
 )
 
 // Config holds runtime configuration for mumbo-server.
@@ -257,6 +266,9 @@ type Config struct {
 	PresenceReconcileInterval       time.Duration
 	TempChannelGracePeriod          time.Duration
 	IdentityConflictPolicy          string
+	IngressPublicWHIPURL            string
+	LiveMaxConcurrentStreams        int
+	LiveWHIPIdleTTL                 time.Duration
 	sources                         map[string]string
 }
 
@@ -307,6 +319,16 @@ func (c Config) EffectiveIdentityConflictPolicy() string {
 // auth.AuthModeOptional when unset.
 func (c Config) EffectiveAuthMode() auth.AuthMode {
 	return auth.NormalizeAuthMode(c.AuthMode)
+}
+
+// EffectiveLiveMaxConcurrentStreams returns the configured per-channel live
+// stream concurrency limit, falling back to DefaultLiveMaxConcurrentStreams
+// when unset (e.g. zero-value Config in tests).
+func (c Config) EffectiveLiveMaxConcurrentStreams() int {
+	if c.LiveMaxConcurrentStreams > 0 {
+		return c.LiveMaxConcurrentStreams
+	}
+	return DefaultLiveMaxConcurrentStreams
 }
 
 // AttachmentS3Config returns the attachment S3-compatible object storage
@@ -557,8 +579,13 @@ func LoadFromEnv() (Config, error) {
 		PresenceReconcileInterval:       DefaultPresenceReconcileInterval,
 		TempChannelGracePeriod:          DefaultTempChannelGracePeriod,
 		IdentityConflictPolicy:          DefaultIdentityConflictPolicy,
+		IngressPublicWHIPURL:            getStr("MUMBO_INGRESS_PUBLIC_WHIP_URL", DefaultIngressPublicWHIPURL),
+		LiveMaxConcurrentStreams:        DefaultLiveMaxConcurrentStreams,
+		LiveWHIPIdleTTL:                 DefaultLiveWHIPIdleTTL,
 		sources:                         sources,
 	}
+	sources["MUMBO_LIVE_MAX_CONCURRENT_STREAMS"] = "default"
+	sources["MUMBO_LIVE_WHIP_IDLE_TTL"] = "default"
 	sources["MUMBO_TEMP_CHANNEL_GRACE_PERIOD"] = "default"
 	sources["MUMBO_IDENTITY_CONFLICT_POLICY"] = "default"
 	sources["MUMBO_AVATAR_MAX_BYTES"] = "default"
@@ -979,6 +1006,24 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_AUTH_RATE_LIMIT_PER_MIN"] = "env"
 	}
 
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_LIVE_MAX_CONCURRENT_STREAMS")); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_LIVE_MAX_CONCURRENT_STREAMS %q: %w", raw, err)
+		}
+		cfg.LiveMaxConcurrentStreams = limit
+		sources["MUMBO_LIVE_MAX_CONCURRENT_STREAMS"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_LIVE_WHIP_IDLE_TTL")); raw != "" {
+		ttl, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_LIVE_WHIP_IDLE_TTL %q: %w", raw, err)
+		}
+		cfg.LiveWHIPIdleTTL = ttl
+		sources["MUMBO_LIVE_WHIP_IDLE_TTL"] = "env"
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -1135,6 +1180,24 @@ func (c Config) Validate() error {
 	}
 	if c.AuthRateLimitPerMin < 0 {
 		return errors.New("MUMBO_AUTH_RATE_LIMIT_PER_MIN must be non-negative")
+	}
+	if rawWHIPURL := strings.TrimSpace(c.IngressPublicWHIPURL); rawWHIPURL != "" {
+		u, err := url.Parse(rawWHIPURL)
+		if err != nil {
+			return errors.New("MUMBO_INGRESS_PUBLIC_WHIP_URL must be a valid URL")
+		}
+		if u.User != nil {
+			return errors.New("MUMBO_INGRESS_PUBLIC_WHIP_URL must not contain embedded userinfo credentials")
+		}
+		if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return errors.New("MUMBO_INGRESS_PUBLIC_WHIP_URL must use http or https scheme with a non-empty host")
+		}
+	}
+	if c.LiveMaxConcurrentStreams < 1 {
+		return errors.New("MUMBO_LIVE_MAX_CONCURRENT_STREAMS must be >= 1")
+	}
+	if c.LiveWHIPIdleTTL < 0 {
+		return errors.New("MUMBO_LIVE_WHIP_IDLE_TTL must be non-negative")
 	}
 	return nil
 }

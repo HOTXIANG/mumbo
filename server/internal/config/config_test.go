@@ -947,3 +947,79 @@ func TestLoadFromEnvAttachmentQuotas(t *testing.T) {
 		t.Fatal("expected error for negative MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES")
 	}
 }
+
+func TestLoadFromEnvLiveWHIPConfig(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_INGRESS_PUBLIC_WHIP_URL", "")
+	t.Setenv("MUMBO_LIVE_MAX_CONCURRENT_STREAMS", "")
+	t.Setenv("MUMBO_LIVE_WHIP_IDLE_TTL", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.IngressPublicWHIPURL != "" {
+		t.Fatalf("expected empty default IngressPublicWHIPURL, got %q", cfg.IngressPublicWHIPURL)
+	}
+	if cfg.LiveMaxConcurrentStreams != 2 {
+		t.Fatalf("expected default LiveMaxConcurrentStreams=2, got %d", cfg.LiveMaxConcurrentStreams)
+	}
+	if cfg.LiveWHIPIdleTTL != 30*time.Minute {
+		t.Fatalf("expected default LiveWHIPIdleTTL=30m, got %v", cfg.LiveWHIPIdleTTL)
+	}
+	for _, key := range []string{"MUMBO_INGRESS_PUBLIC_WHIP_URL", "MUMBO_LIVE_MAX_CONCURRENT_STREAMS", "MUMBO_LIVE_WHIP_IDLE_TTL"} {
+		if cfg.FieldSource(key) != "default" {
+			t.Fatalf("expected default source for %s, got %q", key, cfg.FieldSource(key))
+		}
+	}
+
+	// Reject embedded userinfo without leaking password.
+	t.Setenv("MUMBO_INGRESS_PUBLIC_WHIP_URL", "https://user:super-secret-whip-pw@live.example.com/whip")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for MUMBO_INGRESS_PUBLIC_WHIP_URL with embedded userinfo")
+	} else if strings.Contains(err.Error(), "super-secret-whip-pw") {
+		t.Fatalf("validation error leaked credentials: %v", err)
+	}
+
+	// Reject non-http(s) scheme.
+	t.Setenv("MUMBO_INGRESS_PUBLIC_WHIP_URL", "rtmp://live.example.com/whip")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for non-http(s) MUMBO_INGRESS_PUBLIC_WHIP_URL")
+	}
+
+	// Valid overrides including TTL=0 (GC disabled).
+	t.Setenv("MUMBO_INGRESS_PUBLIC_WHIP_URL", "https://live.example.com/whip")
+	t.Setenv("MUMBO_LIVE_MAX_CONCURRENT_STREAMS", "4")
+	t.Setenv("MUMBO_LIVE_WHIP_IDLE_TTL", "0")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv valid overrides: %v", err)
+	}
+	if cfg.IngressPublicWHIPURL != "https://live.example.com/whip" || cfg.LiveMaxConcurrentStreams != 4 || cfg.LiveWHIPIdleTTL != 0 {
+		t.Fatalf("unexpected live WHIP config: %+v", cfg)
+	}
+	for _, key := range []string{"MUMBO_INGRESS_PUBLIC_WHIP_URL", "MUMBO_LIVE_MAX_CONCURRENT_STREAMS", "MUMBO_LIVE_WHIP_IDLE_TTL"} {
+		if cfg.FieldSource(key) != "env" {
+			t.Fatalf("expected env source for %s, got %q", key, cfg.FieldSource(key))
+		}
+	}
+
+	// Reject invalid concurrency limits.
+	for _, bad := range []string{"0", "-1", "abc"} {
+		t.Setenv("MUMBO_LIVE_MAX_CONCURRENT_STREAMS", bad)
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected error for MUMBO_LIVE_MAX_CONCURRENT_STREAMS=%q", bad)
+		}
+	}
+	t.Setenv("MUMBO_LIVE_MAX_CONCURRENT_STREAMS", "2")
+
+	// Reject invalid idle TTL.
+	for _, bad := range []string{"-5s", "not-a-duration"} {
+		t.Setenv("MUMBO_LIVE_WHIP_IDLE_TTL", bad)
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected error for MUMBO_LIVE_WHIP_IDLE_TTL=%q", bad)
+		}
+	}
+}
