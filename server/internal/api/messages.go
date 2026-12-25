@@ -289,7 +289,10 @@ func (s *Server) handleCreateChannelMessage(w http.ResponseWriter, r *http.Reque
 	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeChannel), ch.ID, authIdentity) {
 		return
 	}
-	if !s.validateMessageAttachments(w, r.Context(), req.AttachmentIDs, authIdentity, attachments.ScopeChannel, ch.ID, "") {
+	if !s.validateMessageAttachments(w, r.Context(), req.AttachmentIDs, authIdentity, attachments.ScopeChannel, ch.ID, "", attachmentEncryptionPolicy{
+		forbidPlaintext: ch.E2EEEnabled,
+		forbidEncrypted: !ch.E2EEEnabled,
+	}) {
 		return
 	}
 
@@ -364,11 +367,12 @@ func (s *Server) handleCreateTreeBroadcastMessage(w http.ResponseWriter, r *http
 	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeTree), rootID, authIdentity) {
 		return
 	}
-	if !s.validateMessageAttachments(w, r.Context(), req.AttachmentIDs, authIdentity, attachments.ScopeTree, rootID, "") {
+	allChannels := s.channels.List()
+	targets, roomsByID := collectChannelSubtree(allChannels, rootID)
+	encPolicy := subtreeAttachmentEncryptionPolicy(allChannels, targets)
+	if !s.validateMessageAttachments(w, r.Context(), req.AttachmentIDs, authIdentity, attachments.ScopeTree, rootID, "", encPolicy) {
 		return
 	}
-
-	targets, roomsByID := collectChannelSubtree(s.channels.List(), rootID)
 	if len(targets) > message.MaxTreeBroadcastChannels {
 		writeError(w, http.StatusRequestEntityTooLarge, "tree_too_large", "target channel subtree exceeds broadcast limit")
 		return
@@ -488,7 +492,7 @@ func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Reques
 	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeDirect), "direct", authIdentity) {
 		return
 	}
-	if !s.validateMessageAttachments(w, r.Context(), req.AttachmentIDs, authIdentity, attachments.ScopeDirect, "", peerIdentity) {
+	if !s.validateMessageAttachments(w, r.Context(), req.AttachmentIDs, authIdentity, attachments.ScopeDirect, "", peerIdentity, attachmentEncryptionPolicy{}) {
 		return
 	}
 
@@ -618,4 +622,24 @@ func collectChannelSubtree(all []channel.Channel, rootID string) ([]string, map[
 	}
 	walk(rootID)
 	return ids, roomsByID
+}
+
+func subtreeAttachmentEncryptionPolicy(all []channel.Channel, targetIDs []string) attachmentEncryptionPolicy {
+	byID := make(map[string]channel.Channel, len(all))
+	for _, ch := range all {
+		byID[ch.ID] = ch
+	}
+	var policy attachmentEncryptionPolicy
+	for _, id := range targetIDs {
+		ch, ok := byID[id]
+		if !ok {
+			continue
+		}
+		if ch.E2EEEnabled {
+			policy.forbidPlaintext = true
+		} else {
+			policy.forbidEncrypted = true
+		}
+	}
+	return policy
 }

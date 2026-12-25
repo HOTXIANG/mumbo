@@ -29,6 +29,10 @@ type usageEntry struct {
 	bytes    int64
 }
 
+func isEncryptedWithoutThumb(meta Metadata, thumb []byte) bool {
+	return meta.Encrypted && len(thumb) == 0
+}
+
 func isDedupedThumb(meta Metadata) bool {
 	return meta.ThumbETag != "" && meta.ThumbETag == meta.ETag
 }
@@ -39,7 +43,7 @@ func shouldDedupeThumb(meta Metadata, original, thumb []byte) bool {
 
 func metaChargedBytes(meta Metadata) int64 {
 	total := max(meta.SizeBytes, int64(0))
-	if !isDedupedThumb(meta) {
+	if !meta.Encrypted && !isDedupedThumb(meta) {
 		total += max(meta.ThumbSizeBytes, int64(0))
 	}
 	return total
@@ -47,7 +51,7 @@ func metaChargedBytes(meta Metadata) int64 {
 
 func putChargedBytes(meta Metadata, original, thumb []byte) int64 {
 	total := int64(len(original))
-	if !shouldDedupeThumb(meta, original, thumb) {
+	if !isEncryptedWithoutThumb(meta, thumb) && !shouldDedupeThumb(meta, original, thumb) {
 		total += int64(len(thumb))
 	}
 	return total
@@ -201,13 +205,19 @@ func (s *MemoryStore) Put(_ context.Context, meta Metadata, original, thumb []by
 		meta.ExpiresAt = meta.CreatedAt.Add(s.opts.OrphanTTL)
 	}
 	deduped := shouldDedupeThumb(meta, original, thumb)
+	noThumb := isEncryptedWithoutThumb(meta, thumb)
 	needed := int64(len(original))
-	if !deduped {
+	if !deduped && !noThumb {
 		needed += int64(len(thumb))
 	}
 	origCopy := append([]byte(nil), original...)
-	thumbCopy := origCopy
-	if !deduped {
+	var thumbCopy []byte
+	switch {
+	case noThumb:
+		thumbCopy = nil
+	case deduped:
+		thumbCopy = origCopy
+	default:
 		thumbCopy = append([]byte(nil), thumb...)
 	}
 
@@ -258,6 +268,9 @@ func (s *MemoryStore) Open(_ context.Context, id string, variant Variant) (Metad
 	}
 	data := rec.original
 	if variant == VariantThumb {
+		if rec.meta.Encrypted {
+			return Metadata{}, nil, ErrVariantUnavailable
+		}
 		data = rec.thumb
 	}
 	return rec.meta, io.NopCloser(bytes.NewReader(data)), nil
@@ -534,6 +547,7 @@ func (s *LocalDiskStore) Put(_ context.Context, meta Metadata, original, thumb [
 	}
 
 	deduped := shouldDedupeThumb(meta, original, thumb)
+	skipThumb := deduped || isEncryptedWithoutThumb(meta, thumb)
 	needed := putChargedBytes(meta, original, thumb)
 
 	encodedMeta, err := json.Marshal(meta)
@@ -553,7 +567,7 @@ func (s *LocalDiskStore) Put(_ context.Context, meta Metadata, original, thumb [
 		s.pruneEmptyShardDirs(meta.ID)
 		return Metadata{}, err
 	}
-	if !deduped {
+	if !skipThumb {
 		if err := atomicWriteFile(thumbPath, thumb); err != nil {
 			_ = os.Remove(origPath)
 			s.pruneEmptyShardDirs(meta.ID)
@@ -562,13 +576,13 @@ func (s *LocalDiskStore) Put(_ context.Context, meta Metadata, original, thumb [
 	}
 	if err := atomicWriteFile(metaPath, encodedMeta); err != nil {
 		_ = os.Remove(origPath)
-		if !deduped {
+		if !skipThumb {
 			_ = os.Remove(thumbPath)
 		}
 		s.pruneEmptyShardDirs(meta.ID)
 		return Metadata{}, err
 	}
-	if deduped {
+	if skipThumb {
 		if err := os.Remove(thumbPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return Metadata{}, fmt.Errorf("remove redundant thumbnail file: %w", err)
 		}
@@ -669,6 +683,9 @@ func (s *LocalDiskStore) Open(_ context.Context, id string, variant Variant) (Me
 		return Metadata{}, nil, ErrNotFound
 	}
 	if variant == VariantThumb {
+		if meta.Encrypted {
+			return Metadata{}, nil, ErrVariantUnavailable
+		}
 		f, err := s.openBlobLocked(id, ".thumb")
 		if err == nil {
 			return meta, f, nil
@@ -918,16 +935,21 @@ func (s *ObjectStore) Put(ctx context.Context, meta Metadata, original, thumb []
 	if err != nil {
 		return Metadata{}, fmt.Errorf("marshal attachment metadata: %w", err)
 	}
+	skipThumb := isEncryptedWithoutThumb(meta, thumb)
 	if err := s.backend.PutObject(ctx, origKey, original, meta.MIMEType); err != nil {
 		return Metadata{}, err
 	}
-	if err := s.backend.PutObject(ctx, thumbKey, thumb, meta.ThumbMIMEType); err != nil {
-		_ = s.backend.DeleteObject(ctx, origKey)
-		return Metadata{}, err
+	if !skipThumb {
+		if err := s.backend.PutObject(ctx, thumbKey, thumb, meta.ThumbMIMEType); err != nil {
+			_ = s.backend.DeleteObject(ctx, origKey)
+			return Metadata{}, err
+		}
 	}
 	if err := s.backend.PutObject(ctx, metaKey, encodedMeta, "application/json"); err != nil {
 		_ = s.backend.DeleteObject(ctx, origKey)
-		_ = s.backend.DeleteObject(ctx, thumbKey)
+		if !skipThumb {
+			_ = s.backend.DeleteObject(ctx, thumbKey)
+		}
 		return Metadata{}, err
 	}
 	return meta, nil
@@ -972,6 +994,9 @@ func (s *ObjectStore) Open(ctx context.Context, id string, variant Variant) (Met
 	}
 	suffix := ".orig"
 	if variant == VariantThumb {
+		if meta.Encrypted {
+			return Metadata{}, nil, ErrVariantUnavailable
+		}
 		suffix = ".thumb"
 	}
 	key, err := s.objectKey(id, suffix)

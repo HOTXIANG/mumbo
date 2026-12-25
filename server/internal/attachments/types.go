@@ -16,6 +16,8 @@ import (
 const (
 	// DefaultMaxBytes is the default maximum accepted upload size (10 MiB).
 	DefaultMaxBytes int64 = 10 << 20
+	// EncryptedMIMEType is the canonical MIME type for opaque client-encrypted blobs.
+	EncryptedMIMEType = "application/octet-stream"
 	// DefaultMaxTotalBytes is the default total storage quota (0 = unlimited).
 	DefaultMaxTotalBytes int64 = 0
 	// DefaultMaxUploaderBytes is the default per-uploader storage quota (0 = unlimited).
@@ -97,6 +99,12 @@ var (
 	ErrAlreadyBound = errors.New("attachment is already bound to another target")
 	// ErrPathTraversal indicates an attempted path escape in local storage.
 	ErrPathTraversal = errors.New("path traversal detected")
+	// ErrE2EEPlaintextForbidden indicates a plaintext attachment was uploaded or bound to an E2EE channel.
+	ErrE2EEPlaintextForbidden = errors.New("plaintext attachments are forbidden on E2EE-enabled channels")
+	// ErrInvalidEncryptedBlob indicates an encrypted blob payload is empty or matches plaintext image/markup headers.
+	ErrInvalidEncryptedBlob = errors.New("invalid encrypted blob payload")
+	// ErrVariantUnavailable indicates the requested variant is not available for this attachment.
+	ErrVariantUnavailable = errors.New("attachment variant unavailable")
 )
 
 var validIDPattern = regexp.MustCompile(`^att_[0-9a-f]{32}$`)
@@ -126,6 +134,8 @@ func ExtensionForMIME(mimeType string) string {
 		return "gif"
 	case "image/webp":
 		return "webp"
+	case EncryptedMIMEType:
+		return "enc"
 	default:
 		return "bin"
 	}
@@ -152,6 +162,7 @@ type Metadata struct {
 	CreatedAt         time.Time `json:"created_at"`
 	ExpiresAt         time.Time `json:"expires_at,omitempty"`
 	Referenced        bool      `json:"referenced"`
+	Encrypted         bool      `json:"encrypted,omitempty"`
 }
 
 // BindRequest attaches one or more uploaded attachments to a persisted message and access scope.
