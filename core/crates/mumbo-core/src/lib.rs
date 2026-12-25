@@ -10,11 +10,19 @@ pub mod channel_switch;
 pub mod credentials;
 pub mod mcp;
 pub mod mcp_http;
+pub mod model_registry;
 pub mod preset_v2;
 pub mod recovery;
 pub mod vad;
 
 pub use attachments::*;
+pub use model_registry::{
+    constant_time_eq, is_valid_https_mirror_url, is_valid_model_family, is_valid_model_id,
+    is_valid_semver, is_valid_sha256_hex, parse_and_validate_manifest_json, sha256_bytes,
+    sha256_hex, validate_manifest, validate_model_entry, verify_sha256_file, verify_sha256_hex,
+    DownloadProgress, ModelByteFetcher, ModelCapabilities, ModelEntry, ModelFormat, ModelManifest,
+    ModelRegistry, ModelRegistryError, ModelRuntime, ModelState, ModelStatus, ModelTier, Sha256,
+};
 pub use preset_v2::*;
 
 /// Response payload from `GET /healthz`.
@@ -1807,6 +1815,326 @@ pub mod ffi {
             drop(Box::from_raw(handle));
         }
     }
+
+    /// Status code indicating invalid UTF-8, malformed manifest, or rejected path/identifier.
+    pub const MUMBO_CORE_ERR_INVALID_INPUT: i32 = -10;
+    /// Status code indicating the requested model or file was not found.
+    pub const MUMBO_CORE_ERR_NOT_FOUND: i32 = -11;
+    /// Status code indicating a SHA-256 digest or byte-length verification failure.
+    pub const MUMBO_CORE_ERR_CHECKSUM: i32 = -12;
+    /// Status code indicating the cache byte quota was exceeded.
+    pub const MUMBO_CORE_ERR_QUOTA: i32 = -13;
+    /// Status code indicating the model is actively pinned and cannot be uninstalled.
+    pub const MUMBO_CORE_ERR_IN_USE: i32 = -14;
+    /// Status code indicating a filesystem or transport I/O error.
+    pub const MUMBO_CORE_ERR_IO: i32 = -15;
+
+    /// Opaque handle owning a thread-safe [`model_registry::ModelRegistry`] instance.
+    pub struct ModelRegistryHandle(Mutex<model_registry::ModelRegistry>);
+
+    fn map_model_registry_error(err: &model_registry::ModelRegistryError) -> i32 {
+        match err {
+            model_registry::ModelRegistryError::InvalidManifest(_)
+            | model_registry::ModelRegistryError::PathTraversal => MUMBO_CORE_ERR_INVALID_INPUT,
+            model_registry::ModelRegistryError::NotFound => MUMBO_CORE_ERR_NOT_FOUND,
+            model_registry::ModelRegistryError::ChecksumMismatch
+            | model_registry::ModelRegistryError::SizeMismatch => MUMBO_CORE_ERR_CHECKSUM,
+            model_registry::ModelRegistryError::CacheQuotaExceeded => MUMBO_CORE_ERR_QUOTA,
+            model_registry::ModelRegistryError::ModelInUse => MUMBO_CORE_ERR_IN_USE,
+            model_registry::ModelRegistryError::MirrorExhausted
+            | model_registry::ModelRegistryError::Cancelled
+            | model_registry::ModelRegistryError::IoError(_) => MUMBO_CORE_ERR_IO,
+        }
+    }
+
+    /// Creates a new [`model_registry::ModelRegistry`] handle backed by `cache_dir_utf8`
+    /// with a byte quota of `max_cache_bytes`.
+    ///
+    /// Returns null on null pointer, invalid UTF-8, invalid directory, I/O error, or panic.
+    /// Free non-null handles with [`mumbo_core_model_registry_destroy`].
+    ///
+    /// # Safety
+    ///
+    /// `cache_dir_utf8` must be null or a valid pointer to a NUL-terminated UTF-8 C string.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_model_registry_create(
+        cache_dir_utf8: *const c_char,
+        max_cache_bytes: u64,
+    ) -> *mut ModelRegistryHandle {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if cache_dir_utf8.is_null() {
+                return std::ptr::null_mut();
+            }
+            let Ok(cache_dir) = CStr::from_ptr(cache_dir_utf8).to_str() else {
+                return std::ptr::null_mut();
+            };
+            let Ok(registry) = model_registry::ModelRegistry::new(cache_dir, max_cache_bytes)
+            else {
+                return std::ptr::null_mut();
+            };
+            Box::into_raw(Box::new(ModelRegistryHandle(Mutex::new(registry))))
+        }));
+        result.unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Destroys a handle previously returned by [`mumbo_core_model_registry_create`].
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or a live pointer returned by
+    /// [`mumbo_core_model_registry_create`], and must not be destroyed more than once.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_model_registry_destroy(handle: *mut ModelRegistryHandle) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !handle.is_null() {
+                drop(Box::from_raw(handle));
+            }
+        }));
+    }
+
+    /// Parses, validates, and activates a voice model manifest JSON string on `handle`.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or returned by [`mumbo_core_model_registry_create`].
+    /// `manifest_json` must be null or a valid NUL-terminated UTF-8 C string.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_model_registry_load_manifest_json(
+        handle: *mut ModelRegistryHandle,
+        manifest_json: *const c_char,
+    ) -> i32 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if handle.is_null() || manifest_json.is_null() {
+                return MUMBO_CORE_ERR_NULL;
+            }
+            let Ok(raw_json) = CStr::from_ptr(manifest_json).to_str() else {
+                return MUMBO_CORE_ERR_INVALID_INPUT;
+            };
+            let Ok(mut guard) = (*handle).0.lock() else {
+                return MUMBO_CORE_ERR_INTERNAL;
+            };
+            match guard.load_manifest_json(raw_json) {
+                Ok(()) => MUMBO_CORE_OK,
+                Err(err) => map_model_registry_error(&err),
+            }
+        }));
+        result.unwrap_or(MUMBO_CORE_ERR_INTERNAL)
+    }
+
+    /// Returns a heap-allocated JSON array of [`model_registry::ModelStatus`] objects
+    /// for all models in the currently loaded manifest.
+    ///
+    /// Returns null on null handle, poisoned mutex, or internal panic.
+    /// Free non-null results with [`mumbo_core_free_string`].
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or returned by [`mumbo_core_model_registry_create`].
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_model_registry_list_json(
+        handle: *const ModelRegistryHandle,
+    ) -> *mut c_char {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if handle.is_null() {
+                return std::ptr::null_mut();
+            }
+            let Ok(guard) = (*handle).0.lock() else {
+                return std::ptr::null_mut();
+            };
+            let list = guard.list_statuses();
+            into_raw_json(&list)
+        }));
+        result.unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Returns a heap-allocated JSON [`model_registry::ModelStatus`] object for
+    /// `model_id_utf8`, or null if absent/invalid.
+    ///
+    /// Free non-null results with [`mumbo_core_free_string`].
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or returned by [`mumbo_core_model_registry_create`].
+    /// `model_id_utf8` must be null or a valid NUL-terminated UTF-8 C string.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_model_registry_get_status_json(
+        handle: *const ModelRegistryHandle,
+        model_id_utf8: *const c_char,
+    ) -> *mut c_char {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if handle.is_null() || model_id_utf8.is_null() {
+                return std::ptr::null_mut();
+            }
+            let Ok(model_id) = CStr::from_ptr(model_id_utf8).to_str() else {
+                return std::ptr::null_mut();
+            };
+            let Ok(guard) = (*handle).0.lock() else {
+                return std::ptr::null_mut();
+            };
+            let Ok(status) = guard.get_status(model_id) else {
+                return std::ptr::null_mut();
+            };
+            into_raw_json(&status)
+        }));
+        result.unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Verifies the SHA-256 digest of the file at `path_utf8` in constant time
+    /// against `expected_sha256_hex` (64 lowercase hex characters).
+    ///
+    /// # Safety
+    ///
+    /// `path_utf8` and `expected_sha256_hex` must be null or valid NUL-terminated
+    /// UTF-8 C strings.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_model_registry_verify_sha256_file(
+        path_utf8: *const c_char,
+        expected_sha256_hex: *const c_char,
+    ) -> i32 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if path_utf8.is_null() || expected_sha256_hex.is_null() {
+                return MUMBO_CORE_ERR_NULL;
+            }
+            let Ok(path_str) = CStr::from_ptr(path_utf8).to_str() else {
+                return MUMBO_CORE_ERR_INVALID_INPUT;
+            };
+            let Ok(expected) = CStr::from_ptr(expected_sha256_hex).to_str() else {
+                return MUMBO_CORE_ERR_INVALID_INPUT;
+            };
+            match model_registry::verify_sha256_file(std::path::Path::new(path_str), expected) {
+                Ok(()) => MUMBO_CORE_OK,
+                Err(err) => map_model_registry_error(&err),
+            }
+        }));
+        result.unwrap_or(MUMBO_CORE_ERR_INTERNAL)
+    }
+
+    /// Atomically installs `model_id_utf8` from a pre-downloaded local file at
+    /// `source_path_utf8`, verifying exact size, SHA-256 digest, and cache quota.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or returned by [`mumbo_core_model_registry_create`].
+    /// `model_id_utf8` and `source_path_utf8` must be null or valid NUL-terminated
+    /// UTF-8 C strings.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_model_registry_install_from_file(
+        handle: *mut ModelRegistryHandle,
+        model_id_utf8: *const c_char,
+        source_path_utf8: *const c_char,
+    ) -> i32 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if handle.is_null() || model_id_utf8.is_null() || source_path_utf8.is_null() {
+                return MUMBO_CORE_ERR_NULL;
+            }
+            let Ok(model_id) = CStr::from_ptr(model_id_utf8).to_str() else {
+                return MUMBO_CORE_ERR_INVALID_INPUT;
+            };
+            let Ok(source_path) = CStr::from_ptr(source_path_utf8).to_str() else {
+                return MUMBO_CORE_ERR_INVALID_INPUT;
+            };
+            let Ok(mut guard) = (*handle).0.lock() else {
+                return MUMBO_CORE_ERR_INTERNAL;
+            };
+            match guard.install_from_file(model_id, std::path::Path::new(source_path)) {
+                Ok(_) => MUMBO_CORE_OK,
+                Err(err) => map_model_registry_error(&err),
+            }
+        }));
+        result.unwrap_or(MUMBO_CORE_ERR_INTERNAL)
+    }
+
+    /// Uninstalls `model_id_utf8` if it is installed and not actively pinned.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or returned by [`mumbo_core_model_registry_create`].
+    /// `model_id_utf8` must be null or a valid NUL-terminated UTF-8 C string.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_model_registry_uninstall(
+        handle: *mut ModelRegistryHandle,
+        model_id_utf8: *const c_char,
+    ) -> i32 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if handle.is_null() || model_id_utf8.is_null() {
+                return MUMBO_CORE_ERR_NULL;
+            }
+            let Ok(model_id) = CStr::from_ptr(model_id_utf8).to_str() else {
+                return MUMBO_CORE_ERR_INVALID_INPUT;
+            };
+            let Ok(mut guard) = (*handle).0.lock() else {
+                return MUMBO_CORE_ERR_INTERNAL;
+            };
+            match guard.uninstall(model_id) {
+                Ok(()) => MUMBO_CORE_OK,
+                Err(err) => map_model_registry_error(&err),
+            }
+        }));
+        result.unwrap_or(MUMBO_CORE_ERR_INTERNAL)
+    }
+
+    /// Updates the cache byte limit and evicts unpinned installed models in LRU order.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or returned by [`mumbo_core_model_registry_create`].
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_model_registry_set_cache_limit(
+        handle: *mut ModelRegistryHandle,
+        max_cache_bytes: u64,
+    ) -> i32 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if handle.is_null() {
+                return MUMBO_CORE_ERR_NULL;
+            }
+            let Ok(mut guard) = (*handle).0.lock() else {
+                return MUMBO_CORE_ERR_INTERNAL;
+            };
+            match guard.set_cache_limit(max_cache_bytes) {
+                Ok(_) => MUMBO_CORE_OK,
+                Err(err) => map_model_registry_error(&err),
+            }
+        }));
+        result.unwrap_or(MUMBO_CORE_ERR_INTERNAL)
+    }
+
+    /// Resolves and verifies the local filesystem path for an installed model.
+    ///
+    /// Returns null on null pointers, invalid UTF-8, missing/tampered file, or panic.
+    /// Free non-null results with [`mumbo_core_free_string`].
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or returned by [`mumbo_core_model_registry_create`].
+    /// `model_id_utf8` must be null or a valid NUL-terminated UTF-8 C string.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_model_registry_get_resolved_path(
+        handle: *const ModelRegistryHandle,
+        model_id_utf8: *const c_char,
+    ) -> *mut c_char {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if handle.is_null() || model_id_utf8.is_null() {
+                return std::ptr::null_mut();
+            }
+            let Ok(model_id) = CStr::from_ptr(model_id_utf8).to_str() else {
+                return std::ptr::null_mut();
+            };
+            let Ok(guard) = (*handle).0.lock() else {
+                return std::ptr::null_mut();
+            };
+            let Ok(path) = guard.resolved_model_path_readonly(model_id, true) else {
+                return std::ptr::null_mut();
+            };
+            let Some(path_str) = path.to_str() else {
+                return std::ptr::null_mut();
+            };
+            match CString::new(path_str) {
+                Ok(cstr) => cstr.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            }
+        }));
+        result.unwrap_or(std::ptr::null_mut())
+    }
 }
 
 #[cfg(test)]
@@ -3015,5 +3343,194 @@ mod tests {
             assert_eq!(mb_json["ok"], false);
             assert_eq!(mb_json["error_code"], "unsupported_scheme");
         }
+    }
+
+    #[cfg(feature = "ffi")]
+    #[test]
+    fn ffi_model_registry_roundtrip_and_null_utf8_safety() {
+        use std::ffi::{CStr, CString};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mumbo_core_ffi_model_registry_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let payload = b"ffi-verified-voice-model-payload-48k";
+        let digest = sha256_hex(payload);
+        let source_file = temp_dir.join("source.bin");
+        std::fs::write(&source_file, payload).unwrap();
+
+        let manifest_json = serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-25T00:00:00Z",
+            "default_mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/"],
+            "models": [{
+                "id": "deepfilternet3.standard.48k",
+                "display_name": "DeepFilterNet3 Standard (48 kHz)",
+                "family": "deepfilternet3",
+                "tier": "standard",
+                "runtime": "tract",
+                "format": "tar_gz",
+                "license": "MIT OR Apache-2.0",
+                "size_bytes": payload.len(),
+                "checksum_algorithm": "sha256",
+                "sha256": digest,
+                "mirror_urls": ["https://models.example.invalid/mumbo/voice/v1/df3.tar.gz"],
+                "sample_rate_hz": 48000,
+                "hop_samples": 480,
+                "lookahead_samples": 960,
+                "min_client_version": "0.2.0",
+                "capabilities": {
+                    "requires_far_end_ref": false,
+                    "requires_voiceprint": false,
+                    "emits_target_prob": false
+                }
+            }]
+        })
+        .to_string();
+
+        let bad_utf8 = CString::new(vec![0xff, 0xfe]).unwrap();
+        let cache_dir_c = CString::new(temp_dir.to_str().unwrap()).unwrap();
+        let manifest_c = CString::new(manifest_json).unwrap();
+        let model_id_c = CString::new("deepfilternet3.standard.48k").unwrap();
+        let source_path_c = CString::new(source_file.to_str().unwrap()).unwrap();
+        let digest_c = CString::new(digest.clone()).unwrap();
+        let wrong_digest_c = CString::new("0".repeat(64)).unwrap();
+
+        unsafe {
+            // NULL and bad UTF-8 guards
+            assert!(ffi::mumbo_core_model_registry_create(std::ptr::null(), 1024).is_null());
+            assert!(ffi::mumbo_core_model_registry_create(bad_utf8.as_ptr(), 1024).is_null());
+            ffi::mumbo_core_model_registry_destroy(std::ptr::null_mut());
+            assert!(ffi::mumbo_core_model_registry_list_json(std::ptr::null()).is_null());
+            assert!(ffi::mumbo_core_model_registry_get_status_json(
+                std::ptr::null(),
+                std::ptr::null()
+            )
+            .is_null());
+            assert!(ffi::mumbo_core_model_registry_get_resolved_path(
+                std::ptr::null(),
+                std::ptr::null()
+            )
+            .is_null());
+            assert_eq!(
+                ffi::mumbo_core_model_registry_load_manifest_json(
+                    std::ptr::null_mut(),
+                    manifest_c.as_ptr()
+                ),
+                ffi::MUMBO_CORE_ERR_NULL
+            );
+            assert_eq!(
+                ffi::mumbo_core_model_registry_verify_sha256_file(
+                    std::ptr::null(),
+                    digest_c.as_ptr()
+                ),
+                ffi::MUMBO_CORE_ERR_NULL
+            );
+            assert_eq!(
+                ffi::mumbo_core_model_registry_verify_sha256_file(
+                    bad_utf8.as_ptr(),
+                    digest_c.as_ptr()
+                ),
+                ffi::MUMBO_CORE_ERR_INVALID_INPUT
+            );
+            assert_eq!(
+                ffi::mumbo_core_model_registry_verify_sha256_file(
+                    source_path_c.as_ptr(),
+                    wrong_digest_c.as_ptr()
+                ),
+                ffi::MUMBO_CORE_ERR_CHECKSUM
+            );
+            assert_eq!(
+                ffi::mumbo_core_model_registry_verify_sha256_file(
+                    source_path_c.as_ptr(),
+                    digest_c.as_ptr()
+                ),
+                ffi::MUMBO_CORE_OK
+            );
+
+            // Full lifecycle round-trip
+            let handle = ffi::mumbo_core_model_registry_create(cache_dir_c.as_ptr(), 1024 * 1024);
+            assert!(!handle.is_null());
+
+            assert_eq!(
+                ffi::mumbo_core_model_registry_load_manifest_json(handle, bad_utf8.as_ptr()),
+                ffi::MUMBO_CORE_ERR_INVALID_INPUT
+            );
+            assert_eq!(
+                ffi::mumbo_core_model_registry_load_manifest_json(handle, manifest_c.as_ptr()),
+                ffi::MUMBO_CORE_OK
+            );
+
+            let list_ptr = ffi::mumbo_core_model_registry_list_json(handle);
+            assert!(!list_ptr.is_null());
+            let list_str = CStr::from_ptr(list_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(list_ptr);
+            let list_json: serde_json::Value = serde_json::from_str(&list_str).unwrap();
+            assert_eq!(list_json.as_array().unwrap().len(), 1);
+            assert_eq!(list_json[0]["state"], "not_installed");
+
+            assert_eq!(
+                ffi::mumbo_core_model_registry_install_from_file(
+                    handle,
+                    model_id_c.as_ptr(),
+                    source_path_c.as_ptr()
+                ),
+                ffi::MUMBO_CORE_OK
+            );
+
+            let status_ptr =
+                ffi::mumbo_core_model_registry_get_status_json(handle, model_id_c.as_ptr());
+            assert!(!status_ptr.is_null());
+            let status_str = CStr::from_ptr(status_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(status_ptr);
+            let status_json: serde_json::Value = serde_json::from_str(&status_str).unwrap();
+            assert_eq!(status_json["state"], "installed");
+
+            let path_ptr =
+                ffi::mumbo_core_model_registry_get_resolved_path(handle, model_id_c.as_ptr());
+            assert!(!path_ptr.is_null());
+            let resolved = CStr::from_ptr(path_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(path_ptr);
+            assert!(std::path::Path::new(&resolved).exists());
+
+            // Cache limit 0 evicts unpinned installed model
+            assert_eq!(
+                ffi::mumbo_core_model_registry_set_cache_limit(handle, 0),
+                ffi::MUMBO_CORE_OK
+            );
+            assert!(
+                ffi::mumbo_core_model_registry_get_resolved_path(handle, model_id_c.as_ptr())
+                    .is_null()
+            );
+
+            // Re-install and uninstall
+            assert_eq!(
+                ffi::mumbo_core_model_registry_set_cache_limit(handle, 1024 * 1024),
+                ffi::MUMBO_CORE_OK
+            );
+            assert_eq!(
+                ffi::mumbo_core_model_registry_install_from_file(
+                    handle,
+                    model_id_c.as_ptr(),
+                    source_path_c.as_ptr()
+                ),
+                ffi::MUMBO_CORE_OK
+            );
+            assert_eq!(
+                ffi::mumbo_core_model_registry_uninstall(handle, model_id_c.as_ptr()),
+                ffi::MUMBO_CORE_OK
+            );
+            assert_eq!(
+                ffi::mumbo_core_model_registry_uninstall(handle, model_id_c.as_ptr()),
+                ffi::MUMBO_CORE_ERR_NOT_FOUND
+            );
+
+            ffi::mumbo_core_model_registry_destroy(handle);
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
