@@ -264,15 +264,15 @@ public static class AttachmentUploadLimits
         long safe = Math.Max(0, sizeBytes);
         if (safe < 1024)
         {
-            return $"{safe} B";
+            return string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{safe} B");
         }
 
         if (safe < 1024 * 1024)
         {
-            return $"{safe / 1024.0:F1} KB";
+            return string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{safe / 1024.0:F1} KB");
         }
 
-        return $"{safe / (1024.0 * 1024.0):F1} MB";
+        return string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{safe / (1024.0 * 1024.0):F1} MB");
     }
 }
 

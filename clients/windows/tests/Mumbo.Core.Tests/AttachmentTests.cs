@@ -550,4 +550,172 @@ public sealed class AttachmentTests
         Assert.False(session.HasActiveJoinToken);
         Assert.Equal(0, session.AttachmentCache.Count);
     }
+
+    [Fact]
+    public void AttachmentCache_ScopesByServerUrlAndIdentity()
+    {
+        var cache = new MumboAttachmentCache(maxTotalBytes: 1024, maxEntries: 10);
+        byte[] serverA = [1, 2, 3];
+        byte[] serverB = [4, 5, 6];
+        byte[] userBob = [7, 8, 9];
+
+        cache.Set(ValidAttachmentId1, AttachmentVariant.Thumb, serverA, "image/png", "\"a\"", "https://ServerA.Example:8080/", "alice");
+        cache.Set(ValidAttachmentId1, AttachmentVariant.Thumb, serverB, "image/png", "\"b\"", "https://serverb.example:8080", "alice");
+        cache.Set(ValidAttachmentId1, AttachmentVariant.Thumb, userBob, "image/png", "\"c\"", "https://servera.example:8080", "bob");
+
+        Assert.Equal(3, cache.Count);
+        Assert.True(cache.TryGet(ValidAttachmentId1, AttachmentVariant.Thumb, out CachedAttachmentEntry? hitA, "https://servera.example:8080", "alice"));
+        Assert.Equal(serverA, hitA.Data);
+        Assert.True(cache.TryGet(ValidAttachmentId1, AttachmentVariant.Thumb, out CachedAttachmentEntry? hitB, "https://serverb.example:8080/", "alice"));
+        Assert.Equal(serverB, hitB.Data);
+        Assert.True(cache.TryGet(ValidAttachmentId1, AttachmentVariant.Thumb, out CachedAttachmentEntry? hitBob, "https://servera.example:8080", "bob"));
+        Assert.Equal(userBob, hitBob.Data);
+        Assert.False(cache.TryGet(ValidAttachmentId1, AttachmentVariant.Thumb, out _, "https://servera.example:8080", "charlie"));
+    }
+
+    [Fact]
+    public async Task SessionStore_ConnectAsyncWithoutDisconnect_ClearsOldTokenAndCache()
+    {
+        byte[] thumbBytes = [0xFF, 0xD8, 0xFF, 0xD9];
+        using var handler = new StubHandler(req =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            if (req.Method == HttpMethod.Get && path == "/healthz")
+            {
+                return JsonResp(HttpStatusCode.OK, new HealthResponse("ok"));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/server")
+            {
+                return JsonResp(HttpStatusCode.OK, new ServerInfo("Test", "0.1.0", "1", "ws://127.0.0.1:7880", "root", 1));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/channels")
+            {
+                return JsonResp(HttpStatusCode.OK, new ChannelsResponse([new Channel("root", null, "Root", "", 0, 0, "mumbo-root", "2026-12-25T00:00:00Z")]));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/presence")
+            {
+                return JsonResp(HttpStatusCode.OK, new PresenceResponse([]));
+            }
+
+            if (req.Method == HttpMethod.Post && path.EndsWith("/token", StringComparison.Ordinal))
+            {
+                return JsonResp(HttpStatusCode.OK, new JoinTokenResponse("ws://127.0.0.1:7880", TestJwt, "root", "mumbo-root", "alice", "Alice", "2099-01-01T00:00:00Z"));
+            }
+
+            if (req.Method == HttpMethod.Post && path == "/api/v1/attachments")
+            {
+                return JsonResp(HttpStatusCode.Created, MakeAttachment());
+            }
+
+            if (req.Method == HttpMethod.Get && path == $"/api/v1/attachments/{ValidAttachmentId1}")
+            {
+                var resp = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(thumbBytes),
+                };
+                resp.Content.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
+                resp.Headers.TryAddWithoutValidation("X-Content-Type-Options", "nosniff");
+                return resp;
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var transport = new MockVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            clientFactory: url => new MumboApiClient(url, http),
+            presencePollInterval: TimeSpan.FromSeconds(30));
+
+        await session.ConnectAsync(new ServerBookmark("a", "Server A", "http://127.0.0.1:8080", "alice", "Alice"));
+        await session.JoinChannelAsync("root");
+        _ = await session.UploadPendingAttachmentAsync(thumbBytes, "image/jpeg", "pic.jpg");
+        _ = await session.LoadAttachmentBytesAsync(ValidAttachmentId1, AttachmentVariant.Thumb);
+        Assert.True(session.HasActiveJoinToken);
+        Assert.Equal(1, session.AttachmentCache.Count);
+        Assert.NotNull(session.GetAttachmentMetadata(ValidAttachmentId1));
+
+        // Switch directly to Server B without calling DisconnectAsync().
+        await session.ConnectAsync(new ServerBookmark("b", "Server B", "http://127.0.0.2:8080", "bob", "Bob"));
+        Assert.False(session.HasActiveJoinToken);
+        Assert.Equal(0, session.AttachmentCache.Count);
+        Assert.Null(session.GetAttachmentMetadata(ValidAttachmentId1));
+    }
+
+    [Fact]
+    public async Task SessionStore_StaleInFlightDownload_DoesNotRepopulateCacheAfterClear()
+    {
+        var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResponse = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        byte[] thumbBytes = [0xFF, 0xD8, 0xFF, 0xD9];
+
+        using var handler = new StubHandler(async req =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            if (req.Method == HttpMethod.Get && path == "/healthz")
+            {
+                return JsonResp(HttpStatusCode.OK, new HealthResponse("ok"));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/server")
+            {
+                return JsonResp(HttpStatusCode.OK, new ServerInfo("Test", "0.1.0", "1", "ws://127.0.0.1:7880", "root", 1));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/channels")
+            {
+                return JsonResp(HttpStatusCode.OK, new ChannelsResponse([new Channel("root", null, "Root", "", 0, 0, "mumbo-root", "2026-12-25T00:00:00Z")]));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/presence")
+            {
+                return JsonResp(HttpStatusCode.OK, new PresenceResponse([]));
+            }
+
+            if (req.Method == HttpMethod.Post && path.EndsWith("/token", StringComparison.Ordinal))
+            {
+                return JsonResp(HttpStatusCode.OK, new JoinTokenResponse("ws://127.0.0.1:7880", TestJwt, "root", "mumbo-root", "alice", "Alice", "2099-01-01T00:00:00Z"));
+            }
+
+            if (req.Method == HttpMethod.Get && path == $"/api/v1/attachments/{ValidAttachmentId1}")
+            {
+                requestStarted.TrySetResult();
+                return await releaseResponse.Task;
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var transport = new MockVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            clientFactory: url => new MumboApiClient(url, http),
+            presencePollInterval: TimeSpan.FromSeconds(30));
+
+        await session.ConnectAsync(new ServerBookmark("a", "Server A", "http://127.0.0.1:8080", "alice", "Alice"));
+        await session.JoinChannelAsync("root");
+
+        Task<byte[]> downloadTask = session.LoadAttachmentBytesAsync(ValidAttachmentId1, AttachmentVariant.Thumb);
+        await requestStarted.Task;
+
+        // Leave channel while download is still in flight; this clears cache and increments epoch.
+        await session.LeaveChannelAsync();
+        Assert.Equal(0, session.AttachmentCache.Count);
+
+        var ok = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(thumbBytes),
+        };
+        ok.Content.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
+        ok.Headers.TryAddWithoutValidation("X-Content-Type-Options", "nosniff");
+        releaseResponse.SetResult(ok);
+
+        _ = await downloadTask;
+        Assert.Equal(0, session.AttachmentCache.Count);
+    }
 }
