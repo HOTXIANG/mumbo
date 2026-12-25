@@ -490,6 +490,12 @@ mod tests {
             let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
             assert!(crate::ffi::mumbo_core_sniff_image_mime(png.as_ptr(), 0).is_null());
             assert!(crate::ffi::mumbo_core_sniff_image_mime(png.as_ptr(), 4).is_null());
+            assert!(crate::ffi::mumbo_core_sniff_image_mime(
+                png.as_ptr(),
+                (isize::MAX as usize) + 1
+            )
+            .is_null());
+            assert!(crate::ffi::mumbo_core_sniff_image_mime(png.as_ptr(), usize::MAX).is_null());
 
             let png_ptr = crate::ffi::mumbo_core_sniff_image_mime(png.as_ptr(), png.len());
             assert!(!png_ptr.is_null());

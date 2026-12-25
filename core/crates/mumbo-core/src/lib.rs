@@ -1766,20 +1766,21 @@ pub mod ffi {
     /// or `"image/gif"`).
     ///
     /// Returns null for null pointers, empty/truncated/unrecognized buffers,
-    /// SVG/HTML/executables, or internal panic. The caller must NOT free the
-    /// returned pointer.
+    /// lengths exceeding `isize::MAX`, SVG/HTML/executables, or internal panic.
+    /// The caller must NOT free the returned pointer.
     ///
     /// # Safety
     ///
-    /// If `data` is non-null and `len > 0`, `data` must point to at least `len`
-    /// contiguous, initialized, readable bytes for the duration of the call.
+    /// If `data` is non-null and `0 < len <= isize::MAX`, `data` must point to
+    /// at least `len` contiguous, initialized, readable bytes for the duration
+    /// of the call.
     #[no_mangle]
     pub unsafe extern "C" fn mumbo_core_sniff_image_mime(
         data: *const u8,
         len: usize,
     ) -> *const c_char {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if data.is_null() || len == 0 {
+            if data.is_null() || len == 0 || len > isize::MAX as usize {
                 return std::ptr::null();
             }
             let bytes = std::slice::from_raw_parts(data, len);
