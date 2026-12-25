@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/HOTXIANG/mumbo/server/internal/acl"
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
@@ -736,26 +737,39 @@ func (s *Server) handleAdminMoveParticipant(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	s.executeParticipantMove(w, r, roomName, identity, target, reason, "", "", nil)
+}
+
+func (s *Server) executeParticipantMove(
+	w http.ResponseWriter,
+	r *http.Request,
+	sourceRoom, identity string,
+	target channel.Channel,
+	reason, actor, actorRole string,
+	targetPerms *acl.EffectivePermissions,
+) {
 	ctx, cancel := context.WithTimeout(r.Context(), roomCallTimeout)
 	defer cancel()
-	if err := s.rooms.MoveParticipant(ctx, roomName, identity, target.RoomName()); err != nil {
+	if err := s.rooms.MoveParticipant(ctx, sourceRoom, identity, target.RoomName()); err != nil {
 		if errors.Is(err, livekit.ErrUnsupportedRPC) {
-			s.moveParticipantViaRPC(w, r, roomName, identity, target, reason)
+			s.moveParticipantViaRPC(w, r, sourceRoom, identity, target, reason, actor, actorRole, targetPerms)
 			return
 		}
-		writeLiveKitModerationError(w, s.logger, "move", roomName, identity, err)
+		writeLiveKitModerationError(w, s.logger, "move", sourceRoom, identity, err)
 		return
 	}
 
 	if s.presence != nil {
-		s.presence.MoveParticipant(roomName, identity, target.RoomName(), target.ID)
+		s.presence.MoveParticipant(sourceRoom, identity, target.RoomName(), target.ID)
 	}
 	s.metrics.RecordModerationAction("move")
 	s.emitAudit(r.Context(), AuditEntry{
 		Action:     "participant_moved",
+		Actor:      actor,
+		ActorRole:  actorRole,
 		TargetType: "participant",
 		TargetID:   identity,
-		RoomName:   roomName,
+		RoomName:   sourceRoom,
 		Reason:     reason,
 		Metadata: map[string]any{
 			"target_channel_id": target.ID,
@@ -764,7 +778,7 @@ func (s *Server) handleAdminMoveParticipant(w http.ResponseWriter, r *http.Reque
 		},
 	})
 	writeJSON(w, http.StatusOK, adminModerationResponse{
-		RoomName:        roomName,
+		RoomName:        sourceRoom,
 		Identity:        identity,
 		Action:          "move",
 		Reason:          reason,

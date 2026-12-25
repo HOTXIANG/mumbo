@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HOTXIANG/mumbo/server/internal/acl"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 )
@@ -27,7 +28,8 @@ func (s *Server) moveParticipantViaRPC(
 	r *http.Request,
 	sourceRoom, identity string,
 	target channel.Channel,
-	reason string,
+	reason, actor, actorRole string,
+	targetPerms *acl.EffectivePermissions,
 ) {
 	shortMinter, ok := s.minter.(livekit.ShortLivedTokenMinter)
 	if !ok || s.minter == nil {
@@ -37,11 +39,37 @@ func (s *Server) moveParticipantViaRPC(
 	}
 
 	displayName := s.lookupParticipantDisplayName(sourceRoom, identity)
-	tokenRes, err := shortMinter.MintJoinTokenWithTTL(livekit.TokenRequest{
+	tokenReq := livekit.TokenRequest{
 		Identity:    identity,
 		DisplayName: displayName,
 		RoomName:    target.RoomName(),
-	}, livekit.DefaultChannelSwitchTokenTTL)
+	}
+	if targetPerms != nil {
+		canPublishSources := targetPerms.PublishSources()
+		canPublishVal := targetPerms.CanPublish()
+		canPublishDataVal := targetPerms.CanPublishData()
+		var canSubscribe *bool
+		if s.presence != nil {
+			mod, ok := s.presence.GetModerationState(sourceRoom, identity)
+			if !ok {
+				mod, ok = s.presence.GetModerationState(target.RoomName(), identity)
+			}
+			if ok {
+				if mod.Deafened {
+					sub := false
+					canPublishVal = false
+					canSubscribe = &sub
+				} else if mod.Muted {
+					canPublishVal = false
+				}
+			}
+		}
+		tokenReq.CanPublish = &canPublishVal
+		tokenReq.CanSubscribe = canSubscribe
+		tokenReq.CanPublishData = &canPublishDataVal
+		tokenReq.CanPublishSources = canPublishSources
+	}
+	tokenRes, err := shortMinter.MintJoinTokenWithTTL(tokenReq, livekit.DefaultChannelSwitchTokenTTL)
 	if err != nil {
 		s.metrics.RecordTokenMint(false)
 		s.logger.Error("mint channel switch token failed",
@@ -111,6 +139,8 @@ func (s *Server) moveParticipantViaRPC(
 	s.metrics.RecordModerationAction("move")
 	s.emitAudit(r.Context(), AuditEntry{
 		Action:     "participant_moved",
+		Actor:      actor,
+		ActorRole:  actorRole,
 		TargetType: "participant",
 		TargetID:   identity,
 		RoomName:   sourceRoom,

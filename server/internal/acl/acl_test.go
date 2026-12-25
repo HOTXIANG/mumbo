@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -28,8 +29,18 @@ func TestEvaluateBackwardCompatibleDefaults(t *testing.T) {
 	if !pRoot.Traverse || !pRoot.Enter || !pRoot.Speak || !pRoot.TextMessage {
 		t.Fatalf("expected root defaults to allow traverse/enter/speak/text_message, got %+v", pRoot)
 	}
-	if pRoot.ScreenShare || pRoot.ScreenShareAudio || pRoot.Camera || pRoot.WriteACL {
-		t.Fatalf("expected root defaults to disallow screen/camera/write_acl, got %+v", pRoot)
+	if pRoot.ScreenShare || pRoot.ScreenShareAudio || pRoot.Camera || pRoot.WriteACL || pRoot.Move {
+		t.Fatalf("expected root defaults to disallow screen/camera/write_acl/move, got %+v", pRoot)
+	}
+	if !PermMove.Valid() {
+		t.Fatal("expected PermMove to be valid")
+	}
+	if !slices.Contains(AllPermissions(), PermMove) {
+		t.Fatalf("expected AllPermissions to contain %q, got %v", PermMove, AllPermissions())
+	}
+	pRoot.Set(PermMove, true)
+	if !pRoot.Get(PermMove) || !pRoot.Move {
+		t.Fatalf("expected Set/Get for PermMove to update Move field, got %+v", pRoot)
 	}
 	if got := pRoot.PublishSources(); !reflect.DeepEqual(got, []string{"microphone"}) {
 		t.Fatalf("expected root publish sources [microphone], got %v", got)
