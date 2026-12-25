@@ -12,7 +12,9 @@ import {
   DEFAULT_VAD_LOWER_THRESHOLD,
   DEFAULT_VAD_UPPER_THRESHOLD,
   INITIAL_CHANNEL_SWITCH_STATE,
+  INITIAL_SIDEBAR_SEARCH_STATE,
   INITIAL_WEB_APP_STATE,
+  SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX,
   SPLIT_ACTIVATE_WIDTH_PX,
   SPLIT_DEACTIVATE_WIDTH_PX,
   SYSTEM_DEFAULT_DEVICE_ID,
@@ -23,6 +25,7 @@ import {
   audioDevicePickerSelection,
   buildFilteredChannelTree,
   buildParticipantMapByChannel,
+  canMoveParticipant,
   canSendComposerDraft,
   classifyLatencyTone,
   collectChannelGalleryAttachmentIds,
@@ -30,23 +33,30 @@ import {
   computeSplitViewEnabled,
   dbfsToNormalized,
   dedupeAndMergeMessages,
+  describeMoveError,
   displayMeterLevelDbfs,
   formatAudioProfileBadge,
   formatChannelSwitchPhaseLabel,
   formatQoSRows,
   formatReadReceiptCaption,
   formattedDbfs,
+  getConcentricSenderPillMetrics,
   getInitials,
   getUploadedAttachmentIds,
   groupChatMessages,
+  hasChannelMovePermission,
   hasInFlightPendingAttachments,
   isChannelFull,
   loadAudioPreferences,
   normalizedToDbfs,
+  reduceSidebarSearchState,
+  resolveParticipantDragMove,
   resolveSelectedDeviceId,
+  sanitizeAvatarUrl,
   sanitizeIdentity,
   sanitizeSwitchErrorMessage,
   saveAudioPreferences,
+  shouldFallbackToAdminMove,
   snapVolumeGain,
   systemDefaultDeviceLabel,
   tokenizeSafeMessageLinks,
@@ -1562,6 +1572,376 @@ test("rework guards: sendChatMessage drops stale post-switch response, duplicate
     assert.equal(await controller.joinChannel("side"), false);
     assert.equal(activeSse.signal?.aborted, true, "Failed joinChannel after replacedActiveSession must abort Bearer SSE");
     assert.equal(controller.getState().eventStreamState, "closed");
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("getConcentricSenderPillMetrics enforces D = H - 2p and exact semicircle center", () => {
+  for (const h of [20, 24, 32, 40]) {
+    const m = getConcentricSenderPillMetrics(h, 3, 1);
+    assert.equal(m.height, h);
+    assert.equal(m.padding, 3);
+    assert.equal(m.borderWidth, 1);
+    assert.equal(m.innerPadding, 2);
+    assert.equal(m.borderWidth + m.innerPadding, m.padding);
+    assert.equal(m.radius, h / 2);
+    assert.equal(m.avatarDiameter, h - 2 * m.padding);
+    assert.equal(m.avatarRadius, m.radius - m.padding);
+    assert.equal(m.centerX, m.radius);
+    assert.equal(m.centerY, m.radius);
+  }
+  const clamped = getConcentricSenderPillMetrics(10, 3, 1);
+  assert.equal(clamped.height, 18);
+  assert.equal(clamped.avatarDiameter, 12);
+});
+
+test("reduceSidebarSearchState handles pull-to-reveal, Ctrl/Cmd+F, query pinning, blur, and Escape", () => {
+  let s = INITIAL_SIDEBAR_SEARCH_STATE;
+  assert.equal(s.shouldShowBar, false);
+
+  // Sub-threshold pull remains hidden
+  s = reduceSidebarSearchState(s, { type: "pull", offsetPx: SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX - 1 });
+  assert.equal(s.shouldShowBar, false);
+  assert.equal(s.focused, false);
+
+  // Threshold pull reveals without focusing
+  s = reduceSidebarSearchState(s, { type: "pull", offsetPx: SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX });
+  assert.equal(s.shouldShowBar, true);
+  assert.equal(s.focused, false);
+
+  // Blur while empty collapses
+  s = reduceSidebarSearchState(s, { type: "blur" });
+  assert.equal(s.shouldShowBar, false);
+
+  // Shortcut reveals and focuses
+  s = reduceSidebarSearchState(s, { type: "shortcut_focus" });
+  assert.equal(s.shouldShowBar, true);
+  assert.equal(s.focused, true);
+
+  // Non-empty query stays pinned after blur & blank tap
+  s = reduceSidebarSearchState(s, { type: "query_change", query: "ops" });
+  s = reduceSidebarSearchState(s, { type: "blur" });
+  assert.equal(s.shouldShowBar, true);
+  assert.equal(s.focused, false);
+  s = reduceSidebarSearchState(s, { type: "blank_tap" });
+  assert.equal(s.shouldShowBar, true);
+
+  // Escape clears, blurs, and collapses
+  s = reduceSidebarSearchState(s, { type: "escape" });
+  assert.equal(s.shouldShowBar, false);
+  assert.equal(s.focused, false);
+  assert.equal(s.query, "");
+});
+
+test("drag-to-move routing, ACL move default false, and avatar URL sanitization", () => {
+  const permsBase = {
+    traverse: true,
+    enter: true,
+    speak: true,
+    text_message: true,
+    screen_share: false,
+    screen_share_audio: false,
+    camera: false,
+    write_acl: false,
+  };
+  const chNoPerm: Channel = { ...SAMPLE_CHANNELS[0], id: "c0", my_permissions: undefined };
+  const chOmittedMove: Channel = { ...SAMPLE_CHANNELS[1], id: "c1", my_permissions: { ...permsBase } };
+  const chMoveA: Channel = { ...SAMPLE_CHANNELS[1], id: "c2", my_permissions: { ...permsBase, move: true } };
+  const chMoveB: Channel = { ...SAMPLE_CHANNELS[2], id: "c3", my_permissions: { ...permsBase, move: true } };
+  const channels = [chNoPerm, chOmittedMove, chMoveA, chMoveB];
+
+  assert.equal(hasChannelMovePermission(chNoPerm), false);
+  assert.equal(hasChannelMovePermission(chOmittedMove), false);
+  assert.equal(hasChannelMovePermission(chMoveA), true);
+
+  // Same channel always rejected (even for self or moderator)
+  assert.deepEqual(
+    resolveParticipantDragMove({
+      sourceChannelId: "c2",
+      targetChannelId: "c2",
+      identity: "alice",
+      selfIdentity: "alice",
+      channels,
+      canModerateParticipants: true,
+    }),
+    { allowed: false, mode: "none", reason: "same_channel" },
+  );
+
+  // Self drop routes to self_join regardless of move ACL
+  assert.deepEqual(
+    resolveParticipantDragMove({
+      sourceChannelId: "c0",
+      targetChannelId: "c1",
+      identity: "alice",
+      selfIdentity: "alice",
+      channels,
+    }),
+    { allowed: true, mode: "self_join" },
+  );
+
+  // Peer drop requires move on BOTH source and target (unless moderator)
+  assert.deepEqual(
+    resolveParticipantDragMove({
+      sourceChannelId: "c2",
+      targetChannelId: "c3",
+      identity: "bob",
+      selfIdentity: "alice",
+      channels,
+    }),
+    { allowed: true, mode: "peer_move" },
+  );
+  assert.deepEqual(
+    resolveParticipantDragMove({
+      sourceChannelId: "c2",
+      targetChannelId: "c1",
+      identity: "bob",
+      selfIdentity: "alice",
+      channels,
+    }),
+    { allowed: false, mode: "none", reason: "unauthorized" },
+  );
+  assert.equal(
+    canMoveParticipant({
+      participantIdentity: "bob",
+      selfIdentity: "alice",
+      sourceChannelId: "c2",
+      targetChannelId: "c1",
+      channels,
+      canModerateParticipants: true,
+    }),
+    true,
+  );
+
+  // Avatar URL sanitization blocks javascript:/data:/protocol-relative URLs
+  assert.equal(sanitizeAvatarUrl("/avatars/maya.png"), "/avatars/maya.png");
+  assert.equal(sanitizeAvatarUrl("https://example.invalid/a.png"), "https://example.invalid/a.png");
+  assert.equal(sanitizeAvatarUrl("javascript:alert(1)"), null);
+  assert.equal(sanitizeAvatarUrl("data:image/svg+xml,<svg/>"), null);
+  assert.equal(sanitizeAvatarUrl("//evil.example/a.png"), null);
+
+  // Moderator fallback predicate
+  assert.equal(shouldFallbackToAdminMove({ canModerateParticipants: false, activeJoinToken: null }), false);
+  assert.equal(shouldFallbackToAdminMove({ canModerateParticipants: true, activeJoinToken: null }), true);
+  assert.equal(
+    shouldFallbackToAdminMove({
+      canModerateParticipants: true,
+      activeJoinToken: "jwt",
+      aclError: { status: 403, code: "move_permission_denied" },
+    }),
+    true,
+  );
+  assert.equal(
+    shouldFallbackToAdminMove({
+      canModerateParticipants: true,
+      activeJoinToken: "jwt",
+      aclError: { status: 403, code: "channel_password_required" },
+    }),
+    false,
+  );
+  assert.equal(
+    describeMoveError({ status: 403, code: "channel_password_required", message: "pw=topsecret" }, ["topsecret"]).includes("topsecret"),
+    false,
+  );
+});
+
+test("moveParticipant moderator fallback (no token + 403 move_permission_denied) and stale-scope drop", async () => {
+  const permsMove = {
+    traverse: true,
+    enter: true,
+    speak: true,
+    text_message: true,
+    screen_share: false,
+    screen_share_audio: false,
+    camera: false,
+    write_acl: false,
+    move: true,
+  };
+  const testChannels: Channel[] = [
+    { ...SAMPLE_CHANNELS[1], id: "lobby", room_name: "mumbo-lobby", my_permissions: permsMove },
+    { ...SAMPLE_CHANNELS[2], id: "ops", room_name: "mumbo-ops", my_permissions: permsMove },
+  ];
+  const calls: Array<{ url: string; auth: string | null }> = [];
+  let aclMode: "ok" | "denied" | "pw_required" | "deferred" = "ok";
+  const deferredHolder: { resolve: ((res: Response) => void) | null } = { resolve: null };
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const auth = new Headers(init?.headers).get("authorization");
+    calls.push({ url, auth });
+    if (url.endsWith("/healthz")) {
+      return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+    }
+    if (url.endsWith("/api/v1/server")) {
+      return new Response(
+        JSON.stringify({
+          name: "Test Server",
+          version: "0.1.0",
+          protocol_version: "1",
+          livekit_url: "ws://127.0.0.1:7880",
+          root_channel_id: "lobby",
+          channel_count: 2,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return new Response(JSON.stringify({ channels: testChannels }), { status: 200 });
+    }
+    if (url.endsWith("/api/v1/presence")) {
+      return new Response(JSON.stringify({ participants: SAMPLE_PARTICIPANTS }), { status: 200 });
+    }
+    if (url.endsWith("/api/v1/events")) {
+      return new Response(new ReadableStream(), {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    }
+    if (url.includes("/api/v1/channels/lobby/token")) {
+      return new Response(
+        JSON.stringify({
+          url: "ws://127.0.0.1:7880",
+          token: "jwt-alice-lobby",
+          channel_id: "lobby",
+          room_name: "mumbo-lobby",
+          identity: "alice",
+          display_name: "Alice",
+          expires_at: "2026-12-31T00:00:00Z",
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/api/v1/channels/lobby/participants/bob/move")) {
+      if (aclMode === "deferred") {
+        return new Promise<Response>((resolve) => {
+          deferredHolder.resolve = resolve;
+        });
+      }
+      if (aclMode === "denied") {
+        return new Response(
+          JSON.stringify({ error: { code: "move_permission_denied", message: "No move ACL" } }),
+          { status: 403 },
+        );
+      }
+      if (aclMode === "pw_required") {
+        return new Response(
+          JSON.stringify({ error: { code: "channel_password_required", message: "Password required" } }),
+          { status: 403 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          room_name: "mumbo-lobby",
+          identity: "bob",
+          action: "move",
+          ok: true,
+          target_channel_id: "ops",
+          destination_room: "mumbo-ops",
+          move_mode: "rpc_switch",
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/api/v1/admin/rooms/mumbo-lobby/participants/bob/move")) {
+      return new Response(
+        JSON.stringify({
+          room_name: "mumbo-lobby",
+          identity: "bob",
+          action: "move",
+          ok: true,
+          target_channel_id: "ops",
+          destination_room: "mumbo-ops",
+          move_mode: "sfu_move",
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(JSON.stringify({ messages: [], has_more: false, streams: [] }), { status: 200 });
+  };
+
+  const fakeRoom = (): LiveKitRoomLike => {
+    const handlers = new Map<string, Set<LiveKitEventHandler>>();
+    return {
+      localParticipant: {
+        identity: "alice",
+        name: "Alice",
+        setMicrophoneEnabled: async () => undefined,
+      },
+      remoteParticipants: new Map(),
+      connect: async () => undefined,
+      disconnect: async () => undefined,
+      on: (event, fn) => {
+        const set = handlers.get(event) ?? new Set();
+        set.add(fn);
+        handlers.set(event, set);
+      },
+      off: (event, fn) => {
+        handlers.get(event)?.delete(fn);
+      },
+    };
+  };
+  const roomFactory: LiveKitRoomFactory = { createRoom: () => fakeRoom() };
+  const transport = new LiveKitWebVoiceTransport({ roomFactory });
+  const controller = new MumboWebClientController({ transport, fetchImpl });
+
+  try {
+    controller.setIdentity("alice");
+    controller.setDisplayName("Alice");
+    await controller.connectToServer("http://127.0.0.1:8080");
+
+    // 1. No activeJoinToken + canModerateParticipants=true -> admin fallback with NO error toast flash.
+    controller.setAdminSession({ canModerate: true, token: "adm-tok-1" });
+    const modNoToken = await controller.moveParticipant("lobby", "ops", "bob");
+    assert.deepEqual(modNoToken, { ok: true, mode: "admin_move" });
+    assert.equal(
+      controller.getState().toasts.some((t) => t.tone === "error"),
+      false,
+      "Moderator fallback without token must not flash error toast",
+    );
+
+    // 2. Join channel so activeJoinToken exists, ACL returns 403 move_permission_denied -> clean admin fallback.
+    await controller.joinChannel("lobby");
+    aclMode = "denied";
+    const modDeniedFallback = await controller.moveParticipant("lobby", "ops", "bob");
+    assert.deepEqual(modDeniedFallback, { ok: true, mode: "admin_move" });
+    assert.equal(
+      controller.getState().toasts.some((t) => t.tone === "error"),
+      false,
+      "Moderator fallback on 403 move_permission_denied must not flash error toast",
+    );
+    const adminCalls = calls.filter((c) => c.url.includes("/api/v1/admin/rooms/mumbo-lobby/participants/bob/move"));
+    assert.equal(adminCalls.length, 2);
+    assert.equal(adminCalls[1].auth, "Bearer adm-tok-1");
+
+    // 3. Password required returns passwordRequired: true with NO error toast flash.
+    controller.setAdminSession({ canModerate: false, token: null });
+    aclMode = "pw_required";
+    const pwRes = await controller.moveParticipant("lobby", "ops", "bob");
+    assert.equal(pwRes.ok, false);
+    assert.equal(pwRes.passwordRequired, true);
+    assert.equal(controller.getState().toasts.some((t) => t.tone === "error"), false);
+
+    // 4. Stale-scope drop: changing identity while move is in flight discards result silently.
+    const toastCountBefore = controller.getState().toasts.length;
+    aclMode = "deferred";
+    const stalePromise = controller.moveParticipant("lobby", "ops", "bob");
+    await new Promise((r) => setTimeout(r, 10));
+    controller.setIdentity("charlie");
+    deferredHolder.resolve?.(
+      new Response(
+        JSON.stringify({
+          room_name: "mumbo-lobby",
+          identity: "bob",
+          action: "move",
+          ok: true,
+          target_channel_id: "ops",
+        }),
+        { status: 200 },
+      ),
+    );
+    const staleRes = await stalePromise;
+    assert.deepEqual(staleRes, { ok: false, stale: true });
+    assert.equal(controller.getState().toasts.length, toastCountBefore);
   } finally {
     controller.dispose();
   }

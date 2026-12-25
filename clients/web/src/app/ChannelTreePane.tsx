@@ -1,14 +1,19 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ChannelNode, PresenceParticipant } from "../index.ts";
 import {
+  INITIAL_SIDEBAR_SEARCH_STATE,
+  SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX,
   buildFilteredChannelTree,
   buildParticipantMapByChannel,
+  canMoveParticipant,
   formatAudioProfileBadge,
   getActiveLiveStreams,
-  getInitials,
   isChannelFull,
+  reduceSidebarSearchState,
+  resolveParticipantDragMove,
+  sanitizeAvatarUrl,
 } from "./state.ts";
-import type { WebAppViewState } from "./state.ts";
+import type { SidebarSearchState, WebAppViewState } from "./state.ts";
 import {
   formatUnreadBadgeCount,
   isBlankAreaDomTarget,
@@ -27,14 +32,30 @@ import {
   IconSearch,
   IconSliders,
   IconSpeakerOff,
+  IconUser,
 } from "./Icons.tsx";
+
+const DRAG_PARTICIPANT_MIME = "application/x-mumbo-participant";
+
+interface DraggedParticipant {
+  sourceChannelId: string;
+  identity: string;
+  isSelf: boolean;
+}
 
 interface ChannelTreePaneProps {
   state: WebAppViewState;
+  searchRevealSignal?: number;
   onQueryChange: (query: string) => void;
   onToggleCollapse: (channelId: string) => void;
   onSelectChannel: (channelId: string) => void;
   onJoinChannel: (channelId: string) => void;
+  onMoveParticipant?: (
+    sourceChannelId: string,
+    targetChannelId: string,
+    identity: string,
+  ) => void;
+  onRequestMoveParticipant?: (participant: PresenceParticipant) => void;
   onOpenParticipantAudio: (participant: PresenceParticipant) => void;
   onOpenGoLive?: (channelId: string) => void;
   onWatchLive?: (channelId: string) => void;
@@ -43,21 +64,69 @@ interface ChannelTreePaneProps {
 
 export function ChannelTreePane({
   state,
+  searchRevealSignal = 0,
   onQueryChange,
   onToggleCollapse,
   onSelectChannel,
   onJoinChannel,
+  onMoveParticipant,
+  onRequestMoveParticipant,
   onOpenParticipantAudio,
   onOpenGoLive,
   onWatchLive,
   onCopyChannelInvite,
 }: ChannelTreePaneProps) {
-  const [contextMenu, setContextMenu] = useState<{
+  const [contextMenu, setContextMenu] = useState<
+    | { kind: "channel"; channelId: string; x: number; y: number }
+    | { kind: "participant"; participant: PresenceParticipant; x: number; y: number }
+    | null
+  >(null);
+  const [searchState, setSearchState] = useState<SidebarSearchState>(() => ({
+    ...INITIAL_SIDEBAR_SEARCH_STATE,
+    query: state.channelQuery,
+    shouldShowBar: state.channelQuery.trim().length > 0,
+    revealed: state.channelQuery.trim().length > 0,
+  }));
+  const [draggingParticipant, setDraggingParticipant] = useState<DraggedParticipant | null>(null);
+  const [dropHover, setDropHover] = useState<{
     channelId: string;
-    x: number;
-    y: number;
+    allowed: boolean;
   } | null>(null);
+  const [failedAvatars, setFailedAvatars] = useState<Record<string, true>>({});
+
   const pointerDownPosRef = useRef<{ x: number; y: number; blank: boolean } | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const channelListRef = useRef<HTMLDivElement | null>(null);
+  const wheelPullAccumRef = useRef(0);
+  const wheelPullResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const touchStartYRef = useRef<number | null>(null);
+  const lastRevealSignalRef = useRef(searchRevealSignal);
+  const draggingRef = useRef<DraggedParticipant | null>(null);
+
+  useEffect(() => {
+    setSearchState((prev) => {
+      if (prev.query === state.channelQuery) return prev;
+      return reduceSidebarSearchState(prev, { type: "query_change", query: state.channelQuery });
+    });
+  }, [state.channelQuery]);
+
+  useEffect(() => {
+    if (searchRevealSignal <= lastRevealSignalRef.current) return;
+    lastRevealSignalRef.current = searchRevealSignal;
+    setSearchState((prev) => reduceSidebarSearchState(prev, { type: "shortcut_focus" }));
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  }, [searchRevealSignal]);
+
+  useEffect(() => {
+    return () => {
+      if (wheelPullResetTimerRef.current !== null) {
+        clearTimeout(wheelPullResetTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -72,6 +141,90 @@ export function ChannelTreePane({
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [contextMenu]);
+
+  const clearDragState = () => {
+    draggingRef.current = null;
+    setDraggingParticipant(null);
+    setDropHover(null);
+  };
+
+  const handleWheelReveal = (e: WheelEvent) => {
+    const listEl = channelListRef.current;
+    if (!listEl || listEl.scrollTop > 0) {
+      wheelPullAccumRef.current = 0;
+      return;
+    }
+    if (e.deltaY < 0) {
+      wheelPullAccumRef.current += Math.abs(e.deltaY);
+      if (wheelPullResetTimerRef.current !== null) {
+        clearTimeout(wheelPullResetTimerRef.current);
+      }
+      wheelPullResetTimerRef.current = setTimeout(() => {
+        wheelPullAccumRef.current = 0;
+        wheelPullResetTimerRef.current = null;
+      }, 450);
+      if (wheelPullAccumRef.current >= SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX) {
+        const offset = wheelPullAccumRef.current;
+        wheelPullAccumRef.current = 0;
+        setSearchState((prev) => reduceSidebarSearchState(prev, { type: "pull", offsetPx: offset }));
+      }
+    } else if (e.deltaY > 0) {
+      wheelPullAccumRef.current = 0;
+    }
+  };
+
+  const handleTouchStart = (e: TouchEvent) => {
+    const listEl = channelListRef.current;
+    if (!listEl || listEl.scrollTop > 0 || e.touches.length !== 1) {
+      touchStartYRef.current = null;
+      return;
+    }
+    touchStartYRef.current = e.touches[0].clientY;
+  };
+
+  const handleTouchMove = (e: TouchEvent) => {
+    if (touchStartYRef.current === null || e.touches.length !== 1) return;
+    const listEl = channelListRef.current;
+    if (!listEl || listEl.scrollTop > 0) {
+      touchStartYRef.current = null;
+      return;
+    }
+    const deltaY = e.touches[0].clientY - touchStartYRef.current;
+    if (deltaY >= SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX) {
+      touchStartYRef.current = null;
+      setSearchState((prev) => reduceSidebarSearchState(prev, { type: "pull", offsetPx: deltaY }));
+    }
+  };
+
+  const handleTouchEnd = () => {
+    touchStartYRef.current = null;
+  };
+
+  const readActiveDrag = (e: DragEvent): DraggedParticipant | null => {
+    if (draggingRef.current) return draggingRef.current;
+    if (draggingParticipant) return draggingParticipant;
+    try {
+      const raw = e.dataTransfer?.getData(DRAG_PARTICIPANT_MIME);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<DraggedParticipant>;
+      if (
+        typeof parsed.sourceChannelId === "string" &&
+        typeof parsed.identity === "string" &&
+        parsed.sourceChannelId &&
+        parsed.identity
+      ) {
+        return {
+          sourceChannelId: parsed.sourceChannelId,
+          identity: parsed.identity,
+          isSelf: Boolean(parsed.isSelf),
+        };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
   const participantMap = buildParticipantMapByChannel(state.participants);
   const tree = buildFilteredChannelTree(
     state.channels,
@@ -102,18 +255,66 @@ export function ChannelTreePane({
     const unreadCount = state.unreadCountByChannel[ch.id] ?? 0;
     const unreadBadge = formatUnreadBadgeCount(unreadCount);
     const countLabel = ch.max_users > 0 ? `${members.length}/${ch.max_users}` : `${members.length}`;
+    const isDropTarget = dropHover?.channelId === ch.id && dropHover.allowed;
+    const isDropDenied = dropHover?.channelId === ch.id && !dropHover.allowed;
 
     return (
       <div key={ch.id} class="channel-branch">
         <div
-          class={`channel-row${isCurrent ? " current" : isSelected ? " selected" : ""}${isSwitching ? " switching" : ""}`}
+          class={`channel-row${isCurrent ? " current" : isSelected ? " selected" : ""}${isSwitching ? " switching" : ""}${isDropTarget ? " drop-target" : isDropDenied ? " drop-denied" : ""}`}
           style={{ paddingLeft: `calc(var(--row-pad-h) + ${depth} * var(--indent-unit))` }}
           onClick={() => onSelectChannel(ch.id)}
           onDblClick={() => onJoinChannel(ch.id)}
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            setContextMenu({ channelId: ch.id, x: e.clientX, y: e.clientY });
+            setContextMenu({ kind: "channel", channelId: ch.id, x: e.clientX, y: e.clientY });
+          }}
+          onDragOver={(e) => {
+            const drag = draggingRef.current ?? draggingParticipant;
+            if (!drag) return;
+            const resolution = resolveParticipantDragMove({
+              sourceChannelId: drag.sourceChannelId,
+              targetChannelId: ch.id,
+              identity: drag.identity,
+              selfIdentity: state.identity,
+              channels: state.channels,
+              canModerateParticipants: state.canModerateParticipants,
+            });
+            e.preventDefault();
+            if (e.dataTransfer) {
+              e.dataTransfer.dropEffect = resolution.allowed ? "move" : "none";
+            }
+            if (
+              !dropHover ||
+              dropHover.channelId !== ch.id ||
+              dropHover.allowed !== resolution.allowed
+            ) {
+              setDropHover({ channelId: ch.id, allowed: resolution.allowed });
+            }
+          }}
+          onDragLeave={(e) => {
+            const related = e.relatedTarget;
+            if (related instanceof Node && e.currentTarget.contains(related)) return;
+            if (dropHover?.channelId === ch.id) {
+              setDropHover(null);
+            }
+          }}
+          onDrop={(e) => {
+            const drag = readActiveDrag(e);
+            clearDragState();
+            if (!drag) return;
+            e.preventDefault();
+            const resolution = resolveParticipantDragMove({
+              sourceChannelId: drag.sourceChannelId,
+              targetChannelId: ch.id,
+              identity: drag.identity,
+              selfIdentity: state.identity,
+              channels: state.channels,
+              canModerateParticipants: state.canModerateParticipants,
+            });
+            if (!resolution.allowed) return;
+            onMoveParticipant?.(drag.sourceChannelId, ch.id, drag.identity);
           }}
           role="treeitem"
           aria-expanded={hasChildren ? isExpanded : undefined}
@@ -210,24 +411,87 @@ export function ChannelTreePane({
               const gainPct = Math.round((localMix?.gain ?? 1) * 100);
               const showGain = !isSelf && gainPct !== 100;
               const isLocalMuted = !isSelf && localMix?.muted === true;
+              const canDragMove = canMoveParticipant({
+                participantIdentity: member.identity,
+                selfIdentity: state.identity,
+                sourceChannelId: ch.id,
+                channels: state.channels,
+                canModerateParticipants: state.canModerateParticipants,
+              });
+              const safeAvatarUrl = sanitizeAvatarUrl(member.avatar_url);
+              const avatarKey = safeAvatarUrl ? `${member.identity}:${safeAvatarUrl}` : "";
+              const hasRenderableAvatar = Boolean(safeAvatarUrl && !failedAvatars[avatarKey]);
+              const isDraggingThis =
+                draggingParticipant?.identity === member.identity &&
+                draggingParticipant?.sourceChannelId === ch.id;
 
               return (
                 <div
                   key={`${ch.id}:${member.identity}`}
-                  class={`participant-row${isTalking ? " talking" : ""}`}
+                  class={`participant-row${isDraggingThis ? " dragging" : ""}`}
                   style={{
                     marginLeft: `calc(${depth + 1} * var(--indent-unit) + 6px)`,
                   }}
+                  draggable={canDragMove}
+                  onDragStart={(e) => {
+                    if (!canDragMove) {
+                      e.preventDefault();
+                      return;
+                    }
+                    const payload: DraggedParticipant = {
+                      sourceChannelId: ch.id,
+                      identity: member.identity,
+                      isSelf,
+                    };
+                    draggingRef.current = payload;
+                    setDraggingParticipant(payload);
+                    if (e.dataTransfer) {
+                      e.dataTransfer.effectAllowed = "move";
+                      e.dataTransfer.setData(DRAG_PARTICIPANT_MIME, JSON.stringify(payload));
+                      e.dataTransfer.setData("text/plain", member.display_name || member.identity);
+                    }
+                  }}
+                  onDragEnd={clearDragState}
                   onClick={() => {
                     if (!isSelf) onOpenParticipantAudio(member);
                   }}
+                  onContextMenu={(e) => {
+                    if (!canDragMove && isSelf) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setContextMenu({
+                      kind: "participant",
+                      participant: member,
+                      x: e.clientX,
+                      y: e.clientY,
+                    });
+                  }}
                   role="treeitem"
-                  aria-label={`${member.display_name || member.identity}${isTalking ? ", speaking" : ""}${member.is_muted ? ", muted" : ""}`}
+                  aria-label={`${member.display_name || member.identity}${isTalking ? ", speaking" : ""}${member.is_muted ? ", muted" : ""}${canDragMove ? ", draggable to move channel" : ""}`}
                 >
-                  <span class={`participant-avatar${isTalking ? " talking" : ""}`}>
-                    {getInitials(member.display_name || member.identity)}
-                  </span>
-                  <span class="participant-name">
+                  {hasRenderableAvatar && safeAvatarUrl ? (
+                    <span
+                      class={`participant-avatar has-image${isTalking ? " talking" : ""}`}
+                      aria-hidden="true"
+                    >
+                      <img
+                        src={safeAvatarUrl}
+                        alt=""
+                        draggable={false}
+                        onError={() => {
+                          setFailedAvatars((prev) => ({ ...prev, [avatarKey]: true }));
+                        }}
+                      />
+                    </span>
+                  ) : (
+                    <span
+                      class={`participant-avatar bare${isTalking ? " talking" : ""}`}
+                      aria-hidden="true"
+                    >
+                      <IconUser size={15} />
+                    </span>
+                  )}
+                  <span class={`participant-name${isTalking ? " talking" : ""}`}>
                     {member.display_name || member.identity}
                     {isSelf ? " (you)" : ""}
                   </span>
@@ -283,6 +547,7 @@ export function ChannelTreePane({
           }) &&
           (!down || down.blank)
         ) {
+          setSearchState((prev) => reduceSidebarSearchState(prev, { type: "blank_tap" }));
           const active = typeof document !== "undefined" ? document.activeElement : null;
           if (active instanceof HTMLElement && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
             active.blur();
@@ -290,21 +555,59 @@ export function ChannelTreePane({
         }
       }}
     >
-      <div class="pane-search-wrap">
-        <span class="pane-search-icon">
-          <IconSearch />
-        </span>
-        <input
-          type="search"
-          class="pane-search"
-          placeholder="Filter channels or users..."
-          value={state.channelQuery}
-          onInput={(e) => onQueryChange((e.currentTarget as HTMLInputElement).value)}
-          aria-label="Filter channels or users"
-        />
+      <div
+        class={`pane-search-shell${searchState.shouldShowBar ? " revealed" : ""}`}
+        aria-hidden={!searchState.shouldShowBar}
+      >
+        <div class="pane-search-wrap">
+          <span class="pane-search-icon" aria-hidden="true">
+            <IconSearch />
+          </span>
+          <input
+            ref={searchInputRef}
+            type="search"
+            class="pane-search"
+            placeholder="Filter channels or users"
+            value={state.channelQuery}
+            tabIndex={searchState.shouldShowBar ? 0 : -1}
+            onFocus={() => {
+              setSearchState((prev) => reduceSidebarSearchState(prev, { type: "focus" }));
+            }}
+            onBlur={() => {
+              setSearchState((prev) => reduceSidebarSearchState(prev, { type: "blur" }));
+            }}
+            onInput={(e) => {
+              const nextValue = (e.currentTarget as HTMLInputElement).value;
+              setSearchState((prev) =>
+                reduceSidebarSearchState(prev, { type: "query_change", query: nextValue }),
+              );
+              onQueryChange(nextValue);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setSearchState((prev) => reduceSidebarSearchState(prev, { type: "escape" }));
+                onQueryChange("");
+                e.currentTarget.blur();
+              }
+            }}
+            aria-label="Filter channels or users"
+          />
+        </div>
       </div>
 
-      <div class="channel-list" role="tree" aria-label="Channel tree">
+      <div
+        ref={channelListRef}
+        class="channel-list"
+        role="tree"
+        aria-label="Channel tree"
+        onWheel={handleWheelReveal}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
+      >
         {tree.length === 0 ? (
           <div class="chat-empty">
             <p>{hasQuery ? "No matching channels." : "No channels available."}</p>
@@ -321,7 +624,7 @@ export function ChannelTreePane({
         {state.e2eeEnabled && <span class="tone-good">E2EE On</span>}
       </footer>
 
-      {contextMenu && (() => {
+      {contextMenu?.kind === "channel" && (() => {
         const ch = state.channels.find((c) => c.id === contextMenu.channelId);
         if (!ch) return null;
         const isCurrentChannel = state.joinedChannelId === ch.id;
@@ -391,6 +694,58 @@ export function ChannelTreePane({
                   <span>Copy Channel Invite Link</span>
                 </button>
               </>
+            )}
+          </div>
+        );
+      })()}
+
+      {contextMenu?.kind === "participant" && (() => {
+        const target = contextMenu.participant;
+        const isSelf = target.identity === state.identity;
+        const displayName = target.display_name || target.identity;
+        const canMoveAny = canMoveParticipant({
+          participantIdentity: target.identity,
+          selfIdentity: state.identity,
+          sourceChannelId: target.channel_id,
+          channels: state.channels,
+          canModerateParticipants: state.canModerateParticipants,
+        });
+        return (
+          <div
+            class="channel-context-menu"
+            role="menu"
+            aria-label={`Actions for ${displayName}`}
+            style={{ top: `${contextMenu.y}px`, left: `${contextMenu.x}px` }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {canMoveAny && onRequestMoveParticipant && (
+              <button
+                type="button"
+                role="menuitem"
+                class="toolbar-more-item"
+                aria-label={`Move ${displayName} to channel`}
+                onClick={() => {
+                  setContextMenu(null);
+                  onRequestMoveParticipant(target);
+                }}
+              >
+                <IconPhone size={13} />
+                <span>Move to Channel…</span>
+              </button>
+            )}
+            {!isSelf && (
+              <button
+                type="button"
+                role="menuitem"
+                class="toolbar-more-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  onOpenParticipantAudio(target);
+                }}
+              >
+                <IconSliders size={13} />
+                <span>Audio Settings…</span>
+              </button>
             )}
           </div>
         );

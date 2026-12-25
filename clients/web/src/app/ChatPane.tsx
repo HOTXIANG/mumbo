@@ -11,6 +11,7 @@ import {
   collectChannelGalleryAttachmentIds,
   formatReadReceiptCaption,
   getActiveLiveStreams,
+  getConcentricSenderPillMetrics,
   getInitials,
   groupChatMessages,
   hasInFlightPendingAttachments,
@@ -599,20 +600,30 @@ export function ChatPane({
                       : undefined
                   }
                 >
-                  {showSenderHeader && (
-                    <div class={`chat-sender${variantClass}`}>
-                      <span
-                        class={`chat-sender-avatar${group.isSelf ? " self" : ""}`}
-                        aria-hidden="true"
+                  {showSenderHeader && (() => {
+                    const pillMetrics = getConcentricSenderPillMetrics(24, 3, 1);
+                    return (
+                      <div
+                        class={`chat-sender${variantClass}${group.isSelf ? " is-self" : ""}`}
+                        style={{
+                          "--sender-pill-h": `${pillMetrics.height}px`,
+                          "--sender-pill-pad": `${pillMetrics.innerPadding}px`,
+                          "--sender-avatar-d": `${pillMetrics.avatarDiameter}px`,
+                        } as Record<string, string>}
                       >
-                        {getInitials(group.senderName)}
-                      </span>
-                      <span class="chat-sender-name">{group.senderName}</span>
-                      {group.items.length > 0 && (
-                        <span class="chat-sender-time">{group.items[0].timeLabel}</span>
-                      )}
-                    </div>
-                  )}
+                        <span
+                          class={`chat-sender-avatar${group.isSelf ? " self" : ""}`}
+                          aria-hidden="true"
+                        >
+                          {getInitials(group.senderName)}
+                        </span>
+                        <span class="chat-sender-name">{group.senderName}</span>
+                        {group.items.length > 0 && (
+                          <span class="chat-sender-time">{group.items[0].timeLabel}</span>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {group.items.map(
                     ({ entry, timeLabel, position, effectiveShowsTail, isLatestSentOutgoing }) => {

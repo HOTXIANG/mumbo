@@ -8,6 +8,7 @@ import {
   buildChannelTree,
   filterChannelTree,
   flattenChannelTree,
+  hasEffectiveMovePermission,
   isValidMumboRpcMethod,
   isValidMumboTopic,
 } from "../src/index.ts";
@@ -15,7 +16,9 @@ import type {
   AudioProfilePreset,
   Channel,
   ChannelAudioProfile,
+  EffectivePermissions,
   FlatChannelRow,
+  MoveChannelParticipantResponse,
   PresenceParticipant,
   PresenceResponse,
 } from "../src/index.ts";
@@ -664,4 +667,154 @@ test("MumboAPIClient #523 persistent history and read-cursor endpoints use Beare
   const dmPut = await client.putDirectReadCursor("maya", { last_read_message_id: "dm_2" }, "join-jwt-123");
   assert.equal(dmPut.self_cursor.unread_count, 0);
   assert.equal("unread_count" in (dmPut.peer_cursor ?? {}), false);
+});
+
+test("hasEffectiveMovePermission defaults to false when omitted", () => {
+  assert.equal(hasEffectiveMovePermission(undefined), false);
+  assert.equal(hasEffectiveMovePermission(null), false);
+  const legacy: EffectivePermissions = {
+    traverse: true,
+    enter: true,
+    speak: true,
+    text_message: true,
+    screen_share: false,
+    screen_share_audio: false,
+    camera: false,
+    write_acl: false,
+  };
+  assert.equal(hasEffectiveMovePermission(legacy), false);
+  assert.equal(hasEffectiveMovePermission({ ...legacy, move: false }), false);
+  assert.equal(hasEffectiveMovePermission({ ...legacy, move: true }), true);
+});
+
+test("MumboAPIClient moveChannelParticipant uses header-only Bearer auth and redacts secrets", async () => {
+  const secretJwt = "eyJ.secret-move-jwt.sig";
+  const secretPw = "super-secret-room-pw";
+  const { fetchImpl, requests } = createMockFetch(() => {
+    const res: MoveChannelParticipantResponse = {
+      room_name: "mumbo-lobby",
+      identity: "bob",
+      action: "move",
+      reason: "Move to ops",
+      ok: true,
+      target_channel_id: "ops",
+      destination_room: "mumbo-ops",
+      move_mode: "rpc_switch",
+      request_id: "req-123",
+    };
+    return new Response(JSON.stringify(res), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  });
+
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+  const moved = await client.moveChannelParticipant(
+    "lobby/main",
+    "bob user",
+    { target_channel_id: "ops", reason: "  Move to ops  ", password: secretPw },
+    secretJwt,
+  );
+  assert.equal(moved.ok, true);
+  assert.equal(moved.move_mode, "rpc_switch");
+  assert.equal(moved.destination_room, "mumbo-ops");
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, "POST");
+  assert.equal(
+    requests[0].url,
+    "http://127.0.0.1:8080/api/v1/channels/lobby%2Fmain/participants/bob%20user/move",
+  );
+  assert.equal(requests[0].url.includes(secretJwt), false);
+  assert.equal(requests[0].url.includes(secretPw), false);
+  assert.equal(requests[0].headers.get("authorization"), `Bearer ${secretJwt}`);
+  assert.equal(requests[0].headers.get("x-mumbo-identity"), null);
+  const body = JSON.parse(requests[0].body ?? "{}") as Record<string, unknown>;
+  assert.deepEqual(Object.keys(body).sort(), ["password", "reason", "target_channel_id"]);
+  assert.equal(body.target_channel_id, "ops");
+  assert.equal(body.reason, "Move to ops");
+  assert.equal(body.password, secretPw);
+
+  // Verify secret redaction on error responses.
+  const errMock = createMockFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "invalid_channel_password",
+            message: `Bad password ${secretPw} for token ${secretJwt}`,
+          },
+        }),
+        { status: 403, headers: { "Content-Type": "application/json" } },
+      ),
+  );
+  const errClient = new MumboAPIClient("http://127.0.0.1:8080", errMock.fetchImpl);
+  await assert.rejects(
+    () =>
+      errClient.moveChannelParticipant(
+        "lobby",
+        "bob",
+        { target_channel_id: "ops", password: secretPw },
+        secretJwt,
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof MumboAPIError);
+      assert.equal(err.status, 403);
+      assert.equal(err.code, "invalid_channel_password");
+      assert.equal(err.message.includes(secretPw), false);
+      assert.equal(err.message.includes(secretJwt), false);
+      return true;
+    },
+  );
+
+  // Validation guards before network call.
+  await assert.rejects(
+    () => errClient.moveChannelParticipant("lobby", "a".repeat(129), { target_channel_id: "ops" }, secretJwt),
+    (err: unknown) => err instanceof MumboAPIError && err.status === 400 && err.code === "invalid_identity",
+  );
+  await assert.rejects(
+    () => errClient.moveChannelParticipant("lobby", "bob", { target_channel_id: "ops", reason: "r".repeat(257) }, secretJwt),
+    (err: unknown) => err instanceof MumboAPIError && err.status === 400 && err.code === "invalid_reason",
+  );
+  await assert.rejects(
+    () => errClient.moveChannelParticipant("lobby", "bob", { target_channel_id: "ops" }, "   "),
+    (err: unknown) => err instanceof MumboAPIError && err.status === 401 && err.code === "unauthorized",
+  );
+  assert.equal(errMock.requests.length, 1);
+});
+
+test("MumboAPIClient adminMoveParticipant posts clean payload with header-only Bearer auth", async () => {
+  const adminToken = "adm-secret-token-xyz";
+  const { fetchImpl, requests } = createMockFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          room_name: "mumbo-lobby",
+          identity: "bob",
+          action: "move",
+          ok: true,
+          target_channel_id: "ops",
+          destination_room: "mumbo-ops",
+          move_mode: "sfu_move",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+  );
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+  const res = await client.adminMoveParticipant(
+    "mumbo-lobby",
+    "bob",
+    { target_channel_id: "ops", reason: "Mod move" },
+    adminToken,
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.move_mode, "sfu_move");
+  assert.equal(
+    requests[0].url,
+    "http://127.0.0.1:8080/api/v1/admin/rooms/mumbo-lobby/participants/bob/move",
+  );
+  assert.equal(requests[0].headers.get("authorization"), `Bearer ${adminToken}`);
+  assert.equal(requests[0].url.includes(adminToken), false);
+  const body = JSON.parse(requests[0].body ?? "{}") as Record<string, unknown>;
+  assert.deepEqual(body, { target_channel_id: "ops", reason: "Mod move" });
 });

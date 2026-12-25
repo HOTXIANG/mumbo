@@ -136,6 +136,53 @@ export interface AudioProfilePreset {
   noise_cancellation_mode: NoiseCancellationMode;
 }
 
+/** Mirrors `EffectivePermissions` in `protocol/openapi.yaml` 1:1. */
+export interface EffectivePermissions {
+  traverse: boolean;
+  enter: boolean;
+  speak: boolean;
+  text_message: boolean;
+  screen_share: boolean;
+  screen_share_audio: boolean;
+  camera: boolean;
+  write_acl: boolean;
+  /** Optional for older servers; defaults to `false` when omitted. */
+  move?: boolean;
+}
+
+/** Normalizes server permissions so missing `move` strictly defaults to `false`. */
+export function hasEffectiveMovePermission(
+  permissions: Partial<EffectivePermissions> | null | undefined,
+): boolean {
+  return permissions?.move === true;
+}
+
+/** Mirrors `MoveChannelParticipantRequest` in `protocol/openapi.yaml` 1:1. */
+export interface MoveChannelParticipantRequest {
+  target_channel_id: string;
+  reason?: string;
+  password?: string;
+}
+
+/** Mirrors `AdminMoveRequest` in `protocol/openapi.yaml` 1:1. */
+export interface AdminMoveRequest {
+  target_channel_id: string;
+  reason?: string;
+}
+
+/** Mirrors `AdminModerationResponse` for `action=move` in `protocol/openapi.yaml` 1:1. */
+export interface MoveChannelParticipantResponse {
+  room_name: string;
+  identity: string;
+  action: "kick" | "mute" | "deafen" | "move";
+  reason?: string;
+  ok: boolean;
+  target_channel_id?: string;
+  destination_room?: string;
+  move_mode?: "sfu_move" | "rpc_switch";
+  request_id?: string;
+}
+
 export interface Channel {
   id: string;
   parent_id: string | null;
@@ -150,6 +197,7 @@ export interface Channel {
   e2ee_enabled?: boolean;
   e2ee_mode?: E2EEMode;
   created_at: string;
+  my_permissions?: EffectivePermissions;
   unread_count?: number;
   last_read_message_id?: string;
 }
@@ -293,6 +341,7 @@ export interface PresenceParticipant {
   is_muted: boolean;
   metadata?: string;
   attributes?: Record<string, string>;
+  avatar_url?: string;
   hidden?: boolean;
   agent?: boolean;
   recorder?: boolean;
@@ -821,6 +870,128 @@ export class MumboAPIClient {
   async listPresence(): Promise<PresenceParticipant[]> {
     const res = await this.request<PresenceResponse>("GET", "/api/v1/presence");
     return res.participants;
+  }
+
+  /**
+   * Moves a live participant to another channel using ACL authorization.
+   * Authenticates strictly via `Authorization: Bearer <joinJwt>` header
+   * (never query string, `X-Mumbo-Identity`, or body identity).
+   * Neither `joinJwt` nor `password` is ever logged or echoed in errors.
+   */
+  async moveChannelParticipant(
+    sourceChannelId: string,
+    identity: string,
+    body: MoveChannelParticipantRequest,
+    joinJwt: string,
+  ): Promise<MoveChannelParticipantResponse> {
+    const trimmedSource = sourceChannelId.trim();
+    if (!trimmedSource) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Source channel ID is required.");
+    }
+    const trimmedIdentity = identity.trim();
+    if (!trimmedIdentity || Array.from(trimmedIdentity).length > 128) {
+      throw new MumboAPIError(400, "invalid_identity", "Valid participant identity is required.");
+    }
+    const trimmedTarget = body.target_channel_id.trim();
+    if (!trimmedTarget) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Target channel ID is required.");
+    }
+    const trimmedToken = joinJwt.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const trimmedReason = typeof body.reason === "string" ? body.reason.trim() : "";
+    if (Array.from(trimmedReason).length > 256) {
+      throw new MumboAPIError(400, "invalid_reason", "Move reason must be 256 characters or fewer.");
+    }
+
+    const payload: MoveChannelParticipantRequest = {
+      target_channel_id: trimmedTarget,
+    };
+    if (trimmedReason.length > 0) {
+      payload.reason = trimmedReason;
+    }
+    const hasPassword = typeof body.password === "string" && body.password.length > 0;
+    if (hasPassword) {
+      payload.password = body.password;
+    }
+
+    const secretsToRedact = [trimmedToken, hasPassword ? body.password : undefined];
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedSource)}/participants/${encodeURIComponent(trimmedIdentity)}/move`,
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, secretsToRedact);
+    }
+    return (await res.json()) as MoveChannelParticipantResponse;
+  }
+
+  /**
+   * Moderator/admin fallback move via `POST /api/v1/admin/rooms/{roomName}/participants/{identity}/move`.
+   * Uses header-only Bearer admin token when provided. Never logs tokens.
+   */
+  async adminMoveParticipant(
+    roomName: string,
+    identity: string,
+    body: AdminMoveRequest,
+    adminToken?: string | null,
+  ): Promise<MoveChannelParticipantResponse> {
+    const trimmedRoom = roomName.trim();
+    if (!trimmedRoom) {
+      throw new MumboAPIError(400, "invalid_request", "Source room name is required.");
+    }
+    const trimmedIdentity = identity.trim();
+    if (!trimmedIdentity) {
+      throw new MumboAPIError(400, "invalid_identity", "Participant identity is required.");
+    }
+    const trimmedTarget = body.target_channel_id.trim();
+    if (!trimmedTarget) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Target channel ID is required.");
+    }
+    const trimmedReason = typeof body.reason === "string" ? body.reason.trim() : "";
+    if (Array.from(trimmedReason).length > 256) {
+      throw new MumboAPIError(400, "invalid_reason", "Move reason must be 256 characters or fewer.");
+    }
+
+    const payload: AdminMoveRequest = {
+      target_channel_id: trimmedTarget,
+    };
+    if (trimmedReason.length > 0) {
+      payload.reason = trimmedReason;
+    }
+
+    const trimmedAdminToken = adminToken?.trim() ?? "";
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    };
+    if (trimmedAdminToken.length > 0) {
+      headers.Authorization = `Bearer ${trimmedAdminToken}`;
+    }
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/admin/rooms/${encodeURIComponent(trimmedRoom)}/participants/${encodeURIComponent(trimmedIdentity)}/move`,
+      {
+        method: "POST",
+        headers,
+        cache: "no-store",
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, trimmedAdminToken ? [trimmedAdminToken] : []);
+    }
+    return (await res.json()) as MoveChannelParticipantResponse;
   }
 
   async listChannelLiveStreams(
