@@ -326,8 +326,10 @@ func NewHandlerWithOptions(
 	}
 	if s.attachments == nil {
 		s.attachments = attachments.NewMemoryStore(attachments.StoreOptions{
-			OrphanTTL:    cfg.AttachmentOrphanTTL,
-			RetentionTTL: cfg.AttachmentRetentionTTL,
+			OrphanTTL:        cfg.AttachmentOrphanTTL,
+			RetentionTTL:     cfg.AttachmentRetentionTTL,
+			MaxTotalBytes:    cfg.AttachmentMaxTotalBytes,
+			MaxUploaderBytes: cfg.AttachmentMaxUploaderBytes,
 		})
 	}
 	if s.acl == nil {

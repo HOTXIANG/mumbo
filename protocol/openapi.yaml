@@ -4872,6 +4872,99 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/admin/attachments/stats:
+    get:
+      tags: [admin, attachments]
+      operationId: adminGetAttachmentStats
+      summary: Get aggregate attachment storage statistics (viewer+)
+      description: |
+        Returns privacy-safe aggregate storage metrics across active attachments
+        (counts, referenced vs orphan split, original/thumbnail/total bytes,
+        configured quotas, and breakdowns by MIME type and scope). Never exposes
+        filesystem paths, S3 credentials, object keys, or DM participant identities.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Aggregate attachment storage statistics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminAttachmentStatsResponse"
+        "401":
+          description: Missing or invalid admin credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role (requires viewer, moderator, or admin)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/attachments/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Canonical attachment identifier (`att_<32 lowercase hex>`)
+        schema:
+          type: string
+          pattern: "^att_[0-9a-f]{32}$"
+    delete:
+      tags: [admin, attachments]
+      operationId: adminDeleteAttachment
+      summary: Delete an attachment by ID (moderator+)
+      description: |
+        Removes an attachment and its stored variants, records a redacted
+        `admin.attachment.delete` audit entry, and emits a redacted
+        `attachment_deleted` event. For direct-message (`direct`) attachments,
+        participant identities and message references are strictly omitted.
+        Requires `moderator` or `admin` role and CSRF validation on cookie sessions.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminDeleteAttachmentRequest"
+      responses:
+        "200":
+          description: Attachment deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminDeleteAttachmentResponse"
+        "400":
+          description: Invalid attachment ID or malformed request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid admin credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role (requires moderator or admin) or CSRF failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Attachment not found or already expired
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/auth/session:
     post:
       operationId: createAuthSession
@@ -8588,6 +8681,85 @@ components:
           type: boolean
         profile:
           $ref: "#/components/schemas/UserProfile"
+
+    AdminAttachmentStatsResponse:
+      type: object
+      required:
+        - backend
+        - total_count
+        - referenced_count
+        - orphan_count
+        - total_bytes
+        - original_bytes
+        - thumb_bytes
+        - max_total_bytes
+        - max_uploader_bytes
+        - by_mime_type
+        - bytes_by_mime_type
+        - by_scope
+      properties:
+        backend:
+          type: string
+          description: Active storage backend (`memory`, `local_disk`, `s3`, `unknown`, or `none`)
+        total_count:
+          type: integer
+          format: int64
+        referenced_count:
+          type: integer
+          format: int64
+        orphan_count:
+          type: integer
+          format: int64
+        total_bytes:
+          type: integer
+          format: int64
+        original_bytes:
+          type: integer
+          format: int64
+        thumb_bytes:
+          type: integer
+          format: int64
+        max_total_bytes:
+          type: integer
+          format: int64
+          description: Configured total byte quota (0 means unlimited)
+        max_uploader_bytes:
+          type: integer
+          format: int64
+          description: Configured per-uploader byte quota (0 means unlimited)
+        by_mime_type:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+        bytes_by_mime_type:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+        by_scope:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+
+    AdminDeleteAttachmentRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          description: Optional operator takedown reason recorded in the audit log
+
+    AdminDeleteAttachmentResponse:
+      type: object
+      required: [id, deleted]
+      properties:
+        id:
+          type: string
+          pattern: "^att_[0-9a-f]{32}$"
+        deleted:
+          type: boolean
 
     AuthIdentityProvider:
       type: string

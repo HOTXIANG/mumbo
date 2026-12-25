@@ -203,6 +203,29 @@ type Store interface {
 	CleanupOrphans(ctx context.Context, now time.Time) (int, error)
 }
 
+// Stats reports privacy-safe aggregate storage metrics for an attachment store.
+// It never includes filesystem paths, S3 credentials, object keys, or DM identities.
+type Stats struct {
+	Backend          string           `json:"backend"`
+	TotalCount       int64            `json:"total_count"`
+	ReferencedCount  int64            `json:"referenced_count"`
+	OrphanCount      int64            `json:"orphan_count"`
+	TotalBytes       int64            `json:"total_bytes"`
+	OriginalBytes    int64            `json:"original_bytes"`
+	ThumbBytes       int64            `json:"thumb_bytes"`
+	MaxTotalBytes    int64            `json:"max_total_bytes"`
+	MaxUploaderBytes int64            `json:"max_uploader_bytes"`
+	ByMIMEType       map[string]int64 `json:"by_mime_type"`
+	BytesByMIMEType  map[string]int64 `json:"bytes_by_mime_type"`
+	ByScope          map[string]int64 `json:"by_scope"`
+}
+
+// StatsProvider is an optional interface implemented by attachment stores that
+// expose aggregate storage statistics.
+type StatsProvider interface {
+	Stats(ctx context.Context) (Stats, error)
+}
+
 // ObjectBackend defines a minimal S3-compatible object storage contract so
 // operators can wire an S3/MinIO/R2 client without changing attachment handlers.
 type ObjectBackend interface {
