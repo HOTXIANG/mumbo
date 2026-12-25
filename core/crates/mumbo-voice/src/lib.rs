@@ -3637,6 +3637,7 @@ pub mod capture_pipeline;
 pub mod dsp;
 pub mod ffi;
 pub mod lufs_agc;
+pub mod neural_aes;
 
 pub use dsp::*;
 
