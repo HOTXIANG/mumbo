@@ -5,6 +5,7 @@ import XCTest
 @testable import MumboUI
 #if canImport(AppKit)
 import AppKit
+import SwiftUI
 #endif
 
 final class ComposerPasteFocusQuickLookTests: XCTestCase {
@@ -616,6 +617,357 @@ final class ComposerPasteFocusQuickLookTests: XCTestCase {
 
         XCTAssertFalse(composer.performKeyEquivalent(with: cmdV))
         XCTAssertEqual(pastedImagesCount, 0)
+    }
+
+    // MARK: - macOS Layout-Cycle Regression, Pure Measurement, & Width Sync (#554)
+
+    @MainActor
+    func testMeasureTextHeightHandlesEmptySingleLineWrapTrailingNewlineAndMaxLinesClamp() {
+        let font = NSFont.preferredFont(forTextStyle: .body)
+        let inset = NSSize(width: 0, height: 1)
+        let minHeight: CGFloat = 18
+
+        let empty = PasteInterceptingTextInput.measureTextHeight(
+            text: "",
+            font: font,
+            width: 320,
+            lineFragmentPadding: 0,
+            textContainerInset: inset,
+            maxLines: 5,
+            minHeight: minHeight
+        )
+        let singleLine = PasteInterceptingTextInput.measureTextHeight(
+            text: "Hello world",
+            font: font,
+            width: 320,
+            lineFragmentPadding: 0,
+            textContainerInset: inset,
+            maxLines: 5,
+            minHeight: minHeight
+        )
+        XCTAssertEqual(empty.contentHeight, singleLine.contentHeight, accuracy: 0.5)
+        XCTAssertFalse(empty.needsVerticalScroll)
+        XCTAssertFalse(singleLine.needsVerticalScroll)
+        XCTAssertGreaterThanOrEqual(singleLine.clampedHeight, minHeight)
+
+        let trailingNewline = PasteInterceptingTextInput.measureTextHeight(
+            text: "Hello world\n",
+            font: font,
+            width: 320,
+            lineFragmentPadding: 0,
+            textContainerInset: inset,
+            maxLines: 5,
+            minHeight: minHeight
+        )
+        let twoExplicitLines = PasteInterceptingTextInput.measureTextHeight(
+            text: "Hello world\nSecond line",
+            font: font,
+            width: 320,
+            lineFragmentPadding: 0,
+            textContainerInset: inset,
+            maxLines: 5,
+            minHeight: minHeight
+        )
+        XCTAssertGreaterThan(trailingNewline.contentHeight, singleLine.contentHeight)
+        XCTAssertEqual(trailingNewline.contentHeight, twoExplicitLines.contentHeight, accuracy: 0.5)
+        XCTAssertEqual(trailingNewline.clampedHeight, twoExplicitLines.clampedHeight, accuracy: 0.5)
+
+        let longParagraph = Array(repeating: "messaging", count: 24).joined(separator: " ")
+        let wideWrap = PasteInterceptingTextInput.measureTextHeight(
+            text: longParagraph,
+            font: font,
+            width: 520,
+            lineFragmentPadding: 0,
+            textContainerInset: inset,
+            maxLines: 5,
+            minHeight: minHeight
+        )
+        let narrowWrap = PasteInterceptingTextInput.measureTextHeight(
+            text: longParagraph,
+            font: font,
+            width: 180,
+            lineFragmentPadding: 0,
+            textContainerInset: inset,
+            maxLines: 5,
+            minHeight: minHeight
+        )
+        XCTAssertGreaterThan(narrowWrap.contentHeight, wideWrap.contentHeight)
+        XCTAssertGreaterThan(wideWrap.clampedHeight, singleLine.clampedHeight)
+
+        let fiveLines = PasteInterceptingTextInput.measureTextHeight(
+            text: "1\n2\n3\n4\n5",
+            font: font,
+            width: 320,
+            lineFragmentPadding: 0,
+            textContainerInset: inset,
+            maxLines: 5,
+            minHeight: minHeight
+        )
+        XCTAssertEqual(fiveLines.clampedHeight, fiveLines.maxHeight, accuracy: 0.5)
+        XCTAssertFalse(fiveLines.needsVerticalScroll)
+
+        let eightLines = PasteInterceptingTextInput.measureTextHeight(
+            text: "1\n2\n3\n4\n5\n6\n7\n8",
+            font: font,
+            width: 320,
+            lineFragmentPadding: 0,
+            textContainerInset: inset,
+            maxLines: 5,
+            minHeight: minHeight
+        )
+        XCTAssertGreaterThan(eightLines.contentHeight, eightLines.maxHeight)
+        XCTAssertEqual(eightLines.clampedHeight, eightLines.maxHeight, accuracy: 0.5)
+        XCTAssertTrue(eightLines.needsVerticalScroll)
+    }
+
+    @MainActor
+    func testComputeSizeThatFitsDoesNotMutateLiveTextContainerForProbeWidths() {
+        let initialWidth: CGFloat = 420
+        let scrollView = ComposerScrollView(frame: NSRect(x: 0, y: 0, width: initialWidth, height: 18))
+        scrollView.borderType = .noBorder
+        scrollView.hasHorizontalScroller = false
+        scrollView.hasVerticalScroller = false
+        scrollView.scrollerStyle = .overlay
+
+        let textView = PasteInterceptingNSTextView(frame: NSRect(x: 0, y: 0, width: initialWidth, height: 18))
+        textView.font = NSFont.preferredFont(forTextStyle: .body)
+        textView.isHorizontallyResizable = false
+        textView.isVerticallyResizable = true
+        textView.textContainerInset = NSSize(width: 0, height: 1)
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.containerSize = NSSize(width: initialWidth, height: .greatestFiniteMagnitude)
+        textView.string = Array(repeating: "wrapcheck", count: 20).joined(separator: " ")
+        scrollView.documentView = textView
+        scrollView.layout()
+
+        let liveContainerWidthBefore = textView.textContainer?.containerSize.width ?? 0
+        let liveFrameWidthBefore = textView.frame.size.width
+        XCTAssertEqual(liveContainerWidthBefore, initialWidth, accuracy: 0.5)
+
+        let zeroSize = PasteInterceptingTextInput.computeSizeThatFits(
+            proposal: ProposedViewSize(width: 0, height: nil),
+            scrollView: scrollView,
+            textView: textView,
+            maxLines: 5,
+            minHeight: 18
+        )
+        let nilSize = PasteInterceptingTextInput.computeSizeThatFits(
+            proposal: ProposedViewSize(width: nil, height: nil),
+            scrollView: scrollView,
+            textView: textView,
+            maxLines: 5,
+            minHeight: 18
+        )
+        let infSize = PasteInterceptingTextInput.computeSizeThatFits(
+            proposal: ProposedViewSize(width: .infinity, height: nil),
+            scrollView: scrollView,
+            textView: textView,
+            maxLines: 5,
+            minHeight: 18
+        )
+        let concreteSize = PasteInterceptingTextInput.computeSizeThatFits(
+            proposal: ProposedViewSize(width: 320, height: nil),
+            scrollView: scrollView,
+            textView: textView,
+            maxLines: 5,
+            minHeight: 18
+        )
+
+        XCTAssertEqual(zeroSize.width, 0, accuracy: 0.5)
+        XCTAssertTrue(nilSize.width.isFinite && nilSize.width > 0)
+        XCTAssertTrue(infSize.width.isFinite && infSize.width > 0)
+        XCTAssertEqual(concreteSize.width, 320, accuracy: 0.5)
+
+        // Live NSTextView / NSTextContainer geometry must never be shrunk or mutated by sizeThatFits.
+        XCTAssertEqual(textView.textContainer?.containerSize.width ?? -1, liveContainerWidthBefore, accuracy: 0.5)
+        XCTAssertEqual(textView.frame.size.width, liveFrameWidthBefore, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testComposerHostingViewLayoutSyncsWidthGrowsHeightAndAvoidsConstraintCycles() {
+        final class HarnessModel: ObservableObject {
+            @Published var text = ""
+            @Published var isFocused = false
+        }
+
+        struct ComposerHarness: View {
+            @ObservedObject var model: HarnessModel
+            var reduceMotion: Bool = false
+
+            private var canSubmit: Bool {
+                !model.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+
+            var body: some View {
+                VStack {
+                    Spacer()
+                    HStack(alignment: .bottom, spacing: 8) {
+                        Circle()
+                            .frame(width: MumboChatStyle.composerButtonSize, height: MumboChatStyle.composerButtonSize)
+
+                        HStack(alignment: .bottom, spacing: 6) {
+                            PasteInterceptingTextInput(
+                                text: $model.text,
+                                placeholder: "Message #general",
+                                isEnabled: true,
+                                isFocused: $model.isFocused,
+                                isQuickLookOpen: false,
+                                maxLines: 5,
+                                minHeight: max(18, MumboChatStyle.composerButtonSize - 16),
+                                accessibilityLabel: "Message #general",
+                                remainingCapacity: { 4 },
+                                onSubmit: {},
+                                onPasteImages: { _, _ in },
+                                onPasteImageURLs: { _, _ in },
+                                onDismissFocus: {}
+                            )
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, minHeight: MumboChatStyle.composerButtonSize, alignment: .leading)
+
+                            if MumboComposerLayout.showsEmbeddedSendButton(canSubmit: canSubmit) {
+                                Button {} label: {
+                                    Image(systemName: "arrow.up")
+                                        .frame(
+                                            width: MumboChatStyle.composerEmbeddedSendButtonSize,
+                                            height: MumboChatStyle.composerEmbeddedSendButtonSize
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.bottom, 3)
+                            }
+                        }
+                        .padding(.leading, 14)
+                        .padding(.trailing, MumboComposerLayout.showsEmbeddedSendButton(canSubmit: canSubmit) ? 4 : 14)
+                        .frame(minHeight: MumboChatStyle.composerButtonSize)
+                        .animation(
+                            MumboComposerLayout.sendButtonAnimation(reduceMotion: reduceMotion),
+                            value: canSubmit
+                        )
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                }
+            }
+        }
+
+        func findScrollView(in view: NSView) -> ComposerScrollView? {
+            if let sv = view as? ComposerScrollView { return sv }
+            for sub in view.subviews {
+                if let found = findScrollView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        func pumpMainRunLoop(on window: NSWindow, iterations: Int = 8) {
+            for _ in 0..<iterations {
+                window.contentView?.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            window.contentView?.layoutSubtreeIfNeeded()
+        }
+
+        let model = HarnessModel()
+        let hosting = NSHostingView(rootView: ComposerHarness(model: model))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 320),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        hosting.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+        pumpMainRunLoop(on: window)
+
+        guard let scrollView = findScrollView(in: hosting),
+              let textView = scrollView.documentView as? PasteInterceptingNSTextView else {
+            XCTFail("Expected ComposerScrollView with PasteInterceptingNSTextView inside NSHostingView")
+            return
+        }
+
+        // 1. Root representable view must keep translatesAutoresizingMaskIntoConstraints == true.
+        XCTAssertTrue(scrollView.translatesAutoresizingMaskIntoConstraints)
+
+        // 2. Live textView and textContainer widths stay synchronized with scrollView.contentSize.width.
+        XCTAssertGreaterThan(scrollView.contentSize.width, 300)
+        XCTAssertEqual(textView.frame.size.width, scrollView.contentSize.width, accuracy: 1.0)
+        XCTAssertEqual(
+            textView.textContainer?.containerSize.width ?? 0,
+            scrollView.contentSize.width - textView.textContainerInset.width * 2,
+            accuracy: 1.0
+        )
+
+        let singleLineHeight = scrollView.frame.height
+        let initialWidth = scrollView.contentSize.width
+
+        // 3. Typing first character directly via NSTextView triggers Send button insertion & animated width change.
+        textView.insertText("a", replacementRange: NSRange(location: 0, length: 0))
+        pumpMainRunLoop(on: window)
+        XCTAssertEqual(textView.string, "a")
+        XCTAssertEqual(model.text, "a")
+        XCTAssertEqual(textView.frame.size.width, scrollView.contentSize.width, accuracy: 1.0)
+        XCTAssertEqual(
+            textView.textContainer?.containerSize.width ?? 0,
+            scrollView.contentSize.width - textView.textContainerInset.width * 2,
+            accuracy: 1.0
+        )
+
+        // 4. Typing a long wrapping paragraph grows height vertically above single-line height.
+        model.text = Array(repeating: "synchronization", count: 14).joined(separator: " ")
+        pumpMainRunLoop(on: window)
+        let wrappedHeight = scrollView.frame.height
+        XCTAssertGreaterThan(wrappedHeight, singleLineHeight)
+
+        // 5. Explicit lines beyond maxLines: 5 cap height and turn on vertical scrolling.
+        model.text = "line1\nline2\nline3\nline4\nline5\nline6\nline7"
+        pumpMainRunLoop(on: window, iterations: 12)
+        let cappedHeight = scrollView.frame.height
+        let expectedFiveLineMax = PasteInterceptingTextInput.measureTextHeight(
+            text: model.text,
+            font: textView.font ?? NSFont.preferredFont(forTextStyle: .body),
+            width: scrollView.contentSize.width,
+            lineFragmentPadding: textView.textContainer?.lineFragmentPadding ?? 0,
+            textContainerInset: textView.textContainerInset,
+            maxLines: 5,
+            minHeight: max(18, MumboChatStyle.composerButtonSize - 16)
+        ).maxHeight
+        XCTAssertGreaterThan(cappedHeight, singleLineHeight)
+        XCTAssertEqual(cappedHeight, expectedFiveLineMax, accuracy: 1.5)
+        XCTAssertTrue(scrollView.hasVerticalScroller)
+
+        // 6. Clearing back to empty shrinks height (after spring settles) and hides vertical scroller.
+        model.text = ""
+        for _ in 0..<80 {
+            pumpMainRunLoop(on: window, iterations: 1)
+            if abs(scrollView.frame.height - singleLineHeight) <= 1.0 && !scrollView.hasVerticalScroller {
+                break
+            }
+        }
+        XCTAssertEqual(scrollView.frame.height, singleLineHeight, accuracy: 1.0)
+        XCTAssertFalse(scrollView.hasVerticalScroller)
+
+        // 7. Window resize keeps live textView & container width matched to contentSize.width.
+        hosting.frame = NSRect(x: 0, y: 0, width: 920, height: 320)
+        window.setContentSize(NSSize(width: 920, height: 320))
+        pumpMainRunLoop(on: window)
+        XCTAssertGreaterThan(scrollView.contentSize.width, initialWidth + 200)
+        XCTAssertEqual(textView.frame.size.width, scrollView.contentSize.width, accuracy: 1.0)
+        XCTAssertEqual(
+            textView.textContainer?.containerSize.width ?? 0,
+            scrollView.contentSize.width - textView.textContainerInset.width * 2,
+            accuracy: 1.0
+        )
+
+        hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 320)
+        window.setContentSize(NSSize(width: 420, height: 320))
+        pumpMainRunLoop(on: window)
+        XCTAssertEqual(textView.frame.size.width, scrollView.contentSize.width, accuracy: 1.0)
+        XCTAssertEqual(
+            textView.textContainer?.containerSize.width ?? 0,
+            scrollView.contentSize.width - textView.textContainerInset.width * 2,
+            accuracy: 1.0
+        )
+        XCTAssertTrue(scrollView.translatesAutoresizingMaskIntoConstraints)
     }
     #endif
 }
