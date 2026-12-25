@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
   GALLERY_MIN_ZOOM,
   GALLERY_ZOOM_STEP,
@@ -8,6 +8,12 @@ import {
   stepGalleryIndex,
 } from "../attachments.ts";
 import type { Attachment, AttachmentVariant } from "../attachments.ts";
+import {
+  clampStackIndex,
+  computeQuickLookMorphOrigin,
+  shouldHandleGalleryKey,
+} from "./imessage.ts";
+import type { RectLike } from "./imessage.ts";
 import {
   IconAlert,
   IconChevronLeft,
@@ -24,6 +30,8 @@ export interface ImageGalleryModalProps {
   attachmentIds: string[];
   initialIndex: number;
   metadataById: Record<string, Attachment>;
+  originRect?: RectLike | null;
+  onRequestRestoreFocus?: () => void;
   onLoadAttachmentUrl: (
     attachmentId: string,
     variant: AttachmentVariant,
@@ -40,13 +48,15 @@ export function ImageGalleryModal({
   attachmentIds,
   initialIndex,
   metadataById,
+  originRect,
+  onRequestRestoreFocus,
   onLoadAttachmentUrl,
   onDownloadAttachment,
   onNotify,
   onClose,
 }: ImageGalleryModalProps) {
   const [currentIndex, setCurrentIndex] = useState(() =>
-    stepGalleryIndex(initialIndex, 0, attachmentIds.length),
+    clampStackIndex(initialIndex, attachmentIds.length),
   );
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -55,6 +65,7 @@ export function ImageGalleryModal({
   const [zoom, setZoom] = useState(GALLERY_MIN_ZOOM);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
+  const [morphPhase, setMorphPhase] = useState<"opening" | "open" | "closing">("opening");
   const [copySupported] = useState(
     () =>
       typeof navigator !== "undefined" &&
@@ -66,9 +77,83 @@ export function ImageGalleryModal({
   const dragStartRef = useRef<{ x: number; y: number; originX: number; originY: number } | null>(
     null,
   );
+  const tempObjectUrlsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const closingRef = useRef(false);
+  const backdropRef = useRef<HTMLDivElement | null>(null);
 
-  const currentId = attachmentIds[currentIndex] ?? null;
+  const safeIndex = clampStackIndex(currentIndex, attachmentIds.length);
+  const currentId = attachmentIds[safeIndex] ?? null;
   const currentMeta = currentId ? metadataById[currentId] : undefined;
+
+  const prefersReducedMotion =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const morphOrigin = !prefersReducedMotion && typeof window !== "undefined"
+    ? computeQuickLookMorphOrigin(originRect, {
+        width: window.innerWidth,
+        height: window.innerHeight,
+      })
+    : null;
+
+  const revokeAllTempUrls = useCallback(() => {
+    for (const [url, timer] of tempObjectUrlsRef.current.entries()) {
+      clearTimeout(timer);
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors during close/teardown.
+      }
+    }
+    tempObjectUrlsRef.current.clear();
+  }, []);
+
+  const requestClose = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    revokeAllTempUrls();
+    if (prefersReducedMotion) {
+      onClose();
+      return;
+    }
+    setMorphPhase("closing");
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      onClose();
+    }, 180);
+  }, [onClose, prefersReducedMotion, revokeAllTempUrls]);
+
+  // Clamp index smoothly if attachmentIds shrinks while open.
+  useEffect(() => {
+    if (currentIndex !== safeIndex) {
+      setCurrentIndex(safeIndex);
+    }
+  }, [currentIndex, safeIndex]);
+
+  // Opening scale-morph frame & unmount cleanup / focus restoration.
+  useEffect(() => {
+    const raf =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(() => setMorphPhase("open"))
+        : undefined;
+    if (raf === undefined) {
+      setMorphPhase("open");
+    }
+    backdropRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (raf !== undefined && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(raf);
+      }
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      revokeAllTempUrls();
+      onRequestRestoreFocus?.();
+    };
+  }, [onRequestRestoreFocus, revokeAllTempUrls]);
 
   const resetTransform = () => {
     setZoom(GALLERY_MIN_ZOOM);
@@ -125,43 +210,47 @@ export function ImageGalleryModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-        return;
-      }
-      if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        stepTo(-1);
-        return;
-      }
-      if (e.key === "ArrowRight") {
-        e.preventDefault();
-        stepTo(1);
-        return;
-      }
-      if (e.key === "+" || e.key === "=") {
-        e.preventDefault();
-        setZoom((z) => clampGalleryZoom(z + GALLERY_ZOOM_STEP));
-        return;
-      }
-      if (e.key === "-") {
-        e.preventDefault();
-        setZoom((z) => {
-          const next = clampGalleryZoom(z - GALLERY_ZOOM_STEP);
-          if (next <= 1.01) setOffset({ x: 0, y: 0 });
-          return next;
-        });
-        return;
-      }
-      if (e.key === "0") {
-        e.preventDefault();
-        resetTransform();
+      const action = shouldHandleGalleryKey({
+        key: e.key,
+        code: e.code,
+        isComposing: e.isComposing,
+        keyCode: e.keyCode,
+        repeat: e.repeat,
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+      });
+      if (action === "none") return;
+      e.preventDefault();
+      e.stopPropagation();
+      switch (action) {
+        case "close":
+          requestClose();
+          break;
+        case "prev":
+          stepTo(-1);
+          break;
+        case "next":
+          stepTo(1);
+          break;
+        case "zoom_in":
+          setZoom((z) => clampGalleryZoom(z + GALLERY_ZOOM_STEP));
+          break;
+        case "zoom_out":
+          setZoom((z) => {
+            const next = clampGalleryZoom(z - GALLERY_ZOOM_STEP);
+            if (next <= 1.01) setOffset({ x: 0, y: 0 });
+            return next;
+          });
+          break;
+        case "zoom_reset":
+          resetTransform();
+          break;
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [attachmentIds.length, onClose]);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [attachmentIds.length, requestClose]);
 
   const handleDownload = async () => {
     if (!currentId || !onDownloadAttachment || busyAction) return;
@@ -182,7 +271,15 @@ export function ImageGalleryModal({
         anchor.click();
         anchor.remove();
       } finally {
-        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        const timer = setTimeout(() => {
+          tempObjectUrlsRef.current.delete(objectUrl);
+          try {
+            URL.revokeObjectURL(objectUrl);
+          } catch {
+            // Ignore revoke error.
+          }
+        }, 1000);
+        tempObjectUrlsRef.current.set(objectUrl, timer);
       }
     } catch {
       onNotify?.("error", "Download failed", "Unable to save image.");
@@ -256,19 +353,27 @@ export function ImageGalleryModal({
     : "";
   const sizeLabel = currentMeta ? formatAttachmentBytes(currentMeta.size_bytes) : "";
 
+  const isMorphedOut = morphPhase === "opening" || morphPhase === "closing";
+  const imageTransform = isMorphedOut && morphOrigin && zoom <= 1.05
+    ? `translate3d(${morphOrigin.translateX}px, ${morphOrigin.translateY}px, 0) scale(${morphOrigin.scale})`
+    : `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${zoom})`;
+
   return (
     <div
-      class="image-gallery-backdrop"
+      ref={backdropRef}
+      tabIndex={-1}
+      data-quicklook-modal="true"
+      class={`image-gallery-backdrop phase-${morphPhase}`}
       role="dialog"
       aria-modal="true"
-      aria-label="Image gallery"
+      aria-label="Quick Look image preview"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) requestClose();
       }}
     >
       <header class="image-gallery-topbar">
         <span class="image-gallery-counter" aria-live="polite">
-          {attachmentIds.length > 0 ? `${currentIndex + 1} / ${attachmentIds.length}` : "Gallery"}
+          {attachmentIds.length > 0 ? `${safeIndex + 1} / ${attachmentIds.length}` : "Gallery"}
         </span>
 
         <div class="image-gallery-actions">
@@ -333,9 +438,9 @@ export function ImageGalleryModal({
           <button
             type="button"
             class="image-gallery-circle-btn close"
-            onClick={onClose}
-            aria-label="Close gallery"
-            title="Close (Esc)"
+            onClick={requestClose}
+            aria-label="Close Quick Look"
+            title="Close (Space / Esc)"
           >
             <IconClose size={16} />
           </button>
@@ -346,7 +451,7 @@ export function ImageGalleryModal({
         class="image-gallery-stage"
         onWheel={handleWheel}
         onClick={(e) => {
-          if (e.target === e.currentTarget) onClose();
+          if (e.target === e.currentTarget) requestClose();
         }}
       >
         {attachmentIds.length > 1 && (
@@ -354,7 +459,7 @@ export function ImageGalleryModal({
             type="button"
             class="image-gallery-nav prev"
             onClick={() => stepTo(-1)}
-            disabled={currentIndex === 0}
+            disabled={safeIndex === 0}
             aria-label="Previous image"
             title="Previous (←)"
           >
@@ -390,7 +495,7 @@ export function ImageGalleryModal({
               alt={dimensionsLabel ? `Image attachment (${dimensionsLabel})` : "Image attachment"}
               class={`image-gallery-img${zoom > 1.05 ? " zoomed" : ""}${dragging ? " dragging" : ""}`}
               style={{
-                transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${zoom})`,
+                transform: imageTransform,
               }}
               draggable={false}
               onDblClick={handleDoubleClick}
@@ -407,7 +512,7 @@ export function ImageGalleryModal({
             type="button"
             class="image-gallery-nav next"
             onClick={() => stepTo(1)}
-            disabled={currentIndex >= attachmentIds.length - 1}
+            disabled={safeIndex >= attachmentIds.length - 1}
             aria-label="Next image"
             title="Next (→)"
           >
@@ -422,7 +527,7 @@ export function ImageGalleryModal({
           {dimensionsLabel && sizeLabel && <span class="sep">·</span>}
           {sizeLabel && <span>{sizeLabel}</span>}
         </div>
-        <span class="image-gallery-hint">Double-click to zoom · Esc to close</span>
+        <span class="image-gallery-hint">Double-click to zoom · Space / Esc to close</span>
       </footer>
     </div>
   );

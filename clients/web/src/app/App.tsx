@@ -48,10 +48,25 @@ function nextTheme(theme: ThemePreference): ThemePreference {
   return "system";
 }
 
+import { shouldBlockQuickLookSpaceKey } from "./imessage.ts";
+
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName.toLowerCase();
-  return tag === "input" || tag === "textarea" || target.isContentEditable;
+  return shouldBlockQuickLookSpaceKey({
+    targetTag: target.tagName,
+    targetIsContentEditable: target.isContentEditable,
+    targetRole: target.getAttribute("role"),
+  });
+}
+
+function isQuickLookBlockingSpace(target: EventTarget | null): boolean {
+  if (typeof document !== "undefined" && document.querySelector("[data-quicklook-modal='true']")) {
+    return true;
+  }
+  if (target instanceof Element && target.closest("[data-quicklook-trigger='true']")) {
+    return true;
+  }
+  return false;
 }
 
 export function App({ controller, onRefreshQoS }: AppProps) {
@@ -125,9 +140,12 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       if (
         e.code === "Space" &&
         !e.repeat &&
+        !e.isComposing &&
+        e.keyCode !== 229 &&
         state.transmitMode === "ptt" &&
         state.connectionState.status === "connected" &&
-        !isEditableElement(e.target)
+        !isEditableElement(e.target) &&
+        !isQuickLookBlockingSpace(e.target)
       ) {
         e.preventDefault();
         void controller.setPttPressed(true);
