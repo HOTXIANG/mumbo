@@ -23,7 +23,11 @@ const UNAVAILABLE_CODES = new Set([
   "ingress_unavailable",
   "livekit_unavailable",
 ]);
-const E2EE_BLOCKED_CODES = new Set(["e2ee_recording_forbidden", "e2ee_agent_forbidden"]);
+const E2EE_BLOCKED_CODES = new Set([
+  "e2ee_recording_forbidden",
+  "e2ee_agent_forbidden",
+  "e2ee_ingress_forbidden",
+]);
 
 const encoder = new TextEncoder();
 
@@ -91,6 +95,7 @@ export function validateCreateIngressInput(input: {
   roomName: string;
   participantIdentity: string;
   url?: string;
+  channel?: Channel | null;
 }):
   | {
       ok: true;
@@ -101,12 +106,18 @@ export function validateCreateIngressInput(input: {
     }
   | {
       ok: false;
-      code: "room_required" | "identity_required" | "invalid_input_type" | "url_required";
+      code:
+        | "room_required"
+        | "identity_required"
+        | "invalid_input_type"
+        | "url_required"
+        | "e2ee_blocked";
     } {
   const inputType = normalizeIngressInputType(input.inputType);
   if (!inputType) return { ok: false, code: "invalid_input_type" };
   const roomName = input.roomName.trim();
   if (!roomName) return { ok: false, code: "room_required" };
+  if (isChannelE2EEBlocked(input.channel)) return { ok: false, code: "e2ee_blocked" };
   const participantIdentity = input.participantIdentity.trim();
   if (!participantIdentity) return { ok: false, code: "identity_required" };
   const url = (input.url ?? "").trim();
@@ -268,5 +279,13 @@ export function getIngressStatusTone(status?: string): StatusTone {
   if (upper === "ENDPOINT_PUBLISHING") return "ok";
   if (upper === "ENDPOINT_BUFFERING") return "info";
   if (upper === "ENDPOINT_ERROR") return "danger";
+  return "neutral";
+}
+
+export function getLiveStreamStatusTone(status?: string): StatusTone {
+  const lower = (status ?? "").trim().toLowerCase();
+  if (lower === "live") return "ok";
+  if (lower === "buffering" || lower === "pending") return "info";
+  if (lower === "error") return "danger";
   return "neutral";
 }

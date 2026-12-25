@@ -37,6 +37,11 @@ func (s *Server) registerAdminMediaRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/admin/ingress", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminListIngress))))
 	mux.Handle("POST /api/v1/admin/ingress", wrap(s.admin.RequireRole(adminauth.RoleAdmin, http.HandlerFunc(s.handleAdminCreateIngress))))
 	mux.Handle("DELETE /api/v1/admin/ingress/{ingressID}", wrap(s.admin.RequireRole(adminauth.RoleAdmin, http.HandlerFunc(s.handleAdminDeleteIngress))))
+	mux.Handle("GET /api/v1/admin/live", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminListLive))))
+}
+
+type adminLiveListResponse struct {
+	Items []presence.LiveStream `json:"items"`
 }
 
 type adminEgressListResponse struct {
@@ -363,6 +368,12 @@ func (s *Server) handleAdminDeleteIngress(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if s.liveSessions != nil {
+		s.liveSessions.delete(ingressID)
+	}
+	if s.presence != nil && snap.RoomName != "" {
+		s.presence.RemoveLiveStream(snap.RoomName, ingressID)
+	}
 	s.eventLog.Record("ingress_deleted", ingressID, map[string]any{
 		"ingress_id": ingressID,
 		"room_name":  snap.RoomName,
@@ -372,6 +383,16 @@ func (s *Server) handleAdminDeleteIngress(w http.ResponseWriter, r *http.Request
 		"room_name":  snap.RoomName,
 	})
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleAdminListLive(w http.ResponseWriter, r *http.Request) {
+	channelID := strings.TrimSpace(r.URL.Query().Get("channel_id"))
+	roomName := strings.TrimSpace(r.URL.Query().Get("room_name"))
+	items := s.mergedLiveStreams(channelID, roomName)
+	if items == nil {
+		items = []presence.LiveStream{}
+	}
+	writeJSON(w, http.StatusOK, adminLiveListResponse{Items: items})
 }
 
 func (s *Server) setRoomRecordingMetadata(ctx context.Context, roomName string, recording bool) bool {

@@ -1,0 +1,47 @@
+# Example Caddy reverse proxy configuration for LiveKit Ingress WHIP signaling.
+#
+# Replace whip.example.com with your public WHIP hostname before deploying.
+# Configure mumbo-server with:
+#   MUMBO_INGRESS_PUBLIC_WHIP_URL=https://whip.example.com/whip
+#   MUMBO_LIVE_MAX_CONCURRENT_STREAMS=2
+#   MUMBO_LIVE_WHIP_IDLE_TTL=30m
+#
+# NOTE:
+#   - WHIP HTTP signaling (POST/PATCH/DELETE/OPTIONS) is proxied to ingress:8085.
+#   - Actual WebRTC media (ICE/DTLS/SRTP) flows directly between the broadcaster
+#     (e.g. OBS) and LiveKit/Ingress over UDP/TCP — do NOT proxy media ports
+#     through Caddy.
+#   - Browser-based WHIP clients require CORS headers and Exposed `Location` /
+#     `Link` / `ETag` headers. Adjust Access-Control-Allow-Origin to your exact
+#     web origin(s) in production rather than leaving `*` unrestricted.
+
+whip.example.com {
+	# Handle CORS preflight requests for browser WHIP publishers.
+	@preflight method OPTIONS
+	handle @preflight {
+		header Access-Control-Allow-Origin "https://app.example.com"
+		header Access-Control-Allow-Methods "POST, PATCH, DELETE, OPTIONS"
+		header Access-Control-Allow-Headers "Authorization, Content-Type, If-Match"
+		header Access-Control-Expose-Headers "Location, Link, ETag"
+		header Access-Control-Max-Age "86400"
+		respond "" 204
+	}
+
+	# Strict transport security and no search-engine indexing.
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Robots-Tag "noindex, nofollow"
+		Access-Control-Allow-Origin "https://app.example.com"
+		Access-Control-Expose-Headers "Location, Link, ETag"
+	}
+
+	# Proxy WHIP HTTP signaling to LiveKit Ingress (port 8085).
+	@whip_methods method POST PATCH DELETE
+	handle @whip_methods {
+		reverse_proxy ingress:8085 {
+			flush_interval -1
+		}
+	}
+
+	respond "Method Not Allowed" 405
+}

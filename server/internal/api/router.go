@@ -88,7 +88,7 @@ type Server struct {
 	loopbackIdentityLimiter *clientRateLimiter
 	adminMutationLimiter    *clientRateLimiter
 	loopbackSessions        *loopbackSessionStore
-	liveSessions            *liveSessionRegistry
+	liveSessions            *LiveSessionRegistry
 	logger                  *slog.Logger
 }
 
@@ -300,6 +300,7 @@ func NewHandlerWithOptions(
 	}
 	if s.presence != nil {
 		s.presence.AddChangeListener(s.publicEvents.PublishPresenceChange)
+		s.presence.AddLiveStreamListener(s.publicEvents.PublishLiveStreamChange)
 	}
 	if s.auditStore == nil {
 		s.auditStore = audit.NewMemoryStore()
@@ -394,7 +395,7 @@ func NewHandlerWithOptions(
 		s.loopbackSessions = newLoopbackSessionStore(nil)
 	}
 	if s.liveSessions == nil {
-		s.liveSessions = newLiveSessionRegistry()
+		s.liveSessions = NewLiveSessionRegistry()
 	}
 
 	mux := http.NewServeMux()

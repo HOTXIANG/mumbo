@@ -7,6 +7,7 @@ import type {
   Channel,
   EgressSnapshot,
   IngressSnapshot,
+  LiveStream,
 } from "../../api/types.ts";
 import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
 import type { Locale } from "../../i18n/messages.ts";
@@ -20,6 +21,7 @@ import {
   formatIngressSummary,
   getEgressStatusTone,
   getIngressStatusTone,
+  getLiveStreamStatusTone,
   isChannelE2EEBlocked,
   isEgressActive,
   validateCreateAgentDispatchInput,
@@ -37,6 +39,7 @@ export interface MediaOpsViewProps {
 type PendingConfirm =
   | { kind: "stop-egress"; egress: EgressSnapshot }
   | { kind: "delete-ingress"; ingress: IngressSnapshot }
+  | { kind: "stop-live-whip"; stream: LiveStream }
   | { kind: "delete-dispatch"; channelId: string; dispatch: AgentDispatchSnapshot };
 
 function formatTimestamp(iso?: string): string {
@@ -89,6 +92,14 @@ export function MediaOpsView({ client, role, locale }: MediaOpsViewProps) {
   const [ingressEnabled, setIngressEnabled] = useState(true);
   const [ingressReason, setIngressReason] = useState("");
   const [ingressBusy, setIngressBusy] = useState(false);
+
+  // Channel Live Streams state
+  const [liveItems, setLiveItems] = useState<LiveStream[]>([]);
+  const [liveFilterChannel, setLiveFilterChannel] = useState("");
+  const [liveFilterRoom, setLiveFilterRoom] = useState("");
+  const [liveLoading, setLiveLoading] = useState(true);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [liveNotice, setLiveNotice] = useState<string | null>(null);
 
   // Agent Dispatches state
   const [selectedChannelId, setSelectedChannelId] = useState("");
@@ -173,6 +184,24 @@ export function MediaOpsView({ client, role, locale }: MediaOpsViewProps) {
     }
   }, [client, ingressFilterRoom]);
 
+  const loadLiveStreams = useCallback(async () => {
+    setLiveLoading(true);
+    setLiveError(null);
+    try {
+      const res = await client.listLiveStreams({
+        channelId: liveFilterChannel.trim() || undefined,
+        roomName: liveFilterRoom.trim() || undefined,
+      });
+      setLiveItems(res.items);
+    } catch (err) {
+      if (err instanceof OpsAPIError && err.status === 401) return;
+      const classified = classifyMediaError(err);
+      setLiveError(classified.message);
+    } finally {
+      setLiveLoading(false);
+    }
+  }, [client, liveFilterChannel, liveFilterRoom]);
+
   const loadDispatches = useCallback(
     async (channelId: string) => {
       if (!channelId) {
@@ -219,6 +248,10 @@ export function MediaOpsView({ client, role, locale }: MediaOpsViewProps) {
   }, [loadIngress]);
 
   useEffect(() => {
+    void loadLiveStreams();
+  }, [loadLiveStreams]);
+
+  useEffect(() => {
     if (selectedChannelId) {
       void loadDispatches(selectedChannelId);
     }
@@ -229,6 +262,12 @@ export function MediaOpsView({ client, role, locale }: MediaOpsViewProps) {
     [channels, egressRoom],
   );
   const egressRoomBlocked = isChannelE2EEBlocked(selectedEgressChannel);
+
+  const selectedIngressChannel = useMemo(
+    () => findChannelByRoomName(channels, ingressRoom),
+    [channels, ingressRoom],
+  );
+  const ingressRoomBlocked = isChannelE2EEBlocked(selectedIngressChannel);
 
   const selectedAgentChannel = useMemo(
     () => channels.find((ch) => ch.id === selectedChannelId) ?? null,
@@ -296,6 +335,7 @@ export function MediaOpsView({ client, role, locale }: MediaOpsViewProps) {
       roomName: ingressRoom,
       participantIdentity: ingressIdentity,
       url: ingressUrl,
+      channel: selectedIngressChannel,
     });
     if (!check.ok) {
       setIngressError(t(locale, `media.validation.${check.code}`));
@@ -331,6 +371,12 @@ export function MediaOpsView({ client, role, locale }: MediaOpsViewProps) {
       const classified = classifyMediaError(err);
       if (classified.kind === "unavailable") {
         setIngressUnavailable(true);
+      } else if (classified.kind === "e2ee_blocked") {
+        setIngressError(
+          t(locale, "media.ingress.e2eeBlocked", {
+            name: selectedIngressChannel?.name ?? check.roomName,
+          }),
+        );
       } else {
         setIngressError(classified.message);
       }
@@ -415,7 +461,15 @@ export function MediaOpsView({ client, role, locale }: MediaOpsViewProps) {
           t(locale, "media.ingress.notice.deleted", { id: removed.ingress_id }),
         );
         setPendingConfirm(null);
-        await loadIngress();
+        await Promise.all([loadIngress(), loadLiveStreams()]);
+      } else if (pendingConfirm.kind === "stop-live-whip") {
+        const targetId = pendingConfirm.stream.ingress_id ?? pendingConfirm.stream.stream_id;
+        const removed = await client.deleteIngress(targetId);
+        setLiveNotice(
+          t(locale, "media.live.notice.stopped", { id: removed.ingress_id }),
+        );
+        setPendingConfirm(null);
+        await Promise.all([loadLiveStreams(), loadIngress()]);
       } else if (pendingConfirm.kind === "delete-dispatch") {
         const res = await client.deleteAgentDispatch(
           pendingConfirm.channelId,
@@ -460,6 +514,17 @@ export function MediaOpsView({ client, role, locale }: MediaOpsViewProps) {
           room: pendingConfirm.ingress.room_name,
         }),
         confirmLabel: t(locale, "media.action.delete"),
+      };
+    }
+    if (pendingConfirm.kind === "stop-live-whip") {
+      const targetId = pendingConfirm.stream.ingress_id ?? pendingConfirm.stream.stream_id;
+      return {
+        title: t(locale, "media.live.dialog.stopTitle", { id: targetId }),
+        description: t(locale, "media.live.dialog.stopDesc", {
+          id: targetId,
+          room: pendingConfirm.stream.room_name,
+        }),
+        confirmLabel: t(locale, "media.live.action.forceStop"),
       };
     }
     return {
@@ -785,6 +850,16 @@ export function MediaOpsView({ client, role, locale }: MediaOpsViewProps) {
 
         {isAdmin && !ingressUnavailable ? (
           <form class="ops-form" onSubmit={handleCreateIngress}>
+            {ingressRoomBlocked && selectedIngressChannel ? (
+              <div class="callout callout-warn" role="alert">
+                <strong>{t(locale, "media.e2eeBlockedTitle")}:</strong>{" "}
+                <span>
+                  {t(locale, "media.ingress.e2eeBlocked", {
+                    name: selectedIngressChannel.name,
+                  })}
+                </span>
+              </div>
+            ) : null}
             <div class="form-grid">
               <label class="field">
                 <span class="field-label">{t(locale, "media.ingress.form.type")}</span>
@@ -831,8 +906,8 @@ export function MediaOpsView({ client, role, locale }: MediaOpsViewProps) {
                     <option value="">{t(locale, "media.agents.noChannels")}</option>
                   ) : (
                     channels.map((ch) => (
-                      <option key={ch.id} value={ch.room_name}>
-                        {ch.name} ({ch.room_name})
+                      <option key={ch.id} value={ch.room_name} disabled={Boolean(ch.e2ee_enabled)}>
+                        {ch.name} ({ch.room_name}){ch.e2ee_enabled ? ` [${t(locale, "media.e2eeBadge")}]` : ""}
                       </option>
                     ))
                   )}
@@ -914,7 +989,11 @@ export function MediaOpsView({ client, role, locale }: MediaOpsViewProps) {
                   <span>{t(locale, "media.ingress.form.enabled")}</span>
                 </label>
               </div>
-              <button type="submit" class="btn btn-primary btn-auto" disabled={ingressBusy}>
+              <button
+                type="submit"
+                class="btn btn-primary btn-auto"
+                disabled={ingressBusy || ingressRoomBlocked || !ingressRoom}
+              >
                 {t(locale, "media.ingress.form.submit")}
               </button>
             </div>
@@ -982,6 +1061,134 @@ export function MediaOpsView({ client, role, locale }: MediaOpsViewProps) {
                         >
                           {t(locale, "media.action.delete")}
                         </button>
+                      </td>
+                    ) : null}
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Panel 2.5: Channel Live Streams */}
+      <section class="card">
+        <div class="section-header">
+          <div>
+            <h2 class="section-title">{t(locale, "media.live.title")}</h2>
+            <p class="muted-note">{t(locale, "media.live.subtitle")}</p>
+          </div>
+          <div class="inline-actions">
+            <input
+              type="text"
+              class="input"
+              style={{ width: "160px" }}
+              aria-label={t(locale, "media.live.filter.channel")}
+              placeholder={t(locale, "media.live.filter.channelPlaceholder")}
+              value={liveFilterChannel}
+              onInput={(event) =>
+                setLiveFilterChannel((event.currentTarget as HTMLInputElement).value)
+              }
+            />
+            <input
+              type="text"
+              class="input"
+              style={{ width: "180px" }}
+              aria-label={t(locale, "media.filter.room")}
+              placeholder={t(locale, "media.filter.roomPlaceholder")}
+              value={liveFilterRoom}
+              onInput={(event) =>
+                setLiveFilterRoom((event.currentTarget as HTMLInputElement).value)
+              }
+            />
+            <button
+              type="button"
+              class="btn btn-compact"
+              onClick={() => void loadLiveStreams()}
+              disabled={liveLoading}
+            >
+              {t(locale, "media.action.refresh")}
+            </button>
+          </div>
+        </div>
+
+        {liveError ? (
+          <div class="callout callout-danger" role="alert">
+            <span>{liveError}</span>
+            <button type="button" class="btn btn-compact" onClick={() => setLiveError(null)}>
+              {t(locale, "app.dismiss")}
+            </button>
+          </div>
+        ) : null}
+
+        {liveNotice ? (
+          <div class="callout callout-info" role="status">
+            <span>{liveNotice}</span>
+            <button type="button" class="btn btn-compact" onClick={() => setLiveNotice(null)}>
+              {t(locale, "app.dismiss")}
+            </button>
+          </div>
+        ) : null}
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>{t(locale, "media.live.col.source")}</th>
+                <th>{t(locale, "media.col.room")}</th>
+                <th>{t(locale, "media.ingress.col.participant")}</th>
+                <th>{t(locale, "media.live.col.owner")}</th>
+                <th>{t(locale, "media.col.status")}</th>
+                <th>{t(locale, "media.live.col.preset")}</th>
+                <th>{t(locale, "media.ingress.col.streamKey")}</th>
+                <th>{t(locale, "media.live.col.started")}</th>
+                {isAdmin ? <th>{t(locale, "media.col.actions")}</th> : null}
+              </tr>
+            </thead>
+            <tbody>
+              {liveItems.length === 0 ? (
+                <tr>
+                  <td colSpan={isAdmin ? 9 : 8} style={{ color: "var(--text-muted)" }}>
+                    {liveLoading ? t(locale, "app.loading") : t(locale, "media.live.empty")}
+                  </td>
+                </tr>
+              ) : (
+                liveItems.map((stream) => (
+                  <tr key={`${stream.room_name}:${stream.stream_id}`}>
+                    <td class="mono">{stream.source}</td>
+                    <td class="mono">{stream.room_name}</td>
+                    <td class="mono">{stream.participant_identity}</td>
+                    <td class="mono">{stream.owner_identity || "—"}</td>
+                    <td>
+                      <span class={badgeClass(getLiveStreamStatusTone(stream.status))}>
+                        {stream.status}
+                      </span>
+                    </td>
+                    <td class="mono">{stream.preset || "—"}</td>
+                    <td>
+                      <span class={stream.has_stream_key ? "badge badge-info" : "badge badge-neutral"}>
+                        {stream.has_stream_key
+                          ? t(locale, "media.ingress.streamKey.configured")
+                          : t(locale, "media.ingress.streamKey.none")}
+                      </span>
+                    </td>
+                    <td class="mono">{formatTimestamp(stream.started_at)}</td>
+                    {isAdmin ? (
+                      <td>
+                        {stream.source === "whip" && (stream.ingress_id || stream.stream_id) ? (
+                          <button
+                            type="button"
+                            class="btn btn-compact btn-danger"
+                            onClick={() => {
+                              setDialogError(null);
+                              setPendingConfirm({ kind: "stop-live-whip", stream });
+                            }}
+                          >
+                            {t(locale, "media.live.action.forceStop")}
+                          </button>
+                        ) : (
+                          <span style={{ color: "var(--text-subtle)" }}>—</span>
+                        )}
                       </td>
                     ) : null}
                   </tr>

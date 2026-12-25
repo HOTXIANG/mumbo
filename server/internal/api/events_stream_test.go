@@ -597,3 +597,165 @@ func TestEventsSSE_ReconcilerDiffOnlyPerChannelAndCapacityRecovery(t *testing.T)
 	_ = sseResp.Body.Close()
 	<-done
 }
+
+func TestEventsSSE_LiveStreamLifecycleAndZeroSecretLeak(t *testing.T) {
+	cfg := config.Config{
+		ListenAddr:       ":0",
+		LiveKitURL:       "ws://localhost:7880",
+		LiveKitAPIKey:    testAPIKey,
+		LiveKitAPISecret: testAPISecret,
+		ServerName:       "Mumbo Live SSE Test",
+		ServerVersion:    "0.1.0",
+		ProtocolVersion:  "1",
+		TokenTTL:         time.Hour,
+	}
+	store := channel.NewStore()
+	stageCh, err := store.Create(channel.CreateRequest{
+		ParentID: channel.RootChannelID,
+		Name:     "Stage",
+	})
+	if err != nil {
+		t.Fatalf("create stage channel: %v", err)
+	}
+	tracker := presence.NewTracker()
+	hub := NewPublicEventHub(64)
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	handler := NewHandlerWithOptions(cfg, store, minter, minter, nil,
+		WithPresenceTracker(tracker),
+		WithPublicEventHub(hub),
+		WithSSEHeartbeat(50*time.Millisecond),
+	)
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	frames, comments, done, sseResp := startSSEReader(
+		ctx,
+		t,
+		ts.URL+"/api/v1/events?types=live_stream_started,live_stream_updated,live_stream_ended",
+		"",
+	)
+	defer sseResp.Body.Close()
+	waitForSSEComment(t, comments, ": connected")
+
+	resolve := func(rn string) string {
+		if ch, ok := store.GetByRoomName(rn); ok {
+			return ch.ID
+		}
+		return ""
+	}
+
+	// Loopback live stream events must never appear on SSE.
+	hub.PublishLiveStreamChange(presence.LiveStreamChangeEvent{
+		Action:    presence.LiveStreamActionStarted,
+		ChannelID: "loop",
+		RoomName:  "mumbo-loopback-secret",
+		Stream: presence.LiveStream{
+			StreamID:            "IN_loop",
+			RoomName:            "mumbo-loopback-secret",
+			Source:              presence.LiveStreamSourceWHIP,
+			ParticipantIdentity: "loop-user",
+			Status:              presence.LiveStreamStatusLive,
+		},
+	})
+
+	// 1. ingress_started -> live_stream_started.
+	tracker.HandleWebhookEvent(presence.WebhookEvent{
+		Event: "ingress_started",
+		Room:  presence.WebhookRoom{Name: stageCh.RoomName()},
+		Ingress: &presence.WebhookIngressInfo{
+			IngressID:           "IN_sse_1",
+			Name:                "OBS Stream",
+			RoomName:            stageCh.RoomName(),
+			InputType:           "WHIP_INPUT",
+			ParticipantIdentity: "whip-alice",
+		},
+	}, resolve)
+	fStart := waitForSSEFrame(t, frames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventLiveStreamStarted
+	}, "live_stream_started")
+	if strings.Contains(fStart.data, `"stream_key"`) || strings.Contains(fStart.data, `"whip_url"`) || strings.Contains(fStart.data, "loopback") {
+		t.Fatalf("forbidden field or loopback event leaked in SSE: %s", fStart.data)
+	}
+	var startEv PublicEvent
+	if err := json.Unmarshal([]byte(fStart.data), &startEv); err != nil {
+		t.Fatalf("unmarshal live_stream_started: %v", err)
+	}
+	if startEv.LiveStream == nil || startEv.LiveStream.IngressID != "IN_sse_1" || startEv.LiveStream.Status != "live" {
+		t.Fatalf("unexpected live_stream_started payload: %+v", startEv)
+	}
+
+	// 2. ingress_state_changed -> live_stream_updated.
+	tracker.HandleWebhookEvent(presence.WebhookEvent{
+		Event: "ingress_state_changed",
+		Room:  presence.WebhookRoom{Name: stageCh.RoomName()},
+		Ingress: &presence.WebhookIngressInfo{
+			IngressID:           "IN_sse_1",
+			RoomName:            stageCh.RoomName(),
+			InputType:           "WHIP_INPUT",
+			ParticipantIdentity: "whip-alice",
+			Status:              "ENDPOINT_BUFFERING",
+		},
+	}, resolve)
+	fUpd := waitForSSEFrame(t, frames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventLiveStreamUpdated
+	}, "live_stream_updated")
+	if strings.Contains(fUpd.data, `"stream_key"`) || strings.Contains(fUpd.data, `"whip_url"`) {
+		t.Fatalf("forbidden field leaked in live_stream_updated SSE: %s", fUpd.data)
+	}
+
+	// 3. Screen share merges into GET /api/v1/channels/{id}/live alongside WHIP.
+	tracker.HandleWebhookEvent(presence.WebhookEvent{
+		Event:       "track_published",
+		Room:        presence.WebhookRoom{Name: stageCh.RoomName()},
+		Participant: presence.WebhookParticipant{Identity: "bob"},
+		Track:       presence.WebhookTrack{SID: "TR_bob_ss", Type: "VIDEO", Source: "SCREEN_SHARE"},
+	}, resolve)
+	waitForSSEFrame(t, frames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventLiveStreamStarted && strings.Contains(f.data, `"source":"screen_share"`)
+	}, "screen share live_stream_started")
+
+	liveResp, err := http.Get(ts.URL + "/api/v1/channels/" + stageCh.ID + "/live")
+	if err != nil {
+		t.Fatalf("GET /live: %v", err)
+	}
+	rawLive, _ := io.ReadAll(liveResp.Body)
+	_ = liveResp.Body.Close()
+	if liveResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /live status: want 200, got %d (%s)", liveResp.StatusCode, string(rawLive))
+	}
+	if strings.Contains(string(rawLive), `"stream_key"`) || strings.Contains(string(rawLive), `"whip_url"`) {
+		t.Fatalf("GET /live leaked forbidden fields: %s", string(rawLive))
+	}
+	var liveBody channelLiveResponse
+	if err := json.Unmarshal(rawLive, &liveBody); err != nil {
+		t.Fatalf("decode GET /live: %v", err)
+	}
+	if liveBody.ActiveCount != 2 || len(liveBody.Streams) != 2 {
+		t.Fatalf("expected 2 merged live streams, got %+v", liveBody)
+	}
+
+	// 4. ingress_ended -> live_stream_ended.
+	tracker.HandleWebhookEvent(presence.WebhookEvent{
+		Event: "ingress_ended",
+		Room:  presence.WebhookRoom{Name: stageCh.RoomName()},
+		Ingress: &presence.WebhookIngressInfo{
+			IngressID: "IN_sse_1",
+			RoomName:  stageCh.RoomName(),
+		},
+	}, resolve)
+	fEnd := waitForSSEFrame(t, frames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventLiveStreamEnded && strings.Contains(f.data, "IN_sse_1")
+	}, "live_stream_ended")
+	if strings.Contains(fEnd.data, `"stream_key"`) || strings.Contains(fEnd.data, `"whip_url"`) {
+		t.Fatalf("forbidden field leaked in live_stream_ended SSE: %s", fEnd.data)
+	}
+
+	cancel()
+	_ = sseResp.Body.Close()
+	<-done
+}

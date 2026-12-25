@@ -9,6 +9,8 @@ Configuration files for running the LiveKit SFU and Mumbo Go control plane.
 - `docker-compose.dev.yml` — Local dev stack (`Redis 7`, pinned `livekit/livekit-server:v1.14.1`, optional `mumbo-server` profile, optional `object-storage` profile for pinned MinIO, optional `media-ext` profile for `livekit/egress` and `livekit/ingress`, and optional `agents` profile stub).
 - `egress.dev.yaml` — Standalone local development template for `livekit/egress:v1.15.0` (`devkey`/`secret` only, `prometheus_port: 6791`, commented S3 placeholders).
 - `ingress.dev.yaml` — Standalone local development template for `livekit/ingress:v1.7.0` (`devkey`/`secret` only, `rtmp_port: 1935`, `whip_port: 8085`, `prometheus_port: 6792`).
+- `ingress.prod.example.yaml` — Production template for `livekit/ingress:v1.7.0` with placeholder credentials, commented Redis Sentinel/Cluster HA, `whip_port: 8085`, `rtmp_port: 1935`, `prometheus_port: 6792`, and ICE/UDP/TCP notes.
+- `Caddyfile.whip.example` — Production Caddy reverse proxy template for placeholder host `whip.example.com` forwarding WHIP HTTP signaling (`POST`/`PATCH`/`DELETE`/`OPTIONS`) to `ingress:8085` with `flush_interval -1` and CORS guidance.
 - `livekit.prod.example.yaml` — Production template tuned for weak and restrictive networks, with `prometheus_port: 6789`, commented `token_revocation`, Redis HA (Sentinel/Cluster), and `regionaware` node selector guidance.
 
 ## LiveKit Version Baseline & Upgrade Policy
@@ -179,6 +181,16 @@ Standalone config templates (`deploy/egress.dev.yaml` and `deploy/ingress.dev.ya
   - Egress is **fail-closed (`409 Conflict`, `error.code: e2ee_recording_forbidden`)** on channels where `e2ee_enabled=true` (`server/internal/api/admin_media.go:138`).
   - Never commit or hardcode object storage credentials (`s3.access_key` / `s3.secret`), RTMP `stream_key`, or signed JWTs. Inject storage secrets via environment variables or a secret manager; Mumbo redacts them from responses (`IngressSnapshot` only exposes `has_stream_key`), event rings, and audit logs.
   - Default dev ports bind `127.0.0.1:1935` (RTMP) and `127.0.0.1:8085` (WHIP).
+- **Self-service WHIP live streaming & orphan GC (`mumbo-server`):**
+  - Use `deploy/ingress.prod.example.yaml` (with real credentials injected via secret manager) and `deploy/Caddyfile.whip.example` (terminating HTTPS for `whip.example.com` and forwarding `POST`/`PATCH`/`DELETE`/`OPTIONS` to `ingress:8085` with `flush_interval -1`).
+  - Channel live streams are fail-closed on E2EE channels (`409 Conflict`, `error.code: e2ee_ingress_forbidden`).
+  - Configure `mumbo-server` with the following environment variables:
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `MUMBO_INGRESS_PUBLIC_WHIP_URL` | `""` | Public HTTPS WHIP base URL returned to broadcasters (e.g., `https://whip.example.com/whip`). When empty, falls back to the URL returned by LiveKit Ingress. |
+| `MUMBO_LIVE_MAX_CONCURRENT_STREAMS` | `2` | Maximum concurrent WHIP live stream reservations allowed per channel. |
+| `MUMBO_LIVE_WHIP_IDLE_TTL` | `30m` | Idle expiration window before the background `WHIPReaper` deletes unused/non-publishing or stale-error WHIP Ingress endpoints and emits `live_stream_ended`. Set to `0` to disable background GC. Active `ENDPOINT_PUBLISHING` streams are never reaped. |
 
 ## Optional Screen Sharing & Video Channels (ACL-Gated)
 

@@ -211,6 +211,8 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	}
 
 	eventLog := events.NewLog(events.DefaultLogCapacity)
+	publicEvents := api.NewPublicEventHub(0)
+	liveSessions := api.NewLiveSessionRegistry()
 	tracker := presence.NewTracker()
 	mcpPresence := events.NewPresenceStoreWithBackend(tracker)
 	startedAt := time.Now().UTC()
@@ -434,6 +436,32 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		)
 	}
 
+	whipReaper := api.NewWHIPReaper(api.WHIPReaperOptions{
+		LiveSessions: liveSessions,
+		Presence:     tracker,
+		Ingress:      roomManager,
+		Channels:     store,
+		PublicEvents: publicEvents,
+		EventLog:     eventLog,
+		IdleTTL:      cfg.LiveWHIPIdleTTL,
+		Logger:       logger,
+	})
+	if cfg.LiveWHIPIdleTTL > 0 {
+		whipCtx, cancelWHIP := context.WithCancel(ctx)
+		whipDone := make(chan struct{})
+		go func() {
+			defer close(whipDone)
+			whipReaper.Run(whipCtx)
+		}()
+		defer func() {
+			cancelWHIP()
+			<-whipDone
+		}()
+		logger.Info("orphan WHIP ingress reaper enabled", "idle_ttl", cfg.LiveWHIPIdleTTL.String())
+	} else {
+		logger.Info("orphan WHIP ingress reaper disabled")
+	}
+
 	reconciler := presence.NewReconciler(presence.ReconcilerOptions{
 		Tracker: tracker,
 		Rooms:   roomManager,
@@ -526,6 +554,8 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithPresenceTracker(tracker),
 		api.WithPresenceReconciler(reconciler),
 		api.WithEventLog(eventLog),
+		api.WithPublicEventHub(publicEvents),
+		api.WithLiveSessionRegistry(liveSessions),
 		api.WithAuditStore(auditStore),
 		api.WithWebhookDiagnostics(webhookDiag),
 		api.WithPresenceStore(mcpPresence),

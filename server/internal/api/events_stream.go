@@ -26,17 +26,21 @@ const (
 // PublicEventType enumerates the client-facing real-time event types pushed
 // over GET /api/v1/events.
 const (
-	PublicEventChannelCreated  = "channel_created"
-	PublicEventChannelUpdated  = "channel_updated"
-	PublicEventChannelDeleted  = "channel_deleted"
-	PublicEventPresenceUpdated = "presence_updated"
-	PublicEventMessageCreated  = "message_created"
+	PublicEventChannelCreated    = "channel_created"
+	PublicEventChannelUpdated    = "channel_updated"
+	PublicEventChannelDeleted    = "channel_deleted"
+	PublicEventPresenceUpdated   = "presence_updated"
+	PublicEventMessageCreated    = "message_created"
+	PublicEventLiveStreamStarted = "live_stream_started"
+	PublicEventLiveStreamUpdated = "live_stream_updated"
+	PublicEventLiveStreamEnded   = "live_stream_ended"
 )
 
 // PublicEvent is the JSON payload emitted for each Server-Sent Event frame on
 // GET /api/v1/events. It intentionally contains only public channel metadata,
-// public channel/tree messages, and participant presence snapshots (never
-// direct messages, secrets, JWTs, or admin telemetry).
+// public channel/tree messages, participant presence snapshots, and sanitized
+// live stream metadata (never direct messages, stream keys, WHIP URLs, secrets,
+// JWTs, or admin telemetry).
 type PublicEvent struct {
 	ID           uint64                  `json:"id"`
 	Timestamp    time.Time               `json:"timestamp"`
@@ -48,6 +52,7 @@ type PublicEvent struct {
 	Channel      *channel.Channel        `json:"channel,omitempty"`
 	Participants *[]presence.Participant `json:"participants,omitempty"`
 	Message      *message.Message        `json:"message,omitempty"`
+	LiveStream   *presence.LiveStream    `json:"live_stream,omitempty"`
 }
 
 type publicEventSub struct {
@@ -292,6 +297,40 @@ func (h *PublicEventHub) PublishMessageCreated(msg message.Message, roomName str
 	})
 }
 
+// PublishLiveStreamChange converts a presence.LiveStreamChangeEvent into a
+// sanitized PublicEvent and broadcasts it over GET /api/v1/events.
+// Private loopback rooms are strictly dropped.
+func (h *PublicEventHub) PublishLiveStreamChange(ev presence.LiveStreamChangeEvent) {
+	if h == nil {
+		return
+	}
+	roomName := strings.TrimSpace(ev.RoomName)
+	if roomName == "" {
+		roomName = strings.TrimSpace(ev.Stream.RoomName)
+	}
+	if livekit.IsLoopbackRoom(roomName) || livekit.IsLoopbackRoom(ev.Stream.RoomName) {
+		return
+	}
+	stream := clonePublicLiveStream(ev.Stream)
+	if stream.RoomName == "" {
+		stream.RoomName = roomName
+	}
+	channelID := strings.TrimSpace(ev.ChannelID)
+	if channelID == "" {
+		channelID = stream.ChannelID
+	}
+	if stream.ChannelID == "" {
+		stream.ChannelID = channelID
+	}
+	h.Publish(PublicEvent{
+		Type:       strings.TrimSpace(ev.Action),
+		ChannelID:  channelID,
+		RoomName:   roomName,
+		Identity:   stream.ParticipantIdentity,
+		LiveStream: &stream,
+	})
+}
+
 func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 	if s.publicEvents == nil {
 		writeError(w, http.StatusServiceUnavailable, "events_unavailable", "event stream is not configured")
@@ -422,7 +461,14 @@ func writePublicSSEEvent(w io.Writer, ev PublicEvent) error {
 
 func isAllowedPublicEventType(evType string) bool {
 	switch evType {
-	case PublicEventChannelCreated, PublicEventChannelUpdated, PublicEventChannelDeleted, PublicEventPresenceUpdated, PublicEventMessageCreated:
+	case PublicEventChannelCreated,
+		PublicEventChannelUpdated,
+		PublicEventChannelDeleted,
+		PublicEventPresenceUpdated,
+		PublicEventMessageCreated,
+		PublicEventLiveStreamStarted,
+		PublicEventLiveStreamUpdated,
+		PublicEventLiveStreamEnded:
 		return true
 	default:
 		return false
@@ -461,7 +507,31 @@ func clonePublicEvent(ev PublicEvent) PublicEvent {
 		m := *ev.Message
 		ev.Message = &m
 	}
+	if ev.LiveStream != nil {
+		s := clonePublicLiveStream(*ev.LiveStream)
+		ev.LiveStream = &s
+	}
 	return ev
+}
+
+func clonePublicLiveStream(s presence.LiveStream) presence.LiveStream {
+	if s.EnableTranscoding != nil {
+		v := *s.EnableTranscoding
+		s.EnableTranscoding = &v
+	}
+	if s.HasStreamKey != nil {
+		v := *s.HasStreamKey
+		s.HasStreamKey = &v
+	}
+	if s.StartedAt != nil {
+		v := s.StartedAt.UTC()
+		s.StartedAt = &v
+	}
+	if s.UpdatedAt != nil {
+		v := s.UpdatedAt.UTC()
+		s.UpdatedAt = &v
+	}
+	return s
 }
 
 func clonePublicChannel(ch channel.Channel) channel.Channel {

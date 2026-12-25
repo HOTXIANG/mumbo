@@ -30,6 +30,7 @@ import type {
   AdminInviteListResponse,
   AdminJoinTokenResponse,
   AdminKickRequest,
+  AdminLiveListResponse,
   AdminModerationResponse,
   AdminMoveRequest,
   AdminMuteRequest,
@@ -164,6 +165,7 @@ export interface OpsAPIClient {
   listIngress(options?: { roomName?: string }): Promise<AdminIngressListResponse>;
   createIngress(req: AdminCreateIngressRequest): Promise<IngressSnapshot>;
   deleteIngress(ingressId: string): Promise<IngressSnapshot>;
+  listLiveStreams(options?: { channelId?: string; roomName?: string }): Promise<AdminLiveListResponse>;
   listAgentDispatches(channelId: string): Promise<AdminAgentDispatchListResponse>;
   createAgentDispatch(
     channelId: string,
@@ -601,6 +603,19 @@ export class HttpOpsAPIClient implements OpsAPIClient {
   deleteIngress(ingressId: string): Promise<IngressSnapshot> {
     const id = encodeSegment(ingressId, "ingressId");
     return this.#request<IngressSnapshot>("DELETE", `/api/v1/admin/ingress/${id}`);
+  }
+
+  listLiveStreams(
+    options: { channelId?: string; roomName?: string } = {},
+  ): Promise<AdminLiveListResponse> {
+    const query = new URLSearchParams();
+    if (options.channelId?.trim()) {
+      query.set("channel_id", options.channelId.trim());
+    }
+    if (options.roomName?.trim()) {
+      query.set("room_name", options.roomName.trim());
+    }
+    return this.#request<AdminLiveListResponse>("GET", "/api/v1/admin/live", { query });
   }
 
   listAgentDispatches(channelId: string): Promise<AdminAgentDispatchListResponse> {

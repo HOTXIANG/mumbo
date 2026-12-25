@@ -1593,13 +1593,15 @@ paths:
       summary: Subscribe to real-time channel and presence events via SSE
       description: |
         Streams `text/event-stream` notifications for public channel mutations
-        (`channel_created`, `channel_updated`, `channel_deleted`) and live
-        participant presence updates (`presence_updated`). Supports optional
-        `Last-Event-ID` ring-buffer replay, optional `?types=` filtering,
-        periodic `: keepalive` heartbeat comments, and `event: lag` frames on
-        replay gaps or slow-consumer drops. Never emits secrets, raw JWTs, or
-        admin telemetry. Clears the HTTP response write deadline via
-        `ResponseController.SetWriteDeadline`.
+        (`channel_created`, `channel_updated`, `channel_deleted`), live
+        participant presence updates (`presence_updated`), public messages
+        (`message_created`), and sanitized live stream lifecycle transitions
+        (`live_stream_started`, `live_stream_updated`, `live_stream_ended`).
+        Supports optional `Last-Event-ID` ring-buffer replay, optional `?types=`
+        filtering, periodic `: keepalive` heartbeat comments, and `event: lag`
+        frames on replay gaps or slow-consumer drops. Never emits secrets, raw
+        JWTs, stream keys, WHIP URLs, or admin telemetry. Clears the HTTP
+        response write deadline via `ResponseController.SetWriteDeadline`.
       parameters:
         - name: Last-Event-ID
           in: header
@@ -1623,6 +1625,9 @@ paths:
                   - $ref: "#/components/schemas/ChannelDeletedEvent"
                   - $ref: "#/components/schemas/PresenceUpdatedEvent"
                   - $ref: "#/components/schemas/MessageCreatedEvent"
+                  - $ref: "#/components/schemas/LiveStreamStartedEvent"
+                  - $ref: "#/components/schemas/LiveStreamUpdatedEvent"
+                  - $ref: "#/components/schemas/LiveStreamEndedEvent"
                   - $ref: "#/components/schemas/SSELagPayload"
                 description: |
                   SSE frames formatted as `id: <uint64>\nevent: <type>\ndata: <JSON payload>\n\n`,
@@ -4777,6 +4782,53 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "503":
           description: LiveKit Ingress manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/live:
+    get:
+      tags: [admin]
+      summary: List active and pending channel live streams (redacted)
+      description: |
+        Returns sanitized live stream metadata merged from presence tracking
+        (screen shares and webhook-reported WHIP streams) and pending WHIP
+        session reservations. Never exposes `stream_key` or `whip_url`, and
+        always excludes private loopback rooms. Available to Viewer role and
+        above on both shared and dedicated admin listeners.
+      operationId: adminListLiveStreams
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: channel_id
+          in: query
+          required: false
+          description: Optional channel ID filter
+          schema:
+            type: string
+        - name: room_name
+          in: query
+          required: false
+          description: Optional LiveKit room name filter
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Sanitized live stream list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminLiveListResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden
           content:
             application/json:
               schema:
@@ -8662,6 +8714,88 @@ components:
           type: string
         message:
           $ref: "#/components/schemas/Message"
+
+    AdminLiveListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChannelLiveStream"
+
+    LiveStreamStartedEvent:
+      type: object
+      description: Public SSE event emitted on `/api/v1/events` when a screen share or WHIP live stream starts. Never exposes `stream_key` or `whip_url`.
+      required: [id, timestamp, type, live_stream]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          enum: [live_stream_started]
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        identity:
+          type: string
+        live_stream:
+          $ref: "#/components/schemas/ChannelLiveStream"
+
+    LiveStreamUpdatedEvent:
+      type: object
+      description: Public SSE event emitted on `/api/v1/events` when a tracked live stream status or track flags change. Never exposes `stream_key` or `whip_url`.
+      required: [id, timestamp, type, live_stream]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          enum: [live_stream_updated]
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        identity:
+          type: string
+        live_stream:
+          $ref: "#/components/schemas/ChannelLiveStream"
+
+    LiveStreamEndedEvent:
+      type: object
+      description: Public SSE event emitted on `/api/v1/events` when a screen share or WHIP live stream ends or is reaped. Never exposes `stream_key` or `whip_url`.
+      required: [id, timestamp, type, live_stream]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          enum: [live_stream_ended]
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        identity:
+          type: string
+        live_stream:
+          $ref: "#/components/schemas/ChannelLiveStream"
 
     RBACRole:
       type: object

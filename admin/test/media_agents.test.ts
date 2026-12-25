@@ -11,6 +11,7 @@ import {
   formatIngressSummary,
   getEgressStatusTone,
   getIngressStatusTone,
+  getLiveStreamStatusTone,
   isChannelE2EEBlocked,
   isEgressActive,
   parseAttributesText,
@@ -363,6 +364,93 @@ test("routeUtils parses #/media for viewer+ and EN/ZH i18n keys exist", () => {
   assert.equal(canAccessRoute("moderator", "media"), true);
   assert.equal(canAccessRoute("admin", "media"), true);
 
-  assert.ok(MESSAGES.en["nav.media"].length > 0);
-  assert.ok(MESSAGES.zh["nav.media"].length > 0);
+  assert.equal(MESSAGES.en["nav.media"].length > 0, true);
+  assert.equal(MESSAGES.zh["nav.media"].length > 0, true);
+});
+
+test("listLiveStreams contract, E2EE ingress guard, and live stream helpers", async () => {
+  const calls: RecordedCall[] = [];
+  const client = new HttpOpsAPIClient({
+    csrfToken: "csrf-live-1",
+    fetchImpl: async (input, init) => {
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        csrf: headers.get(CSRF_HEADER_NAME),
+        auth: headers.get("Authorization"),
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return new Response(JSON.stringify({ items: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  await client.listLiveStreams();
+  await client.listLiveStreams({ channelId: "ch/alpha", roomName: "room A" });
+  assert.equal(calls[0].method, "GET");
+  assert.equal(calls[0].url, "/api/v1/admin/live");
+  assert.equal(calls[1].method, "GET");
+  assert.equal(calls[1].url, "/api/v1/admin/live?channel_id=ch%2Falpha&room_name=room+A");
+
+  // Viewer role can read live streams; admin cannot create ingress on E2EE channel.
+  const viewerMock = new MockOpsAPIClient({ role: "viewer" });
+  const initialLive = await viewerMock.listLiveStreams();
+  assert.ok(initialLive.items.length >= 1);
+  for (const item of initialLive.items) {
+    assert.equal("stream_key" in (item as unknown as Record<string, unknown>), false);
+    assert.equal("whip_url" in (item as unknown as Record<string, unknown>), false);
+  }
+  const filteredLive = await viewerMock.listLiveStreams({ channelId: "ch-lobby" });
+  assert.ok(filteredLive.items.every((item) => item.channel_id === "ch-lobby"));
+
+  const adminMock = new MockOpsAPIClient({ role: "admin" });
+  await assert.rejects(
+    () =>
+      adminMock.createIngress({
+        input_type: "WHIP_INPUT",
+        room_name: "mumbo-ch-ops-warroom",
+        participant_identity: "whip-denied",
+      }),
+    (err: unknown) =>
+      err instanceof OpsAPIError && err.status === 409 && err.code === "e2ee_ingress_forbidden",
+  );
+
+  assert.equal(
+    classifyMediaError(new OpsAPIError(409, "e2ee_ingress_forbidden", "e2ee")).kind,
+    "e2ee_blocked",
+  );
+
+  const e2eeChannel: Channel = {
+    id: "ch-e2ee",
+    parent_id: "root",
+    name: "E2EE",
+    description: "",
+    position: 0,
+    max_users: 0,
+    room_name: "mumbo-ch-e2ee",
+    e2ee_enabled: true,
+    created_at: "2026-12-01T00:00:00Z",
+  };
+  assert.deepEqual(
+    validateCreateIngressInput({
+      inputType: "WHIP_INPUT",
+      roomName: "mumbo-ch-e2ee",
+      participantIdentity: "whip-1",
+      channel: e2eeChannel,
+    }),
+    { ok: false, code: "e2ee_blocked" },
+  );
+
+  assert.equal(getLiveStreamStatusTone("live"), "ok");
+  assert.equal(getLiveStreamStatusTone("buffering"), "info");
+  assert.equal(getLiveStreamStatusTone("pending"), "info");
+  assert.equal(getLiveStreamStatusTone("error"), "danger");
+
+  assert.ok(MESSAGES.en["media.live.title"].length > 0);
+  assert.ok(MESSAGES.zh["media.live.title"].length > 0);
+  assert.ok(MESSAGES.en["media.ingress.e2eeBlocked"].length > 0);
+  assert.ok(MESSAGES.zh["media.ingress.e2eeBlocked"].length > 0);
 });
