@@ -4691,53 +4691,6 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-
-  /api/v1/admin/live:
-    get:
-      tags: [admin]
-      summary: List active and pending channel live streams (redacted)
-      description: |
-        Returns sanitized live stream metadata merged from presence tracking
-        (screen shares and webhook-reported WHIP streams) and pending WHIP
-        session reservations. Never exposes `stream_key` or `whip_url`, and
-        always excludes private loopback rooms. Available to Viewer role and
-        above on both shared and dedicated admin listeners.
-      operationId: adminListLiveStreams
-      security:
-        - adminSessionCookie: []
-        - adminBearerAuth: []
-      parameters:
-        - name: channel_id
-          in: query
-          required: false
-          description: Optional channel ID filter
-          schema:
-            type: string
-        - name: room_name
-          in: query
-          required: false
-          description: Optional LiveKit room name filter
-          schema:
-            type: string
-      responses:
-        "200":
-          description: Sanitized live stream list
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AdminLiveListResponse"
-        "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "403":
-          description: Forbidden
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
     post:
       summary: Create a LiveKit Ingress endpoint
       description: Requires admin role. Stream keys are omitted from responses and logs (`has_stream_key` indicates presence).
@@ -4784,53 +4737,6 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "503":
           description: LiveKit Ingress manager unavailable
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-
-  /api/v1/admin/live:
-    get:
-      tags: [admin]
-      summary: List active and pending channel live streams (redacted)
-      description: |
-        Returns sanitized live stream metadata merged from presence tracking
-        (screen shares and webhook-reported WHIP streams) and pending WHIP
-        session reservations. Never exposes `stream_key` or `whip_url`, and
-        always excludes private loopback rooms. Available to Viewer role and
-        above on both shared and dedicated admin listeners.
-      operationId: adminListLiveStreams
-      security:
-        - adminSessionCookie: []
-        - adminBearerAuth: []
-      parameters:
-        - name: channel_id
-          in: query
-          required: false
-          description: Optional channel ID filter
-          schema:
-            type: string
-        - name: room_name
-          in: query
-          required: false
-          description: Optional LiveKit room name filter
-          schema:
-            type: string
-      responses:
-        "200":
-          description: Sanitized live stream list
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AdminLiveListResponse"
-        "401":
-          description: Unauthorized
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "403":
-          description: Forbidden
           content:
             application/json:
               schema:

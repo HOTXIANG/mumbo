@@ -180,17 +180,18 @@ func (r *WHIPReaper) Sweep(ctx context.Context) int {
 	listCtx, cancelList := context.WithTimeout(ctx, roomCallTimeout)
 	remoteItems, listErr := r.ingress.ListIngress(listCtx, "")
 	cancelList()
-	hasRemoteList := listErr == nil
 	if listErr != nil {
-		r.logger.Warn("WHIP reaper failed to list remote ingress endpoints", "error", listErr)
-	} else {
-		for _, item := range remoteItems {
-			id := strings.TrimSpace(item.IngressID)
-			if id == "" || livekit.IsLoopbackRoom(item.RoomName) {
-				continue
-			}
-			remoteByID[id] = item
+		// Fail safe: skip reaping on transient ListIngress failures so active
+		// streams whose webhook was dropped are never prematurely deleted.
+		r.logger.Warn("WHIP reaper failed to list remote ingress endpoints; skipping sweep", "error", listErr)
+		return 0
+	}
+	for _, item := range remoteItems {
+		id := strings.TrimSpace(item.IngressID)
+		if id == "" || livekit.IsLoopbackRoom(item.RoomName) {
+			continue
 		}
+		remoteByID[id] = item
 	}
 
 	type reapCandidate struct {
@@ -254,7 +255,7 @@ func (r *WHIPReaper) Sweep(ctx context.Context) int {
 
 	// 2. Reconcile orphaned remote WHIP Ingress endpoints absent from local registry
 	// (e.g., after a control-plane restart). Track first-seen idle time before reaping.
-	if hasRemoteList {
+	{
 		activeRemoteIDs := make(map[string]struct{}, len(remoteByID))
 		for id, remote := range remoteByID {
 			activeRemoteIDs[id] = struct{}{}
