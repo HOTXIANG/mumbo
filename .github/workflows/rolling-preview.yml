@@ -212,10 +212,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Install clang-21 and ALSA development libraries
+      - name: Install clang-21, ALSA, and GLib development libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg libasound2-dev pkg-config
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg libasound2-dev libglib2.0-dev pkg-config
           sudo install -m 0755 -d /usr/share/keyrings
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
           sudo chmod a+r /usr/share/keyrings/llvm-archive-keyring.gpg
@@ -290,11 +290,11 @@ jobs:
       - name: Verify shared libraries load on Ubuntu 22.04 (glibc 2.35)
         run: |
           python3 - <<'PY'
-          import ctypes, platform
+          import ctypes, os, platform
           print("glibc:", platform.libc_ver())
-          core = ctypes.CDLL("./core/target/release/libmumbo_core.so")
+          core = ctypes.CDLL("./core/target/release/libmumbo_core.so", mode=os.RTLD_NOW)
           print("loaded libmumbo_core.so:", core)
-          voice = ctypes.CDLL("./core/target/release/libmumbo_voice.so")
+          voice = ctypes.CDLL("./core/target/release/libmumbo_voice.so", mode=os.RTLD_NOW)
           voice.mumbo_voice_version.restype = ctypes.c_char_p
           raw = voice.mumbo_voice_version()
           assert raw is not None, "mumbo_voice_version() returned NULL"
