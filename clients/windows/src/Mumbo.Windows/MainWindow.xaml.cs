@@ -207,6 +207,7 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ChannelJoinRequested += ChannelTreePane_ChannelJoinRequested;
         ChannelTreePane.ChannelEditRequested += ChannelTreePane_ChannelEditRequested;
         ChannelTreePane.ChannelCreateRequested += ChannelTreePane_ChannelCreateRequested;
+        ChannelTreePane.ChannelDeleteRequested += ChannelTreePane_ChannelDeleteRequested;
         ChannelTreePane.ParticipantAudioSettingsRequested += ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested += ChannelTreePane_ParticipantMuteToggleRequested;
         ChannelTreePane.GoLiveRequested += ChannelTreePane_GoLiveRequested;
@@ -221,9 +222,17 @@ public sealed partial class MainWindow : Window
         MessagesPane.LoadAttachmentBytesAsync = (id, variant, ct) =>
             _session.LoadAttachmentBytesAsync(id, variant, ct);
         MessagesPane.AttachmentMetadataProvider = _session.GetAttachmentMetadata;
+        MessagesPane.ReadReceiptCaptionProvider = msg =>
+        {
+            int readers = _session.GetChannelReadReceiptCount(msg.ChannelId, msg.Id, msg.Seq);
+            return ReadReceiptCaptionFormatter.FormatChannelCaption(readers);
+        };
         MessagesPane.MessageWithAttachmentsSubmitted += MessagesPane_MessageWithAttachmentsSubmitted;
         MessagesPane.AttachmentGalleryRequested += MessagesPane_AttachmentGalleryRequested;
         MessagesPane.FeedbackRequested += MessagesPane_FeedbackRequested;
+        MessagesPane.GoLiveRequested += MessagesPane_GoLiveRequested;
+        MessagesPane.WatchLiveRequested += MessagesPane_WatchLiveRequested;
+        MessagesPane.PrefetchAttachmentOriginalRequested += MessagesPane_PrefetchAttachmentOriginalRequested;
 
         ToastBanner.Dismissed += ToastBanner_Dismissed;
         FloatingPtt.PttPressed += FloatingPtt_PttPressed;
@@ -245,6 +254,7 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ChannelJoinRequested -= ChannelTreePane_ChannelJoinRequested;
         ChannelTreePane.ChannelEditRequested -= ChannelTreePane_ChannelEditRequested;
         ChannelTreePane.ChannelCreateRequested -= ChannelTreePane_ChannelCreateRequested;
+        ChannelTreePane.ChannelDeleteRequested -= ChannelTreePane_ChannelDeleteRequested;
         ChannelTreePane.ParticipantAudioSettingsRequested -= ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested -= ChannelTreePane_ParticipantMuteToggleRequested;
         ChannelTreePane.GoLiveRequested -= ChannelTreePane_GoLiveRequested;
@@ -256,10 +266,14 @@ public sealed partial class MainWindow : Window
         MessagesPane.MessageWithAttachmentsSubmitted -= MessagesPane_MessageWithAttachmentsSubmitted;
         MessagesPane.AttachmentGalleryRequested -= MessagesPane_AttachmentGalleryRequested;
         MessagesPane.FeedbackRequested -= MessagesPane_FeedbackRequested;
+        MessagesPane.GoLiveRequested -= MessagesPane_GoLiveRequested;
+        MessagesPane.WatchLiveRequested -= MessagesPane_WatchLiveRequested;
+        MessagesPane.PrefetchAttachmentOriginalRequested -= MessagesPane_PrefetchAttachmentOriginalRequested;
         MessagesPane.WindowHandleProvider = null;
         MessagesPane.UploadAttachmentAsync = null;
         MessagesPane.LoadAttachmentBytesAsync = null;
         MessagesPane.AttachmentMetadataProvider = null;
+        MessagesPane.ReadReceiptCaptionProvider = null;
         MessagesPane.CancelPendingLoads();
 
         ToastBanner.Dismissed -= ToastBanner_Dismissed;
@@ -505,6 +519,8 @@ public sealed partial class MainWindow : Window
         }
 
         if (e.PropertyName is nameof(MumboSessionStore.LocalAudioLevel)
+            or nameof(MumboSessionStore.LocalInputMonitorLevel)
+            or nameof(MumboSessionStore.LocalInputMonitorDbfs)
             or nameof(MumboSessionStore.VadLowerThreshold)
             or nameof(MumboSessionStore.VadUpperThreshold))
         {
@@ -615,7 +631,9 @@ public sealed partial class MainWindow : Window
                 _session.SwitchingChannelId,
                 _session.SwitchPhase,
                 GetAnimationsEnabled(),
-                BuildLiveStreamCountsMap());
+                BuildLiveStreamCountsMap(),
+                _session.GetChannelUnreadCountsSnapshot(),
+                _session.CanDeleteChannel);
 
             LiveStageView.RefreshFromSession(_session.ActiveChannelId ?? _session.SelectedChannelId);
             UpdateMessagesPane();
@@ -948,6 +966,9 @@ public sealed partial class MainWindow : Window
 
         MessagesPane.LocalIdentity = _session.ActiveBookmark?.Identity;
         MessagesPane.SetHeader(selected.Name, selected.Description);
+        MessagesPane.SetLiveStreamState(
+            _session.GetLiveStreamsForChannel(selected.Id).Count,
+            _session.IsScreenShareEnabled);
         MessagesPane.SetConnected(
             isJoined,
             isJoined
@@ -956,6 +977,10 @@ public sealed partial class MainWindow : Window
 
         IReadOnlyList<ChatMessage> messages = _session.GetChatMessages(selected.Id);
         string? latestId = messages.Count > 0 ? messages[^1].Id : null;
+        if (isJoined && messages.Count > 0 && !string.IsNullOrEmpty(latestId))
+        {
+            _session.MarkChannelMessageRead(selected.Id, latestId, messages[^1].Seq);
+        }
         bool channelChanged = !string.Equals(_lastMessagesChannelId, selected.Id, StringComparison.Ordinal);
         if (channelChanged
             || _lastMessagesCount != messages.Count
@@ -985,6 +1010,10 @@ public sealed partial class MainWindow : Window
             {
                 MessagesPane.SetMessages(messages, _session.ActiveBookmark?.Identity);
             }
+        }
+        else
+        {
+            MessagesPane.RefreshReadReceiptCaption();
         }
     }
 
@@ -1192,12 +1221,18 @@ public sealed partial class MainWindow : Window
 
         string? micWarning = isPreviewOpen ? _micLevelMonitor.LastError : null;
 
+        float mutedMonitorLevel = (inCallActive && hardMuted)
+            ? (_session.LocalInputMonitorLevel > 0f ? _session.LocalInputMonitorLevel : _micLevelMonitor.CurrentLevel)
+            : 0f;
+
         if (_preferencesWindow is not null)
         {
-            _preferencesWindow.View.SetInputLevel(
-                _preferencesWindow.View.SelectedTab == PreferencesTab.Input ? snapshot.Level : 0f);
-            _preferencesWindow.View.SetMicPermissionWarning(
-                _preferencesWindow.View.SelectedTab == PreferencesTab.Input ? micWarning : null);
+            bool showInputTab = _preferencesWindow.View.SelectedTab == PreferencesTab.Input;
+            float prefsLevel = !showInputTab
+                ? 0f
+                : (inCallActive && hardMuted ? Math.Max(mutedMonitorLevel, previewLevel) : snapshot.Level);
+            _preferencesWindow.View.SetInputLevel(prefsLevel, isMutedMonitor: showInputTab && inCallActive && hardMuted);
+            _preferencesWindow.View.SetMicPermissionWarning(showInputTab ? micWarning : null);
         }
 
         if (_activeVadDialog is not null)
@@ -1787,6 +1822,27 @@ public sealed partial class MainWindow : Window
     private async void ChannelTreePane_ChannelCreateRequested(object? sender, Channel parentChannel) =>
         await ShowCreateChannelDialogAsync(parentChannel.Id);
 
+    private async void ChannelTreePane_ChannelDeleteRequested(object? sender, Channel channel)
+    {
+        if (_isClosed || !_session.CanDeleteChannel(channel.Id))
+        {
+            return;
+        }
+
+        var confirm = new ContentDialog
+        {
+            Title = $"Delete #{channel.Name}?",
+            Content = "This permanently removes the channel and cannot be undone.",
+            PrimaryButtonText = "Delete",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        if (await ShowDialogSafeAsync(confirm) == ContentDialogResult.Primary)
+        {
+            await DeleteChannelSafeAsync(channel.Id);
+        }
+    }
+
     private void ChannelTreePane_ParticipantAudioSettingsRequested(object? sender, ParticipantState participant)
     {
         if (_isClosed || participant.IsLocal)
@@ -1847,6 +1903,27 @@ public sealed partial class MainWindow : Window
         ToastBanner.Show(e.IsWarning ? ToastKind.Info : ToastKind.Error, e.Title, e.Message);
     }
 
+    private async void MessagesPane_GoLiveRequested(object? sender, EventArgs e) =>
+        await OpenGoLiveDialogAsync();
+
+    private async void MessagesPane_WatchLiveRequested(object? sender, EventArgs e)
+    {
+        Channel? target = _session.ActiveChannel ?? _session.SelectedChannel;
+        if (target is not null)
+        {
+            ChannelTreePane_WatchLiveRequested(this, target);
+        }
+        else
+        {
+            await OpenGoLiveDialogAsync();
+        }
+    }
+
+    private void MessagesPane_PrefetchAttachmentOriginalRequested(object? sender, string attachmentId)
+    {
+        _ = _session.PrefetchAttachmentOriginalAsync(attachmentId);
+    }
+
     private async void MessagesPane_AttachmentGalleryRequested(object? sender, AttachmentGalleryRequest request)
     {
         if (request.AttachmentIds.Count == 0 || _isGalleryOpen)
@@ -1858,6 +1935,13 @@ public sealed partial class MainWindow : Window
         Control? origin = request.OriginElement;
         try
         {
+            int safeInitial = PhotoStackMath.ClampIndex(request.InitialIndex, request.AttachmentIds.Count);
+            string initialId = request.AttachmentIds[safeInitial];
+            if (!_session.TryGetCachedAttachmentOriginal(initialId, out _))
+            {
+                await _session.PrefetchAttachmentOriginalAsync(initialId);
+            }
+
             var dialog = new ImageGalleryDialog(
                 attachmentIds: request.AttachmentIds,
                 initialIndex: request.InitialIndex,
@@ -1883,7 +1967,9 @@ public sealed partial class MainWindow : Window
                         });
                     }
                 },
-                originBounds: request.OriginBounds);
+                originBounds: request.OriginBounds,
+                preloadedBytesProvider: id => _session.TryGetCachedAttachmentOriginal(id, out byte[]? data) ? data : null,
+                dimensionsProvider: _session.ResolveAttachmentDimensions);
             await ShowDialogSafeAsync(dialog);
         }
         finally

@@ -41,7 +41,10 @@ public sealed partial class PhotoStackControl : UserControl
     private bool _isLightTheme;
     private bool _isPointerOver;
     private bool _isDisposed;
+    private bool _isDragActive;
+    private PhotoStackDragAxis _lockedDragAxis = PhotoStackDragAxis.Undecided;
     private double _cumulativeSwipeX;
+    private double _cumulativeSwipeY;
 
     // Theme-aware brushes (refreshed on ActualThemeChanged)
     private SolidColorBrush _placeholderBg = null!;
@@ -62,6 +65,15 @@ public sealed partial class PhotoStackControl : UserControl
 
     /// <summary>Raised when the user clicks an image/stack or presses Space to open Quick Look.</summary>
     public event EventHandler<PhotoStackGalleryEventArgs>? GalleryRequested;
+
+    /// <summary>Raised while a horizontal card-swipe drag is active so the timeline suppresses timestamp swipe.</summary>
+    public event EventHandler<bool>? DragActiveChanged;
+
+    /// <summary>Raised when pointer hover or drag engages/releases on this Photo Stack.</summary>
+    public event EventHandler<bool>? InteractionLockChanged;
+
+    /// <summary>Raised on hover to prefetch <c>AttachmentVariant.Original</c> before opening Quick Look.</summary>
+    public event EventHandler<string>? PrefetchRequested;
 
     /// <summary>Raised when this control gains or loses keyboard focus.</summary>
     public event EventHandler<bool>? MediaFocusChanged;
@@ -700,32 +712,92 @@ public sealed partial class PhotoStackControl : UserControl
     private void StackModeRoot_ManipulationStarted(object sender, ManipulationStartedRoutedEventArgs e)
     {
         _cumulativeSwipeX = 0.0;
+        _cumulativeSwipeY = 0.0;
+        _lockedDragAxis = PhotoStackDragAxis.Undecided;
+        SetDragActive(false);
+        InteractionLockChanged?.Invoke(this, true);
     }
 
     private void StackModeRoot_ManipulationDelta(object sender, ManipulationDeltaRoutedEventArgs e)
     {
         _cumulativeSwipeX += e.Delta.Translation.X;
+        _cumulativeSwipeY += e.Delta.Translation.Y;
+
+        if (_lockedDragAxis == PhotoStackDragAxis.Undecided)
+        {
+            _lockedDragAxis = PhotoStackGestureArbiter.LockAxis(_cumulativeSwipeX, _cumulativeSwipeY);
+            if (_lockedDragAxis == PhotoStackDragAxis.Horizontal)
+            {
+                SetDragActive(true);
+            }
+        }
+
+        if (_lockedDragAxis == PhotoStackDragAxis.Horizontal)
+        {
+            // Explicitly consume horizontal Photo Stack drags so timeline timestamp peek never shifts.
+            e.Handled = true;
+        }
     }
 
     private void StackModeRoot_ManipulationCompleted(object sender, ManipulationCompletedRoutedEventArgs e)
     {
-        int delta = PhotoStackMath.GetSwipeDirectionDelta(_cumulativeSwipeX);
+        bool wasHorizontal = _lockedDragAxis == PhotoStackDragAxis.Horizontal;
+        double finalX = _cumulativeSwipeX;
         _cumulativeSwipeX = 0.0;
-        if (delta != 0)
+        _cumulativeSwipeY = 0.0;
+        _lockedDragAxis = PhotoStackDragAxis.Undecided;
+        SetDragActive(false);
+        if (!_isPointerOver)
         {
-            StepCard(delta);
+            InteractionLockChanged?.Invoke(this, false);
         }
+
+        if (wasHorizontal)
+        {
+            e.Handled = true;
+            int delta = PhotoStackMath.GetSwipeDirectionDelta(finalX);
+            if (delta != 0)
+            {
+                StepCard(delta);
+            }
+        }
+    }
+
+    private void SetDragActive(bool active)
+    {
+        if (_isDragActive == active)
+        {
+            return;
+        }
+
+        _isDragActive = active;
+        DragActiveChanged?.Invoke(this, active);
     }
 
     private void PhotoStackControl_PointerEntered(object sender, PointerRoutedEventArgs e)
     {
         _isPointerOver = true;
+        InteractionLockChanged?.Invoke(this, true);
         UpdateHoverChevrons();
+
+        if (_attachmentIds.Count > 0)
+        {
+            string topId = _attachmentIds[PhotoStackMath.ClampIndex(_currentIndex, _attachmentIds.Count)];
+            if (AttachmentUploadLimits.IsValidAttachmentId(topId))
+            {
+                PrefetchRequested?.Invoke(this, topId);
+            }
+        }
     }
 
     private void PhotoStackControl_PointerExited(object sender, PointerRoutedEventArgs e)
     {
         _isPointerOver = false;
+        if (!_isDragActive)
+        {
+            InteractionLockChanged?.Invoke(this, false);
+        }
+
         UpdateHoverChevrons();
     }
 

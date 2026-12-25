@@ -188,6 +188,21 @@ public static partial class MumboVoiceNative
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_local_mic_preview_level")]
     private static partial float mumbo_voice_local_mic_preview_level(nint handle);
 
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_local_input_monitor_level")]
+    private static partial float mumbo_voice_local_input_monitor_level(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_local_input_monitor_dbfs")]
+    private static partial float mumbo_voice_local_input_monitor_dbfs(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_observe_local_input_monitor_level")]
+    private static partial int mumbo_voice_observe_local_input_monitor_level(nint handle, float rawLevel);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_observe_local_input_monitor_pcm_i16")]
+    private static partial int mumbo_voice_observe_local_input_monitor_pcm_i16(
+        nint handle,
+        nint samplesPtr,
+        nuint sampleCount);
+
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_live_tracks_json")]
     private static partial nint mumbo_voice_live_tracks_json(nint handle);
 
@@ -690,6 +705,78 @@ public static partial class MumboVoiceNative
 
         float level = mumbo_voice_local_mic_preview_level(handle);
         return float.IsFinite(level) ? Math.Clamp(level, 0f, 1f) : 0f;
+    }
+
+    /// <summary>
+    /// Minimum calibrated dBFS floor matching <c>mumbo_voice</c> local input monitor meter.
+    /// </summary>
+    public const float MinMonitorDbfs = -60.0f;
+
+    /// <summary>
+    /// Returns the latest pre-mute normalized local input monitor level in [0.0, 1.0].
+    /// Stays live while muted or deafened; returns 0.0 when disconnected or silent.
+    /// </summary>
+    public static float GetLocalInputMonitorLevel(nint handle)
+    {
+        if (handle == nint.Zero)
+        {
+            return 0f;
+        }
+
+        float level = mumbo_voice_local_input_monitor_level(handle);
+        return float.IsFinite(level) ? Math.Clamp(level, 0f, 1f) : 0f;
+    }
+
+    /// <summary>
+    /// Returns the latest pre-mute local input monitor level in calibrated dBFS ([-60.0, 0.0]).
+    /// Returns -60.0 when disconnected, silent, or invalid.
+    /// </summary>
+    public static float GetLocalInputMonitorDbfs(nint handle)
+    {
+        if (handle == nint.Zero)
+        {
+            return MinMonitorDbfs;
+        }
+
+        float dbfs = mumbo_voice_local_input_monitor_dbfs(handle);
+        return float.IsFinite(dbfs) ? Math.Clamp(dbfs, MinMonitorDbfs, 0f) : MinMonitorDbfs;
+    }
+
+    /// <summary>
+    /// Feeds a host-observed pre-mute normalized input level into the local-only monitor meter.
+    /// Never leaves the local process or affects uplink audio / <c>local_audio_level</c>.
+    /// </summary>
+    public static int ObserveLocalInputMonitorLevel(nint handle, float rawLevel)
+    {
+        if (handle == nint.Zero)
+        {
+            return ErrInvalidArg;
+        }
+
+        float sanitized = float.IsFinite(rawLevel) ? Math.Clamp(rawLevel, 0f, 1f) : 0f;
+        return mumbo_voice_observe_local_input_monitor_level(handle, sanitized);
+    }
+
+    /// <summary>
+    /// Feeds host-captured pre-mute PCM i16 samples into the local-only monitor meter.
+    /// Never leaves the local process or affects uplink audio / <c>local_audio_level</c>.
+    /// </summary>
+    public static unsafe int ObserveLocalInputMonitorPcmI16(nint handle, ReadOnlySpan<short> samples)
+    {
+        if (handle == nint.Zero)
+        {
+            return ErrNull;
+        }
+
+        if (samples.IsEmpty)
+        {
+            return StatusOk;
+        }
+
+        fixed (short* ptr = samples)
+        {
+            return mumbo_voice_observe_local_input_monitor_pcm_i16(handle, (nint)ptr, (nuint)samples.Length);
+        }
     }
 
     /// <summary>

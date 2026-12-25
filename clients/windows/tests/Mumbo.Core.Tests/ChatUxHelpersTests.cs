@@ -60,23 +60,83 @@ public sealed class ChatUxHelpersTests
     }
 
     [Fact]
-    public void ResolveCornerRadii_MatchesAppleMatrixInLtrAndMirrorsInRtl()
+    public void ResolveCornerRadii_ReturnsUniform18OnAllFourCornersInLtrAndRtl()
     {
-        // Outgoing LTR: [TL, TR, BR, BL]
-        Assert.Equal(new BubbleCornerRadii(18, 18, 18, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Single, isOutgoing: true, isRightToLeft: false));
-        Assert.Equal(new BubbleCornerRadii(18, 18, 5, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.First, isOutgoing: true, isRightToLeft: false));
-        Assert.Equal(new BubbleCornerRadii(18, 5, 5, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Middle, isOutgoing: true, isRightToLeft: false));
-        Assert.Equal(new BubbleCornerRadii(18, 5, 18, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Last, isOutgoing: true, isRightToLeft: false));
+        var uniform = new BubbleCornerRadii(18, 18, 18, 18);
+        foreach (BubbleGroupPosition pos in Enum.GetValues<BubbleGroupPosition>())
+        {
+            Assert.Equal(uniform, BubbleGroupingHelper.ResolveCornerRadii(pos, isOutgoing: true, isRightToLeft: false));
+            Assert.Equal(uniform, BubbleGroupingHelper.ResolveCornerRadii(pos, isOutgoing: false, isRightToLeft: false));
+            Assert.Equal(uniform, BubbleGroupingHelper.ResolveCornerRadii(pos, isOutgoing: true, isRightToLeft: true));
+            Assert.Equal(uniform, BubbleGroupingHelper.ResolveCornerRadii(pos, isOutgoing: false, isRightToLeft: true));
+        }
+    }
 
-        // Incoming LTR: [TL, TR, BR, BL]
-        Assert.Equal(new BubbleCornerRadii(18, 18, 18, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Single, isOutgoing: false, isRightToLeft: false));
-        Assert.Equal(new BubbleCornerRadii(18, 18, 18, 5), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.First, isOutgoing: false, isRightToLeft: false));
-        Assert.Equal(new BubbleCornerRadii(5, 18, 18, 5), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Middle, isOutgoing: false, isRightToLeft: false));
-        Assert.Equal(new BubbleCornerRadii(5, 18, 18, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Last, isOutgoing: false, isRightToLeft: false));
+    [Fact]
+    public void UnreadBadgeFormatter_CapsAt99PlusAndFormatsA11yLabel()
+    {
+        Assert.Equal(string.Empty, UnreadBadgeFormatter.FormatBadgeText(0));
+        Assert.Equal(string.Empty, UnreadBadgeFormatter.FormatBadgeText(-5));
+        Assert.Equal("1", UnreadBadgeFormatter.FormatBadgeText(1));
+        Assert.Equal("99", UnreadBadgeFormatter.FormatBadgeText(99));
+        Assert.Equal("99+", UnreadBadgeFormatter.FormatBadgeText(100));
+        Assert.Equal("99+", UnreadBadgeFormatter.FormatBadgeText(1420));
 
-        // RTL mirrors outgoing to left edge and incoming to right edge.
-        Assert.Equal(new BubbleCornerRadii(5, 18, 18, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Last, isOutgoing: true, isRightToLeft: true));
-        Assert.Equal(new BubbleCornerRadii(18, 5, 18, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Last, isOutgoing: false, isRightToLeft: true));
+        Assert.Equal(string.Empty, UnreadBadgeFormatter.FormatAccessibilityLabel(0));
+        Assert.Equal("1 unread message", UnreadBadgeFormatter.FormatAccessibilityLabel(1));
+        Assert.Equal("42 unread messages", UnreadBadgeFormatter.FormatAccessibilityLabel(42));
+    }
+
+    [Fact]
+    public void ReadReceiptCaptionFormatter_FormatsDirectAndChannelCaptions()
+    {
+        Assert.Equal("Delivered", ReadReceiptCaptionFormatter.FormatChannelCaption(0));
+        Assert.Equal("Read by 1", ReadReceiptCaptionFormatter.FormatChannelCaption(1));
+        Assert.Equal("Read by 4", ReadReceiptCaptionFormatter.FormatChannelCaption(4));
+        Assert.Equal("Delivered", ReadReceiptCaptionFormatter.FormatDirectCaption(false));
+        Assert.Equal("Read", ReadReceiptCaptionFormatter.FormatDirectCaption(true));
+        Assert.Equal("Read", ReadReceiptCaptionFormatter.FormatCaption(isDirect: true, isReadByPeer: true, channelReaderCount: 0));
+        Assert.Equal("Read by 2", ReadReceiptCaptionFormatter.FormatCaption(isDirect: false, isReadByPeer: false, channelReaderCount: 2));
+    }
+
+    [Fact]
+    public void ComposerLayoutHelper_ShowsSendButtonOnlyForNonWhitespaceTextOrAttachments()
+    {
+        Assert.False(ComposerLayoutHelper.ShouldShowInlineSendButton(null, 0));
+        Assert.False(ComposerLayoutHelper.ShouldShowInlineSendButton("", 0));
+        Assert.False(ComposerLayoutHelper.ShouldShowInlineSendButton("   \t\r\n", 0));
+        Assert.True(ComposerLayoutHelper.ShouldShowInlineSendButton("hi", 0));
+        Assert.True(ComposerLayoutHelper.ShouldShowInlineSendButton("   ", 1));
+        Assert.True(ComposerLayoutHelper.ShouldShowInlineSendButton(null, 2));
+
+        Assert.Equal(14.0, ComposerLayoutHelper.GetFieldTrailingPadding(false));
+        Assert.Equal(4.0, ComposerLayoutHelper.GetFieldTrailingPadding(true));
+    }
+
+    [Fact]
+    public void PhotoStackGestureArbiter_LocksAxisAndSuppressesTimelineSwipe()
+    {
+        Assert.Equal(PhotoStackDragAxis.Undecided, PhotoStackGestureArbiter.LockAxis(2, 2));
+        Assert.Equal(PhotoStackDragAxis.Horizontal, PhotoStackGestureArbiter.LockAxis(10, 5));
+        Assert.Equal(PhotoStackDragAxis.Horizontal, PhotoStackGestureArbiter.LockAxis(-9, 10)); // |dx| >= |dy| * 0.9
+        Assert.Equal(PhotoStackDragAxis.Vertical, PhotoStackGestureArbiter.LockAxis(4, 10));
+
+        Assert.False(PhotoStackGestureArbiter.ShouldSuppressTimelineSwipe(false, false, false));
+        Assert.True(PhotoStackGestureArbiter.ShouldSuppressTimelineSwipe(true, false, false));
+        Assert.True(PhotoStackGestureArbiter.ShouldSuppressTimelineSwipe(false, true, false));
+        Assert.True(PhotoStackGestureArbiter.ShouldSuppressTimelineSwipe(false, false, true));
+
+        Assert.Equal(-56.0, PhotoStackGestureArbiter.ClampTimestampPeekOffset(-120.0));
+        Assert.Equal(-24.0, PhotoStackGestureArbiter.ClampTimestampPeekOffset(-24.0));
+        Assert.Equal(0.0, PhotoStackGestureArbiter.ClampTimestampPeekOffset(15.0));
+        Assert.Equal(0.0, PhotoStackGestureArbiter.ClampTimestampPeekOffset(double.NaN));
+    }
+
+    [Fact]
+    public void LightModeUnreadBadge_MeetsWcagContrastRatio()
+    {
+        double ratio = WcagContrastHelper.ComputeContrastRatio((0xFF, 0xFF, 0xFF), (0x00, 0x5E, 0xC4));
+        Assert.True(ratio >= WcagContrastHelper.MinimumNormalTextRatio, $"Expected >= 4.5, got {ratio:F2}");
     }
 
     [Fact]

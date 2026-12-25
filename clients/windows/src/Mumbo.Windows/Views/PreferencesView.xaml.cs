@@ -511,10 +511,13 @@ public sealed partial class PreferencesView : UserControl
         }
     }
 
+    private bool _isMutedMonitor;
+
     /// <summary>Updates the live microphone input level shown in the 3-zone VAD meter (0.0 to 1.0).</summary>
-    public void SetInputLevel(float level)
+    public void SetInputLevel(float level, bool isMutedMonitor = false)
     {
         _currentInputLevel = float.IsFinite(level) ? Math.Clamp(level, 0f, 1f) : 0f;
+        _isMutedMonitor = isMutedMonitor;
         UpdateVadMeterVisuals();
     }
 
@@ -1438,7 +1441,10 @@ public sealed partial class PreferencesView : UserControl
             VadBgGreenCol.Width = new GridLength(Math.Max(1.0 - zones.ClampedUpper, 0.001), GridUnitType.Star);
         }
 
-        VadLevelPercentText.Text = $"{AudioMeterModel.FormatDbfs(_currentInputLevel, showInfinityAtFloor: true)} ({zones.Percentage}%)";
+        string levelLabel = $"{AudioMeterModel.FormatDbfs(_currentInputLevel, showInfinityAtFloor: true)} ({zones.Percentage}%)";
+        VadLevelPercentText.Text = _isMutedMonitor
+            ? $"{levelLabel} · Muted (local only)"
+            : levelLabel;
 
         if (safeWidth <= 0)
         {

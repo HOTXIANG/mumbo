@@ -33,7 +33,9 @@ public sealed record Channel(
     [property: JsonPropertyName("e2ee_enabled")] bool E2eeEnabled = false,
     [property: JsonPropertyName("e2ee_mode")] string E2eeMode = "none",
     [property: JsonPropertyName("allow_screen_share")] bool AllowScreenShare = false,
-    [property: JsonPropertyName("allow_video")] bool AllowVideo = false);
+    [property: JsonPropertyName("allow_video")] bool AllowVideo = false,
+    [property: JsonPropertyName("unread_count")] int? UnreadCount = null,
+    [property: JsonPropertyName("last_read_message_id")] string? LastReadMessageId = null);
 
 /// <summary>Response payload from GET /api/v1/channels.</summary>
 public sealed record ChannelsResponse(
@@ -73,7 +75,9 @@ public sealed record ServerEvent(
     [property: JsonPropertyName("reason")] string? Reason = null,
     [property: JsonPropertyName("dropped")] ulong? Dropped = null,
     [property: JsonPropertyName("live_stream")] LiveStream? LiveStream = null,
-    [property: JsonPropertyName("message")] MessageDto? Message = null);
+    [property: JsonPropertyName("message")] MessageDto? Message = null,
+    [property: JsonPropertyName("read_cursor")] ReadCursorUpdatedPayload? ReadCursor = null,
+    [property: JsonIgnore] bool HasWireEventId = false);
 /// <summary>Request payload for POST /api/v1/channels.</summary>
 public sealed record CreateChannelRequest(
     [property: JsonPropertyName("parent_id")] string ParentId,
@@ -346,7 +350,219 @@ public sealed record MessageMutationResponse(
 public sealed record MessageListResponse(
     [property: JsonPropertyName("messages")] IReadOnlyList<MessageDto> Messages,
     [property: JsonPropertyName("has_more")] bool HasMore,
-    [property: JsonPropertyName("next_cursor")] string? NextCursor = null);
+    [property: JsonPropertyName("next_cursor")] string? NextCursor = null,
+    [property: JsonPropertyName("read_cursor")] ReadCursor? ReadCursor = null,
+    [property: JsonPropertyName("read_cursors")] IReadOnlyList<ReadCursor>? ReadCursors = null);
+
+/// <summary>Persisted channel read cursor matching <c>protocol/openapi.yaml</c>.</summary>
+public sealed record ReadCursor(
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("channel_id")] string ChannelId,
+    [property: JsonPropertyName("last_read_message_id")] string LastReadMessageId,
+    [property: JsonPropertyName("unread_count")] int UnreadCount,
+    [property: JsonPropertyName("updated_at")] string UpdatedAt,
+    [property: JsonPropertyName("last_read_seq")] ulong? LastReadSeq = null);
+
+/// <summary>Caller's own DM read cursor matching <c>protocol/openapi.yaml</c>.</summary>
+public sealed record DirectReadCursor(
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("peer_identity")] string PeerIdentity,
+    [property: JsonPropertyName("last_read_message_id")] string LastReadMessageId,
+    [property: JsonPropertyName("unread_count")] int UnreadCount,
+    [property: JsonPropertyName("last_read_seq")] ulong? LastReadSeq = null,
+    [property: JsonPropertyName("updated_at")] string? UpdatedAt = null);
+
+/// <summary>
+/// DM peer's read receipt matching <c>protocol/openapi.yaml</c>.
+/// Intentionally omits <c>unread_count</c> to enforce the server privacy contract.
+/// </summary>
+public sealed record PeerReadReceipt(
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("last_read_message_id")] string LastReadMessageId,
+    [property: JsonPropertyName("last_read_seq")] ulong? LastReadSeq = null,
+    [property: JsonPropertyName("updated_at")] string? UpdatedAt = null);
+
+/// <summary>Response payload from GET /api/v1/channels/{id}/read-cursors.</summary>
+public sealed record ChannelReadCursorsResponse(
+    [property: JsonPropertyName("channel_id")] string ChannelId,
+    [property: JsonPropertyName("read_cursors")] IReadOnlyList<ReadCursor> ReadCursors,
+    [property: JsonPropertyName("total_readers")] int TotalReaders);
+
+/// <summary>Response payload from GET/PUT /api/v1/direct-messages/{identity}/read-cursor.</summary>
+public sealed record DirectReadCursorResponse(
+    [property: JsonPropertyName("peer_identity")] string PeerIdentity,
+    [property: JsonPropertyName("self_cursor")] DirectReadCursor SelfCursor,
+    [property: JsonPropertyName("peer_cursor")] PeerReadReceipt? PeerCursor = null);
+
+/// <summary>Response payload from GET /api/v1/direct-messages/{identity}.</summary>
+public sealed record DirectMessageListResponse(
+    [property: JsonPropertyName("messages")] IReadOnlyList<MessageDto> Messages,
+    [property: JsonPropertyName("has_more")] bool HasMore,
+    [property: JsonPropertyName("next_cursor")] string? NextCursor = null,
+    [property: JsonPropertyName("self_cursor")] DirectReadCursor? SelfCursor = null,
+    [property: JsonPropertyName("peer_cursor")] PeerReadReceipt? PeerCursor = null);
+
+/// <summary>Request payload for PUT channel/direct read-cursor endpoints.</summary>
+public sealed record SetReadCursorRequest(
+    [property: JsonPropertyName("last_read_message_id")] string LastReadMessageId,
+    [property: JsonPropertyName("identity"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Identity = null);
+
+/// <summary>
+/// Payload emitted inside <c>read_cursor_updated</c> SSE events.
+/// Intentionally omits <c>unread_count</c> so private badge counts are never broadcast.
+/// </summary>
+public sealed record ReadCursorUpdatedPayload(
+    [property: JsonPropertyName("scope")] string Scope,
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("last_read_message_id")] string LastReadMessageId,
+    [property: JsonPropertyName("updated_at")] string UpdatedAt,
+    [property: JsonPropertyName("channel_id")] string? ChannelId = null,
+    [property: JsonPropertyName("peer_identity")] string? PeerIdentity = null,
+    [property: JsonPropertyName("last_read_seq")] ulong? LastReadSeq = null);
+
+/// <summary>
+/// Pure read-receipt policy helpers enforcing monotonic cursor advancement,
+/// fail-closed DM privacy isolation, and reader-count calculation.
+/// Parity with Apple <c>MumboReadReceiptPolicy</c>.
+/// </summary>
+public static class ReadReceiptPolicy
+{
+    /// <summary>
+    /// Fail-closed check for <c>scope == "direct"</c> SSE <c>read_cursor_updated</c> payloads.
+    /// Rejects any event when <paramref name="localIdentity"/> is missing/empty or is neither
+    /// <c>identity</c> nor <c>peer_identity</c>, or when <c>identity == peer_identity</c>.
+    /// </summary>
+    public static bool IsAuthorizedDirectEvent(ReadCursorUpdatedPayload? payload, string? localIdentity)
+    {
+        if (payload is null
+            || !string.Equals(payload.Scope, "direct", StringComparison.Ordinal)
+            || string.IsNullOrWhiteSpace(localIdentity))
+        {
+            return false;
+        }
+
+        string local = localIdentity.Trim();
+        string reader = payload.Identity?.Trim() ?? string.Empty;
+        string peer = payload.PeerIdentity?.Trim() ?? string.Empty;
+        if (reader.Length == 0 || peer.Length == 0 || string.Equals(reader, peer, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return string.Equals(local, reader, StringComparison.Ordinal)
+            || string.Equals(local, peer, StringComparison.Ordinal);
+    }
+
+    /// <summary>Returns <see langword="true"/> when the candidate strictly advances past the current cursor.</summary>
+    public static bool ShouldAdvance(
+        string? currentMessageId,
+        ulong? currentSeq,
+        string? candidateMessageId,
+        ulong? candidateSeq)
+    {
+        string trimmedCandidate = candidateMessageId?.Trim() ?? string.Empty;
+        if (trimmedCandidate.Length == 0)
+        {
+            return false;
+        }
+
+        string trimmedCurrent = currentMessageId?.Trim() ?? string.Empty;
+        if (trimmedCurrent.Length == 0)
+        {
+            return true;
+        }
+
+        if (currentSeq is ulong curSeq && candidateSeq is ulong candSeq)
+        {
+            return candSeq > curSeq;
+        }
+
+        if (currentSeq is null && candidateSeq is ulong positiveCandSeq && positiveCandSeq > 0)
+        {
+            return true;
+        }
+
+        // Never regress when currentSeq is known and candidate omits sequence metadata.
+        if (currentSeq is not null && candidateSeq is null)
+        {
+            return false;
+        }
+
+        return !string.Equals(trimmedCandidate, trimmedCurrent, StringComparison.Ordinal)
+            && candidateSeq is null;
+    }
+
+    /// <summary>Returns <see langword="true"/> when a cursor covers the specified message.</summary>
+    public static bool CursorCoversMessage(
+        string? cursorMessageId,
+        ulong? cursorSeq,
+        string? messageId,
+        ulong? messageSeq)
+    {
+        if (string.IsNullOrEmpty(cursorMessageId) || string.IsNullOrEmpty(messageId))
+        {
+            return false;
+        }
+
+        if (string.Equals(cursorMessageId, messageId, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (cursorSeq is ulong curSeq && curSeq > 0 && messageSeq is ulong msgSeq && msgSeq > 0)
+        {
+            return curSeq >= msgSeq;
+        }
+
+        return false;
+    }
+
+    /// <summary>Counts distinct non-self readers whose cursor covers the given channel message.</summary>
+    public static int ChannelReaderCount(
+        IEnumerable<ReadCursor>? cursors,
+        string? messageId,
+        ulong? messageSeq,
+        string? excludingIdentity)
+    {
+        if (cursors is null || string.IsNullOrEmpty(messageId))
+        {
+            return 0;
+        }
+
+        string excluded = excludingIdentity?.Trim() ?? string.Empty;
+        var readers = new HashSet<string>(StringComparer.Ordinal);
+        foreach (ReadCursor cursor in cursors)
+        {
+            string reader = cursor.Identity?.Trim() ?? string.Empty;
+            if (reader.Length == 0
+                || (excluded.Length > 0 && string.Equals(reader, excluded, StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            if (CursorCoversMessage(cursor.LastReadMessageId, cursor.LastReadSeq, messageId, messageSeq))
+            {
+                readers.Add(reader);
+            }
+        }
+
+        return readers.Count;
+    }
+
+    /// <summary>Returns <see langword="true"/> when a DM peer receipt covers the given outgoing DM message.</summary>
+    public static bool IsMessageReadByPeer(
+        PeerReadReceipt? receipt,
+        string? messageId,
+        ulong? messageSeq)
+    {
+        if (receipt is null)
+        {
+            return false;
+        }
+
+        return CursorCoversMessage(receipt.LastReadMessageId, receipt.LastReadSeq, messageId, messageSeq);
+    }
+}
 
 /// <summary>RTT latency quality buckets matching NeoMumble design tokens.</summary>
 public enum LatencyTier

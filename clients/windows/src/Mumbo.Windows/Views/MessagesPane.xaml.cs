@@ -123,6 +123,9 @@ public sealed partial class MessagesPane : UserControl
         new(StringComparer.Ordinal);
     private readonly List<string> _typingUsers = new();
     private readonly HashSet<PhotoStackControl> _focusedPhotoStacks = new();
+    private readonly HashSet<PhotoStackControl> _hoveredPhotoStacks = new();
+    private readonly HashSet<PhotoStackControl> _draggingPhotoStacks = new();
+    private readonly List<TranslateTransform> _swipeTimestampTransforms = new();
 
     private Storyboard? _typingStoryboard;
     private string _channelName = string.Empty;
@@ -131,7 +134,13 @@ public sealed partial class MessagesPane : UserControl
     private bool _isConnected;
     private bool _isAtBottom = true;
     private int _unreadCount;
+    private int _liveStreamCount;
+    private bool _isBroadcastingLive;
+    private double _timelineSwipeOffsetX;
+    private bool _sendButtonShown;
     private bool _animationsEnabled = true;
+    private TextBlock? _latestDeliveryCaptionTextBlock;
+    private ChatMessage? _latestDeliveryCaptionMessage;
 
     /// <summary>Raised when the user submits a non-empty text message (legacy text-only event).</summary>
     public event EventHandler<string>? MessageSubmitted;
@@ -150,6 +159,18 @@ public sealed partial class MessagesPane : UserControl
 
     /// <summary>Raised when keyboard focus enters or leaves an inline image card or Photo Stack.</summary>
     public event EventHandler<bool>? MediaFocusChanged;
+
+    /// <summary>Raised when the user picks Go Live / Live from the composer '+' menu.</summary>
+    public event EventHandler? GoLiveRequested;
+
+    /// <summary>Raised when the user picks Streams / Watch Live from the composer '+' menu.</summary>
+    public event EventHandler? WatchLiveRequested;
+
+    /// <summary>Raised on Photo Stack hover to prefetch <c>AttachmentVariant.Original</c>.</summary>
+    public event EventHandler<string>? PrefetchAttachmentOriginalRequested;
+
+    /// <summary>Optional callback returning the outgoing delivery caption ("Read", "Read by N", or "Delivered").</summary>
+    public Func<ChatMessage, string>? ReadReceiptCaptionProvider { get; set; }
 
     /// <summary>Provides the host window HWND required to initialize <c>FileOpenPicker</c>.</summary>
     public Func<nint>? WindowHandleProvider { get; set; }
@@ -384,20 +405,39 @@ public sealed partial class MessagesPane : UserControl
         RebuildMessageList();
     }
 
-    /// <summary>Updates the channel header title and optional topic/description snippet.</summary>
+    /// <summary>Updates the active channel name for empty-state and composer placeholder text (header bar removed in v2).</summary>
     public void SetHeader(string channelName, string? topic = null)
     {
+        _ = topic;
         _channelName = string.IsNullOrWhiteSpace(channelName) ? string.Empty : channelName.Trim();
-        ChannelNameText.Text = string.IsNullOrEmpty(_channelName) ? "No channel selected" : _channelName;
-
-        string trimmedTopic = topic?.Trim() ?? string.Empty;
-        ChannelTopicText.Text = trimmedTopic;
-        ChannelTopicText.Visibility = string.IsNullOrEmpty(trimmedTopic)
-            ? Visibility.Collapsed
-            : Visibility.Visible;
-
         UpdateEmptyStateVisuals();
         UpdateComposerState();
+    }
+
+    /// <summary>Updates the composer '+' menu live stream state and badge count.</summary>
+    public void SetLiveStreamState(int streamCount, bool isBroadcasting)
+    {
+        _liveStreamCount = Math.Max(0, streamCount);
+        _isBroadcastingLive = isBroadcasting;
+
+        PlusGoLiveMenuItem.Text = isBroadcasting ? "Live" : "Go Live…";
+        PlusGoLiveIcon.Foreground = isBroadcasting
+            ? BrushFromArgb(0xFF, 0xEB, 0x38, 0x45)
+            : _primaryTextBrush;
+
+        PlusStreamsMenuItem.Text = _liveStreamCount > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"Streams ({_liveStreamCount})")
+            : "Streams";
+
+        if (_liveStreamCount > 0)
+        {
+            PlusStreamsBadgeText.Text = UnreadBadgeFormatter.FormatBadgeText(_liveStreamCount);
+            PlusStreamsBadge.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            PlusStreamsBadge.Visibility = Visibility.Collapsed;
+        }
     }
 
     /// <summary>Replaces the displayed message history and scrolls to the latest message.</summary>
@@ -501,15 +541,24 @@ public sealed partial class MessagesPane : UserControl
     private void DisposePhotoStacks()
     {
         bool hadFocus = _focusedPhotoStacks.Count > 0;
+        _latestDeliveryCaptionTextBlock = null;
+        _latestDeliveryCaptionMessage = null;
         foreach (PhotoStackControl stack in _activePhotoStacks)
         {
             stack.GalleryRequested -= PhotoStack_GalleryRequested;
             stack.MediaFocusChanged -= PhotoStack_MediaFocusChanged;
+            stack.DragActiveChanged -= PhotoStack_DragActiveChanged;
+            stack.InteractionLockChanged -= PhotoStack_InteractionLockChanged;
+            stack.PrefetchRequested -= PhotoStack_PrefetchRequested;
             stack.CancelPendingLoads();
         }
 
         _activePhotoStacks.Clear();
         _focusedPhotoStacks.Clear();
+        _hoveredPhotoStacks.Clear();
+        _draggingPhotoStacks.Clear();
+        _swipeTimestampTransforms.Clear();
+        _timelineSwipeOffsetX = 0.0;
         if (hadFocus)
         {
             MediaFocusChanged?.Invoke(this, false);
@@ -686,6 +735,9 @@ public sealed partial class MessagesPane : UserControl
                 photoStack.Configure(attachmentIds!, LoadAttachmentBytesAsync, AttachmentMetadataProvider, _animationsEnabled);
                 photoStack.GalleryRequested += PhotoStack_GalleryRequested;
                 photoStack.MediaFocusChanged += PhotoStack_MediaFocusChanged;
+                photoStack.DragActiveChanged += PhotoStack_DragActiveChanged;
+                photoStack.InteractionLockChanged += PhotoStack_InteractionLockChanged;
+                photoStack.PrefetchRequested += PhotoStack_PrefetchRequested;
                 _activePhotoStacks.Add(photoStack);
                 contentStack.Children.Add(photoStack);
             }
@@ -716,11 +768,17 @@ public sealed partial class MessagesPane : UserControl
             }
             else if (showDelivered)
             {
-                contentStack.Children.Add(CreateDeliveredCaption());
+                string caption = ReadReceiptCaptionProvider?.Invoke(message) ?? "Delivered";
+                TextBlock captionBlock = CreateDeliveredCaption(caption);
+                _latestDeliveryCaptionTextBlock = captionBlock;
+                _latestDeliveryCaptionMessage = message;
+                contentStack.Children.Add(captionBlock);
             }
         }
 
-        // Hover-reveal short monospaced timestamp beside the bubble row.
+        // Hover-reveal / swipe-peek short monospaced timestamp beside the bubble row.
+        var timestampTransform = new TranslateTransform();
+        _swipeTimestampTransforms.Add(timestampTransform);
         var hoverTimestamp = new TextBlock
         {
             Text = WorkspaceFormatting.FormatChatTimestamp(message.SentAt),
@@ -731,6 +789,7 @@ public sealed partial class MessagesPane : UserControl
             Opacity = 0.0,
             Margin = new Thickness(8, 0, 8, 0),
             IsHitTestVisible = false,
+            RenderTransform = timestampTransform,
         };
 
         var rowGrid = new Grid
@@ -1101,9 +1160,22 @@ public sealed partial class MessagesPane : UserControl
         return geometry;
     }
 
-    private TextBlock CreateDeliveredCaption() => new()
+    /// <summary>Refreshes the latest outgoing read-receipt caption in place without rebuilding bubbles or Photo Stacks.</summary>
+    public void RefreshReadReceiptCaption()
     {
-        Text = "Delivered",
+        if (_latestDeliveryCaptionTextBlock is { } block && _latestDeliveryCaptionMessage is { } msg)
+        {
+            string next = ReadReceiptCaptionProvider?.Invoke(msg) ?? "Delivered";
+            if (!string.Equals(block.Text, next, StringComparison.Ordinal))
+            {
+                block.Text = next;
+            }
+        }
+    }
+
+    private TextBlock CreateDeliveredCaption(string caption = "Delivered") => new()
+    {
+        Text = caption,
         FontSize = 10,
         FontWeight = FontWeights.Medium,
         Foreground = _deliveredBrush,
@@ -1445,6 +1517,103 @@ public sealed partial class MessagesPane : UserControl
         }
     }
 
+    private void PhotoStack_DragActiveChanged(object? sender, bool isDragging)
+    {
+        if (sender is not PhotoStackControl stack)
+        {
+            return;
+        }
+
+        if (isDragging)
+        {
+            _draggingPhotoStacks.Add(stack);
+            ResetTimelineSwipePeek();
+        }
+        else
+        {
+            _draggingPhotoStacks.Remove(stack);
+        }
+    }
+
+    private void PhotoStack_InteractionLockChanged(object? sender, bool isLocked)
+    {
+        if (sender is not PhotoStackControl stack)
+        {
+            return;
+        }
+
+        if (isLocked)
+        {
+            _hoveredPhotoStacks.Add(stack);
+            ResetTimelineSwipePeek();
+        }
+        else
+        {
+            _hoveredPhotoStacks.Remove(stack);
+        }
+    }
+
+    private void PhotoStack_PrefetchRequested(object? sender, string attachmentId)
+    {
+        PrefetchAttachmentOriginalRequested?.Invoke(this, attachmentId);
+    }
+
+    private void MessagesScrollViewer_ManipulationDelta(object sender, ManipulationDeltaRoutedEventArgs e)
+    {
+        if (PhotoStackGestureArbiter.ShouldSuppressTimelineSwipe(
+                isPointerInsidePhotoStack: _hoveredPhotoStacks.Count > 0,
+                isDraggingPhotoStack: _draggingPhotoStacks.Count > 0,
+                isStartLocationInsidePhotoStack: IsElementInsidePhotoStack(e.OriginalSource as DependencyObject)))
+        {
+            ResetTimelineSwipePeek();
+            return;
+        }
+
+        _timelineSwipeOffsetX = PhotoStackGestureArbiter.ClampTimestampPeekOffset(
+            _timelineSwipeOffsetX + e.Delta.Translation.X);
+        ApplyTimelineSwipePeek(_timelineSwipeOffsetX);
+    }
+
+    private void MessagesScrollViewer_ManipulationCompleted(object sender, ManipulationCompletedRoutedEventArgs e)
+    {
+        ResetTimelineSwipePeek();
+    }
+
+    private void ApplyTimelineSwipePeek(double offsetX)
+    {
+        foreach (TranslateTransform t in _swipeTimestampTransforms)
+        {
+            t.X = offsetX * 0.25;
+        }
+    }
+
+    private void ResetTimelineSwipePeek()
+    {
+        if (_timelineSwipeOffsetX == 0.0)
+        {
+            return;
+        }
+
+        _timelineSwipeOffsetX = 0.0;
+        ApplyTimelineSwipePeek(0.0);
+    }
+
+    private static bool IsElementInsidePhotoStack(DependencyObject? source)
+    {
+        DependencyObject? current = source;
+        while (current is not null)
+        {
+            if (current is PhotoStackControl)
+            {
+                return true;
+            }
+
+            current = VisualTreeHelper.GetParent(current);
+        }
+
+        return false;
+    }
+
     private void BlankArea_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
         if (XamlRoot is null)
@@ -1537,7 +1706,10 @@ public sealed partial class MessagesPane : UserControl
     private void UpdateComposerState()
     {
         ComposerTextBox.IsEnabled = _isConnected;
-        AttachImageButton.IsEnabled = _isConnected && _pendingAttachments.Count < AttachmentUploadLimits.MaxAttachmentsPerMessage;
+        bool canAttach = _isConnected && _pendingAttachments.Count < AttachmentUploadLimits.MaxAttachmentsPerMessage;
+        PlusSendImageMenuItem.IsEnabled = canAttach;
+        PlusSendFileMenuItem.IsEnabled = canAttach;
+        PlusGoLiveMenuItem.IsEnabled = _isConnected;
 
         if (!string.IsNullOrWhiteSpace(_placeholderOverride))
         {
@@ -1561,15 +1733,86 @@ public sealed partial class MessagesPane : UserControl
 
     private void UpdateSendButtonEnabled()
     {
+        bool shouldShow = ComposerLayoutHelper.ShouldShowInlineSendButton(
+            ComposerTextBox.Text,
+            _pendingAttachments.Count);
         bool hasText = !string.IsNullOrWhiteSpace(ComposerTextBox.Text);
         bool hasReadyAttachments = _pendingAttachments.Any(p => p.State == PendingAttachmentState.Ready && p.Uploaded is not null);
         bool hasInFlight = _pendingAttachments.Any(p => p.State is PendingAttachmentState.Compressing or PendingAttachmentState.Uploading);
         bool enabled = _isConnected && !hasInFlight && (hasText || hasReadyAttachments);
+
         SendButton.IsEnabled = enabled;
         SendButton.Background = enabled ? _sendEnabledBg : _composerDisabledButtonBg;
         SendButton.BorderBrush = enabled ? _sendEnabledBorder : _composerDisabledButtonBorder;
         SendButtonIcon.Foreground = enabled ? _whiteBrush : _tertiaryTextBrush;
-        AttachImageButton.IsEnabled = _isConnected && _pendingAttachments.Count < AttachmentUploadLimits.MaxAttachmentsPerMessage;
+
+        double trailing = ComposerLayoutHelper.GetFieldTrailingPadding(shouldShow);
+        ComposerFieldBorder.Padding = new Thickness(ComposerLayoutHelper.TrailingInsetWhenHidden, 1, trailing, 1);
+
+        if (shouldShow != _sendButtonShown)
+        {
+            _sendButtonShown = shouldShow;
+            AnimateSendButtonVisibility(shouldShow);
+        }
+
+        bool canAttach = _isConnected && _pendingAttachments.Count < AttachmentUploadLimits.MaxAttachmentsPerMessage;
+        PlusSendImageMenuItem.IsEnabled = canAttach;
+        PlusSendFileMenuItem.IsEnabled = canAttach;
+        PlusGoLiveMenuItem.IsEnabled = _isConnected;
+    }
+
+    private void AnimateSendButtonVisibility(bool visible)
+    {
+        if (visible)
+        {
+            SendButton.Visibility = Visibility.Visible;
+        }
+
+        if (!_animationsEnabled)
+        {
+            SendButton.Opacity = visible ? 1.0 : 0.0;
+            SendButtonScaleTransform.ScaleX = visible ? 1.0 : 0.72;
+            SendButtonScaleTransform.ScaleY = visible ? 1.0 : 0.72;
+            if (!visible)
+            {
+                SendButton.Visibility = Visibility.Collapsed;
+            }
+
+            return;
+        }
+
+        var sb = new Storyboard();
+        var duration = TimeSpan.FromMilliseconds(visible ? 220 : 140);
+        var ease = new CubicEase { EasingMode = visible ? EasingMode.EaseOut : EasingMode.EaseIn };
+
+        var fade = new DoubleAnimation { To = visible ? 1.0 : 0.0, Duration = duration, EasingFunction = ease };
+        Storyboard.SetTarget(fade, SendButton);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+        sb.Children.Add(fade);
+
+        double targetScale = visible ? 1.0 : 0.72;
+        var sx = new DoubleAnimation { To = targetScale, Duration = duration, EasingFunction = ease };
+        Storyboard.SetTarget(sx, SendButtonScaleTransform);
+        Storyboard.SetTargetProperty(sx, "ScaleX");
+        sb.Children.Add(sx);
+
+        var sy = new DoubleAnimation { To = targetScale, Duration = duration, EasingFunction = ease };
+        Storyboard.SetTarget(sy, SendButtonScaleTransform);
+        Storyboard.SetTargetProperty(sy, "ScaleY");
+        sb.Children.Add(sy);
+
+        if (!visible)
+        {
+            sb.Completed += (_, _) =>
+            {
+                if (!_sendButtonShown)
+                {
+                    SendButton.Visibility = Visibility.Collapsed;
+                }
+            };
+        }
+
+        sb.Begin();
     }
 
     private void UpdateJumpToLatestVisual()
@@ -1691,6 +1934,76 @@ public sealed partial class MessagesPane : UserControl
             // Picker cancellation or restricted environment; ignore gracefully.
         }
     }
+
+    private async void PlusSendFileMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_isConnected || _pendingAttachments.Count >= AttachmentUploadLimits.MaxAttachmentsPerMessage)
+        {
+            return;
+        }
+
+        nint hwnd = WindowHandleProvider?.Invoke() ?? 0;
+        if (hwnd == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var picker = new global::Windows.Storage.Pickers.FileOpenPicker
+            {
+                ViewMode = global::Windows.Storage.Pickers.PickerViewMode.List,
+                SuggestedStartLocation = global::Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary,
+            };
+            picker.FileTypeFilter.Add("*");
+            InitializeWithWindow.Initialize(picker, hwnd);
+
+            IReadOnlyList<global::Windows.Storage.StorageFile>? files = await picker.PickMultipleFilesAsync();
+            if (files is not { Count: > 0 })
+            {
+                return;
+            }
+
+            var supportedImages = new List<global::Windows.Storage.StorageFile>();
+            int unsupportedCount = 0;
+            foreach (global::Windows.Storage.StorageFile file in files)
+            {
+                if (ClipboardPasteRouter.IsAllowedImageFileName(file.Name))
+                {
+                    supportedImages.Add(file);
+                }
+                else
+                {
+                    unsupportedCount++;
+                }
+            }
+
+            if (unsupportedCount > 0)
+            {
+                FeedbackRequested?.Invoke(
+                    this,
+                    new ComposerFeedbackEventArgs(
+                        "Unsupported file type",
+                        "Only PNG, JPEG, GIF, and WebP image files are currently supported for upload.",
+                        IsWarning: false));
+            }
+
+            if (supportedImages.Count > 0)
+            {
+                await EnqueueStorageFilesAsync(supportedImages);
+            }
+        }
+        catch (Exception)
+        {
+            // Picker cancellation or restricted environment; ignore gracefully.
+        }
+    }
+
+    private void PlusGoLiveMenuItem_Click(object sender, RoutedEventArgs e) =>
+        GoLiveRequested?.Invoke(this, EventArgs.Empty);
+
+    private void PlusStreamsMenuItem_Click(object sender, RoutedEventArgs e) =>
+        WatchLiveRequested?.Invoke(this, EventArgs.Empty);
 
     private void PaneRootGrid_DragOver(object sender, DragEventArgs e)
     {
