@@ -744,6 +744,12 @@ public sealed partial class PhotoStackControl : UserControl
                     },
                 },
             };
+            tileRetryButton.Resources["ButtonBackgroundPointerOver"] = BrushFromArgb(0xE6, 0x99, 0x1B, 0x1B);
+            tileRetryButton.Resources["ButtonBackgroundPressed"] = BrushFromArgb(0xF2, 0x7F, 0x1D, 0x1D);
+            tileRetryButton.Resources["ButtonForegroundPointerOver"] = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF);
+            tileRetryButton.Resources["ButtonForegroundPressed"] = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF);
+            tileRetryButton.Resources["ButtonBorderBrushPointerOver"] = BrushFromArgb(0x66, 0xFF, 0xFF, 0xFF);
+            tileRetryButton.Resources["ButtonBorderBrushPressed"] = BrushFromArgb(0x80, 0xFF, 0xFF, 0xFF);
             AutomationProperties.SetName(tileRetryButton, "Retry download");
             AutomationProperties.SetHelpText(tileRetryButton, "Activate to retry downloading full-resolution image");
             tileRetryButton.Click += (_, _) => RetryOriginalRequested?.Invoke(this, capturedAttachmentId);

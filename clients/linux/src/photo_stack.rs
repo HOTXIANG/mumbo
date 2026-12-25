@@ -621,6 +621,8 @@ struct LayerCardWeak {
     fail_box: glib::WeakRef<gtk::Box>,
 }
 
+type GridTileButtonMap = HashMap<String, Vec<(glib::WeakRef<gtk::Button>, String)>>;
+
 /// Holds only weak references to GTK widgets so signal closures never form an
 /// `Rc` reference cycle that leaks decoded textures after a message rebuild.
 struct DeckRuntime {
@@ -645,7 +647,7 @@ struct DeckRuntime {
     stack_root_weak: glib::WeakRef<gtk::Overlay>,
     stack_orig_badge: OriginalBadgeWeak,
     grid_orig_badges: RefCell<HashMap<String, Vec<OriginalBadgeWeak>>>,
-    grid_tile_buttons: RefCell<HashMap<String, Vec<(glib::WeakRef<gtk::Button>, String)>>>,
+    grid_tile_buttons: RefCell<GridTileButtonMap>,
     window_weak: glib::WeakRef<gtk::Widget>,
     on_open: OpenGalleryFn,
     layer_cards: RefCell<Vec<LayerCardWeak>>,
@@ -826,8 +828,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     let mut grid_fails: HashMap<String, Vec<glib::WeakRef<gtk::Box>>> = HashMap::new();
 
     let mut grid_badges_map: HashMap<String, Vec<OriginalBadgeWeak>> = HashMap::new();
-    let mut grid_buttons_map: HashMap<String, Vec<(glib::WeakRef<gtk::Button>, String)>> =
-        HashMap::new();
+    let mut grid_buttons_map: GridTileButtonMap = HashMap::new();
 
     for (idx, att_id) in ids.iter().enumerate() {
         let base_tile_label = format!("Photo {} of {count}", idx + 1);
