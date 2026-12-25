@@ -233,7 +233,68 @@ final class ChatQuickLookAndStyleTests: XCTestCase {
             XCTAssertEqual(error as? MumboPreviewExportError, .emptyData)
         }
 
+        // Non-ASCII characters are sanitized to keep the stem strictly ASCII [A-Za-z0-9_-].
+        let unicodeSanitized = MumboPreviewFileExporter.sanitizedFilename(
+            preferredName: "照片-αβγ_test.png",
+            mimeType: "image/png"
+        )
+        XCTAssertEqual(unicodeSanitized.split(separator: ".").last, "png")
+        XCTAssertTrue(
+            unicodeSanitized.dropLast(4).unicodeScalars.allSatisfy { s in
+                let v = s.value
+                return (v >= 0x30 && v <= 0x39)
+                    || (v >= 0x41 && v <= 0x5A)
+                    || (v >= 0x61 && v <= 0x7A)
+                    || v == 0x2D
+                    || v == 0x5F
+            }
+        )
+
         exporter.cleanup()
+    }
+
+    func testExporterRetainsFilesWhenCleanupOnDeinitIsDisabledAndSweepsStaleDirs() throws {
+        var exportedURL: URL?
+        var scopedDir: URL?
+        do {
+            let exporter = MumboPreviewFileExporter(
+                baseDirectory: tempRootURL,
+                registerTerminationObserver: false,
+                cleanupOnDeinit: false
+            )
+            exportedURL = try exporter.exportPreviewData(
+                Data("keep-alive".utf8),
+                preferredName: "preview",
+                mimeType: "image/png"
+            )
+            scopedDir = exporter.currentDirectoryURL
+        }
+
+        // Simulates macOS Preview.app reading the file asynchronously after a view disappears.
+        let retainedURL = try XCTUnwrap(exportedURL)
+        let retainedDir = try XCTUnwrap(scopedDir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: retainedURL.path))
+
+        // Age the abandoned directory and ensure a fresh exporter sweeps it safely.
+        let oldDate = Date().addingTimeInterval(-7200)
+        try FileManager.default.setAttributes(
+            [.modificationDate: oldDate],
+            ofItemAtPath: retainedDir.path
+        )
+
+        let freshExporter = MumboPreviewFileExporter(
+            baseDirectory: tempRootURL,
+            registerTerminationObserver: false,
+            cleanupOnDeinit: true
+        )
+        let freshURL = try freshExporter.exportPreviewData(
+            Data("fresh".utf8),
+            preferredName: "fresh",
+            mimeType: "image/png"
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: retainedDir.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: freshURL.path))
+        freshExporter.cleanup()
     }
 
     // MARK: - Chat Style & Outgoing Link Contrast

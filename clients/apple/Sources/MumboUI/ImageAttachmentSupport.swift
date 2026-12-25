@@ -643,10 +643,20 @@ public enum MumboPreviewExportError: Error, LocalizedError, Equatable, Sendable 
 /// and deterministic cleanup for native macOS Preview / iOS QuickLook presentation.
 public final class MumboPreviewFileExporter: @unchecked Sendable {
     public static let maxStemLength = 80
+    public static let directoryPrefix = "mumbo-preview-"
+    /// Process-scoped exporter used for macOS Preview (`NSWorkspace.shared.open`) so files
+    /// remain readable after a `MessagesView` disappears or switches channels, and are cleaned
+    /// up on app termination (with stale-directory sweep on next launch).
+    public static let shared = MumboPreviewFileExporter(
+        registerTerminationObserver: true,
+        cleanupOnDeinit: false
+    )
 
     private let lock = NSLock()
     private let baseDirectory: URL
     private let subdirectoryName: String
+    private let cleanupOnDeinit: Bool
+    private var didSweepStaleDirectories = false
     private var directoryURL: URL?
     private var exportedURLs: [URL] = []
     private var filenameCounter: [String: Int] = [:]
@@ -654,11 +664,13 @@ public final class MumboPreviewFileExporter: @unchecked Sendable {
 
     public init(
         baseDirectory: URL? = nil,
-        registerTerminationObserver: Bool = true
+        registerTerminationObserver: Bool = true,
+        cleanupOnDeinit: Bool = true
     ) {
         self.baseDirectory = (baseDirectory ?? FileManager.default.temporaryDirectory)
             .standardizedFileURL
-        self.subdirectoryName = "mumbo-preview-\(UUID().uuidString.lowercased())"
+        self.subdirectoryName = "\(Self.directoryPrefix)\(UUID().uuidString.lowercased())"
+        self.cleanupOnDeinit = cleanupOnDeinit
 
         if registerTerminationObserver {
             #if os(macOS)
@@ -685,7 +697,9 @@ public final class MumboPreviewFileExporter: @unchecked Sendable {
         if let observer = terminationObserver {
             NotificationCenter.default.removeObserver(observer)
         }
-        cleanup()
+        if cleanupOnDeinit {
+            cleanup()
+        }
     }
 
     /// Returns the currently active scoped export directory URL, if created.
@@ -720,11 +734,15 @@ public final class MumboPreviewFileExporter: @unchecked Sendable {
             stemPart = base
         }
 
-        // Restrict stem to safe filesystem characters (alphanumerics, hyphen, underscore, dot).
+        // Restrict stem to safe ASCII filesystem characters ([A-Za-z0-9_-]).
         var safeChars = String()
         safeChars.reserveCapacity(min(stemPart.count, maxStemLength))
         for scalar in stemPart.unicodeScalars {
-            if CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_" {
+            let v = scalar.value
+            let isASCIIAlphaNum = (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+            if isASCIIAlphaNum || v == 0x2D || v == 0x5F {
                 safeChars.append(Character(scalar))
             } else {
                 safeChars.append("_")
@@ -812,8 +830,38 @@ public final class MumboPreviewFileExporter: @unchecked Sendable {
         }
     }
 
+    /// Best-effort cleanup for abandoned `mumbo-preview-*` temp directories left behind
+    /// by a prior abnormal termination (never deletes the current active directory).
+    public func sweepStaleDirectories(olderThan maxAgeSeconds: TimeInterval = 3600) {
+        let fm = FileManager.default
+        let cutoff = Date().addingTimeInterval(-max(0, maxAgeSeconds))
+        let activeName = subdirectoryName
+        guard let entries = try? fm.contentsOfDirectory(
+            at: baseDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        for entry in entries {
+            let name = entry.lastPathComponent
+            guard name.hasPrefix(Self.directoryPrefix), name != activeName else { continue }
+            guard let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey]),
+                  values.isDirectory == true,
+                  let modified = values.contentModificationDate,
+                  modified < cutoff else {
+                continue
+            }
+            try? fm.removeItem(at: entry)
+        }
+    }
+
     private func ensureDirectoryLocked() throws -> URL {
         let fm = FileManager.default
+        if !didSweepStaleDirectories {
+            didSweepStaleDirectories = true
+            sweepStaleDirectories()
+        }
         if let existing = directoryURL, fm.fileExists(atPath: existing.path) {
             return existing
         }
@@ -901,9 +949,10 @@ public struct QuickLookPreviewSheet: UIViewControllerRepresentable {
     }
 
     public func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {
+        let urlsChanged = context.coordinator.fileURLs != fileURLs
         context.coordinator.fileURLs = fileURLs
         context.coordinator.onDismiss = onDismiss
-        if let preview = uiViewController.viewControllers.first as? QLPreviewController {
+        if urlsChanged, let preview = uiViewController.viewControllers.first as? QLPreviewController {
             preview.reloadData()
             if fileURLs.indices.contains(initialIndex) {
                 preview.currentPreviewItemIndex = initialIndex
@@ -1068,9 +1117,11 @@ public struct ImageAttachmentCardView: View {
                 maxHeight: maxHeight
             )
         }
-        return CGSize(
-            width: min(MumboImageAspectSizer.fallbackWidth, maxWidth),
-            height: min(MumboImageAspectSizer.fallbackHeight, maxHeight)
+        return MumboImageAspectSizer.fittedSize(
+            width: 0,
+            height: 0,
+            maxWidth: maxWidth,
+            maxHeight: maxHeight
         )
     }
 

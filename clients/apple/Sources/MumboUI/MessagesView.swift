@@ -321,8 +321,18 @@ public struct MessagesView: View {
             }
         }
         .onDisappear {
-            previewExporterHolder.exporter.cleanup()
+            #if os(iOS)
+            // Presenting `.fullScreenCover` can trigger `onDisappear` on the underlying
+            // view while QuickLook is still open; only clean up when no cover is active.
+            if quickLookPresentation == nil {
+                previewExporterHolder.exporter.cleanup()
+                onCleanupGalleryPreviews?()
+            }
+            #else
+            // On macOS, Preview.app reads exported files asynchronously via `MumboPreviewFileExporter.shared`
+            // and cleans up on `NSApplication.willTerminateNotification`; do not delete on view disappear.
             onCleanupGalleryPreviews?()
+            #endif
         }
     }
 
@@ -845,7 +855,11 @@ public struct MessagesView: View {
         openingAttachmentID = targetID
         previewNotice = nil
 
+        #if os(macOS)
+        let exporter = MumboPreviewFileExporter.shared
+        #else
         let exporter = previewExporterHolder.exporter
+        #endif
         let metadataSnapshot = attachmentsByID
 
         Task { @MainActor in
@@ -870,7 +884,7 @@ public struct MessagesView: View {
                 var urls: [URL] = []
                 var resolvedIndex = 0
                 for (idx, attID) in attachmentIDs.enumerated() {
-                    if attID == targetID {
+                    if idx == initialIndex {
                         resolvedIndex = urls.count
                         urls.append(fileURL)
                     } else if let siblingData = try? await onLoadAttachmentData(attID, .original),
@@ -880,9 +894,6 @@ public struct MessagesView: View {
                                 mimeType: metadataSnapshot[attID]?.mimeType
                               ) {
                         urls.append(siblingURL)
-                    } else if idx < initialIndex {
-                        // Keep resolvedIndex aligned even when an earlier sibling fails to load.
-                        continue
                     }
                 }
                 quickLookPresentation = MumboQuickLookPresentation(

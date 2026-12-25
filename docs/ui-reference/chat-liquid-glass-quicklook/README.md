@@ -47,7 +47,7 @@
 1. Creates an isolated directory under `FileManager.default.temporaryDirectory` (`mumbo-preview-<uuid>/`) with POSIX permissions **`0700`**.
 2. Sanitizes untrusted filenames via `MumboImageCompressor.sanitizedSaveFilename` plus strict character allowlist (`[A-Za-z0-9_-]`), strips path traversal (`..`, `/`, `\`), null bytes, colons, and quotes, caps stem length at `80` characters, and enforces MIME-matched extensions (`.png`, `.jpg`, `.gif`, `.webp`, `.heic`, `.tiff`, fallback `.jpg`).
 3. Verifies resolved file path stays strictly inside the scoped directory (`isURLInsideDirectory`), deduplicates collisions, and creates files directly with POSIX permissions **`0600`**.
-4. Automatically cleans up all exported files and the scoped directory on `MessagesView.onDisappear`, iOS QuickLook dismissal, `deinit`, and `NSApplication`/`UIApplication.willTerminateNotification`.
+4. Automatically cleans up exported files on iOS QuickLook dismissal (`onDismiss` / `onDisappear` only when no cover is active), `deinit` for scoped exporters, `NSApplication`/`UIApplication.willTerminateNotification` (macOS uses process-scoped `MumboPreviewFileExporter.shared` so Preview.app can finish opening and reading files across view disappear/channel switches), plus a best-effort stale-directory sweep for abandoned `mumbo-preview-*` dirs older than 1 hour.
 
 ---
 
