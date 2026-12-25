@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -63,7 +64,9 @@ sealed class ImageCompressionException(message: String, cause: Throwable? = null
 
     class ExceedsSizeLimit(val maxBytes: Int, val actualBytes: Int) :
         ImageCompressionException(
-            "Image is too large (%.1f MB; max %.1f MB).".format(
+            String.format(
+                Locale.US,
+                "Image is too large (%.1f MB; max %.1f MB).",
                 actualBytes / 1_048_576.0,
                 maxBytes / 1_048_576.0,
             ),

@@ -226,7 +226,7 @@ class MumboApiClient(
             .header("Authorization", "Bearer $cleanToken")
             .post(multipartBuilder.build())
             .build()
-        val body = execute(request)
+        val body = execute(request, cleanToken)
         return decode(AttachmentResponse.serializer(), body)
     }
 
@@ -261,7 +261,7 @@ class MumboApiClient(
                 val rawBody = res.body?.byteStream()?.use { stream ->
                     readBoundedBytes(stream, MAX_ERROR_BODY_BYTES).toString(Charsets.UTF_8)
                 }.orEmpty()
-                throw parseHttpError(res.code, res.message, rawBody)
+                throw parseHttpError(res.code, res.message, rawBody, cleanToken)
             }
             val body = res.body
                 ?: throw MumboApiException.NetworkError("Attachment response body was null")
@@ -325,7 +325,7 @@ class MumboApiClient(
             .header("Authorization", "Bearer $cleanToken")
             .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
             .build()
-        val body = execute(httpRequest)
+        val body = execute(httpRequest, cleanToken)
         return decode(MessageMutationResponse.serializer(), body)
     }
 
@@ -350,7 +350,7 @@ class MumboApiClient(
         joinToken?.trim()?.takeIf { it.isNotEmpty() }?.let {
             reqBuilder.header("Authorization", "Bearer $it")
         }
-        val body = execute(reqBuilder.build())
+        val body = execute(reqBuilder.build(), joinToken?.trim())
         return decode(MessageListResponse.serializer(), body)
     }
 
@@ -485,33 +485,39 @@ class MumboApiClient(
         return builder.build()
     }
 
-    private suspend fun execute(request: Request): String {
+    private suspend fun execute(request: Request, redactSecret: String? = null): String {
         val call = client.newCall(request)
         val response = call.await()
         return response.use { res ->
             val rawBody = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
-                throw parseHttpError(res.code, res.message, rawBody)
+                throw parseHttpError(res.code, res.message, rawBody, redactSecret)
             }
             rawBody
         }
     }
 
-    private fun parseHttpError(statusCode: Int, statusMessage: String, rawBody: String): MumboApiException.HttpError {
+    private fun parseHttpError(
+        statusCode: Int,
+        statusMessage: String,
+        rawBody: String,
+        redactSecret: String? = null,
+    ): MumboApiException.HttpError {
         val parsed = runCatching {
             json.decodeFromString(ErrorResponse.serializer(), rawBody)
         }.getOrNull()
         if (parsed != null) {
             return MumboApiException.HttpError(
                 statusCode = statusCode,
-                code = parsed.error.code,
-                detailMessage = parsed.error.message,
+                code = scrubSecret(parsed.error.code, redactSecret),
+                detailMessage = scrubSecret(parsed.error.message, redactSecret),
             )
         }
+        val fallback = rawBody.ifBlank { statusMessage.ifBlank { "Unexpected HTTP error" } }
         return MumboApiException.HttpError(
             statusCode = statusCode,
             code = "http_error",
-            detailMessage = rawBody.ifBlank { statusMessage.ifBlank { "Unexpected HTTP error" } },
+            detailMessage = scrubSecret(fallback, redactSecret),
         )
     }
 
@@ -554,6 +560,16 @@ class MumboApiClient(
         private const val MAX_SSE_BACKOFF_MS = 30_000L
         private const val MAX_ERROR_BODY_BYTES = 64 * 1024
         private val JSON_MEDIA_TYPE = JSON_MEDIA_TYPE_VALUE.toMediaType()
+        private val JWT_TOKEN_REGEX = Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
+
+        private fun scrubSecret(text: String, secret: String?): String {
+            var cleaned = text
+            val trimmed = secret?.trim()
+            if (!trimmed.isNullOrEmpty()) {
+                cleaned = cleaned.replace(trimmed, "<redacted>")
+            }
+            return JWT_TOKEN_REGEX.replace(cleaned, "<redacted>")
+        }
 
         private fun sanitizeMultipartFilename(raw: String): String {
             val cleaned = raw

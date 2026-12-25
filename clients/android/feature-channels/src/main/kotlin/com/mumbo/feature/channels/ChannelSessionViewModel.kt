@@ -76,16 +76,14 @@ class ChannelSessionViewModel(
     init {
         viewModelScope.launch {
             voiceTransport.state.collect { snapshot ->
+                var disconnectedFromActive = false
                 _uiState.update { current ->
-                    val disconnectedFromActive = when (snapshot.connectionState) {
+                    disconnectedFromActive = when (snapshot.connectionState) {
                         is VoiceConnectionState.Disconnected,
                         is VoiceConnectionState.Failed,
                         -> current.connectionState is VoiceConnectionState.Connected
 
                         else -> false
-                    }
-                    if (disconnectedFromActive) {
-                        clearSensitiveAttachmentState()
                     }
                     val nextActiveChannelId = if (disconnectedFromActive) {
                         null
@@ -104,7 +102,16 @@ class ChannelSessionViewModel(
                         selectedAudioDeviceId = snapshot.selectedAudioDeviceId,
                         voiceParticipants = snapshot.participants,
                         activeChannelId = nextActiveChannelId,
+                        pendingAttachments = if (disconnectedFromActive) {
+                            emptyList()
+                        } else {
+                            current.pendingAttachments
+                        },
                     )
+                }
+                if (disconnectedFromActive) {
+                    cancelAllAttachmentUploads()
+                    clearSensitiveAttachmentState()
                 }
             }
         }
@@ -141,9 +148,17 @@ class ChannelSessionViewModel(
     }
 
     fun connectToServer(bookmark: ServerBookmark) {
+        cancelAllAttachmentUploads()
+        clearSensitiveAttachmentState()
         viewModelScope.launch {
             _uiState.update {
-                it.copy(isLoading = true, activeBookmark = bookmark, feedback = null)
+                it.copy(
+                    isLoading = true,
+                    activeBookmark = bookmark,
+                    pendingAttachments = emptyList(),
+                    attachmentMetadataById = emptyMap(),
+                    feedback = null,
+                )
             }
             val result = runCatching {
                 val client = apiClientFactory(bookmark)
@@ -292,6 +307,7 @@ class ChannelSessionViewModel(
                     feedback = null,
                 )
             }
+            var pendingToken: String? = null
             val result = runCatching {
                 val joinToken = client.createChannelToken(
                     channelId = channel.id,
@@ -300,6 +316,7 @@ class ChannelSessionViewModel(
                         displayName = bookmark.displayName,
                     ),
                 )
+                pendingToken = joinToken.token
                 voiceTransport.connect(joinToken)
                 activeJoinToken = joinToken.token
                 if (_uiState.value.transmitMode == TransmitMode.PTT && !_uiState.value.isPttPressed) {
@@ -327,7 +344,7 @@ class ChannelSessionViewModel(
                         activeChannelId = null,
                         feedback = FeedbackMessage(
                             FeedbackType.Error,
-                            err.message ?: "Failed to join ${channel.name}",
+                            redactToken(err.message ?: "Failed to join ${channel.name}", pendingToken),
                         ),
                     )
                 }
@@ -552,7 +569,10 @@ class ChannelSessionViewModel(
         variant: AttachmentVariant = AttachmentVariant.THUMB,
     ): ByteArray {
         require(isValidAttachmentId(attachmentId)) { "Invalid attachment ID" }
-        val cached = attachmentCache.get(attachmentId, variant)
+        val bookmark = _uiState.value.activeBookmark
+        val serverUrl = bookmark?.baseUrl.orEmpty()
+        val identity = bookmark?.identity.orEmpty()
+        val cached = attachmentCache.get(attachmentId, variant, serverUrl, identity)
         val client = apiClient
         val token = activeJoinToken
         if (client == null || token.isNullOrBlank()) {
@@ -580,6 +600,8 @@ class ChannelSessionViewModel(
                         bytes = result.bytes,
                         mimeType = result.mimeType,
                         eTag = result.eTag,
+                        serverUrl = serverUrl,
+                        identity = identity,
                     )
                     result.bytes
                 }
@@ -662,7 +684,7 @@ class ChannelSessionViewModel(
                     }
                     showFeedback(
                         FeedbackType.Error,
-                        redactToken(err.message ?: "Failed to sync message to server."),
+                        redactToken(err.message ?: "Failed to sync message to server.", token),
                     )
                 }
             }
@@ -781,6 +803,7 @@ class ChannelSessionViewModel(
         val source = pendingUploadSources[localId] ?: return
         attachmentUploadJobs.remove(localId)?.cancel()
         val job = viewModelScope.launch {
+            var requestToken: String? = null
             try {
                 val compressed = imageCompressor(source.rawBytes, source.displayName, source.mimeType)
                 updatePendingAttachment(localId) {
@@ -793,6 +816,7 @@ class ChannelSessionViewModel(
                 }
                 val client = apiClient
                 val token = activeJoinToken
+                requestToken = token
                 if (client == null || token.isNullOrBlank()) {
                     updatePendingAttachment(localId) {
                         it.copy(
@@ -832,7 +856,7 @@ class ChannelSessionViewModel(
                 updatePendingAttachment(localId) {
                     it.copy(
                         status = PendingAttachmentStatus.Failed,
-                        errorMessage = redactToken(err.message ?: "Image upload failed."),
+                        errorMessage = redactToken(err.message ?: "Image upload failed.", requestToken),
                     )
                 }
             } finally {
@@ -866,9 +890,17 @@ class ChannelSessionViewModel(
         attachmentCache.clear()
     }
 
-    private fun redactToken(raw: String): String {
-        val token = activeJoinToken
-        return if (!token.isNullOrBlank()) raw.replace(token, "<redacted>") else raw
+    private fun redactToken(raw: String, explicitToken: String? = null): String {
+        var cleaned = raw
+        val reqToken = explicitToken?.trim()
+        if (!reqToken.isNullOrEmpty()) {
+            cleaned = cleaned.replace(reqToken, "<redacted>")
+        }
+        val currentToken = activeJoinToken?.trim()
+        if (!currentToken.isNullOrEmpty()) {
+            cleaned = cleaned.replace(currentToken, "<redacted>")
+        }
+        return JWT_TOKEN_REGEX.replace(cleaned, "<redacted>")
     }
 
     private fun startEventSync(client: MumboControlPlaneClient) {
@@ -983,6 +1015,7 @@ class ChannelSessionViewModel(
 
     companion object {
         private const val PRESENCE_POLL_INTERVAL_MS = 10_000L
+        private val JWT_TOKEN_REGEX = Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
 
         fun factory(
             voiceTransport: VoiceTransport,
