@@ -2543,60 +2543,12 @@ public sealed class MumboCoreTests
     [Fact]
     public async Task SessionStore_PreJoinMuteAndDeafenToggleWhileDisconnectedAndCarryOverOnJoin()
     {
-        var handler = new StubHttpMessageHandler(req =>
-        {
-            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
-            if (path == "/healthz")
-            {
-                return JsonResponse(HttpStatusCode.OK, new HealthResponse("ok"));
-            }
-
-            if (path == "/v1/server")
-            {
-                return JsonResponse(HttpStatusCode.OK, new ServerInfo(
-                    "Mumbo Dev",
-                    "0.1.0",
-                    "livekit",
-                    "root",
-                    "none",
-                    "https://livekit.example.com",
-                    "2026-01-01T00:00:00Z"));
-            }
-
-            if (path == "/v1/channels")
-            {
-                return JsonResponse(HttpStatusCode.OK, new ChannelListResponse(
-                [
-                    new Channel("root", null, "Root", 0, 100, null, "2026-01-01T00:00:00Z"),
-                    new Channel("general", "root", "General", 1, 50, null, "2026-01-01T00:00:00Z"),
-                ]));
-            }
-
-            if (path == "/v1/presence")
-            {
-                return JsonResponse(HttpStatusCode.OK, new PresenceListResponse([]));
-            }
-
-            if (path == "/v1/channels/general/join-token")
-            {
-                return JsonResponse(HttpStatusCode.OK, new JoinTokenResponse(
-                    "wss://livekit.example.com",
-                    "jwt-token",
-                    "general",
-                    "mumbo-general",
-                    "alice",
-                    "Alice",
-                    300));
-            }
-
-            return new HttpResponseMessage(HttpStatusCode.NotFound);
-        });
-
-        using var httpClient = new HttpClient(handler) { BaseAddress = new Uri("http://127.0.0.1:8080") };
+        using var http = CreateSessionHttpClient();
         var transport = new MockVoiceTransport();
         using var session = new MumboSessionStore(
             transport,
-            clientFactory: _ => new MumboApiClient(httpClient, disposeHttpClient: false));
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http));
 
         var bookmark = new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice");
         await session.ConnectAsync(bookmark);
