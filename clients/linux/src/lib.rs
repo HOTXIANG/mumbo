@@ -12,6 +12,7 @@ pub mod hotkey;
 pub mod mcp_bridge;
 pub mod state;
 pub mod voice;
+pub mod voice_ai;
 
 #[cfg(feature = "gui")]
 pub mod image_gallery;
