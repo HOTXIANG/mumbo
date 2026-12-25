@@ -220,6 +220,8 @@ public struct MumboWorkspaceView: View {
     @State private var activePage: MumboWorkspacePage
     @State private var parentForNewChannel: MumboChannel?
     @State private var channelToEdit: MumboChannel?
+    @State private var channelEditInitialTab: ChannelEditSheet.EditorTab = .general
+    @State private var showingE2EESettings = false
     @State private var channelForInfo: MumboChannel?
     @State private var channelPendingDelete: MumboChannel?
     @State private var showingConnectionStats = false
@@ -408,6 +410,9 @@ public struct MumboWorkspaceView: View {
                 StreamPanelView(store: store, channel: channel)
             }
         }
+        .sheet(isPresented: $showingE2EESettings) {
+            E2EESettingsSheet(store: store)
+        }
         .sheet(isPresented: $showingAdminAuth) {
             AdminAuthSheet(store: store)
         }
@@ -496,6 +501,7 @@ public struct MumboWorkspaceView: View {
                 channel: channel,
                 allChannels: store.channels,
                 rootChannelID: rootChannelID,
+                initialTab: channelEditInitialTab,
                 availableRoles: store.rbacRoles,
                 canEditRoleACL: store.canManageChannelACL,
                 onLoadRoleOverrides: store.isAdminAuthenticated ? { channelID in
@@ -525,6 +531,7 @@ public struct MumboWorkspaceView: View {
                     Task { await store.joinChannel(channel, isUserInitiated: true) }
                 },
                 onEdit: {
+                    channelEditInitialTab = .general
                     channelToEdit = channel
                 },
                 onTogglePin: {
@@ -617,8 +624,17 @@ public struct MumboWorkspaceView: View {
                         copyChannelLink(for: channel)
                     },
                     onEditChannel: { channel in
+                        channelEditInitialTab = .general
                         channelToEdit = channel
                     },
+                    onOpenACL: { channel in
+                        channelEditInitialTab = .roleACL
+                        channelToEdit = channel
+                    },
+                    onOpenE2EE: { _ in
+                        showingE2EESettings = true
+                    },
+                    canManageACL: store.canManageChannelACL,
                     onShowChannelInfo: { channel in
                         channelForInfo = channel
                     },
@@ -766,6 +782,7 @@ public struct MumboWorkspaceView: View {
                     }
                 )
                 .onChange(of: store.sessionScopeGeneration) { _, _ in
+                    AttachmentPrefetchCache.shared.clearAll()
                     Task { await MumboAvatarDecodeBatcher.shared.clearAll() }
                 }
                 Divider()
@@ -1218,7 +1235,33 @@ public struct MumboWorkspaceView: View {
             if let channel = selectedChannel {
                 let isJoined = (store.activeChannelID == channel.id)
                 let channelLiveStreams = store.activeLiveStreams(for: channel.id)
-                activeChannelVoiceBar(channel: channel, isJoined: isJoined)
+                let canShareScreen = isJoined && store.channelMediaACL.allowScreenShare
+                let canUseCamera = isJoined && store.channelMediaACL.allowVideo
+                let streamCount = store.byteStreams(for: channel.id).count + store.byteTransferProgress.count
+                let isLiveActive = store.isScreenShareEnabled || store.activeWhipSession != nil
+                if !store.channelSwitchTransition.isIdle {
+                    HStack(spacing: 8) {
+                        ChannelSwitchStatusCapsule(
+                            transition: store.channelSwitchTransition,
+                            onRetry: {
+                                if let targetID = store.channelSwitchTransition.targetChannelID,
+                                   let target = store.channels.first(where: { $0.id == targetID }) {
+                                    Task { await store.joinChannel(target, isUserInitiated: true) }
+                                }
+                            },
+                            onDismiss: {
+                                store.dismissChannelSwitchFailure()
+                            }
+                        )
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(.regularMaterial)
+                    .overlay(alignment: .bottom) {
+                        ChannelSwitchProgressBar(transition: store.channelSwitchTransition)
+                    }
+                }
                 if !channelLiveStreams.isEmpty || (isJoined && !store.remoteVideoTracks.isEmpty) {
                     LiveStageView(
                         channelName: channel.name,
@@ -1258,7 +1301,6 @@ public struct MumboWorkspaceView: View {
                         }
                     )
                 }
-                Divider()
                 MessagesView(
                     channel: channel,
                     messages: store.timelineMessages(for: channel.id),
@@ -1269,6 +1311,45 @@ public struct MumboWorkspaceView: View {
                     isLoadingHistory: store.isLoadingChatHistoryByChannel.contains(channel.id),
                     attachmentsByID: store.attachmentsByID,
                     directMessageTarget: directMessageTarget,
+                    channelReadCursors: store.channelReadCursors(for: channel.id),
+                    directPeerReceipt: directMessageTarget.flatMap { store.directPeerReceipt(for: $0.identity) },
+                    prefetchCache: AttachmentPrefetchCache.shared,
+                    canShareScreen: canShareScreen,
+                    canUseCamera: canUseCamera,
+                    isScreenShareEnabled: store.isScreenShareEnabled,
+                    isCameraEnabled: store.isCameraEnabled,
+                    isLiveActive: isLiveActive,
+                    streamCount: streamCount,
+                    onOpenGoLive: {
+                        store.isGoLiveSheetPresented = true
+                    },
+                    onToggleScreenShare: {
+                        Task { await store.toggleScreenShare() }
+                    },
+                    onOpenWHIP: {
+                        store.isGoLiveSheetPresented = true
+                    },
+                    onToggleCamera: {
+                        Task { await store.toggleCamera() }
+                    },
+                    onOpenStreamsPanel: {
+                        showingStreamsPanel = true
+                    },
+                    onMarkConversationRead: { messageID, seq in
+                        if let pmTarget = directMessageTarget {
+                            store.scheduleMarkDirectRead(
+                                peerIdentity: pmTarget.identity,
+                                messageID: messageID,
+                                seq: seq
+                            )
+                        } else {
+                            store.scheduleMarkChannelRead(
+                                channelID: channel.id,
+                                messageID: messageID,
+                                seq: seq
+                            )
+                        }
+                    },
                     onClearDirectMessageTarget: {
                         directMessageTarget = nil
                         store.setFocusedDirectPeer(nil)
@@ -1315,6 +1396,12 @@ public struct MumboWorkspaceView: View {
                 .task(id: channel.id) {
                     store.setFocusedChannel(channel.id)
                     await store.loadChannelHistory(channelID: channel.id)
+                    await store.refreshChannelReadCursors(channelID: channel.id)
+                }
+                .task(id: directMessageTarget?.identity) {
+                    if let peer = directMessageTarget?.identity {
+                        await store.refreshDirectReadCursor(peerIdentity: peer)
+                    }
                 }
             } else {
                 ContentUnavailableView(
@@ -1325,172 +1412,6 @@ public struct MumboWorkspaceView: View {
             }
         }
         .background(Color.secondarySystemBackground)
-    }
-
-    private func activeChannelVoiceBar(channel: MumboChannel, isJoined: Bool) -> some View {
-        let canShareScreen = isJoined && store.channelMediaACL.allowScreenShare
-        let canUseCamera = isJoined && store.channelMediaACL.allowVideo
-        let streamCount = store.byteStreams(for: channel.id).count + store.byteTransferProgress.count
-
-        return HStack(spacing: 10) {
-            Image(systemName: "number")
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(isJoined ? .green : Color.accentColor)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(channel.name)
-                    .font(.headline)
-                HStack(spacing: 8) {
-                    if !store.channelSwitchTransition.isIdle {
-                        ChannelSwitchStatusCapsule(
-                            transition: store.channelSwitchTransition,
-                            onRetry: {
-                                if let targetID = store.channelSwitchTransition.targetChannelID,
-                                   let target = store.channels.first(where: { $0.id == targetID }) {
-                                    Task { await store.joinChannel(target, isUserInitiated: true) }
-                                }
-                            },
-                            onDismiss: {
-                                store.dismissChannelSwitchFailure()
-                            }
-                        )
-                    } else {
-                        MumboConnectionBadge(
-                            connectionState: isJoined ? store.connectionState : .disconnected,
-                            channelDisplayName: isJoined ? channel.name : nil
-                        )
-                    }
-                    if !channel.description.isEmpty {
-                        Text("· \(channel.description)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-            }
-
-            Spacer()
-
-            Button {
-                channelForInfo = channel
-            } label: {
-                Image(systemName: "info.circle")
-                    .font(.caption)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Channel Info & Description")
-            .accessibilityLabel("Channel Info")
-
-            Button {
-                channelToEdit = channel
-            } label: {
-                Image(systemName: "pencil")
-                    .font(.caption)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Edit Channel")
-            .accessibilityLabel("Edit Channel")
-
-            Button {
-                store.togglePinChannel(channel.id)
-            } label: {
-                Image(systemName: store.isChannelPinned(channel.id) ? "pin.fill" : "pin")
-                    .font(.caption)
-                    .foregroundStyle(store.isChannelPinned(channel.id) ? Color.accentColor : .primary)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help(store.isChannelPinned(channel.id) ? "Unpin Channel" : "Pin Channel")
-            .accessibilityLabel(store.isChannelPinned(channel.id) ? "Unpin Channel" : "Pin Channel")
-
-            if isJoined {
-                Button {
-                    store.isGoLiveSheetPresented = true
-                } label: {
-                    Label(
-                        (store.isScreenShareEnabled || store.activeWhipSession != nil) ? "Live" : "Go Live",
-                        systemImage: "dot.radiowaves.left.and.right"
-                    )
-                    .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .tint((store.isScreenShareEnabled || store.activeWhipSession != nil) ? LiveStageVisualTokens.liveRedColor : nil)
-                .controlSize(.small)
-                .help("Broadcast screen share or WHIP stream (⌘⇧G)")
-                .accessibilityLabel("Go Live")
-
-                Button {
-                    Task { await store.toggleScreenShare() }
-                } label: {
-                    Label(
-                        store.isScreenShareEnabled ? "Stop Share" : "Share",
-                        systemImage: store.isScreenShareEnabled ? "rectangle.inset.filled.and.person.filled" : "rectangle.on.rectangle"
-                    )
-                    .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .tint(store.isScreenShareEnabled ? .accentColor : nil)
-                .controlSize(.small)
-                .disabled(!canShareScreen && !store.isScreenShareEnabled)
-                .help(canShareScreen ? "Toggle screen sharing" : "Screen sharing is disabled by channel ACL or SFU permissions")
-
-                Button {
-                    Task { await store.toggleCamera() }
-                } label: {
-                    Label(
-                        store.isCameraEnabled ? "Cam Off" : "Camera",
-                        systemImage: store.isCameraEnabled ? "video.fill" : "video.slash"
-                    )
-                    .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .tint(store.isCameraEnabled ? .accentColor : nil)
-                .controlSize(.small)
-                .disabled(!canUseCamera && !store.isCameraEnabled)
-                .help(canUseCamera ? "Toggle camera video" : "Camera video is disabled by channel ACL or SFU permissions")
-
-                Button {
-                    showingStreamsPanel = true
-                } label: {
-                    Label(
-                        streamCount > 0 ? "Streams (\(streamCount))" : "Streams",
-                        systemImage: "arrow.up.arrow.down.circle"
-                    )
-                    .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Open Text & Byte Streams panel")
-            }
-
-            if !isJoined {
-                Button {
-                    Task { await store.joinChannel(channel) }
-                } label: {
-                    Label("Join Voice", systemImage: "phone.connection")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(
-                    ChannelSwitchPresentation.isJoinButtonDisabled(
-                        channelID: channel.id,
-                        transition: store.channelSwitchTransition,
-                        isLoading: store.isLoading
-                    )
-                )
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(.regularMaterial)
-        .overlay(alignment: .bottom) {
-            if !store.channelSwitchTransition.isIdle {
-                ChannelSwitchProgressBar(transition: store.channelSwitchTransition)
-                    .padding(.horizontal, 0)
-            }
-        }
     }
 
     private func copyChannelLink(for channel: MumboChannel) {

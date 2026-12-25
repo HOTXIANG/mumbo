@@ -125,6 +125,7 @@ public struct ChannelEditSheet: View {
         channel: MumboChannel,
         allChannels: [MumboChannel],
         rootChannelID: String = "root",
+        initialTab: EditorTab = .general,
         availableRoles: [RBACRole] = [],
         canEditRoleACL: Bool = false,
         onLoadRoleOverrides: ((_ channelID: String) async -> Result<ChannelRoleOverridesResponse, MumboModerationActionError>)? = nil,
@@ -140,6 +141,7 @@ public struct ChannelEditSheet: View {
         self.canEditRoleACL = canEditRoleACL
         self.onLoadRoleOverrides = onLoadRoleOverrides
         self.onSaveRoleOverrides = onSaveRoleOverrides
+        _selectedTab = State(initialValue: (initialTab == .roleACL && canEditRoleACL) ? .roleACL : .general)
         _name = State(initialValue: channel.name)
         _description = State(initialValue: channel.description)
         _position = State(initialValue: channel.position)

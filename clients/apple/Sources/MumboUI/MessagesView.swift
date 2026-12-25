@@ -36,6 +36,79 @@ public enum MumboChatStyle {
     public static let pendingImageMaxWidth: CGFloat = MumboImageAspectSizer.pendingMaxWidth
     public static let pendingImageMaxHeight: CGFloat = MumboImageAspectSizer.pendingMaxHeight
     public static let oppositeBubbleMinSpacer: CGFloat = 48
+    public static let composerPlusButtonSize: CGFloat = 34
+    public static let composerEmbeddedSendButtonSize: CGFloat = 28
+}
+
+/// Pure, offline-testable layout policy for the Apple-First v2 iMessage composer.
+public enum MumboComposerLayout {
+    public enum PlusMenuItem: String, CaseIterable, Equatable, Sendable {
+        case goLive
+        case screenShare
+        case whipStream
+        case camera
+        case sendImage
+        case sendFile
+        case streams
+    }
+
+    /// Canonical order of actions consolidated inside the single left `+` menu.
+    public static let plusMenuItems: [PlusMenuItem] = PlusMenuItem.allCases
+
+    /// Returns whether the embedded trailing `↑` send button inside the input capsule
+    /// should be visible. Hidden when there is no trimmed draft text and no ready attachment.
+    public static func showsEmbeddedSendButton(canSubmit: Bool) -> Bool {
+        canSubmit
+    }
+
+    /// Smooth spring/fade transition animation for showing/hiding the embedded `↑` button.
+    public static func sendButtonAnimation(reduceMotion: Bool) -> Animation {
+        reduceMotion
+            ? IMessageMotionTokens.reducedMotionFade
+            : .spring(response: 0.24, dampingFraction: 0.80)
+    }
+
+    public static func isSupportedRasterImageURL(_ url: URL) -> Bool {
+        guard MumboPasteInspector.isImageFileURL(url) else { return false }
+        let ext = url.pathExtension
+        guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return false }
+        return !type.conforms(to: .svg)
+    }
+
+    public static func partitionFileSelection(_ urls: [URL]) -> (supported: [URL], unsupported: [URL]) {
+        var supported: [URL] = []
+        var unsupported: [URL] = []
+        for url in urls {
+            if isSupportedRasterImageURL(url) {
+                supported.append(url)
+            } else {
+                unsupported.append(url)
+            }
+        }
+        return (supported, unsupported)
+    }
+
+    public static var unsupportedFileNotice: String {
+        String(localized: "Only image files are supported right now (PNG, JPEG, WebP, GIF, HEIC).")
+    }
+
+    /// Builds the localized read-receipt status label text.
+    public static func readCaptionText(for caption: IMessageDeliveryCaption) -> String? {
+        switch caption {
+        case .read:
+            return String(localized: "Read")
+        case let .readBy(count):
+            return String(localized: "Read by \(count)")
+        case .delivered:
+            return String(localized: "Delivered")
+        case .sending:
+            return String(localized: "Sending…")
+        case let .failed(reason):
+            return reason
+        case .none:
+            return nil
+        }
+    }
 }
 
 /// Persistent control-plane + live LiveKit chat view with sender grouping, sticky headers,
@@ -63,6 +136,21 @@ public struct MessagesView: View {
     public let attachmentsByID: [String: MumboAttachment]
     public let directMessageTarget: DirectMessageTarget?
     public let typingParticipants: [String]
+    public let channelReadCursors: [MumboReadCursor]
+    public let directPeerReceipt: MumboPeerReadReceipt?
+    public let prefetchCache: AttachmentPrefetchCache?
+    public let canShareScreen: Bool
+    public let canUseCamera: Bool
+    public let isScreenShareEnabled: Bool
+    public let isCameraEnabled: Bool
+    public let isLiveActive: Bool
+    public let streamCount: Int
+    public let onOpenGoLive: (() -> Void)?
+    public let onToggleScreenShare: (() -> Void)?
+    public let onOpenWHIP: (() -> Void)?
+    public let onToggleCamera: (() -> Void)?
+    public let onOpenStreamsPanel: (() -> Void)?
+    public let onMarkConversationRead: ((String, UInt64?) -> Void)?
     public let onClearDirectMessageTarget: (() -> Void)?
     public let onLoadMoreHistory: (() async -> Void)?
     public let onSendMessage: (String) async -> Bool
@@ -82,14 +170,18 @@ public struct MessagesView: View {
     @State private var hoveredMessageID: UUID?
     @State private var swipeRevealOffset: CGFloat = 0
     @State private var isDraggingPhotoStack: Bool = false
+    @State private var hoveredPhotoStackIDs: Set<String> = []
+    @State private var photoStackFrames: [String: CGRect] = [:]
     @State private var knownMessageIDs: Set<UUID> = []
     @State private var hasSeededInitialMessages: Bool = false
     @State private var attachmentQueue = MumboPendingAttachmentQueue()
     @State private var activeUploadTasks: [UUID: Task<Void, Never>] = [:]
     @State private var uploadNotice: String?
     @State private var showingFileImporter: Bool = false
+    @State private var showingImageImporter: Bool = false
     #if os(iOS)
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var showingIOSPhotosPicker: Bool = false
     @State private var quickLookSession: NativeQuickLookSession?
     @State private var quickLookState = MumboQuickLookStateMachine()
     @State private var openingAttachmentID: String?
@@ -105,6 +197,7 @@ public struct MessagesView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.scenePhase) private var scenePhase
 
     private static let bottomAnchorID = "mumbo-chat-bottom-anchor"
 
@@ -123,6 +216,21 @@ public struct MessagesView: View {
         attachmentsByID: [String: MumboAttachment] = [:],
         directMessageTarget: DirectMessageTarget? = nil,
         typingParticipants: [String] = [],
+        channelReadCursors: [MumboReadCursor] = [],
+        directPeerReceipt: MumboPeerReadReceipt? = nil,
+        prefetchCache: AttachmentPrefetchCache? = nil,
+        canShareScreen: Bool = false,
+        canUseCamera: Bool = false,
+        isScreenShareEnabled: Bool = false,
+        isCameraEnabled: Bool = false,
+        isLiveActive: Bool = false,
+        streamCount: Int = 0,
+        onOpenGoLive: (() -> Void)? = nil,
+        onToggleScreenShare: (() -> Void)? = nil,
+        onOpenWHIP: (() -> Void)? = nil,
+        onToggleCamera: (() -> Void)? = nil,
+        onOpenStreamsPanel: (() -> Void)? = nil,
+        onMarkConversationRead: ((String, UInt64?) -> Void)? = nil,
         onClearDirectMessageTarget: (() -> Void)? = nil,
         onLoadMoreHistory: (() async -> Void)? = nil,
         onSendMessage: @escaping (String) async -> Bool,
@@ -143,6 +251,21 @@ public struct MessagesView: View {
         self.attachmentsByID = attachmentsByID
         self.directMessageTarget = directMessageTarget
         self.typingParticipants = typingParticipants
+        self.channelReadCursors = channelReadCursors
+        self.directPeerReceipt = directPeerReceipt
+        self.prefetchCache = prefetchCache
+        self.canShareScreen = canShareScreen
+        self.canUseCamera = canUseCamera
+        self.isScreenShareEnabled = isScreenShareEnabled
+        self.isCameraEnabled = isCameraEnabled
+        self.isLiveActive = isLiveActive
+        self.streamCount = streamCount
+        self.onOpenGoLive = onOpenGoLive
+        self.onToggleScreenShare = onToggleScreenShare
+        self.onOpenWHIP = onOpenWHIP
+        self.onToggleCamera = onToggleCamera
+        self.onOpenStreamsPanel = onOpenStreamsPanel
+        self.onMarkConversationRead = onMarkConversationRead
         self.onClearDirectMessageTarget = onClearDirectMessageTarget
         self.onLoadMoreHistory = onLoadMoreHistory
         self.onSendMessage = onSendMessage
@@ -193,10 +316,56 @@ public struct MessagesView: View {
         })?.id
     }
 
+    private var latestReadOutgoingMessageID: UUID? {
+        visibleMessages.last(where: { message in
+            guard message.senderID == localIdentity,
+                  message.kind != .systemEvent,
+                  message.deliveryState == .sent,
+                  let serverMsgID = message.serverMessageID,
+                  !serverMsgID.isEmpty else {
+                return false
+            }
+            if message.kind == .directMessage {
+                return MumboReadReceiptPolicy.isMessageReadByPeer(
+                    receipt: directPeerReceipt,
+                    messageID: serverMsgID,
+                    messageSeq: message.seq
+                )
+            }
+            return MumboReadReceiptPolicy.channelReaderCount(
+                cursors: channelReadCursors,
+                messageID: serverMsgID,
+                messageSeq: message.seq,
+                excludingIdentity: localIdentity ?? message.senderID
+            ) > 0
+        })?.id
+    }
+
+    private func reportLatestReadIfVisible() {
+        guard scenePhase == .active, isLockedToBottom else { return }
+        let targetMessage: MumboChatMessage?
+        if let pmTarget = directMessageTarget {
+            targetMessage = visibleMessages.last(where: {
+                $0.kind == .directMessage
+                    && ($0.senderID == pmTarget.identity || $0.recipientID == pmTarget.identity)
+                    && $0.serverMessageID?.isEmpty == false
+            })
+        } else {
+            targetMessage = visibleMessages.last(where: {
+                $0.kind != .systemEvent
+                    && $0.kind != .directMessage
+                    && $0.serverMessageID?.isEmpty == false
+            })
+        }
+        guard let msg = targetMessage, let serverID = msg.serverMessageID, !serverID.isEmpty else { return }
+        onMarkConversationRead?(serverID, msg.seq)
+    }
+
     public var body: some View {
         let timeline = MumboMessageGrouper.group(visibleMessages)
         let separatorIDs = computeTimeSeparatorIDs(for: timeline)
         let latestSentMineID = latestSentOutgoingMessageID
+        let latestReadMineID = latestReadOutgoingMessageID
 
         VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
@@ -238,7 +407,8 @@ public struct MessagesView: View {
                                                     messageRow(
                                                         message,
                                                         position: pos,
-                                                        latestSentOutgoingMessageID: latestSentMineID
+                                                        latestSentOutgoingMessageID: latestSentMineID,
+                                                        latestReadOutgoingMessageID: latestReadMineID
                                                     )
                                                     .modifier(
                                                         IMessageEntranceModifier(
@@ -296,10 +466,23 @@ public struct MessagesView: View {
                                 }
                         }
                     }
+                    .onPreferenceChange(PhotoStackFramesPreferenceKey.self) { frames in
+                        photoStackFrames = frames
+                    }
                     .simultaneousGesture(
-                        DragGesture(minimumDistance: 14)
+                        DragGesture(minimumDistance: 14, coordinateSpace: .named("mumbo-chat-scroll"))
                             .onChanged { value in
-                                guard !isDraggingPhotoStack else { return }
+                                let startedInStack = photoStackFrames.values.contains { $0.contains(value.startLocation) }
+                                guard IMessagePhotoStackGestureLock.shouldAllowTimelineSwipe(
+                                    isPointerInsideStack: !hoveredPhotoStackIDs.isEmpty,
+                                    isDraggingStack: isDraggingPhotoStack,
+                                    dragStartInStackBounds: startedInStack
+                                ) else {
+                                    if swipeRevealOffset != 0 {
+                                        swipeRevealOffset = 0
+                                    }
+                                    return
+                                }
                                 let dx = value.translation.width
                                 let dy = value.translation.height
                                 guard abs(dx) > abs(dy) * 1.4, dx < 0 else { return }
@@ -335,6 +518,18 @@ public struct MessagesView: View {
                             knownMessageIDs = Set(visibleMessages.map(\.id))
                             hasSeededInitialMessages = true
                         }
+                        reportLatestReadIfVisible()
+                    }
+                    .onChange(of: scenePhase) { _, newPhase in
+                        if newPhase == .active {
+                            reportLatestReadIfVisible()
+                        }
+                    }
+                    .onChange(of: channel.id) { _, _ in
+                        reportLatestReadIfVisible()
+                    }
+                    .onChange(of: directMessageTarget?.identity) { _, _ in
+                        reportLatestReadIfVisible()
                     }
                     .onPreferenceChange(BottomAnchorOffsetKey.self) { bottomMaxY in
                         guard scrollViewportHeight > 0 else { return }
@@ -345,6 +540,7 @@ public struct MessagesView: View {
                             if locked {
                                 hasUnseenBelow = false
                                 unseenCount = 0
+                                reportLatestReadIfVisible()
                             }
                         }
                     }
@@ -358,6 +554,7 @@ public struct MessagesView: View {
                             }
                             hasUnseenBelow = false
                             unseenCount = 0
+                            reportLatestReadIfVisible()
                         } else if newCount > oldCount {
                             hasUnseenBelow = true
                             unseenCount += addedCount
@@ -474,7 +671,7 @@ public struct MessagesView: View {
         }
         #endif
         .fileImporter(
-            isPresented: $showingFileImporter,
+            isPresented: $showingImageImporter,
             allowedContentTypes: [.image],
             allowsMultipleSelection: true
         ) { result in
@@ -482,6 +679,24 @@ public struct MessagesView: View {
                 enqueueFileURLs(urls)
             }
         }
+        .fileImporter(
+            isPresented: $showingFileImporter,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            if case let .success(urls) = result {
+                handleSelectedFileURLs(urls)
+            }
+        }
+        #if os(iOS)
+        .photosPicker(
+            isPresented: $showingIOSPhotosPicker,
+            selection: $selectedPhotoItems,
+            maxSelectionCount: max(1, attachmentQueue.remainingCapacity),
+            matching: .images,
+            photoLibrary: .shared()
+        )
+        #endif
         .onDisappear {
             #if os(iOS)
             // Presenting `.fullScreenCover` can trigger `onDisappear` on the underlying
@@ -730,7 +945,8 @@ public struct MessagesView: View {
     private func messageRow(
         _ message: MumboChatMessage,
         position: IMessageBubblePosition = .single,
-        latestSentOutgoingMessageID: UUID? = nil
+        latestSentOutgoingMessageID: UUID? = nil,
+        latestReadOutgoingMessageID: UUID? = nil
     ) -> some View {
         let isMine = (message.senderID == localIdentity)
         let isPM = (message.kind == .directMessage)
@@ -754,7 +970,11 @@ public struct MessagesView: View {
         let deliveryCaption = IMessageDeliveryCaption.resolve(
             for: message,
             isMine: isMine,
-            latestSentOutgoingMessageID: latestSentOutgoingMessageID
+            latestSentOutgoingMessageID: latestSentOutgoingMessageID,
+            directPeerReceipt: directPeerReceipt,
+            channelReadCursors: channelReadCursors,
+            localIdentity: localIdentity,
+            latestReadOutgoingMessageID: latestReadOutgoingMessageID
         )
         let isHoveringRow = (hoveredMessageID == message.id)
         let swipeRevealProgress = min(1.0, max(0.0, abs(swipeRevealOffset) / IMessageBubbleMetrics.swipeTimestampRevealMax))
@@ -809,6 +1029,7 @@ public struct MessagesView: View {
                             isOutgoing: isOutgoingSide,
                             openingAttachmentID: activeOpeningAttachmentID,
                             frameStore: quickLookFrameStore,
+                            prefetchCache: prefetchCache,
                             onHoverChange: { attID, hovering in
                                 #if os(macOS)
                                 if hovering {
@@ -824,6 +1045,17 @@ public struct MessagesView: View {
                                     swipeRevealOffset = 0
                                 }
                             },
+                            onInteractionLockChange: { locked in
+                                let key = message.id.uuidString
+                                if locked {
+                                    hoveredPhotoStackIDs.insert(key)
+                                    if swipeRevealOffset != 0 {
+                                        swipeRevealOffset = 0
+                                    }
+                                } else {
+                                    hoveredPhotoStackIDs.remove(key)
+                                }
+                            },
                             loadData: onLoadAttachmentData,
                             onOpenQuickLook: { groupIDs, tappedIndex in
                                 if groupIDs.indices.contains(tappedIndex) {
@@ -837,6 +1069,14 @@ public struct MessagesView: View {
                                 openAttachmentInNativeViewer(
                                     attachmentIDs: groupIDs,
                                     initialIndex: tappedIndex
+                                )
+                            }
+                        )
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: PhotoStackFramesPreferenceKey.self,
+                                    value: [message.id.uuidString: geo.frame(in: .named("mumbo-chat-scroll"))]
                                 )
                             }
                         )
@@ -920,6 +1160,19 @@ public struct MessagesView: View {
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(.secondary)
                 .padding(.top, 1)
+                .accessibilityLabel(Text("Delivered"))
+        case .read:
+            Text("Read")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.top, 1)
+                .accessibilityLabel(Text("Read"))
+        case let .readBy(count):
+            Text("Read by \(count)")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.top, 1)
+                .accessibilityLabel(Text("Read by \(count)"))
         case let .failed(reason):
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.circle.fill")
@@ -1009,63 +1262,58 @@ public struct MessagesView: View {
             }
 
             HStack(alignment: .bottom, spacing: 8) {
-                if onUploadImage != nil {
-                    #if os(iOS)
-                    PhotosPicker(
-                        selection: $selectedPhotoItems,
-                        maxSelectionCount: max(1, attachmentQueue.remainingCapacity),
-                        matching: .images,
-                        photoLibrary: .shared()
-                    ) {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(isJoined && !isSending && !attachmentQueue.isFull ? Color.primary : Color.secondary)
-                            .frame(width: MumboChatStyle.composerButtonSize, height: MumboChatStyle.composerButtonSize)
-                            .modifier(ChatCircularGlassButtonModifier())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!isJoined || isSending || attachmentQueue.isFull)
-                    .accessibilityLabel("Choose photos from library")
-                    #endif
+                composerPlusMenuButton
 
-                    Button {
-                        showingFileImporter = true
-                    } label: {
-                        Image(systemName: "photo.badge.plus")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(isJoined && !isSending && !attachmentQueue.isFull ? Color.primary : Color.secondary)
-                            .frame(width: MumboChatStyle.composerButtonSize, height: MumboChatStyle.composerButtonSize)
-                            .modifier(ChatCircularGlassButtonModifier())
+                HStack(alignment: .bottom, spacing: 6) {
+                    PasteInterceptingTextInput(
+                        text: $draftText,
+                        placeholder: composerPlaceholder,
+                        isEnabled: isJoined && !isSending,
+                        isFocused: $isComposerFocused,
+                        isQuickLookOpen: isQuickLookOpen,
+                        maxLines: 5,
+                        minHeight: max(18, MumboChatStyle.composerButtonSize - 16),
+                        accessibilityLabel: composerPlaceholder,
+                        remainingCapacity: { attachmentQueue.remainingCapacity },
+                        onSubmit: { submit() },
+                        onPasteImages: { images, totalCount in
+                            handlePastedImages(images, totalCount: totalCount)
+                        },
+                        onPasteImageURLs: { urls, totalCount in
+                            handlePastedImageURLs(urls, totalCount: totalCount)
+                        },
+                        onDismissFocus: {
+                            dismissComposerFocus()
+                        }
+                    )
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: MumboChatStyle.composerButtonSize, alignment: .leading)
+
+                    if MumboComposerLayout.showsEmbeddedSendButton(canSubmit: canSubmit) {
+                        Button {
+                            submit()
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(Color.white)
+                                .frame(
+                                    width: MumboChatStyle.composerEmbeddedSendButtonSize,
+                                    height: MumboChatStyle.composerEmbeddedSendButtonSize
+                                )
+                                .modifier(ChatSendButtonModifier(isEnabled: true))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, 3)
+                        .accessibilityLabel(Text("Send message"))
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .scale(scale: 0.72, anchor: .center).combined(with: .opacity)
+                        )
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!isJoined || isSending || attachmentQueue.isFull)
-                    .help("Attach image")
-                    .accessibilityLabel("Attach image")
                 }
-
-                PasteInterceptingTextInput(
-                    text: $draftText,
-                    placeholder: composerPlaceholder,
-                    isEnabled: isJoined && !isSending,
-                    isFocused: $isComposerFocused,
-                    isQuickLookOpen: isQuickLookOpen,
-                    maxLines: 5,
-                    minHeight: max(18, MumboChatStyle.composerButtonSize - 16),
-                    accessibilityLabel: composerPlaceholder,
-                    remainingCapacity: { attachmentQueue.remainingCapacity },
-                    onSubmit: { submit() },
-                    onPasteImages: { images, totalCount in
-                        handlePastedImages(images, totalCount: totalCount)
-                    },
-                    onPasteImageURLs: { urls, totalCount in
-                        handlePastedImageURLs(urls, totalCount: totalCount)
-                    },
-                    onDismissFocus: {
-                        dismissComposerFocus()
-                    }
-                )
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.leading, 14)
+                .padding(.trailing, MumboComposerLayout.showsEmbeddedSendButton(canSubmit: canSubmit) ? 4 : 14)
                 .frame(minHeight: MumboChatStyle.composerButtonSize)
                 .contentShape(RoundedRectangle(cornerRadius: MumboChatStyle.composerFieldCornerRadius, style: .continuous))
                 .onTapGesture {
@@ -1074,19 +1322,10 @@ public struct MessagesView: View {
                     }
                 }
                 .modifier(ChatComposerFieldGlassModifier(isFocused: isComposerFocused))
-
-                Button {
-                    submit()
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(canSubmit ? Color.white : Color.secondary.opacity(0.75))
-                        .frame(width: MumboChatStyle.composerButtonSize, height: MumboChatStyle.composerButtonSize)
-                        .modifier(ChatSendButtonModifier(isEnabled: canSubmit))
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSubmit)
-                .accessibilityLabel("Send message")
+                .animation(
+                    MumboComposerLayout.sendButtonAnimation(reduceMotion: reduceMotion),
+                    value: canSubmit
+                )
             }
         }
         .padding(.horizontal, MumboChatStyle.composerHorizontalPadding)
@@ -1109,6 +1348,128 @@ public struct MessagesView: View {
                 .allowsHitTesting(false)
             }
         }
+    }
+
+    private var composerPlusMenuButton: some View {
+        let canAttach = onUploadImage != nil && isJoined && !isSending && !attachmentQueue.isFull
+        return ZStack(alignment: .topTrailing) {
+            Menu {
+                if let onOpenGoLive {
+                    Button {
+                        onOpenGoLive()
+                    } label: {
+                        Label(isLiveActive ? "Live" : "Go Live", systemImage: "dot.radiowaves.left.and.right")
+                    }
+                    .disabled(!isJoined)
+                }
+
+                if let onToggleScreenShare {
+                    Button {
+                        onToggleScreenShare()
+                    } label: {
+                        Label(
+                            isScreenShareEnabled ? "Stop Share" : "Share Screen",
+                            systemImage: isScreenShareEnabled ? "rectangle.inset.filled.and.person.filled" : "rectangle.on.rectangle"
+                        )
+                    }
+                    .disabled(!isJoined || (!canShareScreen && !isScreenShareEnabled))
+                }
+
+                if let onOpenWHIP {
+                    Button {
+                        onOpenWHIP()
+                    } label: {
+                        Label("WHIP Stream", systemImage: "antenna.radiowaves.left.and.right")
+                    }
+                    .disabled(!isJoined)
+                }
+
+                if let onToggleCamera {
+                    Button {
+                        onToggleCamera()
+                    } label: {
+                        Label(
+                            isCameraEnabled ? "Cam Off" : "Camera",
+                            systemImage: isCameraEnabled ? "video.fill" : "video.slash"
+                        )
+                    }
+                    .disabled(!isJoined || (!canUseCamera && !isCameraEnabled))
+                }
+
+                if onUploadImage != nil {
+                    Divider()
+                    #if os(iOS)
+                    Button {
+                        showingIOSPhotosPicker = true
+                    } label: {
+                        Label("Photo Library", systemImage: "photo.on.rectangle.angled")
+                    }
+                    .disabled(!canAttach)
+                    #endif
+
+                    Button {
+                        showingImageImporter = true
+                    } label: {
+                        Label("Send Image", systemImage: "photo.badge.plus")
+                    }
+                    .disabled(!canAttach)
+
+                    Button {
+                        showingFileImporter = true
+                    } label: {
+                        Label("Send File", systemImage: "paperclip")
+                    }
+                    .disabled(!canAttach)
+                }
+
+                if let onOpenStreamsPanel {
+                    Divider()
+                    Button {
+                        onOpenStreamsPanel()
+                    } label: {
+                        Label(
+                            streamCount > 0 ? "Streams (\(streamCount))" : "Streams",
+                            systemImage: "arrow.up.arrow.down.circle"
+                        )
+                    }
+                    .disabled(!isJoined)
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(isLiveActive ? LiveStageVisualTokens.liveRedColor : (isJoined ? Color.primary : Color.secondary))
+                    .frame(
+                        width: MumboChatStyle.composerPlusButtonSize,
+                        height: MumboChatStyle.composerPlusButtonSize
+                    )
+                    .contentShape(Circle())
+            }
+            #if os(macOS)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            #endif
+            .buttonStyle(.plain)
+            .frame(
+                width: MumboChatStyle.composerPlusButtonSize,
+                height: MumboChatStyle.composerPlusButtonSize
+            )
+            .modifier(ChatCircularGlassButtonModifier())
+            .help("Add attachment or media action")
+            .accessibilityLabel(Text("Add"))
+
+            if streamCount > 0 {
+                Text(streamCount > 99 ? "99+" : "\(streamCount)")
+                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, streamCount > 9 ? 4 : 0)
+                    .frame(minWidth: 15, minHeight: 15)
+                    .background(Color.accentColor, in: Capsule())
+                    .offset(x: 4, y: -4)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .fixedSize()
     }
 
     private func pendingAttachmentTile(_ item: PendingAttachmentQueueItem) -> some View {
@@ -1387,6 +1748,17 @@ public struct MessagesView: View {
                 attachmentQueue.restoreItems(savedItems)
             }
             isSending = false
+        }
+    }
+
+    private func handleSelectedFileURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let partitioned = MumboComposerLayout.partitionFileSelection(urls)
+        if !partitioned.unsupported.isEmpty {
+            uploadNotice = MumboComposerLayout.unsupportedFileNotice
+        }
+        if !partitioned.supported.isEmpty {
+            enqueueFileURLs(partitioned.supported)
         }
     }
 
@@ -2083,5 +2455,12 @@ private struct BottomAnchorOffsetKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = nextValue()
+    }
+}
+
+private struct PhotoStackFramesPreferenceKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
     }
 }

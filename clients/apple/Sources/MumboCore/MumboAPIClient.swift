@@ -104,8 +104,13 @@ public struct MumboAPIClient: Sendable {
         try await send(method: "GET", path: "api/v1/server")
     }
 
-    public func listChannels() async throws -> [MumboChannel] {
-        let response: ChannelsResponse = try await send(method: "GET", path: "api/v1/channels")
+    public func listChannels(bearerToken: String? = nil) async throws -> [MumboChannel] {
+        let data = try await perform(
+            method: "GET",
+            path: "api/v1/channels",
+            bearerToken: bearerToken
+        )
+        let response = try decode(ChannelsResponse.self, from: data)
         return response.channels
     }
 
@@ -114,28 +119,48 @@ public struct MumboAPIClient: Sendable {
         return response.participants
     }
 
+    /// Builds the `GET /api/v1/events` `URLRequest` using header-only Bearer authentication
+    /// (never appending tokens to query parameters).
+    public func makeEventStreamRequest(
+        lastEventID: String? = nil,
+        bearerToken: String? = nil
+    ) throws -> URLRequest {
+        let trimmedBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(trimmedBase)/api/v1/events") else {
+            throw MumboAPIError.invalidURL("\(trimmedBase)/api/v1/events")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = .infinity
+        if let lastEventID, !lastEventID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            request.setValue(lastEventID.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "Last-Event-ID")
+        }
+        if let bearerToken {
+            let trimmed = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                request.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
+            }
+        }
+        return request
+    }
+
     /// Subscribes to the real-time Server-Sent Events stream at `GET /api/v1/events`.
-    /// Yields `MumboServerEvent` frames for channel mutations, presence updates, and `lag`.
+    /// Yields `MumboServerEvent` frames for channel mutations, presence updates, read receipts, and `lag`.
+    /// Passes optional `bearerToken` strictly via the `Authorization: Bearer` header (never query string).
     public func streamEvents(
-        lastEventID: String? = nil
+        lastEventID: String? = nil,
+        bearerToken: String? = nil
     ) -> AsyncThrowingStream<MumboServerEvent, Error> {
         let session = self.session
         let decoder = self.decoder
-        let baseURL = self.baseURL
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let trimmedBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                    guard let url = URL(string: "\(trimmedBase)/api/v1/events") else {
-                        throw MumboAPIError.invalidURL("\(trimmedBase)/api/v1/events")
-                    }
-                    var request = URLRequest(url: url)
-                    request.httpMethod = "GET"
-                    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    request.timeoutInterval = .infinity
-                    if let lastEventID, !lastEventID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        request.setValue(lastEventID.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "Last-Event-ID")
-                    }
+                    let request = try self.makeEventStreamRequest(
+                        lastEventID: lastEventID,
+                        bearerToken: bearerToken
+                    )
 
                     let (bytes, response) = try await session.bytes(for: request)
                     guard let http = response as? HTTPURLResponse else {
@@ -456,7 +481,7 @@ public struct MumboAPIClient: Sendable {
         before: String? = nil,
         limit: Int = 50,
         bearerToken: String
-    ) async throws -> MessageListResponse {
+    ) async throws -> DirectMessageListResponse {
         let encodedPeer = peerIdentity.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? peerIdentity
         let path = Self.appendPaginationQuery(path: "api/v1/direct-messages/\(encodedPeer)", before: before, limit: limit)
         let data = try await perform(
@@ -465,7 +490,7 @@ public struct MumboAPIClient: Sendable {
             cachePolicy: .reloadIgnoringLocalCacheData,
             bearerToken: bearerToken
         )
-        return try decode(MessageListResponse.self, from: data)
+        return try decode(DirectMessageListResponse.self, from: data)
     }
 
     public func sendDirectMessage(
@@ -512,6 +537,51 @@ public struct MumboAPIClient: Sendable {
             bearerToken: bearerToken
         )
         return try decode(MumboReadCursor.self, from: data)
+    }
+
+    public func listChannelReadCursors(
+        channelID: String,
+        bearerToken: String
+    ) async throws -> MumboChannelReadCursorsResponse {
+        let encodedID = channelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelID
+        let data = try await perform(
+            method: "GET",
+            path: "api/v1/channels/\(encodedID)/read-cursors",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(MumboChannelReadCursorsResponse.self, from: data)
+    }
+
+    public func getDirectReadCursor(
+        peerIdentity: String,
+        bearerToken: String
+    ) async throws -> MumboDirectReadCursorResponse {
+        let encodedPeer = peerIdentity.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? peerIdentity
+        let data = try await perform(
+            method: "GET",
+            path: "api/v1/direct-messages/\(encodedPeer)/read-cursor",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(MumboDirectReadCursorResponse.self, from: data)
+    }
+
+    public func setDirectReadCursor(
+        peerIdentity: String,
+        request: SetReadCursorRequest,
+        bearerToken: String
+    ) async throws -> MumboDirectReadCursorResponse {
+        let encodedPeer = peerIdentity.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? peerIdentity
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "PUT",
+            path: "api/v1/direct-messages/\(encodedPeer)/read-cursor",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(MumboDirectReadCursorResponse.self, from: data)
     }
 
     // MARK: - Admin Auth, Moderation, Bans, Registered Users & Channel Role/ACL
