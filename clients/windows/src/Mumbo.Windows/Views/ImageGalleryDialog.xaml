@@ -25,7 +25,15 @@
           MinHeight="500"
           Background="#FF000000"
           IsTabStop="True"
+          Opacity="1"
+          RenderTransformOrigin="0.5,0.5"
           RowSpacing="0">
+        <Grid.RenderTransform>
+            <TransformGroup>
+                <ScaleTransform x:Name="GalleryScaleTransform" ScaleX="1" ScaleY="1" />
+                <TranslateTransform x:Name="GalleryTranslateTransform" X="0" Y="0" />
+            </TransformGroup>
+        </Grid.RenderTransform>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -182,7 +190,7 @@
                        VerticalAlignment="Center" />
 
             <TextBlock Grid.Column="2"
-                       Text="Double-click to zoom · Esc to close"
+                       Text="Double-click to zoom · Space / Esc to close"
                        FontSize="11"
                        Foreground="#8CFFFFFF"
                        VerticalAlignment="Center" />

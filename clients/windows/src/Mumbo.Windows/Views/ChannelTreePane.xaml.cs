@@ -5,6 +5,8 @@ using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Mumbo.Core.Models;
@@ -237,6 +239,52 @@ public sealed partial class ChannelTreePane : UserControl
 
         _searchQuery = SearchBox.Text ?? string.Empty;
         RebuildOrUpdateInPlace(forceRebuild: true);
+    }
+
+    private void BlankArea_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (XamlRoot is null)
+        {
+            return;
+        }
+
+        bool isSearchFocused = ReferenceEquals(FocusManager.GetFocusedElement(XamlRoot), SearchBox);
+        if (!isSearchFocused)
+        {
+            return;
+        }
+
+        DependencyObject? current = e.OriginalSource as DependencyObject;
+        bool insideInput = false;
+        bool insideInteractive = false;
+        while (current is not null)
+        {
+            if (current is TextBox)
+            {
+                insideInput = true;
+                break;
+            }
+
+            if (current is ButtonBase or ScrollBar or FlyoutPresenter)
+            {
+                insideInteractive = true;
+                break;
+            }
+
+            // Preserve single/double click on channel and participant row cards.
+            if (current is Border border && border.ContextFlyout is not null)
+            {
+                insideInteractive = true;
+                break;
+            }
+
+            current = VisualTreeHelper.GetParent(current);
+        }
+
+        if (QuickLookKeyboardGuard.ShouldClearFocusOnBlankPointer(insideInput, insideInteractive, hasActiveTextSelection: false))
+        {
+            SidebarFocusSink.Focus(FocusState.Programmatic);
+        }
     }
 
     private void RebuildOrUpdateInPlace(bool forceRebuild)

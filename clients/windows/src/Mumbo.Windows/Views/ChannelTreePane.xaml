@@ -20,13 +20,24 @@
             Padding="12,10,12,10"
             Background="{StaticResource TreePaneBgBrush}"
             BorderBrush="{StaticResource TreePaneBorderBrush}"
-            BorderThickness="1">
+            BorderThickness="1"
+            PointerPressed="BlankArea_PointerPressed">
         <Grid RowSpacing="8">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
+
+            <!-- Zero-size focus sink used to blur SearchBox when clicking blank sidebar whitespace -->
+            <ContentControl x:Name="SidebarFocusSink"
+                            Width="0"
+                            Height="0"
+                            Opacity="0"
+                            IsHitTestVisible="False"
+                            IsTabStop="True"
+                            TabIndex="9999"
+                            UseSystemFocusVisuals="False" />
 
             <!-- Row 0: Live Search / Filter Box -->
             <Grid Grid.Row="0">
@@ -77,8 +88,10 @@
             <!-- Row 2: Scrollable Channel & Participant Tree -->
             <Grid Grid.Row="2">
                 <ScrollViewer x:Name="TreeScrollViewer"
+                              Background="Transparent"
                               VerticalScrollBarVisibility="Auto"
-                              HorizontalScrollBarVisibility="Disabled">
+                              HorizontalScrollBarVisibility="Disabled"
+                              PointerPressed="BlankArea_PointerPressed">
                     <StackPanel x:Name="TreeItemsPanel"
                                 Spacing="6"
                                 Padding="0,0,2,8" />

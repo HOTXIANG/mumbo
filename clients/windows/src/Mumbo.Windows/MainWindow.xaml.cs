@@ -58,6 +58,7 @@ public sealed partial class MainWindow : Window
     private bool _compactShowingMessages;
     private bool _isLiveStageFullscreen;
     private bool _isDialogOpen;
+    private bool _isGalleryOpen;
     private bool _isHotKeyPttActive;
     private bool _isEnforcingMinSize;
     private bool _isClosed;
@@ -222,6 +223,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.AttachmentMetadataProvider = _session.GetAttachmentMetadata;
         MessagesPane.MessageWithAttachmentsSubmitted += MessagesPane_MessageWithAttachmentsSubmitted;
         MessagesPane.AttachmentGalleryRequested += MessagesPane_AttachmentGalleryRequested;
+        MessagesPane.FeedbackRequested += MessagesPane_FeedbackRequested;
 
         ToastBanner.Dismissed += ToastBanner_Dismissed;
         FloatingPtt.PttPressed += FloatingPtt_PttPressed;
@@ -253,6 +255,7 @@ public sealed partial class MainWindow : Window
 
         MessagesPane.MessageWithAttachmentsSubmitted -= MessagesPane_MessageWithAttachmentsSubmitted;
         MessagesPane.AttachmentGalleryRequested -= MessagesPane_AttachmentGalleryRequested;
+        MessagesPane.FeedbackRequested -= MessagesPane_FeedbackRequested;
         MessagesPane.WindowHandleProvider = null;
         MessagesPane.UploadAttachmentAsync = null;
         MessagesPane.LoadAttachmentBytesAsync = null;
@@ -425,6 +428,7 @@ public sealed partial class MainWindow : Window
         DispatcherQueue?.TryEnqueue(async () =>
         {
             if (_isClosed
+                || QuickLookKeyboardGuard.ShouldSuppressGlobalPttForQuickLook(_isGalleryOpen, MessagesPane.IsMediaFocused)
                 || _session.TransmitMode != TransmitMode.PushToTalk
                 || _session.VoiceState != VoiceConnectionState.Connected
                 || _session.IsMuted
@@ -962,10 +966,24 @@ public sealed partial class MainWindow : Window
                 MessagesPane.ClearPendingAttachments();
             }
 
+            bool canIncrementalAppend =
+                !channelChanged
+                && _lastMessagesCount >= 0
+                && messages.Count == _lastMessagesCount + 1
+                && !string.IsNullOrEmpty(_lastMessageId)
+                && string.Equals(messages[^2].Id, _lastMessageId, StringComparison.Ordinal);
+
             _lastMessagesChannelId = selected.Id;
             _lastMessagesCount = messages.Count;
             _lastMessageId = latestId;
-            MessagesPane.SetMessages(messages, _session.ActiveBookmark?.Identity);
+            if (canIncrementalAppend)
+            {
+                MessagesPane.AppendMessage(messages[^1], _session.ActiveBookmark?.Identity);
+            }
+            else
+            {
+                MessagesPane.SetMessages(messages, _session.ActiveBookmark?.Identity);
+            }
         }
     }
 
@@ -1812,19 +1830,54 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void MessagesPane_FeedbackRequested(object? sender, ComposerFeedbackEventArgs e)
+    {
+        ToastBanner.Show(e.IsWarning ? ToastKind.Info : ToastKind.Error, e.Title, e.Message);
+    }
+
     private async void MessagesPane_AttachmentGalleryRequested(object? sender, AttachmentGalleryRequest request)
     {
-        if (request.AttachmentIds.Count == 0)
+        if (request.AttachmentIds.Count == 0 || _isGalleryOpen)
         {
             return;
         }
 
-        var dialog = new ImageGalleryDialog(
-            attachmentIds: request.AttachmentIds,
-            initialIndex: request.InitialIndex,
-            metadataProvider: _session.GetAttachmentMetadata,
-            loadDataAsync: (id, variant, ct) => _session.LoadAttachmentBytesAsync(id, variant, ct));
-        await ShowDialogSafeAsync(dialog);
+        _isGalleryOpen = true;
+        Control? origin = request.OriginElement;
+        try
+        {
+            var dialog = new ImageGalleryDialog(
+                attachmentIds: request.AttachmentIds,
+                initialIndex: request.InitialIndex,
+                metadataProvider: _session.GetAttachmentMetadata,
+                loadDataAsync: (id, variant, ct) => _session.LoadAttachmentBytesAsync(id, variant, ct),
+                onCleanup: () =>
+                {
+                    if (origin is not null && !_isClosed && DispatcherQueue is { } queue)
+                    {
+                        queue.TryEnqueue(() =>
+                        {
+                            try
+                            {
+                                if (origin.IsLoaded)
+                                {
+                                    origin.Focus(FocusState.Programmatic);
+                                }
+                            }
+                            catch
+                            {
+                                // Element may have been detached during message refresh.
+                            }
+                        });
+                    }
+                },
+                originBounds: request.OriginBounds);
+            await ShowDialogSafeAsync(dialog);
+        }
+        finally
+        {
+            _isGalleryOpen = false;
+        }
     }
 
     // -------------------------------------------------------------------------

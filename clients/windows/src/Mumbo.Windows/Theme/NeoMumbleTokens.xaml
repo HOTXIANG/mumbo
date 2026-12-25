@@ -81,6 +81,22 @@
             <SolidColorBrush x:Key="NeoChatComposerButtonBorderBrush" Color="#1A000000" />
             <Color x:Key="NeoChatComposerFadeTopColor">#00F5F5F7</Color>
             <Color x:Key="NeoChatComposerFadeBottomColor">#F2F5F5F7</Color>
+            <SolidColorBrush x:Key="NeoChatTimeSeparatorBrush" Color="#B83C3C43" />
+            <SolidColorBrush x:Key="NeoChatDeliveredBrush" Color="#B83C3C43" />
+            <SolidColorBrush x:Key="NeoChatFailedCaptionBrush" Color="#FFD70015" />
+            <SolidColorBrush x:Key="NeoChatTypingCapsuleBgBrush" Color="#E6FFFFFF" />
+            <SolidColorBrush x:Key="NeoChatTypingCapsuleBorderBrush" Color="#14000000" />
+            <SolidColorBrush x:Key="NeoChatTypingDotBrush" Color="#FF3A3A3C" />
+            <SolidColorBrush x:Key="NeoPhotoBadgeBgBrush" Color="#A6000000" />
+            <SolidColorBrush x:Key="NeoPhotoBadgeBorderBrush" Color="#40FFFFFF" />
+            <SolidColorBrush x:Key="NeoPhotoBadgeFgBrush" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="NeoPhotoSingleStrokeBrush" Color="#14000000" />
+            <SolidColorBrush x:Key="NeoPhotoStackShadowBrush" Color="#24000000" />
+            <SolidColorBrush x:Key="NeoPhotoGridHeaderBgBrush" Color="#14000000" />
+            <SolidColorBrush x:Key="NeoPhotoGridHeaderFgBrush" Color="#FF1C1C1E" />
+            <SolidColorBrush x:Key="NeoScrollBottomBgBrush" Color="#E6FFFFFF" />
+            <SolidColorBrush x:Key="NeoScrollBottomBorderBrush" Color="#1A000000" />
+            <SolidColorBrush x:Key="NeoScrollBottomFgBrush" Color="#FF1C1C1E" />
 
             <!-- Cross-Platform Neutral Grays (PlatformTypes.swift: systemGray..systemGray5) -->
             <Color x:Key="NeoSystemGrayColor">#FF8E8E93</Color>
@@ -227,6 +243,22 @@
             <SolidColorBrush x:Key="NeoChatComposerButtonBorderBrush" Color="#24FFFFFF" />
             <Color x:Key="NeoChatComposerFadeTopColor">#00161618</Color>
             <Color x:Key="NeoChatComposerFadeBottomColor">#F2161618</Color>
+            <SolidColorBrush x:Key="NeoChatTimeSeparatorBrush" Color="#FFA1A1AA" />
+            <SolidColorBrush x:Key="NeoChatDeliveredBrush" Color="#B3EBEBF5" />
+            <SolidColorBrush x:Key="NeoChatFailedCaptionBrush" Color="#FFFF6961" />
+            <SolidColorBrush x:Key="NeoChatTypingCapsuleBgBrush" Color="#CC2C2C30" />
+            <SolidColorBrush x:Key="NeoChatTypingCapsuleBorderBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoChatTypingDotBrush" Color="#FFEBEBF5" />
+            <SolidColorBrush x:Key="NeoPhotoBadgeBgBrush" Color="#A6000000" />
+            <SolidColorBrush x:Key="NeoPhotoBadgeBorderBrush" Color="#40FFFFFF" />
+            <SolidColorBrush x:Key="NeoPhotoBadgeFgBrush" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="NeoPhotoSingleStrokeBrush" Color="#24FFFFFF" />
+            <SolidColorBrush x:Key="NeoPhotoStackShadowBrush" Color="#59000000" />
+            <SolidColorBrush x:Key="NeoPhotoGridHeaderBgBrush" Color="#26FFFFFF" />
+            <SolidColorBrush x:Key="NeoPhotoGridHeaderFgBrush" Color="#FFF5F5F7" />
+            <SolidColorBrush x:Key="NeoScrollBottomBgBrush" Color="#CC2C2C30" />
+            <SolidColorBrush x:Key="NeoScrollBottomBorderBrush" Color="#24FFFFFF" />
+            <SolidColorBrush x:Key="NeoScrollBottomFgBrush" Color="#FFF5F5F7" />
 
             <!-- Cross-Platform Neutral Grays (PlatformTypes.swift: systemGray..systemGray5) -->
             <Color x:Key="NeoSystemGrayColor">#FF8E8E93</Color>
@@ -368,6 +400,22 @@
             <SolidColorBrush x:Key="NeoChatComposerButtonBorderBrush" Color="#24FFFFFF" />
             <Color x:Key="NeoChatComposerFadeTopColor">#00161618</Color>
             <Color x:Key="NeoChatComposerFadeBottomColor">#F2161618</Color>
+            <SolidColorBrush x:Key="NeoChatTimeSeparatorBrush" Color="#FFA1A1AA" />
+            <SolidColorBrush x:Key="NeoChatDeliveredBrush" Color="#B3EBEBF5" />
+            <SolidColorBrush x:Key="NeoChatFailedCaptionBrush" Color="#FFFF6961" />
+            <SolidColorBrush x:Key="NeoChatTypingCapsuleBgBrush" Color="#CC2C2C30" />
+            <SolidColorBrush x:Key="NeoChatTypingCapsuleBorderBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoChatTypingDotBrush" Color="#FFEBEBF5" />
+            <SolidColorBrush x:Key="NeoPhotoBadgeBgBrush" Color="#A6000000" />
+            <SolidColorBrush x:Key="NeoPhotoBadgeBorderBrush" Color="#40FFFFFF" />
+            <SolidColorBrush x:Key="NeoPhotoBadgeFgBrush" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="NeoPhotoSingleStrokeBrush" Color="#24FFFFFF" />
+            <SolidColorBrush x:Key="NeoPhotoStackShadowBrush" Color="#59000000" />
+            <SolidColorBrush x:Key="NeoPhotoGridHeaderBgBrush" Color="#26FFFFFF" />
+            <SolidColorBrush x:Key="NeoPhotoGridHeaderFgBrush" Color="#FFF5F5F7" />
+            <SolidColorBrush x:Key="NeoScrollBottomBgBrush" Color="#CC2C2C30" />
+            <SolidColorBrush x:Key="NeoScrollBottomBorderBrush" Color="#24FFFFFF" />
+            <SolidColorBrush x:Key="NeoScrollBottomFgBrush" Color="#FFF5F5F7" />
 
             <Color x:Key="NeoSystemGrayColor">#FF8E8E93</Color>
             <Color x:Key="NeoSystemGray2Color">#A68E8E93</Color>
@@ -448,7 +496,14 @@
     <CornerRadius x:Key="NeoDropHighlightCornerRadius">12</CornerRadius>
     <CornerRadius x:Key="NeoFavCardCornerRadius">18</CornerRadius>
     <CornerRadius x:Key="NeoChatBubbleCornerRadius">18</CornerRadius>
+    <x:Double x:Key="NeoChatBubbleOuterRadius">18</x:Double>
+    <x:Double x:Key="NeoChatBubbleGroupedRadius">5</x:Double>
+    <x:Double x:Key="NeoChatTailWidth">7</x:Double>
+    <x:Double x:Key="NeoChatTailHeight">11</x:Double>
+    <x:Double x:Key="NeoScrollToBottomSize">36</x:Double>
     <CornerRadius x:Key="NeoChatImageCornerRadius">16</CornerRadius>
+    <CornerRadius x:Key="NeoChatPhotoStackCornerRadius">18</CornerRadius>
+    <CornerRadius x:Key="NeoChatPhotoGridTileCornerRadius">12</CornerRadius>
     <CornerRadius x:Key="NeoChatPendingThumbCornerRadius">12</CornerRadius>
     <CornerRadius x:Key="NeoComposerCornerRadius">20</CornerRadius>
     <CornerRadius x:Key="NeoToastCornerRadius">24</CornerRadius>

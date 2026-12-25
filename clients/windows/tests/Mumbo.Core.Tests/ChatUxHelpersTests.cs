@@ -1,0 +1,340 @@
+using Mumbo.Core.Models;
+using Xunit;
+
+namespace Mumbo.Core.Tests;
+
+public sealed class ChatUxHelpersTests
+{
+    private static readonly DateTimeOffset BaseTime = new(2026, 6, 15, 14, 0, 0, TimeSpan.Zero);
+
+    private static ChatMessage Msg(
+        string id,
+        string sender,
+        string body,
+        double minutesOffset,
+        bool isSystem = false,
+        IReadOnlyList<string>? attachments = null) =>
+        new(
+            Id: id,
+            ChannelId: "ch-1",
+            SenderIdentity: sender,
+            SenderDisplayName: sender,
+            Body: body,
+            SentAt: BaseTime.AddMinutes(minutesOffset),
+            IsSystem: isSystem,
+            AttachmentIds: attachments);
+
+    // -------------------------------------------------------------------------
+    // Bubble Grouping & Corner Radii Matrix
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void ComputeGroupPositions_GroupsSameSenderAndBreaksOnSenderSystemOrGap()
+    {
+        var messages = new List<ChatMessage>
+        {
+            Msg("m1", "maya", "First", 0),
+            Msg("m2", "maya", "Middle", 1),
+            Msg("m3", "maya", "Last", 2),
+            Msg("m4", "alex", "Single", 3),
+            Msg("sys", "system", "Sam joined", 4, isSystem: true),
+            Msg("m5", "alex", "After system", 5),
+            Msg("m6", "alex", "After 15m gap", 21), // 16 min gap breaks group
+            Msg("m7", "alex", "Paired after gap", 22),
+        };
+
+        IReadOnlyList<BubbleGroupPosition> positions = BubbleGroupingHelper.ComputeGroupPositions(messages);
+
+        Assert.Equal(
+            [
+                BubbleGroupPosition.First,
+                BubbleGroupPosition.Middle,
+                BubbleGroupPosition.Last,
+                BubbleGroupPosition.Single,
+                BubbleGroupPosition.Single,
+                BubbleGroupPosition.Single,
+                BubbleGroupPosition.First,
+                BubbleGroupPosition.Last,
+            ],
+            positions);
+    }
+
+    [Fact]
+    public void ResolveCornerRadii_MatchesAppleMatrixInLtrAndMirrorsInRtl()
+    {
+        // Outgoing LTR: [TL, TR, BR, BL]
+        Assert.Equal(new BubbleCornerRadii(18, 18, 18, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Single, isOutgoing: true, isRightToLeft: false));
+        Assert.Equal(new BubbleCornerRadii(18, 18, 5, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.First, isOutgoing: true, isRightToLeft: false));
+        Assert.Equal(new BubbleCornerRadii(18, 5, 5, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Middle, isOutgoing: true, isRightToLeft: false));
+        Assert.Equal(new BubbleCornerRadii(18, 5, 18, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Last, isOutgoing: true, isRightToLeft: false));
+
+        // Incoming LTR: [TL, TR, BR, BL]
+        Assert.Equal(new BubbleCornerRadii(18, 18, 18, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Single, isOutgoing: false, isRightToLeft: false));
+        Assert.Equal(new BubbleCornerRadii(18, 18, 18, 5), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.First, isOutgoing: false, isRightToLeft: false));
+        Assert.Equal(new BubbleCornerRadii(5, 18, 18, 5), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Middle, isOutgoing: false, isRightToLeft: false));
+        Assert.Equal(new BubbleCornerRadii(5, 18, 18, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Last, isOutgoing: false, isRightToLeft: false));
+
+        // RTL mirrors outgoing to left edge and incoming to right edge.
+        Assert.Equal(new BubbleCornerRadii(5, 18, 18, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Last, isOutgoing: true, isRightToLeft: true));
+        Assert.Equal(new BubbleCornerRadii(18, 5, 18, 18), BubbleGroupingHelper.ResolveCornerRadii(BubbleGroupPosition.Last, isOutgoing: false, isRightToLeft: true));
+    }
+
+    [Fact]
+    public void ShouldShowTail_ShowsOnlyOnSingleOrLastAndSuppressesWhenTrailingAttachmentsExist()
+    {
+        Assert.True(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.Single, hasTrailingAttachments: false));
+        Assert.True(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.Last, hasTrailingAttachments: false));
+        Assert.False(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.First, hasTrailingAttachments: false));
+        Assert.False(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.Middle, hasTrailingAttachments: false));
+
+        // Tail suppressed when image attachments immediately follow the text inside the same message.
+        Assert.False(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.Single, hasTrailingAttachments: true));
+        Assert.False(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.Last, hasTrailingAttachments: true));
+    }
+
+    [Fact]
+    public void ShouldShowTimeSeparator_HandlesFirstMessageGapAndDayChange()
+    {
+        ChatMessage first = Msg("m1", "maya", "Hi", 0);
+        ChatMessage close = Msg("m2", "maya", "Hey", 5);
+        ChatMessage gap = Msg("m3", "maya", "Later", 20);
+        ChatMessage nextDay = Msg("m4", "maya", "Morning", 24 * 60);
+        ChatMessage sys = Msg("s1", "system", "Joined", 30, isSystem: true);
+
+        Assert.True(BubbleGroupingHelper.ShouldShowTimeSeparator(null, first));
+        Assert.False(BubbleGroupingHelper.ShouldShowTimeSeparator(first, close));
+        Assert.True(BubbleGroupingHelper.ShouldShowTimeSeparator(close, gap));
+        Assert.True(BubbleGroupingHelper.ShouldShowTimeSeparator(gap, nextDay));
+        Assert.False(BubbleGroupingHelper.ShouldShowTimeSeparator(first, sys));
+    }
+
+    [Fact]
+    public void FormatTimeSeparator_FormatsTodayYesterdayWeekdayAndOlderDate()
+    {
+        TimeSpan localOffset = TimeZoneInfo.Local.GetUtcOffset(new DateTime(2026, 6, 15, 12, 0, 0));
+        DateTimeOffset localNow = new(2026, 6, 15, 12, 0, 0, localOffset);
+
+        string today = BubbleGroupingHelper.FormatTimeSeparator(localNow.AddHours(-2), localNow);
+        string yesterday = BubbleGroupingHelper.FormatTimeSeparator(localNow.AddDays(-1), localNow);
+        string threeDaysAgo = BubbleGroupingHelper.FormatTimeSeparator(localNow.AddDays(-3), localNow);
+        string twoWeeksAgo = BubbleGroupingHelper.FormatTimeSeparator(localNow.AddDays(-14), localNow);
+
+        Assert.StartsWith("Today ", today);
+        Assert.StartsWith("Yesterday ", yesterday);
+        Assert.Contains(localNow.AddDays(-3).ToString("dddd", System.Globalization.CultureInfo.InvariantCulture), threeDaysAgo);
+        Assert.Contains(",", twoWeeksAgo);
+    }
+
+    [Fact]
+    public void ShouldShowDeliveredCaption_OnlyMarksLatestOutgoingNonSystemMessage()
+    {
+        var messages = new List<ChatMessage>
+        {
+            Msg("m1", "alex", "First outgoing", 0),
+            Msg("m2", "maya", "Reply", 1),
+            Msg("m3", "alex", "Latest outgoing", 2),
+            Msg("m4", "alex", "System event", 3, isSystem: true),
+            Msg("m5", "maya", "Incoming tail", 4),
+        };
+
+        Assert.False(BubbleGroupingHelper.ShouldShowDeliveredCaption(messages, 0, "alex"));
+        Assert.False(BubbleGroupingHelper.ShouldShowDeliveredCaption(messages, 1, "alex"));
+        Assert.True(BubbleGroupingHelper.ShouldShowDeliveredCaption(messages, 2, "alex"));
+        Assert.False(BubbleGroupingHelper.ShouldShowDeliveredCaption(messages, 3, "alex"));
+        Assert.False(BubbleGroupingHelper.ShouldShowDeliveredCaption(messages, 4, "alex"));
+        Assert.False(BubbleGroupingHelper.ShouldShowDeliveredCaption(messages, 99, "alex"));
+        Assert.False(BubbleGroupingHelper.ShouldShowDeliveredCaption(messages, 2, null));
+    }
+
+    [Fact]
+    public void BubbleEntranceMotion_DegradesCleanlyUnderReducedMotion()
+    {
+        Assert.Equal((14.0, 18.0), BubbleEntranceMotion.GetInitialOffset(isOutgoing: true, animationsEnabled: true));
+        Assert.Equal((-10.0, 8.0), BubbleEntranceMotion.GetInitialOffset(isOutgoing: false, animationsEnabled: true));
+        Assert.Equal((0.0, 0.0), BubbleEntranceMotion.GetInitialOffset(isOutgoing: true, animationsEnabled: false));
+        Assert.Equal((0.0, 0.0), BubbleEntranceMotion.GetInitialOffset(isOutgoing: false, animationsEnabled: false));
+        Assert.Equal(1.0, BubbleEntranceMotion.GetInitialScale(isOutgoing: true, animationsEnabled: false));
+        Assert.Equal(150, BubbleEntranceMotion.GetDurationMs(isOutgoing: true, animationsEnabled: false));
+    }
+
+    // -------------------------------------------------------------------------
+    // Photo Stack Clamping, Fan Angles, Layer Order & Swipe Math
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void PhotoStackMath_ClampsSafelyOnEmptyAndShrinkingLists()
+    {
+        Assert.Equal(0, PhotoStackMath.ClampIndex(0, 0));
+        Assert.Equal(0, PhotoStackMath.ClampIndex(5, 0));
+        Assert.Equal(0, PhotoStackMath.ClampIndex(-3, 4));
+        Assert.Equal(3, PhotoStackMath.ClampIndex(9, 4));
+        // Simulating list shrinking from 5 items down to 2 while viewing index 4:
+        Assert.Equal(1, PhotoStackMath.ClampIndex(4, 2));
+        Assert.Equal("2 / 2", PhotoStackMath.FormatCounterBadge(4, 2));
+        Assert.Equal(string.Empty, PhotoStackMath.FormatCounterBadge(0, 0));
+    }
+
+    [Fact]
+    public void PhotoStackMath_StepsWithWrapAroundAndOrdersFrontCardLast()
+    {
+        Assert.Equal(1, PhotoStackMath.StepIndex(0, 1, 4));
+        Assert.Equal(3, PhotoStackMath.StepIndex(0, -1, 4));
+        Assert.Equal(0, PhotoStackMath.StepIndex(3, 1, 4));
+        Assert.Equal(0, PhotoStackMath.StepIndex(2, 1, 0));
+
+        IReadOnlyList<(int AttachmentIndex, int LayerDepth)> layers =
+            PhotoStackMath.ComputeVisibleLayerOrder(currentIndex: 1, count: 5, maxLayers: 4);
+
+        Assert.Equal(4, layers.Count);
+        // Back-to-front ordering: front card (depth 0, index 1) MUST be last so it draws on top.
+        Assert.Equal((4, 3), layers[0]);
+        Assert.Equal((3, 2), layers[1]);
+        Assert.Equal((2, 1), layers[2]);
+        Assert.Equal((1, 0), layers[3]);
+    }
+
+    [Fact]
+    public void PhotoStackMath_FanAnglesAlternateWithinSpecAndFlattenWhenReducedMotion()
+    {
+        Assert.Equal(0.0, PhotoStackMath.GetLayerAngleDegrees(0, animationsEnabled: true));
+        double a1 = PhotoStackMath.GetLayerAngleDegrees(1, animationsEnabled: true);
+        double a2 = PhotoStackMath.GetLayerAngleDegrees(2, animationsEnabled: true);
+        double a3 = PhotoStackMath.GetLayerAngleDegrees(3, animationsEnabled: true);
+
+        Assert.InRange(Math.Abs(a1), 3.0, 6.0);
+        Assert.InRange(Math.Abs(a2), 3.0, 6.0);
+        Assert.InRange(Math.Abs(a3), 3.0, 6.0);
+        Assert.True(Math.Sign(a1) != Math.Sign(a2));
+        Assert.True(Math.Sign(a2) != Math.Sign(a3));
+
+        // Reduced motion flattens angles to 0 and uses tidy diagonal offsets.
+        Assert.Equal(0.0, PhotoStackMath.GetLayerAngleDegrees(1, animationsEnabled: false));
+        Assert.Equal((4.0, 3.0), PhotoStackMath.GetLayerOffset(1, animationsEnabled: false));
+
+        // Strictly decreasing scale step front-to-back.
+        Assert.True(PhotoStackMath.GetLayerScale(0) > PhotoStackMath.GetLayerScale(1));
+        Assert.True(PhotoStackMath.GetLayerScale(1) > PhotoStackMath.GetLayerScale(2));
+        Assert.True(PhotoStackMath.GetLayerScale(2) > PhotoStackMath.GetLayerScale(3));
+    }
+
+    [Fact]
+    public void PhotoStackMath_SwipeCommitAndDirectionRespectThreshold()
+    {
+        Assert.False(PhotoStackMath.ShouldCommitSwipe(47.9));
+        Assert.False(PhotoStackMath.ShouldCommitSwipe(-47.9));
+        Assert.True(PhotoStackMath.ShouldCommitSwipe(48.0));
+        Assert.True(PhotoStackMath.ShouldCommitSwipe(-48.0));
+        Assert.Equal(1, PhotoStackMath.GetSwipeDirectionDelta(-60.0));  // swipe left -> next
+        Assert.Equal(-1, PhotoStackMath.GetSwipeDirectionDelta(60.0));  // swipe right -> prev
+        Assert.Equal(0, PhotoStackMath.GetSwipeDirectionDelta(10.0));
+    }
+
+    // -------------------------------------------------------------------------
+    // Clipboard Paste Routing (#509 Bug Fix)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void ClipboardPasteRouter_AttachesStorageImagesEvenWhenTextFormatIsAlsoPresent()
+    {
+        // Regression test for #509: Explorer / browser image copies set BOTH StorageItems and Text.
+        ClipboardPasteDecision decision = ClipboardPasteRouter.DecidePaste(
+            isConnected: true,
+            hasBitmap: false,
+            hasStorageItems: true,
+            storageFileNames: ["screenshot.PNG"],
+            hasText: true,
+            currentAttachmentCount: 0,
+            maxAttachments: 10);
+
+        Assert.Equal(ClipboardPasteDecision.AttachImageFiles, decision);
+    }
+
+    [Fact]
+    public void ClipboardPasteRouter_FallsBackToTextForNonImageStorageItems()
+    {
+        ClipboardPasteDecision decision = ClipboardPasteRouter.DecidePaste(
+            isConnected: true,
+            hasBitmap: false,
+            hasStorageItems: true,
+            storageFileNames: ["notes.txt", "archive.zip"],
+            hasText: true,
+            currentAttachmentCount: 0,
+            maxAttachments: 10);
+
+        Assert.Equal(ClipboardPasteDecision.PasteTextNormally, decision);
+    }
+
+    [Fact]
+    public void ClipboardPasteRouter_RejectsDisconnectedAndOverLimitOnlyForImages()
+    {
+        Assert.Equal(
+            ClipboardPasteDecision.RejectDisconnected,
+            ClipboardPasteRouter.DecidePaste(false, hasBitmap: true, false, null, hasText: false, 0, 10));
+
+        Assert.Equal(
+            ClipboardPasteDecision.RejectOverLimit,
+            ClipboardPasteRouter.DecidePaste(true, hasBitmap: false, true, ["photo.jpg"], hasText: true, 10, 10));
+
+        // Plain text paste MUST still succeed even when at the attachment limit!
+        Assert.Equal(
+            ClipboardPasteDecision.PasteTextNormally,
+            ClipboardPasteRouter.DecidePaste(true, hasBitmap: false, false, null, hasText: true, 10, 10));
+
+        Assert.Equal(
+            ClipboardPasteDecision.AttachBitmap,
+            ClipboardPasteRouter.DecidePaste(true, hasBitmap: true, true, ["a.png"], hasText: true, 2, 10));
+
+        Assert.Equal(
+            ["a.png", "b.webp"],
+            ClipboardPasteRouter.FilterAllowedImageNames(["a.png", "doc.pdf", "b.webp", "exe.bin", ""]));
+    }
+
+    // -------------------------------------------------------------------------
+    // Quick Look Space Guard, IME Guard & Blank-Area Blur
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void QuickLookKeyboardGuard_BlocksSpaceWhileTypingImeOrModifiersActive()
+    {
+        Assert.True(QuickLookKeyboardGuard.ShouldOpenQuickLookOnSpace(
+            isTextInputFocused: false,
+            isImeComposing: false,
+            hasFocusedMedia: true,
+            isDialogOpen: false,
+            hasModifiers: false));
+
+        Assert.False(QuickLookKeyboardGuard.ShouldOpenQuickLookOnSpace(
+            isTextInputFocused: true, isImeComposing: false, hasFocusedMedia: true, isDialogOpen: false, hasModifiers: false));
+        Assert.False(QuickLookKeyboardGuard.ShouldOpenQuickLookOnSpace(
+            isTextInputFocused: false, isImeComposing: true, hasFocusedMedia: true, isDialogOpen: false, hasModifiers: false));
+        Assert.False(QuickLookKeyboardGuard.ShouldOpenQuickLookOnSpace(
+            isTextInputFocused: false, isImeComposing: false, hasFocusedMedia: true, isDialogOpen: true, hasModifiers: false));
+        Assert.False(QuickLookKeyboardGuard.ShouldOpenQuickLookOnSpace(
+            isTextInputFocused: false, isImeComposing: false, hasFocusedMedia: true, isDialogOpen: false, hasModifiers: true));
+        Assert.False(QuickLookKeyboardGuard.ShouldOpenQuickLookOnSpace(
+            isTextInputFocused: false, isImeComposing: false, hasFocusedMedia: false, isDialogOpen: false, hasModifiers: false));
+    }
+
+    [Fact]
+    public void QuickLookKeyboardGuard_CloseNavigationPttAndBlankBlurRules()
+    {
+        Assert.True(QuickLookKeyboardGuard.ShouldCloseQuickLookOnKey("Space", isImeComposing: false));
+        Assert.True(QuickLookKeyboardGuard.ShouldCloseQuickLookOnKey("Escape", isImeComposing: false));
+        Assert.False(QuickLookKeyboardGuard.ShouldCloseQuickLookOnKey("Space", isImeComposing: true));
+        Assert.False(QuickLookKeyboardGuard.ShouldCloseQuickLookOnKey("Space", isImeComposing: false, hasModifiers: true));
+        Assert.False(QuickLookKeyboardGuard.ShouldCloseQuickLookOnKey("Left", isImeComposing: false));
+
+        Assert.True(QuickLookKeyboardGuard.ShouldHandleQuickLookNavigation(isImeComposing: false, hasModifiers: false));
+        Assert.False(QuickLookKeyboardGuard.ShouldHandleQuickLookNavigation(isImeComposing: true, hasModifiers: false));
+        Assert.False(QuickLookKeyboardGuard.ShouldHandleQuickLookNavigation(isImeComposing: false, hasModifiers: true));
+
+        Assert.True(QuickLookKeyboardGuard.ShouldSuppressGlobalPttForQuickLook(isGalleryOpen: true, isMediaFocused: false));
+        Assert.True(QuickLookKeyboardGuard.ShouldSuppressGlobalPttForQuickLook(isGalleryOpen: false, isMediaFocused: true));
+        Assert.False(QuickLookKeyboardGuard.ShouldSuppressGlobalPttForQuickLook(isGalleryOpen: false, isMediaFocused: false));
+
+        Assert.True(QuickLookKeyboardGuard.ShouldClearFocusOnBlankPointer(false, false, false));
+        Assert.False(QuickLookKeyboardGuard.ShouldClearFocusOnBlankPointer(true, false, false));
+        Assert.False(QuickLookKeyboardGuard.ShouldClearFocusOnBlankPointer(false, true, false));
+        Assert.False(QuickLookKeyboardGuard.ShouldClearFocusOnBlankPointer(false, false, true));
+    }
+}
