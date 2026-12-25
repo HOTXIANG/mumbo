@@ -190,13 +190,6 @@
                                         </MenuFlyoutItem.Icon>
                                     </MenuFlyoutItem>
                                     <MenuFlyoutSeparator />
-                                    <MenuFlyoutItem x:Name="MoreToggleHiddenChannelsMenuItem"
-                                                    Text="Show Hidden Channels"
-                                                    Click="ToggleHiddenChannelsButton_Click">
-                                        <MenuFlyoutItem.Icon>
-                                            <FontIcon Glyph="&#xE7B3;" />
-                                        </MenuFlyoutItem.Icon>
-                                    </MenuFlyoutItem>
                                     <MenuFlyoutItem x:Name="MoreNewChannelMenuItem"
                                                     Text="Create Channel"
                                                     Click="NewChannelButton_Click">

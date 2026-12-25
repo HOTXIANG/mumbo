@@ -56,7 +56,6 @@ public sealed partial class MainWindow : Window
 
     private bool _isCompactLayout;
     private bool _compactShowingMessages;
-    private bool _showHiddenChannels;
     private bool _isDialogOpen;
     private bool _isHotKeyPttActive;
     private bool _isEnforcingMinSize;
@@ -572,10 +571,6 @@ public sealed partial class MainWindow : Window
         MoreAudioMixerMenuItem.IsEnabled = true;
         MorePreferencesMenuItem.IsEnabled = true;
         MoreStatsMenuItem.IsEnabled = connected;
-        MoreToggleHiddenChannelsMenuItem.IsEnabled = connected;
-        MoreToggleHiddenChannelsMenuItem.Text = _showHiddenChannels
-            ? "Hide Hidden Channels"
-            : "Show Hidden Channels";
         MoreRefreshMenuItem.IsEnabled = connected && !_session.IsBusy;
         MoreNewChannelMenuItem.IsEnabled = connected && !_session.IsBusy;
         MoreDisconnectMenuItem.IsEnabled = connected;
@@ -595,7 +590,6 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            ChannelTreePane.ShowHiddenChannels = _showHiddenChannels;
             ChannelTreePane.UpdateTree(
                 _session.ChannelTree,
                 _session.ParticipantsByChannel,
@@ -1451,23 +1445,6 @@ public sealed partial class MainWindow : Window
             ?? _session.ServerInfo?.RootChannelId
             ?? "root";
         await ShowCreateChannelDialogAsync(parentId);
-    }
-
-    private void ToggleHiddenChannelsButton_Click(object sender, RoutedEventArgs e)
-    {
-        _showHiddenChannels = !_showHiddenChannels;
-        MoreToggleHiddenChannelsMenuItem.Text = _showHiddenChannels
-            ? "Hide Hidden Channels"
-            : "Show Hidden Channels";
-        ChannelTreePane.ShowHiddenChannels = _showHiddenChannels;
-        ChannelTreePane.UpdateTree(
-            _session.ChannelTree,
-            _session.ParticipantsByChannel,
-            _session.ActiveChannelId,
-            _session.SelectedChannelId,
-            _session.SwitchingChannelId,
-            _session.SwitchPhase,
-            GetAnimationsEnabled());
     }
 
     private async void LeaveVoiceButton_Click(object sender, RoutedEventArgs e)
