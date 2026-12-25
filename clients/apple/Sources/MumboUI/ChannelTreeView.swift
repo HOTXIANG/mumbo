@@ -326,7 +326,11 @@ public struct ChannelTreeView: View {
                 .onPreferenceChange(ChannelTreeScrollOffsetPreferenceKey.self) { offset in
                     onPullOffsetChanged?(max(0, offset))
                 }
-                .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty))
+                .mumboScrollEdgeEffect(
+                    edges: [.top, .bottom],
+                    style: .soft,
+                    hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty
+                )
             }
             #else
             ScrollView {
@@ -339,7 +343,11 @@ public struct ChannelTreeView: View {
             .onPreferenceChange(ChannelTreeScrollOffsetPreferenceKey.self) { offset in
                 onPullOffsetChanged?(max(0, offset))
             }
-            .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty))
+            .mumboScrollEdgeEffect(
+                edges: [.top, .bottom],
+                style: .soft,
+                hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty
+            )
             #endif
 
             if let movingParticipant {

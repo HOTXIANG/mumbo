@@ -249,6 +249,7 @@ public struct PreferencesView: View {
                         Label(l10n("About"), systemImage: "info.circle")
                     }
                 }
+                .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
                 .navigationTitle(l10n("Preferences"))
                 .navigationDestination(for: MumboPreferencesTab.self) { tab in
                     iosTabDestination(for: tab)
@@ -1303,6 +1304,7 @@ public struct PreferencesView: View {
                             }
                         }
                     }
+                    .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft, hasContent: !logEntries.isEmpty)
                     .frame(minHeight: 140, maxHeight: 240)
                 }
             }
@@ -1406,6 +1408,7 @@ public struct PreferencesView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                     }
+                    .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
                     .frame(minHeight: 120, maxHeight: 200)
                 }
 

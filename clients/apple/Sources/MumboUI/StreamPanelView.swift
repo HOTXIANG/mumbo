@@ -172,6 +172,7 @@ public struct StreamPanelView: View {
                     }
                 }
             }
+            .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
             .navigationTitle("Streams · #\(channel.name)")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)

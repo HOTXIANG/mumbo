@@ -182,6 +182,7 @@ public struct VADOnboardingView: View {
             .frame(maxWidth: 460)
             .frame(maxWidth: .infinity)
         }
+        .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
         .background(Color.secondarySystemBackground)
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 540)

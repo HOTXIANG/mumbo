@@ -93,7 +93,27 @@ avatarCenter = (R, R)                  // Exact center match with capsule left s
 
 ---
 
-## 7. Preserved v2 / Prior Benchmarks
+## 7. Native Liquid Glass Scroll Edge Blur Policy (`#533`)
+
+- **Shared modifier:** `MumboScrollEdgeEffectModifier` / `View.mumboScrollEdgeEffect(edges:style:hasContent:)` in `clients/apple/Sources/MumboUI/PlatformTypes.swift` (`MumboScrollEdgeStyle`: `.soft`, `.hard`, `.automatic`, `.hidden`).
+- **Legacy wrapper:** `ChannelTopScrollEdgeModifier` remains source-compatible and delegates to `MumboScrollEdgeEffectModifier(edges: .top, style: alwaysTransparent ? .hidden : (hasContent ? .soft : .automatic), hasContent: alwaysTransparent ? false : hasContent)`.
+- **Axis & empty-state mapping across all 24 `MumboUI` `ScrollView` / `List` containers:**
+  - Vertical `ScrollView` / `List` containers (20 total, including `MoveParticipantChannelPickerSheet`): `.mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft, hasContent: ...)`.
+  - Horizontal `ScrollView(.horizontal, showsIndicators: false)` strips (4 total: `AudioPluginMixerView.compactTrackStrip`, `AudioPluginPickerSheet.categoryFilterBar`, `LiveStageView.onDemandWatchShelf`, `MessagesView.composerArea` attachment strip): `.mumboScrollEdgeEffect(edges: [.leading, .trailing], style: .soft, hasContent: ...)`.
+  - SwiftUI `Form` containers are intentionally excluded (system-managed grouped inset chrome).
+  - `hasContent` gating hides scroll edge blur when empty-state branches are rendered so empty lists/timelines remain clean in both Light and Dark appearances.
+- **OS & toolchain fallback matrix (zero fake `LinearGradient` / `VisualEffectView` overlays):**
+
+| Compiler / OS | Behavior |
+| --- | --- |
+| Swift `>= 6.2` on macOS 26+ / iOS 26+ | Native `.scrollEdgeEffectStyle(.soft/.hard/.automatic, for: edges)` + `.scrollEdgeEffectHidden(false, for: edges)` when visible; `.scrollEdgeEffectHidden(true, for: edges)` when `.hidden` or `!hasContent`. Reduce Transparency is handled natively by SwiftUI Liquid Glass. |
+| macOS 14–15 / iOS 17–18, or Swift `< 6.2` | Safe no-op returning `content` unchanged — unmodified native scroll container, zero custom blur hacks, zero availability crashes. |
+
+- **Chrome preservation:** Applied directly to each `ScrollView` / `List` so `ChannelTreeView`'s sibling pull-to-reveal `Capsule()` search bar (`Cmd+F` / overscroll) and `MessagesView`'s `.safeAreaInset(edge: .bottom, spacing: 0)` composer and overlaid `scrollToBottomButton` remain crisp and fully interactive.
+
+---
+
+## 8. Preserved v2 / Prior Benchmarks
 
 - `#472` minimal titlebar (`MumboMacToolbarLayout`)
 - `#506` Quick Look / `Cmd+V` paste

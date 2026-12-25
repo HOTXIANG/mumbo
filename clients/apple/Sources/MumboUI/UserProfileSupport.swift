@@ -672,6 +672,7 @@ public struct UserProfileInspectorPopover: View {
                     RestrictedMarkdownView(markdown: bio, detectAutoLinks: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
                 .frame(maxHeight: 160)
             }
         } else {
@@ -1003,6 +1004,7 @@ public struct SelfProfilePreferencesSection: View {
                             RestrictedMarkdownView(markdown: bioDraft, detectAutoLinks: true)
                         }
                     }
+                    .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
                     .frame(minHeight: 110, maxHeight: 180)
                     .padding(10)
                     .background(

@@ -426,6 +426,7 @@ public struct AudioPluginMixerView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
+        .mumboScrollEdgeEffect(edges: [.leading, .trailing], style: .soft)
     }
 
     // MARK: - Detail Pane
@@ -444,6 +445,7 @@ public struct AudioPluginMixerView: View {
                 }
                 .padding(16)
             }
+            .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
 
             Divider()
 

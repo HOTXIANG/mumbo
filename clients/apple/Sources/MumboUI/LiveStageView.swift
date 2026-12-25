@@ -250,6 +250,7 @@ public struct LiveStageView: View {
                     }
                 }
             }
+            .mumboScrollEdgeEffect(edges: [.leading, .trailing], style: .soft, hasContent: !items.isEmpty)
         }
         .padding(12)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: LiveStageVisualTokens.stageCornerRadius, style: .continuous))

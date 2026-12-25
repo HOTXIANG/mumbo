@@ -119,6 +119,7 @@ public struct GoLiveSheetView: View {
                 }
                 .padding(20)
             }
+            .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
             Divider()
             footerBar
         }

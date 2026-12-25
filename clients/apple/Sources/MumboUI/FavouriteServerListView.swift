@@ -228,6 +228,7 @@ public struct FavouriteServerListView: View {
                 }
                 .padding(16)
             }
+            .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft, hasContent: !store.bookmarks.isEmpty)
             .background(Color.secondarySystemBackground)
             .navigationTitle("Favourite Servers")
             #if os(iOS)

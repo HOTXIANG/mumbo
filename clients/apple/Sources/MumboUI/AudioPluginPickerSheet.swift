@@ -88,6 +88,7 @@ public struct AudioPluginPickerSheet: View {
                         }
                     }
                 }
+                .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft, hasContent: !groupedPlugins.isEmpty)
             }
             .searchable(text: $searchText, prompt: "Search Audio Units")
             .navigationTitle("Add Audio Unit")
@@ -161,6 +162,7 @@ public struct AudioPluginPickerSheet: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
         }
+        .mumboScrollEdgeEffect(edges: [.leading, .trailing], style: .soft)
         .background(.ultraThinMaterial)
     }
 
