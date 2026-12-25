@@ -355,13 +355,24 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         let variant: MumboAttachmentVariant
     }
 
+    /// Outcome of a coalesced `.original` fetch through `AttachmentPrefetchCache`.
+    public enum OriginalLoadResult: Sendable {
+        /// Stored inside the bounded `0700`/`0600` temp-disk cache at `fileURL`.
+        case cached(URL)
+        /// Fetched cleanly once, but exceeded `maxDiskBytes` so returned directly without caching.
+        case uncached(Data)
+        /// Cancelled or invalidated by cache cleanup (`clearAll` / channel / server switch).
+        case cancelled
+    }
+
     private final class InFlightRequest {
-        let requestID = UUID()
+        let requestID: UUID
         let epoch: UInt64
-        let task: Task<URL?, Error>
+        let task: Task<OriginalLoadResult, Error>
         var foregroundWaiters: Int
 
-        init(epoch: UInt64, task: Task<URL?, Error>, foregroundWaiters: Int) {
+        init(requestID: UUID, epoch: UInt64, task: Task<OriginalLoadResult, Error>, foregroundWaiters: Int) {
+            self.requestID = requestID
             self.epoch = epoch
             self.task = task
             self.foregroundWaiters = foregroundWaiters
@@ -551,6 +562,22 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         variant: MumboAttachmentVariant,
         maxPixelSize: Int
     ) {
+        storeImage(
+            image,
+            attachmentID: attachmentID,
+            variant: variant,
+            maxPixelSize: maxPixelSize,
+            expectedEpoch: nil
+        )
+    }
+
+    private func storeImage(
+        _ image: PlatformImage,
+        attachmentID: String,
+        variant: MumboAttachmentVariant,
+        maxPixelSize: Int,
+        expectedEpoch: UInt64?
+    ) {
         let byteCost = MumboImageIODecoder.estimatedByteCount(of: image)
         guard byteCost <= maxMemoryBytes else {
             return
@@ -562,6 +589,9 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         )
         lock.lock()
         defer { lock.unlock() }
+        if let expectedEpoch, epoch != expectedEpoch {
+            return
+        }
         if let existing = memoryEntries[key] {
             currentMemoryBytes -= existing.byteCount
         }
@@ -649,17 +679,13 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
               ) else {
             return nil
         }
-        lock.lock()
-        let stillCurrent = (epoch == expectedEpoch)
-        lock.unlock()
-        if stillCurrent {
-            storeImage(
-                decoded,
-                attachmentID: attachmentID,
-                variant: .original,
-                maxPixelSize: boundedMax
-            )
-        }
+        storeImage(
+            decoded,
+            attachmentID: attachmentID,
+            variant: .original,
+            maxPixelSize: boundedMax,
+            expectedEpoch: expectedEpoch
+        )
         return decoded
     }
 
@@ -701,23 +727,20 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         let resolvedPixels = pixelSize ?? MumboImageIODecoder.pixelDimensions(from: data, mimeType: mimeType) ?? .zero
 
         lock.lock()
+        defer { lock.unlock() }
         guard epoch == expectedEpoch else {
-            lock.unlock()
             return nil
         }
         let dir = try ensureDirectoryLocked()
         let filename = Self.sanitizedCacheFilename(attachmentID: attachmentID, mimeType: mimeType)
         let fileURL = dir.appendingPathComponent(filename, isDirectory: false).standardizedFileURL
         guard MumboPreviewFileExporter.isURLInsideDirectory(fileURL, directory: dir) else {
-            lock.unlock()
             throw MumboPreviewExportError.pathTraversalRejected
         }
 
         let fm = FileManager.default
-        if let existing = diskEntries[attachmentID], existing.fileURL != fileURL {
+        if diskEntries[attachmentID] != nil {
             removeDiskEntryLocked(for: attachmentID, deleteFile: true)
-        } else if let existing = diskEntries[attachmentID] {
-            currentDiskBytes -= existing.byteCount
         }
         if fm.fileExists(atPath: fileURL.path) {
             try? fm.removeItem(at: fileURL)
@@ -728,13 +751,17 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
             attributes: [.posixPermissions: NSNumber(value: 0o600)]
         )
         guard created else {
-            lock.unlock()
             throw MumboPreviewExportError.fileWriteFailed(filename)
         }
-        try fm.setAttributes(
-            [.posixPermissions: NSNumber(value: 0o600)],
-            ofItemAtPath: fileURL.path
-        )
+        do {
+            try fm.setAttributes(
+                [.posixPermissions: NSNumber(value: 0o600)],
+                ofItemAtPath: fileURL.path
+            )
+        } catch {
+            try? fm.removeItem(at: fileURL)
+            throw error
+        }
 
         diskEntries[attachmentID] = DiskEntry(
             attachmentID: attachmentID,
@@ -747,9 +774,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         currentDiskBytes += data.count
         promoteDiskKeyLocked(attachmentID)
         evictDiskIfNeededLocked()
-        let retained = diskEntries[attachmentID]?.fileURL
-        lock.unlock()
-        return retained
+        return diskEntries[attachmentID]?.fileURL
     }
 
     // MARK: - Visibility / Hover Prefetch & Coalesced Loading
@@ -773,20 +798,24 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
             loadData: loadData
         )
         return Task {
-            try? await request.task.value
+            guard let outcome = try? await request.task.value,
+                  case let .cached(url) = outcome else {
+                return nil
+            }
+            return url
         }
     }
 
-    /// Loads (or joins a coalesced hover prefetch for) `.original` bytes and returns the cached
-    /// `0600` file URL when stored within disk caps, or `nil` when larger than `maxDiskBytes`
-    /// or invalidated by cache cleanup.
-    public func loadOriginal(
+    /// Loads (or joins a coalesced hover prefetch for) `.original` bytes and distinguishes
+    /// cached disk hits from oversized uncacheable payloads and invalidated/cancelled loads so
+    /// callers never issue duplicate `.original` downloads.
+    public func loadOriginalResult(
         attachmentID: String,
         metadata: MumboAttachment? = nil,
         loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data
-    ) async throws -> URL? {
+    ) async throws -> OriginalLoadResult {
         if let cached = cachedOriginalFileURL(for: attachmentID) {
-            return cached
+            return .cached(cached)
         }
         let key = RequestKey(attachmentID: attachmentID, variant: .original)
         let request = startOrJoinOriginalRequest(
@@ -801,6 +830,26 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         return try await request.task.value
     }
 
+    /// Loads (or joins a coalesced hover prefetch for) `.original` bytes and returns the cached
+    /// `0600` file URL when stored within disk caps, or `nil` when larger than `maxDiskBytes`
+    /// or invalidated by cache cleanup.
+    public func loadOriginal(
+        attachmentID: String,
+        metadata: MumboAttachment? = nil,
+        loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data
+    ) async throws -> URL? {
+        switch try await loadOriginalResult(
+            attachmentID: attachmentID,
+            metadata: metadata,
+            loadData: loadData
+        ) {
+        case let .cached(url):
+            return url
+        case .uncached, .cancelled:
+            return nil
+        }
+    }
+
     private func decrementForegroundWaiters(for key: RequestKey, matching request: InFlightRequest) {
         lock.lock()
         if let active = inFlightRequests[key], active === request {
@@ -809,7 +858,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func removeInFlightIfMatching(key: RequestKey, epoch currentEpoch: UInt64, requestID: UUID?) {
+    private func removeInFlightIfMatching(key: RequestKey, epoch currentEpoch: UInt64, requestID: UUID) {
         lock.lock()
         if let active = inFlightRequests[key],
            active.epoch == currentEpoch,
@@ -823,7 +872,7 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
     /// is relying on it.
     public func cancelPrefetch(attachmentID: String) {
         let key = RequestKey(attachmentID: attachmentID, variant: .original)
-        var taskToCancel: Task<URL?, Error>?
+        var taskToCancel: Task<OriginalLoadResult, Error>?
         lock.lock()
         if let request = inFlightRequests[key], request.foregroundWaiters == 0 {
             inFlightRequests.removeValue(forKey: key)
@@ -850,15 +899,16 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         }
 
         let currentEpoch = epoch
+        let requestID = UUID()
         let mimeType = metadata?.mimeType
-        var createdRequest: InFlightRequest?
-        let task = Task<URL?, Error> { @MainActor [weak self] in
-            guard let self else { return nil }
+        let maxBytes = maxDiskBytes
+        let task = Task<OriginalLoadResult, Error> { @MainActor [weak self] in
+            guard let self else { return .cancelled }
             defer {
                 self.removeInFlightIfMatching(
                     key: key,
                     epoch: currentEpoch,
-                    requestID: createdRequest?.requestID
+                    requestID: requestID
                 )
             }
 
@@ -872,26 +922,33 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
                 throw CancellationError()
             }
 
-            return try await Task.detached(priority: .utility) { [weak self] () -> URL? in
+            if data.count > maxBytes {
+                return .uncached(data)
+            }
+
+            return try await Task.detached(priority: .utility) { [weak self] () -> OriginalLoadResult in
                 guard let self, !Task.isCancelled, self.isEpochCurrent(currentEpoch) else {
-                    return nil
+                    return .cancelled
                 }
-                return try self.storeOriginalData(
+                guard let storedURL = try self.storeOriginalData(
                     data,
                     attachmentID: attachmentID,
                     mimeType: mimeType,
                     pixelSize: nil,
                     expectedEpoch: currentEpoch
-                )
+                ) else {
+                    return .cancelled
+                }
+                return .cached(storedURL)
             }.value
         }
 
         let request = InFlightRequest(
+            requestID: requestID,
             epoch: currentEpoch,
             task: task,
             foregroundWaiters: isForeground ? 1 : 0
         )
-        createdRequest = request
         inFlightRequests[key] = request
         lock.unlock()
         return request

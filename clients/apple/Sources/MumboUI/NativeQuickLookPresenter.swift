@@ -848,12 +848,24 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
             if let cachedURL = cache.cachedOriginalFileURL(for: attachmentID) {
                 return cachedURL
             }
-            if let storedURL = try await cache.loadOriginal(
+            switch try await cache.loadOriginalResult(
                 attachmentID: attachmentID,
                 metadata: metadata,
                 loadData: loadData
             ) {
+            case let .cached(storedURL):
                 return storedURL
+            case let .uncached(data):
+                guard !Task.isCancelled else {
+                    throw CancellationError()
+                }
+                return try exporter.exportPreviewData(
+                    data,
+                    preferredName: "mumbo-\(attachmentID)",
+                    mimeType: metadata?.mimeType
+                )
+            case .cancelled:
+                throw CancellationError()
             }
         }
 

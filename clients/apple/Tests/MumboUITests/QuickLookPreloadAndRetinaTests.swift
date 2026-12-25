@@ -610,7 +610,110 @@ final class QuickLookPreloadAndRetinaTests: XCTestCase {
         XCTAssertNil(spy.qlDataSourceObject)
         XCTAssertNil(spy.qlDelegateObject)
     }
+
+    @MainActor
+    func testMacQuickLookOversizedPayloadDownloadsOnceWithoutDoubleFetch() async throws {
+        final class SpyPanel: MacQuickLookPanelPointerTarget {
+            var qlDataSourceObject: AnyObject?
+            var qlDelegateObject: AnyObject?
+            var presentCount = 0
+            var orderOutCount = 0
+            func orderOutPanel() { orderOutCount += 1 }
+            func updatePanelAfterPresent(selectIndex: Int) { presentCount += 1 }
+        }
+
+        let oversizedPNG = try makePNGData(width: 600, height: 400)
+        let cache = AttachmentPrefetchCache(
+            baseDirectory: tempRootURL,
+            maxDiskBytes: max(1, oversizedPNG.count / 4),
+            registerTerminationObserver: false,
+            cleanupOnDeinit: true
+        )
+        let controller = MacQuickLookPanelController(prefetchCache: cache)
+        let spy = SpyPanel()
+        controller.activePanelForTesting = { spy }
+
+        let counter = FetchCounter()
+        controller.present(
+            attachmentIDs: ["huge-1"],
+            initialIndex: 0,
+            metadataByID: ["huge-1": makeMetadata(id: "huge-1", width: 600, height: 400, byteCount: oversizedPNG.count)]
+        ) { _, _ in
+            counter.increment()
+            return oversizedPNG
+        }
+
+        for _ in 0..<50 where spy.presentCount == 0 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(spy.presentCount, 1)
+        XCTAssertEqual(counter.count, 1)
+        XCTAssertEqual(cache.diskItemCount, 0)
+
+        let item0 = try XCTUnwrap(controller.previewPanel(nil, previewItemAt: 0))
+        let exportedURL = try XCTUnwrap(item0.previewItemURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exportedURL.path))
+
+        controller.dismiss()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: exportedURL.path))
+    }
     #endif
+
+    func testStoreOriginalDataUnlocksOnErrorAndRequestIDCleanupNeverLeaks() async throws {
+        // Passing a regular file as baseDirectory forces createDirectory to throw inside storeOriginalData.
+        let blockingFile = tempRootURL.appendingPathComponent("not-a-dir")
+        try Data("block".utf8).write(to: blockingFile)
+
+        let failingCache = AttachmentPrefetchCache(
+            baseDirectory: blockingFile,
+            registerTerminationObserver: false,
+            cleanupOnDeinit: true
+        )
+        let pngData = try makePNGData(width: 64, height: 64)
+        XCTAssertThrowsError(
+            try failingCache.storeOriginalData(pngData, attachmentID: "err-1", mimeType: "image/png")
+        )
+        // Must not deadlock on subsequent lock acquisitions.
+        XCTAssertEqual(failingCache.diskItemCount, 0)
+        XCTAssertNil(failingCache.cachedOriginalFileURL(for: "err-1"))
+        failingCache.clearAll()
+
+        // Oversized uncacheable result returns `.uncached(data)` and releases in-flight entry cleanly.
+        let smallCache = AttachmentPrefetchCache(
+            baseDirectory: tempRootURL,
+            maxDiskBytes: max(1, pngData.count / 2),
+            registerTerminationObserver: false,
+            cleanupOnDeinit: true
+        )
+        let counter = FetchCounter()
+        let firstOutcome = try await smallCache.loadOriginalResult(
+            attachmentID: "big-req",
+            metadata: makeMetadata(id: "big-req", width: 64, height: 64, byteCount: pngData.count)
+        ) { _, _ in
+            counter.increment()
+            return pngData
+        }
+        guard case let .uncached(returnedData) = firstOutcome else {
+            XCTFail("Expected .uncached outcome for oversized payload")
+            return
+        }
+        XCTAssertEqual(returnedData, pngData)
+        XCTAssertEqual(counter.count, 1)
+
+        // Calling again must start a fresh request rather than hanging/leaking on a stale in-flight entry.
+        let secondOutcome = try await smallCache.loadOriginalResult(
+            attachmentID: "big-req",
+            metadata: makeMetadata(id: "big-req", width: 64, height: 64, byteCount: pngData.count)
+        ) { _, _ in
+            counter.increment()
+            return pngData
+        }
+        guard case .uncached = secondOutcome else {
+            XCTFail("Expected .uncached outcome on second oversized request")
+            return
+        }
+        XCTAssertEqual(counter.count, 2)
+    }
 }
 
 private final class FetchCounter: @unchecked Sendable {

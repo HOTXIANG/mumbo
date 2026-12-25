@@ -1108,7 +1108,6 @@ public struct ImageAttachmentCardView: View {
 
     @Environment(\.displayScale) private var displayScale
     @State private var image: PlatformImage?
-    @State private var isLoading: Bool = false
     @State private var didFail: Bool = false
 
     public init(
@@ -1277,10 +1276,7 @@ public struct ImageAttachmentCardView: View {
     }
 
     private func loadThumbnail() async {
-        guard !isLoading else { return }
-        isLoading = true
         didFail = false
-        defer { isLoading = false }
 
         let effectiveScale = MumboRetinaDecodeTarget.normalizedScale(displayScale)
         let mimeType = metadata?.mimeType
@@ -1362,7 +1358,11 @@ public struct ImageAttachmentCardView: View {
                 guard let metadata, metadata.width > 0, metadata.height > 0 else {
                     return false
                 }
-                return tp.width >= CGFloat(metadata.width) && tp.height >= CGFloat(metadata.height)
+                let thumbMin = min(tp.width, tp.height)
+                let thumbMax = max(tp.width, tp.height)
+                let metaMin = min(CGFloat(metadata.width), CGFloat(metadata.height))
+                let metaMax = max(CGFloat(metadata.width), CGFloat(metadata.height))
+                return thumbMin >= metaMin && thumbMax >= metaMax
             } ?? false
 
             let needsUpgrade = thumbPixels.map {
@@ -1424,11 +1424,12 @@ public struct ImageAttachmentCardView: View {
     ) async -> PlatformImage? {
         do {
             if let cache = prefetchCache {
-                if let origURL = try await cache.loadOriginal(
+                switch try await cache.loadOriginalResult(
                     attachmentID: attachmentID,
                     metadata: metadata,
                     loadData: loadData
                 ) {
+                case let .cached(origURL):
                     let origPixels = cache.cachedOriginalPixelSize(for: attachmentID)
                         ?? MumboImageIODecoder.pixelDimensions(at: origURL, mimeType: mimeType)
                     let targetLogical = origPixels.map { resolvedLogicalSize(for: $0) } ?? fallbackLogicalSize
@@ -1450,6 +1451,22 @@ public struct ImageAttachmentCardView: View {
                         )
                         return decoded
                     }
+                    return nil
+                case let .uncached(origData):
+                    guard !Task.isCancelled else { return nil }
+                    let origPixels = MumboImageIODecoder.pixelDimensions(from: origData, mimeType: mimeType)
+                    let targetLogical = origPixels.map { resolvedLogicalSize(for: $0) } ?? fallbackLogicalSize
+                    let maxPixel = MumboRetinaDecodeTarget.maxPixelDimension(
+                        logicalSize: targetLogical,
+                        displayScale: effectiveScale
+                    )
+                    return MumboImageIODecoder.decodeThumbnail(
+                        from: origData,
+                        maxPixelSize: maxPixel,
+                        displayScale: effectiveScale,
+                        mimeType: mimeType
+                    )
+                case .cancelled:
                     return nil
                 }
             }
