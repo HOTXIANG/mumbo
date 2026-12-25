@@ -58,6 +58,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_stream::Stream;
 
+use crate::channel_switch::{
+    is_same_server_origin, sanitize_switch_error, ChannelSwitchCoordinator, ChannelSwitchPhase,
+    ChannelSwitchTransitionSnapshot,
+};
 use crate::{
     aggregate_audio_qos_sample, channel_switch_rpc_error_code, clamp_loopback_gain,
     compute_audio_qos_stats, format_audio_device_error, format_audio_device_not_found_error,
@@ -930,6 +934,8 @@ pub struct LiveKitVoiceAdapter {
     local_meter: Arc<AtomicAudioMeter>,
     local_meter_suppressed: Arc<AtomicBool>,
     e2ee_key_provider: Option<KeyProvider>,
+    room_generation: Arc<AtomicU64>,
+    switch_coordinator: Arc<Mutex<ChannelSwitchCoordinator>>,
     loopback: LoopbackRuntime,
     mic_preview: LocalMicPreviewController,
 }
@@ -1035,8 +1041,109 @@ impl LiveKitVoiceAdapter {
             local_meter: Arc::new(AtomicAudioMeter::new()),
             local_meter_suppressed: Arc::new(AtomicBool::new(true)),
             e2ee_key_provider: None,
+            room_generation: Arc::new(AtomicU64::new(0)),
+            switch_coordinator: Arc::new(Mutex::new(ChannelSwitchCoordinator::new())),
             loopback: LoopbackRuntime::new(),
             mic_preview: LocalMicPreviewController::new(),
+        }
+    }
+
+    /// Returns the shared [`ChannelSwitchCoordinator`] handle.
+    pub fn switch_coordinator(&self) -> Arc<Mutex<ChannelSwitchCoordinator>> {
+        Arc::clone(&self.switch_coordinator)
+    }
+
+    /// Returns the current monotonic room generation counter.
+    pub fn room_generation(&self) -> u64 {
+        self.room_generation.load(Ordering::Acquire)
+    }
+
+    /// Starts or supersedes a warm channel switch transition (latest-wins).
+    pub fn begin_warm_switch(
+        &mut self,
+        target_channel_id: &str,
+        target_room_name: &str,
+        target_server_url: &str,
+    ) -> u64 {
+        let active_url = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|s| s.active_join.as_ref().map(|j| j.url.clone()));
+        let same_server = active_url
+            .as_deref()
+            .is_some_and(|cur| is_same_server_origin(cur, target_server_url));
+        self.switch_coordinator
+            .lock()
+            .map(|mut coord| coord.begin(target_channel_id, target_room_name, same_server))
+            .unwrap_or(0)
+    }
+
+    /// Returns whether `generation` matches the currently active switch.
+    pub fn is_switch_generation_current(&self, generation: u64) -> bool {
+        self.switch_coordinator
+            .lock()
+            .map(|coord| coord.is_current(generation))
+            .unwrap_or(false)
+    }
+
+    /// Marks the active switch matching `generation` as failed with a redacted error.
+    pub fn fail_warm_switch(&mut self, generation: u64, reason: &str) -> bool {
+        self.switch_coordinator
+            .lock()
+            .map(|mut coord| coord.fail(generation, reason))
+            .unwrap_or(false)
+    }
+
+    /// Cancels an active switch (`generation == 0` cancels the active switch).
+    pub fn cancel_warm_switch(&mut self, generation: u64) -> bool {
+        self.switch_coordinator
+            .lock()
+            .map(|mut coord| coord.cancel(generation))
+            .unwrap_or(false)
+    }
+
+    /// Returns a strictly redacted snapshot of the latest switch transition.
+    pub fn switch_status(&self) -> ChannelSwitchTransitionSnapshot {
+        self.switch_coordinator
+            .lock()
+            .map(|coord| coord.snapshot())
+            .unwrap_or_default()
+    }
+
+    fn advance_warm_switch(
+        &self,
+        generation: u64,
+        phase: ChannelSwitchPhase,
+        progress: f32,
+        warm_audio_retained: bool,
+    ) -> bool {
+        self.switch_coordinator
+            .lock()
+            .map(|mut coord| coord.advance(generation, phase, progress, warm_audio_retained))
+            .unwrap_or(false)
+    }
+
+    fn complete_warm_switch(&self, generation: u64, warm_audio_retained: bool) -> bool {
+        self.switch_coordinator
+            .lock()
+            .map(|mut coord| coord.complete(generation, warm_audio_retained))
+            .unwrap_or(false)
+    }
+
+    fn spawn_detached_room_close(&self, room: Arc<Room>) {
+        if let Some(handle) = self
+            .runtime_handle
+            .as_ref()
+            .or_else(|| self.owned_runtime.as_ref().map(Runtime::handle))
+        {
+            drop(handle.spawn(async move {
+                let _ = room.close().await;
+            }));
+        } else {
+            drop(tokio::spawn(async move {
+                let _ = room.close().await;
+            }));
         }
     }
 
@@ -2092,6 +2199,7 @@ impl LiveKitVoiceAdapter {
             );
         }
 
+        let new_room_gen = self.room_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let (qos_cancel_tx, qos_cancel_rx) = watch::channel(false);
         let qos_task = tokio::spawn(run_qos_stats_poll_loop(
             Arc::clone(&room),
@@ -2099,22 +2207,23 @@ impl LiveKitVoiceAdapter {
             Arc::clone(&self.shared),
             Arc::clone(&self.session_active),
             qos_cancel_rx,
+            new_room_gen,
+            Arc::clone(&self.room_generation),
         ));
 
-        let shared_for_task = Arc::clone(&self.shared);
-        let session_active_for_task = Arc::clone(&self.session_active);
-        let platform_audio_for_task = Arc::clone(&self.platform_audio);
-        let remote_audio_for_task = Arc::clone(&self.remote_audio);
-        let local_meter_for_task = Arc::clone(&self.local_meter);
-        let local_suppressed_for_task = Arc::clone(&self.local_meter_suppressed);
         let event_task = tokio::spawn(run_room_event_loop(
             events,
-            shared_for_task,
-            session_active_for_task,
-            platform_audio_for_task,
-            remote_audio_for_task,
-            local_meter_for_task,
-            local_suppressed_for_task,
+            RoomEventLoopContext {
+                shared: Arc::clone(&self.shared),
+                session_active: Arc::clone(&self.session_active),
+                platform_audio: Arc::clone(&self.platform_audio),
+                remote_audio: Arc::clone(&self.remote_audio),
+                local_meter: Arc::clone(&self.local_meter),
+                local_meter_suppressed: Arc::clone(&self.local_meter_suppressed),
+                expected_room_gen: new_room_gen,
+                room_generation: Arc::clone(&self.room_generation),
+                switch_coordinator: Arc::clone(&self.switch_coordinator),
+            },
         ));
 
         self.room = Some(room);
@@ -2122,6 +2231,526 @@ impl LiveKitVoiceAdapter {
         self.qos_cancel_tx = Some(qos_cancel_tx);
         self.qos_task = Some(qos_task);
         Ok(())
+    }
+
+    /// Synchronous wrapper around [`Self::switch_channel_warm_async`].
+    pub fn switch_channel_warm(
+        &mut self,
+        generation: u64,
+        mut params: VoiceJoinParams,
+        options: VoiceMediaOptions,
+    ) -> Result<bool, VoiceError> {
+        let handle = match self.ensure_runtime_handle() {
+            Ok(h) => h,
+            Err(err) => {
+                zeroize_string(&mut params.token);
+                self.fail_warm_switch(generation, &err.to_string());
+                return Err(err);
+            }
+        };
+        handle.block_on(self.switch_channel_warm_async(generation, params, options))
+    }
+
+    /// Performs a generation-fenced channel switch.
+    ///
+    /// On same-server switches (`is_same_server_origin` matches the active URL),
+    /// retains `PlatformAudio` warm without calling `take_and_stop_platform_audio`,
+    /// bumps `room_generation` to fence late events from the detached room, and
+    /// spawns `old_room.close().await` asynchronously on the Tokio runtime.
+    ///
+    /// On cross-server switches, performs full cold teardown (including
+    /// `take_and_stop_platform_audio`, E2EE volatile zeroization, and
+    /// `SharedRoomState::clear_session`).
+    ///
+    /// Returns `Ok(false)` as a safe no-op if `generation` is stale or cancelled.
+    /// `params.token` is always scrubbed via `zeroize_string` on every exit path.
+    pub async fn switch_channel_warm_async(
+        &mut self,
+        generation: u64,
+        mut params: VoiceJoinParams,
+        mut options: VoiceMediaOptions,
+    ) -> Result<bool, VoiceError> {
+        if !self.is_switch_generation_current(generation) {
+            zeroize_string(&mut params.token);
+            return Ok(false);
+        }
+
+        self.stop_loopback_async().await;
+        self.mic_preview.force_stop();
+
+        if !self.is_switch_generation_current(generation) {
+            zeroize_string(&mut params.token);
+            return Ok(false);
+        }
+
+        if let Err(err) = self.config.validate() {
+            zeroize_string(&mut params.token);
+            let msg = sanitize_switch_error(&err.to_string());
+            self.fail_warm_switch(generation, &msg);
+            return Err(err);
+        }
+        if let Err(err) = validate_join_params(&params) {
+            zeroize_string(&mut params.token);
+            let msg = sanitize_switch_error(&err.to_string());
+            self.fail_warm_switch(generation, &msg);
+            return Err(err);
+        }
+
+        let (
+            active_url,
+            active_room_name,
+            was_connected,
+            was_transmitting,
+            was_recording,
+            prev_deafened,
+            prev_muted,
+        ) = {
+            let snap = self.shared.lock().map_err(|_| ()).map(|shared| {
+                (
+                    shared.active_join.as_ref().map(|j| j.url.clone()),
+                    shared.active_join.as_ref().map(|j| j.room_name.clone()),
+                    matches!(shared.state, VoiceConnectionState::Connected),
+                    shared.transmitting,
+                    shared.recording_active,
+                    shared.options.deafened,
+                    shared.options.muted,
+                )
+            });
+            match snap {
+                Ok(values) => values,
+                Err(_) => {
+                    zeroize_string(&mut params.token);
+                    let msg = "state lock poisoned".to_string();
+                    self.fail_warm_switch(generation, &msg);
+                    return Err(VoiceError::Transport(msg));
+                }
+            }
+        };
+
+        let had_active_room = self.room.is_some() || active_room_name.is_some();
+        let same_server = was_connected
+            && self.room.is_some()
+            && active_url
+                .as_deref()
+                .is_some_and(|cur| is_same_server_origin(cur, &params.url));
+        let changing_room =
+            active_room_name.as_deref() != Some(params.room_name.as_str()) || !same_server;
+
+        if same_server {
+            options.deafened |= prev_deafened;
+            options.muted |= prev_muted || options.deafened;
+        } else {
+            options.muted |= options.deafened;
+        }
+
+        let e2ee_cfg = match E2eeConfig::from_media_options(&options) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                zeroize_string(&mut params.token);
+                let msg = sanitize_switch_error(&err.to_string());
+                self.fail_warm_switch(generation, &msg);
+                return Err(err);
+            }
+        };
+
+        // Never carry stale E2EE key material across distinct rooms (same-server
+        // or cross-server). Zeroize old keys and fail closed when target requires E2EE.
+        if had_active_room && changing_room {
+            self.clear_e2ee_keys();
+            if e2ee_cfg.enabled {
+                zeroize_string(&mut params.token);
+                let msg = "target room requires fresh E2EE key material".to_string();
+                self.fail_warm_switch(generation, &msg);
+                return Err(VoiceError::Unsupported(msg));
+            }
+        }
+
+        let e2ee_provider = if e2ee_cfg.enabled {
+            let build_res = (|| -> Result<KeyProvider, VoiceError> {
+                let mut shared = self
+                    .shared
+                    .lock()
+                    .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
+                shared.e2ee.configure(e2ee_cfg.clone())?;
+                build_livekit_key_provider(&e2ee_cfg, &shared.e2ee)
+            })();
+            match build_res {
+                Ok(provider) => Some(provider),
+                Err(err) => {
+                    zeroize_string(&mut params.token);
+                    let msg = sanitize_switch_error(&err.to_string());
+                    self.fail_warm_switch(generation, &msg);
+                    return Err(err);
+                }
+            }
+        } else {
+            if let Ok(mut shared) = self.shared.lock() {
+                let _ = shared.e2ee.configure(E2eeConfig::disabled());
+            }
+            None
+        };
+
+        if !self.advance_warm_switch(
+            generation,
+            ChannelSwitchPhase::ConnectingMedia,
+            0.35,
+            same_server,
+        ) {
+            zeroize_string(&mut params.token);
+            if let Some(provider) = &e2ee_provider {
+                let pids = self
+                    .shared
+                    .lock()
+                    .map(|s| s.e2ee.participant_ids())
+                    .unwrap_or_default();
+                zeroize_livekit_key_provider(provider, &e2ee_cfg, &pids);
+            }
+            return Ok(false);
+        }
+
+        // Track whether we tore down/detached an active room so late cancel cleans up safely.
+        let mut detached_old_room = false;
+
+        if same_server {
+            // Warm same-server path: retain PlatformAudio without calling
+            // take_and_stop_platform_audio, fence old loops, detach old room,
+            // and spawn old_room.close().await asynchronously on Tokio.
+            detached_old_room = true;
+            self.room_generation.fetch_add(1, Ordering::AcqRel);
+            self.session_active.store(false, Ordering::Release);
+            if let Some(tx) = self.qos_cancel_tx.take() {
+                let _ = tx.send(true);
+            }
+            if let Some(task) = self.qos_task.take() {
+                task.abort();
+            }
+            self.stop_local_audio_meter();
+            let _ = self.remote_audio.clear_all(true);
+            if let Ok(mut track_slot) = self.local_audio_track.lock() {
+                *track_slot = None;
+            }
+            self.local_audio_pub = None;
+
+            if let Some(task) = self.event_task.take() {
+                task.abort();
+            }
+            if let Some(old_room) = self.room.take() {
+                old_room
+                    .local_participant()
+                    .unregister_rpc_method(self.config.fast_switch_rpc_method.clone());
+                self.spawn_detached_room_close(old_room);
+            }
+            if let Ok(mut shared) = self.shared.lock() {
+                if let Some(mut old_join) = shared.active_join.take() {
+                    zeroize_string(&mut old_join.token);
+                }
+                shared.participants.clear();
+                shared.server_speakers.clear();
+                shared.qos = None;
+                shared.transmitting = false;
+                shared.channel_switch_validator.reset();
+                shared.channel_switch_inbox.clear();
+                shared.state = VoiceConnectionState::Connecting;
+                shared.options = options.clone();
+            }
+        } else {
+            // Cross-server (or initial cold) path: full cold teardown before connecting.
+            if had_active_room {
+                detached_old_room = true;
+                self.room_generation.fetch_add(1, Ordering::AcqRel);
+                self.session_active.store(false, Ordering::Release);
+                if let Some(tx) = self.qos_cancel_tx.take() {
+                    let _ = tx.send(true);
+                }
+                if let Some(task) = self.qos_task.take() {
+                    task.abort();
+                    let _ = task.await;
+                }
+                self.stop_local_audio_meter();
+                let _ = self.remote_audio.clear_all(true);
+                if let Ok(mut track_slot) = self.local_audio_track.lock() {
+                    *track_slot = None;
+                }
+                take_and_stop_platform_audio(&self.platform_audio);
+                if let Some(room) = &self.room {
+                    room.local_participant()
+                        .unregister_rpc_method(self.config.fast_switch_rpc_method.clone());
+                }
+                if let Some(pub_track) = self.local_audio_pub.take() {
+                    if let Some(room) = &self.room {
+                        let _ = room
+                            .local_participant()
+                            .unpublish_track(&pub_track.sid())
+                            .await;
+                    }
+                }
+                if let Some(task) = self.event_task.take() {
+                    task.abort();
+                    let _ = task.await;
+                }
+                self.clear_e2ee_keys();
+                if let Some(old_room) = self.room.take() {
+                    let _ = old_room.close().await;
+                }
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.clear_session();
+                    shared.state = VoiceConnectionState::Connecting;
+                    shared.options = options.clone();
+                }
+            } else if let Ok(mut shared) = self.shared.lock() {
+                shared.state = VoiceConnectionState::Connecting;
+                shared.options = options.clone();
+            }
+        }
+
+        let mut room_options = RoomOptions::default();
+        room_options.auto_subscribe = self.config.auto_subscribe;
+        room_options.dynacast = self.config.dynacast;
+        room_options.connect_timeout = Duration::from_millis(self.config.connect_timeout_ms);
+        apply_media_options_to_room_options(&mut room_options, &options);
+        if let Some(provider) = &e2ee_provider {
+            room_options.encryption = Some(E2eeOptions {
+                encryption_type: EncryptionType::Gcm,
+                key_provider: provider.clone(),
+            });
+        }
+
+        let connect_res = Room::connect(&params.url, &params.token, room_options).await;
+        zeroize_string(&mut params.token);
+
+        if !self.is_switch_generation_current(generation) {
+            if let Ok((stale_room, _)) = connect_res {
+                self.spawn_detached_room_close(Arc::new(stale_room));
+            }
+            if let Some(provider) = &e2ee_provider {
+                let pids = self
+                    .shared
+                    .lock()
+                    .map(|s| s.e2ee.participant_ids())
+                    .unwrap_or_default();
+                zeroize_livekit_key_provider(provider, &e2ee_cfg, &pids);
+            }
+            if detached_old_room {
+                take_and_stop_platform_audio(&self.platform_audio);
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.clear_session();
+                }
+            }
+            return Ok(false);
+        }
+
+        let (room, events) = match connect_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let reason = sanitize_switch_error(&err.to_string());
+                if let Some(provider) = &e2ee_provider {
+                    let pids = self
+                        .shared
+                        .lock()
+                        .map(|s| s.e2ee.participant_ids())
+                        .unwrap_or_default();
+                    zeroize_livekit_key_provider(provider, &e2ee_cfg, &pids);
+                }
+                take_and_stop_platform_audio(&self.platform_audio);
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.e2ee.clear_and_zeroize();
+                    shared.recording_active = false;
+                    shared.state = VoiceConnectionState::Failed {
+                        reason: reason.clone(),
+                    };
+                }
+                self.fail_warm_switch(generation, &reason);
+                return Err(VoiceError::Transport(reason));
+            }
+        };
+
+        if e2ee_cfg.enabled {
+            room.e2ee_manager().set_enabled(true);
+        }
+        self.e2ee_key_provider = e2ee_provider;
+
+        let room = Arc::new(room);
+        if !self.advance_warm_switch(
+            generation,
+            ChannelSwitchPhase::Finalizing,
+            0.75,
+            same_server,
+        ) {
+            self.clear_e2ee_keys();
+            self.spawn_detached_room_close(room);
+            take_and_stop_platform_audio(&self.platform_audio);
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.clear_session();
+            }
+            return Ok(false);
+        }
+
+        let mut initial_remote_audio = Vec::new();
+        {
+            let mut shared = self
+                .shared
+                .lock()
+                .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
+            shared.participants.clear();
+            let local_p = room.local_participant();
+            let local_id = if !params.identity.is_empty() {
+                params.identity.clone()
+            } else {
+                local_p.identity().0
+            };
+            let local_name = if !params.display_name.is_empty() {
+                params.display_name.clone()
+            } else {
+                local_p.name()
+            };
+            shared.upsert_participant(ParticipantState {
+                identity: local_id,
+                display_name: local_name,
+                is_muted: options.muted,
+                is_speaking: false,
+                is_deafened: options.deafened,
+                audio_level: 0.0,
+            });
+            for (_, remote) in room.remote_participants() {
+                let remote_id = remote.identity().0;
+                shared.upsert_participant(ParticipantState {
+                    identity: remote_id.clone(),
+                    display_name: remote.name(),
+                    is_muted: false,
+                    is_speaking: remote.is_speaking(),
+                    is_deafened: false,
+                    audio_level: remote.audio_level(),
+                });
+                for (sid, publication) in remote.track_publications() {
+                    if let Some(RemoteTrack::Audio(audio_track)) = publication.track() {
+                        initial_remote_audio.push((
+                            sid.to_string(),
+                            remote_id.clone(),
+                            audio_track,
+                        ));
+                    }
+                }
+            }
+            shared.options = options.clone();
+            shared.input_gate.sync_options(&options);
+            shared
+                .input_gate
+                .set_post_vad_agc_enabled(options.effective_post_vad_agc());
+            shared.active_join = Some(params);
+            shared.qos = None;
+            shared.reconnect_attempt = 0;
+            shared.transmitting = false;
+            shared.recording_active = same_server && was_recording;
+            shared.channel_switch_validator.reset();
+            shared.channel_switch_inbox.clear();
+            shared.state = VoiceConnectionState::Connected;
+        }
+
+        let rpc_shared = Arc::clone(&self.shared);
+        room.local_participant().register_rpc_method(
+            self.config.fast_switch_rpc_method.clone(),
+            move |data: RpcInvocationData| {
+                let shared = Arc::clone(&rpc_shared);
+                Box::pin(async move {
+                    handle_inbound_channel_switch_rpc(
+                        &shared,
+                        data.caller_identity.as_str(),
+                        &data.request_id,
+                        &data.payload,
+                        current_unix_ms(),
+                    )
+                })
+            },
+        );
+
+        let new_room_gen = self.room_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.session_active.store(true, Ordering::Release);
+        self.remote_audio.reset_for_session(options.deafened);
+        self.sync_local_meter_suppression();
+
+        for (track_sid, participant_id, audio_track) in initial_remote_audio {
+            subscribe_livekit_audio_track(
+                track_sid,
+                participant_id,
+                audio_track,
+                &self.shared,
+                &self.session_active,
+                &self.platform_audio,
+                &self.remote_audio,
+            );
+        }
+
+        let (qos_cancel_tx, qos_cancel_rx) = watch::channel(false);
+        let qos_task = tokio::spawn(run_qos_stats_poll_loop(
+            Arc::clone(&room),
+            Arc::clone(&self.local_audio_track),
+            Arc::clone(&self.shared),
+            Arc::clone(&self.session_active),
+            qos_cancel_rx,
+            new_room_gen,
+            Arc::clone(&self.room_generation),
+        ));
+
+        let event_task = tokio::spawn(run_room_event_loop(
+            events,
+            RoomEventLoopContext {
+                shared: Arc::clone(&self.shared),
+                session_active: Arc::clone(&self.session_active),
+                platform_audio: Arc::clone(&self.platform_audio),
+                remote_audio: Arc::clone(&self.remote_audio),
+                local_meter: Arc::clone(&self.local_meter),
+                local_meter_suppressed: Arc::clone(&self.local_meter_suppressed),
+                expected_room_gen: new_room_gen,
+                room_generation: Arc::clone(&self.room_generation),
+                switch_coordinator: Arc::clone(&self.switch_coordinator),
+            },
+        ));
+
+        self.room = Some(Arc::clone(&room));
+        self.event_task = Some(event_task);
+        self.qos_cancel_tx = Some(qos_cancel_tx);
+        self.qos_task = Some(qos_task);
+
+        // Reuse the warm PlatformAudio::rtc_source() to republish the mic track
+        // when the user was actively transmitting and remains unmuted/undeafened.
+        if same_server && was_transmitting && !options.muted && !options.deafened {
+            match self.ensure_microphone_published(&room, &options).await {
+                Ok(()) => {
+                    let already_recording = self
+                        .shared
+                        .lock()
+                        .map(|s| s.recording_active)
+                        .unwrap_or(false);
+                    if !already_recording {
+                        if let Some(audio) = clone_platform_audio(&self.platform_audio) {
+                            if run_on_mta_audio_thread("start_recording", move || {
+                                audio.start_recording().map_err(|e| {
+                                    VoiceError::Transport(format!("start_recording failed: {e}"))
+                                })
+                            })
+                            .is_ok()
+                            {
+                                if let Ok(mut shared) = self.shared.lock() {
+                                    shared.recording_active = true;
+                                }
+                            }
+                        }
+                    }
+                    self.set_local_pub_muted(false);
+                    if let Ok(mut shared) = self.shared.lock() {
+                        shared.transmitting = true;
+                        shared.sync_local_participant();
+                    }
+                    self.sync_local_meter_suppression();
+                }
+                Err(err) => {
+                    eprintln!("[mumbo-voice] warm switch microphone republish failed: {err}");
+                }
+            }
+        }
+
+        self.complete_warm_switch(generation, same_server);
+        Ok(true)
     }
 
     /// Disconnects from the active LiveKit room and releases audio playback and
@@ -2137,6 +2766,10 @@ impl LiveKitVoiceAdapter {
             return Err(VoiceError::NotConnected);
         }
 
+        self.room_generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut coord) = self.switch_coordinator.lock() {
+            coord.invalidate_for_disconnect();
+        }
         self.session_active.store(false, Ordering::Release);
         if let Some(tx) = self.qos_cancel_tx.take() {
             let _ = tx.send(true);
@@ -2399,6 +3032,10 @@ impl Drop for LiveKitVoiceAdapter {
                 }));
             }
         }
+        self.room_generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut coord) = self.switch_coordinator.lock() {
+            coord.invalidate_for_disconnect();
+        }
         self.session_active.store(false, Ordering::Release);
         if let Some(tx) = self.qos_cancel_tx.take() {
             let _ = tx.send(true);
@@ -2654,13 +3291,18 @@ async fn run_qos_stats_poll_loop(
     shared: Arc<Mutex<SharedRoomState>>,
     session_active: Arc<AtomicBool>,
     mut cancel_rx: watch::Receiver<bool>,
+    expected_room_gen: u64,
+    room_generation: Arc<AtomicU64>,
 ) {
     let mut prev: Option<(RtcStatsSample, Instant)> = None;
     let mut ticker = tokio::time::interval(QOS_POLL_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        if !session_active.load(Ordering::Acquire) || *cancel_rx.borrow() {
+        if !session_active.load(Ordering::Acquire)
+            || room_generation.load(Ordering::Acquire) != expected_room_gen
+            || *cancel_rx.borrow()
+        {
             break;
         }
         tokio::select! {
@@ -2671,17 +3313,25 @@ async fn run_qos_stats_poll_loop(
                 }
             }
             _ = ticker.tick() => {
-                if !session_active.load(Ordering::Acquire) {
+                if !session_active.load(Ordering::Acquire)
+                    || room_generation.load(Ordering::Acquire) != expected_room_gen
+                {
                     break;
                 }
                 let Ok(session_stats) = room.get_stats().await else {
                     continue;
                 };
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
                 let local_track = local_audio_track.lock().ok().and_then(|g| g.clone());
                 let track_stats = match local_track {
                     Some(track) => track.get_stats().await.unwrap_or_default(),
                     None => Vec::new(),
                 };
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
                 let sample = extract_audio_qos_sample(&session_stats, &track_stats);
                 let now = Instant::now();
                 let qos = match &prev {
@@ -2693,9 +3343,13 @@ async fn run_qos_stats_poll_loop(
                     None => compute_audio_qos_stats(None, &sample, 0.0),
                 };
                 prev = Some((sample, now));
-                if session_active.load(Ordering::Acquire) {
+                if session_active.load(Ordering::Acquire)
+                    && room_generation.load(Ordering::Acquire) == expected_room_gen
+                {
                     if let Ok(mut state) = shared.lock() {
-                        state.qos = Some(qos);
+                        if room_generation.load(Ordering::Acquire) == expected_room_gen {
+                            state.qos = Some(qos);
+                        }
                     }
                 }
             }
@@ -3072,21 +3726,45 @@ async fn run_remote_audio_stream_task(
     stream.close();
 }
 
-async fn run_room_event_loop(
-    mut events: mpsc::UnboundedReceiver<RoomEvent>,
+struct RoomEventLoopContext {
     shared: Arc<Mutex<SharedRoomState>>,
     session_active: Arc<AtomicBool>,
     platform_audio: Arc<Mutex<Option<PlatformAudio>>>,
     remote_audio: Arc<RemoteAudioRegistry>,
     local_meter: Arc<AtomicAudioMeter>,
     local_meter_suppressed: Arc<AtomicBool>,
+    expected_room_gen: u64,
+    room_generation: Arc<AtomicU64>,
+    switch_coordinator: Arc<Mutex<ChannelSwitchCoordinator>>,
+}
+
+async fn run_room_event_loop(
+    mut events: mpsc::UnboundedReceiver<RoomEvent>,
+    ctx: RoomEventLoopContext,
 ) {
+    let RoomEventLoopContext {
+        shared,
+        session_active,
+        platform_audio,
+        remote_audio,
+        local_meter,
+        local_meter_suppressed,
+        expected_room_gen,
+        room_generation,
+        switch_coordinator,
+    } = ctx;
     while let Some(event) = events.recv().await {
+        if room_generation.load(Ordering::Acquire) != expected_room_gen {
+            break;
+        }
         match event {
             RoomEvent::ParticipantConnected(participant) => {
                 let Ok(mut state) = shared.lock() else {
                     break;
                 };
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
                 state.upsert_participant(ParticipantState {
                     identity: participant.identity().0,
                     display_name: participant.name(),
@@ -3102,7 +3780,13 @@ async fn run_room_event_loop(
                     let Ok(mut state) = shared.lock() else {
                         break;
                     };
+                    if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                        break;
+                    }
                     state.remove_participant(&identity);
+                }
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
                 }
                 let _ = remote_audio.remove_participant_tracks(&identity);
             }
@@ -3111,6 +3795,9 @@ async fn run_room_event_loop(
                 publication,
                 participant,
             } => {
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
                 subscribe_livekit_audio_track(
                     publication.sid().to_string(),
                     participant.identity().0,
@@ -3126,12 +3813,18 @@ async fn run_room_event_loop(
                 publication,
                 ..
             } => {
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
                 let _ = remote_audio.unsubscribe_track(&publication.sid().to_string());
             }
             RoomEvent::ActiveSpeakersChanged { speakers } => {
                 let Ok(mut state) = shared.lock() else {
                     break;
                 };
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
                 let speaker_map: HashMap<String, f32> = speakers
                     .iter()
                     .map(|s| (s.identity().0, sanitize_audio_level(s.audio_level())))
@@ -3185,6 +3878,9 @@ async fn run_room_event_loop(
                 let Ok(mut state) = shared.lock() else {
                     break;
                 };
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
                 let id = participant_identity(&participant);
                 state.server_speakers.remove(&id);
                 if let Some(p) = state.participants.iter_mut().find(|p| p.identity == id) {
@@ -3200,6 +3896,9 @@ async fn run_room_event_loop(
                 let Ok(mut state) = shared.lock() else {
                     break;
                 };
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
                 let id = participant_identity(&participant);
                 if let Some(p) = state.participants.iter_mut().find(|p| p.identity == id) {
                     p.is_muted = false;
@@ -3209,6 +3908,9 @@ async fn run_room_event_loop(
                 let Ok(mut state) = shared.lock() else {
                     break;
                 };
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
                 let attempt = state.reconnect_attempt;
                 state.reconnect_attempt = state.reconnect_attempt.saturating_add(1);
                 let _ = state.apply_reconnecting(attempt, 0.0);
@@ -3217,17 +3919,33 @@ async fn run_room_event_loop(
                 let Ok(mut state) = shared.lock() else {
                     break;
                 };
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
                 state.reconnect_attempt = 0;
                 state.state = VoiceConnectionState::Connected;
             }
             RoomEvent::Disconnected { .. } => {
+                // Fence late Disconnected events from superseded rooms so they
+                // can never tear down a newly active warm-switched session.
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
                 session_active.store(false, Ordering::Release);
                 local_meter_suppressed.store(true, Ordering::Release);
                 local_meter.reset();
                 let _ = remote_audio.clear_all(true);
                 take_and_stop_platform_audio(&platform_audio);
                 if let Ok(mut state) = shared.lock() {
+                    if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                        break;
+                    }
                     state.clear_session();
+                }
+                if room_generation.load(Ordering::Acquire) == expected_room_gen {
+                    if let Ok(mut coord) = switch_coordinator.lock() {
+                        coord.invalidate_for_disconnect();
+                    }
                 }
                 break;
             }
@@ -4341,5 +5059,95 @@ mod tests {
         assert!(!adapter.remote_audio.deafened.load(Ordering::Acquire));
         assert!(clone_platform_audio(&adapter.platform_audio).is_none());
         assert!(adapter.owned_runtime.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_room_event_loop_disconnected_does_not_clear_new_session() {
+        let shared = Arc::new(Mutex::new(SharedRoomState::new(ReconnectPolicy::default())));
+        let session_active = Arc::new(AtomicBool::new(true));
+        let platform_audio = Arc::new(Mutex::new(None));
+        let remote_audio = Arc::new(RemoteAudioRegistry::new());
+        remote_audio.reset_for_session(false);
+        let local_meter = Arc::new(AtomicAudioMeter::new());
+        let local_meter_suppressed = Arc::new(AtomicBool::new(false));
+        let room_generation = Arc::new(AtomicU64::new(2));
+        let switch_coordinator = Arc::new(Mutex::new(ChannelSwitchCoordinator::new()));
+
+        let gen_active = switch_coordinator
+            .lock()
+            .expect("coord lock")
+            .begin("ch-b", "room-b", true);
+
+        {
+            let mut s = shared.lock().expect("shared lock");
+            s.state = VoiceConnectionState::Connected;
+            s.active_join = Some(sample_join("room-b"));
+            s.upsert_participant(ParticipantState {
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                is_muted: false,
+                is_speaking: false,
+                is_deafened: false,
+                audio_level: 0.0,
+            });
+        }
+
+        let track_bob = FakeRemoteTrack::new();
+        let (_tx_bob, rx_bob) = mpsc::unbounded_channel();
+        let dropped_bob = Arc::new(AtomicBool::new(false));
+        assert!(remote_audio.subscribe_track(
+            "TR_bob_new".to_string(),
+            "bob".to_string(),
+            Arc::clone(&track_bob) as Arc<dyn RemoteAudioTrackControl>,
+            spawn_fake_pump(rx_bob, Arc::clone(&dropped_bob)),
+        ));
+
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let loop_task = tokio::spawn(run_room_event_loop(
+            events_rx,
+            RoomEventLoopContext {
+                shared: Arc::clone(&shared),
+                session_active: Arc::clone(&session_active),
+                platform_audio: Arc::clone(&platform_audio),
+                remote_audio: Arc::clone(&remote_audio),
+                local_meter: Arc::clone(&local_meter),
+                local_meter_suppressed: Arc::clone(&local_meter_suppressed),
+                expected_room_gen: 1, // stale room generation (active is 2)
+                room_generation: Arc::clone(&room_generation),
+                switch_coordinator: Arc::clone(&switch_coordinator),
+            },
+        ));
+
+        events_tx
+            .send(RoomEvent::Disconnected {
+                reason: livekit::DisconnectReason::ClientInitiated,
+            })
+            .expect("send stale disconnected");
+        loop_task.await.expect("stale loop exits cleanly");
+
+        // Active room state must remain completely untouched.
+        assert!(session_active.load(Ordering::Acquire));
+        assert!(!local_meter_suppressed.load(Ordering::Acquire));
+        assert_eq!(remote_audio.active_track_count(), 1);
+        assert!(track_bob.is_enabled());
+        assert!(!dropped_bob.load(Ordering::Acquire));
+        {
+            let s = shared.lock().expect("shared lock");
+            assert_eq!(s.state, VoiceConnectionState::Connected);
+            assert_eq!(
+                s.active_join.as_ref().map(|j| j.room_name.as_str()),
+                Some("room-b")
+            );
+            assert_eq!(s.participants.len(), 1);
+        }
+        assert!(
+            switch_coordinator
+                .lock()
+                .expect("coord lock")
+                .is_current(gen_active),
+            "stale Disconnected must not invalidate active switch coordinator"
+        );
+
+        let _ = remote_audio.clear_all(true);
     }
 }
