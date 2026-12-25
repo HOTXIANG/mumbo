@@ -713,4 +713,169 @@ public sealed class ChatSyncTests
         Assert.Empty(session.GetChatMessages("lounge"));
         Assert.False(session.HasLoadedChatHistory("lounge"));
     }
+
+    [Fact]
+    public async Task SendChatMessageAsync_DropsStalePostResponseAndFailureAfterServerSwitch()
+    {
+        var serverAPostStarted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseServerAPost = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var serverAFailPostStarted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseServerAFailPost = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int serverAPostCount = 0;
+
+        var handlerA = new StubHandler(async (req, _) =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            if (path == "/healthz") return JsonResp(HttpStatusCode.OK, new HealthResponse("ok"));
+            if (path == "/api/v1/server") return JsonResp(HttpStatusCode.OK, new ServerInfo("ServerA", "0.1.0", "1", LiveKitUrl, "root", 1));
+            if (path == "/api/v1/channels") return JsonResp(HttpStatusCode.OK, new ChannelsResponse([new("root", null, "Root", "", 0, 0, "mumbo-a-root", "2026-12-25T00:00:00Z")]));
+            if (path == "/api/v1/presence") return JsonResp(HttpStatusCode.OK, new PresenceResponse([]));
+            if (path == "/api/v1/events") return new HttpResponseMessage(HttpStatusCode.NotFound);
+            if (path == "/api/v1/channels/root/token")
+            {
+                return JsonResp(HttpStatusCode.OK, new JoinTokenResponse(
+                    LiveKitUrl, "jwt-server-a", "root", "mumbo-a-root", "alice", "Alice", "2099-01-01T00:00:00Z"));
+            }
+
+            if (path == "/api/v1/channels/root/messages" && req.Method == HttpMethod.Get)
+            {
+                return JsonResp(HttpStatusCode.OK, new MessageListResponse([], false));
+            }
+
+            if (path == "/api/v1/channels/root/messages" && req.Method == HttpMethod.Post)
+            {
+                string body = await req.Content!.ReadAsStringAsync();
+                CreateMessageRequest parsed = JsonSerializer.Deserialize<CreateMessageRequest>(body)!;
+                int call = Interlocked.Increment(ref serverAPostCount);
+                if (call == 1)
+                {
+                    serverAPostStarted.TrySetResult(parsed.ClientMsgId);
+                    await releaseServerAPost.Task;
+                    return JsonResp(HttpStatusCode.Created, new MessageMutationResponse(
+                        Message: MakeDto("msg_from_a", 1, parsed.ClientMsgId, "root", "alice", "Alice", "from-server-a", "2026-12-25T10:00:00Z"),
+                        Deduplicated: false));
+                }
+
+                serverAFailPostStarted.TrySetResult(parsed.ClientMsgId);
+                await releaseServerAFailPost.Task;
+                return new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                {
+                    Content = new StringContent("""{"error":{"code":"internal_error","message":"server-a-failed"}}""", Encoding.UTF8, "application/json"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var handlerB = new StubHandler((req, _) =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            if (path == "/healthz") return Task.FromResult(JsonResp(HttpStatusCode.OK, new HealthResponse("ok")));
+            if (path == "/api/v1/server") return Task.FromResult(JsonResp(HttpStatusCode.OK, new ServerInfo("ServerB", "0.1.0", "1", LiveKitUrl, "root", 1)));
+            if (path == "/api/v1/channels") return Task.FromResult(JsonResp(HttpStatusCode.OK, new ChannelsResponse([new("root", null, "Root", "", 0, 0, "mumbo-b-root", "2026-12-25T00:00:00Z")])));
+            if (path == "/api/v1/presence") return Task.FromResult(JsonResp(HttpStatusCode.OK, new PresenceResponse([])));
+            if (path == "/api/v1/events") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            if (path == "/api/v1/channels/root/token")
+            {
+                return Task.FromResult(JsonResp(HttpStatusCode.OK, new JoinTokenResponse(
+                    LiveKitUrl, "jwt-server-b", "root", "mumbo-b-root", "alice", "Alice", "2099-01-01T00:00:00Z")));
+            }
+
+            if (path == "/api/v1/channels/root/messages" && req.Method == HttpMethod.Get)
+            {
+                return Task.FromResult(JsonResp(HttpStatusCode.OK, new MessageListResponse(
+                    [MakeDto("msg_from_b", 1, "c-b", "root", "bob", "Bob", "from-server-b", "2026-12-25T10:05:00Z")],
+                    false)));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        using var httpA = new HttpClient(handlerA);
+        using var httpB = new HttpClient(handlerB);
+        using var session = new MumboSessionStore(
+            new FakeVoiceTransport(),
+            clientFactory: url => new MumboApiClient(url, url.Contains("server-a", StringComparison.Ordinal) ? httpA : httpB),
+            presencePollInterval: TimeSpan.FromMinutes(10));
+
+        await session.ConnectAsync(new ServerBookmark("a", "A", "http://server-a:8080", "alice", "Alice"));
+        await session.JoinChannelAsync("root");
+
+        // Start two slow POSTs against Server A (one will succeed, one will fail).
+        Task<bool> staleSuccessSend = session.SendChatMessageAsync("root", "from-server-a");
+        await serverAPostStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Task<bool> staleFailSend = session.SendChatMessageAsync("root", "fail-from-server-a");
+        await serverAFailPostStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Switch to Server B (which also has channel "root").
+        await session.DisconnectAsync();
+        await session.ConnectAsync(new ServerBookmark("b", "B", "http://server-b:8080", "alice", "Alice"));
+        await session.JoinChannelAsync("root");
+        await WaitUntilAsync(() => session.GetChatMessages("root").Any(m => m.Id == "msg_from_b"));
+        string? toastBeforeStale = session.LatestToast?.Message;
+
+        // Release both stale Server A POSTs after switching to Server B.
+        releaseServerAPost.TrySetResult(true);
+        releaseServerAFailPost.TrySetResult(true);
+        Assert.False(await staleSuccessSend);
+        Assert.False(await staleFailSend);
+
+        ChatMessage[] serverBMessages = session.GetChatMessages("root").Where(m => !m.IsSystem).ToArray();
+        Assert.Single(serverBMessages);
+        Assert.Equal("msg_from_b", serverBMessages[0].Id);
+        Assert.Equal(toastBeforeStale, session.LatestToast?.Message);
+    }
+
+    [Fact]
+    public async Task SendChatMessageAsync_RefusesMismatchedChannelJoinToken()
+    {
+        int postCount = 0;
+        var transport = new FakeVoiceTransport();
+        var handler = new StubHandler((req, _) =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            if (path == "/healthz") return Task.FromResult(JsonResp(HttpStatusCode.OK, new HealthResponse("ok")));
+            if (path == "/api/v1/server") return Task.FromResult(JsonResp(HttpStatusCode.OK, DefaultServerInfo()));
+            if (path == "/api/v1/channels") return Task.FromResult(JsonResp(HttpStatusCode.OK, new ChannelsResponse(DefaultChannels())));
+            if (path == "/api/v1/presence") return Task.FromResult(JsonResp(HttpStatusCode.OK, new PresenceResponse([])));
+            if (path == "/api/v1/events") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            if (path == "/api/v1/channels/lounge/token")
+            {
+                // Return a token whose channel_id is "root" so transport ActiveChannelId becomes "root"
+                // while MumboSessionStore records _activeJoinTokenChannelId = "lounge".
+                return Task.FromResult(JsonResp(HttpStatusCode.OK, new JoinTokenResponse(
+                    LiveKitUrl, "jwt-for-lounge", "root", "mumbo-root", "alice", "Alice", "2099-01-01T00:00:00Z")));
+            }
+
+            if (path.EndsWith("/messages", StringComparison.Ordinal) && req.Method == HttpMethod.Get)
+            {
+                return Task.FromResult(JsonResp(HttpStatusCode.OK, new MessageListResponse([], false)));
+            }
+
+            if (req.Method == HttpMethod.Post && path.EndsWith("/messages", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref postCount);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        using var http = new HttpClient(handler);
+        using var session = new MumboSessionStore(
+            transport,
+            clientFactory: url => new MumboApiClient(url, http),
+            presencePollInterval: TimeSpan.FromMinutes(10));
+
+        await session.ConnectAsync(new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice"));
+        await session.JoinChannelAsync("lounge");
+
+        // Precondition: transport says we are in "root", but join JWT is bound to "lounge".
+        Assert.Equal("root", session.ActiveChannelId);
+
+        bool sent = await session.SendChatMessageAsync("root", "should-not-use-lounge-jwt");
+        Assert.False(sent);
+        Assert.Equal(0, postCount);
+        Assert.DoesNotContain(session.GetChatMessages("root"), m => !m.IsSystem);
+    }
 }

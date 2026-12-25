@@ -2825,28 +2825,57 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             return false;
         }
 
+        string trimmedChannelId = channelId.Trim();
         if (VoiceState != VoiceConnectionState.Connected
-            || !string.Equals(ActiveChannelId, channelId, StringComparison.Ordinal))
+            || !string.Equals(ActiveChannelId, trimmedChannelId, StringComparison.Ordinal))
         {
             PushToast("Chat unavailable", "Join this channel to send messages.", ToastSeverity.Warning);
             return false;
         }
 
-        string identity = _activeBookmark?.Identity ?? "local";
-        string displayName = !string.IsNullOrWhiteSpace(_activeBookmark?.DisplayName)
-            ? _activeBookmark.DisplayName
-            : identity;
         IReadOnlyList<string>? payloadAttachments = validatedIds.Count > 0 ? validatedIds : null;
+        MumboApiClient? client;
+        string? token;
+        bool tokenChannelMismatch;
+        long expectedEpoch;
+        long expectedChannelGeneration;
+        string identity;
+        string displayName;
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
 
-        MumboApiClient? client = _apiClient;
-        string? token = GetActiveJoinToken();
+            client = _apiClient;
+            expectedEpoch = _chatSessionEpoch;
+            _chatHistoryGenerationByChannel.TryGetValue(trimmedChannelId, out expectedChannelGeneration);
+            identity = _activeBookmark?.Identity ?? "local";
+            displayName = !string.IsNullOrWhiteSpace(_activeBookmark?.DisplayName)
+                ? _activeBookmark.DisplayName
+                : identity;
+
+            bool hasToken = !string.IsNullOrEmpty(_activeJoinToken);
+            bool tokenMatchesChannel = hasToken
+                && string.Equals(_activeJoinTokenChannelId, trimmedChannelId, StringComparison.Ordinal);
+            token = tokenMatchesChannel ? _activeJoinToken : null;
+            tokenChannelMismatch = hasToken && !tokenMatchesChannel;
+        }
+
+        if (tokenChannelMismatch)
+        {
+            PushToast("Chat unavailable", "Join this channel to send messages.", ToastSeverity.Warning);
+            return false;
+        }
+
         SynchronizationContext? uiContext = SynchronizationContext.Current;
         if (client is not null && !string.IsNullOrEmpty(token))
         {
             string clientMsgId = Guid.NewGuid().ToString("D").ToLowerInvariant();
             var optimistic = new ChatMessage(
                 Id: clientMsgId,
-                ChannelId: channelId,
+                ChannelId: trimmedChannelId,
                 SenderIdentity: identity,
                 SenderDisplayName: displayName,
                 Body: trimmed,
@@ -2856,7 +2885,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 ClientMsgId: clientMsgId,
                 Seq: null);
 
-            if (UpsertChatMessageLocked(optimistic))
+            bool optimisticAdded;
+            lock (_stateSync)
+            {
+                if (!IsChatSessionCurrentUnderLock(trimmedChannelId, expectedEpoch, expectedChannelGeneration, client))
+                {
+                    return false;
+                }
+
+                optimisticAdded = UpsertChatMessageUnderLock(optimistic);
+            }
+
+            if (optimisticAdded)
             {
                 DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
             }
@@ -2872,7 +2912,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     AttachmentIds: payloadAttachments);
 
                 MessageMutationResponse response = await client.SendChannelMessageAsync(
-                    channelId: channelId,
+                    channelId: trimmedChannelId,
                     request: request,
                     bearerToken: token,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -2880,14 +2920,31 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 MessageDto dto = response.Message;
                 ChatMessage persisted = MapMessageDtoToChatMessage(
                     dto,
-                    channelId,
+                    trimmedChannelId,
                     fallbackIdentity: identity,
                     fallbackDisplayName: displayName,
                     fallbackBody: trimmed,
                     fallbackAttachmentIds: payloadAttachments,
                     fallbackClientMsgId: clientMsgId);
 
-                if (UpsertChatMessageLocked(persisted))
+                bool sessionStillCurrent;
+                bool upserted = false;
+                lock (_stateSync)
+                {
+                    sessionStillCurrent = IsChatSessionCurrentUnderLock(
+                        trimmedChannelId, expectedEpoch, expectedChannelGeneration, client);
+                    if (sessionStillCurrent)
+                    {
+                        upserted = UpsertChatMessageUnderLock(persisted);
+                    }
+                }
+
+                if (!sessionStillCurrent)
+                {
+                    return false;
+                }
+
+                if (upserted)
                 {
                     DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
                 }
@@ -2896,7 +2953,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
             catch (OperationCanceledException)
             {
-                if (RemoveUnconfirmedOptimisticMessageLocked(channelId, clientMsgId))
+                if (RemoveUnconfirmedOptimisticMessageLocked(
+                        trimmedChannelId, clientMsgId, expectedEpoch, expectedChannelGeneration, client))
                 {
                     DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
                 }
@@ -2905,19 +2963,33 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
             catch (Exception ex)
             {
-                if (RemoveUnconfirmedOptimisticMessageLocked(channelId, clientMsgId))
+                bool isSessionCurrent;
+                bool removed;
+                lock (_stateSync)
+                {
+                    isSessionCurrent = IsChatSessionCurrentUnderLock(
+                        trimmedChannelId, expectedEpoch, expectedChannelGeneration, client);
+                    removed = isSessionCurrent
+                        && RemoveUnconfirmedOptimisticMessageUnderLock(trimmedChannelId, clientMsgId);
+                }
+
+                if (removed)
                 {
                     DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
                 }
 
-                PushToast("Message failed", ex.Message, ToastSeverity.Error);
+                if (isSessionCurrent)
+                {
+                    PushToast("Message failed", ex.Message, ToastSeverity.Error);
+                }
+
                 return false;
             }
         }
 
         var localMessage = new ChatMessage(
             Id: Guid.NewGuid().ToString("N"),
-            ChannelId: channelId,
+            ChannelId: trimmedChannelId,
             SenderIdentity: identity,
             SenderDisplayName: displayName,
             Body: trimmed,
@@ -4152,6 +4224,19 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     ApplyServerParticipants(presence);
                 }
             });
+
+            bool shouldLoadHistory;
+            lock (_stateSync)
+            {
+                shouldLoadHistory = !_disposed
+                    && !cancellationToken.IsCancellationRequested
+                    && ReferenceEquals(_apiClient, client);
+            }
+
+            if (!shouldLoadHistory)
+            {
+                return;
+            }
 
             string? selectedId = SelectedChannelId;
             string? activeId = ActiveChannelId;
@@ -5388,26 +5473,54 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             Seq: seq);
     }
 
-    private bool RemoveUnconfirmedOptimisticMessageLocked(string channelId, string clientMsgId)
+    private bool IsChatSessionCurrentUnderLock(
+        string channelId,
+        long expectedEpoch,
+        long expectedChannelGeneration,
+        MumboApiClient expectedClient)
+    {
+        _chatHistoryGenerationByChannel.TryGetValue(channelId, out long currentChannelGeneration);
+        return !_disposed
+            && _chatSessionEpoch == expectedEpoch
+            && currentChannelGeneration == expectedChannelGeneration
+            && ReferenceEquals(_apiClient, expectedClient);
+    }
+
+    private bool RemoveUnconfirmedOptimisticMessageLocked(
+        string channelId,
+        string clientMsgId,
+        long expectedEpoch,
+        long expectedChannelGeneration,
+        MumboApiClient expectedClient)
     {
         lock (_stateSync)
         {
-            if (_disposed || !_chatMessagesByChannel.TryGetValue(channelId, out List<ChatMessage>? list))
+            if (!IsChatSessionCurrentUnderLock(channelId, expectedEpoch, expectedChannelGeneration, expectedClient))
             {
                 return false;
             }
 
-            int removed = list.RemoveAll(m =>
-                !m.IsSystem
-                && m.Seq is null or <= 0
-                && string.Equals(m.ClientMsgId, clientMsgId, StringComparison.OrdinalIgnoreCase));
-            if (removed > 0 && list.Count == 0)
-            {
-                _chatMessagesByChannel.Remove(channelId);
-            }
-
-            return removed > 0;
+            return RemoveUnconfirmedOptimisticMessageUnderLock(channelId, clientMsgId);
         }
+    }
+
+    private bool RemoveUnconfirmedOptimisticMessageUnderLock(string channelId, string clientMsgId)
+    {
+        if (_disposed || !_chatMessagesByChannel.TryGetValue(channelId, out List<ChatMessage>? list))
+        {
+            return false;
+        }
+
+        int removed = list.RemoveAll(m =>
+            !m.IsSystem
+            && m.Seq is null or <= 0
+            && string.Equals(m.ClientMsgId, clientMsgId, StringComparison.OrdinalIgnoreCase));
+        if (removed > 0 && list.Count == 0)
+        {
+            _chatMessagesByChannel.Remove(channelId);
+        }
+
+        return removed > 0;
     }
 
     private bool UpsertChatMessageLocked(ChatMessage message)
