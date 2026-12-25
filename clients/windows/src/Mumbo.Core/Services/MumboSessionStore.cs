@@ -75,6 +75,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private MumboApiClient? _apiClient;
     private string? _activeJoinToken;
     private string? _activeJoinTokenChannelId;
+    private long _attachmentSessionEpoch;
     private CancellationTokenSource? _presencePollCts;
     private Task? _presencePollTask;
     private bool _disposed;
@@ -1170,7 +1171,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     {
         MumboApiClient client = RequireClient();
         string token = RequireJoinToken();
-        string? targetChannelId = !string.IsNullOrWhiteSpace(channelId) ? channelId.Trim() : ActiveChannelId;
+        string? targetChannelId = !string.IsNullOrWhiteSpace(channelId)
+            ? channelId.Trim()
+            : (GetActiveJoinTokenChannelId() ?? ActiveChannelId);
 
         AttachmentResponse uploaded = await client.UploadAttachmentAsync(
             data: data,
@@ -1198,9 +1201,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
         }
 
-        bool hasCached = _attachmentCache.TryGet(attachmentId, variant, out CachedAttachmentEntry? cached);
+        long epoch = Volatile.Read(ref _attachmentSessionEpoch);
         MumboApiClient? client = _apiClient;
         string? token = GetActiveJoinToken();
+        string serverKey = client?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+        string identity = _activeBookmark?.Identity ?? string.Empty;
+
+        bool hasCached = _attachmentCache.TryGet(
+            attachmentId,
+            variant,
+            out CachedAttachmentEntry? cached,
+            serverUrl: serverKey,
+            identity: identity);
 
         if (client is null || string.IsNullOrEmpty(token))
         {
@@ -1240,7 +1252,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             throw new InvalidDataException("Attachment download returned empty data.");
         }
 
-        _attachmentCache.Set(attachmentId, variant, result.Data, result.MimeType, result.ETag);
+        if (Volatile.Read(ref _attachmentSessionEpoch) == epoch)
+        {
+            _attachmentCache.Set(
+                attachmentId,
+                variant,
+                result.Data,
+                result.MimeType,
+                result.ETag,
+                serverUrl: serverKey,
+                identity: identity);
+        }
+
         return result.Data;
     }
 
@@ -1323,7 +1346,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     cancellationToken: cancellationToken).ConfigureAwait(false);
 
                 MessageDto dto = response.Message;
-                DateTimeOffset sentAt = DateTimeOffset.TryParse(dto.CreatedAt, out DateTimeOffset parsed)
+                DateTimeOffset sentAt = DateTimeOffset.TryParse(
+                    dto.CreatedAt,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.RoundtripKind,
+                    out DateTimeOffset parsed)
                     ? parsed
                     : DateTimeOffset.Now;
                 var persisted = new ChatMessage(
@@ -1522,6 +1549,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public async Task ConnectAsync(ServerBookmark bookmark, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(bookmark);
+        ClearJoinTokenAndAttachmentState();
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
         IsBusy = true;
         try
@@ -2112,6 +2140,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _activeJoinTokenChannelId = null;
             _participantAudioPreferences.Clear();
         }
+        Interlocked.Increment(ref _attachmentSessionEpoch);
         _attachmentCache.Clear();
 
         CancelAndDisposeWhenDone(pollCts, pollTask);
@@ -2789,8 +2818,17 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
+    private string? GetActiveJoinTokenChannelId()
+    {
+        lock (_stateSync)
+        {
+            return _activeJoinTokenChannelId;
+        }
+    }
+
     private void ClearJoinTokenAndAttachmentState()
     {
+        Interlocked.Increment(ref _attachmentSessionEpoch);
         lock (_stateSync)
         {
             _activeJoinToken = null;

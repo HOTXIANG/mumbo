@@ -208,7 +208,7 @@ public sealed partial class MainWindow : Window
 
         MessagesPane.WindowHandleProvider = () => WindowNative.GetWindowHandle(this);
         MessagesPane.UploadAttachmentAsync = (bytes, mime, fileName, ct) =>
-            _session.UploadPendingAttachmentAsync(bytes, mime, fileName, _session.SelectedChannelId, ct);
+            _session.UploadPendingAttachmentAsync(bytes, mime, fileName, _session.ActiveChannelId, ct);
         MessagesPane.LoadAttachmentBytesAsync = (id, variant, ct) =>
             _session.LoadAttachmentBytesAsync(id, variant, ct);
         MessagesPane.MessageWithAttachmentsSubmitted += MessagesPane_MessageWithAttachmentsSubmitted;

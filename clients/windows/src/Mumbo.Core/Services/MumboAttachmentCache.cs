@@ -12,7 +12,8 @@ public sealed record CachedAttachmentEntry(
     string? ETag);
 
 /// <summary>
-/// Thread-safe bounded in-memory LRU cache keyed strictly by <c>(attachmentId, variant)</c>.
+/// Thread-safe bounded in-memory LRU cache keyed strictly by
+/// <c>(serverUrl, identity, attachmentId, variant)</c>.
 /// Never includes bearer tokens in keys or writes tokens/bytes to disk.
 /// </summary>
 public sealed class MumboAttachmentCache
@@ -20,7 +21,11 @@ public sealed class MumboAttachmentCache
     public const long DefaultMaxTotalBytes = 32L * 1024L * 1024L;
     public const int DefaultMaxEntries = 256;
 
-    private readonly record struct CacheKey(string AttachmentId, AttachmentVariant Variant);
+    private readonly record struct CacheKey(
+        string ServerKey,
+        string Identity,
+        string AttachmentId,
+        AttachmentVariant Variant);
 
     private sealed class CacheNode
     {
@@ -83,7 +88,9 @@ public sealed class MumboAttachmentCache
     public bool TryGet(
         string attachmentId,
         AttachmentVariant variant,
-        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out CachedAttachmentEntry? entry)
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out CachedAttachmentEntry? entry,
+        string serverUrl = "",
+        string identity = "")
     {
         entry = null;
         if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
@@ -91,7 +98,7 @@ public sealed class MumboAttachmentCache
             return false;
         }
 
-        var key = new CacheKey(attachmentId, variant);
+        var key = BuildKey(serverUrl, identity, attachmentId, variant);
         lock (_sync)
         {
             if (!_entries.TryGetValue(key, out CacheNode? node))
@@ -114,7 +121,9 @@ public sealed class MumboAttachmentCache
         AttachmentVariant variant,
         byte[] data,
         string mimeType,
-        string? eTag = null)
+        string? eTag = null,
+        string serverUrl = "",
+        string identity = "")
     {
         ArgumentNullException.ThrowIfNull(data);
         if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId) || data.Length == 0)
@@ -136,7 +145,7 @@ public sealed class MumboAttachmentCache
         var copy = new byte[data.Length];
         Buffer.BlockCopy(data, 0, copy, 0, data.Length);
         string? trimmedEtag = string.IsNullOrWhiteSpace(eTag) ? null : eTag.Trim();
-        var key = new CacheKey(attachmentId, variant);
+        var key = BuildKey(serverUrl, identity, attachmentId, variant);
 
         lock (_sync)
         {
@@ -169,14 +178,18 @@ public sealed class MumboAttachmentCache
         }
     }
 
-    public bool Remove(string attachmentId, AttachmentVariant variant)
+    public bool Remove(
+        string attachmentId,
+        AttachmentVariant variant,
+        string serverUrl = "",
+        string identity = "")
     {
         if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
         {
             return false;
         }
 
-        var key = new CacheKey(attachmentId, variant);
+        var key = BuildKey(serverUrl, identity, attachmentId, variant);
         lock (_sync)
         {
             if (!_entries.Remove(key, out CacheNode? removed))
@@ -198,5 +211,33 @@ public sealed class MumboAttachmentCache
             _lruOrder.Clear();
             _totalBytes = 0;
         }
+    }
+
+    private static CacheKey BuildKey(
+        string? serverUrl,
+        string? identity,
+        string attachmentId,
+        AttachmentVariant variant) =>
+        new(
+            ServerKey: NormalizeServerKey(serverUrl),
+            Identity: (identity ?? string.Empty).Trim(),
+            AttachmentId: attachmentId,
+            Variant: variant);
+
+    private static string NormalizeServerKey(string? serverUrl)
+    {
+        string trimmed = (serverUrl ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri))
+        {
+            string normalized = uri.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.Unescaped);
+            return normalized.TrimEnd('/').ToLowerInvariant();
+        }
+
+        return trimmed.TrimEnd('/').ToLowerInvariant();
     }
 }
