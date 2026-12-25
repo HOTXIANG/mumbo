@@ -2,23 +2,28 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  INITIAL_WEB_APP_STATE,
   SPLIT_ACTIVATE_WIDTH_PX,
   SPLIT_DEACTIVATE_WIDTH_PX,
   applyPublicEvent,
   buildFilteredChannelTree,
   buildParticipantMapByChannel,
+  canSendComposerDraft,
   classifyLatencyTone,
+  collectChannelGalleryAttachmentIds,
   computeSplitViewEnabled,
   formatAudioProfileBadge,
   formatQoSRows,
   getInitials,
+  getUploadedAttachmentIds,
   groupChatMessages,
+  hasInFlightPendingAttachments,
   isChannelFull,
   sanitizeIdentity,
   snapVolumeGain,
   tokenizeSafeMessageLinks,
 } from "../src/app/state.ts";
-import type { ChatMessageEntry } from "../src/app/state.ts";
+import type { ChatMessageEntry, PendingAttachmentState } from "../src/app/state.ts";
 import type { Channel, PresenceParticipant } from "../src/index.ts";
 
 const SAMPLE_CHANNELS: Channel[] = [
@@ -278,4 +283,78 @@ test("tokenizeSafeMessageLinks, QoS formatting, badges, and identity helpers", (
   assert.equal(getInitials("Alice Wonder"), "AW");
   assert.equal(getInitials("Bob"), "BO");
   assert.equal(getInitials(""), "?");
+});
+
+test("chat state supports attachmentIds, pendingAttachmentsByChannel, and composer gating", () => {
+  assert.deepEqual(INITIAL_WEB_APP_STATE.attachmentsById, {});
+  assert.deepEqual(INITIAL_WEB_APP_STATE.pendingAttachmentsByChannel, {});
+
+  const attA = "att_0123456789abcdef0123456789abcdef";
+  const attB = "att_fedcba9876543210fedcba9876543210";
+
+  const uploaded: PendingAttachmentState = {
+    localId: "p-1",
+    channelId: "lobby",
+    filename: "shot.jpg",
+    mimeType: "image/jpeg",
+    previewUrl: "blob:p1",
+    status: "uploaded",
+    progress: 1,
+    attachment: {
+      id: attA,
+      mime_type: "image/jpeg",
+      width: 1200,
+      height: 800,
+      size_bytes: 51200,
+      url: `/api/v1/attachments/${attA}`,
+      thumb_url: `/api/v1/attachments/${attA}?variant=thumb`,
+      created_at: "2026-12-25T00:00:00Z",
+    },
+  };
+  const uploading: PendingAttachmentState = {
+    localId: "p-2",
+    channelId: "lobby",
+    filename: "next.png",
+    mimeType: "image/png",
+    previewUrl: "blob:p2",
+    status: "uploading",
+    progress: 0.5,
+  };
+
+  assert.deepEqual(getUploadedAttachmentIds([uploaded, uploading]), [attA]);
+  assert.equal(hasInFlightPendingAttachments([uploaded]), false);
+  assert.equal(hasInFlightPendingAttachments([uploaded, uploading]), true);
+  // Image-only send allowed once uploaded, blocked while in flight.
+  assert.equal(canSendComposerDraft("", [uploaded]), true);
+  assert.equal(canSendComposerDraft("hello", [uploaded, uploading]), false);
+  assert.equal(canSendComposerDraft("   ", []), false);
+
+  const entries: ChatMessageEntry[] = [
+    {
+      id: "m1",
+      channelId: "lobby",
+      kind: "chat",
+      senderId: "alice",
+      senderName: "Alice",
+      body: "",
+      attachmentIds: [attA],
+      sentAtIso: "2026-12-25T10:00:00Z",
+      status: "sent",
+    },
+    {
+      id: "m2",
+      channelId: "lobby",
+      kind: "chat",
+      senderId: "alice",
+      senderName: "Alice",
+      body: "follow-up",
+      attachmentIds: [attA, attB, "bad-id"],
+      sentAtIso: "2026-12-25T10:00:10Z",
+      status: "sent",
+    },
+  ];
+  const groups = groupChatMessages(entries, "alice");
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0].items[0].entry.attachmentIds, [attA]);
+  assert.deepEqual(collectChannelGalleryAttachmentIds(entries), [attA, attB]);
 });
