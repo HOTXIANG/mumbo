@@ -209,6 +209,48 @@ int32_t mumbo_voice_handle_channel_switch_rpc(
 char *mumbo_voice_poll_channel_switch_json(MumboVoiceHandle *handle);
 
 /**
+ * Starts or supersedes a client-initiated warm channel switch transition
+ * (latest-wins). Never accepts JWTs or E2EE keys.
+ * Returns the assigned monotonic switch_generation (>= 1), or 0 on NULL handle,
+ * NULL/empty target_channel_id or target_room_name, invalid UTF-8, or internal
+ * error. target_server_url may be NULL or empty (treated as cross-server).
+ */
+uint64_t mumbo_voice_switch_begin(
+    MumboVoiceHandle *handle,
+    const char *target_channel_id,
+    const char *target_room_name,
+    const char *target_server_url
+);
+
+/**
+ * Commits a generation-fenced channel switch using the same UTF-8 JSON schema
+ * as mumbo_voice_connect (url, token, channel_id, room_name, identity,
+ * display_name, optional options). The token string is zeroized on every exit
+ * path. Stale or cancelled generations return MUMBO_VOICE_OK (0) as a safe
+ * no-op without touching the active room.
+ */
+int32_t mumbo_voice_switch_connect(
+    MumboVoiceHandle *handle,
+    uint64_t generation,
+    const char *token_json
+);
+
+/**
+ * Cancels the active in-flight channel switch when generation == 0 or matches
+ * the active switch_generation (transitioning back to idle). Stale generations
+ * return MUMBO_VOICE_OK (0) as a safe no-op.
+ */
+int32_t mumbo_voice_switch_cancel(MumboVoiceHandle *handle, uint64_t generation);
+
+/**
+ * Returns a heap-allocated NUL-terminated strictly redacted JSON snapshot
+ * matching ChannelSwitchTransitionSnapshot.
+ * Caller must release the returned pointer with mumbo_voice_free_string.
+ * Returns NULL if handle is NULL or serialization fails.
+ */
+char *mumbo_voice_switch_status_json(MumboVoiceHandle *handle);
+
+/**
  * Enables or disables local SPSC ring-buffer audio loopback monitoring.
  * Works both offline and online. Entering local loopback immediately pauses
  * normal channel uplink. Safe to call with NULL handle.
@@ -267,7 +309,7 @@ float mumbo_voice_local_mic_preview_level(MumboVoiceHandle *handle);
 /**
  * Frees a string returned by mumbo_voice_state_json, mumbo_voice_qos_json,
  * mumbo_voice_list_audio_devices_json, mumbo_voice_poll_channel_switch_json,
- * mumbo_voice_handle_channel_switch_rpc,
+ * mumbo_voice_switch_status_json, mumbo_voice_handle_channel_switch_rpc,
  * mumbo_voice_bvc_voiceprint_status_json, or
  * mumbo_voice_bvc_runtime_status_json.
  * Safe to call with NULL.
