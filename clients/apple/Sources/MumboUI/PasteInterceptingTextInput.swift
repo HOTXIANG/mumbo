@@ -362,22 +362,74 @@ public struct PasteInterceptingTextInput {
 }
 
 #if os(macOS)
+/// `NSScrollView` subclass that keeps its document `NSTextView` and `NSTextContainer`
+/// writable width synchronized with `contentSize.width` without re-entrant constraint
+/// invalidation or SwiftUI state mutations inside `layout()`.
+final class ComposerScrollView: NSScrollView {
+    private var lastSyncedWidth: CGFloat = 0
+
+    override func layout() {
+        super.layout()
+        syncDocumentViewWidthIfNeeded()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncDocumentViewWidthIfNeeded()
+    }
+
+    func syncDocumentViewWidthIfNeeded() {
+        guard let textView = documentView as? NSTextView else { return }
+        let targetWidth = contentSize.width
+        guard targetWidth > 0, targetWidth.isFinite else { return }
+
+        let horizontalInset = textView.textContainerInset.width * 2
+        let containerWidth = max(1, targetWidth - horizontalInset)
+        let frameWidthDiff = abs(textView.frame.size.width - targetWidth)
+        let containerWidthDiff = abs((textView.textContainer?.containerSize.width ?? 0) - containerWidth)
+
+        guard frameWidthDiff > 0.5 || containerWidthDiff > 0.5 || abs(lastSyncedWidth - targetWidth) > 0.5 else {
+            return
+        }
+
+        lastSyncedWidth = targetWidth
+        if frameWidthDiff > 0.5 {
+            let targetHeight = max(textView.minSize.height, max(contentSize.height, textView.frame.size.height))
+            textView.setFrameSize(NSSize(width: targetWidth, height: targetHeight))
+        }
+        if let textContainer = textView.textContainer,
+           abs(textContainer.containerSize.width - containerWidth) > 0.5 {
+            textContainer.containerSize = NSSize(width: containerWidth, height: .greatestFiniteMagnitude)
+        }
+    }
+}
+
+struct ComposerMeasuredHeight: Equatable {
+    let contentHeight: CGFloat
+    let clampedHeight: CGFloat
+    let maxHeight: CGFloat
+    let needsVerticalScroll: Bool
+}
+
 extension PasteInterceptingTextInput: NSViewRepresentable {
     public func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
 
     public func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
+        let initialWidth: CGFloat = 240
+        let scrollView = ComposerScrollView(frame: NSRect(x: 0, y: 0, width: initialWidth, height: minHeight))
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
         scrollView.hasHorizontalScroller = false
         scrollView.hasVerticalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.scrollerStyle = .overlay
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        // Keep `translatesAutoresizingMaskIntoConstraints == true` on the root view returned
+        // to SwiftUI's `NSHostingView` so AppKit never hits `_postWindowNeedsUpdateConstraints`
+        // display-cycle exceptions during typing/resizing.
 
-        let textView = PasteInterceptingNSTextView()
+        let textView = PasteInterceptingNSTextView(frame: NSRect(x: 0, y: 0, width: initialWidth, height: minHeight))
         textView.delegate = context.coordinator
         textView.isRichText = false
         textView.importsGraphics = false
@@ -397,7 +449,7 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
         textView.textContainerInset = NSSize(width: 0, height: 1)
         textView.textContainer?.lineFragmentPadding = 0
         textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(width: initialWidth, height: CGFloat.greatestFiniteMagnitude)
         textView.minSize = NSSize(width: 0, height: minHeight)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.placeholderString = placeholder
@@ -409,6 +461,7 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
         context.coordinator.scrollView = scrollView
 
         scrollView.documentView = textView
+        scrollView.syncDocumentViewWidthIfNeeded()
         return scrollView
     }
 
@@ -433,32 +486,50 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
             textView.needsDisplay = true
         }
 
-        textView.isEditable = isEnabled
-        textView.textColor = isEnabled ? .labelColor : .secondaryLabelColor
-        textView.setAccessibilityLabel(accessibilityLabelText)
+        if textView.isEditable != isEnabled {
+            textView.isEditable = isEnabled
+        }
+        let targetTextColor: NSColor = isEnabled ? .labelColor : .secondaryLabelColor
+        if textView.textColor != targetTextColor {
+            textView.textColor = targetTextColor
+        }
+        if textView.accessibilityLabel() != accessibilityLabelText {
+            textView.setAccessibilityLabel(accessibilityLabelText)
+        }
 
-        if !isEnabled, let window = textView.window, window.firstResponder === textView {
-            window.makeFirstResponder(nil)
+        if !isEnabled {
+            let needsResign = context.coordinator.lastRequestedFocus
+                || textView.window?.firstResponder === textView
             context.coordinator.lastRequestedFocus = false
+            if needsResign {
+                context.coordinator.scheduleFocusUpdate(shouldFocus: false, forceResignOnly: true)
+            }
             if isFocused {
-                DispatchQueue.main.async {
-                    self.isFocused = false
+                let generation = context.coordinator.focusRequestGeneration
+                DispatchQueue.main.async { [weak coordinator = context.coordinator] in
+                    guard let coordinator,
+                          !coordinator.parent.isEnabled,
+                          coordinator.focusRequestGeneration == generation else {
+                        return
+                    }
+                    if coordinator.parent.isFocused {
+                        coordinator.parent.isFocused = false
+                    }
                 }
             }
         } else if context.coordinator.lastRequestedFocus != isFocused {
             context.coordinator.lastRequestedFocus = isFocused
-            if let window = textView.window {
-                if isFocused, window.firstResponder !== textView, isEnabled {
-                    window.makeFirstResponder(textView)
-                } else if !isFocused, window.firstResponder === textView {
-                    window.makeFirstResponder(nil)
-                }
-            }
+            context.coordinator.scheduleFocusUpdate(shouldFocus: isFocused, forceResignOnly: false)
         }
 
-        let contentHeight = measuredContentHeight(for: textView, width: max(1, scrollView.bounds.width))
-        let maxHeight = maxAllowedHeight(for: textView)
-        scrollView.hasVerticalScroller = contentHeight > maxHeight + 1
+        if let composerScrollView = scrollView as? ComposerScrollView {
+            composerScrollView.syncDocumentViewWidthIfNeeded()
+        }
+        context.coordinator.scheduleVerticalScrollerUpdateIfNeeded()
+    }
+
+    public static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        coordinator.teardown(scrollView: nsView)
     }
 
     public func sizeThatFits(
@@ -467,53 +538,114 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
         context: Context
     ) -> CGSize? {
         guard let textView = context.coordinator.textView else { return nil }
-        let proposedWidth = proposal.width ?? scrollView.bounds.width
-        let safeWidth = max(40, proposedWidth.isFinite ? proposedWidth : 240)
-        let contentHeight = measuredContentHeight(for: textView, width: safeWidth)
-        let maxHeight = maxAllowedHeight(for: textView)
-        let clampedHeight = min(maxHeight, max(minHeight, contentHeight))
-        return CGSize(width: safeWidth, height: clampedHeight)
+        let effectiveText = textView.hasMarkedText() ? textView.string : text
+        return Self.computeSizeThatFits(
+            proposal: proposal,
+            scrollView: scrollView,
+            textView: textView,
+            text: effectiveText,
+            maxLines: maxLines,
+            minHeight: minHeight
+        )
     }
 
-    private func singleLineHeight(for textView: NSTextView) -> CGFloat {
+    static func computeSizeThatFits(
+        proposal: ProposedViewSize,
+        scrollView: NSScrollView,
+        textView: NSTextView,
+        text: String? = nil,
+        maxLines: Int,
+        minHeight: CGFloat
+    ) -> CGSize {
         let font = textView.font ?? NSFont.preferredFont(forTextStyle: .body)
-        if let layoutManager = textView.layoutManager {
-            return ceil(layoutManager.defaultLineHeight(for: font))
+        let padding = textView.textContainer?.lineFragmentPadding ?? 0
+        let inset = textView.textContainerInset
+
+        // Keep `sizeThatFits` 100% pure with respect to the live `NSTextView` / `NSTextContainer`.
+        // Handle `0`, `nil`, and `.infinity` probes without wrapping at or mutating to `40pt`.
+        if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth <= 0 {
+            let singleLine = Self.measureTextHeight(
+                text: "",
+                font: font,
+                width: 1,
+                lineFragmentPadding: padding,
+                textContainerInset: inset,
+                maxLines: maxLines,
+                minHeight: minHeight
+            )
+            return CGSize(width: 0, height: singleLine.clampedHeight)
         }
-        return ceil(font.ascender - font.descender + font.leading)
+
+        let fallbackWidth: CGFloat = scrollView.contentSize.width > 1 ? scrollView.contentSize.width : 240
+        let resolvedWidth: CGFloat
+        if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 0 {
+            resolvedWidth = proposedWidth
+        } else {
+            resolvedWidth = fallbackWidth
+        }
+
+        let measured = Self.measureTextHeight(
+            text: text ?? textView.string,
+            font: font,
+            width: resolvedWidth,
+            lineFragmentPadding: padding,
+            textContainerInset: inset,
+            maxLines: maxLines,
+            minHeight: minHeight
+        )
+        return CGSize(width: resolvedWidth, height: measured.clampedHeight)
     }
 
-    private func maxAllowedHeight(for textView: NSTextView) -> CGFloat {
-        let lineHeight = singleLineHeight(for: textView)
-        let verticalInset = textView.textContainerInset.height * 2
-        return max(minHeight, lineHeight * CGFloat(maxLines) + verticalInset)
-    }
+    /// Pure, detached text height measurement that never touches any live `NSTextView`
+    /// or `NSTextContainer`. Matches `NSTextView`'s font, `lineFragmentPadding`,
+    /// `textContainerInset`, and trailing-newline line-fragment behavior.
+    static func measureTextHeight(
+        text: String,
+        font: NSFont,
+        width: CGFloat,
+        lineFragmentPadding: CGFloat = 0,
+        textContainerInset: NSSize = NSSize(width: 0, height: 1),
+        maxLines: Int,
+        minHeight: CGFloat
+    ) -> ComposerMeasuredHeight {
+        let layoutManager = NSLayoutManager()
+        let lineHeight = ceil(layoutManager.defaultLineHeight(for: font))
+        let verticalInset = textContainerInset.height * 2
+        let singleLineHeight = lineHeight + verticalInset
+        let resolvedMaxLines = max(1, maxLines)
+        let maxHeight = max(minHeight, lineHeight * CGFloat(resolvedMaxLines) + verticalInset)
 
-    private func measuredContentHeight(for textView: NSTextView, width: CGFloat) -> CGFloat {
-        let lineHeight = singleLineHeight(for: textView)
-        let verticalInset = textView.textContainerInset.height * 2
-        guard let textContainer = textView.textContainer,
-              let layoutManager = textView.layoutManager else {
-            return lineHeight + verticalInset
+        if text.isEmpty {
+            let clamped = min(maxHeight, max(minHeight, singleLineHeight))
+            return ComposerMeasuredHeight(
+                contentHeight: singleLineHeight,
+                clampedHeight: clamped,
+                maxHeight: maxHeight,
+                needsVerticalScroll: false
+            )
         }
 
-        if textView.string.isEmpty {
-            return lineHeight + verticalInset
-        }
-
-        let previousSize = textContainer.containerSize
-        if abs(previousSize.width - width) > 0.5 {
-            textContainer.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
-        }
+        let containerWidth = max(1, width - textContainerInset.width * 2)
+        let textStorage = NSTextStorage(string: text, attributes: [.font: font])
+        let textContainer = NSTextContainer(size: NSSize(width: containerWidth, height: .greatestFiniteMagnitude))
+        textContainer.lineFragmentPadding = lineFragmentPadding
+        textStorage.addLayoutManager(layoutManager)
+        layoutManager.addTextContainer(textContainer)
         layoutManager.ensureLayout(for: textContainer)
-        let used = layoutManager.usedRect(for: textContainer)
-        var measured = ceil(used.height + verticalInset)
 
-        // Ensure a trailing newline immediately expands the composer by one line.
-        if textView.string.hasSuffix("\n") {
-            measured += lineHeight
+        let used = layoutManager.usedRect(for: textContainer)
+        var rawTextHeight = used.height
+        if layoutManager.extraLineFragmentTextContainer === textContainer {
+            rawTextHeight = max(rawTextHeight, layoutManager.extraLineFragmentRect.maxY)
         }
-        return max(lineHeight + verticalInset, measured)
+        let measured = max(singleLineHeight, ceil(rawTextHeight + verticalInset))
+        let clamped = min(maxHeight, max(minHeight, measured))
+        return ComposerMeasuredHeight(
+            contentHeight: measured,
+            clampedHeight: clamped,
+            maxHeight: maxHeight,
+            needsVerticalScroll: measured > maxHeight + 1
+        )
     }
 
     public final class Coordinator: NSObject, NSTextViewDelegate {
@@ -522,6 +654,8 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
         weak var scrollView: NSScrollView?
         var isUpdatingFromSwiftUI = false
         var lastRequestedFocus = false
+        private(set) var focusRequestGeneration = 0
+        private(set) var isScrollerUpdateScheduled = false
 
         init(parent: PasteInterceptingTextInput) {
             self.parent = parent
@@ -543,17 +677,108 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
                 self?.parent.onSubmit()
             }
             textView.onDismissFocus = { [weak self] in
-                self?.lastRequestedFocus = false
-                self?.parent.isFocused = false
-                self?.parent.onDismissFocus()
+                guard let self else { return }
+                self.lastRequestedFocus = false
+                self.focusRequestGeneration &+= 1
+                let generation = self.focusRequestGeneration
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.focusRequestGeneration == generation else { return }
+                    self.parent.isFocused = false
+                    self.parent.onDismissFocus()
+                }
             }
             textView.onFocusChange = { [weak self] focused in
                 guard let self else { return }
                 self.lastRequestedFocus = focused
-                if self.parent.isFocused != focused {
-                    DispatchQueue.main.async {
+                self.focusRequestGeneration &+= 1
+                let generation = self.focusRequestGeneration
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.focusRequestGeneration == generation else { return }
+                    if self.parent.isFocused != focused {
                         self.parent.isFocused = focused
                     }
+                }
+            }
+        }
+
+        func scheduleFocusUpdate(shouldFocus: Bool, forceResignOnly: Bool) {
+            focusRequestGeneration &+= 1
+            let generation = focusRequestGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self,
+                      self.focusRequestGeneration == generation,
+                      let textView = self.textView,
+                      let window = textView.window else {
+                    return
+                }
+                if forceResignOnly || !shouldFocus {
+                    if window.firstResponder === textView {
+                        window.makeFirstResponder(nil)
+                    }
+                } else if self.parent.isEnabled, self.parent.isFocused, window.firstResponder !== textView {
+                    window.makeFirstResponder(textView)
+                }
+            }
+        }
+
+        func teardown(scrollView: NSScrollView?) {
+            focusRequestGeneration &+= 1
+            isScrollerUpdateScheduled = false
+            let targetTextView = textView ?? (scrollView?.documentView as? PasteInterceptingNSTextView)
+            if let targetTextView {
+                targetTextView.delegate = nil
+                targetTextView.capacityProvider = nil
+                targetTextView.isQuickLookOpenProvider = nil
+                targetTextView.onPasteImages = nil
+                targetTextView.onPasteImageURLs = nil
+                targetTextView.onSubmit = nil
+                targetTextView.onDismissFocus = nil
+                targetTextView.onFocusChange = nil
+            }
+            textView = nil
+            self.scrollView = nil
+        }
+
+        func scheduleVerticalScrollerUpdateIfNeeded() {
+            guard !isScrollerUpdateScheduled,
+                  let scrollView,
+                  let textView else {
+                return
+            }
+            let width = scrollView.contentSize.width
+            guard width > 1 else { return }
+
+            let measured = PasteInterceptingTextInput.measureTextHeight(
+                text: textView.string,
+                font: textView.font ?? NSFont.preferredFont(forTextStyle: .body),
+                width: width,
+                lineFragmentPadding: textView.textContainer?.lineFragmentPadding ?? 0,
+                textContainerInset: textView.textContainerInset,
+                maxLines: parent.maxLines,
+                minHeight: parent.minHeight
+            )
+            guard scrollView.hasVerticalScroller != measured.needsVerticalScroll else { return }
+
+            isScrollerUpdateScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isScrollerUpdateScheduled = false
+                guard let scrollView = self.scrollView,
+                      let textView = self.textView,
+                      scrollView.contentSize.width > 1 else {
+                    return
+                }
+                let latest = PasteInterceptingTextInput.measureTextHeight(
+                    text: textView.string,
+                    font: textView.font ?? NSFont.preferredFont(forTextStyle: .body),
+                    width: scrollView.contentSize.width,
+                    lineFragmentPadding: textView.textContainer?.lineFragmentPadding ?? 0,
+                    textContainerInset: textView.textContainerInset,
+                    maxLines: self.parent.maxLines,
+                    minHeight: self.parent.minHeight
+                )
+                if scrollView.hasVerticalScroller != latest.needsVerticalScroll {
+                    scrollView.hasVerticalScroller = latest.needsVerticalScroll
                 }
             }
         }
@@ -564,9 +789,8 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
             if parent.text != updated {
                 parent.text = updated
             }
-            textView.invalidateIntrinsicContentSize()
-            scrollView?.invalidateIntrinsicContentSize()
             textView.needsDisplay = true
+            scheduleVerticalScrollerUpdateIfNeeded()
         }
     }
 }
