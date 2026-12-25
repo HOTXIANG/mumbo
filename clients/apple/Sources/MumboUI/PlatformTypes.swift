@@ -257,29 +257,24 @@ public struct MumboScrollEdgeEffectModifier: ViewModifier {
         style == .hidden || !hasContent
     }
 
+    #if compiler(>=6.2)
+    @available(iOS 26.0, macOS 26.0, *)
+    var nativeScrollEdgeStyle: ScrollEdgeEffectStyle? {
+        switch style {
+        case .soft: return .soft
+        case .hard: return .hard
+        case .automatic: return .automatic
+        case .hidden: return nil
+        }
+    }
+    #endif
+
     public func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, macOS 26.0, *) {
-            if isHidden {
-                content.scrollEdgeEffectHidden(true, for: edges)
-            } else {
-                switch style {
-                case .soft:
-                    content
-                        .scrollEdgeEffectStyle(.soft, for: edges)
-                        .scrollEdgeEffectHidden(false, for: edges)
-                case .hard:
-                    content
-                        .scrollEdgeEffectStyle(.hard, for: edges)
-                        .scrollEdgeEffectHidden(false, for: edges)
-                case .automatic:
-                    content
-                        .scrollEdgeEffectStyle(.automatic, for: edges)
-                        .scrollEdgeEffectHidden(false, for: edges)
-                case .hidden:
-                    content.scrollEdgeEffectHidden(true, for: edges)
-                }
-            }
+            content
+                .scrollEdgeEffectStyle(nativeScrollEdgeStyle, for: edges)
+                .scrollEdgeEffectHidden(isHidden, for: edges)
         } else {
             content
         }

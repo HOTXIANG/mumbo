@@ -80,4 +80,15 @@ final class ScrollEdgeEffectTests: XCTestCase {
         }
         .mumboScrollEdgeEffect()
     }
+
+    #if compiler(>=6.2)
+    func testNativeScrollEdgeStyleMapping() {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            XCTAssertNotNil(MumboScrollEdgeEffectModifier(style: .soft).nativeScrollEdgeStyle)
+            XCTAssertNotNil(MumboScrollEdgeEffectModifier(style: .hard).nativeScrollEdgeStyle)
+            XCTAssertNotNil(MumboScrollEdgeEffectModifier(style: .automatic).nativeScrollEdgeStyle)
+            XCTAssertNil(MumboScrollEdgeEffectModifier(style: .hidden).nativeScrollEdgeStyle)
+        }
+    }
+    #endif
 }

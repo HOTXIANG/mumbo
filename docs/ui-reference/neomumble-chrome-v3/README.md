@@ -106,7 +106,7 @@ avatarCenter = (R, R)                  // Exact center match with capsule left s
 
 | Compiler / OS | Behavior |
 | --- | --- |
-| Swift `>= 6.2` on macOS 26+ / iOS 26+ | Native `.scrollEdgeEffectStyle(.soft/.hard/.automatic, for: edges)` + `.scrollEdgeEffectHidden(false, for: edges)` when visible; `.scrollEdgeEffectHidden(true, for: edges)` when `.hidden` or `!hasContent`. Reduce Transparency is handled natively by SwiftUI Liquid Glass. |
+| Swift `>= 6.2` on macOS 26+ / iOS 26+ | Unconditional native `.scrollEdgeEffectStyle(nativeStyle, for: edges).scrollEdgeEffectHidden(isHidden, for: edges)` (preserves SwiftUI view identity when `hasContent` or `style` changes; maps `.soft/.hard/.automatic` directly and `.hidden` to `nil`). Reduce Transparency is handled natively by SwiftUI Liquid Glass. |
 | macOS 14–15 / iOS 17–18, or Swift `< 6.2` | Safe no-op returning `content` unchanged — unmodified native scroll container, zero custom blur hacks, zero availability crashes. |
 
 - **Chrome preservation:** Applied directly to each `ScrollView` / `List` so `ChannelTreeView`'s sibling pull-to-reveal `Capsule()` search bar (`Cmd+F` / overscroll) and `MessagesView`'s `.safeAreaInset(edge: .bottom, spacing: 0)` composer and overlaid `scrollToBottomButton` remain crisp and fully interactive.
