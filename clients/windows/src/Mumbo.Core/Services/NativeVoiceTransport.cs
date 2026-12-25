@@ -60,6 +60,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private bool _isDeafened;
     private bool _isTransmitting;
     private bool _isPttActive;
+    private TransmitMode _transmitMode = TransmitMode.VoiceActivity;
     private bool _isPostVadGateOpen;
     private bool _localMicPreviewActive;
     private float _localMicPreviewLevel;
@@ -978,6 +979,20 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         RaiseStateChanged();
     }
 
+    public void SetTransmitMode(TransmitMode mode)
+    {
+        lock (_sync)
+        {
+            _transmitMode = mode;
+            if (mode != TransmitMode.PushToTalk)
+            {
+                _isPttActive = false;
+            }
+            UpdateLocalParticipantLocked();
+        }
+        RaiseStateChanged();
+    }
+
     public async Task StartLocalMicPreviewAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -1304,7 +1319,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     internal static bool TryParseStateSnapshot(
         string? json,
         string? fallbackLocalIdentity,
-        out NativeVoiceStateSnapshot? snapshot)
+        out NativeVoiceStateSnapshot? snapshot,
+        TransmitMode transmitMode = TransmitMode.VoiceActivity)
     {
         snapshot = null;
         if (string.IsNullOrWhiteSpace(json))
@@ -1404,7 +1420,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                             isTransmitting: transmitting,
                             isPostVadGateOpen: rawIsSpeaking,
                             isLoopbackUplinkPaused: loopbackUplinkPaused,
-                            transmitMode: TransmitMode.VoiceActivity,
+                            transmitMode: transmitMode,
                             isPttActive: pttActive);
                         if (muted || deafened || isMuted || isDeafened || (!transmitting && !rawIsSpeaking))
                         {
@@ -1558,7 +1574,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             return;
         }
 
-        if (!TryParseStateSnapshot(json, _localIdentity, out NativeVoiceStateSnapshot? snapshot)
+        if (!TryParseStateSnapshot(json, _localIdentity, out NativeVoiceStateSnapshot? snapshot, _transmitMode)
             || snapshot is null)
         {
             return;
@@ -1928,7 +1944,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             isTransmitting: _isTransmitting,
             isPostVadGateOpen: _isPostVadGateOpen,
             isLoopbackUplinkPaused: _loopbackUplinkPaused,
-            transmitMode: TransmitMode.VoiceActivity,
+            transmitMode: _transmitMode,
             isPttActive: _isPttActive);
         var updated = new ParticipantState[_nativeParticipants.Count];
         for (int i = 0; i < _nativeParticipants.Count; i++)

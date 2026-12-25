@@ -184,22 +184,28 @@
                             HorizontalAlignment="Stretch"
                             VerticalAlignment="Center">
                         <Rectangle x:Name="RedBgRect"
+                                   Width="0"
                                    Height="22"
                                    Fill="#33FF3B30" />
                         <Rectangle x:Name="YellowBgRect"
+                                   Width="0"
                                    Height="22"
                                    Fill="#33FFCC00" />
                         <Rectangle x:Name="GreenBgRect"
+                                   Width="0"
                                    Height="22"
                                    Fill="#3334C759" />
 
                         <Rectangle x:Name="RedFillRect"
+                                   Width="0"
                                    Height="22"
                                    Fill="#FFFF3B30" />
                         <Rectangle x:Name="YellowFillRect"
+                                   Width="0"
                                    Height="22"
                                    Fill="#FFFFCC00" />
                         <Rectangle x:Name="GreenFillRect"
+                                   Width="0"
                                    Height="22"
                                    Fill="#FF34C759" />
 
@@ -238,8 +244,9 @@
                                    VerticalAlignment="Center" />
                     </Grid>
                     <Slider x:Name="LowerThresholdSlider"
-                            Minimum="0"
                             Maximum="95"
+                            Minimum="0"
+                            Value="8"
                             StepFrequency="1"
                             IsThumbToolTipEnabled="False"
                             ValueChanged="LowerThresholdSlider_ValueChanged" />
@@ -266,8 +273,9 @@
                                    VerticalAlignment="Center" />
                     </Grid>
                     <Slider x:Name="UpperThresholdSlider"
-                            Minimum="5"
                             Maximum="100"
+                            Minimum="5"
+                            Value="25"
                             StepFrequency="1"
                             IsThumbToolTipEnabled="False"
                             ValueChanged="UpperThresholdSlider_ValueChanged" />
@@ -294,8 +302,9 @@
                                    VerticalAlignment="Center" />
                     </Grid>
                     <Slider x:Name="SilenceHoldSlider"
-                            Minimum="0"
                             Maximum="300"
+                            Minimum="0"
+                            Value="100"
                             StepFrequency="10"
                             IsThumbToolTipEnabled="False"
                             ValueChanged="SilenceHoldSlider_ValueChanged" />

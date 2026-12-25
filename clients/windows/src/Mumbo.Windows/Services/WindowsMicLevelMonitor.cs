@@ -66,52 +66,73 @@ public sealed class WindowsMicLevelMonitor : IDisposable
     /// <summary>Increments the reference count and starts capture on the 0 -&gt; 1 transition.</summary>
     public void Acquire()
     {
-        lock (_sync)
+        try
         {
-            if (_disposed)
+            lock (_sync)
             {
-                return;
-            }
+                if (_disposed)
+                {
+                    return;
+                }
 
-            _refCount++;
-            if (_refCount == 1)
-            {
-                StartLocked();
+                _refCount++;
+                if (_refCount == 1)
+                {
+                    StartLocked();
+                }
             }
+        }
+        catch
+        {
+            // Never propagate native/COM audio monitor failures to UI callers.
         }
     }
 
     /// <summary>Decrements the reference count and stops capture on the 1 -&gt; 0 transition.</summary>
     public void Release()
     {
-        lock (_sync)
+        try
         {
-            if (_refCount <= 0)
+            lock (_sync)
             {
-                return;
-            }
+                if (_refCount <= 0)
+                {
+                    return;
+                }
 
-            _refCount--;
-            if (_refCount == 0)
-            {
-                StopLocked();
+                _refCount--;
+                if (_refCount == 0)
+                {
+                    StopLocked();
+                }
             }
+        }
+        catch
+        {
+            // Never propagate teardown failures to UI callers.
         }
     }
 
     /// <summary>Stops capture and releases all pinned buffers and native handles.</summary>
     public void Dispose()
     {
-        lock (_sync)
+        try
         {
-            if (_disposed)
+            lock (_sync)
             {
-                return;
-            }
+                if (_disposed)
+                {
+                    return;
+                }
 
-            _disposed = true;
-            _refCount = 0;
-            StopLocked();
+                _disposed = true;
+                _refCount = 0;
+                StopLocked();
+            }
+        }
+        catch
+        {
+            // Never throw during Dispose.
         }
     }
 
@@ -226,7 +247,14 @@ public sealed class WindowsMicLevelMonitor : IDisposable
                 ex is UnauthorizedAccessException
                     ? "Microphone permission denied. Enable microphone access in Windows Privacy & Security settings."
                     : $"Microphone preview unavailable: {ex.Message}");
-            StopLocked();
+            try
+            {
+                StopLocked();
+            }
+            catch
+            {
+                // Ignore secondary cleanup errors during failed start.
+            }
         }
     }
 
@@ -327,7 +355,13 @@ public sealed class WindowsMicLevelMonitor : IDisposable
 
         if (_headersHandle.IsAllocated)
         {
-            _headersHandle.Free();
+            try
+            {
+                _headersHandle.Free();
+            }
+            catch
+            {
+            }
         }
 
         _headers = null;
@@ -338,7 +372,13 @@ public sealed class WindowsMicLevelMonitor : IDisposable
             {
                 if (_pcmHandles[i].IsAllocated)
                 {
-                    _pcmHandles[i].Free();
+                    try
+                    {
+                        _pcmHandles[i].Free();
+                    }
+                    catch
+                    {
+                    }
                 }
             }
 
@@ -361,13 +401,27 @@ public sealed class WindowsMicLevelMonitor : IDisposable
                 }
             }
 
-            _dataEvent.Dispose();
+            try
+            {
+                _dataEvent.Dispose();
+            }
+            catch
+            {
+            }
+
             _dataEvent = null;
         }
 
         if (_stopEvent is not null)
         {
-            _stopEvent.Dispose();
+            try
+            {
+                _stopEvent.Dispose();
+            }
+            catch
+            {
+            }
+
             _stopEvent = null;
         }
     }

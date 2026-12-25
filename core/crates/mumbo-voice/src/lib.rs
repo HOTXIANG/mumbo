@@ -3041,7 +3041,7 @@ impl MockVoiceTransport {
         {
             local.is_muted = self.options.muted;
             local.is_deafened = self.options.deafened;
-            if self.options.muted {
+            if self.options.muted || self.options.deafened {
                 local.is_speaking = false;
                 local.audio_level = 0.0;
             }
@@ -3057,7 +3057,7 @@ impl VoiceTransport for MockVoiceTransport {
     fn connect(
         &mut self,
         params: VoiceJoinParams,
-        options: VoiceMediaOptions,
+        mut options: VoiceMediaOptions,
     ) -> Result<(), VoiceError> {
         if matches!(
             self.state,
@@ -3075,6 +3075,9 @@ impl VoiceTransport for MockVoiceTransport {
 
         // Safely tear down any local-only mic preview lease before joining an active call.
         self.mic_preview.force_stop();
+
+        options.deafened |= self.options.deafened;
+        options.muted |= self.options.muted || options.deafened;
 
         let local = ParticipantState {
             identity: params.identity.clone(),
@@ -3111,18 +3114,13 @@ impl VoiceTransport for MockVoiceTransport {
     }
 
     fn set_muted(&mut self, muted: bool) -> Result<(), VoiceError> {
-        if !matches!(self.state, VoiceConnectionState::Connected) {
-            return Err(VoiceError::NotConnected);
-        }
-        self.options.muted = muted;
+        let effective_muted = muted || self.options.deafened;
+        self.options.muted = effective_muted;
         self.sync_local_participant();
         Ok(())
     }
 
     fn set_deafened(&mut self, deafened: bool) -> Result<(), VoiceError> {
-        if !matches!(self.state, VoiceConnectionState::Connected) {
-            return Err(VoiceError::NotConnected);
-        }
         self.options.deafened = deafened;
         if deafened {
             self.options.muted = true;
@@ -3629,7 +3627,10 @@ mod tests {
 
         assert_eq!(transport.state(), VoiceConnectionState::Disconnected);
         assert_eq!(transport.disconnect(), Err(VoiceError::NotConnected));
-        assert_eq!(transport.set_muted(true), Err(VoiceError::NotConnected));
+        assert_eq!(transport.set_muted(true), Ok(()));
+        assert!(transport.media_options().muted);
+        assert_eq!(transport.set_muted(false), Ok(()));
+        assert!(!transport.media_options().muted);
         assert!(transport.qos_stats().is_none());
 
         // Reject invalid endpoint.
@@ -3707,6 +3708,45 @@ mod tests {
         assert_eq!(transport.state(), VoiceConnectionState::Disconnected);
         assert!(transport.participants().is_empty());
         assert!(transport.qos_stats().is_none());
+    }
+
+    #[test]
+    fn mock_transport_prejoin_mute_and_deafen_carry_over_on_connect() {
+        let mut transport = MockVoiceTransport::new();
+        assert_eq!(transport.state(), VoiceConnectionState::Disconnected);
+
+        // Pre-join mute/unmute succeeds while disconnected.
+        transport.set_muted(true).expect("pre-join mute succeeds");
+        assert!(transport.media_options().muted);
+        assert!(!transport.media_options().deafened);
+
+        // Pre-join deafen enforces deafened => muted and blocks unmuting while deafened.
+        transport
+            .set_deafened(true)
+            .expect("pre-join deafen succeeds");
+        assert!(transport.media_options().deafened);
+        assert!(transport.media_options().muted);
+        transport
+            .set_muted(false)
+            .expect("set_muted while deafened returns Ok");
+        assert!(
+            transport.media_options().muted,
+            "deafened => muted invariant must hold while disconnected"
+        );
+
+        // Connecting with default options applies the pre-join deafen/mute state.
+        transport
+            .connect(
+                sample_join("general", "mumbo-general"),
+                VoiceMediaOptions::default(),
+            )
+            .expect("connect succeeds");
+        assert!(transport.media_options().deafened);
+        assert!(transport.media_options().muted);
+        assert_eq!(transport.participants().len(), 1);
+        assert!(transport.participants()[0].is_deafened);
+        assert!(transport.participants()[0].is_muted);
+        assert!(!transport.participants()[0].is_speaking);
     }
 
     #[test]

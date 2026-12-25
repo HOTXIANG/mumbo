@@ -142,7 +142,6 @@
                                    VerticalAlignment="Center" />
                         <ComboBox x:Name="BufferSizeComboBox"
                                   MinWidth="96"
-                                  SelectedIndex="1"
                                   ToolTipService.ToolTip="Audio processing buffer size (frames)"
                                   SelectionChanged="BufferSizeComboBox_SelectionChanged">
                             <ComboBoxItem Content="128 f" Tag="128" />
@@ -159,7 +158,6 @@
                                    VerticalAlignment="Center" />
                         <ComboBox x:Name="PresetComboBox"
                                   MinWidth="156"
-                                  SelectedIndex="0"
                                   ToolTipService.ToolTip="Select mixer chain preset"
                                   SelectionChanged="PresetComboBox_SelectionChanged">
                             <ComboBoxItem Content="Default Flat" Tag="Default Flat" />

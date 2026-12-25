@@ -77,6 +77,8 @@ public interface IVoiceTransport
 
     Task StopLocalMicPreviewAsync(CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
+
+    void SetTransmitMode(TransmitMode mode) { }
 }
 
 /// <summary>

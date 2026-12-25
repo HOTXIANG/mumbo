@@ -75,23 +75,21 @@ public sealed partial class AudioMixerView : UserControl
     private const double UnitySnapDeltaPercent = 2.5;
     private const int MaxUndoHistory = 20;
 
-    private static readonly SolidColorBrush BrushAppleBlue = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
-    private static readonly SolidColorBrush BrushAppleBlueTint = BrushFromArgb(0x2E, 0x0A, 0x84, 0xFF);
-    private static readonly SolidColorBrush BrushAppleGreen = BrushFromArgb(0xFF, 0x30, 0xD1, 0x58);
-    private static readonly SolidColorBrush BrushAppleYellow = BrushFromArgb(0xFF, 0xFF, 0xD6, 0x0A);
-    private static readonly SolidColorBrush BrushAppleOrange = BrushFromArgb(0xFF, 0xFF, 0x9F, 0x0A);
-    private static readonly SolidColorBrush BrushAppleOrangeTint = BrushFromArgb(0x33, 0xFF, 0x9F, 0x0A);
-    private static readonly SolidColorBrush BrushAppleRed = BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A);
-    private static readonly SolidColorBrush BrushAppleRedTint = BrushFromArgb(0x33, 0xFF, 0x45, 0x3A);
-    private static readonly SolidColorBrush BrushAppleIndigo = BrushFromArgb(0xFF, 0x5E, 0x5C, 0xE6);
-    private static readonly SolidColorBrush BrushAppleIndigoTint = BrushFromArgb(0x2E, 0x5E, 0x5C, 0xE6);
-    private static readonly SolidColorBrush BrushAppleCyan = BrushFromArgb(0xFF, 0x64, 0xD2, 0xFF);
-    private static readonly SolidColorBrush BrushAppleCyanTint = BrushFromArgb(0x2E, 0x64, 0xD2, 0xFF);
-    private static readonly SolidColorBrush BrushMutedGray = BrushFromArgb(0xFF, 0x8E, 0x8E, 0x93);
-    private static readonly SolidColorBrush BrushWhite = new(Colors.White);
-    private static readonly SolidColorBrush BrushTransparent = new(Colors.Transparent);
+    private static readonly global::Windows.UI.Color ColorAppleBlue = global::Windows.UI.Color.FromArgb(0xFF, 0x0A, 0x84, 0xFF);
+    private static readonly global::Windows.UI.Color ColorAppleBlueTint = global::Windows.UI.Color.FromArgb(0x2E, 0x0A, 0x84, 0xFF);
+    private static readonly global::Windows.UI.Color ColorAppleGreen = global::Windows.UI.Color.FromArgb(0xFF, 0x30, 0xD1, 0x58);
+    private static readonly global::Windows.UI.Color ColorAppleYellow = global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0xD6, 0x0A);
+    private static readonly global::Windows.UI.Color ColorAppleOrange = global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x9F, 0x0A);
+    private static readonly global::Windows.UI.Color ColorAppleOrangeTint = global::Windows.UI.Color.FromArgb(0x33, 0xFF, 0x9F, 0x0A);
+    private static readonly global::Windows.UI.Color ColorAppleRed = global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x45, 0x3A);
+    private static readonly global::Windows.UI.Color ColorAppleRedTint = global::Windows.UI.Color.FromArgb(0x33, 0xFF, 0x45, 0x3A);
+    private static readonly global::Windows.UI.Color ColorAppleIndigo = global::Windows.UI.Color.FromArgb(0xFF, 0x5E, 0x5C, 0xE6);
+    private static readonly global::Windows.UI.Color ColorAppleIndigoTint = global::Windows.UI.Color.FromArgb(0x2E, 0x5E, 0x5C, 0xE6);
+    private static readonly global::Windows.UI.Color ColorAppleCyan = global::Windows.UI.Color.FromArgb(0xFF, 0x64, 0xD2, 0xFF);
+    private static readonly global::Windows.UI.Color ColorAppleCyanTint = global::Windows.UI.Color.FromArgb(0x2E, 0x64, 0xD2, 0xFF);
+    private static readonly global::Windows.UI.Color ColorMutedGray = global::Windows.UI.Color.FromArgb(0xFF, 0x8E, 0x8E, 0x93);
 
-    private static readonly FontFamily MonospaceFont = new("Cascadia Mono, Consolas");
+    private readonly FontFamily _monospaceFont = new("Cascadia Mono, Consolas");
 
     private readonly Dictionary<string, TrackStripState> _tracks = new(StringComparer.Ordinal);
     private readonly List<string> _fixedOrder = new()
@@ -108,16 +106,27 @@ public sealed partial class AudioMixerView : UserControl
     private string _selectedTrackKey = InputTrackKey;
     private int _bufferSizeFrames = 256;
     private string _selectedPreset = "Default Flat";
-    private bool _isUpdating;
+    private bool _isUpdating = true;
+    private bool _isInitialized;
 
     public AudioMixerView()
     {
-        InitializeComponent();
-        InitializeFixedTracks();
-        RebuildFixedTrackStrips();
-        UpdateHeaderSummary();
-        UpdateUndoButtonLabel();
-        ActualThemeChanged += (_, _) => RefreshThemeBrushes();
+        try
+        {
+            InitializeComponent();
+            BufferSizeComboBox.SelectedIndex = 1;
+            PresetComboBox.SelectedIndex = 0;
+            InitializeFixedTracks();
+            RebuildFixedTrackStrips();
+            UpdateHeaderSummary();
+            UpdateUndoButtonLabel();
+            ActualThemeChanged += (_, _) => RefreshThemeBrushes();
+            _isInitialized = true;
+        }
+        finally
+        {
+            _isUpdating = false;
+        }
     }
 
     public event EventHandler<AudioMixerTrackChangedEventArgs>? TrackChanged;
@@ -457,7 +466,7 @@ public sealed partial class AudioMixerView : UserControl
                 Text = state.Badge,
                 FontSize = 11,
                 FontWeight = FontWeights.Bold,
-                FontFamily = MonospaceFont,
+                FontFamily = _monospaceFont,
                 Foreground = badgeFg,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -515,7 +524,7 @@ public sealed partial class AudioMixerView : UserControl
         {
             Text = "-∞ dB",
             FontSize = 10,
-            FontFamily = MonospaceFont,
+            FontFamily = _monospaceFont,
             Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
         };
         Grid.SetColumn(meterCaption, 0);
@@ -528,7 +537,7 @@ public sealed partial class AudioMixerView : UserControl
         {
             Height = 8,
             CornerRadius = new CornerRadius(4),
-            Background = BrushAppleGreen,
+            Background = CreateBrush(ColorAppleGreen),
             RenderTransformOrigin = new global::Windows.Foundation.Point(0, 0.5),
             RenderTransform = meterScale,
         };
@@ -564,7 +573,7 @@ public sealed partial class AudioMixerView : UserControl
             Text = FormatGainPercent(state.GainPercent),
             FontSize = 11,
             FontWeight = FontWeights.SemiBold,
-            FontFamily = MonospaceFont,
+            FontFamily = _monospaceFont,
             Foreground = GetGainTextBrush(state.GainPercent),
         };
         Grid.SetColumn(gainCaption, 0);
@@ -601,8 +610,14 @@ public sealed partial class AudioMixerView : UserControl
             if (Math.Abs(snapped - args.NewValue) > 0.01)
             {
                 _isUpdating = true;
-                gainSlider.Value = snapped;
-                _isUpdating = false;
+                try
+                {
+                    gainSlider.Value = snapped;
+                }
+                finally
+                {
+                    _isUpdating = false;
+                }
             }
 
             gainValueText.Text = FormatGainPercent(snapped);
@@ -657,9 +672,9 @@ public sealed partial class AudioMixerView : UserControl
         {
             Text = state.SendRouteLabel,
             FontSize = 11,
-            FontFamily = MonospaceFont,
+            FontFamily = _monospaceFont,
             FontWeight = FontWeights.Medium,
-            Foreground = state.CanEditSendRoute ? BrushAppleBlue : ResolveThemeBrush("MixerMutedTextBrush"),
+            Foreground = state.CanEditSendRoute ? CreateBrush(ColorAppleBlue) : ResolveThemeBrush("MixerMutedTextBrush"),
             VerticalAlignment = VerticalAlignment.Center,
         };
 
@@ -683,7 +698,7 @@ public sealed partial class AudioMixerView : UserControl
                     sendPillText.Text = capturedOption;
                     sendPillText.Foreground = string.Equals(capturedOption, "Send Off", StringComparison.Ordinal)
                         ? ResolveThemeBrush("MixerMutedTextBrush")
-                        : BrushAppleBlue;
+                        : CreateBrush(ColorAppleBlue);
                     StatusFooterText.Text = $"{state.TrackName} route changed to {capturedOption}.";
                     RaiseTrackChanged(state);
                 };
@@ -694,8 +709,8 @@ public sealed partial class AudioMixerView : UserControl
             {
                 Padding = new Thickness(10, 5, 10, 5),
                 CornerRadius = new CornerRadius(999),
-                Background = BrushAppleBlueTint,
-                BorderBrush = BrushTransparent,
+                Background = CreateBrush(ColorAppleBlueTint),
+                BorderBrush = CreateBrush(Colors.Transparent),
                 VerticalAlignment = VerticalAlignment.Center,
                 Flyout = sendFlyout,
                 Content = sendPillText,
@@ -767,36 +782,48 @@ public sealed partial class AudioMixerView : UserControl
 
     private void BufferSizeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_isUpdating)
+        if (!_isInitialized || _isUpdating)
         {
             return;
         }
 
-        if (BufferSizeComboBox.SelectedItem is ComboBoxItem item &&
+        if (BufferSizeComboBox?.SelectedItem is ComboBoxItem item &&
             item.Tag is string tag &&
             int.TryParse(tag, NumberStyles.Integer, CultureInfo.InvariantCulture, out int frames))
         {
             _bufferSizeFrames = frames;
-            BufferFooterText.Text = $"48 kHz · {frames} f";
-            StatusFooterText.Text = $"Buffer size set to {frames} frames (placeholder).";
+            if (BufferFooterText is not null)
+            {
+                BufferFooterText.Text = $"48 kHz · {frames} f";
+            }
+
+            if (StatusFooterText is not null)
+            {
+                StatusFooterText.Text = $"Buffer size set to {frames} frames (placeholder).";
+            }
+
             BufferSizeChanged?.Invoke(this, frames);
         }
     }
 
     private void PresetComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_isUpdating)
+        if (!_isInitialized || _isUpdating)
         {
             return;
         }
 
-        if (PresetComboBox.SelectedItem is ComboBoxItem item &&
+        if (PresetComboBox?.SelectedItem is ComboBoxItem item &&
             item.Tag is string presetName)
         {
             PushUndoSnapshot();
             _selectedPreset = presetName;
             ApplyPresetDefaults(presetName);
-            StatusFooterText.Text = $"Applied preset \"{presetName}\".";
+            if (StatusFooterText is not null)
+            {
+                StatusFooterText.Text = $"Applied preset \"{presetName}\".";
+            }
+
             PresetChanged?.Invoke(this, presetName);
         }
     }
@@ -961,7 +988,7 @@ public sealed partial class AudioMixerView : UserControl
         {
             visual.SendPillText.Foreground = string.Equals(state.SendRouteLabel, "Send Off", StringComparison.Ordinal)
                 ? ResolveThemeBrush("MixerMutedTextBrush")
-                : BrushAppleBlue;
+                : CreateBrush(ColorAppleBlue);
         }
 
         ApplyMuteVisual(state, visual);
@@ -976,15 +1003,15 @@ public sealed partial class AudioMixerView : UserControl
 
         if (muted)
         {
-            visual.MuteToggle.Background = state.IsFixed ? BrushAppleOrangeTint : BrushAppleRedTint;
-            visual.MuteToggle.Foreground = state.IsFixed ? BrushAppleOrange : BrushAppleRed;
-            visual.MuteToggle.BorderBrush = state.IsFixed ? BrushAppleOrange : BrushAppleRed;
+            visual.MuteToggle.Background = CreateBrush(state.IsFixed ? ColorAppleOrangeTint : ColorAppleRedTint);
+            visual.MuteToggle.Foreground = CreateBrush(state.IsFixed ? ColorAppleOrange : ColorAppleRed);
+            visual.MuteToggle.BorderBrush = CreateBrush(state.IsFixed ? ColorAppleOrange : ColorAppleRed);
         }
         else
         {
             visual.MuteToggle.Background = ResolveThemeBrush("MixerPillBgBrush");
             visual.MuteToggle.Foreground = ResolveThemeBrush("MixerPrimaryTextBrush");
-            visual.MuteToggle.BorderBrush = BrushTransparent;
+            visual.MuteToggle.BorderBrush = CreateBrush(Colors.Transparent);
         }
     }
 
@@ -995,17 +1022,18 @@ public sealed partial class AudioMixerView : UserControl
 
         if (state.IsMutedOrBypassed)
         {
-            visual.MeterFill.Background = BrushMutedGray;
+            SetBorderBackgroundColor(visual.MeterFill, ColorMutedGray);
             visual.MeterDbText.Text = "MUTED";
             return;
         }
 
-        visual.MeterFill.Background = effectiveLevel switch
+        global::Windows.UI.Color levelColor = effectiveLevel switch
         {
-            >= 0.85f => BrushAppleRed,
-            >= 0.65f => BrushAppleYellow,
-            _ => BrushAppleGreen,
+            >= 0.85f => ColorAppleRed,
+            >= 0.65f => ColorAppleYellow,
+            _ => ColorAppleGreen,
         };
+        SetBorderBackgroundColor(visual.MeterFill, levelColor);
 
         if (effectiveLevel <= 0.001f)
         {
@@ -1104,22 +1132,22 @@ public sealed partial class AudioMixerView : UserControl
             return brush;
         }
 
-        return BrushTransparent;
+        return CreateBrush(Colors.Transparent);
     }
 
     private Brush GetGainTextBrush(double gainPercent) =>
         gainPercent > DefaultGainPercent + 0.5
-            ? BrushAppleOrange
+            ? CreateBrush(ColorAppleOrange)
             : ResolveThemeBrush("MixerPrimaryTextBrush");
 
     private static (Brush Background, Brush Foreground) GetBadgePalette(string badge) =>
         badge switch
         {
-            "IN" => (BrushAppleBlue, BrushWhite),
-            "MON" => (BrushAppleIndigoTint, BrushAppleIndigo),
-            "M1" => (BrushAppleBlueTint, BrushAppleBlue),
-            "M2" => (BrushAppleCyanTint, BrushAppleCyan),
-            _ => (BrushAppleOrangeTint, BrushAppleOrange),
+            "IN" => (CreateBrush(ColorAppleBlue), CreateBrush(Colors.White)),
+            "MON" => (CreateBrush(ColorAppleIndigoTint), CreateBrush(ColorAppleIndigo)),
+            "M1" => (CreateBrush(ColorAppleBlueTint), CreateBrush(ColorAppleBlue)),
+            "M2" => (CreateBrush(ColorAppleCyanTint), CreateBrush(ColorAppleCyan)),
+            _ => (CreateBrush(ColorAppleOrangeTint), CreateBrush(ColorAppleOrange)),
         };
 
     private static string GetMuteButtonLabel(TrackStripState state) =>
@@ -1141,8 +1169,17 @@ public sealed partial class AudioMixerView : UserControl
     private static string FormatGainPercent(double gainPercent) =>
         string.Create(CultureInfo.InvariantCulture, $"{Math.Round(gainPercent):0}%");
 
-    private static SolidColorBrush BrushFromArgb(byte a, byte r, byte g, byte b) =>
-        new(global::Windows.UI.Color.FromArgb(a, r, g, b));
+    private static SolidColorBrush CreateBrush(global::Windows.UI.Color color) => new(color);
+
+    private static void SetBorderBackgroundColor(Border border, global::Windows.UI.Color color)
+    {
+        if (border.Background is SolidColorBrush existing && existing.Color.Equals(color))
+        {
+            return;
+        }
+
+        border.Background = CreateBrush(color);
+    }
 
     private sealed class TrackStripState
     {

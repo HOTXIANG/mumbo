@@ -2055,7 +2055,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         VoiceConnectionState voiceState,
         string? activeChannelId,
         string? localIdentity,
-        IReadOnlyDictionary<string, ParticipantAudioPreference>? audioPreferences)
+        IReadOnlyDictionary<string, ParticipantAudioPreference>? audioPreferences,
+        bool isLoopbackActive = false,
+        bool isLoopbackUplinkPaused = false,
+        bool isTransmitting = false,
+        TransmitMode transmitMode = TransmitMode.VoiceActivity,
+        bool isPttActive = false)
     {
         ArgumentNullException.ThrowIfNull(serverParticipants);
         ArgumentNullException.ThrowIfNull(liveParticipants);
@@ -2142,11 +2147,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         connectionState: voiceState,
                         isMuted: participant.IsMuted,
                         isDeafened: participant.IsDeafened,
-                        isLoopbackActive: false,
-                        isTransmitting: participant.IsSpeaking,
+                        isLoopbackActive: isLoopbackActive,
+                        isTransmitting: isTransmitting,
                         isPostVadGateOpen: participant.IsSpeaking,
+                        isLoopbackUplinkPaused: isLoopbackUplinkPaused,
                         isServerMuted: participant.IsServerMuted || serverMuted,
-                        isServerDeafened: participant.IsServerDeafened || serverDeafened)
+                        isServerDeafened: participant.IsServerDeafened || serverDeafened,
+                        transmitMode: transmitMode,
+                        isPttActive: isPttActive)
                     : participant.IsSpeaking;
                 bucket[participant.Identity] = participant with
                 {
@@ -2394,6 +2402,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private async Task SyncTransmitModeAsync(TransmitMode mode, CancellationToken cancellationToken)
     {
+        _transport.SetTransmitMode(mode);
         if (_transmitMode != mode || _transport.ConnectionState != VoiceConnectionState.Connected)
         {
             return;
@@ -2682,7 +2691,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _transport.ConnectionState,
             _transport.ActiveChannelId,
             localIdentity,
-            audioPrefsSnapshot);
+            audioPrefsSnapshot,
+            isLoopbackActive: _transport.LoopbackMode != LoopbackMode.Off,
+            isLoopbackUplinkPaused: _transport.IsLoopbackUplinkPaused,
+            isTransmitting: _transport.IsTransmitting,
+            transmitMode: _transmitMode,
+            isPttActive: _isLocalPttActive);
 
         bool changed;
         lock (_stateSync)

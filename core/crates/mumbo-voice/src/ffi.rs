@@ -334,6 +334,8 @@ pub unsafe extern "C" fn mumbo_voice_connect(
         let options = req.options.take().unwrap_or_else(|| {
             let current = session.transport.media_options();
             VoiceMediaOptions {
+                muted: current.muted || current.deafened,
+                deafened: current.deafened,
                 auto_reconnect: current.auto_reconnect,
                 force_relay: current.force_relay,
                 ..VoiceMediaOptions::default()
@@ -1818,16 +1820,57 @@ mod tests {
 
     #[cfg(not(feature = "livekit"))]
     #[test]
+    fn ffi_prejoin_mute_and_deafen_carry_over_on_connect() {
+        let handle = mumbo_voice_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            assert_eq!(mumbo_voice_set_deafened(handle, true), MUMBO_VOICE_OK);
+            let prejoin = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(prejoin["state"], "Disconnected");
+            assert_eq!(prejoin["deafened"], true);
+            assert_eq!(prejoin["muted"], true);
+            assert_eq!(prejoin["transmitting"], false);
+
+            let payload = CString::new(
+                serde_json::json!({
+                    "url": "wss://livekit.example.com",
+                    "token": "test-jwt",
+                    "channel_id": "general",
+                    "room_name": "mumbo-general",
+                    "identity": "alice",
+                    "display_name": "Alice"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, payload.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+
+            let connected = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(connected["state"], "Connected");
+            assert_eq!(connected["deafened"], true);
+            assert_eq!(connected["muted"], true);
+            assert_eq!(connected["transmitting"], false);
+            assert_eq!(connected["participants"][0]["is_deafened"], true);
+            assert_eq!(connected["participants"][0]["is_muted"], true);
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[cfg(not(feature = "livekit"))]
+    #[test]
     fn ffi_full_roundtrip_connect_media_transmit_and_disconnect() {
         let handle = mumbo_voice_create();
         assert!(!handle.is_null());
 
         unsafe {
             assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_ERR_TRANSPORT);
-            assert_eq!(
-                mumbo_voice_set_muted(handle, true),
-                MUMBO_VOICE_ERR_TRANSPORT
-            );
+            assert_eq!(mumbo_voice_set_muted(handle, true), MUMBO_VOICE_OK);
+            assert_eq!(mumbo_voice_set_muted(handle, false), MUMBO_VOICE_OK);
             assert_eq!(
                 mumbo_voice_set_transmitting(handle, true),
                 MUMBO_VOICE_ERR_TRANSPORT
@@ -2335,10 +2378,20 @@ mod tests {
             assert_eq!(state["local_audio_level"], 0.0);
 
             assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_ERR_TRANSPORT);
-            assert_eq!(
-                mumbo_voice_set_muted(handle, true),
-                MUMBO_VOICE_ERR_TRANSPORT
-            );
+            assert_eq!(mumbo_voice_set_muted(handle, true), MUMBO_VOICE_OK);
+            let prejoin_muted = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(prejoin_muted["state"], "Disconnected");
+            assert_eq!(prejoin_muted["muted"], true);
+            assert_eq!(prejoin_muted["deafened"], false);
+            assert_eq!(prejoin_muted["transmitting"], false);
+
+            assert_eq!(mumbo_voice_set_deafened(handle, true), MUMBO_VOICE_OK);
+            let prejoin_deaf = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(prejoin_deaf["state"], "Disconnected");
+            assert_eq!(prejoin_deaf["muted"], true);
+            assert_eq!(prejoin_deaf["deafened"], true);
+            assert_eq!(prejoin_deaf["transmitting"], false);
+
             assert_eq!(
                 mumbo_voice_set_transmitting(handle, true),
                 MUMBO_VOICE_ERR_TRANSPORT
