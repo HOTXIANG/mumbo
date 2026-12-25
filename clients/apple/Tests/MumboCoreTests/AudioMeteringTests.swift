@@ -50,11 +50,41 @@ final class AudioMeteringTests: XCTestCase {
     }
 
     func testDisplayMeterLevelCombinesRMSAndPeakSafely() {
+        // Silence, negative, and non-finite inputs sanitize safely to 0.0.
         XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: 0.0, peak: 0.0), 0.0)
+        XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: -0.5, peak: -1.0), 0.0)
         XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: .nan, peak: .infinity), 0.0)
-        XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: 0.4, peak: 0.5), 0.4, accuracy: 0.0001)
-        XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: 0.12, peak: 0.5), 0.3, accuracy: 0.0001)
+        XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: .nan, peak: -.infinity), 0.0)
+        XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: .infinity, peak: 0.0), 0.0)
+        XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: 0.001, peak: 0.001), 0.0, accuracy: 0.001) // -60 dBFS
+        XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: 0.0001, peak: 0.0), 0.0) // -80 dBFS clamps to 0.0
+
+        // Standard logarithmic dBFS points over [-60 dBFS, 0 dBFS] -> [0.0, 1.0].
+        XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: 1.0, peak: 1.0), 1.0, accuracy: 0.0001) // 0 dBFS
+        XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: 0.5011872, peak: 0.5011872), 0.90, accuracy: 0.001) // -6 dBFS
+        XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: 0.10, peak: 0.10), 2.0 / 3.0, accuracy: 0.001) // -20 dBFS
+        XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: 0.01, peak: 0.01), 1.0 / 3.0, accuracy: 0.001) // -40 dBFS
+
+        // Uses max(rms, peak) without the legacy 0.6 peak penalty.
+        XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: 0.10, peak: 0.5011872), 0.90, accuracy: 0.001)
         XCTAssertEqual(MumboAudioDSPHelpers.displayMeterLevel(rms: 1.5, peak: 2.0), 1.0, accuracy: 0.0001)
+
+        // Round-trip helpers and formatting.
+        XCTAssertEqual(MumboAudioDSPHelpers.normalizedToDBFS(0.0), -60.0, accuracy: 0.001)
+        XCTAssertEqual(MumboAudioDSPHelpers.normalizedToDBFS(0.25), -45.0, accuracy: 0.001)
+        XCTAssertEqual(MumboAudioDSPHelpers.normalizedToDBFS(0.50), -30.0, accuracy: 0.001)
+        XCTAssertEqual(MumboAudioDSPHelpers.normalizedToDBFS(1.0), 0.0, accuracy: 0.001)
+        XCTAssertEqual(MumboAudioDSPHelpers.normalizedToDBFS(.nan), -60.0, accuracy: 0.001)
+        XCTAssertEqual(MumboAudioDSPHelpers.dbfsToNormalized(-60.0), 0.0, accuracy: 0.001)
+        XCTAssertEqual(MumboAudioDSPHelpers.dbfsToNormalized(-45.0), 0.25, accuracy: 0.001)
+        XCTAssertEqual(MumboAudioDSPHelpers.dbfsToNormalized(-30.0), 0.50, accuracy: 0.001)
+        XCTAssertEqual(MumboAudioDSPHelpers.dbfsToNormalized(0.0), 1.0, accuracy: 0.001)
+        XCTAssertEqual(MumboAudioDSPHelpers.dbfsToNormalized(.nan), 0.0, accuracy: 0.001)
+        XCTAssertEqual(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: 0.0, showInfinityAtFloor: true), "-∞ dBFS")
+        XCTAssertEqual(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: 0.0), "-60 dBFS")
+        XCTAssertEqual(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: 0.25), "-45 dBFS")
+        XCTAssertEqual(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: 0.50), "-30 dBFS")
+        XCTAssertEqual(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: 1.0), "0 dBFS")
     }
 
     func testSmootherFastAttackSmoothReleaseAndSilenceDeadband() {
@@ -451,8 +481,8 @@ final class AudioMeteringTests: XCTestCase {
 
     func testLocalTalkingStateDecoupledFromPreVADMicMeterAndFollowsHoldExpiry() {
         let vadConfig = MumboVADConfiguration(
-            lowerThreshold: 0.08,
-            upperThreshold: 0.25,
+            lowerThreshold: 0.25, // -45 dBFS
+            upperThreshold: 0.50, // -30 dBFS
             holdDurationSeconds: 0.02, // 20 ms hold = 2 frames of 10 ms at 48 kHz
             minAttackSamples: 2
         )
@@ -494,23 +524,30 @@ final class AudioMeteringTests: XCTestCase {
             )
         }
 
-        // Loud pre-VAD signal below upperThreshold: calibration meter sees live RMS (> talkingOnThreshold 0.045),
-        // yet gate remains closed so avatar talkingState must remain .passive.
-        let subThreshold = run(amplitude: 0.18)
-        XCTAssertGreaterThan(subThreshold.rawInputRMS, MumboAudioLevelBallistics.local.talkingOnThreshold)
+        // Pre-VAD signal at -36 dBFS (amplitude ~0.01585 -> normalized 0.40):
+        // meter level exceeds talkingOnThreshold (0.045), yet stays below upperThreshold (0.50 / -30 dBFS),
+        // so gate remains closed and avatar talkingState must remain .passive.
+        let subThresholdAmp = powf(10.0, -36.0 / 20.0)
+        let subThreshold = run(amplitude: subThresholdAmp)
+        let subThresholdMeter = MumboAudioDSPHelpers.displayMeterLevel(
+            rms: subThreshold.rawInputRMS,
+            peak: subThreshold.rawInputPeak
+        )
+        XCTAssertEqual(subThresholdMeter, 0.40, accuracy: 0.005)
+        XCTAssertGreaterThan(subThresholdMeter, MumboAudioLevelBallistics.local.talkingOnThreshold)
         XCTAssertEqual(subThreshold.outputRMS, 0.0)
         XCTAssertFalse(subThreshold.isGateOpen)
         XCTAssertEqual(talkingState(for: subThreshold), .passive)
 
-        // First attack frame above upperThreshold: gate still closed -> .passive.
-        let attack1 = run(amplitude: 0.40)
+        // First attack frame above upperThreshold (-20 dBFS -> normalized 0.667): gate still closed -> .passive.
+        let attack1 = run(amplitude: 0.10)
         XCTAssertFalse(attack1.isGateOpen)
         XCTAssertEqual(talkingState(for: attack1), .passive)
 
         // Second attack frame opens gate -> .talking.
-        let opened = run(amplitude: 0.40)
+        let opened = run(amplitude: 0.10)
         XCTAssertTrue(opened.isGateOpen)
-        XCTAssertGreaterThan(opened.outputRMS, 0.35)
+        XCTAssertGreaterThan(opened.outputRMS, 0.09)
         XCTAssertEqual(talkingState(for: opened), .talking)
 
         // Silence inside 20 ms hold window: gate stays open -> .talking.

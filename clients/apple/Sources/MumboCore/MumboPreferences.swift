@@ -429,6 +429,7 @@ public final class MumboPreferencesStore: ObservableObject {
         static let pttBinding = "mumbo.prefs.pttBinding.v1"
         static let vadLowerThreshold = "mumbo.prefs.vadLowerThreshold"
         static let vadUpperThreshold = "mumbo.prefs.vadUpperThreshold"
+        static let vadThresholdScaleVersion = "mumbo.prefs.vadThresholdScaleVersion"
         static let vadSilenceHoldMs = "mumbo.prefs.vadSilenceHoldMs"
         static let inputMicGainPercent = "mumbo.prefs.inputMicGainPercent"
         static let inputChannelMapping = "mumbo.prefs.inputChannelMapping.v1"
@@ -500,20 +501,47 @@ public final class MumboPreferencesStore: ObservableObject {
         }
     }
 
+    /// Version marker for normalized VAD threshold persistence (`2` = logarithmic `[-60, 0] dBFS` scale).
+    nonisolated public static let currentVADThresholdScaleVersion = 2
+
+    private static func sanitizeVADLowerThreshold(_ value: Float) -> Float {
+        guard value.isFinite else {
+            return value == .infinity ? 0.95 : 0.0
+        }
+        return min(max(0.0, value), 0.95)
+    }
+
+    private static func sanitizeVADUpperThreshold(_ value: Float, lower: Float) -> Float {
+        guard value.isFinite else {
+            return value == .infinity ? 1.0 : lower
+        }
+        return min(max(lower, value), 1.0)
+    }
+
+    private static func readFloat(from userDefaults: UserDefaults, key: String) -> Float? {
+        guard let obj = userDefaults.object(forKey: key) else { return nil }
+        if let num = obj as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+            return num.floatValue
+        }
+        return nil
+    }
+
     @Published public var vadLowerThreshold: Float {
         didSet {
-            let clamped = min(max(0.0, vadLowerThreshold), 0.95)
+            let clamped = Self.sanitizeVADLowerThreshold(vadLowerThreshold)
             if clamped != vadLowerThreshold { vadLowerThreshold = clamped; return }
             if vadUpperThreshold < clamped { vadUpperThreshold = clamped }
             userDefaults.set(clamped, forKey: Keys.vadLowerThreshold)
+            userDefaults.set(Self.currentVADThresholdScaleVersion, forKey: Keys.vadThresholdScaleVersion)
         }
     }
 
     @Published public var vadUpperThreshold: Float {
         didSet {
-            let clamped = min(max(vadLowerThreshold, vadUpperThreshold), 1.0)
+            let clamped = Self.sanitizeVADUpperThreshold(vadUpperThreshold, lower: vadLowerThreshold)
             if clamped != vadUpperThreshold { vadUpperThreshold = clamped; return }
             userDefaults.set(clamped, forKey: Keys.vadUpperThreshold)
+            userDefaults.set(Self.currentVADThresholdScaleVersion, forKey: Keys.vadThresholdScaleVersion)
         }
     }
 
@@ -760,11 +788,31 @@ public final class MumboPreferencesStore: ObservableObject {
             self.pttHotkeyCode = resolvedHotkey
         }
 
-        let savedLower = userDefaults.object(forKey: Keys.vadLowerThreshold) as? Float ?? 0.08
-        let savedUpper = userDefaults.object(forKey: Keys.vadUpperThreshold) as? Float ?? 0.25
-        let clampedLower = min(max(0.0, savedLower), 0.95)
-        self.vadLowerThreshold = clampedLower
-        self.vadUpperThreshold = min(max(clampedLower, savedUpper), 1.0)
+        let savedVADScaleVersion = userDefaults.object(forKey: Keys.vadThresholdScaleVersion) as? Int ?? 0
+        let rawSavedLower = Self.readFloat(from: userDefaults, key: Keys.vadLowerThreshold)
+        let rawSavedUpper = Self.readFloat(from: userDefaults, key: Keys.vadUpperThreshold)
+        if savedVADScaleVersion < Self.currentVADThresholdScaleVersion {
+            // Migrate legacy unversioned linear VAD thresholds cleanly to log-dBFS defaults (-45 / -30 dBFS).
+            let migratedLower = MumboVADConfiguration.defaultLowerThreshold
+            let migratedUpper = MumboVADConfiguration.defaultUpperThreshold
+            self.vadLowerThreshold = migratedLower
+            self.vadUpperThreshold = migratedUpper
+            if rawSavedLower != nil || rawSavedUpper != nil {
+                userDefaults.set(migratedLower, forKey: Keys.vadLowerThreshold)
+                userDefaults.set(migratedUpper, forKey: Keys.vadUpperThreshold)
+                userDefaults.set(Self.currentVADThresholdScaleVersion, forKey: Keys.vadThresholdScaleVersion)
+            }
+        } else {
+            let clampedLower = Self.sanitizeVADLowerThreshold(
+                rawSavedLower ?? MumboVADConfiguration.defaultLowerThreshold
+            )
+            let clampedUpper = Self.sanitizeVADUpperThreshold(
+                rawSavedUpper ?? MumboVADConfiguration.defaultUpperThreshold,
+                lower: clampedLower
+            )
+            self.vadLowerThreshold = clampedLower
+            self.vadUpperThreshold = clampedUpper
+        }
 
         let savedHoldMs = userDefaults.object(forKey: Keys.vadSilenceHoldMs) as? Int
             ?? MumboVADConfiguration.defaultSilenceHoldMs

@@ -65,7 +65,7 @@ public struct VADOnboardingView: View {
                             Text("Live Input Level")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
-                            Text("\(Int((Double(store.localAudioLevel) * 100).rounded()))%")
+                            Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: store.localAudioLevel, showInfinityAtFloor: true)) (\(Int((Double(store.localAudioLevel) * 100).rounded()))%)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -82,7 +82,7 @@ public struct VADOnboardingView: View {
                             Text("Silence Below")
                                 .font(.subheadline.weight(.medium))
                             Spacer()
-                            Text("\(Int((preferences.vadLowerThreshold * 100).rounded()))%")
+                            Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: preferences.vadLowerThreshold)) (\(Int((preferences.vadLowerThreshold * 100).rounded()))%)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -95,7 +95,7 @@ public struct VADOnboardingView: View {
                             Text("Speech Above")
                                 .font(.subheadline.weight(.medium))
                             Spacer()
-                            Text("\(Int((preferences.vadUpperThreshold * 100).rounded()))%")
+                            Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: preferences.vadUpperThreshold)) (\(Int((preferences.vadUpperThreshold * 100).rounded()))%)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }

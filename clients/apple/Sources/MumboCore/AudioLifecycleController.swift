@@ -451,8 +451,9 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
                     let holdMs = UInt64(holdDurationMs.loadRelaxed())
                     let holdLimitFrames = (safeRate * holdMs) / 1_000
                     let attackNeeded = max(1, minAttackFrames.loadAcquire())
+                    let meterLevel = MumboAudioDSPHelpers.displayMeterLevel(rms: safeRMS, peak: safePeak)
                     gateOpen = stepVADLockedFree(
-                        level: safeRMS,
+                        level: meterLevel,
                         lower: lower,
                         upper: upper,
                         holdLimitFrames: holdLimitFrames,
