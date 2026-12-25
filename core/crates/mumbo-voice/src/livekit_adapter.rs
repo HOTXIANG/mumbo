@@ -60,18 +60,16 @@ use tokio_stream::Stream;
 
 use crate::{
     aggregate_audio_qos_sample, channel_switch_rpc_error_code, clamp_loopback_gain,
-    compute_audio_qos_stats, compute_fs_epoch_fingerprint, derive_sframe_epoch_key,
-    format_audio_device_error, format_audio_device_not_found_error, format_fs_epoch_id,
-    match_audio_device_index, normalize_audio_device_id, sanitize_audio_level,
-    validate_server_loopback_params, zeroize_bytes, zeroize_string, AtomicAudioMeter,
-    AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioPublishParams, AudioQoSStats,
-    AudioRtpStatRecord, AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox,
+    compute_audio_qos_stats, format_audio_device_error, format_audio_device_not_found_error,
+    match_audio_device_index, normalize_audio_device_id, resolve_local_speaking,
+    sanitize_audio_level, validate_server_loopback_params, zeroize_bytes, zeroize_string,
+    AtomicAudioMeter, AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioPublishParams,
+    AudioQoSStats, AudioRtpStatRecord, AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox,
     ChannelSwitchValidator, E2eeConfig, E2eeKeyDerivation, E2eeKeyInputMode, E2eeKeyStatus,
-    E2eeSessionController, LockFreeSpscRingBuffer, LoopbackMode, LoopbackState, LoopbackTelemetry,
-    ParticipantState, ReconnectPolicy, RtcStatsSample, ServerLoopbackParams, VadConfig,
-    VoiceConnectionState, VoiceError, VoiceJoinParams, VoiceMediaOptions, VoiceTransport,
-    CHANNEL_SWITCH_RPC_METHOD, E2EE_DEFAULT_KEY_RING_SIZE, E2EE_DEFAULT_RATCHET_SALT,
-    E2EE_DEFAULT_RATCHET_WINDOW_SIZE, E2EE_KEY_SIZE_128_BYTES, E2EE_KEY_SIZE_256_BYTES,
+    E2eeSessionController, LocalMicPreviewController, LocalSpeakingInputs, LockFreeSpscRingBuffer,
+    LoopbackMode, LoopbackState, LoopbackTelemetry, ParticipantState, ReconnectPolicy,
+    RtcStatsSample, ServerLoopbackParams, VadConfig, VoiceConnectionState, VoiceError,
+    VoiceJoinParams, VoiceMediaOptions, VoiceTransport, CHANNEL_SWITCH_RPC_METHOD,
     E2EE_MAX_KEY_RING_SIZE, LOOPBACK_DEFAULT_GAIN, MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
 };
 
@@ -3139,8 +3137,11 @@ async fn run_room_event_loop(
                     .map(|s| (s.identity().0, sanitize_audio_level(s.audio_level())))
                     .collect();
                 let local_id = state.active_join.as_ref().map(|j| j.identity.clone());
-                let local_suppressed =
-                    state.options.muted || state.options.deafened || !state.transmitting;
+                let loopback_active = state.loopback_active;
+                let local_suppressed = state.options.muted
+                    || state.options.deafened
+                    || !state.transmitting
+                    || loopback_active;
                 state.server_speakers.clear();
                 for (id, level) in &speaker_map {
                     if local_id.as_deref() == Some(id.as_str()) {
@@ -3155,7 +3156,7 @@ async fn run_room_event_loop(
                     is_muted: state.options.muted,
                     is_deafened: state.options.deafened,
                     transmitting: state.transmitting,
-                    loopback_active: state.loopback_active,
+                    loopback_active,
                     transmit_mode: state.input_gate.mode(),
                     ptt_active: state.input_gate.is_ptt_active(),
                     processor_active: state.input_gate_processed,
@@ -3165,7 +3166,7 @@ async fn run_room_event_loop(
                     let is_local = local_id.as_deref() == Some(p.identity.as_str());
                     if is_local {
                         p.is_speaking = local_speaking;
-                        if local_suppressed || state.loopback_active {
+                        if local_suppressed {
                             p.audio_level = 0.0;
                         }
                     } else if let Some(&level) = speaker_map.get(&p.identity) {
@@ -3736,6 +3737,11 @@ impl VoiceTransport for LiveKitVoiceAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        compute_fs_epoch_fingerprint, derive_sframe_epoch_key, format_fs_epoch_id,
+        E2EE_DEFAULT_KEY_RING_SIZE, E2EE_DEFAULT_RATCHET_SALT, E2EE_DEFAULT_RATCHET_WINDOW_SIZE,
+        E2EE_KEY_SIZE_128_BYTES, E2EE_KEY_SIZE_256_BYTES,
+    };
 
     fn sample_join(room: &str) -> VoiceJoinParams {
         VoiceJoinParams {
@@ -4256,7 +4262,10 @@ mod tests {
         assert_eq!(opts.ratchet_window_size, E2EE_DEFAULT_RATCHET_WINDOW_SIZE);
         assert_eq!(opts.key_ring_size, E2EE_DEFAULT_KEY_RING_SIZE);
         assert_eq!(cfg.key_size_bytes, E2EE_KEY_SIZE_256_BYTES);
-        assert_eq!(opts.key_derivation_algorithm, KeyDerivationAlgorithm::HKDF);
+        assert!(matches!(
+            opts.key_derivation_algorithm,
+            KeyDerivationAlgorithm::HKDF
+        ));
 
         let to_hex = |bytes: &[u8]| -> String {
             bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
