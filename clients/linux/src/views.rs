@@ -66,6 +66,7 @@ use crate::state::{
     MAX_VAD_HOLD_MS, SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
 };
 use crate::voice::{default_voice_transport, LoopbackMode, ReconnectPolicy, TransmitMode};
+use crate::voice_ai_view::VoiceAiSettingsSection;
 
 /// NeoMumble translucent glass CSS tokens derived from
 /// `docs/ui-reference/neomumble/design-tokens.md` (Light & Dark variants).
@@ -764,6 +765,7 @@ struct PreferencesWidgets {
     loopback_jitter_val: gtk::Label,
     loopback_loss_val: gtk::Label,
     loopback_codec_val: gtk::Label,
+    voice_ai_section: VoiceAiSettingsSection,
 }
 
 #[derive(Clone)]
@@ -2901,6 +2903,9 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
     });
     audio_page.add(&mixer_group);
 
+    let voice_ai_section = VoiceAiSettingsSection::build(Arc::clone(&ctx.session), &prefs);
+    audio_page.add(voice_ai_section.group());
+
     prefs.add(&audio_page);
 
     let prefs_widgets = PreferencesWidgets {
@@ -2926,6 +2931,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
         loopback_jitter_val,
         loopback_loss_val,
         loopback_codec_val,
+        voice_ai_section,
     };
     *ctx.prefs_widgets.borrow_mut() = Some(prefs_widgets);
 
@@ -2999,6 +3005,7 @@ fn sync_preferences_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     pw.meter_row.set_subtitle(&meter_sub);
 
     let hi_res = snapshot.audio_settings.hi_res_audio;
+    pw.voice_ai_section.refresh();
     pw.agc_row.set_sensitive(!hi_res);
     pw.agc_row.set_subtitle(if hi_res {
         "Automatically bypassed in Hi-Res Audio mode to preserve dynamic range."

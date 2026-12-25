@@ -13,8 +13,11 @@ pub mod mcp_bridge;
 pub mod state;
 pub mod voice;
 pub mod voice_ai;
+pub mod voice_ai_ffi;
 
 #[cfg(feature = "gui")]
 pub mod image_gallery;
 #[cfg(feature = "gui")]
 pub mod views;
+#[cfg(feature = "gui")]
+pub mod voice_ai_view;
