@@ -414,6 +414,11 @@ pub fn validate_deepfilternet3_artifact(
             "hop_samples must be 480",
         ));
     }
+    if entry.lookahead_samples as usize != variant.lookahead_samples() {
+        return Err(NeuralNsError::ModelMetadataMismatch(
+            "lookahead_samples does not match DeepFilterNet3 variant",
+        ));
+    }
     if entry.tier != variant.expected_tier() {
         return Err(NeuralNsError::ModelMetadataMismatch(
             "manifest tier does not match DeepFilterNet3 variant",
@@ -698,6 +703,7 @@ pub struct NeuralNsEngine {
     config: NeuralNsConfig,
     primary: Option<Box<dyn NeuralNsBackend>>,
     rnnoise: Option<Box<dyn NeuralNsBackend>>,
+    rnnoise_disabled: bool,
     passthrough: PassthroughFallbackBackend,
     active_backend: NeuralNsActiveBackend,
     effective_tier: VoiceEnhancementTier,
@@ -726,6 +732,7 @@ impl NeuralNsEngine {
             config: cfg,
             primary: None,
             rnnoise,
+            rnnoise_disabled: false,
             passthrough: PassthroughFallbackBackend::new(),
             active_backend,
             effective_tier,
@@ -779,6 +786,44 @@ impl NeuralNsEngine {
         if let Some(rnnoise) = self.rnnoise.as_mut() {
             rnnoise.apply_config(&self.config);
         }
+        match self.config.fallback_policy {
+            NeuralNsFallbackPolicy::PassthroughOnly => {
+                self.switch_to_passthrough(NeuralNsFallbackReason::PolicyOverride);
+            }
+            NeuralNsFallbackPolicy::PreferRnnoise => {
+                self.switch_to_fallback(NeuralNsFallbackReason::PolicyOverride);
+            }
+            NeuralNsFallbackPolicy::Auto => {
+                if self.fallback_reason == NeuralNsFallbackReason::PolicyOverride {
+                    if self.primary.is_some() {
+                        if let Some(primary) = self.primary.as_mut() {
+                            primary.reset();
+                        }
+                        if let Some(kind) = self.primary.as_ref().map(|p| p.kind()) {
+                            self.active_backend = kind;
+                            self.effective_tier = kind.effective_tier();
+                            self.fallback_reason = NeuralNsFallbackReason::None;
+                        }
+                    } else if !self.rnnoise_disabled && self.rnnoise.is_some() {
+                        self.active_backend = NeuralNsActiveBackend::Rnnoise;
+                        self.effective_tier = VoiceEnhancementTier::Fallback;
+                        self.fallback_reason = if NEURAL_NS_FEATURE_ENABLED {
+                            NeuralNsFallbackReason::ModelNotInstalled
+                        } else {
+                            NeuralNsFallbackReason::FeatureDisabled
+                        };
+                    } else {
+                        self.active_backend = NeuralNsActiveBackend::Passthrough;
+                        self.effective_tier = VoiceEnhancementTier::Off;
+                        self.fallback_reason = if NEURAL_NS_FEATURE_ENABLED {
+                            NeuralNsFallbackReason::ModelNotInstalled
+                        } else {
+                            NeuralNsFallbackReason::FeatureDisabled
+                        };
+                    }
+                }
+            }
+        }
     }
 
     /// Installs or replaces the lightweight `RNNoise` fallback backend on the
@@ -786,6 +831,7 @@ impl NeuralNsEngine {
     pub fn set_rnnoise_backend(&mut self, mut backend: Box<dyn NeuralNsBackend>) {
         backend.apply_config(&self.config);
         self.rnnoise = Some(backend);
+        self.rnnoise_disabled = false;
         if self.active_backend == NeuralNsActiveBackend::Passthrough
             && self.config.fallback_policy != NeuralNsFallbackPolicy::PassthroughOnly
         {
@@ -970,7 +1016,7 @@ impl NeuralNsEngine {
         if self.config.fallback_policy == NeuralNsFallbackPolicy::PassthroughOnly {
             self.active_backend = NeuralNsActiveBackend::Passthrough;
             self.effective_tier = VoiceEnhancementTier::Off;
-        } else if self.rnnoise.is_some() {
+        } else if !self.rnnoise_disabled && self.rnnoise.is_some() {
             self.active_backend = NeuralNsActiveBackend::Rnnoise;
             self.effective_tier = VoiceEnhancementTier::Fallback;
         } else {
@@ -981,6 +1027,10 @@ impl NeuralNsEngine {
 
     fn switch_to_passthrough(&mut self, reason: NeuralNsFallbackReason) {
         self.fallback_reason = reason;
+        if reason == NeuralNsFallbackReason::RuntimeError {
+            // Latch disabled flag without freeing/dropping on the real-time audio path.
+            self.rnnoise_disabled = true;
+        }
         self.active_backend = NeuralNsActiveBackend::Passthrough;
         self.effective_tier = VoiceEnhancementTier::Off;
     }
@@ -1029,15 +1079,21 @@ impl NeuralNsEngine {
             && self.active_backend.is_deep_filter_net()
             && self.primary.is_some();
 
-        let start = Instant::now();
+        let start = if run_primary && simulated_duration.is_none() {
+            Some(Instant::now())
+        } else {
+            None
+        };
         let emitted_p = if run_primary {
+            self.effective_tier = self.active_backend.effective_tier();
             let primary_result = match self.primary.as_mut() {
                 Some(primary) => primary.process_hop(frame),
                 None => Ok(safe_p_in),
             };
             match primary_result {
                 Ok(p) => {
-                    let elapsed = simulated_duration.unwrap_or_else(|| start.elapsed());
+                    let elapsed = simulated_duration
+                        .unwrap_or_else(|| start.as_ref().map_or(Duration::ZERO, Instant::elapsed));
                     let decision = self.watchdog.observe_frame_duration(elapsed);
                     if matches!(decision, WatchdogDecision::Degraded { .. }) {
                         self.switch_to_fallback(NeuralNsFallbackReason::RtfBudgetExceeded);
@@ -1062,10 +1118,15 @@ impl NeuralNsEngine {
                 self.switch_to_fallback(NeuralNsFallbackReason::RtfBudgetExceeded);
             }
 
-            if self.active_backend == NeuralNsActiveBackend::Rnnoise
-                || (self.rnnoise.is_some()
-                    && self.config.fallback_policy != NeuralNsFallbackPolicy::PassthroughOnly)
-            {
+            let run_rnnoise = !self.rnnoise_disabled
+                && self.rnnoise.is_some()
+                && self.config.fallback_policy != NeuralNsFallbackPolicy::PassthroughOnly
+                && (self.active_backend == NeuralNsActiveBackend::Rnnoise
+                    || !self.active_backend.is_deep_filter_net());
+
+            if run_rnnoise {
+                self.active_backend = NeuralNsActiveBackend::Rnnoise;
+                self.effective_tier = VoiceEnhancementTier::Fallback;
                 let rn_result = match self.rnnoise.as_mut() {
                     Some(rn) => rn.process_hop(frame),
                     None => Ok(safe_p_in),
@@ -1083,6 +1144,8 @@ impl NeuralNsEngine {
                     }
                 }
             } else {
+                self.active_backend = NeuralNsActiveBackend::Passthrough;
+                self.effective_tier = VoiceEnhancementTier::Off;
                 let _ = self.passthrough.process_hop(frame);
                 safe_p_in
             }
@@ -1762,11 +1825,36 @@ mod tests {
         assert!((frame[10] - 0.4).abs() < 1e-5);
         assert!(engine.status().linear_aec_preserved);
 
-        // Runtime failure in RNNoise degrades cleanly to Passthrough.
-        let mut failing_rn =
-            MockNsBackend::new(NeuralNsActiveBackend::Rnnoise, "failing-rnnoise", 0.5, 0);
-        failing_rn.fail_next = true;
-        engine.set_rnnoise_backend(Box::new(failing_rn));
+        // Runtime failure in RNNoise degrades cleanly to Passthrough and MUST NOT
+        // re-invoke the failed RNNoise backend on subsequent frames.
+        struct CountingFailingRnnoise {
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            fail_next: bool,
+        }
+        impl NeuralNsBackend for CountingFailingRnnoise {
+            fn kind(&self) -> NeuralNsActiveBackend {
+                NeuralNsActiveBackend::Rnnoise
+            }
+            fn name(&self) -> &'static str {
+                "counting-failing-rnnoise"
+            }
+            fn process_hop(&mut self, frame: &mut [f32]) -> Result<f32, CaptureStageError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err(CaptureStageError::new("mock rnnoise failure"));
+                }
+                for s in frame.iter_mut() {
+                    *s *= 0.25;
+                }
+                Ok(0.8)
+            }
+        }
+        let rn_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        engine.set_rnnoise_backend(Box::new(CountingFailingRnnoise {
+            calls: std::sync::Arc::clone(&rn_calls),
+            fail_next: true,
+        }));
         frame.fill(0.6);
         engine
             .process_frame_with_duration(
@@ -1778,6 +1866,7 @@ mod tests {
                 Duration::from_micros(500),
             )
             .expect("failing rnnoise rolls back");
+        assert_eq!(rn_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         let after_err = engine.status();
         assert_eq!(after_err.active_backend, NeuralNsActiveBackend::Passthrough);
         assert_eq!(
@@ -1785,6 +1874,182 @@ mod tests {
             NeuralNsFallbackReason::RuntimeError
         );
         assert!((frame[10] - 0.6).abs() < 1e-5);
+
+        // Subsequent frames MUST remain on Passthrough without calling failed RNNoise.
+        for tier in [
+            VoiceEnhancementTier::Fallback,
+            VoiceEnhancementTier::StudioAi,
+        ] {
+            frame.fill(0.6);
+            engine
+                .process_frame_with_duration(
+                    tier,
+                    &mut frame,
+                    None,
+                    true,
+                    1.0,
+                    Duration::from_micros(500),
+                )
+                .expect("stays on passthrough");
+            assert_eq!(
+                engine.status().active_backend,
+                NeuralNsActiveBackend::Passthrough
+            );
+            assert_eq!(engine.status().effective_tier, VoiceEnhancementTier::Off);
+            assert_eq!(rn_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!((frame[10] - 0.6).abs() < 1e-5);
+        }
+
+        // Explicitly replacing RNNoise re-enables it cleanly.
+        engine.set_rnnoise_backend(Box::new(MockNsBackend::new(
+            NeuralNsActiveBackend::Rnnoise,
+            "recovered-rnnoise",
+            0.5,
+            0,
+        )));
+        frame.fill(0.8);
+        engine
+            .process_frame_with_duration(
+                VoiceEnhancementTier::Fallback,
+                &mut frame,
+                None,
+                true,
+                1.0,
+                Duration::from_micros(500),
+            )
+            .expect("replaced rnnoise active");
+        assert_eq!(
+            engine.status().active_backend,
+            NeuralNsActiveBackend::Rnnoise
+        );
+        assert_eq!(
+            engine.status().effective_tier,
+            VoiceEnhancementTier::Fallback
+        );
+        assert!((frame[10] - 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn transient_off_tier_restores_effective_tier_on_resume() {
+        let mut engine = NeuralNsEngine::new(NeuralNsConfig::default());
+        engine.install_primary_backend(
+            Box::new(MockNsBackend::new(
+                NeuralNsActiveBackend::DeepFilterNet3(DeepFilterNet3Variant::Standard),
+                "mock-dfn3",
+                0.5,
+                960,
+            )),
+            Some(DEEPFILTERNET3_STANDARD_MODEL_ID.to_string()),
+        );
+        let mut frame = [0.4_f32; CAPTURE_FRAME_SAMPLES];
+
+        // Active StudioAi.
+        engine
+            .process_frame_with_duration(
+                VoiceEnhancementTier::StudioAi,
+                &mut frame,
+                None,
+                true,
+                1.0,
+                Duration::from_micros(500),
+            )
+            .expect("studio ai active");
+        assert_eq!(
+            engine.status().effective_tier,
+            VoiceEnhancementTier::StudioAi
+        );
+        assert!(engine.status().is_neural_active());
+
+        // Transient Off bypass.
+        frame.fill(0.4);
+        engine
+            .process_frame_with_duration(
+                VoiceEnhancementTier::Off,
+                &mut frame,
+                None,
+                true,
+                1.0,
+                Duration::from_micros(100),
+            )
+            .expect("transient off");
+        assert_eq!(engine.status().effective_tier, VoiceEnhancementTier::Off);
+        assert!(engine.status().is_neural_active());
+        assert!((frame[10] - 0.4).abs() < 1e-5);
+
+        // Resume StudioAi -> effective_tier MUST restore from Off back to StudioAi.
+        frame.fill(0.4);
+        engine
+            .process_frame_with_duration(
+                VoiceEnhancementTier::StudioAi,
+                &mut frame,
+                None,
+                true,
+                1.0,
+                Duration::from_micros(500),
+            )
+            .expect("studio ai resumed");
+        assert_eq!(
+            engine.status().effective_tier,
+            VoiceEnhancementTier::StudioAi
+        );
+        assert!(engine.status().is_neural_active());
+        assert!((frame[10] - 0.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn apply_config_policy_change_updates_active_backend_and_lookahead_check() {
+        let mut engine = NeuralNsEngine::new(NeuralNsConfig::default());
+        engine.set_rnnoise_backend(Box::new(MockNsBackend::new(
+            NeuralNsActiveBackend::Rnnoise,
+            "mock-rnnoise",
+            0.5,
+            0,
+        )));
+        engine.install_primary_backend(
+            Box::new(MockNsBackend::new(
+                NeuralNsActiveBackend::DeepFilterNet3(DeepFilterNet3Variant::Standard),
+                "mock-dfn3",
+                0.25,
+                960,
+            )),
+            Some(DEEPFILTERNET3_STANDARD_MODEL_ID.to_string()),
+        );
+        assert!(engine.status().is_neural_active());
+
+        engine.apply_config(NeuralNsConfig {
+            fallback_policy: NeuralNsFallbackPolicy::PassthroughOnly,
+            ..Default::default()
+        });
+        assert_eq!(
+            engine.status().active_backend,
+            NeuralNsActiveBackend::Passthrough
+        );
+        assert_eq!(
+            engine.status().fallback_reason,
+            NeuralNsFallbackReason::PolicyOverride
+        );
+
+        engine.apply_config(NeuralNsConfig {
+            fallback_policy: NeuralNsFallbackPolicy::PreferRnnoise,
+            ..Default::default()
+        });
+        assert_eq!(
+            engine.status().active_backend,
+            NeuralNsActiveBackend::Rnnoise
+        );
+
+        // Lookahead metadata mismatch rejected in validate_deepfilternet3_artifact.
+        let bytes = b"synthetic-weights-lookahead";
+        let dir = TempDirGuard::new("lookahead");
+        let mut entry = make_dfn_entry(DeepFilterNet3Variant::Standard, bytes, None, None);
+        entry.lookahead_samples = 480; // wrong for Standard (expects 960)
+        let registry = make_registry_with_entry(&dir.path, entry, Some(bytes));
+        assert_eq!(
+            validate_deepfilternet3_artifact(&registry, DeepFilterNet3Variant::Standard, true),
+            Err(NeuralNsError::ModelMetadataMismatch(
+                "lookahead_samples does not match DeepFilterNet3 variant"
+            ))
+        );
     }
 
     #[test]
