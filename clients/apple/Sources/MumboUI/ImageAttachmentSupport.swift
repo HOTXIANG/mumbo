@@ -647,6 +647,7 @@ public final class MumboPreviewFileExporter: @unchecked Sendable {
     /// Process-scoped exporter used for macOS Preview (`NSWorkspace.shared.open`) so files
     /// remain readable after a `MessagesView` disappears or switches channels, and are cleaned
     /// up on app termination (with stale-directory sweep on next launch).
+    @available(*, deprecated, message: "Use a panel-scoped MumboPreviewFileExporter(cleanupOnDeinit: true) instead.")
     public static let shared = MumboPreviewFileExporter(
         registerTerminationObserver: true,
         cleanupOnDeinit: false
@@ -900,6 +901,7 @@ public final class MumboPreviewFileExporter: @unchecked Sendable {
 
 #if os(macOS)
 /// Opens an exported preview image in macOS Preview / default system image viewer.
+@available(*, deprecated, message: "Use NativeQuickLookPresenter (in-app QLPreviewPanel) instead.")
 @discardableResult
 public func openImageInSystemPreview(_ fileURL: URL) -> Bool {
     NSWorkspace.shared.open(fileURL)
@@ -1078,6 +1080,8 @@ public struct ImageAttachmentCardView: View {
     public let maxHeight: CGFloat
     public let cornerRadius: CGFloat
     public let isOpening: Bool
+    public let frameStore: MumboQuickLookFrameStore?
+    public let onHoverChange: ((Bool) -> Void)?
     public let loadData: (String, MumboAttachmentVariant) async throws -> Data
     public let onTap: () -> Void
 
@@ -1092,6 +1096,8 @@ public struct ImageAttachmentCardView: View {
         maxHeight: CGFloat = MumboImageAspectSizer.defaultMaxHeight,
         cornerRadius: CGFloat = 16,
         isOpening: Bool = false,
+        frameStore: MumboQuickLookFrameStore? = nil,
+        onHoverChange: ((Bool) -> Void)? = nil,
         loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data,
         onTap: @escaping () -> Void
     ) {
@@ -1101,6 +1107,8 @@ public struct ImageAttachmentCardView: View {
         self.maxHeight = maxHeight
         self.cornerRadius = cornerRadius
         self.isOpening = isOpening
+        self.frameStore = frameStore
+        self.onHoverChange = onHoverChange
         self.loadData = loadData
         self.onTap = onTap
     }
@@ -1186,9 +1194,32 @@ public struct ImageAttachmentCardView: View {
                     .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
             )
             .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+            .background {
+                if let frameStore {
+                    QuickLookThumbnailFrameProbe(
+                        attachmentID: attachmentID,
+                        frameStore: frameStore
+                    )
+                    .allowsHitTesting(false)
+                }
+            }
         }
         .buttonStyle(.plain)
         .disabled(isOpening)
+        #if os(macOS)
+        .onHover { isHovering in
+            onHoverChange?(isHovering)
+        }
+        #endif
+        .onAppear {
+            if let image {
+                frameStore?.updateImage(attachmentID: attachmentID, image: image)
+            }
+        }
+        .onDisappear {
+            onHoverChange?(false)
+            frameStore?.unregister(attachmentID: attachmentID)
+        }
         .accessibilityLabel(accessibilityLabelText)
         .accessibilityHint(accessibilityHintText)
         .task(id: attachmentID) {
@@ -1205,7 +1236,7 @@ public struct ImageAttachmentCardView: View {
 
     private var accessibilityHintText: String {
         #if os(macOS)
-        return "Double-click to open in Preview"
+        return "Click or press Space to open in Quick Look"
         #else
         return "Double-tap to open in Quick Look"
         #endif
@@ -1220,6 +1251,7 @@ public struct ImageAttachmentCardView: View {
             let data = try await loadData(attachmentID, .thumb)
             if let decoded = MumboImageCompressor.decodePlatformImage(from: data) {
                 image = decoded
+                frameStore?.updateImage(attachmentID: attachmentID, image: decoded)
             } else {
                 didFail = true
             }
