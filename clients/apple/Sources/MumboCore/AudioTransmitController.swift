@@ -3,9 +3,10 @@ import Foundation
 // MARK: - VAD Hysteresis Configuration & Gate
 
 /// Normalized configuration for dual-threshold Voice Activity Detection (VAD) hysteresis.
+/// Thresholds use the shared logarithmic dBFS scale (`[-60.0 dBFS, 0.0 dBFS]` mapped to `[0.0, 1.0]`).
 public struct MumboVADConfiguration: Codable, Equatable, Sendable {
-    public static let defaultLowerThreshold: Float = 0.08
-    public static let defaultUpperThreshold: Float = 0.25
+    public static let defaultLowerThreshold: Float = 0.25 // -45 dBFS
+    public static let defaultUpperThreshold: Float = 0.50 // -30 dBFS
     public static let defaultHoldDurationSeconds: TimeInterval = 0.35
     public static let defaultMinAttackSamples: Int = 2
     public static let minimumHysteresisGap: Float = 0.05

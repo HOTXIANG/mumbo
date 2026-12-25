@@ -757,22 +757,22 @@ public struct AudioPluginMixerView: View {
         HStack(spacing: 12) {
             trackMeter(
                 label: "IN",
-                level: max(meterSnapshot.inputRMS, meterSnapshot.inputPeak),
+                level: MumboAudioDSPHelpers.displayMeterLevel(rms: meterSnapshot.inputRMS, peak: meterSnapshot.inputPeak),
                 activeCount: meterSnapshot.activeInputPlugins
             )
             trackMeter(
                 label: "MON",
-                level: max(meterSnapshot.sidetoneRMS, meterSnapshot.sidetonePeak),
+                level: MumboAudioDSPHelpers.displayMeterLevel(rms: meterSnapshot.sidetoneRMS, peak: meterSnapshot.sidetonePeak),
                 activeCount: meterSnapshot.activeSidetonePlugins
             )
             trackMeter(
                 label: "M1",
-                level: max(meterSnapshot.outputRMS, meterSnapshot.outputPeak),
+                level: MumboAudioDSPHelpers.displayMeterLevel(rms: meterSnapshot.outputRMS, peak: meterSnapshot.outputPeak),
                 activeCount: meterSnapshot.activeMasterPlugins
             )
             trackMeter(
                 label: "M2",
-                level: max(meterSnapshot.masterBus2RMS, meterSnapshot.masterBus2Peak),
+                level: MumboAudioDSPHelpers.displayMeterLevel(rms: meterSnapshot.masterBus2RMS, peak: meterSnapshot.masterBus2Peak),
                 activeCount: meterSnapshot.activeMasterBus2Plugins
             )
         }
@@ -788,7 +788,8 @@ public struct AudioPluginMixerView: View {
     }
 
     private func trackMeter(label: String, level: Float, activeCount: Int) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let dbfsLabel = MumboAudioDSPHelpers.formattedDBFS(fromNormalized: level, showInfinityAtFloor: true)
+        return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(label)
                     .font(.caption2.weight(.bold).monospaced())
@@ -797,7 +798,18 @@ public struct AudioPluginMixerView: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            AudioBarView(level: level, lower: 0.08, upper: 0.25, height: 10)
+            AudioBarView(
+                level: level,
+                lower: MumboVADConfiguration.defaultLowerThreshold,
+                upper: MumboVADConfiguration.defaultUpperThreshold,
+                height: 10
+            )
+            .accessibilityLabel("\(label) level")
+            .accessibilityValue(dbfsLabel)
+            Text(dbfsLabel)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity)
     }

@@ -1,6 +1,9 @@
+import MumboCore
 import SwiftUI
 
 /// Real-time 3-zone Canvas audio level bar ported from NeoMumble's `Preferences/AudioBarView.swift`.
+/// Level and threshold values use the shared normalized logarithmic dBFS scale
+/// (`[-60.0 dBFS, 0.0 dBFS]` -> `[0.0, 1.0]`).
 public struct AudioBarView: View {
     public var level: Float
     public var lower: Float
@@ -9,8 +12,8 @@ public struct AudioBarView: View {
 
     public init(
         level: Float,
-        lower: Float = 0.08,
-        upper: Float = 0.25,
+        lower: Float = MumboVADConfiguration.defaultLowerThreshold,
+        upper: Float = MumboVADConfiguration.defaultUpperThreshold,
         height: CGFloat = 24
     ) {
         self.level = level
