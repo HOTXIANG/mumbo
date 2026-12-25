@@ -390,6 +390,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     deinit {
         reconnectBackgroundTask.end()
+        localMonitorMeteringTask?.cancel()
         audioSessionCoordinator.setModeChangeHandler(nil)
         #if os(macOS) || os(iOS)
         localMonitorDriver?.stopLocalMonitor()
@@ -5250,14 +5251,14 @@ public final class LocalMonitorAudioEngineDriver: MumboAudioSessionDriver, @unch
     public func setPreferredInputDeviceUID(_ uid: String?) {
         let normalized = (uid?.isEmpty == false) ? uid : nil
         controlLock.lock()
+        defer { controlLock.unlock() }
+
         let changed = (preferredInputDeviceUID != normalized)
         preferredInputDeviceUID = normalized
-        let shouldRestart = changed && isRunning
-        controlLock.unlock()
-
-        if shouldRestart {
-            try? startLocalMonitor()
-        }
+        guard changed && isRunning else { return }
+        // Restart strictly while holding `controlLock` so a concurrent `stopLocalMonitor()`
+        // or `enterActiveCallMode()` can never race and get re-started in `.idleAmbient`.
+        try? startEngineLocked(targetUID: normalized)
     }
 
     public func startLocalMonitor() throws {
@@ -5269,6 +5270,10 @@ public final class LocalMonitorAudioEngineDriver: MumboAudioSessionDriver, @unch
             return
         }
 
+        try startEngineLocked(targetUID: targetUID)
+    }
+
+    private func startEngineLocked(targetUID: String?) throws {
         stopEngineLocked()
 
         #if os(iOS)
@@ -5365,11 +5370,14 @@ public final class LocalMonitorAudioEngineDriver: MumboAudioSessionDriver, @unch
 
     public func stopLocalMonitor() {
         controlLock.lock()
+        let wasRunning = isRunning
         stopEngineLocked()
         controlLock.unlock()
 
         #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if wasRunning {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
         #endif
     }
 

@@ -204,7 +204,7 @@ public struct AudioPluginMixerView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .accessibilityLabel("Back to \(backTitle)")
+            .accessibilityLabel(backTitle == "Back" ? "Back" : "Back to \(backTitle)")
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Audio Plugin Mixer")

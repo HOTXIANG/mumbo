@@ -50,6 +50,6 @@
    - 在 `.localMonitor` 模式下，`MumboSessionStore` 保留实时本地校准电平（即使此前在 `.ptt` 模式下静音），离开 `.localMonitor` 后恢复常规静音抑制。
 
 ### Accessibility / VoiceOver 标签
-- 独立页头返回按钮：`"Back to Channels"` / `"Back to Back"`（按当前导航上下文动态生成）。
+- 独立页头返回按钮：`"Back to Channels"` / `"Back"`（按当前导航上下文动态生成）。
 - 工具栏混音器按钮：`"Audio Plugin Mixer"`。
 - 预设恢复按钮：`"Restore Previous Chain"`。
