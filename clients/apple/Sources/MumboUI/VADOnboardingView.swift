@@ -264,8 +264,8 @@ public struct VADOnboardingView: View {
 
 private struct VADOnboardingLiveMeterRow: View {
     @ObservedObject var audioTelemetry: MumboAudioTelemetryStore
-    let lower: Double
-    let upper: Double
+    let lower: Float
+    let upper: Float
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {

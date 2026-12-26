@@ -465,8 +465,8 @@ private struct LoopbackLiveMeterRow: View {
     @ObservedObject var audioTelemetry: MumboAudioTelemetryStore
     let isLoopbackActive: Bool
     let isOutputMuted: Bool
-    let lower: Double
-    let upper: Double
+    let lower: Float
+    let upper: Float
     let statusDescription: String
 
     private var effectiveLevel: Float {

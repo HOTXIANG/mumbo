@@ -1792,8 +1792,8 @@ private struct PTTPermissionGuidanceBanner: View {
 
 private struct PreferencesLiveInputMeterRow: View {
     @ObservedObject var audioTelemetry: MumboAudioTelemetryStore
-    let lower: Double
-    let upper: Double
+    let lower: Float
+    let upper: Float
     let statusLabel: String
 
     var body: some View {

@@ -1218,11 +1218,15 @@ public struct MessagesView: View {
             .presentationDragIndicator(.visible)
         }
         #endif
+        .onChange(of: sessionScopeGeneration) { _, _ in
+            timelineMemoizer.clearAll()
+        }
         .onDisappear {
             emitTypingChanged(false)
             hoverDelayTask?.cancel()
             hoverDelayTask = nil
             hoveredMessageID = nil
+            timelineMemoizer.clearAll()
             interactionStore.resetForConversationChange()
             #if os(iOS)
             // Presenting `.fullScreenCover` can trigger `onDisappear` on the underlying
@@ -4432,11 +4436,33 @@ public final class MumboMessageTimelineMemoizer {
     public private(set) var hits: Int = 0
     public private(set) var misses: Int = 0
     public private(set) var evictions: Int = 0
+    private var memoryWarningObserver: NSObjectProtocol?
 
     public var count: Int { entries.count }
 
     public init(capacity: Int = MumboMessageTimelineMemoizer.defaultCapacity) {
         self.capacity = max(1, capacity)
+        #if os(iOS)
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleMemoryWarning()
+            }
+        }
+        #endif
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+
+    public func handleMemoryWarning() {
+        clearAll()
     }
 
     public func resolve(
