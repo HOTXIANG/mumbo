@@ -1377,6 +1377,61 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/direct-messages:
+    get:
+      tags: [messages]
+      operationId: listDirectConversations
+      summary: List caller's direct-message conversations sorted by recency
+      description: |
+        Strict authorization: requires a valid `Authorization: Bearer <join JWT>`
+        and enforces ban/allowlist policy. Always responds with
+        `Cache-Control: no-store`. Returns only the authenticated caller's
+        direct-message threads sorted by `last_message_at` descending and
+        `peer_identity` ascending, with optional peer profile enrichment
+        (`profiles` -> `presence` -> `users`). Any third-party identity or peer
+        query parameter or header (`X-Mumbo-Identity`, `X-Mumbo-Peer`,
+        `sender_identity`, `from`, `as`, `participant`, `identity`, `peer`,
+        `other`, `with`, `conversation_with`, `recipient_identity`) whose value
+        does not match the authenticated caller fails closed with HTTP `403`.
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Direct-message inbox conversations sorted by recency
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DirectConversationListResponse"
+        "400":
+          description: Invalid limit parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Third-party parameter rejected or blocked by access policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/direct-messages/{identity}:
     get:
       tags: [messages]
@@ -1438,12 +1493,16 @@ paths:
       description: |
         Strict bidirectional authorization: requires a valid
         `Authorization: Bearer <join JWT>` and enforces ban/allowlist policy.
-        On a newly created message (HTTP `201`), best-effort monotonically
-        auto-advances the sender's direct-message read cursor and, when advanced,
-        emits an ephemeral enriched `read_cursor_updated` SSE event with
+        On a newly created message (HTTP `201`), emits an ephemeral private
+        `direct_message_created` SSE event (`id: 0`, SSE `id:` line omitted)
+        exclusively to authenticated SSE streams for `sender_identity` and
+        `recipient_identity` without entering the ring buffer or advancing
+        public event IDs, then best-effort monotonically auto-advances the
+        sender's direct-message read cursor and, when advanced, emits an
+        ephemeral enriched `read_cursor_updated` SSE event with
         `scope: "direct"` (omitting the SSE `id:` line and `unread_count`)
         exclusively to authenticated SSE streams for the sender and peer.
-        Deduplicated HTTP `200` replays do not advance the cursor or emit SSE.
+        Deduplicated HTTP `200` replays do not emit SSE or advance the cursor.
         Direct messages are persisted with `0600` file permissions and are never
         emitted to public SSE streams, diagnostic logs, or unprivileged MCP tools.
         Setting `mention_all: true` on a direct message is forbidden and returns
@@ -1919,10 +1978,11 @@ paths:
         sanitized live stream lifecycle transitions (`live_stream_started`,
         `live_stream_updated`, `live_stream_ended`). When an optional
         `Authorization: Bearer <join JWT>` header is provided (never accepted
-        via URL query parameters), ephemeral `read_cursor_updated` events with
-        `scope: "direct"` (omitting the SSE `id:` line) are delivered
-        exclusively to the two participating identities without entering the
-        ring buffer or advancing public event IDs. Supports optional
+        via URL query parameters), ephemeral `direct_message_created` events
+        and `read_cursor_updated` events with `scope: "direct"` (both omitting
+        the SSE `id:` line) are delivered exclusively to the two participating
+        identities (`sender_identity` / `recipient_identity`) without entering
+        the ring buffer or advancing public event IDs. Supports optional
         `Last-Event-ID` ring-buffer replay, optional `?types=` filtering,
         periodic `: keepalive` heartbeat comments, and `event: lag` frames on
         replay gaps or slow-consumer drops. Never emits secrets, raw JWTs,
@@ -1931,7 +1991,7 @@ paths:
       parameters:
         - name: Authorization
           in: header
-          description: Optional `Bearer <join JWT>` header for private DM `read_cursor_updated` delivery (never passed in query string)
+          description: Optional `Bearer <join JWT>` header for private DM `direct_message_created` and `read_cursor_updated` delivery (never passed in query string)
           schema:
             type: string
         - name: Last-Event-ID
@@ -1956,6 +2016,7 @@ paths:
                   - $ref: "#/components/schemas/ChannelDeletedEvent"
                   - $ref: "#/components/schemas/PresenceUpdatedEvent"
                   - $ref: "#/components/schemas/MessageCreatedEvent"
+                  - $ref: "#/components/schemas/DirectMessageCreatedEvent"
                   - $ref: "#/components/schemas/ReadCursorUpdatedEvent"
                   - $ref: "#/components/schemas/LiveStreamStartedEvent"
                   - $ref: "#/components/schemas/LiveStreamUpdatedEvent"
@@ -9161,6 +9222,56 @@ components:
           items:
             $ref: "#/components/schemas/ReadCursor"
 
+    DirectConversation:
+      type: object
+      description: Summary of a caller's direct-message thread with a peer.
+      required:
+        - peer_identity
+        - last_message_id
+        - last_message_seq
+        - last_message_preview
+        - last_message_sender_identity
+        - last_message_at
+        - unread_count
+      properties:
+        peer_identity:
+          type: string
+        peer_display_name:
+          type: string
+          description: Optional peer display name resolved from profile, presence, or registered user metadata.
+        peer_has_avatar:
+          type: boolean
+          description: Optional flag indicating the peer has an uploaded profile avatar.
+        peer_avatar_etag:
+          type: string
+          description: Optional SHA-256 hex avatar ETag when peer_has_avatar is true.
+        last_message_id:
+          type: string
+        last_message_seq:
+          type: integer
+          format: int64
+          minimum: 1
+        last_message_preview:
+          type: string
+          description: Whitespace-collapsed UTF-8-safe preview (up to 120 runes), or "[Image]" for attachment-only messages.
+        last_message_sender_identity:
+          type: string
+        last_message_at:
+          type: string
+          format: date-time
+        unread_count:
+          type: integer
+          minimum: 0
+
+    DirectConversationListResponse:
+      type: object
+      required: [conversations]
+      properties:
+        conversations:
+          type: array
+          items:
+            $ref: "#/components/schemas/DirectConversation"
+
     DirectMessageListResponse:
       type: object
       required: [messages, has_more]
@@ -9239,6 +9350,32 @@ components:
           type: string
         read_cursor:
           $ref: "#/components/schemas/ReadCursorUpdatedPayload"
+
+    DirectMessageCreatedEvent:
+      type: object
+      description: |
+        Ephemeral private SSE event delivered on `/api/v1/events` exclusively
+        to authenticated connections matching `sender_identity` or
+        `recipient_identity`. Always has `id: 0` (SSE `id:` line omitted), never
+        enters the ring buffer, never advances public event IDs, and is never
+        logged to `eventLog`, `auditStore`, or `slog`.
+      required: [id, timestamp, type, identity, message]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Always `0` for ephemeral private events (SSE `id:` line omitted).
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          enum: [direct_message_created]
+        identity:
+          type: string
+        message:
+          $ref: "#/components/schemas/Message"
 
     MessageCreatedEvent:
       type: object

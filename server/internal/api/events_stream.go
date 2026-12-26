@@ -27,15 +27,16 @@ const (
 // PublicEventType enumerates the client-facing real-time event types pushed
 // over GET /api/v1/events.
 const (
-	PublicEventChannelCreated    = "channel_created"
-	PublicEventChannelUpdated    = "channel_updated"
-	PublicEventChannelDeleted    = "channel_deleted"
-	PublicEventPresenceUpdated   = "presence_updated"
-	PublicEventMessageCreated    = "message_created"
-	PublicEventLiveStreamStarted = "live_stream_started"
-	PublicEventLiveStreamUpdated = "live_stream_updated"
-	PublicEventLiveStreamEnded   = "live_stream_ended"
-	PublicEventReadCursorUpdated = "read_cursor_updated"
+	PublicEventChannelCreated       = "channel_created"
+	PublicEventChannelUpdated       = "channel_updated"
+	PublicEventChannelDeleted       = "channel_deleted"
+	PublicEventPresenceUpdated      = "presence_updated"
+	PublicEventMessageCreated       = "message_created"
+	PublicEventDirectMessageCreated = "direct_message_created"
+	PublicEventLiveStreamStarted    = "live_stream_started"
+	PublicEventLiveStreamUpdated    = "live_stream_updated"
+	PublicEventLiveStreamEnded      = "live_stream_ended"
+	PublicEventReadCursorUpdated    = "read_cursor_updated"
 )
 
 // ReaderProfile holds optional API-resolved reader profile metadata attached to
@@ -64,9 +65,10 @@ type ReadCursorUpdatedPayload struct {
 // PublicEvent is the JSON payload emitted for each Server-Sent Event frame on
 // GET /api/v1/events. It intentionally contains only public channel metadata,
 // public channel/tree messages, participant presence snapshots, sanitized
-// live stream metadata, and read cursor updates (direct read cursors are only
-// delivered privately to authenticated DM participants and never enter the ring
-// buffer; never secrets, JWTs, stream keys, WHIP URLs, or admin telemetry).
+// live stream metadata, and read cursor updates (direct messages and direct
+// read cursors are only delivered privately to authenticated DM participants
+// and never enter the ring buffer; never secrets, JWTs, stream keys, WHIP
+// URLs, or admin telemetry).
 type PublicEvent struct {
 	ID           uint64                    `json:"id"`
 	Timestamp    time.Time                 `json:"timestamp"`
@@ -161,7 +163,7 @@ func (h *PublicEventHub) Publish(ev PublicEvent) PublicEvent {
 		return PublicEvent{}
 	}
 	ev.Type = sanitizeSSEField(ev.Type)
-	if !isAllowedPublicEventType(ev.Type) {
+	if ev.Type == PublicEventDirectMessageCreated || !isAllowedPublicEventType(ev.Type) {
 		return PublicEvent{}
 	}
 	// Fail closed: private direct messages and direct read cursors must never enter the public SSE hub.
@@ -366,6 +368,24 @@ func (h *PublicEventHub) PublishChannelReadCursorUpdated(cur message.ReadCursor,
 	})
 }
 
+// PublishDirectMessageCreated delivers an ephemeral direct_message_created event
+// exclusively to authenticated SSE subscribers of sender_identity and recipient_identity.
+// It never writes to the ring buffer, never increments nextID, and never logs.
+func (h *PublicEventHub) PublishDirectMessageCreated(msg message.Message) {
+	if h == nil || msg.Scope != message.ScopeDirect || msg.SenderIdentity == "" || msg.RecipientIdentity == "" {
+		return
+	}
+	copied := cloneMessage(msg)
+	ev := PublicEvent{
+		ID:        0,
+		Timestamp: h.now(),
+		Type:      PublicEventDirectMessageCreated,
+		Identity:  msg.SenderIdentity,
+		Message:   &copied,
+	}
+	h.deliverPrivateEvent(ev, msg.SenderIdentity, msg.RecipientIdentity)
+}
+
 // PublishDirectReadCursorUpdated delivers an ephemeral read_cursor_updated event
 // exclusively to authenticated SSE subscribers of readerIdentity and peerIdentity.
 // It never writes to the ring buffer, never increments nextID, and never logs.
@@ -406,7 +426,10 @@ func (h *PublicEventHub) PublishDirectReadCursorUpdatedWithProfile(readerIdentit
 			AvatarETag:        avatarETag,
 		},
 	}
+	h.deliverPrivateEvent(ev, readerIdentity, peerIdentity)
+}
 
+func (h *PublicEventHub) deliverPrivateEvent(ev PublicEvent, identityA, identityB string) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
@@ -414,10 +437,10 @@ func (h *PublicEventHub) PublishDirectReadCursorUpdatedWithProfile(readerIdentit
 		if sub.authIdentity == "" {
 			continue
 		}
-		if sub.authIdentity != readerIdentity && sub.authIdentity != peerIdentity {
+		if sub.authIdentity != identityA && sub.authIdentity != identityB {
 			continue
 		}
-		if !sub.matches(PublicEventReadCursorUpdated) {
+		if !sub.matches(ev.Type) {
 			continue
 		}
 		select {

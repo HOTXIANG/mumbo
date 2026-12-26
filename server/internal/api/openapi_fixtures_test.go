@@ -382,3 +382,69 @@ func TestOpenAPIFixtures_MessageCreatedWithMentionsRoundTrip(t *testing.T) {
 		t.Fatalf("mention event round-trip mismatch: %+v", roundTripped.Message)
 	}
 }
+
+func TestOpenAPIFixtures_DirectConversationsAndEventRoundTrip(t *testing.T) {
+	inboxRaw := []byte(`{
+		"conversations": [
+			{
+				"peer_identity": "bob",
+				"peer_display_name": "Bob",
+				"peer_has_avatar": true,
+				"peer_avatar_etag": "abc123",
+				"last_message_id": "msg-3001",
+				"last_message_seq": 77,
+				"last_message_preview": "hey there",
+				"last_message_sender_identity": "bob",
+				"last_message_at": "2026-12-26T01:30:00Z",
+				"unread_count": 2
+			}
+		]
+	}`)
+	var inbox directConversationListResponse
+	decodeStrictJSON(t, "direct_conversation_list", inboxRaw, &inbox)
+	if len(inbox.Conversations) != 1 || inbox.Conversations[0].PeerIdentity != "bob" || !inbox.Conversations[0].PeerHasAvatar || inbox.Conversations[0].UnreadCount != 2 {
+		t.Fatalf("unexpected decoded inbox: %+v", inbox)
+	}
+	encodedInbox, err := json.Marshal(inbox)
+	if err != nil {
+		t.Fatalf("marshal inbox: %v", err)
+	}
+	var roundTrippedInbox directConversationListResponse
+	decodeStrictJSON(t, "direct_conversation_list (round-trip)", encodedInbox, &roundTrippedInbox)
+	if len(roundTrippedInbox.Conversations) != 1 || roundTrippedInbox.Conversations[0].LastMessageID != "msg-3001" {
+		t.Fatalf("inbox round-trip mismatch: %+v", roundTrippedInbox)
+	}
+
+	evRaw := []byte(`{
+		"id": 0,
+		"timestamp": "2026-12-26T01:30:00Z",
+		"type": "direct_message_created",
+		"identity": "alice",
+		"message": {
+			"id": "msg-3002",
+			"seq": 78,
+			"client_msg_id": "00000000-0000-4000-8000-000000000102",
+			"scope": "direct",
+			"sender_identity": "alice",
+			"recipient_identity": "bob",
+			"body": "private ping",
+			"format": "plain",
+			"created_at": "2026-12-26T01:30:00Z"
+		}
+	}`)
+	var ev PublicEvent
+	decodeStrictJSON(t, "sse_direct_message_created", evRaw, &ev)
+	if ev.ID != 0 || ev.Type != PublicEventDirectMessageCreated || ev.Identity != "alice" ||
+		ev.Message == nil || ev.Message.Scope != "direct" || ev.Message.RecipientIdentity != "bob" {
+		t.Fatalf("unexpected decoded direct_message_created event: %+v", ev)
+	}
+	encodedEv, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal direct_message_created event: %v", err)
+	}
+	var roundTrippedEv PublicEvent
+	decodeStrictJSON(t, "sse_direct_message_created (round-trip)", encodedEv, &roundTrippedEv)
+	if roundTrippedEv.ID != 0 || roundTrippedEv.Type != PublicEventDirectMessageCreated || roundTrippedEv.Message == nil || roundTrippedEv.Message.ID != "msg-3002" {
+		t.Fatalf("direct_message_created round-trip mismatch: %+v", roundTrippedEv)
+	}
+}

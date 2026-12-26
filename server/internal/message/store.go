@@ -38,6 +38,8 @@ const (
 	MaxAttachmentsPerMessage = 10
 	// MaxMentionsPerMessage caps how many structured @user mentions a single message may reference.
 	MaxMentionsPerMessage = 50
+	// MaxDirectPreviewRunes caps the UTF-8 rune length of DM inbox message previews.
+	MaxDirectPreviewRunes = 120
 
 	snapshotSchemaVersion = 1
 )
@@ -195,6 +197,37 @@ type PeerReadReceipt struct {
 	AvatarETag        string    `json:"avatar_etag,omitempty"`
 }
 
+// DirectConversation summarizes a caller's active direct-message thread with a peer.
+type DirectConversation struct {
+	PeerIdentity              string    `json:"peer_identity"`
+	PeerDisplayName           string    `json:"peer_display_name,omitempty"`
+	PeerHasAvatar             bool      `json:"peer_has_avatar,omitempty"`
+	PeerAvatarETag            string    `json:"peer_avatar_etag,omitempty"`
+	LastMessageID             string    `json:"last_message_id"`
+	LastMessageSeq            uint64    `json:"last_message_seq"`
+	LastMessagePreview        string    `json:"last_message_preview"`
+	LastMessageSenderIdentity string    `json:"last_message_sender_identity"`
+	LastMessageAt             time.Time `json:"last_message_at"`
+	UnreadCount               int       `json:"unread_count"`
+}
+
+// FormatDirectMessagePreview builds a single-line, UTF-8-safe preview snippet for a
+// direct-message conversation summary. Attachment-only messages fall back to "[Image]".
+func FormatDirectMessagePreview(msg Message) string {
+	collapsed := strings.Join(strings.Fields(strings.TrimSpace(msg.Body)), " ")
+	if collapsed != "" {
+		runes := []rune(collapsed)
+		if len(runes) > MaxDirectPreviewRunes {
+			return string(runes[:MaxDirectPreviewRunes])
+		}
+		return collapsed
+	}
+	if len(msg.AttachmentIDs) > 0 {
+		return "[Image]"
+	}
+	return ""
+}
+
 // MessageStore defines the pluggable persistence contract for control-plane messaging.
 // Alternative backends (e.g., SQLite or PostgreSQL) can implement this interface
 // without changing HTTP handlers or MCP tooling.
@@ -234,6 +267,10 @@ type MessageStore interface {
 	// GetDirectReadCursor returns the reader's DM cursor (empty LastReadMessageID when unset)
 	// along with their incoming unread count from peerIdentity.
 	GetDirectReadCursor(identity, peerIdentity string) (DirectReadCursor, error)
+
+	// ListDirectConversations returns the caller's direct-message conversation
+	// summaries sorted by last_message_at DESC, peer_identity ASC.
+	ListDirectConversations(identity string, limit int) ([]DirectConversation, error)
 }
 
 // ValidateClientMsgID validates that id is a UUID and returns its lowercase canonical form.
@@ -1297,6 +1334,75 @@ func (s *MemoryStore) GetDirectReadCursor(identity, peerIdentity string) (Direct
 		UnreadCount:       s.countDirectUnreadLocked(id, peerID, afterSeq),
 		UpdatedAt:         drc.UpdatedAt,
 	}, nil
+}
+
+// ListDirectConversations returns the caller's direct-message conversation
+// summaries sorted by last_message_at DESC, peer_identity ASC.
+func (s *MemoryStore) ListDirectConversations(identity string, limit int) ([]DirectConversation, error) {
+	id, err := validateIdentityField("identity", identity, true)
+	if err != nil {
+		return nil, err
+	}
+	normLimit, err := normalizeListLimit(limit)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	latestByPeer := make(map[string]Message)
+	for _, m := range s.messages {
+		if m.Scope != ScopeDirect {
+			continue
+		}
+		var peer string
+		switch {
+		case m.SenderIdentity == id:
+			peer = m.RecipientIdentity
+		case m.RecipientIdentity == id:
+			peer = m.SenderIdentity
+		default:
+			continue
+		}
+		if prev, exists := latestByPeer[peer]; !exists || m.Seq > prev.Seq {
+			latestByPeer[peer] = m
+		}
+	}
+
+	out := make([]DirectConversation, 0, len(latestByPeer))
+	for peer, lastMsg := range latestByPeer {
+		var lastReadSeq uint64
+		if drc, ok := s.dmReadCursors[directReadCursorKey(id, peer)]; ok {
+			pairKey := directConversationKey(id, peer)
+			if rm, found := s.byID[drc.LastReadMessageID]; found &&
+				rm.Scope == ScopeDirect &&
+				directConversationKey(rm.SenderIdentity, rm.RecipientIdentity) == pairKey {
+				lastReadSeq = rm.Seq
+			}
+		}
+		out = append(out, DirectConversation{
+			PeerIdentity:              peer,
+			LastMessageID:             lastMsg.ID,
+			LastMessageSeq:            lastMsg.Seq,
+			LastMessagePreview:        FormatDirectMessagePreview(lastMsg),
+			LastMessageSenderIdentity: lastMsg.SenderIdentity,
+			LastMessageAt:             lastMsg.CreatedAt,
+			UnreadCount:               s.countDirectUnreadLocked(id, peer, lastReadSeq),
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		ti, tj := out[i].LastMessageAt.UTC(), out[j].LastMessageAt.UTC()
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return out[i].PeerIdentity < out[j].PeerIdentity
+	})
+	if len(out) > normLimit {
+		out = out[:normLimit]
+	}
+	return out, nil
 }
 
 func (s *MemoryStore) countDirectUnreadLocked(identity, peerIdentity string, afterSeq uint64) int {

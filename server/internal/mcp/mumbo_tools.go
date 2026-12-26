@@ -914,6 +914,7 @@ func registerMumboResources(
 				{"method": "GET", "path": "/api/v1/channels/{id}/read-cursor", "summary": "Get caller channel read cursor and unread count"},
 				{"method": "PUT", "path": "/api/v1/channels/{id}/read-cursor", "summary": "Persist caller channel read cursor"},
 				{"method": "GET", "path": "/api/v1/channels/{id}/read-cursors", "summary": "List all participants' read cursors in a channel"},
+				{"method": "GET", "path": "/api/v1/direct-messages", "summary": "List caller's direct-message conversations sorted by recency (strict auth)"},
 				{"method": "GET", "path": "/api/v1/direct-messages/{identity}", "summary": "List direct messages with peer (strict bidirectional auth)"},
 				{"method": "POST", "path": "/api/v1/direct-messages/{identity}", "summary": "Send cross-channel direct message (strict bidirectional auth)"},
 				{"method": "GET", "path": "/api/v1/direct-messages/{identity}/read-cursor", "summary": "Get DM read cursor and peer receipt (strict bidirectional auth)"},
