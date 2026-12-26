@@ -31,6 +31,7 @@ import com.mumbo.core.network.ReadCursorDto
 import com.mumbo.core.network.ReadCursorUpdatedPayload
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.SetReadCursorRequest
+import com.mumbo.core.network.TypingUpdatedPayload
 import com.mumbo.core.network.isValidAttachmentId
 import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.ChannelSwitchStatus
@@ -38,9 +39,11 @@ import com.mumbo.core.voice.E2EEConfig
 import com.mumbo.core.voice.JoinTimingDiagnostics
 import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.StreamAudioOverride
+import com.mumbo.core.voice.TalkingState
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceForegroundService
 import com.mumbo.core.voice.VoiceParticipant
+import com.mumbo.core.voice.VoiceSessionSnapshot
 import com.mumbo.core.voice.VoiceTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -56,6 +59,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -80,6 +84,7 @@ class ChannelSessionViewModel(
         )
     },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val typingClockMs: () -> Long = { System.currentTimeMillis() },
 ) : ViewModel() {
 
     private data class SpeculativeTokenEntry(
@@ -106,6 +111,14 @@ class ChannelSessionViewModel(
     private val _uiState = MutableStateFlow(ChannelSessionUiState(bookmarks = initialBookmarks))
     val uiState: StateFlow<ChannelSessionUiState> = _uiState.asStateFlow()
 
+    /** High-frequency local microphone monitor telemetry isolated from [uiState]. */
+    private val _localInputMonitor = MutableStateFlow(LocalInputMonitorState())
+    val localInputMonitor: StateFlow<LocalInputMonitorState> = _localInputMonitor.asStateFlow()
+
+    /** Distinct-until-changed active speaker ID set isolated from [uiState]. */
+    private val _speakingState = MutableStateFlow(SpeakingState())
+    val speakingState: StateFlow<SpeakingState> = _speakingState.asStateFlow()
+
     /** Per-attachment eager `.original` download states driven by [attachmentCache]. */
     val originalDownloadStates: StateFlow<Map<String, OriginalDownloadState>> =
         attachmentCache.originalStatesFlow
@@ -121,6 +134,15 @@ class ChannelSessionViewModel(
     private val directReadCursorJobs = mutableMapOf<String, Job>()
     private val lastReportedChannelCursorByChannel = mutableMapOf<String, Pair<String, Long?>>()
     private val lastReportedDirectCursorByPeer = mutableMapOf<String, Pair<String, Long?>>()
+    private val typingTracker = TypingIndicatorTracker(nowMs = typingClockMs)
+    private var typingExpiryJob: Job? = null
+    private val typingComposerEmitter: TypingComposerEmitter by lazy {
+        TypingComposerEmitter(
+            scope = viewModelScope,
+            nowMs = typingClockMs,
+            sendTyping = { target, isTyping -> sendComposerTyping(target, isTyping) },
+        )
+    }
     private val pendingUploadSources = mutableMapOf<String, PendingUploadSource>()
     private val attachmentUploadJobs = mutableMapOf<String, Job>()
     private var sseJob: Job? = null
@@ -131,6 +153,7 @@ class ChannelSessionViewModel(
     private var speculativeTokenEntry: SpeculativeTokenEntry? = null
     private var lastServerConnectMs: Double? = null
     private var lastSeenMicPublishError: String? = null
+    private var lastNormalizedTransportSnapshot: VoiceSessionSnapshot? = null
     private var whipRequestGen: Long = 0L
     private var lastEventId: String? = null
     private var muteBeforePtt: Boolean = false
@@ -138,13 +161,29 @@ class ChannelSessionViewModel(
     init {
         viewModelScope.launch {
             voiceTransport.state.collect { snapshot ->
+                val normalizedSnapshot = normalizeSnapshotForUiState(snapshot)
+                val previousNormalized = lastNormalizedTransportSnapshot
+                val incomingMicError = snapshot.micPublishError
+
+                // Fast path: high-frequency monitor ticks and speaking-state pulses
+                // never touch `_uiState` so root screens and LazyColumns stay idle.
+                if (previousNormalized != null &&
+                    normalizedSnapshot == previousNormalized &&
+                    incomingMicError == lastSeenMicPublishError
+                ) {
+                    updateLocalInputMonitor(snapshot.localInputMonitorLevel, snapshot.localInputMonitorDbfs)
+                    updateSpeakingState(snapshot.participants, _uiState.value.activeBookmark?.identity)
+                    return@collect
+                }
+                lastNormalizedTransportSnapshot = normalizedSnapshot
+
                 var disconnectedFromActive = false
                 var previousSubscribed = emptySet<String>()
                 var newMicPublishError: String? = null
-                val transportTiming = snapshot.switchStatus.timing
+                val transportTiming = normalizedSnapshot.switchStatus.timing
                 _uiState.update { current ->
                     val suppressDisconnect = current.switchStatus.isActive || current.switchStatus.isFailed
-                    disconnectedFromActive = !suppressDisconnect && when (snapshot.connectionState) {
+                    disconnectedFromActive = !suppressDisconnect && when (normalizedSnapshot.connectionState) {
                         is VoiceConnectionState.Disconnected,
                         is VoiceConnectionState.Failed,
                         -> current.connectionState is VoiceConnectionState.Connected
@@ -164,7 +203,7 @@ class ChannelSessionViewModel(
                     val nextSwitchStatus = if (
                         !disconnectedFromActive &&
                         transportTiming != null &&
-                        snapshot.switchStatus.phase == ChannelSwitchPhase.READY &&
+                        normalizedSnapshot.switchStatus.phase == ChannelSwitchPhase.READY &&
                         current.switchStatus.phase == ChannelSwitchPhase.IDLE &&
                         currentTiming != null
                     ) {
@@ -179,19 +218,19 @@ class ChannelSessionViewModel(
                         current.switchStatus
                     }
                     current.copy(
-                        connectionState = snapshot.connectionState,
-                        mediaQoS = snapshot.mediaQoS,
-                        isMuted = snapshot.isMuted,
-                        isDeafened = snapshot.isDeafened,
-                        isScreenSharing = snapshot.isScreenSharing,
-                        isRecording = snapshot.isRecording,
-                        e2eeEnabled = snapshot.e2eeEnabled,
-                        availableAudioDevices = snapshot.availableAudioDevices,
-                        selectedAudioDeviceId = snapshot.selectedAudioDeviceId,
-                        voiceParticipants = snapshot.participants,
-                        liveVideoTracks = snapshot.liveVideoTracks,
-                        videoQoSByTrackSid = snapshot.videoQoSByTrackSid,
-                        screenSharePreset = snapshot.screenSharePreset,
+                        connectionState = normalizedSnapshot.connectionState,
+                        mediaQoS = normalizedSnapshot.mediaQoS,
+                        isMuted = normalizedSnapshot.isMuted,
+                        isDeafened = normalizedSnapshot.isDeafened,
+                        isScreenSharing = normalizedSnapshot.isScreenSharing,
+                        isRecording = normalizedSnapshot.isRecording,
+                        e2eeEnabled = normalizedSnapshot.e2eeEnabled,
+                        availableAudioDevices = normalizedSnapshot.availableAudioDevices,
+                        selectedAudioDeviceId = normalizedSnapshot.selectedAudioDeviceId,
+                        voiceParticipants = normalizedSnapshot.participants,
+                        liveVideoTracks = normalizedSnapshot.liveVideoTracks,
+                        videoQoSByTrackSid = normalizedSnapshot.videoQoSByTrackSid,
+                        screenSharePreset = normalizedSnapshot.screenSharePreset,
                         activeChannelId = nextActiveChannelId,
                         switchStatus = nextSwitchStatus,
                         pendingAttachments = if (disconnectedFromActive) {
@@ -207,8 +246,6 @@ class ChannelSessionViewModel(
                         isStoppingWhip = if (disconnectedFromActive) false else current.isStoppingWhip,
                         goLiveError = if (disconnectedFromActive) null else current.goLiveError,
                         ephemeralWhipSession = if (disconnectedFromActive) null else current.ephemeralWhipSession,
-                        localInputMonitorLevel = if (disconnectedFromActive) 0f else snapshot.localInputMonitorLevel,
-                        localInputMonitorDbfs = if (disconnectedFromActive) -60f else snapshot.localInputMonitorDbfs,
                         directUnreadCountsByPeer = if (disconnectedFromActive) emptyMap() else current.directUnreadCountsByPeer,
                         directSelfCursorsByPeer = if (disconnectedFromActive) emptyMap() else current.directSelfCursorsByPeer,
                         directPeerReceiptsByPeer = if (disconnectedFromActive) emptyMap() else current.directPeerReceiptsByPeer,
@@ -217,9 +254,17 @@ class ChannelSessionViewModel(
                         activeDirectPeer = if (disconnectedFromActive) null else current.activeDirectPeer,
                         activeDirectPeerDisplayName = if (disconnectedFromActive) null else current.activeDirectPeerDisplayName,
                         mentionUnreadCountsByChannel = if (disconnectedFromActive) emptyMap() else current.mentionUnreadCountsByChannel,
+                        typingByChannel = if (disconnectedFromActive) emptyMap() else current.typingByChannel,
+                        typingByDirectPeer = if (disconnectedFromActive) emptyMap() else current.typingByDirectPeer,
                     )
                 }
-                val incomingMicError = snapshot.micPublishError
+                if (disconnectedFromActive) {
+                    _localInputMonitor.value = LocalInputMonitorState()
+                    _speakingState.value = SpeakingState()
+                } else {
+                    updateLocalInputMonitor(snapshot.localInputMonitorLevel, snapshot.localInputMonitorDbfs)
+                    updateSpeakingState(snapshot.participants, _uiState.value.activeBookmark?.identity)
+                }
                 newMicPublishError = if (incomingMicError == null) {
                     lastSeenMicPublishError = null
                     null
@@ -234,6 +279,7 @@ class ChannelSessionViewModel(
                     unsubscribeStreams(previousSubscribed)
                     cancelAllAttachmentUploads()
                     clearDirectReadState()
+                    clearAllTypingState(emitStop = false)
                     clearSensitiveAttachmentState()
                     // Restart SSE without stale Bearer join token so DM receipts stop immediately.
                     apiClient?.let { startEventSync(it) }
@@ -286,8 +332,11 @@ class ChannelSessionViewModel(
         stopEventSync()
         cancelActiveSwitch(resetStatus = true)
         adminBearerToken = null
+        _localInputMonitor.value = LocalInputMonitorState()
+        _speakingState.value = SpeakingState()
         clearLiveStageState(clearCatalog = true)
         clearAllReadReceiptState()
+        clearAllTypingState(emitStop = false)
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         val connectGen = sessionScopeGeneration
@@ -317,6 +366,8 @@ class ChannelSessionViewModel(
                     activeDirectPeer = null,
                     activeDirectPeerDisplayName = null,
                     mentionUnreadCountsByChannel = emptyMap(),
+                    typingByChannel = emptyMap(),
+                    typingByDirectPeer = emptyMap(),
                     switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     feedback = null,
                 )
@@ -475,12 +526,44 @@ class ChannelSessionViewModel(
     }
 
     fun disconnectFromServer() {
+        val stopTarget = typingComposerEmitter.currentActiveTarget
+        val stopClient = apiClient
+        val stopScope = captureScope()
+        val stopToken = stopScope?.joinToken?.takeIf { it.isNotBlank() }
+        val stopSelf = stopScope?.identity
+        clearAllTypingState(emitStop = false)
+        if (stopTarget != null && stopClient != null && stopToken != null) {
+            viewModelScope.launch {
+                try {
+                    if (stopTarget.isDirect) {
+                        stopClient.setDirectTyping(
+                            peerIdentity = stopTarget.targetId,
+                            isTyping = false,
+                            bearerToken = stopToken,
+                            selfIdentity = stopSelf,
+                        )
+                    } else {
+                        stopClient.setChannelTyping(
+                            channelId = stopTarget.targetId,
+                            isTyping = false,
+                            bearerToken = stopToken,
+                        )
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Throwable) {
+                    // Best-effort stop on disconnect; never log DM typing state.
+                }
+            }
+        }
         advanceSessionScope()
         cancelActiveSwitch(resetStatus = true)
         stopEventSync()
         releasePtt()
         adminBearerToken = null
         voiceTransport.setLocalInputMonitorEnabled(false)
+        _localInputMonitor.value = LocalInputMonitorState()
+        _speakingState.value = SpeakingState()
         clearLiveStageState(clearCatalog = true)
         clearAllReadReceiptState()
         cancelAllAttachmentUploads()
@@ -514,6 +597,8 @@ class ChannelSessionViewModel(
                     activeDirectPeer = null,
                     activeDirectPeerDisplayName = null,
                     mentionUnreadCountsByChannel = emptyMap(),
+                    typingByChannel = emptyMap(),
+                    typingByDirectPeer = emptyMap(),
                     localInputMonitorLevel = 0f,
                     localInputMonitorDbfs = -60f,
                     activeTab = ChannelTab.CHANNELS,
@@ -582,6 +667,9 @@ class ChannelSessionViewModel(
 
     fun selectChannel(channelId: String) {
         val previous = _uiState.value.selectedChannelId
+        if (channelId != previous || _uiState.value.isViewingDirectMessage) {
+            typingComposerEmitter.stop()
+        }
         _uiState.update { current ->
             val clearMentions = current.activeTab == ChannelTab.MESSAGES && !current.isViewingDirectMessage
             current.copy(
@@ -1129,6 +1217,8 @@ class ChannelSessionViewModel(
                     activeDirectPeer = null,
                     activeDirectPeerDisplayName = null,
                     mentionUnreadCountsByChannel = emptyMap(),
+                    typingByChannel = emptyMap(),
+                    typingByDirectPeer = emptyMap(),
                     switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     chatMessagesByChannel = nextMsgs,
                 )
@@ -1216,7 +1306,10 @@ class ChannelSessionViewModel(
     fun toggleMute() {
         val next = !_uiState.value.isMuted
         viewModelScope.launch {
-            runCatching { voiceTransport.setMuted(next) }
+            runCatching {
+                if (_uiState.value.transmitMode == TransmitMode.PTT) voiceTransport.setMuted(next)
+                else voiceTransport.setUserMuted(next)
+            }
                 .onFailure { err ->
                     showFeedback(FeedbackType.Error, err.message ?: "Failed to update mute state")
                 }
@@ -1317,6 +1410,7 @@ class ChannelSessionViewModel(
         if (cleanPeer.isEmpty()) return
         val self = _uiState.value.activeBookmark?.identity?.trim().orEmpty()
         if (self.isNotEmpty() && cleanPeer == self) return
+        typingComposerEmitter.stop()
         val resolvedName = displayName?.trim()?.takeIf { it.isNotEmpty() }
             ?: _uiState.value.resolvedDirectPeerDisplayName(cleanPeer)
         _uiState.update { current ->
@@ -1334,6 +1428,7 @@ class ChannelSessionViewModel(
      * LiveKit voice transport.
      */
     fun closeDirectConversation() {
+        typingComposerEmitter.stop()
         _uiState.update { current ->
             val chId = current.currentChatChannelId
             current.copy(
@@ -1532,8 +1627,106 @@ class ChannelSessionViewModel(
             }
         } catch (cancel: CancellationException) {
             throw cancel
+        } catch (httpErr: MumboApiException.HttpError) {
+            if (httpErr.isAttachmentExpired) {
+                // Terminal 410 Gone: evict stale caches and never emit an error toast.
+                attachmentCache.markExpired(attachmentId, serverUrl, identity)
+            }
+            throw httpErr
         } catch (netErr: MumboApiException.NetworkError) {
             cached?.bytes ?: throw netErr
+        }
+    }
+
+    /**
+     * Marks [attachmentId] as terminally expired (`410 Gone` / `attachment_expired`), evicting all
+     * cached variants from memory and `0700`/`0600` disk cache without emitting error toasts.
+     */
+    fun markAttachmentExpired(attachmentId: String) {
+        if (!isValidAttachmentId(attachmentId)) return
+        val bookmark = _uiState.value.activeBookmark
+        attachmentCache.markExpired(
+            attachmentId = attachmentId,
+            serverUrl = bookmark?.baseUrl.orEmpty(),
+            identity = bookmark?.identity.orEmpty(),
+        )
+    }
+
+    /**
+     * Downloads (or returns cached `0600`) Live Photo companion video via `variant=live_video`.
+     * Fails closed for encrypted/E2EE attachments and returns `null` on `410 Gone` (`attachment_expired`)
+     * without logging DM attachment IDs, peer identities, URLs, or bearer tokens.
+     */
+    suspend fun loadLiveVideoFile(attachmentId: String): File? {
+        if (!isValidAttachmentId(attachmentId)) return null
+        if (_uiState.value.isCurrentChannelE2EE) return null
+        if (_uiState.value.attachmentMetadataById[attachmentId]?.encrypted == true) return null
+        if (attachmentCache.originalState(attachmentId) is OriginalDownloadState.Expired) return null
+
+        val scope = captureScope() ?: return null
+        attachmentCache.cachedLiveVideoFile(attachmentId, scope.serverKey, scope.identity)?.let {
+            return it
+        }
+        val bytes = loadLiveVideoBytes(attachmentId, rangeHeader = null) ?: return null
+        if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return null
+        val mimeType = _uiState.value.attachmentMetadataById[attachmentId]?.liveVideoMimeType
+            ?.takeIf { it in AttachmentUploadLimits.ALLOWED_LIVE_VIDEO_MIME_TYPES }
+            ?: "video/mp4"
+        return withContext(Dispatchers.IO) {
+            attachmentCache.storeLiveVideoFile(
+                attachmentId = attachmentId,
+                bytes = bytes,
+                mimeType = mimeType,
+                eTag = null,
+                serverUrl = scope.serverKey,
+                identity = scope.identity,
+            )
+        }
+    }
+
+    /**
+     * Fetches Live Photo companion video bytes for `variant=live_video` with optional HTTP `Range`
+     * header support (`206 Partial Content`). Returns `null` on E2EE/encrypted media, `410 Gone`
+     * (transitioning cache state to terminal `Expired`), or non-cancellation errors without logging.
+     */
+    suspend fun loadLiveVideoBytes(
+        attachmentId: String,
+        rangeHeader: String? = null,
+    ): ByteArray? {
+        if (!isValidAttachmentId(attachmentId)) return null
+        if (_uiState.value.isCurrentChannelE2EE) return null
+        if (_uiState.value.attachmentMetadataById[attachmentId]?.encrypted == true) return null
+        if (attachmentCache.originalState(attachmentId) is OriginalDownloadState.Expired) return null
+
+        val scope = captureScope() ?: return null
+        val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return null
+        val client = apiClient ?: return null
+        return try {
+            when (
+                val result = client.downloadAttachment(
+                    joinToken = token,
+                    attachmentId = attachmentId,
+                    variant = AttachmentVariant.LIVE_VIDEO,
+                    ifNoneMatch = null,
+                    rangeHeader = rangeHeader,
+                )
+            ) {
+                is AttachmentDownloadResult.Data -> {
+                    if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) null
+                    else result.bytes
+                }
+
+                is AttachmentDownloadResult.NotModified -> null
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (httpErr: MumboApiException.HttpError) {
+            if (httpErr.isAttachmentExpired) {
+                attachmentCache.markExpired(attachmentId, scope.serverKey, scope.identity)
+            }
+            null
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -1552,7 +1745,10 @@ class ChannelSessionViewModel(
         val scope = captureScope() ?: return
         val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
         val client = apiClient ?: return
-        val validIds = attachmentIds.filter { isValidAttachmentId(it) }
+        val validIds = attachmentIds.filter {
+            isValidAttachmentId(it) &&
+                attachmentCache.originalState(it) !is OriginalDownloadState.Expired
+        }
         if (validIds.isEmpty()) return
         attachmentCache.enqueueEagerOriginals(
             attachmentIds = validIds,
@@ -1572,6 +1768,7 @@ class ChannelSessionViewModel(
     /** Explicitly retries a failed (or idle) `.original` download at the front of the queue. */
     fun retryOriginalDownload(attachmentId: String) {
         if (!isValidAttachmentId(attachmentId)) return
+        if (attachmentCache.originalState(attachmentId) is OriginalDownloadState.Expired) return
         val scope = captureScope() ?: return
         val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
         val client = apiClient ?: return
@@ -1593,29 +1790,36 @@ class ChannelSessionViewModel(
         if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) {
             throw CancellationException("Session scope invalidated")
         }
-        return when (
-            val result = client.downloadAttachment(
-                joinToken = token,
-                attachmentId = attachmentId,
-                variant = AttachmentVariant.ORIGINAL,
-                ifNoneMatch = null,
-            )
-        ) {
-            is AttachmentDownloadResult.Data -> {
-                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) {
-                    throw CancellationException("Session scope invalidated")
+        return try {
+            when (
+                val result = client.downloadAttachment(
+                    joinToken = token,
+                    attachmentId = attachmentId,
+                    variant = AttachmentVariant.ORIGINAL,
+                    ifNoneMatch = null,
+                )
+            ) {
+                is AttachmentDownloadResult.Data -> {
+                    if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) {
+                        throw CancellationException("Session scope invalidated")
+                    }
+                    AttachmentCache.CacheEntry(result.bytes, result.mimeType, result.eTag)
                 }
-                AttachmentCache.CacheEntry(result.bytes, result.mimeType, result.eTag)
-            }
 
-            is AttachmentDownloadResult.NotModified -> null
+                is AttachmentDownloadResult.NotModified -> null
+            }
+        } catch (httpErr: MumboApiException.HttpError) {
+            if (httpErr.isAttachmentExpired) {
+                attachmentCache.markExpired(attachmentId, scope.serverKey, scope.identity)
+            }
+            throw httpErr
         }
     }
 
     fun setLocalInputMonitorEnabled(enabled: Boolean) {
         voiceTransport.setLocalInputMonitorEnabled(enabled)
         if (!enabled) {
-            _uiState.update { it.copy(localInputMonitorLevel = 0f, localInputMonitorDbfs = -60f) }
+            _localInputMonitor.value = LocalInputMonitorState()
         }
     }
 
@@ -1654,6 +1858,11 @@ class ChannelSessionViewModel(
             if (!isScopeValid(scope, requireJoinToken = true)) null else entry?.bytes
         } catch (cancel: CancellationException) {
             throw cancel
+        } catch (httpErr: MumboApiException.HttpError) {
+            if (httpErr.isAttachmentExpired) {
+                attachmentCache.markExpired(attachmentId, scope.serverKey, scope.identity)
+            }
+            null
         } catch (_: Throwable) {
             null
         }
@@ -1994,6 +2203,7 @@ class ChannelSessionViewModel(
             .mapNotNull { it.attachmentId }
             .take(AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE)
         if (body.isEmpty() && attachmentIds.isEmpty()) return
+        typingComposerEmitter.stop()
 
         // Strictly forbid mention_all on direct messages.
         val (safeMentions, _) = MentionsAndDmPolicy.extractSubmittedMentions(
@@ -2146,6 +2356,7 @@ class ChannelSessionViewModel(
             .mapNotNull { it.attachmentId }
             .take(AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE)
         if (body.isEmpty() && attachmentIds.isEmpty()) return
+        typingComposerEmitter.stop()
 
         val channelId = state.currentChatChannelId ?: return
         val senderId = state.activeBookmark?.identity ?: "local"
@@ -2715,8 +2926,11 @@ class ChannelSessionViewModel(
         cancelActiveSwitch(resetStatus = false)
         stopEventSync()
         voiceTransport.setLocalInputMonitorEnabled(false)
+        _localInputMonitor.value = LocalInputMonitorState()
+        _speakingState.value = SpeakingState()
         clearLiveStageState(clearCatalog = true)
         clearAllReadReceiptState()
+        clearAllTypingState(emitStop = false)
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         super.onCleared()
@@ -2824,6 +3038,58 @@ class ChannelSessionViewModel(
     private fun clearSensitiveAttachmentState() {
         activeJoinToken = null
         attachmentCache.clear()
+        SharedBitmapCacheRegistry.clearAll()
+    }
+
+    private fun updateLocalInputMonitor(level: Float, dbfs: Float) {
+        val safeLevel = if (level.isFinite()) level.coerceIn(0f, 1f) else 0f
+        val safeDbfs = if (dbfs.isFinite()) dbfs.coerceIn(-60f, 0f) else -60f
+        val next = LocalInputMonitorState(level = safeLevel, dbfs = safeDbfs)
+        if (_localInputMonitor.value != next) {
+            _localInputMonitor.value = next
+        }
+    }
+
+    private fun updateSpeakingState(participants: List<VoiceParticipant>, localIdentity: String?) {
+        val activeIds = buildSet {
+            for (participant in participants) {
+                if (participant.talkingState == TalkingState.Talking) {
+                    add(participant.id)
+                }
+            }
+        }
+        val cleanLocal = localIdentity?.trim()
+        val isLocal = !cleanLocal.isNullOrEmpty() && cleanLocal in activeIds
+        val next = SpeakingState(
+            activeSpeakerIds = activeIds,
+            isLocalSpeaking = isLocal,
+        )
+        if (_speakingState.value != next) {
+            _speakingState.value = next
+        }
+    }
+
+    private fun normalizeSnapshotForUiState(snapshot: VoiceSessionSnapshot): VoiceSessionSnapshot {
+        val needsParticipantNormalize = snapshot.participants.any { it.talkingState != TalkingState.Passive }
+        return if (
+            snapshot.localInputMonitorLevel == 0f &&
+            snapshot.localInputMonitorDbfs == -60f &&
+            !needsParticipantNormalize
+        ) {
+            snapshot
+        } else {
+            snapshot.copy(
+                localInputMonitorLevel = 0f,
+                localInputMonitorDbfs = -60f,
+                participants = if (needsParticipantNormalize) {
+                    snapshot.participants.map { p ->
+                        if (p.talkingState == TalkingState.Passive) p else p.copy(talkingState = TalkingState.Passive)
+                    }
+                } else {
+                    snapshot.participants
+                },
+            )
+        }
     }
 
     private fun wipeEphemeralWhipSession() {
@@ -3113,6 +3379,9 @@ class ChannelSessionViewModel(
                 if (converted.attachmentIds.isNotEmpty()) {
                     enqueueEagerOriginals(converted.attachmentIds)
                 }
+                if (typingTracker.clearSenderOnChannelMessage(targetChannelId, dto.senderIdentity)) {
+                    syncTypingState()
+                }
                 if (isCurrentlyViewed && !isFromSelf && !activeJoinToken.isNullOrBlank()) {
                     scheduleChannelReadCursor(targetChannelId, converted.id, converted.seq)
                 }
@@ -3192,6 +3461,9 @@ class ChannelSessionViewModel(
                         directUnreadCountsByPeer = nextUnreadMap,
                     )
                 }
+                if (typingTracker.clearSenderOnDirectMessage(peerIdentity, dto.senderIdentity)) {
+                    syncTypingState()
+                }
                 if (isCurrentlyViewed && !isFromSelf && !isIgnoredSender && !activeJoinToken.isNullOrBlank()) {
                     scheduleDirectReadCursor(peerIdentity, converted.id, converted.seq.takeIf { it > 0L })
                 }
@@ -3201,6 +3473,12 @@ class ChannelSessionViewModel(
                 val payload = event.readCursor ?: return
                 eventSequenceApplied += 1L
                 applyReadCursorUpdatedEvent(event, payload)
+            }
+
+            PublicEvent.TYPE_TYPING_UPDATED -> {
+                val payload = event.typing ?: return
+                // Never advance eventSequenceApplied or lastEventId for ephemeral typing events.
+                applyTypingUpdatedEvent(event, payload)
             }
 
             PublicEvent.TYPE_LIVE_STREAM_STARTED,
@@ -3282,6 +3560,7 @@ class ChannelSessionViewModel(
         speculativeTokenEntry = null
         lastServerConnectMs = null
         lastSeenMicPublishError = null
+        lastNormalizedTransportSnapshot = null
     }
 
     private fun consumeSpeculativeToken(
@@ -3351,6 +3630,129 @@ class ChannelSessionViewModel(
         channelReadCursorJobs.clear()
         lastReportedChannelCursorByChannel.clear()
         clearDirectReadState()
+    }
+
+    /**
+     * Reports composer draft typing changes to [TypingComposerEmitter].
+     * Emits immediate `true` on first non-empty edit, `3s` heartbeat while actively edited,
+     * and immediate `false` on empty, blur, switch, or `4s` idle.
+     */
+    fun onComposerTypingChanged(
+        text: String,
+        isDirect: Boolean,
+        targetId: String?,
+        isFocused: Boolean = true,
+    ) {
+        typingComposerEmitter.onTextChanged(
+            text = text,
+            isDirect = isDirect,
+            targetId = targetId,
+            isFocused = isFocused,
+        )
+    }
+
+    /** Immediately stops any active composer typing indicator (no-op if inactive). */
+    fun onComposerTypingStopped() {
+        typingComposerEmitter.stop()
+    }
+
+    private suspend fun sendComposerTyping(target: TypingTarget, isTyping: Boolean) {
+        val client = apiClient ?: return
+        val scope = captureScope() ?: return
+        val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
+        if (target.isDirect) {
+            if (target.targetId == scope.identity) return
+            client.setDirectTyping(
+                peerIdentity = target.targetId,
+                isTyping = isTyping,
+                bearerToken = token,
+                selfIdentity = scope.identity,
+            )
+        } else {
+            client.setChannelTyping(
+                channelId = target.targetId,
+                isTyping = isTyping,
+                bearerToken = token,
+            )
+        }
+    }
+
+    private fun applyTypingUpdatedEvent(event: PublicEvent, payload: TypingUpdatedPayload) {
+        val state = _uiState.value
+        val selfIdentity = state.activeBookmark?.identity
+        val channelId = (payload.channelId ?: event.channelId).orEmpty().trim()
+        val directPeerKey = if (payload.scope == "direct") {
+            TypingIndicatorPolicy.resolveDirectPeerIdentity(payload, selfIdentity) ?: return
+        } else {
+            null
+        }
+        val historyNames = when {
+            directPeerKey != null -> ReadReceiptPolicy.historySenderNames(
+                state.directMessagesByPeer[directPeerKey].orEmpty(),
+            )
+            channelId.isNotEmpty() -> state.historySenderNamesForChannel(channelId)
+            else -> emptyMap()
+        }
+        val channelMembers = if (directPeerKey == null && channelId.isNotEmpty()) {
+            state.channelParticipantsForReadReceipts(channelId)
+        } else {
+            emptyList()
+        }
+        val changed = typingTracker.applyEvent(
+            eventChannelId = event.channelId,
+            payload = payload,
+            selfIdentity = selfIdentity,
+            ignoredIdentities = state.ignoredIdentities,
+            socialAliases = emptyMap(),
+            presenceParticipants = state.presenceParticipants,
+            channelParticipants = channelMembers,
+            historySenderNames = historyNames,
+        )
+        if (changed) {
+            syncTypingState()
+        }
+    }
+
+    private fun syncTypingState() {
+        val ignored = _uiState.value.ignoredIdentities
+        val nextChannels = typingTracker.allChannelSnapshots(ignoredIdentities = ignored)
+        val nextDirect = typingTracker.allDirectSnapshots(ignoredIdentities = ignored)
+        _uiState.update { current ->
+            if (current.typingByChannel == nextChannels && current.typingByDirectPeer == nextDirect) {
+                current
+            } else {
+                current.copy(
+                    typingByChannel = nextChannels,
+                    typingByDirectPeer = nextDirect,
+                )
+            }
+        }
+        rescheduleTypingExpiryJob()
+    }
+
+    private fun rescheduleTypingExpiryJob() {
+        typingExpiryJob?.cancel()
+        typingExpiryJob = null
+        val earliest = typingTracker.earliestExpiryMs() ?: return
+        val delayMs = (earliest - typingClockMs()).coerceAtLeast(0L)
+        typingExpiryJob = viewModelScope.launch {
+            delay(delayMs)
+            val pruned = typingTracker.pruneExpired(typingClockMs())
+            if (pruned || typingTracker.earliestExpiryMs() != null) {
+                syncTypingState()
+            }
+        }
+    }
+
+    private fun clearAllTypingState(emitStop: Boolean) {
+        if (emitStop) {
+            typingComposerEmitter.stop()
+        } else {
+            typingComposerEmitter.cancel()
+        }
+        typingExpiryJob?.cancel()
+        typingExpiryJob = null
+        typingTracker.clearAll()
     }
 
     private fun mergeAuthoritativeChannelUnread(

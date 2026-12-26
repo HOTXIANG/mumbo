@@ -1985,7 +1985,8 @@ public sealed class MumboCoreTests
             await Task.Delay(10);
         }
 
-        Assert.True(streamCalls >= 2);
+        await secondStreamRequested.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(Volatile.Read(ref streamCalls) >= 2);
         Assert.Equal("3", secondLastEventId);
         Assert.Contains(session.Channels, c => c.Id == "music");
 

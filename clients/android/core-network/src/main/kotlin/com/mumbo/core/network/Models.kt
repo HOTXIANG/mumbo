@@ -11,6 +11,16 @@ data class HealthResponse(
 )
 
 @Serializable
+data class RetentionPolicyInfo(
+    @SerialName("message_retention_seconds")
+    val messageRetentionSeconds: Long,
+    @SerialName("attachment_retention_seconds")
+    val attachmentRetentionSeconds: Long,
+    @SerialName("max_retention_seconds")
+    val maxRetentionSeconds: Long,
+)
+
+@Serializable
 data class ServerInfo(
     val name: String,
     val version: String,
@@ -24,6 +34,8 @@ data class ServerInfo(
     val channelCount: Int,
     @SerialName("mcp_endpoint")
     val mcpEndpoint: String? = null,
+    @SerialName("retention_policy")
+    val retentionPolicy: RetentionPolicyInfo? = null,
 )
 
 @Serializable
@@ -135,6 +147,14 @@ data class CreateTokenRequest(
     val metadata: String = "",
 )
 
+/** Publish policy fields used by the Android microphone. Older servers omit the preset. */
+@Serializable
+data class AudioProfilePreset(
+    val profile: String? = null,
+    @SerialName("max_bitrate_bps") val maxBitrateBps: Int? = null,
+    val stereo: Boolean = false,
+)
+
 @Serializable
 data class JoinTokenResponse(
     val url: String,
@@ -148,6 +168,8 @@ data class JoinTokenResponse(
     val displayName: String,
     @SerialName("expires_at")
     val expiresAt: String,
+    @SerialName("audio_profile") val audioProfile: String? = null,
+    @SerialName("audio_preset") val audioPreset: AudioProfilePreset? = null,
 ) {
     /** Redacts the raw signed JWT from accidental log/exception formatting. */
     override fun toString(): String {
@@ -260,8 +282,8 @@ data class PresenceResponse(
  */
 @Serializable
 data class PublicEvent(
-    val id: Long,
-    val timestamp: String,
+    val id: Long = 0L,
+    val timestamp: String = "",
     val type: String,
     @SerialName("channel_id")
     val channelId: String? = null,
@@ -276,6 +298,7 @@ data class PublicEvent(
     val message: MessageDto? = null,
     @SerialName("read_cursor")
     val readCursor: ReadCursorUpdatedPayload? = null,
+    val typing: TypingUpdatedPayload? = null,
 ) {
     companion object {
         const val TYPE_CHANNEL_CREATED = "channel_created"
@@ -285,6 +308,7 @@ data class PublicEvent(
         const val TYPE_MESSAGE_CREATED = "message_created"
         const val TYPE_DIRECT_MESSAGE_CREATED = "direct_message_created"
         const val TYPE_READ_CURSOR_UPDATED = "read_cursor_updated"
+        const val TYPE_TYPING_UPDATED = "typing_updated"
         const val TYPE_LIVE_STREAM_STARTED = "live_stream_started"
         const val TYPE_LIVE_STREAM_UPDATED = "live_stream_updated"
         const val TYPE_LIVE_STREAM_ENDED = "live_stream_ended"
@@ -547,11 +571,16 @@ enum class AttachmentVariant(val wireValue: String) {
 
     @SerialName("thumb")
     THUMB("thumb"),
+
+    @SerialName("live_video")
+    LIVE_VIDEO("live_video"),
 }
 
 object AttachmentUploadLimits {
     const val MAX_UPLOAD_BYTES: Int = 10 * 1024 * 1024 // 10 MiB
     const val MAX_DOWNLOAD_BYTES: Int = 12 * 1024 * 1024 // 12 MiB safety cap
+    const val MAX_LIVE_VIDEO_BYTES: Int = 15 * 1024 * 1024 // 15 MiB Live Photo companion video cap
+    const val MAX_LIVE_VIDEO_DURATION_MS: Long = 6_000L
     const val MAX_IMAGE_DIMENSION: Int = 2048
     const val DEFAULT_JPEG_QUALITY: Int = 82
     const val MIN_JPEG_QUALITY: Int = 35
@@ -562,6 +591,11 @@ object AttachmentUploadLimits {
         "image/png",
         "image/gif",
         "image/webp",
+    )
+
+    val ALLOWED_LIVE_VIDEO_MIME_TYPES: Set<String> = setOf(
+        "video/mp4",
+        "video/quicktime",
     )
 }
 
@@ -586,19 +620,50 @@ data class AttachmentResponse(
     val createdAt: String,
     @SerialName("expires_at")
     val expiresAt: String? = null,
-)
+    val encrypted: Boolean = false,
+    @SerialName("is_hdr")
+    val isHdr: Boolean? = null,
+    @SerialName("hdr_format")
+    val hdrFormat: String? = null,
+    @SerialName("media_kind")
+    val mediaKind: String? = null,
+    @SerialName("live_video_mime_type")
+    val liveVideoMimeType: String? = null,
+    @SerialName("live_video_size_bytes")
+    val liveVideoSizeBytes: Long? = null,
+    @SerialName("live_video_etag")
+    val liveVideoEtag: String? = null,
+    @SerialName("live_video_duration_ms")
+    val liveVideoDurationMs: Long? = null,
+    @SerialName("live_video_url")
+    val liveVideoUrl: String? = null,
+) {
+    val isHdrImage: Boolean
+        get() = !encrypted && isHdr == true
+
+    val isLivePhoto: Boolean
+        get() = !encrypted &&
+            (mediaKind == "live_photo" || !liveVideoUrl.isNullOrBlank()) &&
+            (liveVideoMimeType == null || liveVideoMimeType in AttachmentUploadLimits.ALLOWED_LIVE_VIDEO_MIME_TYPES)
+}
 
 sealed class AttachmentDownloadResult {
     data class Data(
         val bytes: ByteArray,
         val mimeType: String,
         val eTag: String?,
+        val contentRange: String? = null,
+        val acceptRanges: String? = null,
+        val isPartial: Boolean = false,
     ) : AttachmentDownloadResult() {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is Data) return false
             return mimeType == other.mimeType &&
                 eTag == other.eTag &&
+                contentRange == other.contentRange &&
+                acceptRanges == other.acceptRanges &&
+                isPartial == other.isPartial &&
                 bytes.contentEquals(other.bytes)
         }
 
@@ -606,11 +671,15 @@ sealed class AttachmentDownloadResult {
             var result = bytes.contentHashCode()
             result = 31 * result + mimeType.hashCode()
             result = 31 * result + (eTag?.hashCode() ?: 0)
+            result = 31 * result + (contentRange?.hashCode() ?: 0)
+            result = 31 * result + (acceptRanges?.hashCode() ?: 0)
+            result = 31 * result + isPartial.hashCode()
             return result
         }
 
         override fun toString(): String {
-            return "AttachmentDownloadResult.Data(size=${bytes.size}, mimeType=$mimeType, eTag=$eTag)"
+            return "AttachmentDownloadResult.Data(size=${bytes.size}, mimeType=$mimeType, eTag=$eTag, " +
+                "contentRange=$contentRange, acceptRanges=$acceptRanges, isPartial=$isPartial)"
         }
     }
 
@@ -865,6 +934,76 @@ data class ReadCursorUpdatedEvent(
     @SerialName("read_cursor")
     val readCursor: ReadCursorUpdatedPayload,
 )
+
+/**
+ * Request body for `POST /api/v1/channels/{id}/typing` and
+ * `POST /api/v1/direct-messages/{identity}/typing`.
+ */
+@Serializable
+data class SetTypingRequest(
+    @SerialName("is_typing")
+    val isTyping: Boolean? = true,
+)
+
+/**
+ * Response body from `POST /api/v1/channels/{id}/typing` and
+ * `POST /api/v1/direct-messages/{identity}/typing`.
+ */
+@Serializable
+data class TypingStatusResponse(
+    val scope: String,
+    @SerialName("channel_id")
+    val channelId: String? = null,
+    @SerialName("peer_identity")
+    val peerIdentity: String? = null,
+    val identity: String,
+    @SerialName("is_typing")
+    val isTyping: Boolean,
+    @SerialName("expires_at")
+    val expiresAt: String? = null,
+) {
+    override fun toString(): String =
+        if (scope == "direct") {
+            "TypingStatusResponse(scope=direct, <redacted>)"
+        } else {
+            "TypingStatusResponse(scope=$scope, channelId=$channelId, identity=$identity, " +
+                "isTyping=$isTyping, expiresAt=$expiresAt)"
+        }
+}
+
+/**
+ * Ephemeral SSE `typing_updated` payload (`typ-1`).
+ * Redacts all identifying fields in [toString] when `scope == "direct"`.
+ */
+@Serializable
+data class TypingUpdatedPayload(
+    val scope: String,
+    val identity: String,
+    @SerialName("channel_id")
+    val channelId: String? = null,
+    @SerialName("peer_identity")
+    val peerIdentity: String? = null,
+    @SerialName("is_typing")
+    val isTyping: Boolean,
+    @SerialName("expires_at")
+    val expiresAt: String? = null,
+    @SerialName("updated_at")
+    val updatedAt: String = "",
+    @SerialName("display_name")
+    val displayName: String? = null,
+    @SerialName("has_avatar")
+    val hasAvatar: Boolean? = null,
+    @SerialName("avatar_etag")
+    val avatarEtag: String? = null,
+) {
+    override fun toString(): String =
+        if (scope == "direct") {
+            "TypingUpdatedPayload(scope=direct, <redacted>)"
+        } else {
+            "TypingUpdatedPayload(scope=$scope, identity=$identity, channelId=$channelId, " +
+                "isTyping=$isTyping, expiresAt=$expiresAt, updatedAt=$updatedAt)"
+        }
+}
 
 @Serializable
 data class MessageListResponse(

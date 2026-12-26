@@ -537,3 +537,154 @@ func TestOpenAPIFixtures_RetentionSchemasRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected sweep response: %+v", sweep)
 	}
 }
+
+func TestOpenAPIFixtures_TypingSchemasRoundTrip(t *testing.T) {
+	// SetTypingRequest: empty, true, false.
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want *bool
+	}{
+		{name: "set_typing_empty", raw: `{}`, want: nil},
+		{name: "set_typing_true", raw: `{"is_typing":true}`, want: boolPtr(true)},
+		{name: "set_typing_false", raw: `{"is_typing":false}`, want: boolPtr(false)},
+	} {
+		var req setTypingRequest
+		decodeStrictJSON(t, tc.name, []byte(tc.raw), &req)
+		if (req.IsTyping == nil) != (tc.want == nil) || (req.IsTyping != nil && *req.IsTyping != *tc.want) {
+			t.Fatalf("%s mismatch: got %v want %v", tc.name, req.IsTyping, tc.want)
+		}
+		encoded, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", tc.name, err)
+		}
+		var roundTripped setTypingRequest
+		decodeStrictJSON(t, tc.name+" (round-trip)", encoded, &roundTripped)
+		if (roundTripped.IsTyping == nil) != (req.IsTyping == nil) || (roundTripped.IsTyping != nil && *roundTripped.IsTyping != *req.IsTyping) {
+			t.Fatalf("%s round-trip mismatch: got %v want %v", tc.name, roundTripped.IsTyping, req.IsTyping)
+		}
+	}
+
+	// TypingStatusResponse (channel active + direct stopped).
+	statusReqKeys := []string{"scope", "identity", "is_typing"}
+	chStatusRaw := []byte(`{
+		"scope": "channel",
+		"channel_id": "general",
+		"identity": "alice",
+		"is_typing": true,
+		"expires_at": "2026-12-26T08:00:06Z"
+	}`)
+	assertRequiredJSONKeys(t, "typing_status_channel", chStatusRaw, statusReqKeys)
+	var chStatus typingStatusResponse
+	decodeStrictJSON(t, "typing_status_channel", chStatusRaw, &chStatus)
+	if chStatus.Scope != "channel" || chStatus.ChannelID != "general" || !chStatus.IsTyping || chStatus.ExpiresAt == nil {
+		t.Fatalf("unexpected channel typing status: %+v", chStatus)
+	}
+	chStatusEnc, err := json.Marshal(chStatus)
+	if err != nil {
+		t.Fatalf("marshal channel typing status: %v", err)
+	}
+	var chStatusRT typingStatusResponse
+	decodeStrictJSON(t, "typing_status_channel (round-trip)", chStatusEnc, &chStatusRT)
+	if chStatusRT.Scope != chStatus.Scope || chStatusRT.ChannelID != chStatus.ChannelID || chStatusRT.ExpiresAt == nil || !chStatusRT.ExpiresAt.Equal(*chStatus.ExpiresAt) {
+		t.Fatalf("channel typing status round-trip mismatch: %+v", chStatusRT)
+	}
+	assertDroppingRequiredKeyFails(t, "typing_status_channel", chStatusRaw, "is_typing", func(b []byte) error {
+		return validateRequiredKeys(b, statusReqKeys)
+	})
+
+	dmStatusRaw := []byte(`{
+		"scope": "direct",
+		"peer_identity": "bob",
+		"identity": "alice",
+		"is_typing": false
+	}`)
+	assertRequiredJSONKeys(t, "typing_status_direct", dmStatusRaw, statusReqKeys)
+	var dmStatus typingStatusResponse
+	decodeStrictJSON(t, "typing_status_direct", dmStatusRaw, &dmStatus)
+	if dmStatus.Scope != "direct" || dmStatus.PeerIdentity != "bob" || dmStatus.IsTyping || dmStatus.ExpiresAt != nil {
+		t.Fatalf("unexpected direct typing status: %+v", dmStatus)
+	}
+	dmStatusEnc, err := json.Marshal(dmStatus)
+	if err != nil {
+		t.Fatalf("marshal direct typing status: %v", err)
+	}
+	if bytes.Contains(dmStatusEnc, []byte("expires_at")) {
+		t.Fatalf("expected expires_at omitted when is_typing=false, got %s", dmStatusEnc)
+	}
+
+	// TypingUpdatedEvent (channel & direct, id: 0).
+	evReqKeys := []string{"id", "timestamp", "type", "typing"}
+	payloadReqKeys := []string{"scope", "identity", "is_typing", "updated_at"}
+
+	chEvRaw := []byte(`{
+		"id": 0,
+		"timestamp": "2026-12-26T08:00:00Z",
+		"type": "typing_updated",
+		"channel_id": "general",
+		"room_name": "mumbo-general",
+		"identity": "alice",
+		"typing": {
+			"scope": "channel",
+			"identity": "alice",
+			"channel_id": "general",
+			"is_typing": true,
+			"expires_at": "2026-12-26T08:00:06Z",
+			"updated_at": "2026-12-26T08:00:00Z",
+			"display_name": "Alice",
+			"has_avatar": true,
+			"avatar_etag": "etag-alice"
+		}
+	}`)
+	assertRequiredJSONKeys(t, "sse_typing_updated_channel", chEvRaw, evReqKeys)
+	var chEv PublicEvent
+	decodeStrictJSON(t, "sse_typing_updated_channel", chEvRaw, &chEv)
+	if chEv.ID != 0 || chEv.Type != PublicEventTypingUpdated || chEv.Typing == nil || chEv.Typing.Scope != "channel" || !chEv.Typing.IsTyping || chEv.Typing.ExpiresAt == nil || chEv.Typing.AvatarETag != "etag-alice" {
+		t.Fatalf("unexpected channel typing_updated event: %+v", chEv)
+	}
+	chEvEnc, err := json.Marshal(chEv)
+	if err != nil {
+		t.Fatalf("marshal channel typing_updated event: %v", err)
+	}
+	var chEvRT PublicEvent
+	decodeStrictJSON(t, "sse_typing_updated_channel (round-trip)", chEvEnc, &chEvRT)
+	if chEvRT.ID != 0 || chEvRT.Typing == nil || chEvRT.Typing.DisplayName != "Alice" || !chEvRT.Typing.HasAvatar {
+		t.Fatalf("channel typing_updated round-trip mismatch: %+v", chEvRT)
+	}
+	chPayloadBytes, _ := json.Marshal(chEv.Typing)
+	assertRequiredJSONKeys(t, "typing_updated_payload_channel", chPayloadBytes, payloadReqKeys)
+	assertDroppingRequiredKeyFails(t, "typing_updated_payload_channel", chPayloadBytes, "updated_at", func(b []byte) error {
+		return validateRequiredKeys(b, payloadReqKeys)
+	})
+
+	dmEvRaw := []byte(`{
+		"id": 0,
+		"timestamp": "2026-12-26T08:00:00Z",
+		"type": "typing_updated",
+		"identity": "alice",
+		"typing": {
+			"scope": "direct",
+			"identity": "alice",
+			"peer_identity": "bob",
+			"is_typing": false,
+			"updated_at": "2026-12-26T08:00:00Z"
+		}
+	}`)
+	assertRequiredJSONKeys(t, "sse_typing_updated_direct", dmEvRaw, evReqKeys)
+	var dmEv PublicEvent
+	decodeStrictJSON(t, "sse_typing_updated_direct", dmEvRaw, &dmEv)
+	if dmEv.ID != 0 || dmEv.Type != PublicEventTypingUpdated || dmEv.Typing == nil || dmEv.Typing.Scope != "direct" || dmEv.Typing.PeerIdentity != "bob" || dmEv.Typing.IsTyping || dmEv.Typing.ExpiresAt != nil {
+		t.Fatalf("unexpected direct typing_updated event: %+v", dmEv)
+	}
+	dmEvEnc, err := json.Marshal(dmEv)
+	if err != nil {
+		t.Fatalf("marshal direct typing_updated event: %v", err)
+	}
+	var dmEvRT PublicEvent
+	decodeStrictJSON(t, "sse_typing_updated_direct (round-trip)", dmEvEnc, &dmEvRT)
+	if dmEvRT.ID != 0 || dmEvRT.Typing == nil || dmEvRT.Typing.PeerIdentity != "bob" || dmEvRT.Typing.ExpiresAt != nil {
+		t.Fatalf("direct typing_updated round-trip mismatch: %+v", dmEvRT)
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }

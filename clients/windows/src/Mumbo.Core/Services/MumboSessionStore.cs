@@ -94,6 +94,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private readonly IBookmarkStore? _bookmarkStore;
     private readonly IAudioDevicePreferenceStore? _audioDevicePreferenceStore;
     private readonly IAudioDeviceEnumerator? _audioDeviceEnumerator;
+    private readonly ISocialListStore? _socialListStore;
+    private SocialListPreferences _socialLists;
     private readonly Func<string, MumboApiClient> _clientFactory;
     private readonly TimeSpan _presencePollInterval;
     private readonly ReconnectPolicy _eventReconnectPolicy;
@@ -212,6 +214,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private const int MaxCachedUserAvatars = 128;
     private readonly Dictionary<string, (byte[] Data, string? ETag)> _userAvatarCacheByKey = new(StringComparer.Ordinal);
     private readonly LinkedList<string> _userAvatarCacheLru = new();
+    private readonly Dictionary<string, UserProfile> _userProfilesById = new(StringComparer.Ordinal);
     private string? _focusedDirectPeerIdentity;
     private Func<string, string?>? _socialAliasProvider;
     private readonly record struct SessionScopeSnapshot(
@@ -322,12 +325,15 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         TimeSpan? presencePollInterval = null,
         IAudioDevicePreferenceStore? audioDevicePreferenceStore = null,
         IAudioDeviceEnumerator? audioDeviceEnumerator = null,
-        MumboAttachmentCache? attachmentCache = null)
+        MumboAttachmentCache? attachmentCache = null,
+        ISocialListStore? socialListStore = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _bookmarkStore = bookmarkStore;
         _audioDevicePreferenceStore = audioDevicePreferenceStore;
         _audioDeviceEnumerator = audioDeviceEnumerator;
+        _socialListStore = socialListStore;
+        _socialLists = LoadSocialListsSafe(socialListStore);
         _attachmentCache = attachmentCache ?? new MumboAttachmentCache();
         _clientFactory = clientFactory ?? (url => new MumboApiClient(url));
         TimeSpan resolvedInterval = presencePollInterval ?? DefaultPresencePollInterval;
@@ -3033,9 +3039,184 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         return uploaded;
     }
 
+    /// <summary>Gets whether a voice call session is currently active or connecting.</summary>
+    public bool IsVoiceCallActive =>
+        VoiceState is VoiceConnectionState.Connected
+            or VoiceConnectionState.Connecting
+            or VoiceConnectionState.Reconnecting;
+
     /// <summary>
-    /// Downloads an authenticated attachment variant (<c>thumb</c> or <c>original</c>),
+    /// Computes whether Live Photo playback should start muted by default
+    /// (always muted during an active voice call, when deafened, or on hover preview).
+    /// </summary>
+    public bool ShouldMuteLivePhotoByDefault(bool isHoverTriggered = true) =>
+        LivePhotoPlaybackAudioPolicy.ShouldDefaultMuted(IsVoiceCallActive, IsDeafened, isHoverTriggered);
+
+    /// <summary>
+    /// Uploads a Live Photo companion video (<c>video/mp4</c> or <c>video/quicktime</c>) for an existing
+    /// attachment using the in-memory channel join JWT without logging IDs, peer identities, URLs, or tokens.
+    /// </summary>
+    public async Task<AttachmentResponse> UploadPendingLiveVideoAsync(
+        string attachmentId,
+        byte[] data,
+        string mimeType,
+        CancellationToken cancellationToken = default)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
+        }
+
+        MumboApiClient client = RequireClient();
+        string token = RequireJoinToken();
+        string serverKey = client.BaseUri.AbsoluteUri;
+        string identity = _activeBookmark?.Identity ?? string.Empty;
+
+        try
+        {
+            AttachmentResponse updated = await client.UploadAttachmentLiveVideoAsync(
+                attachmentId: attachmentId,
+                data: data,
+                mimeType: mimeType,
+                bearerToken: token,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            RememberAttachmentMetadata(updated);
+            return updated;
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Downloads a Live Photo companion video (<c>variant=live_video</c>) into the bounded
+    /// <c>0700</c>/<c>0600</c> temp-disk cache (cleared on channel/server/identity switch &amp; dispose).
+    /// Transitions <c>410 Gone</c> to terminal expired state without logging or toasts.
+    /// </summary>
+    public async Task<string?> LoadLiveVideoFileAsync(
+        string attachmentId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
+        }
+
+        long epoch = Volatile.Read(ref _attachmentSessionEpoch);
+        MumboApiClient? client = _apiClient;
+        string? token = GetActiveJoinToken();
+        string serverKey = client?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+        string identity = _activeBookmark?.Identity ?? string.Empty;
+
+        if (_attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity).IsExpired)
+        {
+            throw new MumboApiException(
+                System.Net.HttpStatusCode.Gone,
+                "attachment_expired",
+                ExpiredMediaLabel.EnglishTitle);
+        }
+
+        string? cachedPath = _attachmentCache.GetCachedLiveVideoFilePath(attachmentId, serverKey, identity);
+        if (!string.IsNullOrEmpty(cachedPath))
+        {
+            return cachedPath;
+        }
+
+        if (client is null || string.IsNullOrEmpty(token))
+        {
+            throw new InvalidOperationException("Join a channel to load Live Photo video.");
+        }
+
+        AttachmentDownloadResult result;
+        try
+        {
+            result = await client.DownloadAttachmentAsync(
+                attachmentId: attachmentId,
+                bearerToken: token,
+                variant: AttachmentVariant.LiveVideo,
+                ifNoneMatch: null,
+                maxResponseBytes: AttachmentUploadLimits.MaxLiveVideoBytes,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            throw;
+        }
+
+        if (result.Data is null || result.Data.Length == 0 || string.IsNullOrWhiteSpace(result.MimeType))
+        {
+            throw new InvalidDataException("Live Photo video download returned empty data.");
+        }
+
+        if (Volatile.Read(ref _attachmentSessionEpoch) != epoch)
+        {
+            return null;
+        }
+
+        return _attachmentCache.StoreLiveVideoFile(
+            attachmentId,
+            result.Data,
+            result.MimeType,
+            serverUrl: serverKey,
+            identity: identity);
+    }
+
+    /// <summary>
+    /// Downloads a byte range of a Live Photo companion video (<c>variant=live_video</c>)
+    /// preserving HTTP <c>206 Partial Content</c> metadata and handling <c>410 Gone</c> cleanly.
+    /// </summary>
+    public async Task<AttachmentDownloadResult> LoadLiveVideoRangeAsync(
+        string attachmentId,
+        string? rangeHeader = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
+        }
+
+        MumboApiClient? client = _apiClient;
+        string? token = GetActiveJoinToken();
+        string serverKey = client?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+        string identity = _activeBookmark?.Identity ?? string.Empty;
+
+        if (_attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity).IsExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            return AttachmentDownloadResult.Expired();
+        }
+
+        if (client is null || string.IsNullOrEmpty(token))
+        {
+            throw new InvalidOperationException("Join a channel to load Live Photo video.");
+        }
+
+        try
+        {
+            return await client.DownloadAttachmentAsync(
+                attachmentId: attachmentId,
+                bearerToken: token,
+                variant: AttachmentVariant.LiveVideo,
+                ifNoneMatch: null,
+                maxResponseBytes: AttachmentUploadLimits.MaxLiveVideoBytes,
+                cancellationToken: cancellationToken,
+                rangeHeader: rangeHeader).ConfigureAwait(false);
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            return AttachmentDownloadResult.Expired();
+        }
+    }
+
+    /// <summary>
+    /// Downloads an authenticated attachment variant (<c>thumb</c>, <c>original</c>, or <c>live_video</c>),
     /// reusing <see cref="MumboAttachmentCache"/> with <c>If-None-Match</c> ETag revalidation.
+    /// Maps <c>410 Gone</c> (<c>attachment_expired</c>) to terminal expired state without toast spam or secret logging.
     /// </summary>
     public async Task<byte[]> LoadAttachmentBytesAsync(
         string attachmentId,
@@ -3053,12 +3234,22 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         string serverKey = client?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
         string identity = _activeBookmark?.Identity ?? string.Empty;
 
-        bool hasCached = _attachmentCache.TryGet(
-            attachmentId,
-            variant,
-            out CachedAttachmentEntry? cached,
-            serverUrl: serverKey,
-            identity: identity);
+        if (_attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity).IsExpired)
+        {
+            throw new MumboApiException(
+                System.Net.HttpStatusCode.Gone,
+                "attachment_expired",
+                ExpiredMediaLabel.EnglishTitle);
+        }
+
+        CachedAttachmentEntry? cached = null;
+        bool hasCached = variant != AttachmentVariant.LiveVideo
+            && _attachmentCache.TryGet(
+                attachmentId,
+                variant,
+                out cached,
+                serverUrl: serverKey,
+                identity: identity);
 
         if (client is null || string.IsNullOrEmpty(token))
         {
@@ -3070,27 +3261,36 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             throw new InvalidOperationException("Join a channel to load image attachments.");
         }
 
-        AttachmentDownloadResult result = await client.DownloadAttachmentAsync(
-            attachmentId: attachmentId,
-            bearerToken: token,
-            variant: variant,
-            ifNoneMatch: hasCached ? cached?.ETag : null,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
-
-        if (result.IsNotModified)
+        AttachmentDownloadResult result;
+        try
         {
-            if (hasCached && cached is not null)
-            {
-                return cached.Data;
-            }
-
-            // Server returned 304 without a local entry; refetch unconditionally once.
             result = await client.DownloadAttachmentAsync(
                 attachmentId: attachmentId,
                 bearerToken: token,
                 variant: variant,
-                ifNoneMatch: null,
+                ifNoneMatch: hasCached ? cached?.ETag : null,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (result.IsNotModified)
+            {
+                if (hasCached && cached is not null)
+                {
+                    return cached.Data;
+                }
+
+                // Server returned 304 without a local entry; refetch unconditionally once.
+                result = await client.DownloadAttachmentAsync(
+                    attachmentId: attachmentId,
+                    bearerToken: token,
+                    variant: variant,
+                    ifNoneMatch: null,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            throw;
         }
 
         if (result.Data is null || string.IsNullOrWhiteSpace(result.MimeType))
@@ -3098,7 +3298,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             throw new InvalidDataException("Attachment download returned empty data.");
         }
 
-        if (Volatile.Read(ref _attachmentSessionEpoch) == epoch)
+        if (variant != AttachmentVariant.LiveVideo && Volatile.Read(ref _attachmentSessionEpoch) == epoch)
         {
             _attachmentCache.Set(
                 attachmentId,
@@ -3476,6 +3676,316 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         if (removed)
         {
             RebuildParticipantsByChannel();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Local-Only Social Lists (Friends, Ignore, Aliases, Notes)
+    // -------------------------------------------------------------------------
+
+    /// <summary>Optional persistence store backing local-only social lists.</summary>
+    public ISocialListStore? SocialListStore => _socialListStore;
+
+    /// <summary>Returns a cloned snapshot of current local-only social list preferences.</summary>
+    public SocialListPreferences SocialLists
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _socialLists.Clone();
+            }
+        }
+    }
+
+    public bool IsFriend(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.IsFriend(identity);
+        }
+    }
+
+    public bool IsIgnored(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.IsIgnored(identity);
+        }
+    }
+
+    public string? GetLocalAlias(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.GetAlias(identity);
+        }
+    }
+
+    public string? GetLocalNote(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.GetNote(identity);
+        }
+    }
+
+    public SocialEntry? GetSocialEntry(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.GetEntry(identity);
+        }
+    }
+
+    /// <summary>
+    /// Resolves a user's display name using precedence:
+    /// local alias -&gt; <paramref name="fallbackDisplayName"/> -&gt; <paramref name="identity"/>.
+    /// </summary>
+    public string ResolveSocialDisplayName(string? identity, string? fallbackDisplayName = null)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.ResolveDisplayName(identity, fallbackDisplayName);
+        }
+    }
+
+    /// <summary>
+    /// Toggles friend status for a non-local user and returns the resulting friend state.
+    /// Returns <see langword="false"/> without mutating if <paramref name="identity"/> is blank or self.
+    /// </summary>
+    public bool ToggleFriend(string identity, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return false;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        bool nextFriendState = false;
+        lock (_stateSync)
+        {
+            if (IsSelfIdentityLocked(key))
+            {
+                return false;
+            }
+
+            nextFriendState = !_socialLists.IsFriend(key);
+            if (_socialLists.SetFriend(key, nextFriendState, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+
+        return nextFriendState;
+    }
+
+    /// <summary>
+    /// Toggles ignore status for a non-local user and returns the resulting ignored state.
+    /// Returns <see langword="false"/> without mutating if <paramref name="identity"/> is blank or self.
+    /// </summary>
+    public bool ToggleIgnored(string identity, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return false;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        bool nextIgnoredState = false;
+        lock (_stateSync)
+        {
+            if (IsSelfIdentityLocked(key))
+            {
+                return false;
+            }
+
+            nextIgnoredState = !_socialLists.IsIgnored(key);
+            if (_socialLists.SetIgnored(key, nextIgnoredState, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+
+        return nextIgnoredState;
+    }
+
+    public void SetFriend(string identity, bool isFriend, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (IsSelfIdentityLocked(key))
+            {
+                return;
+            }
+
+            if (_socialLists.SetFriend(key, isFriend, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    public void SetIgnored(string identity, bool isIgnored, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (IsSelfIdentityLocked(key))
+            {
+                return;
+            }
+
+            if (_socialLists.SetIgnored(key, isIgnored, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    public void SetIgnoreVoiceUnmuteOverride(string identity, bool unmuteOverride)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (_socialLists.SetIgnoreVoiceUnmuteOverride(key, unmuteOverride))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    public void SetLocalAliasAndNote(string identity, string? alias, string? note, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (_socialLists.SetAliasAndNote(key, alias, note, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    public void RemoveSocialEntry(string identity)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (_socialLists.RemoveEntry(key))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    private bool IsSelfIdentityLocked(string normalizedIdentity)
+    {
+        string? localIdentity = SocialEntry.NormalizeUserId(_activeBookmark?.Identity);
+        return localIdentity is not null
+            && string.Equals(localIdentity, normalizedIdentity, StringComparison.Ordinal);
+    }
+
+    private void CommitSocialLists(SocialListPreferences snapshot)
+    {
+        try
+        {
+            _socialListStore?.Save(snapshot);
+        }
+        catch
+        {
+            // Keep in-memory state responsive if disk persistence fails transiently.
+        }
+
+        OnPropertyChanged(nameof(SocialLists));
+        OnPropertyChanged(nameof(ParticipantsByChannel));
+    }
+
+    private static SocialListPreferences LoadSocialListsSafe(ISocialListStore? store)
+    {
+        if (store is null)
+        {
+            return SocialListPreferences.CreateEmpty();
+        }
+
+        try
+        {
+            SocialListPreferences loaded = store.Load() ?? SocialListPreferences.CreateEmpty();
+            SocialListPreferences copy = loaded.Clone();
+            copy.Prune();
+            return copy;
+        }
+        catch
+        {
+            return SocialListPreferences.CreateEmpty();
         }
     }
 
@@ -4940,6 +5450,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _lastSentDirectCursorByPeer.Clear();
             _userAvatarCacheByKey.Clear();
             _userAvatarCacheLru.Clear();
+            _userProfilesById.Clear();
             CancelAndClearDebounceCtsLocked(_channelCursorDebounceCts);
             CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
             _participantAudioPreferences.Clear();
@@ -6050,6 +6561,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _lastSentDirectCursorByPeer.Clear();
             _userAvatarCacheByKey.Clear();
             _userAvatarCacheLru.Clear();
+            _userProfilesById.Clear();
             CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
         }
 
@@ -7334,6 +7846,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _lastSentDirectCursorByPeer.Clear();
             _userAvatarCacheByKey.Clear();
             _userAvatarCacheLru.Clear();
+            _userProfilesById.Clear();
             CancelAndClearDebounceCtsLocked(_channelCursorDebounceCts);
             CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
         }
@@ -7872,14 +8385,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private IReadOnlyDictionary<string, string>? BuildSocialAliasSnapshot(IEnumerable<string> identities)
     {
         Func<string, string?>? provider;
+        SocialListPreferences socialSnapshot;
         lock (_stateSync)
         {
             provider = _socialAliasProvider;
-        }
-
-        if (provider is null)
-        {
-            return null;
+            socialSnapshot = _socialLists.Clone();
         }
 
         Dictionary<string, string>? aliases = null;
@@ -7891,7 +8401,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 continue;
             }
 
-            string? alias = ReadReceiptPolicy.NonEmptyTrimmed(provider(trimmed));
+            string? alias = provider is not null
+                ? ReadReceiptPolicy.NonEmptyTrimmed(provider(trimmed))
+                : null;
+            alias ??= socialSnapshot.GetAlias(trimmed);
             if (alias is null)
             {
                 continue;
@@ -8211,7 +8724,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             scope = CaptureSessionScopeUnderLock(_activeJoinToken);
-            cacheKey = $"{scope.ServerKey}|{scope.Identity}|{trimmedUser}";
+            cacheKey = UserProfileValidation.BuildAvatarCacheKey(scope.ServerKey, scope.Identity, trimmedUser);
             if (_userAvatarCacheByKey.TryGetValue(cacheKey, out var entry))
             {
                 cached = entry;
@@ -8290,6 +8803,347 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             return cached?.Data;
+        }
+    }
+
+    /// <summary>Snapshot of session-scoped cached user profiles keyed by user ID.</summary>
+    public IReadOnlyDictionary<string, UserProfile> UserProfilesById
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return new Dictionary<string, UserProfile>(_userProfilesById, StringComparer.Ordinal);
+            }
+        }
+    }
+
+    /// <summary>Returns the cached profile for <paramref name="userId"/> if loaded in the active scope.</summary>
+    public UserProfile? GetCachedUserProfile(string? userId)
+    {
+        string? trimmedUser = ReadReceiptPolicy.NonEmptyTrimmed(userId);
+        if (trimmedUser is null)
+        {
+            return null;
+        }
+
+        lock (_stateSync)
+        {
+            return _userProfilesById.TryGetValue(trimmedUser, out UserProfile? profile) ? profile : null;
+        }
+    }
+
+    /// <summary>
+    /// Fetches a user's profile via <c>GET /api/v1/users/{id}/profile</c>, caching strictly within the
+    /// active <c>(serverKey, identity, joinToken)</c> scope and discarding stale cross-scope responses.
+    /// </summary>
+    public async Task<UserProfile?> FetchUserProfileAsync(
+        string userId,
+        bool forceRefresh = false,
+        CancellationToken cancellationToken = default)
+    {
+        string validatedUser = UserProfileValidation.RequireValidUserId(userId);
+        SessionScopeSnapshot scope;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return null;
+            }
+
+            if (!forceRefresh && _userProfilesById.TryGetValue(validatedUser, out UserProfile? cached))
+            {
+                return cached;
+            }
+
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        UserProfile profile = await scope.Client!.GetUserProfileAsync(
+            validatedUser,
+            scope.JoinToken!,
+            cancellationToken).ConfigureAwait(false);
+
+        bool stored = false;
+        lock (_stateSync)
+        {
+            if (IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+            {
+                _userProfilesById[validatedUser] = profile;
+                stored = true;
+            }
+        }
+
+        if (stored)
+        {
+            OnPropertyChanged(nameof(UserProfilesById));
+        }
+
+        return profile;
+    }
+
+    /// <summary>
+    /// Validates and updates the authenticated user's own profile (display name and/or bio)
+    /// via <c>PATCH /api/v1/users/{id}/profile</c>.
+    /// </summary>
+    public async Task<UserProfile> UpdateSelfProfileAsync(
+        string? displayName,
+        string? bio,
+        CancellationToken cancellationToken = default)
+    {
+        string? validatedDisplayName = null;
+        if (displayName is not null)
+        {
+            UserProfileValidationResult nameResult = UserProfileValidation.ValidateDisplayName(displayName);
+            if (!nameResult.IsValid)
+            {
+                throw new UserProfileValidationException(nameResult.Error, nameResult.Message ?? "Invalid display name.");
+            }
+
+            validatedDisplayName = nameResult.NormalizedValue;
+        }
+
+        string? validatedBio = null;
+        if (bio is not null)
+        {
+            UserProfileValidationResult bioResult = UserProfileValidation.ValidateBio(bio);
+            if (!bioResult.IsValid)
+            {
+                throw new UserProfileValidationException(bioResult.Error, bioResult.Message ?? "Invalid bio.");
+            }
+
+            validatedBio = bioResult.NormalizedValue;
+        }
+
+        SessionScopeSnapshot scope;
+        string selfId;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken) || string.IsNullOrWhiteSpace(_activeBookmark?.Identity))
+            {
+                throw new InvalidOperationException("Join a voice channel on a connected server to edit your profile.");
+            }
+
+            selfId = UserProfileValidation.RequireValidUserId(_activeBookmark.Identity);
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        UserProfile updated = await scope.Client!.UpdateUserProfileAsync(
+            selfId,
+            new UpdateUserProfileRequest(DisplayName: validatedDisplayName, Bio: validatedBio),
+            scope.JoinToken!,
+            cancellationToken).ConfigureAwait(false);
+
+        bool stored = false;
+        lock (_stateSync)
+        {
+            if (IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+            {
+                _userProfilesById[selfId] = updated;
+                stored = true;
+            }
+        }
+
+        if (stored)
+        {
+            OnPropertyChanged(nameof(UserProfilesById));
+        }
+
+        return updated;
+    }
+
+    /// <summary>
+    /// Validates and uploads the authenticated user's own avatar via <c>PUT /api/v1/users/{id}/avatar</c>,
+    /// updating both the profile cache and session-scoped avatar byte cache on success.
+    /// </summary>
+    public async Task<AvatarUploadResponse> UploadSelfAvatarAsync(
+        byte[] data,
+        string contentType,
+        CancellationToken cancellationToken = default)
+    {
+        UserProfileValidationResult validation = UserProfileValidation.ValidateAvatarUpload(data, contentType);
+        if (!validation.IsValid)
+        {
+            throw new UserProfileValidationException(validation.Error, validation.Message ?? "Invalid avatar upload.");
+        }
+
+        SessionScopeSnapshot scope;
+        string selfId;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken) || string.IsNullOrWhiteSpace(_activeBookmark?.Identity))
+            {
+                throw new InvalidOperationException("Join a voice channel on a connected server to update your avatar.");
+            }
+
+            selfId = UserProfileValidation.RequireValidUserId(_activeBookmark.Identity);
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        AvatarUploadResponse uploaded = await scope.Client!.UploadUserAvatarAsync(
+            selfId,
+            data,
+            validation.NormalizedValue,
+            scope.JoinToken!,
+            cancellationToken).ConfigureAwait(false);
+
+        bool stored = false;
+        lock (_stateSync)
+        {
+            if (IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+            {
+                UserProfile existing = _userProfilesById.TryGetValue(selfId, out UserProfile? current)
+                    ? current
+                    : new UserProfile(UserId: selfId);
+                _userProfilesById[selfId] = existing with
+                {
+                    HasAvatar = true,
+                    AvatarETag = uploaded.ETag,
+                    AvatarMimeType = uploaded.ContentType,
+                    AvatarSizeBytes = uploaded.SizeBytes,
+                    UpdatedAt = uploaded.UpdatedAt,
+                };
+
+                string cacheKey = UserProfileValidation.BuildAvatarCacheKey(scope.ServerKey, scope.Identity, selfId);
+                byte[] copy = new byte[data.Length];
+                Buffer.BlockCopy(data, 0, copy, 0, data.Length);
+                _userAvatarCacheByKey[cacheKey] = (copy, uploaded.ETag);
+                _userAvatarCacheLru.Remove(cacheKey);
+                _userAvatarCacheLru.AddLast(cacheKey);
+                while (_userAvatarCacheLru.Count > MaxCachedUserAvatars && _userAvatarCacheLru.First is { } oldest)
+                {
+                    _userAvatarCacheLru.RemoveFirst();
+                    _userAvatarCacheByKey.Remove(oldest.Value);
+                }
+
+                stored = true;
+            }
+        }
+
+        if (stored)
+        {
+            OnPropertyChanged(nameof(UserProfilesById));
+        }
+
+        return uploaded;
+    }
+
+    /// <summary>
+    /// Deletes the authenticated user's own avatar via <c>DELETE /api/v1/users/{id}/avatar</c>
+    /// and evicts cached avatar bytes for self.
+    /// </summary>
+    public async Task DeleteSelfAvatarAsync(CancellationToken cancellationToken = default)
+    {
+        SessionScopeSnapshot scope;
+        string selfId;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken) || string.IsNullOrWhiteSpace(_activeBookmark?.Identity))
+            {
+                throw new InvalidOperationException("Join a voice channel on a connected server to remove your avatar.");
+            }
+
+            selfId = UserProfileValidation.RequireValidUserId(_activeBookmark.Identity);
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        await scope.Client!.DeleteUserAvatarAsync(selfId, scope.JoinToken!, cancellationToken)
+            .ConfigureAwait(false);
+
+        bool stored = false;
+        lock (_stateSync)
+        {
+            if (IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+            {
+                if (_userProfilesById.TryGetValue(selfId, out UserProfile? existing))
+                {
+                    _userProfilesById[selfId] = existing with
+                    {
+                        HasAvatar = false,
+                        AvatarETag = null,
+                        AvatarMimeType = null,
+                        AvatarSizeBytes = null,
+                    };
+                }
+
+                string cacheKey = UserProfileValidation.BuildAvatarCacheKey(scope.ServerKey, scope.Identity, selfId);
+                _userAvatarCacheByKey.Remove(cacheKey);
+                _userAvatarCacheLru.Remove(cacheKey);
+                stored = true;
+            }
+        }
+
+        if (stored)
+        {
+            OnPropertyChanged(nameof(UserProfilesById));
+        }
+    }
+
+    /// <summary>
+    /// Resets a target user's bio via <c>DELETE /api/v1/admin/users/{id}/bio</c> using an explicit
+    /// memory-only moderator/admin bearer token. Never falls back to the caller's regular join JWT.
+    /// </summary>
+    public async Task<AdminResetUserBioResponse> AdminResetUserBioAsync(
+        string targetUserId,
+        string? reason,
+        string adminBearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        string validatedTarget = UserProfileValidation.RequireValidUserId(targetUserId);
+        string trimmedToken = (adminBearerToken ?? string.Empty).Trim();
+        if (trimmedToken.Length == 0)
+        {
+            throw new MumboApiException(
+                System.Net.HttpStatusCode.Unauthorized,
+                "unauthorized",
+                "Moderator or admin bearer token is required.");
+        }
+
+        SessionScopeSnapshot scope;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null)
+            {
+                throw new InvalidOperationException("Connect to a server before resetting a user bio.");
+            }
+
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        try
+        {
+            AdminResetUserBioResponse response = await scope.Client!.AdminResetUserBioAsync(
+                validatedTarget,
+                reason,
+                trimmedToken,
+                cancellationToken).ConfigureAwait(false);
+
+            bool stored = false;
+            lock (_stateSync)
+            {
+                if (IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: false))
+                {
+                    _userProfilesById[validatedTarget] = response.Profile;
+                    stored = true;
+                }
+            }
+
+            if (stored)
+            {
+                OnPropertyChanged(nameof(UserProfilesById));
+            }
+
+            return response;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            string redacted = UserProfileValidation.RedactSecrets(ex.Message, trimmedToken);
+            if (ex is MumboApiException apiEx)
+            {
+                throw new MumboApiException(apiEx.StatusCode, apiEx.ErrorCode, redacted);
+            }
+
+            throw new InvalidOperationException(redacted);
         }
     }
 
@@ -9906,6 +10760,137 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             PushToast("Move failed", userMessage, ToastSeverity.Error);
             return new ParticipantMoveResult(false, ErrorCode: "move_failed", ErrorMessage: userMessage, UsedAdminFallback: true);
         }
+    }
+
+    /// <summary>
+    /// Redacted snapshot of the active SFrame E2EE configuration combined with active channel policy.
+    /// Never exposes raw key bytes or passphrases.
+    /// </summary>
+    public E2eeStatusSnapshot E2eeStatus
+    {
+        get
+        {
+            E2eeStatusSnapshot status = _transport.E2eeStatus;
+            bool requires = ActiveChannel?.E2eeEnabled == true;
+            return status.RequiresE2ee == requires
+                ? status
+                : status with { RequiresE2ee = requires };
+        }
+    }
+
+    /// <summary>
+    /// Configures SFrame E2EE key material on the voice transport.
+    /// Deterministically zeroizes <paramref name="keyBytes"/> before returning and never logs secrets.
+    /// </summary>
+    public async Task<E2eeStatusSnapshot> ConfigureE2eeAsync(
+        byte[] keyBytes,
+        E2eeMode mode,
+        E2eeKeyInputMode inputMode,
+        int keyIndex = 0,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(keyBytes);
+        try
+        {
+            if (mode == E2eeMode.None)
+            {
+                return await ClearE2eeKeysAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            int clampedIndex = E2eeKeyValidator.ClampKeyIndex(keyIndex);
+            int code = await _transport.SetE2eeKeyAsync(
+                keyBytes,
+                mode,
+                inputMode,
+                clampedIndex,
+                cancellationToken).ConfigureAwait(false);
+            E2eeStatusSnapshot snapshot = E2eeStatus;
+            OnPropertyChanged(nameof(E2eeStatus));
+
+            if (code == MumboVoiceNative.StatusOk)
+            {
+                PushToast("E2EE configured", $"{mode.ToDisplayName()} enabled (slot {clampedIndex}).", ToastSeverity.Success);
+            }
+            else
+            {
+                PushToast("E2EE configuration failed", E2eeKeyValidator.FormatNativeResultError(code), ToastSeverity.Error);
+            }
+
+            return snapshot;
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(keyBytes);
+        }
+    }
+
+    /// <summary>
+    /// Rotates SFrame E2EE key material on the voice transport.
+    /// Deterministically zeroizes <paramref name="keyBytes"/> before returning and never logs secrets.
+    /// </summary>
+    public async Task<E2eeStatusSnapshot> RotateE2eeKeyAsync(
+        byte[] keyBytes,
+        E2eeKeyInputMode inputMode = E2eeKeyInputMode.Passphrase,
+        int keyIndex = -1,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(keyBytes);
+        try
+        {
+            int code = await _transport.RotateE2eeKeyAsync(
+                keyBytes,
+                inputMode,
+                keyIndex,
+                cancellationToken).ConfigureAwait(false);
+            E2eeStatusSnapshot snapshot = E2eeStatus;
+            OnPropertyChanged(nameof(E2eeStatus));
+
+            if (code == MumboVoiceNative.StatusOk)
+            {
+                PushToast("E2EE key rotated", $"Rotated to epoch {snapshot.Epoch} (slot {snapshot.KeyIndex}).", ToastSeverity.Success);
+            }
+            else
+            {
+                PushToast("E2EE rotation failed", E2eeKeyValidator.FormatNativeResultError(code), ToastSeverity.Error);
+            }
+
+            return snapshot;
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(keyBytes);
+        }
+    }
+
+    /// <summary>Advances the SFrame key ratchet on the configured slot (RAM-only HKDF step).</summary>
+    public async Task<E2eeStatusSnapshot> RatchetE2eeKeyAsync(
+        int keyIndex = -1,
+        CancellationToken cancellationToken = default)
+    {
+        int code = await _transport.RatchetE2eeKeyAsync(keyIndex, cancellationToken).ConfigureAwait(false);
+        E2eeStatusSnapshot snapshot = E2eeStatus;
+        OnPropertyChanged(nameof(E2eeStatus));
+
+        if (code == MumboVoiceNative.StatusOk)
+        {
+            PushToast("E2EE key ratcheted", $"Advanced to epoch {snapshot.Epoch} (slot {snapshot.KeyIndex}).", ToastSeverity.Success);
+        }
+        else
+        {
+            PushToast("E2EE ratchet failed", E2eeKeyValidator.FormatNativeResultError(code), ToastSeverity.Error);
+        }
+
+        return snapshot;
+    }
+
+    /// <summary>Clears and zeroizes all in-memory SFrame E2EE key material.</summary>
+    public async Task<E2eeStatusSnapshot> ClearE2eeKeysAsync(CancellationToken cancellationToken = default)
+    {
+        _ = await _transport.ClearE2eeKeysAsync(cancellationToken).ConfigureAwait(false);
+        E2eeStatusSnapshot snapshot = E2eeStatus;
+        OnPropertyChanged(nameof(E2eeStatus));
+        PushToast("E2EE keys cleared", "All in-memory SFrame keys have been wiped.", ToastSeverity.Info);
+        return snapshot;
     }
 }
 

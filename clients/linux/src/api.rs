@@ -15,18 +15,32 @@ use mumbo_core::{
     ApiErrorEnvelope, Channel, ChannelsResponse, CreateChannelRequest, HealthResponse,
     JoinTokenRequest, JoinTokenResponse, PresenceParticipant, PresenceResponse, ServerInfo,
 };
+pub use mumbo_core::{
+    SetTypingRequest, TypingStatusResponse, TypingUpdatedEvent, TypingUpdatedPayload,
+    TYPING_UPDATED_EVENT_TYPE,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::attachments::{
-    build_multipart_upload_body, generate_multipart_boundary, is_valid_attachment_id,
-    normalize_image_mime_type, AttachmentDownloadResult, AttachmentResponse, AttachmentVariant,
-    CreateMessageRequest, MessageDto, MessageListResponse, MessageMutationResponse,
-    MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_DOWNLOAD_BYTES, MAX_UPLOAD_BYTES,
+    build_multipart_upload_body, generate_multipart_boundary, is_iso_bmff_video,
+    is_valid_attachment_id, normalize_image_mime_type, normalize_live_video_mime_type,
+    AttachmentDownloadResult, AttachmentResponse, AttachmentVariant, CreateMessageRequest,
+    MessageDto, MessageListResponse, MessageMutationResponse, MAX_ATTACHMENTS_PER_MESSAGE,
+    MAX_ATTACHMENT_DOWNLOAD_BYTES, MAX_LIVE_VIDEO_BYTES, MAX_LIVE_VIDEO_DOWNLOAD_BYTES,
+    MAX_UPLOAD_BYTES,
 };
 
 fn default_true() -> bool {
     true
+}
+
+/// Optional server retention policy advertised on `GET /api/v1/server`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPolicyInfo {
+    pub message_retention_seconds: i64,
+    pub attachment_retention_seconds: i64,
+    pub max_retention_seconds: i64,
 }
 
 /// Optional server-level capability metadata parsed alongside [`ServerInfo`]
@@ -35,6 +49,8 @@ fn default_true() -> bool {
 pub struct ServerCapabilities {
     #[serde(default)]
     pub server_loopback_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_policy: Option<RetentionPolicyInfo>,
 }
 
 /// Request payload for `POST /api/v1/loopback/session`.
@@ -206,6 +222,18 @@ pub fn is_move_permission_denied(err: &ApiError) -> bool {
     )
 }
 
+/// Returns `true` when `err` indicates an expired attachment (`410 Gone` / `attachment_expired`).
+pub fn is_attachment_expired_error(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::Http {
+            status: 410,
+            code,
+            ..
+        } if code.is_empty() || code == "http_error" || code == "attachment_expired"
+    )
+}
+
 /// Classifies `403 channel_password_required` / `invalid_channel_password` errors.
 pub fn channel_password_error(err: &ApiError) -> Option<ChannelPasswordError> {
     match err {
@@ -371,6 +399,7 @@ pub const SSE_EVENT_PRESENCE_UPDATED: &str = "presence_updated";
 pub const SSE_EVENT_MESSAGE_CREATED: &str = "message_created";
 pub const SSE_EVENT_DIRECT_MESSAGE_CREATED: &str = DIRECT_MESSAGE_CREATED_EVENT_TYPE;
 pub const SSE_EVENT_READ_CURSOR_UPDATED: &str = "read_cursor_updated";
+pub const SSE_EVENT_TYPING_UPDATED: &str = TYPING_UPDATED_EVENT_TYPE;
 pub const SSE_EVENT_LIVE_STREAM_STARTED: &str = "live_stream_started";
 pub const SSE_EVENT_LIVE_STREAM_UPDATED: &str = "live_stream_updated";
 pub const SSE_EVENT_LIVE_STREAM_ENDED: &str = "live_stream_ended";
@@ -630,6 +659,9 @@ pub enum DecodedSseEvent {
     },
     ReadCursorUpdated {
         event: ReadCursorUpdatedEvent,
+    },
+    TypingUpdated {
+        event: TypingUpdatedEvent,
     },
     LiveStreamStarted {
         live_stream: LiveStream,
@@ -919,6 +951,37 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
             let event: ReadCursorUpdatedEvent = serde_json::from_value(payload).ok()?;
             Some(DecodedSseEvent::ReadCursorUpdated { event })
         }
+        SSE_EVENT_TYPING_UPDATED => {
+            let mut event: TypingUpdatedEvent = serde_json::from_value(payload).ok()?;
+            let scope = event.typing.scope.trim();
+            if scope != "channel" && scope != "direct" {
+                return None;
+            }
+            if event.typing.identity.trim().is_empty() {
+                return None;
+            }
+            if scope == "channel" {
+                let ch_id = event
+                    .typing
+                    .channel_id
+                    .as_deref()
+                    .or(event.channel_id.as_deref())
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())?
+                    .to_string();
+                event.typing.channel_id = Some(ch_id);
+            } else if event
+                .typing
+                .peer_identity
+                .as_deref()
+                .is_none_or(|p| p.trim().is_empty())
+            {
+                return None;
+            }
+            // Ephemeral typing frames never carry a public replay cursor.
+            event.id = 0;
+            Some(DecodedSseEvent::TypingUpdated { event })
+        }
         SSE_EVENT_LIVE_STREAM_STARTED
         | SSE_EVENT_LIVE_STREAM_UPDATED
         | SSE_EVENT_LIVE_STREAM_ENDED => {
@@ -938,10 +1001,13 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
     }
 }
 
-/// Returns `false` for ephemeral private SSE events (such as `direct_message_created`)
-/// so they never advance the public reconnect cursor `Last-Event-ID`.
+/// Returns `false` for ephemeral private SSE events (such as `direct_message_created`
+/// and `typing_updated`) so they never advance the public reconnect cursor `Last-Event-ID`.
 pub fn should_advance_public_event_id(event: &DecodedSseEvent) -> bool {
-    !matches!(event, DecodedSseEvent::DirectMessageCreated { .. })
+    !matches!(
+        event,
+        DecodedSseEvent::DirectMessageCreated { .. } | DecodedSseEvent::TypingUpdated { .. }
+    )
 }
 
 /// Returns `true` when the server rejected `Last-Event-ID` with HTTP 400 so the
@@ -1166,7 +1232,8 @@ impl SseEventReader {
     fn enqueue_frame(&mut self, frame: SseFrame, is_eof_partial: bool) {
         let decoded = decode_sse_frame(&frame);
         let may_advance_id = decoded.as_ref().is_none_or(should_advance_public_event_id)
-            && frame.event.as_deref().map(str::trim) != Some(SSE_EVENT_DIRECT_MESSAGE_CREATED);
+            && frame.event.as_deref().map(str::trim) != Some(SSE_EVENT_DIRECT_MESSAGE_CREATED)
+            && frame.event.as_deref().map(str::trim) != Some(SSE_EVENT_TYPING_UPDATED);
         // Only advance the cursor for truncated EOF frames (missing terminating
         // blank line) when the payload actually decoded cleanly, so reconnect
         // replays any cut-off event. Ephemeral private DM events never advance it.
@@ -1188,6 +1255,50 @@ impl SseEventReader {
 
 fn is_valid_numeric_event_id(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
+fn decode_base64url_no_pad(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Best-effort extraction of the `sub` claim from a 3-segment JWT payload for
+/// client-side self-target validation (never logs the token or claim).
+fn extract_jwt_subject(token: &str) -> Option<String> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let decoded = decode_base64url_no_pad(payload_b64)?;
+    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    value
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn read_http_header_bytes<R: Read>(reader: &mut R) -> Result<(Vec<u8>, Vec<u8>), ApiError> {
@@ -1579,7 +1690,7 @@ impl HttpTransport for StdHttpTransport {
         let max_bytes = request
             .max_response_bytes
             .unwrap_or(MAX_RESPONSE_BYTES)
-            .min(MAX_ATTACHMENT_DOWNLOAD_BYTES);
+            .min(MAX_LIVE_VIDEO_DOWNLOAD_BYTES);
         let mut buf = Vec::new();
         stream
             .take((max_bytes + 1) as u64)
@@ -1895,8 +2006,13 @@ impl MumboApiClient {
         }
         let info: ServerInfo = serde_json::from_value(raw.clone())
             .map_err(|err| ApiError::Json(format!("decode server info: {err}")))?;
+        let retention_policy = raw
+            .get("retention_policy")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value::<RetentionPolicyInfo>(v.clone()).ok());
         let caps = ServerCapabilities {
             server_loopback_enabled: raw.get("server_loopback_enabled").and_then(|v| v.as_bool()),
+            retention_policy,
         };
         Ok((info, caps))
     }
@@ -2368,13 +2484,87 @@ impl MumboApiClient {
         decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
     }
 
-    /// `GET /api/v1/attachments/{id}?variant=original|thumb` with `ETag` / `304` support.
+    /// `PUT /api/v1/attachments/{id}/live-video` (requires uploader bearer join JWT).
+    /// Validates `video/mp4` / `video/quicktime`, ISO BMFF `ftyp`, and `15 MiB` cap.
+    pub fn upload_attachment_live_video(
+        &self,
+        bearer_token: &str,
+        attachment_id: &str,
+        bytes: &[u8],
+        mime_type: &str,
+    ) -> Result<AttachmentResponse, ApiError> {
+        let auth_header = build_bearer_header(bearer_token)?;
+        let trimmed_id = attachment_id.trim();
+        if !is_valid_attachment_id(trimmed_id) {
+            return Err(ApiError::InvalidArgument(
+                "invalid attachment id format".to_string(),
+            ));
+        }
+        let canonical_mime = normalize_live_video_mime_type(mime_type).ok_or_else(|| {
+            ApiError::InvalidArgument(
+                "unsupported Live Photo video MIME type (expected video/mp4 or video/quicktime)"
+                    .to_string(),
+            )
+        })?;
+        if bytes.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "Live Photo video payload must not be empty".to_string(),
+            ));
+        }
+        if bytes.len() > MAX_LIVE_VIDEO_BYTES {
+            return Err(ApiError::InvalidArgument(
+                "Live Photo video exceeds 15 MiB upload limit".to_string(),
+            ));
+        }
+        if !is_iso_bmff_video(bytes) {
+            return Err(ApiError::InvalidArgument(
+                "Live Photo video payload is not a valid ISO BMFF container".to_string(),
+            ));
+        }
+
+        let resp = self.transport.send(&HttpRequest {
+            method: "PUT".to_string(),
+            url: format!(
+                "{}/api/v1/attachments/{trimmed_id}/live-video",
+                self.base_url
+            ),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Content-Type".to_string(), canonical_mime.to_string()),
+                ("Accept".to_string(), "application/json".to_string()),
+            ],
+            body: Some(bytes.to_vec()),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `GET /api/v1/attachments/{id}?variant=original|thumb|live_video` with `ETag` / `304` support.
     pub fn download_attachment(
         &self,
         bearer_token: &str,
         attachment_id: &str,
         variant: AttachmentVariant,
         if_none_match: Option<&str>,
+    ) -> Result<AttachmentDownloadResult, ApiError> {
+        self.download_attachment_with_range(
+            bearer_token,
+            attachment_id,
+            variant,
+            if_none_match,
+            None,
+        )
+    }
+
+    /// `GET /api/v1/attachments/{id}?variant=original|thumb|live_video` with optional
+    /// HTTP `Range` (`206 Partial Content`) support for `variant=live_video`.
+    pub fn download_attachment_with_range(
+        &self,
+        bearer_token: &str,
+        attachment_id: &str,
+        variant: AttachmentVariant,
+        if_none_match: Option<&str>,
+        range: Option<&str>,
     ) -> Result<AttachmentDownloadResult, ApiError> {
         let auth_header = build_bearer_header(bearer_token)?;
         let trimmed_id = attachment_id.trim();
@@ -2384,12 +2574,21 @@ impl MumboApiClient {
             ));
         }
 
+        let is_live_video = variant == AttachmentVariant::LiveVideo;
+        let accept = if is_live_video {
+            "video/mp4, video/quicktime"
+        } else {
+            "image/png, image/jpeg, image/webp, image/gif"
+        };
+        let max_bytes = if is_live_video {
+            MAX_LIVE_VIDEO_DOWNLOAD_BYTES
+        } else {
+            MAX_ATTACHMENT_DOWNLOAD_BYTES
+        };
+
         let mut headers = vec![
             ("Authorization".to_string(), auth_header),
-            (
-                "Accept".to_string(),
-                "image/png, image/jpeg, image/webp, image/gif".to_string(),
-            ),
+            ("Accept".to_string(), accept.to_string()),
         ];
         if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
             if has_ctl_char(etag) {
@@ -2398,6 +2597,22 @@ impl MumboApiClient {
                 ));
             }
             headers.push(("If-None-Match".to_string(), etag.to_string()));
+        }
+        if let Some(range_val) = range.map(str::trim).filter(|s| !s.is_empty()) {
+            if has_ctl_char(range_val) {
+                return Err(ApiError::InvalidArgument(
+                    "Range header must not contain control characters".to_string(),
+                ));
+            }
+            if !range_val
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bytes="))
+            {
+                return Err(ApiError::InvalidArgument(
+                    "Range header must use bytes= unit".to_string(),
+                ));
+            }
+            headers.push(("Range".to_string(), range_val.to_string()));
         }
 
         let url = format!(
@@ -2411,17 +2626,34 @@ impl MumboApiClient {
             url,
             headers,
             body: None,
-            max_response_bytes: Some(MAX_ATTACHMENT_DOWNLOAD_BYTES),
+            max_response_bytes: Some(max_bytes),
         })?;
 
         if resp.status == 304 {
             return Ok(AttachmentDownloadResult::NotModified);
         }
         ensure_success_with_secret(&resp, Some(bearer_token.trim()))?;
+        if resp.status != 200 && resp.status != 206 {
+            return Err(ApiError::Transport(format!(
+                "unexpected attachment HTTP status {}",
+                resp.status
+            )));
+        }
+        if resp.body.len() > max_bytes {
+            return Err(ApiError::Transport(
+                "attachment response exceeded maximum download size".to_string(),
+            ));
+        }
 
         let mime_type = resp
             .header("content-type")
-            .and_then(normalize_image_mime_type)
+            .and_then(|raw| {
+                if is_live_video {
+                    normalize_live_video_mime_type(raw)
+                } else {
+                    normalize_image_mime_type(raw)
+                }
+            })
             .ok_or_else(|| {
                 ApiError::Transport(
                     "attachment response returned unsupported MIME type".to_string(),
@@ -2877,6 +3109,79 @@ impl MumboApiClient {
             max_response_bytes: Some(MAX_RESPONSE_BYTES),
         })?;
         decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `POST /api/v1/channels/{id}/typing` (requires Bearer join JWT).
+    pub fn set_channel_typing(
+        &self,
+        channel_id: &str,
+        is_typing: bool,
+        bearer_token: &str,
+    ) -> Result<TypingStatusResponse, ApiError> {
+        let trimmed_channel = channel_id.trim();
+        if trimmed_channel.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed_channel);
+        let req = if is_typing {
+            SetTypingRequest::start()
+        } else {
+            SetTypingRequest::stop()
+        };
+        let body = serde_json::to_vec(&req)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/channels/{encoded}/typing", self.base_url),
+            headers: vec![("Authorization".to_string(), auth_header)],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `POST /api/v1/direct-messages/{identity}/typing` (requires Bearer join JWT,
+    /// `Cache-Control: no-store`, blank/self validation, zero logging of peer identity or state).
+    pub fn set_direct_typing(
+        &self,
+        peer_identity: &str,
+        is_typing: bool,
+        bearer_token: &str,
+    ) -> Result<TypingStatusResponse, ApiError> {
+        let trimmed_peer = peer_identity.trim();
+        if trimmed_peer.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "peer identity must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        if extract_jwt_subject(bearer_token.trim()).as_deref() == Some(trimmed_peer) {
+            return Err(ApiError::InvalidArgument(
+                "cannot send direct typing indicator to yourself".to_string(),
+            ));
+        }
+        let encoded = percent_encode_path_segment(trimmed_peer);
+        let req = if is_typing {
+            SetTypingRequest::start()
+        } else {
+            SetTypingRequest::stop()
+        };
+        let body = serde_json::to_vec(&req)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/direct-messages/{encoded}/typing", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secrets(&resp, &[Some(bearer_token.trim()), Some(trimmed_peer)])
     }
 
     /// Returns the SSE event-stream URL (`GET /api/v1/events`).
@@ -5151,5 +5456,358 @@ mod tests {
             Some("42"),
             "direct_message_created must never advance public Last-Event-ID even if id is non-zero"
         );
+    }
+
+    #[test]
+    fn server_capabilities_parses_optional_retention_policy() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{
+                    "name":"Studio",
+                    "version":"1.0.0",
+                    "protocol_version":"1",
+                    "livekit_url":"wss://live.example.com",
+                    "root_channel_id":"root",
+                    "channel_count":2,
+                    "server_loopback_enabled":true,
+                    "retention_policy":{
+                        "message_retention_seconds":2592000,
+                        "attachment_retention_seconds":604800,
+                        "max_retention_seconds":7776000
+                    }
+                }"#,
+            ),
+            json_response(
+                200,
+                r#"{
+                    "name":"Legacy",
+                    "version":"0.9.0",
+                    "protocol_version":"1",
+                    "root_channel_id":"root",
+                    "channel_count":1
+                }"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock).unwrap();
+        let (_info, caps) = client.server_info_with_capabilities().expect("with policy");
+        assert_eq!(
+            caps.retention_policy,
+            Some(RetentionPolicyInfo {
+                message_retention_seconds: 2_592_000,
+                attachment_retention_seconds: 604_800,
+                max_retention_seconds: 7_776_000,
+            })
+        );
+        let (_info2, legacy_caps) = client
+            .server_info_with_capabilities()
+            .expect("without policy");
+        assert_eq!(legacy_caps.retention_policy, None);
+    }
+
+    #[test]
+    fn live_video_download_range_mime_upload_and_410_expired_redaction() {
+        let att_id = "att_0123456789abcdef0123456789abcdef";
+        let ftyp = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+        let secret = "live-video-secret-jwt-value";
+
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            // 206 Partial Content for video/mp4
+            HttpResponse {
+                status: 206,
+                headers: vec![
+                    ("Content-Type".to_string(), "video/mp4".to_string()),
+                    ("ETag".to_string(), "\"lv-1\"".to_string()),
+                ],
+                body: ftyp.clone(),
+            },
+            // Reject SVG on live_video variant
+            HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".to_string(), "image/svg+xml".to_string())],
+                body: b"<svg/>".to_vec(),
+            },
+            // 410 Gone attachment_expired echoing secret token
+            HttpResponse {
+                status: 410,
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: format!(
+                    r#"{{"error":{{"code":"attachment_expired","message":"expired for {secret}"}}}}"#
+                )
+                .into_bytes(),
+            },
+            // PUT live-video 200 OK
+            json_response(
+                200,
+                &format!(
+                    r#"{{
+                        "id":"{att_id}",
+                        "mime_type":"image/jpeg",
+                        "width":1200,
+                        "height":900,
+                        "size_bytes":100000,
+                        "url":"/api/v1/attachments/{att_id}?variant=original",
+                        "thumb_url":"/api/v1/attachments/{att_id}?variant=thumb",
+                        "media_kind":"live_photo",
+                        "live_video_mime_type":"video/mp4",
+                        "live_video_size_bytes":24,
+                        "live_video_duration_ms":2000,
+                        "live_video_url":"/api/v1/attachments/{att_id}?variant=live_video",
+                        "created_at":"2026-12-26T00:00:00Z"
+                    }}"#
+                ),
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock.clone()).unwrap();
+
+        match client
+            .download_attachment_with_range(
+                secret,
+                att_id,
+                AttachmentVariant::LiveVideo,
+                None,
+                Some("bytes=0-23"),
+            )
+            .expect("206 live video")
+        {
+            AttachmentDownloadResult::Data {
+                bytes,
+                mime_type,
+                etag,
+            } => {
+                assert_eq!(bytes, ftyp);
+                assert_eq!(mime_type, "video/mp4");
+                assert_eq!(etag.as_deref(), Some("\"lv-1\""));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let svg_err = client
+            .download_attachment_with_range(
+                secret,
+                att_id,
+                AttachmentVariant::LiveVideo,
+                None,
+                None,
+            )
+            .expect_err("must reject svg");
+        assert!(svg_err.to_string().contains("unsupported MIME type"));
+
+        let expired_err = client
+            .download_attachment_with_range(
+                secret,
+                att_id,
+                AttachmentVariant::LiveVideo,
+                None,
+                None,
+            )
+            .expect_err("must return 410");
+        assert!(is_attachment_expired_error(&expired_err));
+        assert!(!expired_err.to_string().contains(secret));
+
+        // Reject control chars in Range header and non-bytes unit.
+        assert!(client
+            .download_attachment_with_range(
+                secret,
+                att_id,
+                AttachmentVariant::LiveVideo,
+                None,
+                Some("bytes=0-1\r\nX-Bad: 1"),
+            )
+            .is_err());
+        assert!(client
+            .download_attachment_with_range(
+                secret,
+                att_id,
+                AttachmentVariant::LiveVideo,
+                None,
+                Some("items=0-1"),
+            )
+            .is_err());
+
+        // Reject unsupported MIME and non-BMFF payload on upload.
+        assert!(client
+            .upload_attachment_live_video(secret, att_id, &ftyp, "text/html")
+            .is_err());
+        assert!(client
+            .upload_attachment_live_video(secret, att_id, b"<svg/>", "video/mp4")
+            .is_err());
+
+        let uploaded = client
+            .upload_attachment_live_video(secret, att_id, &ftyp, "video/mp4")
+            .expect("upload live video");
+        assert!(uploaded.is_live_photo());
+        assert_eq!(uploaded.live_video_duration_ms, Some(2_000));
+
+        let recorded = mock.recorded();
+        assert!(recorded[0]
+            .url
+            .ends_with(&format!("/api/v1/attachments/{att_id}?variant=live_video")));
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Range" && v == "bytes=0-23"));
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Accept" && v == "video/mp4, video/quicktime"));
+        assert_eq!(recorded[3].method, "PUT");
+        assert!(recorded[3]
+            .url
+            .ends_with(&format!("/api/v1/attachments/{att_id}/live-video")));
+    }
+
+    #[test]
+    fn typing_http_requests_enforce_auth_no_store_and_blank_self_guards() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"scope":"channel","channel_id":"root","identity":"alice","is_typing":true,"expires_at":"2026-12-26T09:00:06Z"}"#.to_vec(),
+            },
+            HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"scope":"direct","peer_identity":"bob","identity":"alice","is_typing":false}"#.to_vec(),
+            },
+            HttpResponse {
+                status: 400,
+                headers: Vec::new(),
+                body: br#"{"error":{"code":"bad","message":"peer bob rejected token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.sig"}}"#.to_vec(),
+            },
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock.clone()).unwrap();
+        // JWT payload {"sub":"alice"}
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2ln";
+
+        // Blank channel, blank peer, and self-DM rejected offline.
+        assert!(client.set_channel_typing("  ", true, jwt).is_err());
+        assert!(client.set_direct_typing("  ", true, jwt).is_err());
+        assert!(client.set_direct_typing("alice", true, jwt).is_err());
+        assert!(client.set_channel_typing("root", true, "  ").is_err());
+
+        let ch_resp = client
+            .set_channel_typing("room/a b", true, jwt)
+            .expect("channel typing");
+        assert_eq!(ch_resp.scope, "channel");
+        assert!(ch_resp.is_typing);
+
+        let dm_resp = client
+            .set_direct_typing("bob", false, jwt)
+            .expect("direct typing");
+        assert_eq!(dm_resp.scope, "direct");
+        assert!(!dm_resp.is_typing);
+
+        // Errors redact both bearer token and DM peer identity.
+        let err = client
+            .set_direct_typing("bob", true, jwt)
+            .expect_err("should fail")
+            .to_string();
+        assert!(!err.contains("bob"), "DM peer leaked in error: {err}");
+        assert!(!err.contains(jwt), "JWT leaked in error: {err}");
+
+        let recorded = mock.recorded();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].method, "POST");
+        assert!(recorded[0]
+            .url
+            .ends_with("/api/v1/channels/room%2Fa%20b/typing"));
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == &format!("Bearer {jwt}")));
+        assert_eq!(
+            serde_json::from_slice::<SetTypingRequest>(recorded[0].body.as_deref().unwrap())
+                .unwrap()
+                .is_typing,
+            Some(true)
+        );
+
+        assert_eq!(recorded[1].method, "POST");
+        assert!(recorded[1]
+            .url
+            .ends_with("/api/v1/direct-messages/bob/typing"));
+        assert!(recorded[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Cache-Control" && v == "no-store"));
+        assert!(recorded[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == &format!("Bearer {jwt}")));
+        assert_eq!(
+            serde_json::from_slice::<SetTypingRequest>(recorded[1].body.as_deref().unwrap())
+                .unwrap()
+                .is_typing,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn typing_updated_sse_decodes_and_never_advances_public_event_id() {
+        let ch_json = r#"{"id":42,"timestamp":"2026-12-26T09:00:00Z","type":"typing_updated","channel_id":"root","room_name":"mumbo-root","identity":"alice","typing":{"scope":"channel","identity":"alice","channel_id":"root","is_typing":true,"expires_at":"2026-12-26T09:00:06Z","updated_at":"2026-12-26T09:00:00Z","display_name":"Alice","has_avatar":true,"avatar_etag":"e1"}}"#;
+        let dm_json = r#"{"id":0,"timestamp":"2026-12-26T09:00:01Z","type":"typing_updated","identity":"bob","typing":{"scope":"direct","identity":"bob","peer_identity":"alice","is_typing":true,"expires_at":"2026-12-26T09:00:07Z","updated_at":"2026-12-26T09:00:01Z","display_name":"Bob","has_avatar":false}}"#;
+
+        let ch_ev = decode_sse_frame(&SseFrame {
+            id: Some("99".to_string()),
+            event: Some(SSE_EVENT_TYPING_UPDATED.to_string()),
+            data: ch_json.to_string(),
+        })
+        .expect("decode channel typing");
+        assert!(!should_advance_public_event_id(&ch_ev));
+        if let DecodedSseEvent::TypingUpdated { ref event } = ch_ev {
+            assert_eq!(event.id, 0);
+            assert_eq!(event.typing.channel_id.as_deref(), Some("root"));
+        } else {
+            panic!("expected TypingUpdated");
+        }
+
+        let dm_ev = decode_sse_frame(&SseFrame {
+            id: None,
+            event: Some(SSE_EVENT_TYPING_UPDATED.to_string()),
+            data: dm_json.to_string(),
+        })
+        .expect("decode direct typing");
+        assert!(!should_advance_public_event_id(&dm_ev));
+        if let DecodedSseEvent::TypingUpdated { ref event } = dm_ev {
+            let dbg = format!("{event:?}");
+            assert!(!dbg.contains("bob"));
+            assert!(!dbg.contains("alice"));
+            assert!(!dbg.contains("Bob"));
+        } else {
+            panic!("expected TypingUpdated");
+        }
+
+        // Malformed scopes or blank channel/peer rejected.
+        let bad_scope = decode_sse_frame(&SseFrame {
+            id: None,
+            event: Some(SSE_EVENT_TYPING_UPDATED.to_string()),
+            data: r#"{"id":0,"timestamp":"2026-12-26T09:00:01Z","type":"typing_updated","typing":{"scope":"group","identity":"bob","is_typing":true,"updated_at":"2026-12-26T09:00:01Z"}}"#.to_string(),
+        });
+        assert!(bad_scope.is_none());
+
+        // Stream cursor stays pinned at 10 even after channel/DM typing frames with id 99 / 0.
+        let stream = format!(
+            "id: 10\nevent: channel_deleted\ndata: {{\"type\":\"channel_deleted\",\"channel_id\":\"old\"}}\n\n\
+             id: 99\nevent: typing_updated\ndata: {ch_json}\n\n\
+             id: 0\nevent: typing_updated\ndata: {dm_json}\n\n"
+        );
+        let mut reader =
+            SseEventReader::from_reader(Box::new(Cursor::new(stream.into_bytes())), None);
+        assert!(matches!(
+            reader.next_event().unwrap(),
+            Some(DecodedSseEvent::ChannelDeleted { .. })
+        ));
+        assert_eq!(reader.last_event_id(), Some("10"));
+        assert!(matches!(
+            reader.next_event().unwrap(),
+            Some(DecodedSseEvent::TypingUpdated { .. })
+        ));
+        assert_eq!(reader.last_event_id(), Some("10"));
+        assert!(matches!(
+            reader.next_event().unwrap(),
+            Some(DecodedSseEvent::TypingUpdated { .. })
+        ));
+        assert_eq!(reader.last_event_id(), Some("10"));
     }
 }

@@ -140,6 +140,8 @@ public sealed partial class AudioMixerView : UserControl
 
     public event EventHandler? BackRequested;
 
+    public event EventHandler? EditRackRequested;
+
     public int BufferSizeFrames => _bufferSizeFrames;
 
     public string SelectedPreset => _selectedPreset;
@@ -360,6 +362,48 @@ public sealed partial class AudioMixerView : UserControl
 
     private void BackButton_Click(object sender, RoutedEventArgs e) =>
         BackRequested?.Invoke(this, EventArgs.Empty);
+
+    private void EditRackButton_Click(object sender, RoutedEventArgs e) =>
+        EditRackRequested?.Invoke(this, EventArgs.Empty);
+
+    /// <summary>
+    /// Synchronizes the compact DSP rack preset selector and active plugin count badge without raising <see cref="PresetChanged"/>.
+    /// </summary>
+    public void SetActiveRackPreset(string? presetIdOrName, int activeSlotCount)
+    {
+        if (EditRackLabel is not null)
+        {
+            EditRackLabel.Text = activeSlotCount > 0
+                ? $"Edit Rack ({activeSlotCount})…"
+                : "Edit Rack…";
+        }
+
+        AudioPluginPreset? preset = AudioPluginPresets.FindByIdOrName(presetIdOrName);
+        if (preset is null || PresetComboBox is null)
+        {
+            return;
+        }
+
+        bool prev = _isUpdating;
+        _isUpdating = true;
+        try
+        {
+            _selectedPreset = preset.Name;
+            for (int i = 0; i < PresetComboBox.Items.Count; i++)
+            {
+                if (PresetComboBox.Items[i] is ComboBoxItem { Tag: string tag }
+                    && string.Equals(tag, preset.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    PresetComboBox.SelectedIndex = i;
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            _isUpdating = prev;
+        }
+    }
 
     /// <summary>
     /// Builds the canonical track key for a remote participant identity.

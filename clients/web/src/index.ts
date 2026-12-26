@@ -4,7 +4,9 @@
  */
 
 import {
+  MAX_LIVE_VIDEO_BYTES,
   isAllowedAttachmentMimeType,
+  isAllowedLiveVideoMimeType,
   isValidAttachmentId,
   normalizeMimeType,
   redactSecretsFromError,
@@ -106,6 +108,12 @@ export interface HealthResponse {
   status: string;
 }
 
+export interface RetentionPolicyInfo {
+  message_retention_seconds: number;
+  attachment_retention_seconds: number;
+  max_retention_seconds: number;
+}
+
 export interface ServerInfo {
   name: string;
   version: string;
@@ -115,6 +123,7 @@ export interface ServerInfo {
   channel_count: number;
   mcp_endpoint?: string;
   server_loopback_enabled?: boolean;
+  retention_policy?: RetentionPolicyInfo;
 }
 
 export type E2EEMode = "none" | "sframe_shared_key" | "sframe_ratchet";
@@ -312,6 +321,46 @@ export interface ReadCursorUpdatedPayload {
   display_name?: string;
   has_avatar?: boolean;
   avatar_etag?: string;
+}
+
+/** Mirrors `SetTypingRequest` in `protocol/openapi.yaml` 1:1. */
+export interface SetTypingRequest {
+  is_typing?: boolean;
+}
+
+/** Mirrors `TypingStatusResponse` in `protocol/openapi.yaml` 1:1. */
+export interface TypingStatusResponse {
+  scope: "channel" | "direct";
+  channel_id?: string;
+  peer_identity?: string;
+  identity: string;
+  is_typing: boolean;
+  expires_at?: string;
+}
+
+/** Mirrors `TypingUpdatedPayload` in `protocol/openapi.yaml` 1:1. */
+export interface TypingUpdatedPayload {
+  scope: "channel" | "direct";
+  identity: string;
+  channel_id?: string;
+  peer_identity?: string;
+  is_typing: boolean;
+  expires_at?: string;
+  updated_at: string;
+  display_name?: string;
+  has_avatar?: boolean;
+  avatar_etag?: string;
+}
+
+/** Mirrors `TypingUpdatedEvent` in `protocol/openapi.yaml` 1:1. */
+export interface TypingUpdatedEvent {
+  id: 0;
+  timestamp: string;
+  type: "typing_updated";
+  channel_id?: string;
+  room_name?: string;
+  identity?: string;
+  typing: TypingUpdatedPayload;
 }
 
 /** Mirrors `ReadCursorUpdatedEvent` in `protocol/openapi.yaml` 1:1. */
@@ -586,6 +635,23 @@ export function flattenChannelTree(nodes: ChannelNode[], startDepth = 0): FlatCh
   };
   visit(nodes, startDepth);
   return rows;
+}
+
+function decodeJwtSubjectClaim(token: string): string | null {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3 || !parts[1]) return null;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+    if (typeof atob !== "function") return null;
+    const json = atob(padded);
+    const parsed = JSON.parse(json) as { sub?: unknown };
+    return typeof parsed.sub === "string" && parsed.sub.trim().length > 0
+      ? parsed.sub.trim()
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export class MumboAPIClient {
@@ -1087,6 +1153,87 @@ export class MumboAPIClient {
     };
   }
 
+  /**
+   * Broadcasts an ephemeral typing indicator in a channel.
+   * Mirrors `POST /api/v1/channels/{id}/typing`.
+   */
+  async setChannelTyping(
+    channelId: string,
+    isTyping: boolean,
+    bearerToken: string,
+  ): Promise<TypingStatusResponse> {
+    const trimmedChannel = channelId.trim();
+    if (!trimmedChannel) {
+      throw new MumboAPIError(400, "invalid_request", "Channel ID is required.");
+    }
+    const trimmedToken = bearerToken.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const payload: SetTypingRequest = { is_typing: Boolean(isTyping) };
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannel)}/typing`,
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as TypingStatusResponse;
+  }
+
+  /**
+   * Sends a strictly private ephemeral typing indicator to a direct-message peer.
+   * Mirrors `POST /api/v1/direct-messages/{identity}/typing` with `Cache-Control: no-store`,
+   * blank/self validation, and zero logging of peer identity or typing state.
+   */
+  async setDirectTyping(
+    peerIdentity: string,
+    isTyping: boolean,
+    bearerToken: string,
+    selfIdentity?: string,
+  ): Promise<TypingStatusResponse> {
+    const trimmedPeer = peerIdentity.trim();
+    if (!trimmedPeer) {
+      throw new MumboAPIError(400, "invalid_identity", "Peer identity is required.");
+    }
+    const trimmedToken = bearerToken.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const resolvedSelf = (selfIdentity?.trim() || decodeJwtSubjectClaim(trimmedToken) || "");
+    if (resolvedSelf && trimmedPeer === resolvedSelf) {
+      throw new MumboAPIError(400, "invalid_identity", "Cannot send typing indicator to yourself.");
+    }
+    const payload: SetTypingRequest = { is_typing: Boolean(isTyping) };
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/direct-messages/${encodeURIComponent(trimmedPeer)}/typing`,
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+          "Cache-Control": "no-store",
+        },
+        cache: "no-store",
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken, trimmedPeer]);
+    }
+    return (await res.json()) as TypingStatusResponse;
+  }
+
   async getChannel(id: string): Promise<Channel> {
     return this.request<Channel>("GET", `/api/v1/channels/${encodeURIComponent(id)}`);
   }
@@ -1429,12 +1576,62 @@ export class MumboAPIClient {
     return (await res.json()) as Attachment;
   }
 
+  async uploadAttachmentLiveVideo(options: {
+    attachmentId: string;
+    file: Blob;
+    token: string;
+    signal?: AbortSignal;
+  }): Promise<Attachment> {
+    if (!isValidAttachmentId(options.attachmentId)) {
+      throw new MumboAPIError(400, "invalid_attachment_id", "Invalid attachment ID format.");
+    }
+    const token = options.token.trim();
+    if (!token) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    if (options.file.size > MAX_LIVE_VIDEO_BYTES) {
+      throw new MumboAPIError(
+        413,
+        "attachment_too_large",
+        "Live Photo video exceeds the 15 MiB limit.",
+      );
+    }
+    const mimeType = normalizeMimeType(options.file.type ?? "");
+    if (!isAllowedLiveVideoMimeType(mimeType)) {
+      throw new MumboAPIError(
+        415,
+        "unsupported_media_type",
+        "Unsupported Live Photo video type. Use MP4 or QuickTime MOV.",
+      );
+    }
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/attachments/${encodeURIComponent(options.attachmentId)}/live-video`,
+      {
+        method: "PUT",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": mimeType,
+          Authorization: `Bearer ${token}`,
+        },
+        cache: "no-store",
+        body: options.file,
+        signal: options.signal,
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [token]);
+    }
+    return (await res.json()) as Attachment;
+  }
+
   async downloadAttachment(
     attachmentId: string,
     options: {
       token: string;
       variant?: AttachmentVariant;
       ifNoneMatch?: string | null;
+      range?: string | null;
       signal?: AbortSignal;
     },
   ): Promise<AttachmentDownloadResult> {
@@ -1445,12 +1642,18 @@ export class MumboAPIClient {
     if (!token) {
       throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
     }
-    const variant: AttachmentVariant = options.variant === "thumb" ? "thumb" : "original";
+    const variant: AttachmentVariant =
+      options.variant === "thumb" || options.variant === "live_video"
+        ? options.variant
+        : "original";
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
     };
     if (options.ifNoneMatch && options.ifNoneMatch.trim().length > 0) {
       headers["If-None-Match"] = options.ifNoneMatch.trim();
+    }
+    if (options.range && options.range.trim().length > 0) {
+      headers.Range = options.range.trim();
     }
 
     const res = await this.fetchImpl(
@@ -1472,13 +1675,21 @@ export class MumboAPIClient {
       };
     }
 
-    if (!res.ok) {
+    if (res.status !== 206 && !res.ok) {
       throw await this.parseAPIError(res, [token]);
     }
 
-    const data = await res.arrayBuffer();
     const mimeType =
       normalizeMimeType(res.headers.get("content-type") ?? "") || "application/octet-stream";
+    if (variant === "live_video" && !isAllowedLiveVideoMimeType(mimeType)) {
+      throw new MumboAPIError(
+        415,
+        "unsupported_media_type",
+        "Unsupported Live Photo video content type.",
+      );
+    }
+
+    const data = await res.arrayBuffer();
     const blob = typeof Blob !== "undefined" ? new Blob([data], { type: mimeType }) : undefined;
     return {
       status: "ok",
@@ -1488,6 +1699,8 @@ export class MumboAPIClient {
       blob,
       mimeType,
       eTag: res.headers.get("etag"),
+      isPartial: res.status === 206,
+      contentRange: res.headers.get("content-range"),
     };
   }
 
@@ -1819,6 +2032,8 @@ export {
   buildEventsStreamUrl,
   sanitizeLiveStream,
   sanitizeReadCursorPayload,
+  sanitizeTypingUpdatedPayload,
+  shouldAdvancePublicEventID,
 } from "./events.ts";
 export type {
   EventSourceFactory,
@@ -1930,6 +2145,7 @@ export type {
 } from "./loopback.ts";
 
 export {
+  ALLOWED_LIVE_VIDEO_MIME_TYPES,
   ATTACHMENT_ID_PATTERN,
   ATTACHMENT_UPLOAD_LIMITS,
   BoundedAttachmentObjectUrlCache,
@@ -1941,6 +2157,8 @@ export {
   GALLERY_MIN_ZOOM,
   GALLERY_ZOOM_STEP,
   IDLE_ORIGINAL_DOWNLOAD_STATE,
+  MAX_LIVE_VIDEO_BYTES,
+  MAX_LIVE_VIDEO_DURATION_MS,
   buildAttachmentCacheKey,
   buildJpegQualitySchedule,
   clampGalleryZoom,
@@ -1953,13 +2171,20 @@ export {
   formatAttachmentBytes,
   formatAttachmentDimensions,
   formatOriginalDownloadAriaLabel,
+  formatRetentionDuration,
   generateClientMessageUuid,
+  getExpiredMediaCopy,
   isAllowedAttachmentMimeType,
+  isAllowedLiveVideoMimeType,
+  isAttachmentExpiredError,
+  isHdrAttachment,
+  isLivePhotoAttachment,
   isValidAttachmentId,
   normalizeCacheServerUrl,
   normalizeMimeType,
   redactSecretsFromError,
   replaceFilenameExtension,
+  resolveLivePhotoAudioPolicy,
   sanitizeOriginalDownloadError,
   sanitizeUploadFilename,
   selectCompressionPlan,
@@ -1968,6 +2193,7 @@ export {
 } from "./attachments.ts";
 export type {
   AllowedAttachmentMimeType,
+  AllowedLiveVideoMimeType,
   Attachment,
   AttachmentCacheScope,
   AttachmentDownloadResult,
@@ -1979,8 +2205,11 @@ export type {
   CompressedImageResult,
   CompressionPlan,
   EagerOriginalDownloadQueueOptions,
+  ExpiredMediaCopy,
   ImageCompressionBitmapLike,
   ImageCompressionDeps,
+  LivePhotoAudioPolicy,
+  LivePhotoAudioPolicyInput,
   MessageMutationResponse,
   OriginalDownloadLoader,
   OriginalDownloadState,

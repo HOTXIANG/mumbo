@@ -6,13 +6,23 @@
  * and Node 22+/24+ native type stripping.
  */
 
-export type AttachmentVariant = "original" | "thumb";
+export type AttachmentVariant = "original" | "thumb" | "live_video";
 
 export type AllowedAttachmentMimeType =
   | "image/png"
   | "image/jpeg"
   | "image/webp"
   | "image/gif";
+
+export type AllowedLiveVideoMimeType = "video/mp4" | "video/quicktime";
+
+export const ALLOWED_LIVE_VIDEO_MIME_TYPES: readonly AllowedLiveVideoMimeType[] = Object.freeze([
+  "video/mp4",
+  "video/quicktime",
+] as const);
+
+export const MAX_LIVE_VIDEO_BYTES = 15 * 1024 * 1024;
+export const MAX_LIVE_VIDEO_DURATION_MS = 6000;
 
 /** Mirrors `AttachmentResponse` in protocol/openapi.yaml 1:1. */
 export interface Attachment {
@@ -23,6 +33,15 @@ export interface Attachment {
   size_bytes: number;
   url: string;
   thumb_url: string;
+  encrypted?: boolean;
+  is_hdr?: boolean;
+  hdr_format?: string;
+  media_kind?: "image" | "live_photo" | string;
+  live_video_mime_type?: string;
+  live_video_size_bytes?: number;
+  live_video_etag?: string;
+  live_video_duration_ms?: number;
+  live_video_url?: string;
   created_at: string;
   expires_at?: string;
 }
@@ -59,6 +78,8 @@ export type AttachmentDownloadResult =
       blob?: Blob;
       mimeType: string;
       eTag: string | null;
+      isPartial?: boolean;
+      contentRange?: string | null;
     }
   | {
       status: "not_modified";
@@ -177,6 +198,129 @@ export function isAllowedAttachmentMimeType(
 ): mimeType is AllowedAttachmentMimeType {
   const normalized = normalizeMimeType(mimeType);
   return allowed.includes(normalized);
+}
+
+export function isAllowedLiveVideoMimeType(
+  mimeType: string,
+): mimeType is AllowedLiveVideoMimeType {
+  const normalized = normalizeMimeType(mimeType);
+  return (ALLOWED_LIVE_VIDEO_MIME_TYPES as readonly string[]).includes(normalized);
+}
+
+export function isHdrAttachment(attachment?: Partial<Attachment> | null): boolean {
+  return Boolean(attachment && attachment.encrypted !== true && attachment.is_hdr === true);
+}
+
+export function isLivePhotoAttachment(attachment?: Partial<Attachment> | null): boolean {
+  if (!attachment || attachment.encrypted === true || attachment.media_kind !== "live_photo") {
+    return false;
+  }
+  if (
+    typeof attachment.live_video_mime_type === "string" &&
+    attachment.live_video_mime_type.trim().length > 0 &&
+    !isAllowedLiveVideoMimeType(attachment.live_video_mime_type)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export interface LivePhotoAudioPolicyInput {
+  isVoiceCallActive: boolean;
+  isDeafened: boolean;
+  isHoverTriggered?: boolean;
+  hasExplicitUserUnmute?: boolean;
+  hasExplicitUserMute?: boolean;
+}
+
+export interface LivePhotoAudioPolicy {
+  defaultMuted: boolean;
+  effectiveMuted: boolean;
+}
+
+/**
+ * Resolves mute-by-default Live Photo audio playback policy matching the Apple reference:
+ * - Always starts muted during active voice calls, when deafened, or during hover previews.
+ * - Explicit user audio toggle overrides the default for the active playback session only.
+ */
+export function resolveLivePhotoAudioPolicy(
+  input: LivePhotoAudioPolicyInput,
+): LivePhotoAudioPolicy {
+  const defaultMuted = Boolean(
+    input.isVoiceCallActive || input.isDeafened || input.isHoverTriggered,
+  );
+  if (input.hasExplicitUserMute === true) {
+    return { defaultMuted, effectiveMuted: true };
+  }
+  if (input.hasExplicitUserUnmute === true) {
+    return { defaultMuted, effectiveMuted: false };
+  }
+  return { defaultMuted, effectiveMuted: defaultMuted };
+}
+
+export function isAttachmentExpiredError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as { status?: unknown; statusCode?: unknown; code?: unknown };
+  if (record.status === 410 || record.statusCode === 410) return true;
+  if (typeof record.code === "string" && record.code.trim().toLowerCase() === "attachment_expired") {
+    return true;
+  }
+  return false;
+}
+
+export interface ExpiredMediaCopy {
+  title: string;
+  ariaLabel: string;
+  muteLivePhotoLabel: string;
+  unmuteLivePhotoLabel: string;
+  replayLivePhotoLabel: string;
+  livePhotoHoverHint: string;
+  formatRetention: (seconds: number | null | undefined) => string | null;
+}
+
+export function formatRetentionDuration(
+  seconds: number | null | undefined,
+  locale?: string,
+): string | null {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
+    return null;
+  }
+  const isZh = typeof locale === "string" && locale.toLowerCase().startsWith("zh");
+  const totalSeconds = Math.floor(seconds);
+  if (totalSeconds >= 86_400) {
+    const days = Math.max(1, Math.round(totalSeconds / 86_400));
+    return isZh ? `保留期：${days} 天` : `Retention: ${days}d`;
+  }
+  if (totalSeconds >= 3_600) {
+    const hours = Math.max(1, Math.round(totalSeconds / 3_600));
+    return isZh ? `保留期：${hours} 小时` : `Retention: ${hours}h`;
+  }
+  const minutes = Math.max(1, Math.round(totalSeconds / 60));
+  return isZh ? `保留期：${minutes} 分钟` : `Retention: ${minutes}m`;
+}
+
+export function getExpiredMediaCopy(locale?: string): ExpiredMediaCopy {
+  const isZh = typeof locale === "string" && locale.toLowerCase().startsWith("zh");
+  if (isZh) {
+    return {
+      title: "图片已过期",
+      ariaLabel: "图片已过期",
+      muteLivePhotoLabel: "静音实况照片",
+      unmuteLivePhotoLabel: "取消静音实况照片",
+      replayLivePhotoLabel: "重播实况照片",
+      livePhotoHoverHint: "悬停播放实况照片",
+      formatRetention: (seconds) => formatRetentionDuration(seconds, "zh-Hans"),
+    };
+  }
+  return {
+    title: "Media expired",
+    ariaLabel: "Media expired",
+    muteLivePhotoLabel: "Mute Live Photo",
+    unmuteLivePhotoLabel: "Unmute Live Photo",
+    replayLivePhotoLabel: "Replay Live Photo",
+    livePhotoHoverHint: "Hover to play Live Photo",
+    formatRetention: (seconds) => formatRetentionDuration(seconds, "en"),
+  };
 }
 
 export function extensionForAttachmentMime(mimeType: string): string {
@@ -737,6 +881,17 @@ export class BoundedAttachmentObjectUrlCache {
     return true;
   }
 
+  deleteAllVariants(serverUrl: string, identity: string, attachmentId: string): number {
+    const variants: readonly AttachmentVariant[] = ["original", "thumb", "live_video"];
+    let removed = 0;
+    for (const variant of variants) {
+      if (this.delete({ serverUrl, identity, attachmentId, variant })) {
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   clearForSession(serverUrl: string, identity: string): number {
     const normalizedServer = normalizeCacheServerUrl(serverUrl);
     let removed = 0;
@@ -903,7 +1058,8 @@ export type OriginalDownloadState =
   | { status: "idle" }
   | { status: "downloading" }
   | { status: "ready"; objectUrl: string }
-  | { status: "failed"; errorMessage: string };
+  | { status: "failed"; errorMessage: string }
+  | { status: "expired" };
 
 export interface OriginalDownloadStateChange {
   attachmentId: string;
@@ -914,6 +1070,7 @@ export type QuickLookOpenGate =
   | { kind: "allowed"; objectUrl: string }
   | { kind: "blocked_downloading" }
   | { kind: "blocked_not_ready" }
+  | { kind: "blocked_expired" }
   | { kind: "retry_required"; errorMessage: string };
 
 export const IDLE_ORIGINAL_DOWNLOAD_STATE: Readonly<OriginalDownloadState> = Object.freeze({
@@ -946,6 +1103,8 @@ export function evaluateQuickLookOpenGate(state: OriginalDownloadState): QuickLo
       return { kind: "blocked_downloading" };
     case "idle":
       return { kind: "blocked_not_ready" };
+    case "expired":
+      return { kind: "blocked_expired" };
     case "failed":
       return { kind: "retry_required", errorMessage: state.errorMessage };
   }
@@ -957,6 +1116,9 @@ export function evaluateQuickLookOpenGate(state: OriginalDownloadState): QuickLo
  */
 export function sanitizeOriginalDownloadError(error: unknown): string {
   if (!error) return "Download failed";
+  if (isAttachmentExpiredError(error)) {
+    return "Media expired";
+  }
   const name =
     typeof error === "object" && "name" in error && typeof error.name === "string"
       ? error.name.toLowerCase()
@@ -1013,10 +1175,13 @@ export function sanitizeOriginalDownloadError(error: unknown): string {
 export function formatOriginalDownloadAriaLabel(
   baseLabel: string,
   state: OriginalDownloadState,
+  locale?: string,
 ): string {
   switch (state.status) {
     case "downloading":
       return `${baseLabel}. Downloading full-resolution image`;
+    case "expired":
+      return `${baseLabel}. ${getExpiredMediaCopy(locale).title}`;
     case "failed":
       return `${baseLabel}. Full-resolution download failed (${state.errorMessage}). Activate to retry downloading full-resolution image`;
     case "ready":
@@ -1149,25 +1314,28 @@ export class EagerOriginalDownloadQueue {
     const attId = attachmentId.trim();
     if (!attId) return IDLE_ORIGINAL_DOWNLOAD_STATE;
 
+    const prevExisting = this.states.get(attId);
+    if (prevExisting?.status === "expired") {
+      return prevExisting;
+    }
+
     const cachedUrl = this.getCachedUrl(attId);
     let changeToEmit: OriginalDownloadStateChange | null = null;
     let resolved: OriginalDownloadState;
 
     if (cachedUrl) {
       resolved = { status: "ready", objectUrl: cachedUrl };
-      const prev = this.states.get(attId);
-      if (!sameOriginalDownloadState(prev, resolved)) {
+      if (!sameOriginalDownloadState(prevExisting, resolved)) {
         this.states.set(attId, resolved);
         changeToEmit = { attachmentId: attId, state: resolved };
       }
     } else {
-      const prev = this.states.get(attId);
-      if (prev?.status === "ready") {
+      if (prevExisting?.status === "ready") {
         this.states.delete(attId);
         resolved = IDLE_ORIGINAL_DOWNLOAD_STATE;
         changeToEmit = { attachmentId: attId, state: resolved };
       } else {
-        resolved = prev ?? IDLE_ORIGINAL_DOWNLOAD_STATE;
+        resolved = prevExisting ?? IDLE_ORIGINAL_DOWNLOAD_STATE;
       }
     }
 
@@ -1175,6 +1343,47 @@ export class EagerOriginalDownloadQueue {
       this.notifyObservers([changeToEmit]);
     }
     return resolved;
+  }
+
+  /**
+   * Transitions an attachment into terminal `expired` state (HTTP `410 Gone`),
+   * cancelling any active/queued download and preventing all future auto/manual retries.
+   */
+  markExpired(attachmentId: string): void {
+    const attId = typeof attachmentId === "string" ? attachmentId.trim() : "";
+    if (!attId) return;
+
+    const activeEntry = this.active.get(attId);
+    if (activeEntry) {
+      this.active.delete(attId);
+      try {
+        activeEntry.controller.abort();
+      } catch {
+        // Ignore abort errors during expiry transition.
+      }
+    }
+
+    if (this.queuedIds.delete(attId)) {
+      for (let i = this.queue.length - 1; i >= 0; i -= 1) {
+        if (this.queue[i]?.attachmentId === attId) {
+          this.queue.splice(i, 1);
+        }
+      }
+    }
+
+    const changesToEmit: OriginalDownloadStateChange[] = [];
+    const toStart: Array<{ item: EagerQueueItem; token: number; controller: AbortController }> = [];
+    const expiredState: OriginalDownloadState = { status: "expired" };
+    if (!sameOriginalDownloadState(this.states.get(attId), expiredState)) {
+      this.states.set(attId, expiredState);
+      changesToEmit.push({ attachmentId: attId, state: expiredState });
+    }
+
+    this.pumpMutations(changesToEmit, toStart);
+    if (changesToEmit.length > 0) {
+      this.notifyObservers(changesToEmit);
+    }
+    this.launchStarted(toStart);
   }
 
   /**
@@ -1219,6 +1428,11 @@ export class EagerOriginalDownloadQueue {
       if (!attId || seen.has(attId)) continue;
       seen.add(attId);
 
+      const existingStatus = this.states.get(attId)?.status;
+      if (existingStatus === "failed" || existingStatus === "expired") {
+        continue;
+      }
+
       const cachedUrl = this.getCachedUrl(attId);
       if (cachedUrl) {
         const readyState: OriginalDownloadState = { status: "ready", objectUrl: cachedUrl };
@@ -1231,10 +1445,6 @@ export class EagerOriginalDownloadQueue {
       }
 
       if (this.active.has(attId) || this.queuedIds.has(attId)) {
-        continue;
-      }
-
-      if (this.states.get(attId)?.status === "failed") {
         continue;
       }
 
@@ -1262,6 +1472,7 @@ export class EagerOriginalDownloadQueue {
   retry(attachmentId: string, loader: OriginalDownloadLoader): void {
     const attId = typeof attachmentId === "string" ? attachmentId.trim() : "";
     if (!attId) return;
+    if (this.states.get(attId)?.status === "expired") return;
     const changesToEmit: OriginalDownloadStateChange[] = [];
     const currentEpoch = this.epoch;
     const toStart: Array<{
@@ -1361,6 +1572,7 @@ export class EagerOriginalDownloadQueue {
       this.queuedIds.delete(item.attachmentId);
       if (item.epoch !== this.epoch) continue;
       if (this.active.has(item.attachmentId)) continue;
+      if (this.states.get(item.attachmentId)?.status === "expired") continue;
 
       const cachedUrl = this.getCachedUrl(item.attachmentId);
       if (cachedUrl) {
@@ -1416,7 +1628,9 @@ export class EagerOriginalDownloadQueue {
         resultState = { status: "failed", errorMessage: "Download failed" };
       }
     } catch (err) {
-      if (controller.signal.aborted || isAbortError(err)) {
+      if (isAttachmentExpiredError(err)) {
+        resultState = { status: "expired" };
+      } else if (controller.signal.aborted || isAbortError(err)) {
         resultState = IDLE_ORIGINAL_DOWNLOAD_STATE;
       } else {
         resultState = {
@@ -1449,7 +1663,9 @@ export class EagerOriginalDownloadQueue {
     this.active.delete(attachmentId);
 
     const prev = this.states.get(attachmentId);
-    const shouldSkipOverwrite = prev?.status === "ready" && resultState.status === "idle";
+    const shouldSkipOverwrite =
+      (prev?.status === "ready" && resultState.status === "idle") ||
+      (prev?.status === "expired" && resultState.status !== "expired");
     if (!shouldSkipOverwrite && !sameOriginalDownloadState(prev, resultState)) {
       if (resultState.status === "idle") {
         this.states.delete(attachmentId);

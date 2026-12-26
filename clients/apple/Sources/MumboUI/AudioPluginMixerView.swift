@@ -53,6 +53,7 @@ public struct AudioPluginMixerView: View {
     @State private var statusMessage: String?
     @State private var categoryOverridePlugin: MumboTrackPlugin?
     @State private var customCategoryName: String = ""
+    @State private var mixerContainerWidth: CGFloat = 0
 
     public init(
         rackManager: AudioPluginRackManager,
@@ -82,20 +83,18 @@ public struct AudioPluginMixerView: View {
                 permissionBanner(message: permissionErrorMessage)
             }
 
-            GeometryReader { proxy in
-                if proxy.size.width >= 680 {
-                    HStack(spacing: 0) {
-                        trackSidebar
-                            .frame(width: 228)
-                        Divider()
-                        detailPane
+            if #available(iOS 18.0, macOS 15.0, *) {
+                mixerResponsiveContent(isWide: mixerContainerWidth >= 680)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.width
+                    } action: { newWidth in
+                        if abs(mixerContainerWidth - newWidth) > 1 {
+                            mixerContainerWidth = newWidth
+                        }
                     }
-                } else {
-                    VStack(spacing: 0) {
-                        compactTrackStrip
-                        Divider()
-                        detailPane
-                    }
+            } else {
+                GeometryReader { proxy in
+                    mixerResponsiveContent(isWide: proxy.size.width >= 680)
                 }
             }
         }
@@ -431,6 +430,24 @@ public struct AudioPluginMixerView: View {
 
     // MARK: - Detail Pane
 
+    @ViewBuilder
+    private func mixerResponsiveContent(isWide: Bool) -> some View {
+        if isWide {
+            HStack(spacing: 0) {
+                trackSidebar
+                    .frame(width: 228)
+                Divider()
+                detailPane
+            }
+        } else {
+            VStack(spacing: 0) {
+                compactTrackStrip
+                Divider()
+                detailPane
+            }
+        }
+    }
+
     private var detailPane: some View {
         VStack(spacing: 0) {
             if rackManager.isSafeModeActive {
@@ -445,6 +462,9 @@ public struct AudioPluginMixerView: View {
                 }
                 .padding(16)
             }
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            #endif
             .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft)
 
             Divider()

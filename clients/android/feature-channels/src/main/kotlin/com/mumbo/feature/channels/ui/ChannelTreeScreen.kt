@@ -2,8 +2,10 @@ package com.mumbo.feature.channels.ui
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.View
+import java.io.File
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -39,9 +42,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Message
@@ -89,11 +94,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -139,16 +147,29 @@ import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.TalkingState
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceParticipant
+import com.mumbo.feature.channels.ChannelListContentType
 import com.mumbo.feature.channels.ChannelSessionUiState
 import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.GoLiveTab
+import com.mumbo.feature.channels.LocalInputMonitorState
 import com.mumbo.feature.channels.ReadReceiptPolicy
 import com.mumbo.feature.channels.SidebarSearchState
+import com.mumbo.feature.channels.SpeakingState
+import com.mumbo.feature.channels.ToolbarControlSlot
 import com.mumbo.feature.channels.TransmitMode
 import com.mumbo.feature.channels.UserAudioOverride
 import com.mumbo.feature.channels.VadDetectionMode
+import com.mumbo.feature.channels.channelRowContentType
+import com.mumbo.feature.channels.conversationScrollStateKey
+import com.mumbo.feature.channels.precomputeParentChannelIds
+import com.mumbo.feature.channels.resolveToolbarControlOrder
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+private class SplitLayoutRef(var isSplit: Boolean)
 
 /**
  * Connected channel tree & room chat screen faithfully replicating:
@@ -200,7 +221,11 @@ fun ChannelTreeScreen(
     onEnqueueEagerOriginals: ((List<String>) -> Unit)? = null,
     onEnqueueOriginal: ((String) -> Unit)? = null,
     onRetryOriginal: ((String) -> Unit)? = null,
+    loadLiveVideoFile: (suspend (attachmentId: String) -> File?)? = null,
+    onAttachmentExpired: ((String) -> Unit)? = null,
     onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
+    localInputMonitorFlow: StateFlow<LocalInputMonitorState>? = null,
+    speakingStateFlow: StateFlow<SpeakingState>? = null,
     onPasteImage: ((Uri) -> Unit)? = null,
     onPasteError: ((String) -> Unit)? = null,
     onRemovePendingAttachment: (String) -> Unit = {},
@@ -228,6 +253,8 @@ fun ChannelTreeScreen(
     onToggleDmSectionExpanded: (() -> Unit)? = null,
     onSetNotifyChatMention: ((Boolean) -> Unit)? = null,
     onToggleIgnoreUser: ((String) -> Unit)? = null,
+    onComposerTypingChanged: ((text: String, isDirect: Boolean, targetId: String?, isFocused: Boolean) -> Unit)? = null,
+    onComposerTypingStopped: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -244,12 +271,26 @@ fun ChannelTreeScreen(
     var selectedUserForAudio by remember { mutableStateOf<VoiceParticipant?>(null) }
     var inspectedMessageId by remember { mutableStateOf<String?>(null) }
     var inspectedMentionProfile by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var isSplitLayout by remember { mutableStateOf(false) }
+    val splitLayoutRef = remember { SplitLayoutRef(false) }
 
     val activeChatChannelId = state.currentChatChannelId
     val activeDirectPeerId = state.activeDirectPeer?.trim()?.takeIf { it.isNotEmpty() }
     val isViewingDm = activeDirectPeerId != null
     val activeDirectPeerName = activeDirectPeerId?.let { state.resolvedDirectPeerDisplayName(it) }
+    val chatChannelName = state.activeChannel?.name
+        ?: state.selectedChannel?.name
+        ?: state.serverInfo?.name
+        ?: "Lobby"
+    val channelListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+    val chatViewKey = remember(isViewingDm, activeDirectPeerId, activeChatChannelId, chatChannelName) {
+        conversationScrollStateKey(
+            isDirectChat = isViewingDm,
+            directPeerIdentity = activeDirectPeerId,
+            channelId = activeChatChannelId,
+            channelName = chatChannelName,
+        )
+    }
+    val chatListState = rememberSaveable(chatViewKey, saver = LazyListState.Saver) { LazyListState() }
     val activeDirectConv = activeDirectPeerId?.let { peerId ->
         state.directConversations.firstOrNull { it.peerIdentity == peerId }
     }
@@ -317,18 +358,16 @@ fun ChannelTreeScreen(
             .navigationBarsPadding(),
     ) {
         val containerMaxWidth = maxWidth
-        val nextSplit = NeoMumbleTokens.resolveSplitLayout(containerMaxWidth.value, isSplitLayout)
-        LaunchedEffect(nextSplit) {
-            isSplitLayout = nextSplit
+        val isSplitLayout = NeoMumbleTokens.resolveSplitLayout(
+            widthDp = containerMaxWidth.value,
+            currentlySplit = splitLayoutRef.isSplit,
+        )
+        SideEffect {
+            splitLayoutRef.isSplit = isSplitLayout
         }
         val metrics = NeoMumbleTokens.metricsFor(isSplitLayout)
         val parentWidthPx = with(density) { containerMaxWidth.toPx() }
         val parentHeightPx = with(density) { maxHeight.toPx() }
-
-        val chatChannelName = state.activeChannel?.name
-            ?: state.selectedChannel?.name
-            ?: state.serverInfo?.name
-            ?: "Lobby"
 
         Column(modifier = Modifier.fillMaxSize()) {
             // NeoMumble top glass capsule toolbar
@@ -429,6 +468,8 @@ fun ChannelTreeScreen(
                         state = state,
                         metrics = metrics,
                         bottomPadding = 96.dp,
+                        listState = channelListState,
+                        speakingStateFlow = speakingStateFlow,
                         onSearchQueryChange = onSearchQueryChange,
                         onJoinChannel = onRequestJoinChannel,
                         onDeleteChannel = onDeleteChannel,
@@ -483,6 +524,15 @@ fun ChannelTreeScreen(
                         RoomChatPane(
                             channelName = if (isViewingDm) (activeDirectPeerName ?: activeDirectPeerId.orEmpty()) else chatChannelName,
                             messages = dmMessages,
+                            listState = chatListState,
+                            conversationKey = chatViewKey,
+                            typingEntries = state.activeTypingEntries(
+                                channelId = activeChatChannelId,
+                                directPeerIdentity = activeDirectPeerId,
+                            ),
+                            typingTargetId = if (isViewingDm) activeDirectPeerId else activeChatChannelId,
+                            onComposerTypingChanged = onComposerTypingChanged,
+                            onComposerTypingStopped = onComposerTypingStopped,
                             onSendMessage = { body ->
                                 if (isViewingDm) {
                                     onSendDirectMessage?.invoke(body, emptyList())
@@ -576,6 +626,10 @@ fun ChannelTreeScreen(
                             onEnqueueEagerOriginals = onEnqueueEagerOriginals,
                             onEnqueueOriginal = onEnqueueOriginal,
                             onRetryOriginal = onRetryOriginal,
+                            loadLiveVideoFile = loadLiveVideoFile,
+                            isDeafened = state.isDeafened,
+                            attachmentRetentionSeconds = state.serverInfo?.retentionPolicy?.attachmentRetentionSeconds,
+                            onAttachmentExpired = onAttachmentExpired,
                             onRemovePendingAttachment = onRemovePendingAttachment,
                             onRetryPendingAttachment = onRetryPendingAttachment,
                             loadAttachmentBytes = loadAttachmentBytes,
@@ -601,6 +655,8 @@ fun ChannelTreeScreen(
                                 state = state,
                                 metrics = metrics,
                                 bottomPadding = 112.dp,
+                                listState = channelListState,
+                                speakingStateFlow = speakingStateFlow,
                                 onSearchQueryChange = onSearchQueryChange,
                                 onJoinChannel = onRequestJoinChannel,
                                 onDeleteChannel = onDeleteChannel,
@@ -646,6 +702,15 @@ fun ChannelTreeScreen(
                                 RoomChatPane(
                                     channelName = if (isViewingDm) (activeDirectPeerName ?: activeDirectPeerId.orEmpty()) else chatChannelName,
                                     messages = dmMessages,
+                                    listState = chatListState,
+                                    conversationKey = chatViewKey,
+                                    typingEntries = state.activeTypingEntries(
+                                        channelId = activeChatChannelId,
+                                        directPeerIdentity = activeDirectPeerId,
+                                    ),
+                                    typingTargetId = if (isViewingDm) activeDirectPeerId else activeChatChannelId,
+                                    onComposerTypingChanged = onComposerTypingChanged,
+                                    onComposerTypingStopped = onComposerTypingStopped,
                                     onSendMessage = { body ->
                                         if (isViewingDm) {
                                             onSendDirectMessage?.invoke(body, emptyList())
@@ -739,6 +804,10 @@ fun ChannelTreeScreen(
                                     onEnqueueEagerOriginals = onEnqueueEagerOriginals,
                                     onEnqueueOriginal = onEnqueueOriginal,
                                     onRetryOriginal = onRetryOriginal,
+                                    loadLiveVideoFile = loadLiveVideoFile,
+                                    isDeafened = state.isDeafened,
+                                    attachmentRetentionSeconds = state.serverInfo?.retentionPolicy?.attachmentRetentionSeconds,
+                                    onAttachmentExpired = onAttachmentExpired,
                                     onRemovePendingAttachment = onRemovePendingAttachment,
                                     onRetryPendingAttachment = onRetryPendingAttachment,
                                     loadAttachmentBytes = loadAttachmentBytes,
@@ -805,6 +874,7 @@ fun ChannelTreeScreen(
             onSelectAudioDevice = onSelectAudioDevice,
             localInputMonitorLevel = state.localInputMonitorLevel,
             localInputMonitorDbfs = state.localInputMonitorDbfs,
+            localInputMonitorFlow = localInputMonitorFlow,
             isMuted = state.isMuted,
             onLocalInputMonitorEnabledChange = onLocalInputMonitorEnabledChange,
             onDismiss = { showAudioSettings = false },
@@ -1053,75 +1123,103 @@ private fun NeoChannelTopBar(
             )
         }
 
-        // Single glass action capsule: [Mute] [Deafen] [Leave (only when in voice channel)] [More ...]
-        Box {
+        // Apple `#610` concentric 3-button voice pill `[Deafen | Mute | Leave]` (`36dp` height,
+        // `18dp` radius, `36dp` slot width) + overflow `More` glass button.
+        val toolbarSlots = resolveToolbarControlOrder(isInChannel = isInChannel)
+        val pillShape = RoundedCornerShape(NeoMumbleTokens.ToolbarPillRadius)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             Surface(
-                shape = glassCapsuleShape(),
+                shape = pillShape,
                 color = palette.glassElevated,
                 border = palette.glassBorderStroke(),
-                modifier = Modifier.neoGlassShadow(palette, glassCapsuleShape()),
+                modifier = Modifier
+                    .height(NeoMumbleTokens.ToolbarPillHeight)
+                    .neoGlassShadow(palette, pillShape),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.Start,
                 ) {
-                    IconButton(
-                        onClick = onToggleMute,
-                        modifier = Modifier.size(38.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (isMuted || isDeafened) Icons.Default.MicOff else Icons.Default.Mic,
-                            contentDescription = if (isMuted) "Unmute" else "Mute",
-                            tint = muteTint,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = onToggleDeafen,
-                        modifier = Modifier.size(38.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (isDeafened) Icons.Default.HeadsetOff else Icons.Default.Headset,
-                            contentDescription = if (isDeafened) "Undeafen" else "Deafen",
-                            tint = deafenTint,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    if (isInChannel) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = onLeaveChannel)
-                                .semantics {
-                                    contentDescription = "Leave Voice Channel"
-                                },
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.CallEnd,
-                                contentDescription = null,
-                                tint = palette.dangerRed,
-                                modifier = Modifier.size(18.dp),
-                            )
+                    toolbarSlots.forEach { slot ->
+                        when (slot) {
+                            ToolbarControlSlot.DEAFEN -> {
+                                IconButton(
+                                    onClick = onToggleDeafen,
+                                    modifier = Modifier.size(NeoMumbleTokens.ToolbarButtonSlotWidth),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isDeafened) Icons.Default.HeadsetOff else Icons.Default.Headset,
+                                        contentDescription = if (isDeafened) "Undeafen" else "Deafen",
+                                        tint = deafenTint,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+
+                            ToolbarControlSlot.MUTE -> {
+                                IconButton(
+                                    onClick = onToggleMute,
+                                    modifier = Modifier.size(NeoMumbleTokens.ToolbarButtonSlotWidth),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isMuted || isDeafened) Icons.Default.MicOff else Icons.Default.Mic,
+                                        contentDescription = if (isMuted) "Unmute" else "Mute",
+                                        tint = muteTint,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+
+                            ToolbarControlSlot.LEAVE -> {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(NeoMumbleTokens.ToolbarButtonSlotWidth)
+                                        .clip(CircleShape)
+                                        .clickable(onClick = onLeaveChannel)
+                                        .semantics {
+                                            contentDescription = "Leave Voice Channel"
+                                        },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.CallEnd,
+                                        contentDescription = null,
+                                        tint = palette.dangerRed,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                }
+                            }
                         }
                     }
+                }
+            }
+
+            Box {
+                Surface(
+                    shape = CircleShape,
+                    color = palette.glassElevated,
+                    border = palette.glassBorderStroke(),
+                    modifier = Modifier
+                        .size(NeoMumbleTokens.ToolbarPillHeight)
+                        .neoGlassShadow(palette, CircleShape),
+                ) {
                     IconButton(
                         onClick = { onMoreMenuChange(true) },
-                        modifier = Modifier.size(38.dp),
+                        modifier = Modifier.size(NeoMumbleTokens.ToolbarButtonSlotWidth),
                     ) {
                         Icon(
                             imageVector = Icons.Default.MoreHoriz,
                             contentDescription = "More options",
                             tint = palette.labelPrimary,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
-            }
 
-            DropdownMenu(
+                DropdownMenu(
                 expanded = showMoreMenu,
                 onDismissRequest = { onMoreMenuChange(false) },
                 containerColor = palette.secondaryBackground,
@@ -1219,6 +1317,7 @@ private fun NeoChannelTopBar(
                     },
                 )
             }
+            }
         }
     }
 }
@@ -1238,6 +1337,8 @@ private fun ChannelListPane(
     onOpenNewDm: () -> Unit = {},
     onOpenDmConversation: (peerIdentity: String, displayName: String?) -> Unit = { _, _ -> },
     onToggleIgnoreUser: ((String) -> Unit)? = null,
+    listState: LazyListState = rememberLazyListState(),
+    speakingStateFlow: StateFlow<SpeakingState>? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -1245,7 +1346,6 @@ private fun ChannelListPane(
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
-    val listState = rememberLazyListState()
     val searchFocusRequester = remember { FocusRequester() }
     var searchState by remember { mutableStateOf(SidebarSearchState(query = state.searchQuery)) }
     val currentSearchQuery by rememberUpdatedState(state.searchQuery)
@@ -1267,6 +1367,30 @@ private fun ChannelListPane(
 
     val nestedScrollConnection = remember(density, listState) {
         object : NestedScrollConnection {
+            override fun onPreScroll(
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (source == NestedScrollSource.UserInput &&
+                    available.y < 0f &&
+                    currentSearchState.isRevealed &&
+                    !currentSearchState.isFocused &&
+                    currentSearchState.query.isBlank() &&
+                    listState.firstVisibleItemIndex == 0 &&
+                    listState.firstVisibleItemScrollOffset == 0
+                ) {
+                    val deltaDp = with(density) { available.y.toDp().value }
+                    val updated = currentSearchState.onPullUpToHide(
+                        deltaDp = deltaDp,
+                        nowUptimeMs = SystemClock.uptimeMillis(),
+                    )
+                    if (updated != currentSearchState) {
+                        searchState = updated
+                    }
+                }
+                return Offset.Zero
+            }
+
             override fun onPostScroll(
                 consumed: Offset,
                 available: Offset,
@@ -1278,7 +1402,10 @@ private fun ChannelListPane(
                     listState.firstVisibleItemScrollOffset == 0
                 ) {
                     val deltaDp = with(density) { available.y.toDp().value }
-                    val updated = currentSearchState.onPullAtTop(deltaDp)
+                    val updated = currentSearchState.onPullAtTop(
+                        deltaDp = deltaDp,
+                        nowUptimeMs = SystemClock.uptimeMillis(),
+                    )
                     if (updated != currentSearchState) {
                         searchState = updated
                     }
@@ -1297,8 +1424,25 @@ private fun ChannelListPane(
     }
 
     val rootId = state.serverInfo?.rootChannelId ?: "root"
-    val rows = state.visibleChannelRows
-    val participantsMap = state.participantsByChannel
+    val rows = remember(
+        state.channels,
+        state.presenceParticipants,
+        state.voiceParticipants,
+        state.activeChannelId,
+        state.searchQuery,
+    ) {
+        state.visibleChannelRows
+    }
+    val participantsMap = remember(
+        state.presenceParticipants,
+        state.voiceParticipants,
+        state.activeChannelId,
+    ) {
+        state.participantsByChannel
+    }
+    val parentChannelIds = remember(state.channels) {
+        precomputeParentChannelIds(state.channels)
+    }
 
     Column(
         modifier = modifier
@@ -1415,70 +1559,94 @@ private fun ChannelListPane(
             )
         }
 
-        LazyColumn(
-            state = listState,
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(
-                start = metrics.paneHorizontalPadding,
-                end = metrics.paneHorizontalPadding,
-                top = 4.dp,
-                bottom = bottomPadding,
-            ),
-            verticalArrangement = Arrangement.spacedBy(metrics.rowSpacing),
         ) {
-            items(rows, key = { it.channel.id }) { row ->
-                val isActive = row.channel.id == state.activeChannelId
-                val isSwitchingTarget = row.channel.id == state.switchStatus.targetChannelId &&
-                    state.switchStatus.isActive
-                val participants = participantsMap[row.channel.id].orEmpty()
-                val hasChildren = state.channels.any { it.parentId == row.channel.id }
-                ChannelRowCard(
-                    channel = row.channel,
-                    depth = row.depth,
-                    metrics = metrics,
-                    isActive = isActive,
-                    isSwitchingTarget = isSwitchingTarget,
-                    reducedMotion = reducedMotion,
-                    hasChildren = hasChildren,
-                    canDelete = row.channel.id != rootId && !hasChildren,
-                    liveStreamCount = state.activeLiveCountForChannel(row.channel.id),
-                    unreadCount = state.unreadCountForChannel(row.channel.id),
-                    mentionUnreadCount = state.mentionUnreadCountForChannel(row.channel.id),
-                    allowScreenShare = state.allowScreenShare,
-                    participants = participants,
-                    localIdentity = state.activeBookmark?.identity,
-                    ignoredIdentities = state.ignoredIdentities,
-                    audioOverrideLookup = { state.userAudioOverride(it) },
-                    onJoin = { onJoinChannel(row.channel) },
-                    onDelete = { onDeleteChannel(row.channel.id) },
-                    onOpenGoLive = onOpenGoLive,
-                    onWatchLive = { onWatchChannelStream(row.channel) },
-                    onTapParticipant = onTapParticipant,
-                    onDirectMessageParticipant = { participant ->
-                        onOpenDmConversation(participant.id, participant.displayName)
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = metrics.paneHorizontalPadding,
+                    end = metrics.paneHorizontalPadding,
+                    top = 4.dp,
+                    bottom = bottomPadding,
+                ),
+                verticalArrangement = Arrangement.spacedBy(metrics.rowSpacing),
+            ) {
+                items(
+                    items = rows,
+                    key = { it.channel.id },
+                    contentType = { row ->
+                        channelRowContentType(
+                            depth = row.depth,
+                            hasParticipants = !participantsMap[row.channel.id].isNullOrEmpty(),
+                        )
                     },
-                    onToggleIgnoreUser = onToggleIgnoreUser,
-                )
+                ) { row ->
+                    val isActive = row.channel.id == state.activeChannelId
+                    val isSwitchingTarget = row.channel.id == state.switchStatus.targetChannelId &&
+                        state.switchStatus.isActive
+                    val participants = participantsMap[row.channel.id].orEmpty()
+                    val hasChildren = row.channel.id in parentChannelIds
+                    ChannelRowCard(
+                        channel = row.channel,
+                        depth = row.depth,
+                        metrics = metrics,
+                        isActive = isActive,
+                        isSwitchingTarget = isSwitchingTarget,
+                        reducedMotion = reducedMotion,
+                        hasChildren = hasChildren,
+                        canDelete = row.channel.id != rootId && !hasChildren,
+                        liveStreamCount = state.activeLiveCountForChannel(row.channel.id),
+                        unreadCount = state.unreadCountForChannel(row.channel.id),
+                        mentionUnreadCount = state.mentionUnreadCountForChannel(row.channel.id),
+                        allowScreenShare = state.allowScreenShare,
+                        participants = participants,
+                        speakingStateFlow = speakingStateFlow,
+                        localIdentity = state.activeBookmark?.identity,
+                        ignoredIdentities = state.ignoredIdentities,
+                        audioOverrideLookup = { state.userAudioOverride(it) },
+                        onJoin = { onJoinChannel(row.channel) },
+                        onDelete = { onDeleteChannel(row.channel.id) },
+                        onOpenGoLive = onOpenGoLive,
+                        onWatchLive = { onWatchChannelStream(row.channel) },
+                        onTapParticipant = onTapParticipant,
+                        onDirectMessageParticipant = { participant ->
+                            onOpenDmConversation(participant.id, participant.displayName)
+                        },
+                        onToggleIgnoreUser = onToggleIgnoreUser,
+                    )
+                }
+
+                item(
+                    key = "direct-messages-section",
+                    contentType = ChannelListContentType.DM_SECTION,
+                ) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    DirectMessageSection(
+                        conversations = state.directConversations,
+                        activeDirectPeer = state.activeDirectPeer,
+                        localIdentity = state.activeBookmark?.identity,
+                        isExpanded = state.isDmSectionExpanded,
+                        totalUnreadCount = state.totalDirectUnreadCount,
+                        unreadCountLookup = { peerId -> state.unreadCountForDirectPeer(peerId) },
+                        isPeerOnlineLookup = { peerId -> state.isPeerOnline(peerId) },
+                        onToggleExpanded = onToggleDmSection,
+                        onOpenNewDirectMessage = onOpenNewDm,
+                        onOpenConversation = onOpenDmConversation,
+                        modifier = Modifier.padding(horizontal = 2.dp),
+                    )
+                }
             }
 
-            item(key = "direct-messages-section") {
-                Spacer(modifier = Modifier.height(12.dp))
-                DirectMessageSection(
-                    conversations = state.directConversations,
-                    activeDirectPeer = state.activeDirectPeer,
-                    localIdentity = state.activeBookmark?.identity,
-                    isExpanded = state.isDmSectionExpanded,
-                    totalUnreadCount = state.totalDirectUnreadCount,
-                    unreadCountLookup = { peerId -> state.unreadCountForDirectPeer(peerId) },
-                    isPeerOnlineLookup = { peerId -> state.isPeerOnline(peerId) },
-                    onToggleExpanded = onToggleDmSection,
-                    onOpenNewDirectMessage = onOpenNewDm,
-                    onOpenConversation = onOpenDmConversation,
-                    modifier = Modifier.padding(horizontal = 2.dp),
-                )
-            }
+            MumboScrollEdgeOverlay(
+                listState = listState,
+                edgeColor = palette.background,
+                hasContent = rows.isNotEmpty() || state.directConversations.isNotEmpty(),
+                modifier = Modifier.fillMaxSize(),
+            )
         }
     }
 }
@@ -1705,6 +1873,7 @@ private fun ChannelRowCard(
     mentionUnreadCount: Int = 0,
     allowScreenShare: Boolean = true,
     participants: List<VoiceParticipant>,
+    speakingStateFlow: StateFlow<SpeakingState>? = null,
     localIdentity: String? = null,
     ignoredIdentities: Set<String> = emptySet(),
     audioOverrideLookup: (String) -> UserAudioOverride,
@@ -1827,18 +1996,27 @@ private fun ChannelRowCard(
                             shape = CircleShape,
                             color = palette.unreadBadgeBackground,
                             modifier = Modifier
-                                .heightIn(min = NeoMumbleTokens.CountBadgeMinHeight)
+                                .defaultMinSize(
+                                    minWidth = NeoMumbleTokens.UnreadBadgeMinSize,
+                                    minHeight = NeoMumbleTokens.UnreadBadgeMinSize,
+                                )
                                 .semantics {
                                     contentDescription = "$unreadCount unread messages"
                                 },
                         ) {
                             Box(
                                 contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                modifier = Modifier.padding(
+                                    horizontal = if (unreadCount >= 10) {
+                                        NeoMumbleTokens.UnreadBadgeWideHorizontalPadding
+                                    } else {
+                                        0.dp
+                                    },
+                                ),
                             ) {
                                 Text(
                                     text = unreadBadgeText,
-                                    fontSize = 11.sp,
+                                    fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = palette.unreadBadgeContent,
                                     style = MaterialTheme.typography.labelSmall.copy(
@@ -1982,6 +2160,8 @@ private fun ChannelRowCard(
                     audioOverride = audioOverrideLookup(participant.id),
                     onClick = { onTapParticipant(participant) },
                     reducedMotion = reducedMotion,
+                    isSelf = isSelf,
+                    speakingStateFlow = speakingStateFlow,
                     canDirectMessage = !isSelf && onDirectMessageParticipant != null,
                     onDirectMessage = onDirectMessageParticipant?.let { dm -> { dm(participant) } },
                     isIgnored = participant.id.trim() in ignoredIdentities,
@@ -2004,6 +2184,8 @@ private fun ParticipantRowCard(
     audioOverride: UserAudioOverride,
     onClick: () -> Unit,
     reducedMotion: Boolean = false,
+    isSelf: Boolean = false,
+    speakingStateFlow: StateFlow<SpeakingState>? = null,
     canDirectMessage: Boolean = false,
     onDirectMessage: (() -> Unit)? = null,
     isIgnored: Boolean = false,
@@ -2013,7 +2195,17 @@ private fun ParticipantRowCard(
     val haptics = LocalHapticFeedback.current
     val shape = glassRoundedShape(metrics.rowCornerRadius)
     var showMenu by remember { mutableStateOf(false) }
-    val isTalking = participant.talkingState == TalkingState.Talking
+    val isTalking = if (speakingStateFlow != null) {
+        val perUserFlow = remember(speakingStateFlow, participant.id) {
+            speakingStateFlow.map { participant.id in it.activeSpeakerIds }.distinctUntilChanged()
+        }
+        val active by perUserFlow.collectAsStateWithLifecycle(
+            initialValue = participant.talkingState == TalkingState.Talking,
+        )
+        active
+    } else {
+        participant.talkingState == TalkingState.Talking
+    }
     val volumePercent = (audioOverride.volume * 100).roundToInt()
     val showVolumeBadge = abs(audioOverride.volume - UserAudioOverride.DEFAULT_VOLUME) > 0.01f
     val avatarUrl = participant.avatarUrl?.trim()?.takeIf { it.isNotEmpty() }
@@ -2107,7 +2299,7 @@ private fun ParticipantRowCard(
                             }
                         }
                         .clip(CircleShape)
-                        .background(palette.accentBlue)
+                        .background(if (isSelf) palette.selfAccent else palette.accentBlue)
                         .border(
                             width = if (isTalking) 1.75.dp else 0.dp,
                             color = if (isTalking) palette.activeGreen else Color.Transparent,
@@ -2119,7 +2311,7 @@ private fun ParticipantRowCard(
                         text = initial,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White,
+                        color = if (isSelf && palette.isDark) Color(0xFF001F2E) else Color.White,
                     )
                 }
             }
@@ -2127,8 +2319,12 @@ private fun ParticipantRowCard(
             Text(
                 text = participant.displayName,
                 style = MaterialTheme.typography.bodyLarge,
-                fontWeight = if (isTalking) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (isTalking) palette.activeGreen else palette.accentBlue,
+                fontWeight = if (isTalking || isSelf) FontWeight.SemiBold else FontWeight.Medium,
+                color = when {
+                    isTalking -> palette.activeGreen
+                    isSelf -> palette.selfAccent
+                    else -> palette.accentBlue
+                },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),

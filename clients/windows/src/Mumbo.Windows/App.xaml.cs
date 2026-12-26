@@ -23,7 +23,8 @@ public partial class App : Application
             transport: NativeVoiceTransport.CreateDefault(),
             bookmarkStore: new JsonBookmarkStore(),
             audioDevicePreferenceStore: new JsonAudioDevicePreferenceStore(),
-            audioDeviceEnumerator: _audioDeviceService);
+            audioDeviceEnumerator: _audioDeviceService,
+            socialListStore: new JsonSocialListStore());
     }
 
     private static void OnAppUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
@@ -53,6 +54,9 @@ public partial class App : Application
     {
         _mainWindow = new MainWindow(Session, _audioDeviceService);
         _mainWindow.Activate();
+#if VISUAL_REVIEW
+        ((MainWindow)_mainWindow).RunVisualReview();
+#endif
     }
 
     private static WindowsAudioDeviceService CreateAudioDeviceService()

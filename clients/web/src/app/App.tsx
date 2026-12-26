@@ -2,12 +2,19 @@ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { AttachmentVariant, PresenceParticipant } from "../index.ts";
 import type { MumboWebClientController } from "./client-controller.ts";
 import {
+  PASSIVE_SCROLL_LISTENER_OPTIONS,
   canMoveParticipant,
   classifyLatencyTone,
   computeSplitViewEnabled,
   formatChannelSwitchPhaseLabel,
 } from "./state.ts";
-import type { CompactPane, ThemePreference, WebAppViewState } from "./state.ts";
+import type {
+  CompactPane,
+  LocalMicPreviewState,
+  SpeakingStateSnapshot,
+  ThemePreference,
+  WebAppViewState,
+} from "./state.ts";
 import { WelcomeView } from "./WelcomeView.tsx";
 import { ChannelTreePane } from "./ChannelTreePane.tsx";
 import { ChatPane } from "./ChatPane.tsx";
@@ -109,7 +116,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
     const handleResize = () => {
       setSplitEnabled((prev) => computeSplitViewEnabled(window.innerWidth, prev));
     };
-    window.addEventListener("resize", handleResize);
+    window.addEventListener("resize", handleResize, PASSIVE_SCROLL_LISTENER_OPTIONS);
     return () => window.removeEventListener("resize", handleResize);
   }, []);
 
@@ -288,6 +295,18 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   const handleCloseDirectMessage = useCallback(() => {
     controller.closeDirectMessage();
   }, [controller]);
+  const handleComposerTypingActivity = useCallback(
+    (text: string, isDirect: boolean, targetId: string | null) => {
+      controller.notifyComposerTypingChanged(text, isDirect, targetId);
+    },
+    [controller],
+  );
+  const handleComposerTypingStop = useCallback(
+    (reason?: "send" | "empty" | "switch" | "blur" | "idle" | "disconnect") => {
+      controller.notifyComposerTypingStopped(reason);
+    },
+    [controller],
+  );
   const handleToggleDirectSection = useCallback(() => {
     controller.toggleDirectSectionCollapsed();
   }, [controller]);
@@ -324,6 +343,14 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   const handleLoadAttachmentUrl = useCallback(
     (attachmentId: string, variant: AttachmentVariant, options?: { forceRevalidate?: boolean }) =>
       controller.loadAttachmentPreviewUrl(attachmentId, variant, options),
+    [controller],
+  );
+  const handleLoadLiveVideoUrl = useCallback(
+    (attachmentId: string) => controller.loadLiveVideoUrl(attachmentId),
+    [controller],
+  );
+  const handleReleaseLiveVideoUrl = useCallback(
+    (attachmentId: string) => controller.releaseLiveVideoUrl(attachmentId),
     [controller],
   );
   const handlePrefetchOriginal = useCallback(
@@ -373,6 +400,25 @@ export function App({ controller, onRefreshQoS }: AppProps) {
     (tone: "info" | "success" | "error", title: string, detail?: string) => {
       controller.pushToast(tone, title, detail);
     },
+    [controller],
+  );
+
+  const handleGetLocalMicPreviewState = useCallback(
+    () => controller.getLocalMicPreviewState(),
+    [controller],
+  );
+  const handleSubscribeLocalMicPreview = useCallback(
+    (listener: (preview: LocalMicPreviewState) => void) =>
+      controller.subscribeLocalMicPreview(listener),
+    [controller],
+  );
+  const handleGetSpeakingState = useCallback(
+    () => controller.getSpeakingState(),
+    [controller],
+  );
+  const handleSubscribeSpeakingState = useCallback(
+    (listener: (speaking: SpeakingStateSnapshot) => void) =>
+      controller.subscribeSpeakingState(listener),
     [controller],
   );
 
@@ -490,6 +536,17 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           <div class="toolbar-pill-group" role="group" aria-label="Audio controls">
             <button
               type="button"
+              class={`toolbar-icon-btn${state.isDeafened ? " state-deafened" : ""}`}
+              onClick={() => void controller.toggleDeafened()}
+              title={state.isDeafened ? "Undeafen (Shift+Cmd/Ctrl+D)" : "Deafen (Shift+Cmd/Ctrl+D)"}
+              aria-label={state.isDeafened ? "Undeafen" : "Deafen"}
+              aria-pressed={state.isDeafened}
+            >
+              {state.isDeafened ? <IconSpeakerOff /> : <IconSpeaker />}
+            </button>
+
+            <button
+              type="button"
               class={`toolbar-icon-btn${
                 state.isDeafened ? " state-deafened" : state.isMuted ? " state-muted" : ""
               }`}
@@ -499,17 +556,6 @@ export function App({ controller, onRefreshQoS }: AppProps) {
               aria-pressed={state.isMuted}
             >
               {state.isMuted || state.isDeafened ? <IconMicOff /> : <IconMic />}
-            </button>
-
-            <button
-              type="button"
-              class={`toolbar-icon-btn${state.isDeafened ? " state-deafened" : ""}`}
-              onClick={() => void controller.toggleDeafened()}
-              title={state.isDeafened ? "Undeafen (Shift+Cmd/Ctrl+D)" : "Deafen (Shift+Cmd/Ctrl+D)"}
-              aria-label={state.isDeafened ? "Undeafen" : "Deafen"}
-              aria-pressed={state.isDeafened}
-            >
-              {state.isDeafened ? <IconSpeakerOff /> : <IconSpeaker />}
             </button>
 
             {inVoice && (
@@ -697,6 +743,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       {state.workspacePage === "mixer" ? (
         <AudioMixerPage
           state={state}
+          getLocalMicPreviewState={handleGetLocalMicPreviewState}
+          subscribeLocalMicPreview={handleSubscribeLocalMicPreview}
           onBackToChannels={() => controller.setWorkspacePage("channels")}
           onOpenAudioPreferences={() => controller.openPreferences("audio")}
           onSelectTrack={(trackId) => controller.selectMixerTrack(trackId)}
@@ -728,6 +776,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
             {(splitEnabled || compactPane === "channels") && (
               <ChannelTreePane
                 state={state}
+                getSpeakingState={handleGetSpeakingState}
+                subscribeSpeakingState={handleSubscribeSpeakingState}
                 searchRevealSignal={searchRevealSignal}
                 onQueryChange={(q) => controller.setChannelQuery(q)}
                 onToggleCollapse={(id) => controller.toggleChannelCollapsed(id)}
@@ -793,6 +843,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                 )}
                 <ChatPane
                   state={state}
+                  onComposerTypingActivity={handleComposerTypingActivity}
+                  onComposerTypingStop={handleComposerTypingStop}
                   onJoinChannel={handleJoinChannel}
                   onOpenGoLive={() => controller.openGoLiveModal()}
                   onWatchStream={(streamId) => void controller.watchStream(streamId)}
@@ -806,6 +858,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   onRetryAttachment={handleRetryAttachment}
                   onRemoveAttachment={handleRemoveAttachment}
                   onLoadAttachmentUrl={handleLoadAttachmentUrl}
+                  onLoadLiveVideoUrl={handleLoadLiveVideoUrl}
+                  onReleaseLiveVideoUrl={handleReleaseLiveVideoUrl}
                   onPrefetchOriginal={handlePrefetchOriginal}
                   onEnqueueOriginal={handleEnqueueOriginal}
                   onRetryOriginal={handleRetryOriginal}
@@ -843,6 +897,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       {state.preferencesOpen && (
         <PreferencesModal
           state={state}
+          getLocalMicPreviewState={handleGetLocalMicPreviewState}
+          subscribeLocalMicPreview={handleSubscribeLocalMicPreview}
           serverLoopbackDisabledReason={controller.getServerLoopbackDisabledReason()}
           onSelectTab={(tab) => controller.setPreferencesTab(tab)}
           onThemeChange={(theme) => controller.setTheme(theme)}

@@ -1,0 +1,42 @@
+name: Windows visual review
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "clients/windows/**"
+      - ".github/workflows/windows-visual.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  frames:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.x"
+      - name: Publish isolated visual review build
+        run: dotnet publish clients/windows/src/Mumbo.Windows/Mumbo.Windows.csproj -c Release -r win-x64 -p:Platform=x64 -p:VisualReview=true --self-contained true -o review
+      - name: Render native WinUI controls
+        shell: pwsh
+        run: |
+          $app = Start-Process .\review\Mumbo.Windows.exe -PassThru
+          if (!$app.WaitForExit(90000)) { $app.Kill(); throw "Capture timed out" }
+          if ($app.ExitCode -ne 0) {
+            Get-Content review/frames/error.txt, "$env:LOCALAPPDATA/Mumbo/logs/crash.log" -ErrorAction SilentlyContinue
+            Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-2)} -ErrorAction SilentlyContinue |
+              Where-Object Message -Match 'Mumbo.Windows' | Select-Object -ExpandProperty Message
+            throw "Capture exited with $($app.ExitCode)"
+          }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-ui
+          path: review/frames/*.png
+          if-no-files-found: error
+          retention-days: 14

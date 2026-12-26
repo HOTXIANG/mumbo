@@ -19,6 +19,13 @@
     <MumboCoreNativeDir>$(MSBuildThisFileDirectory)..\..\..\..\core\target\release</MumboCoreNativeDir>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(VisualReview)' == 'true'">
+    <DefineConstants>$(DefineConstants);VISUAL_REVIEW</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(VisualReview)' == 'true'">
+    <Compile Include="../../tests/VisualReview.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <Manifest Include="$(ApplicationManifest)" />
   </ItemGroup>

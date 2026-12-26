@@ -90,6 +90,8 @@ type Server struct {
 	messageLimiter          *clientRateLimiter
 	treeBroadcastLimiter    *clientRateLimiter
 	mentionAllLimiter       *clientRateLimiter
+	typingLimiter           *clientRateLimiter
+	typing                  *typingRegistry
 	attachmentUploadLimiter *clientRateLimiter
 	statusLimiter           *clientRateLimiter
 	loopbackLimiter         *clientRateLimiter
@@ -419,6 +421,12 @@ func NewHandlerWithOptions(
 	if s.mentionAllLimiter == nil {
 		s.mentionAllLimiter = newClientRateLimiter(defaultMentionAllRateLimitPerMin, defaultRateLimitWindow, nil)
 	}
+	if s.typingLimiter == nil {
+		s.typingLimiter = newClientRateLimiter(defaultTypingRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.typing == nil {
+		s.typing = newTypingRegistry()
+	}
 	if s.attachmentUploadLimiter == nil && cfg.AttachmentUploadRateLimitPerMin > 0 {
 		s.attachmentUploadLimiter = newClientRateLimiter(cfg.AttachmentUploadRateLimitPerMin, defaultRateLimitWindow, nil)
 	}
@@ -481,11 +489,13 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("GET /api/v1/channels/{id}/read-cursor", s.handleGetReadCursor)
 	mux.HandleFunc("PUT /api/v1/channels/{id}/read-cursor", s.handleSetReadCursor)
 	mux.HandleFunc("GET /api/v1/channels/{id}/read-cursors", s.handleListChannelReadCursors)
+	mux.HandleFunc("POST /api/v1/channels/{id}/typing", s.handleSetChannelTyping)
 	mux.HandleFunc("GET /api/v1/direct-messages", s.handleListDirectConversations)
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}", s.handleListDirectMessages)
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}", s.rateLimitMiddleware("direct_message_send", s.messageLimiter, s.handleCreateDirectMessage))
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}/read-cursor", s.handleGetDirectReadCursor)
 	mux.HandleFunc("PUT /api/v1/direct-messages/{identity}/read-cursor", s.handleSetDirectReadCursor)
+	mux.HandleFunc("POST /api/v1/direct-messages/{identity}/typing", s.handleSetDirectTyping)
 	mux.HandleFunc("POST /api/v1/attachments", s.rateLimitMiddleware("attachment_upload", s.attachmentUploadLimiter, s.handleUploadAttachment))
 	mux.HandleFunc("PUT /api/v1/attachments/{id}/live-video", s.rateLimitMiddleware("attachment_live_video_upload", s.attachmentUploadLimiter, s.handleUploadLiveVideo))
 	mux.HandleFunc("GET /api/v1/attachments/{id}", s.handleDownloadAttachment)

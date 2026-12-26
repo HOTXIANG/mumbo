@@ -320,8 +320,11 @@ class ReadReceiptPolicyAndSyncTest {
         fakeVoice.emitLocalInputMonitorLevel(0.72f, -16.8f)
         advanceUntilIdle()
         assertTrue(vm.uiState.value.isMuted)
-        assertEquals(0.72f, vm.uiState.value.localInputMonitorLevel, 0.001f)
-        assertEquals(-16.8f, vm.uiState.value.localInputMonitorDbfs, 0.001f)
+        assertEquals(0.72f, vm.localInputMonitor.value.level, 0.001f)
+        assertEquals(-16.8f, vm.localInputMonitor.value.dbfs, 0.001f)
+        // Legacy monolithic fields remain frozen so PCM ticks never recompose uiState.
+        assertEquals(0f, vm.uiState.value.localInputMonitorLevel, 0.001f)
+        assertEquals(-60f, vm.uiState.value.localInputMonitorDbfs, 0.001f)
 
         // Leaving channel clears DM state and restarts SSE with null token (no stale Bearer open).
         vm.leaveChannel()
@@ -724,6 +727,54 @@ class ReadReceiptPolicyAndSyncTest {
         vm.selectChannel("lobby")
         advanceUntilIdle()
         assertEquals(countBeforeSelect + 1, fakeApi.getChannelCursorsCalls.size)
+    }
+
+    @Test
+    fun `sidebar search supports pull-up-to-hide threshold and 280ms cooldown`() {
+        var state = SidebarSearchState()
+        // Reveal at t = 1000ms.
+        state = state.onPullAtTop(deltaDp = 28f, nowUptimeMs = 1000L)
+        assertTrue(state.isRevealed)
+        assertTrue(state.shouldShowBar)
+
+        // Within cooldown (< 280ms), pull-up must be ignored.
+        state = state.onPullUpToHide(deltaDp = -24f, nowUptimeMs = 1150L)
+        assertTrue(state.isRevealed)
+
+        // After cooldown (>= 280ms), partial pull-up accumulates without dismissing.
+        state = state.onPullUpToHide(deltaDp = -10f, nowUptimeMs = 1300L)
+        assertTrue(state.isRevealed)
+        assertEquals(10f, state.pullDismissOffsetDp, 0.001f)
+
+        // Crossing 18dp dismisses cleanly.
+        state = state.onPullUpToHide(deltaDp = -10f, nowUptimeMs = 1320L)
+        assertFalse(state.isRevealed)
+        assertFalse(state.shouldShowBar)
+        assertEquals(0f, state.pullDismissOffsetDp, 0.001f)
+
+        // Immediately trying to re-reveal within cooldown (< 280ms) must be ignored.
+        state = state.onPullAtTop(deltaDp = 30f, nowUptimeMs = 1400L)
+        assertFalse(state.isRevealed)
+
+        // Once cooldown elapses, pull-down reveals again.
+        state = state.onPullAtTop(deltaDp = 30f, nowUptimeMs = 1620L)
+        assertTrue(state.isRevealed)
+
+        // Focused or non-empty query prevents pull-up dismissal.
+        val nonEmpty = state.onQueryChanged("voice")
+        assertTrue(nonEmpty.onPullUpToHide(deltaDp = -40f, nowUptimeMs = 2000L).isRevealed)
+    }
+
+    @Test
+    fun `toolbar control order matches Apple Deafen Mute Leave contract`() {
+        assertEquals(
+            listOf(ToolbarControlSlot.DEAFEN, ToolbarControlSlot.MUTE),
+            resolveToolbarControlOrder(isInChannel = false),
+        )
+        assertEquals(
+            listOf(ToolbarControlSlot.DEAFEN, ToolbarControlSlot.MUTE, ToolbarControlSlot.LEAVE),
+            resolveToolbarControlOrder(isInChannel = true),
+        )
     }
 
     companion object {

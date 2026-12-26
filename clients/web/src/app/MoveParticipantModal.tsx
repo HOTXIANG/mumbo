@@ -3,6 +3,7 @@ import type { Channel, PresenceParticipant } from "../index.ts";
 import { buildChannelTree, flattenChannelTree } from "../index.ts";
 import { canMoveParticipant } from "./state.ts";
 import { IconClose, IconHash, IconLock, IconSearch } from "./Icons.tsx";
+import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 
 interface MoveParticipantModalProps {
   participant: PresenceParticipant;
@@ -23,6 +24,7 @@ export function MoveParticipantModal({
 }: MoveParticipantModalProps) {
   const [query, setQuery] = useState("");
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -48,6 +50,10 @@ export function MoveParticipantModal({
   }, [channels, query]);
 
   const displayName = participant.display_name || participant.identity;
+  const { edges: listEdges } = useScrollEdges(listRef, {
+    hasContent: rows.length > 0,
+    deps: [rows.length, query],
+  });
 
   return (
     <div
@@ -80,7 +86,8 @@ export function MoveParticipantModal({
           />
         </div>
 
-        <div class="move-picker-list" role="listbox" aria-label="Destination channels">
+        <div class="scroll-edge-host move-picker-scroll-host">
+          <div ref={listRef} class="move-picker-list" role="listbox" aria-label="Destination channels">
           {rows.length === 0 ? (
             <div class="move-picker-empty">No matching channels.</div>
           ) : (
@@ -130,6 +137,8 @@ export function MoveParticipantModal({
               );
             })
           )}
+          </div>
+          <ScrollEdgeOverlays edges={listEdges} />
         </div>
       </div>
     </div>

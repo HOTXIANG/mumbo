@@ -1,5 +1,6 @@
 package com.mumbo.feature.channels
 
+import androidx.compose.runtime.Immutable
 import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.Channel
@@ -50,8 +51,29 @@ enum class GoLiveTab {
 }
 
 /**
+ * High-frequency local microphone monitor telemetry emitted outside monolithic
+ * [ChannelSessionUiState] so PCM callbacks never recompose root or scroll panes.
+ */
+@Immutable
+data class LocalInputMonitorState(
+    val level: Float = 0f,
+    val dbfs: Float = -60f,
+)
+
+/**
+ * High-frequency active speaker ID set emitted outside monolithic [ChannelSessionUiState]
+ * using structural set equality so voice activity pulses only invalidate affected avatars.
+ */
+@Immutable
+data class SpeakingState(
+    val activeSpeakerIds: Set<String> = emptySet(),
+    val isLocalSpeaking: Boolean = false,
+)
+
+/**
  * Per-channel LiveStage capability & concurrency metadata derived from `GET /api/v1/channels/{id}/live`.
  */
+@Immutable
 data class ChannelLiveConfig(
     val channelId: String,
     val roomName: String = "",
@@ -193,6 +215,7 @@ enum class FeedbackType {
     Error,
 }
 
+@Immutable
 data class FeedbackMessage(
     val type: FeedbackType,
     val message: String,
@@ -202,6 +225,7 @@ data class FeedbackMessage(
  * Audio / VAD settings state replicated from `docs/ui-reference/neomumble/design-tokens.md` §3.3
  * and `screens-catalog.md` §§2, 9.
  */
+@Immutable
 data class AudioSettingsState(
     val detectionMode: VadDetectionMode = VadDetectionMode.AMPLITUDE,
     val lowerThreshold: Float = 0.30f,
@@ -228,6 +252,7 @@ data class AudioSettingsState(
 /**
  * Per-user local audio override (`design-tokens.md` §5: `0.0..3.0`, magnetic snap at `1.0 ± 0.025`).
  */
+@Immutable
 data class UserAudioOverride(
     val volume: Float = DEFAULT_VOLUME,
     val isLocallyMuted: Boolean = false,
@@ -260,6 +285,7 @@ enum class PendingAttachmentStatus {
     Failed,
 }
 
+@Immutable
 data class PendingAttachment(
     val localId: String,
     val displayName: String,
@@ -305,6 +331,7 @@ enum class MessageDeliveryState {
 /**
  * Local in-channel chat message model for the replicated NeoMumble Messages pane.
  */
+@Immutable
 data class ChannelChatMessage(
     val id: String,
     val channelId: String,
@@ -324,6 +351,7 @@ data class ChannelChatMessage(
     val mentionAll: Boolean = false,
 )
 
+@Immutable
 data class MovePasswordPromptState(
     val participant: VoiceParticipant,
     val targetChannel: Channel,
@@ -336,6 +364,7 @@ data class MovePasswordPromptState(
  * Pure geometry metrics for concentric chat sender header pills (`D = H - 2p`),
  * aligned with `docs/ui-reference/neomumble-chrome-v3/README.md` §4.
  */
+@Immutable
 data class ConcentricPillMetrics(
     val heightDp: Float,
     val paddingDp: Float,
@@ -348,9 +377,9 @@ data class ConcentricPillMetrics(
 
     companion object {
         const val DEFAULT_PADDING_DP: Float = 3f
-        const val DEFAULT_TRAILING_PADDING_DP: Float = 10f
+        const val DEFAULT_TRAILING_PADDING_DP: Float = 12f
         const val MIN_AVATAR_DIAMETER_DP: Float = 12f
-        const val DEFAULT_HEIGHT_DP: Float = 24f
+        const val DEFAULT_HEIGHT_DP: Float = 30f
 
         fun compute(
             contentHeightDp: Float,
@@ -370,70 +399,172 @@ data class ConcentricPillMetrics(
 }
 
 /**
- * Pull-to-reveal capsule search bar state machine aligned with
- * `docs/ui-reference/neomumble-chrome-v3/README.md` §6 (`offset >= 28pt` or `Ctrl+F`).
+ * Canonical slot order for the concentric voice toolbar pill (`#610` / `#618` parity):
+ * `[Deafen | Mute | Leave]` (`Leave` shown only while actively connected to a voice channel).
  */
+enum class ToolbarControlSlot {
+    DEAFEN,
+    MUTE,
+    LEAVE,
+}
+
+fun resolveToolbarControlOrder(isInChannel: Boolean): List<ToolbarControlSlot> =
+    if (isInChannel) {
+        listOf(ToolbarControlSlot.DEAFEN, ToolbarControlSlot.MUTE, ToolbarControlSlot.LEAVE)
+    } else {
+        listOf(ToolbarControlSlot.DEAFEN, ToolbarControlSlot.MUTE)
+    }
+
+/**
+ * Pull-to-reveal / pull-up-to-hide capsule search bar state machine aligned with
+ * `docs/ui-reference/apple-native-parity/README.md` §1.3:
+ * - Reveal threshold `>= 28.0dp`
+ * - Dismiss threshold `>= 18.0dp` pull-up when `query.isBlank() && !isFocused`
+ * - Transition cooldown `280ms` preventing open/close oscillation (when clock uptime is supplied).
+ */
+@Immutable
 data class SidebarSearchState(
     val isRevealed: Boolean = false,
     val isFocused: Boolean = false,
     val query: String = "",
     val pullOffsetDp: Float = 0f,
+    val pullDismissOffsetDp: Float = 0f,
+    val lastTransitionUptimeMs: Long = 0L,
     val focusRequestToken: Long = 0L,
 ) {
     val shouldShowBar: Boolean
         get() = isRevealed || isFocused || query.isNotBlank()
 
-    fun onPullAtTop(deltaDp: Float): SidebarSearchState {
+    private fun canTransition(nowUptimeMs: Long): Boolean {
+        if (nowUptimeMs < 0L || lastTransitionUptimeMs <= 0L) return true
+        return (nowUptimeMs - lastTransitionUptimeMs) >= TRANSITION_COOLDOWN_MS
+    }
+
+    fun onPullAtTop(deltaDp: Float, nowUptimeMs: Long = -1L): SidebarSearchState {
         if (!deltaDp.isFinite() || deltaDp <= 0f) return this
-        if (isRevealed) return copy(pullOffsetDp = 0f)
+        if (isRevealed) {
+            return if (pullOffsetDp != 0f || pullDismissOffsetDp != 0f) {
+                copy(pullOffsetDp = 0f, pullDismissOffsetDp = 0f)
+            } else {
+                this
+            }
+        }
+        if (!canTransition(nowUptimeMs)) return this
         val next = (pullOffsetDp + deltaDp).coerceAtLeast(0f)
         return if (next >= REVEAL_THRESHOLD_DP) {
-            copy(isRevealed = true, pullOffsetDp = 0f)
+            copy(
+                isRevealed = true,
+                pullOffsetDp = 0f,
+                pullDismissOffsetDp = 0f,
+                lastTransitionUptimeMs = if (nowUptimeMs >= 0L) nowUptimeMs else lastTransitionUptimeMs,
+            )
         } else {
-            copy(pullOffsetDp = next)
+            copy(pullOffsetDp = next, pullDismissOffsetDp = 0f)
+        }
+    }
+
+    /**
+     * Feeds a negative scroll delta (`available.y < 0f` converted to dp) to dismiss an empty,
+     * unfocused search bar after passing [DISMISS_THRESHOLD_DP] and [TRANSITION_COOLDOWN_MS].
+     */
+    fun onPullUpToHide(deltaDp: Float, nowUptimeMs: Long = -1L): SidebarSearchState {
+        if (!deltaDp.isFinite() || deltaDp >= 0f) return this
+        if (!isRevealed || isFocused || query.isNotBlank()) {
+            return if (pullDismissOffsetDp == 0f) this else copy(pullDismissOffsetDp = 0f)
+        }
+        if (!canTransition(nowUptimeMs)) return this
+        val next = (pullDismissOffsetDp + (-deltaDp)).coerceAtLeast(0f)
+        return if (next >= DISMISS_THRESHOLD_DP) {
+            copy(
+                isRevealed = false,
+                pullOffsetDp = 0f,
+                pullDismissOffsetDp = 0f,
+                lastTransitionUptimeMs = if (nowUptimeMs >= 0L) nowUptimeMs else lastTransitionUptimeMs,
+            )
+        } else {
+            copy(pullDismissOffsetDp = next, pullOffsetDp = 0f)
         }
     }
 
     fun onPullRelease(): SidebarSearchState =
-        if (pullOffsetDp == 0f) this else copy(pullOffsetDp = 0f)
+        if (pullOffsetDp == 0f && pullDismissOffsetDp == 0f) {
+            this
+        } else {
+            copy(pullOffsetDp = 0f, pullDismissOffsetDp = 0f)
+        }
 
-    fun onFocusShortcut(): SidebarSearchState =
+    fun onFocusShortcut(nowUptimeMs: Long = -1L): SidebarSearchState =
         copy(
             isRevealed = true,
             isFocused = true,
             pullOffsetDp = 0f,
+            pullDismissOffsetDp = 0f,
+            lastTransitionUptimeMs = if (nowUptimeMs >= 0L) nowUptimeMs else lastTransitionUptimeMs,
             focusRequestToken = focusRequestToken + 1L,
         )
 
-    fun onFocusChanged(focused: Boolean): SidebarSearchState =
+    fun onFocusChanged(focused: Boolean, nowUptimeMs: Long = -1L): SidebarSearchState =
         if (focused) {
-            copy(isFocused = true, isRevealed = true)
+            copy(
+                isFocused = true,
+                isRevealed = true,
+                pullDismissOffsetDp = 0f,
+            )
         } else {
-            copy(isFocused = false, isRevealed = query.isNotBlank())
+            val nextRevealed = query.isNotBlank()
+            copy(
+                isFocused = false,
+                isRevealed = nextRevealed,
+                pullDismissOffsetDp = 0f,
+                lastTransitionUptimeMs = if (nowUptimeMs >= 0L && isRevealed && !nextRevealed) {
+                    nowUptimeMs
+                } else {
+                    lastTransitionUptimeMs
+                },
+            )
         }
 
     fun onQueryChanged(nextQuery: String): SidebarSearchState =
         if (nextQuery.isNotBlank()) {
-            copy(query = nextQuery, isRevealed = true)
+            copy(query = nextQuery, isRevealed = true, pullDismissOffsetDp = 0f)
         } else {
-            copy(query = nextQuery, isRevealed = isRevealed && isFocused)
+            copy(query = nextQuery, isRevealed = isRevealed && isFocused, pullDismissOffsetDp = 0f)
         }
 
-    fun onClearAndUnfocus(): SidebarSearchState =
-        copy(query = "", isFocused = false, isRevealed = false, pullOffsetDp = 0f)
+    fun onClearAndUnfocus(nowUptimeMs: Long = -1L): SidebarSearchState =
+        copy(
+            query = "",
+            isFocused = false,
+            isRevealed = false,
+            pullOffsetDp = 0f,
+            pullDismissOffsetDp = 0f,
+            lastTransitionUptimeMs = if (nowUptimeMs >= 0L) nowUptimeMs else lastTransitionUptimeMs,
+        )
 
-    fun onDismissIfEmpty(): SidebarSearchState =
-        if (query.isBlank() && !isFocused) {
-            copy(isRevealed = false, pullOffsetDp = 0f)
+    fun onDismissIfEmpty(nowUptimeMs: Long = -1L): SidebarSearchState =
+        if (query.isBlank() && !isFocused && canTransition(nowUptimeMs)) {
+            copy(
+                isRevealed = false,
+                pullOffsetDp = 0f,
+                pullDismissOffsetDp = 0f,
+                lastTransitionUptimeMs = if (nowUptimeMs >= 0L && isRevealed) {
+                    nowUptimeMs
+                } else {
+                    lastTransitionUptimeMs
+                },
+            )
         } else {
             this
         }
 
     companion object {
         const val REVEAL_THRESHOLD_DP: Float = 28f
+        const val DISMISS_THRESHOLD_DP: Float = 18f
+        const val TRANSITION_COOLDOWN_MS: Long = 280L
     }
 }
 
+@Immutable
 data class ChannelSessionUiState(
     val bookmarks: List<ServerBookmark> = listOf(ServerBookmark.LOCAL_DEV_DEFAULT),
     val activeBookmark: ServerBookmark? = null,
@@ -488,6 +619,9 @@ data class ChannelSessionUiState(
     val directUnreadCountsByPeer: Map<String, Int> = emptyMap(),
     val directSelfCursorsByPeer: Map<String, DirectReadCursor> = emptyMap(),
     val directPeerReceiptsByPeer: Map<String, PeerReadReceipt> = emptyMap(),
+    // Ephemeral typing indicators (channel + 1:1 DM). Wiped on disconnect/server switch.
+    val typingByChannel: Map<String, List<TypingIndicatorEntry>> = emptyMap(),
+    val typingByDirectPeer: Map<String, List<TypingIndicatorEntry>> = emptyMap(),
     // Mentions (#570) & dedicated 1:1 Direct Messaging (#572).
     // Strictly in-memory; DM inbox/threads/cursors wiped on disconnect/leave/join.
     val directConversations: List<DirectConversation> = emptyList(),
@@ -498,7 +632,8 @@ data class ChannelSessionUiState(
     val ignoredIdentities: Set<String> = emptySet(),
     val notifyChatMention: Boolean = true,
     val isDmSectionExpanded: Boolean = true,
-    // Live local microphone input monitor (zero SFU uplink, stays live while muted).
+    // Frozen legacy compatibility fields; live mic telemetry flows exclusively through
+    // `ChannelSessionViewModel.localInputMonitor` so PCM ticks never recompose `_uiState`.
     val localInputMonitorLevel: Float = 0f,
     val localInputMonitorDbfs: Float = -60f,
     // NeoMumble v3 participant move & moderator fallback state (never stores plaintext passwords/tokens).
@@ -603,6 +738,22 @@ data class ChannelSessionUiState(
 
     fun mentionUnreadCountForChannel(channelId: String): Int =
         mentionUnreadCountsByChannel[channelId] ?: 0
+
+    /**
+     * Returns active typing indicator entries for the given channel or 1:1 DM peer,
+     * filtering out [ignoredIdentities].
+     */
+    fun activeTypingEntries(
+        channelId: String? = null,
+        directPeerIdentity: String? = null,
+    ): List<TypingIndicatorEntry> {
+        val peer = directPeerIdentity?.trim()?.takeIf { it.isNotEmpty() }
+        if (peer != null) {
+            return typingByDirectPeer[peer].orEmpty().filter { it.identity !in ignoredIdentities }
+        }
+        val chId = channelId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyList()
+        return typingByChannel[chId].orEmpty().filter { it.identity !in ignoredIdentities }
+    }
 
     val totalDirectUnreadCount: Int
         get() = directConversations.sumOf { conv ->

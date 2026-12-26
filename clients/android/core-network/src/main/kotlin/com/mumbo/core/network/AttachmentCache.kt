@@ -33,10 +33,12 @@ sealed class OriginalDownloadState {
     data object Downloading : OriginalDownloadState()
     data class Ready(val file: File) : OriginalDownloadState()
     data class Failed(val message: String) : OriginalDownloadState()
+    data object Expired : OriginalDownloadState()
 
     val isDownloading: Boolean get() = this is Downloading
     val isReady: Boolean get() = this is Ready
     val isFailed: Boolean get() = this is Failed
+    val isExpired: Boolean get() = this is Expired
     val readyFileOrNull: File? get() = (this as? Ready)?.file
     val failureMessageOrNull: String? get() = (this as? Failed)?.message
     val canOpenOriginal: Boolean get() = this is Ready
@@ -58,6 +60,7 @@ sealed class OriginalOpenGate {
     data object BlockedDownloading : OriginalOpenGate()
     data object BlockedNotReady : OriginalOpenGate()
     data class RetryRequired(val reason: String) : OriginalOpenGate()
+    data object BlockedExpired : OriginalOpenGate()
 
     val isAllowed: Boolean get() = this is Allowed
 
@@ -67,6 +70,7 @@ sealed class OriginalOpenGate {
             is OriginalDownloadState.Downloading -> BlockedDownloading
             is OriginalDownloadState.Idle -> BlockedNotReady
             is OriginalDownloadState.Failed -> RetryRequired(state.message)
+            is OriginalDownloadState.Expired -> BlockedExpired
         }
     }
 }
@@ -162,6 +166,7 @@ class AttachmentCache(
     private var currentBytes: Long = 0L
 
     private val diskFiles = LinkedHashMap<String, DiskFileEntry>(16, 0.75f, true)
+    private val liveVideoFiles = LinkedHashMap<CacheKey, DiskFileEntry>(16, 0.75f, true)
     private var currentDiskBytes: Long = 0L
     private var diskDir: File? = null
 
@@ -187,7 +192,7 @@ class AttachmentCache(
         get() = synchronized(lock) { currentBytes }
 
     val diskEntryCount: Int
-        get() = synchronized(lock) { diskFiles.size }
+        get() = synchronized(lock) { diskFiles.size + liveVideoFiles.size }
 
     val diskTotalBytes: Long
         get() = synchronized(lock) { currentDiskBytes }
@@ -226,6 +231,10 @@ class AttachmentCache(
     fun originalState(attachmentId: String): OriginalDownloadState {
         var evictedChange: OriginalDownloadStateChange? = null
         val state = synchronized(lock) {
+            val existing = originalStates[attachmentId]
+            if (existing is OriginalDownloadState.Expired) {
+                return@synchronized OriginalDownloadState.Expired
+            }
             val dir = diskDir
             val diskEntry = diskFiles[attachmentId]
             if (dir != null && diskEntry != null) {
@@ -244,7 +253,6 @@ class AttachmentCache(
                     OriginalDownloadState.Idle
                 }
             } else {
-                val existing = originalStates[attachmentId]
                 if (existing is OriginalDownloadState.Ready) {
                     originalStates.remove(attachmentId)
                     evictedChange = OriginalDownloadStateChange(attachmentId, OriginalDownloadState.Idle)
@@ -421,6 +429,248 @@ class AttachmentCache(
     }
 
     /**
+     * Returns the cached `0600` Live Photo companion video file for [attachmentId] scoped by
+     * `(serverUrl, identity, attachmentId, AttachmentVariant.LIVE_VIDEO)` if present inside the
+     * active `0700` directory, promoting it as most-recently-used in the disk LRU.
+     */
+    fun cachedLiveVideoFile(
+        attachmentId: String,
+        serverUrl: String = "",
+        identity: String = "",
+    ): File? {
+        val key = buildKey(serverUrl, identity, attachmentId, AttachmentVariant.LIVE_VIDEO)
+        return synchronized(lock) {
+            if (originalStates[attachmentId] is OriginalDownloadState.Expired) {
+                return@synchronized null
+            }
+            val dir = diskDir ?: return@synchronized null
+            val entry = liveVideoFiles[key] ?: return@synchronized null
+            if (isFileInsideDirectory(entry.file, dir) && entry.file.isFile) {
+                entry.file
+            } else {
+                currentDiskBytes -= entry.sizeBytes
+                liveVideoFiles.remove(key)
+                null
+            }
+        }
+    }
+
+    /**
+     * Stores Live Photo companion video bytes inside the bounded `0700`/`0600` temp-disk LRU cache
+     * keyed by `(serverUrl, identity, attachmentId, AttachmentVariant.LIVE_VIDEO)`.
+     * Never mutates `originalStates`. Returns `null` if expired, empty, over cap, or write fails.
+     */
+    fun storeLiveVideoFile(
+        attachmentId: String,
+        bytes: ByteArray,
+        mimeType: String = "video/mp4",
+        eTag: String? = null,
+        serverUrl: String = "",
+        identity: String = "",
+    ): File? {
+        val incomingSize = bytes.size.toLong()
+        if (bytes.isEmpty() || maxDiskBytes <= 0L || maxDiskEntries <= 0 || incomingSize > maxDiskBytes) {
+            return null
+        }
+        val normalizedServer = normalizeServerUrl(serverUrl)
+        val trimmedIdentity = identity.trim()
+        val key = buildKey(normalizedServer, trimmedIdentity, attachmentId, AttachmentVariant.LIVE_VIDEO)
+
+        val (dir, expectedEpoch) = synchronized(lock) {
+            if (originalStates[attachmentId] is OriginalDownloadState.Expired) return null
+            val createdDir = ensureDiskDirLocked() ?: return null
+            createdDir to epoch
+        }
+
+        val safeHash = sha256Hex("${key.serverUrl}|${key.identity}|${key.attachmentId}|live_video").take(32)
+        val partToken = nextTrackerToken.incrementAndGet()
+        val tempFile = File(dir, "tmp_live_${partToken}_${safeHash}.part")
+        val finalFile = File(dir, "live_${safeHash}.bin")
+        if (!isFileInsideDirectory(tempFile, dir) || !isFileInsideDirectory(finalFile, dir)) {
+            return null
+        }
+
+        val wroteTemp = runCatching {
+            tempFile.writeBytes(bytes)
+            restrictOwnerOnlyPermissions(tempFile)
+            true
+        }.getOrDefault(false)
+        if (!wroteTemp) {
+            runCatching { tempFile.delete() }
+            return null
+        }
+
+        val filesToDelete = mutableListOf<File>()
+        val changesToEmit = mutableListOf<OriginalDownloadStateChange>()
+        var committedFile: File? = null
+        var shouldDeleteTemp = false
+
+        synchronized(lock) {
+            val epochValid = epoch == expectedEpoch && diskDir == dir
+            val isExpired = originalStates[attachmentId] is OriginalDownloadState.Expired
+            if (!epochValid || isExpired) {
+                shouldDeleteTemp = true
+            } else if (!moveFileAtomically(tempFile, finalFile)) {
+                shouldDeleteTemp = true
+            } else {
+                restrictOwnerOnlyPermissions(finalFile)
+                liveVideoFiles.remove(key)?.let { prev ->
+                    currentDiskBytes -= prev.sizeBytes
+                    if (prev.file != finalFile) {
+                        filesToDelete.add(prev.file)
+                    }
+                }
+                // Prefer evicting oldest live-video files first before touching ready originals.
+                val liveIter = liveVideoFiles.entries.iterator()
+                while (liveIter.hasNext() &&
+                    (currentDiskBytes + incomingSize > maxDiskBytes ||
+                        diskFiles.size + liveVideoFiles.size >= maxDiskEntries)
+                ) {
+                    val eldest = liveIter.next()
+                    currentDiskBytes -= eldest.value.sizeBytes
+                    filesToDelete.add(eldest.value.file)
+                    liveIter.remove()
+                }
+                val origIter = diskFiles.entries.iterator()
+                while (origIter.hasNext() &&
+                    (currentDiskBytes + incomingSize > maxDiskBytes ||
+                        diskFiles.size + liveVideoFiles.size >= maxDiskEntries)
+                ) {
+                    val eldest = origIter.next()
+                    currentDiskBytes -= eldest.value.sizeBytes
+                    filesToDelete.add(eldest.value.file)
+                    val evictedId = eldest.key
+                    origIter.remove()
+                    if (originalStates[evictedId] !is OriginalDownloadState.Expired &&
+                        originalStates.remove(evictedId) != null
+                    ) {
+                        changesToEmit.add(
+                            OriginalDownloadStateChange(evictedId, OriginalDownloadState.Idle),
+                        )
+                    }
+                }
+                liveVideoFiles[key] = DiskFileEntry(
+                    attachmentId = attachmentId,
+                    file = finalFile,
+                    sizeBytes = incomingSize,
+                    mimeType = mimeType,
+                    eTag = eTag,
+                    serverUrl = normalizedServer,
+                    identity = trimmedIdentity,
+                )
+                currentDiskBytes += incomingSize
+                committedFile = finalFile
+            }
+        }
+
+        if (shouldDeleteTemp) {
+            runCatching { tempFile.delete() }
+        }
+        filesToDelete.forEach { runCatching { it.delete() } }
+        if (changesToEmit.isNotEmpty()) {
+            notifyObservers(changesToEmit)
+        }
+        return committedFile
+    }
+
+    /**
+     * Transitions [attachmentId] to terminal [OriginalDownloadState.Expired], cancelling any
+     * in-flight download and evicting all cached memory and disk entries across all variants.
+     */
+    fun markExpired(
+        attachmentId: String,
+        serverUrl: String = "",
+        identity: String = "",
+    ) {
+        val attId = attachmentId.trim()
+        if (attId.isEmpty()) return
+        val normalizedServer = normalizeServerUrl(serverUrl)
+        val trimmedIdentity = identity.trim()
+        val matchAllScopes = normalizedServer.isEmpty() && trimmedIdentity.isEmpty()
+        val filesToDelete = mutableListOf<File>()
+        val changesToEmit = mutableListOf<OriginalDownloadStateChange>()
+        val jobsToStart = mutableListOf<Job>()
+        val jobToCancel: Job?
+
+        synchronized(lock) {
+            jobToCancel = activeEagerEntries.remove(attId)?.job
+            if (queuedEagerIds.remove(attId)) {
+                val queueIter = eagerQueue.iterator()
+                while (queueIter.hasNext()) {
+                    if (queueIter.next().attachmentId == attId) {
+                        queueIter.remove()
+                    }
+                }
+            }
+
+            val memIter = entries.entries.iterator()
+            while (memIter.hasNext()) {
+                val entry = memIter.next()
+                val k = entry.key
+                if (k.attachmentId == attId &&
+                    (matchAllScopes || (k.serverUrl == normalizedServer && k.identity == trimmedIdentity))
+                ) {
+                    currentBytes -= entry.value.sizeBytes
+                    dimensionsByKey.remove(k)
+                    privateFiles.remove(k)?.let { filesToDelete.add(it) }
+                    memIter.remove()
+                }
+            }
+            val dimIter = dimensionsByKey.entries.iterator()
+            while (dimIter.hasNext()) {
+                val k = dimIter.next().key
+                if (k.attachmentId == attId &&
+                    (matchAllScopes || (k.serverUrl == normalizedServer && k.identity == trimmedIdentity))
+                ) {
+                    dimIter.remove()
+                }
+            }
+            val privIter = privateFiles.entries.iterator()
+            while (privIter.hasNext()) {
+                val entry = privIter.next()
+                val k = entry.key
+                if (k.attachmentId == attId &&
+                    (matchAllScopes || (k.serverUrl == normalizedServer && k.identity == trimmedIdentity))
+                ) {
+                    filesToDelete.add(entry.value)
+                    privIter.remove()
+                }
+            }
+
+            diskFiles.remove(attId)?.let { removedDisk ->
+                currentDiskBytes -= removedDisk.sizeBytes
+                filesToDelete.add(removedDisk.file)
+            }
+
+            val liveIter = liveVideoFiles.entries.iterator()
+            while (liveIter.hasNext()) {
+                val entry = liveIter.next()
+                val k = entry.key
+                if (k.attachmentId == attId &&
+                    (matchAllScopes || (k.serverUrl == normalizedServer && k.identity == trimmedIdentity))
+                ) {
+                    currentDiskBytes -= entry.value.sizeBytes
+                    filesToDelete.add(entry.value.file)
+                    liveIter.remove()
+                }
+            }
+
+            if (originalStates[attId] != OriginalDownloadState.Expired) {
+                originalStates[attId] = OriginalDownloadState.Expired
+                changesToEmit.add(OriginalDownloadStateChange(attId, OriginalDownloadState.Expired))
+            }
+            pumpEagerQueueLocked(changesToEmit, jobsToStart)
+        }
+
+        jobToCancel?.cancel()
+        filesToDelete.forEach { runCatching { it.delete() } }
+        if (changesToEmit.isNotEmpty()) {
+            notifyObservers(changesToEmit)
+        }
+        jobsToStart.forEach { it.start() }
+    }
+
+    /**
      * Stores `.original` bytes directly in the bounded `0700`/`0600` disk LRU cache and notifies
      * observers strictly outside locks (`Ready` for [attachmentId], `Idle` for LRU-evicted ids).
      * Returns `null` if [bytes] is empty, exceeds [maxDiskBytes], or the disk write fails.
@@ -490,8 +740,11 @@ class AttachmentCache(
                     continue
                 }
 
-                // Passive re-renders never auto-retry Failed entries.
-                if (originalStates[attId] is OriginalDownloadState.Failed) {
+                // Passive re-renders never auto-retry Failed or terminal Expired entries.
+                val existingState = originalStates[attId]
+                if (existingState is OriginalDownloadState.Failed ||
+                    existingState is OriginalDownloadState.Expired
+                ) {
                     continue
                 }
 
@@ -538,6 +791,10 @@ class AttachmentCache(
         val jobsToStart = mutableListOf<Job>()
 
         synchronized(lock) {
+            // Terminal Expired entries are never re-enqueued or retried.
+            if (originalStates[attId] is OriginalDownloadState.Expired) {
+                return@synchronized
+            }
             val activeEpoch = epoch
             val dir = diskDir
             val existingDisk = diskFiles[attId]
@@ -629,8 +886,15 @@ class AttachmentCache(
                     currentDiskBytes -= removedDisk.sizeBytes
                     filesToDelete.add(removedDisk.file)
                 }
-                if (originalStates.remove(attachmentId) != null) {
+                if (originalStates[attachmentId] !is OriginalDownloadState.Expired &&
+                    originalStates.remove(attachmentId) != null
+                ) {
                     changesToEmit.add(OriginalDownloadStateChange(attachmentId, OriginalDownloadState.Idle))
+                }
+            } else if (variant == AttachmentVariant.LIVE_VIDEO) {
+                liveVideoFiles.remove(key)?.let { removedLive ->
+                    currentDiskBytes -= removedLive.sizeBytes
+                    filesToDelete.add(removedLive.file)
                 }
             }
         }
@@ -677,6 +941,8 @@ class AttachmentCache(
 
             filesToDelete.addAll(diskFiles.values.map { it.file })
             diskFiles.clear()
+            filesToDelete.addAll(liveVideoFiles.values.map { it.file })
+            liveVideoFiles.clear()
             currentDiskBytes = 0L
 
             dirToDelete = diskDir
@@ -705,6 +971,7 @@ class AttachmentCache(
             val item = eagerQueue.removeFirst()
             queuedEagerIds.remove(item.attachmentId)
             if (item.epoch != epoch) continue
+            if (originalStates[item.attachmentId] is OriginalDownloadState.Expired) continue
             if (activeEagerEntries.containsKey(item.attachmentId)) continue
 
             // Re-check disk cache in case another caller populated it while this item was queued.
@@ -799,6 +1066,14 @@ class AttachmentCache(
                 terminalState = OriginalDownloadState.Idle,
             )
             throw cancel
+        } catch (err: MumboApiException.HttpError) {
+            if (err.isAttachmentExpired) {
+                if (isTrackerCurrent(item.attachmentId, expectedEpoch, trackerToken)) {
+                    markExpired(item.attachmentId, item.serverUrl, item.identity)
+                }
+                return
+            }
+            OriginalDownloadState.Failed(sanitizedFailureMessage(err))
         } catch (err: Throwable) {
             OriginalDownloadState.Failed(sanitizedFailureMessage(err))
         }
@@ -860,9 +1135,10 @@ class AttachmentCache(
 
         synchronized(lock) {
             val epochValid = epoch == expectedEpoch && diskDir == dir
+            val isExpired = originalStates[attachmentId] is OriginalDownloadState.Expired
             val trackerValid = trackerToken == null ||
                 activeEagerEntries[attachmentId]?.trackerToken == trackerToken
-            if (!epochValid || !trackerValid) {
+            if (!epochValid || isExpired || !trackerValid) {
                 // Stale completion from an earlier epoch/tracker: delete ONLY our unique temp file.
                 shouldDeleteTemp = true
             } else {
@@ -877,16 +1153,31 @@ class AttachmentCache(
                             filesToDelete.add(prev.file)
                         }
                     }
+                    // Prefer evicting oldest live-video files first before touching ready originals.
+                    val liveIter = liveVideoFiles.entries.iterator()
+                    while (liveIter.hasNext() &&
+                        (currentDiskBytes + incomingSize > maxDiskBytes ||
+                            diskFiles.size + liveVideoFiles.size >= maxDiskEntries)
+                    ) {
+                        val eldest = liveIter.next()
+                        currentDiskBytes -= eldest.value.sizeBytes
+                        filesToDelete.add(eldest.value.file)
+                        liveIter.remove()
+                    }
                     val iterator = diskFiles.entries.iterator()
                     while (iterator.hasNext() &&
-                        (currentDiskBytes + incomingSize > maxDiskBytes || diskFiles.size >= maxDiskEntries)
+                        (currentDiskBytes + incomingSize > maxDiskBytes ||
+                            diskFiles.size + liveVideoFiles.size >= maxDiskEntries)
                     ) {
                         val eldest = iterator.next()
                         currentDiskBytes -= eldest.value.sizeBytes
                         filesToDelete.add(eldest.value.file)
                         val evictedId = eldest.key
                         iterator.remove()
-                        if (evictedId != attachmentId && originalStates.remove(evictedId) != null) {
+                        if (evictedId != attachmentId &&
+                            originalStates[evictedId] !is OriginalDownloadState.Expired &&
+                            originalStates.remove(evictedId) != null
+                        ) {
                             changesToEmit.add(
                                 OriginalDownloadStateChange(evictedId, OriginalDownloadState.Idle),
                             )
@@ -941,7 +1232,7 @@ class AttachmentCache(
                 return
             }
             activeEagerEntries.remove(attachmentId)
-            if (terminalState != null) {
+            if (terminalState != null && originalStates[attachmentId] !is OriginalDownloadState.Expired) {
                 val preserveReady = originalStates[attachmentId] is OriginalDownloadState.Ready &&
                     terminalState is OriginalDownloadState.Idle
                 if (!preserveReady && originalStates[attachmentId] != terminalState) {

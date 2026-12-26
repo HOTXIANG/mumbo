@@ -989,3 +989,61 @@ test("MumboAPIClient getServerInfo tolerates missing livekit_url on legacy serve
   assert.equal(info.name, "Legacy Mumbo");
   assert.equal(info.livekit_url, undefined);
 });
+
+test("MumboAPIClient setChannelTyping and setDirectTyping enforce method, headers, Cache-Control, and blank/self rejection", async () => {
+  const { fetchImpl, requests } = createMockFetch((req) => {
+    if (req.url.includes("/direct-messages/")) {
+      return new Response(
+        JSON.stringify({
+          scope: "direct",
+          peer_identity: "bob",
+          identity: "alice",
+          is_typing: true,
+          expires_at: "2026-12-26T12:00:06Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        scope: "channel",
+        channel_id: "chan/1",
+        identity: "alice",
+        is_typing: false,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  });
+
+  const client = new MumboAPIClient("https://mumbo.example.com", fetchImpl);
+
+  const chRes = await client.setChannelTyping("chan/1", false, "join-jwt-abc");
+  assert.equal(chRes.scope, "channel");
+  assert.equal(chRes.is_typing, false);
+  assert.equal(requests[0].method, "POST");
+  assert.equal(requests[0].url, "https://mumbo.example.com/api/v1/channels/chan%2F1/typing");
+  assert.equal(requests[0].headers.get("authorization"), "Bearer join-jwt-abc");
+  assert.deepEqual(JSON.parse(requests[0].body ?? "{}"), { is_typing: false });
+
+  const dmRes = await client.setDirectTyping("bob", true, "join-jwt-abc", "alice");
+  assert.equal(dmRes.scope, "direct");
+  assert.equal(dmRes.is_typing, true);
+  assert.equal(requests[1].method, "POST");
+  assert.equal(requests[1].url, "https://mumbo.example.com/api/v1/direct-messages/bob/typing");
+  assert.equal(requests[1].headers.get("authorization"), "Bearer join-jwt-abc");
+  assert.equal(requests[1].headers.get("cache-control"), "no-store");
+  assert.deepEqual(JSON.parse(requests[1].body ?? "{}"), { is_typing: true });
+
+  await assert.rejects(() => client.setChannelTyping("   ", true, "join-jwt-abc"), MumboAPIError);
+  await assert.rejects(() => client.setChannelTyping("gen", true, "   "), MumboAPIError);
+  await assert.rejects(() => client.setDirectTyping("   ", true, "join-jwt-abc"), MumboAPIError);
+  await assert.rejects(() => client.setDirectTyping("alice", true, "join-jwt-abc", "alice"), MumboAPIError);
+
+  const selfJwtPayload = btoa(JSON.stringify({ sub: "alice" }))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+  const fakeSelfJwt = `hdr.${selfJwtPayload}.sig`;
+  await assert.rejects(() => client.setDirectTyping("alice", true, fakeSelfJwt), MumboAPIError);
+  assert.equal(requests.length, 2, "Validation failures must not hit fetch");
+});

@@ -2,6 +2,10 @@ import Foundation
 import LiveKit
 import MumboCore
 
+extension AudioProcessingConfig {
+    var supportsMicrophoneAdaptation: Bool { profile == .voice && !stereo }
+}
+
 /// Stateless mapping from Mumbo's LiveKit-independent `AudioProcessingConfig`
 /// into LiveKit Swift SDK v2 audio capture, processing, publish, and room options.
 ///
@@ -67,7 +71,10 @@ public enum LiveKitAudioProfileMapper {
         for config: AudioProcessingConfig,
         policyCeilingBps: Int? = nil
     ) -> Int {
-        let clamped = AudioProfilePreset.clampBitrateBps(config.maxBitrateBps)
+        let clamped = min(
+            AudioProfilePreset.clampBitrateBps(config.maxBitrateBps),
+            config.profile.policyMaxBitrateBps
+        )
         if let policyCeilingBps {
             return min(clamped, AudioProfilePreset.clampBitrateBps(policyCeilingBps))
         }
@@ -91,6 +98,21 @@ public enum LiveKitAudioProfileMapper {
             red: config.red,
             streamName: streamName
         )
+    }
+
+    /// Apply a recent path hint only at an actual speech microphone publish.
+    /// Room-wide defaults also serve screen-share audio and must stay independent.
+    static func makeMicrophonePublishOptions(
+        from config: AudioProcessingConfig,
+        policyCeilingBps: Int?,
+        uplink: MicrophoneUplinkPolicy,
+        nowNs: UInt64
+    ) -> AudioPublishOptions {
+        let ceiling = effectiveBitrateBps(for: config, policyCeilingBps: policyCeilingBps)
+        let limit = config.supportsMicrophoneAdaptation
+            ? uplink.limitBps(ceiling: ceiling, nowNs: nowNs)
+            : ceiling
+        return makePublishOptions(from: config, policyCeilingBps: limit)
     }
 
     public static func makeRoomOptions(

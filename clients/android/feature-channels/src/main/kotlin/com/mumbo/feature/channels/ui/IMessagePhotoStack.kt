@@ -1,5 +1,9 @@
 package com.mumbo.feature.channels.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -15,12 +19,15 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,10 +40,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BrokenImage
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -57,8 +71,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -68,28 +84,35 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import androidx.core.content.FileProvider
 import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.AttachmentVariant
+import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.OriginalDownloadState
+import com.mumbo.feature.channels.BoundedBitmapCache
 import com.mumbo.feature.channels.PhotoStackGestureAxis
 import com.mumbo.feature.channels.ReadReceiptPolicy
+import com.mumbo.feature.channels.SharedBitmapCacheRegistry
+import com.mumbo.feature.channels.computeDefaultBitmapCacheMaxBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import kotlin.math.abs
 
 private enum class PhotoStackDisplayMode {
     STACK,
@@ -106,6 +129,7 @@ private enum class PhotoStackDisplayMode {
  *   sibling Retry pill outside the card click target; `Ready` opens the fullscreen gallery
  *   instantaneously with already-cached siblings included.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun IMessagePhotoStack(
     attachmentIds: List<String>,
@@ -121,10 +145,18 @@ fun IMessagePhotoStack(
     originalStatesById: Map<String, OriginalDownloadState> = emptyMap(),
     onEnqueueOriginal: ((attachmentId: String) -> Unit)? = null,
     onRetryOriginal: ((attachmentId: String) -> Unit)? = null,
+    loadLiveVideoFile: (suspend (attachmentId: String) -> File?)? = null,
+    isInVoiceCall: Boolean = false,
+    isDeafened: Boolean = false,
+    attachmentRetentionSeconds: Long? = null,
+    onAttachmentExpired: ((attachmentId: String) -> Unit)? = null,
+    bubblePosition: IMessageBubblePosition = IMessageBubblePosition.SINGLE,
+    showsTail: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     if (attachmentIds.isEmpty()) return
 
+    val isChinese = remember { ReadReceiptPolicy.isChineseLocale() }
     val enforceOriginalReadyGate = onEnqueueOriginal != null ||
         onRetryOriginal != null ||
         originalStatesById.isNotEmpty()
@@ -133,7 +165,10 @@ fun IMessagePhotoStack(
         val safeIdx = IMessageChatPresentation.clampStackIndex(idx, attachmentIds.size)
         val id = attachmentIds[safeIdx]
         if (!enforceOriginalReadyGate) {
-            onOpenGallery(attachmentIds, safeIdx, bounds)
+            val st = originalStatesById[id] ?: OriginalDownloadState.Idle
+            if (st !is OriginalDownloadState.Expired) {
+                onOpenGallery(attachmentIds, safeIdx, bounds)
+            }
         } else {
             val st = originalStatesById[id] ?: OriginalDownloadState.Idle
             when (IMessageChatPresentation.resolveOriginalTapAction(st)) {
@@ -149,6 +184,7 @@ fun IMessagePhotoStack(
                 }
 
                 OriginalActionDecision.IGNORE_DOWNLOADING -> Unit
+                OriginalActionDecision.BLOCKED_EXPIRED -> Unit
                 OriginalActionDecision.ENQUEUE_ORIGINAL -> onEnqueueOriginal?.invoke(id)
                 OriginalActionDecision.RETRY_ORIGINAL -> onRetryOriginal?.invoke(id)
             }
@@ -162,11 +198,20 @@ fun IMessagePhotoStack(
             attachmentId = singleId,
             metadata = metadataById[singleId],
             loadAttachmentBytes = loadAttachmentBytes,
+            loadLiveVideoFile = loadLiveVideoFile,
+            isInVoiceCall = isInVoiceCall,
+            isDeafened = isDeafened,
+            attachmentRetentionSeconds = attachmentRetentionSeconds,
+            isChinese = isChinese,
             originalState = singleState,
             enforceOriginalReadyGate = enforceOriginalReadyGate,
             reducedMotion = reducedMotion,
+            isOutgoing = isOutgoing,
+            bubblePosition = bubblePosition,
+            showsTail = showsTail,
             onEnqueueOriginal = { onEnqueueOriginal?.invoke(singleId) },
             onRetryOriginal = { onRetryOriginal?.invoke(singleId) },
+            onAttachmentExpired = { onAttachmentExpired?.invoke(singleId) },
             onOpen = { bounds -> openOrGateAt(0, bounds) },
             modifier = modifier,
         )
@@ -174,15 +219,81 @@ fun IMessagePhotoStack(
     }
 
     val palette = rememberNeoMumblePalette()
+    val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
 
     var mode by remember(attachmentIds) { mutableStateOf(PhotoStackDisplayMode.STACK) }
     var activeIndex by remember { mutableIntStateOf(0) }
+    var showStackContextMenu by remember { mutableStateOf(false) }
     val safeIndex = IMessageChatPresentation.clampStackIndex(activeIndex, attachmentIds.size)
     val activeAttachmentId = attachmentIds[safeIndex]
+    val activeMeta = metadataById[activeAttachmentId]
     val activeOriginalState = originalStatesById[activeAttachmentId] ?: OriginalDownloadState.Idle
+    val isActiveExpired = activeOriginalState is OriginalDownloadState.Expired
+    val activeIsLivePhoto = IMessageChatPresentation.shouldShowLiveBadge(activeMeta, isActiveExpired)
+    val activeIsHdr = IMessageChatPresentation.shouldShowHdrBadge(activeMeta, isActiveExpired)
+
+    var stackLivePlaying by remember(activeAttachmentId) { mutableStateOf(false) }
+    var stackLiveVideoFile by remember(activeAttachmentId) { mutableStateOf<File?>(null) }
+    var stackHasExplicitAudioOverride by remember(activeAttachmentId) { mutableStateOf(false) }
+    var stackExplicitMuted by remember(activeAttachmentId) { mutableStateOf(true) }
+    val currentLoadLiveVideo by rememberUpdatedState(loadLiveVideoFile)
+    val latestActiveAttachmentId by rememberUpdatedState(activeAttachmentId)
+    val latestIsActiveExpired by rememberUpdatedState(isActiveExpired)
+    val latestMode by rememberUpdatedState(mode)
+    val stackEffectiveMuted = LivePhotoAudioPolicy.resolveEffectiveMuted(
+        isInVoiceCall = isInVoiceCall,
+        isDeafened = isDeafened,
+        hasExplicitUserOverride = stackHasExplicitAudioOverride,
+        explicitMutedValue = stackExplicitMuted,
+        isPreview = false,
+    )
+
+    val stopStackLivePlayback: () -> Unit = {
+        stackLivePlaying = false
+        stackHasExplicitAudioOverride = false
+        stackExplicitMuted = true
+    }
+
+    val startStackLivePlayback: () -> Unit = {
+        val loader = currentLoadLiveVideo
+        val targetId = activeAttachmentId
+        if (loader != null && activeIsLivePhoto && !isActiveExpired) {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            if (stackLivePlaying) {
+                stopStackLivePlayback()
+            } else {
+                stackHasExplicitAudioOverride = false
+                stackExplicitMuted = LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall, isDeafened)
+                coroutineScope.launch {
+                    val file = runCatching { loader(targetId) }.getOrNull()
+                    if (latestActiveAttachmentId == targetId &&
+                        !latestIsActiveExpired &&
+                        latestMode == PhotoStackDisplayMode.STACK &&
+                        file != null &&
+                        file.isFile
+                    ) {
+                        stackLiveVideoFile = file
+                        stackLivePlaying = true
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(mode) {
+        if (mode != PhotoStackDisplayMode.STACK) {
+            stopStackLivePlayback()
+        }
+    }
+
+    DisposableEffect(activeAttachmentId) {
+        onDispose {
+            stopStackLivePlayback()
+        }
+    }
 
     // Guard against shrinking attachment lists after composition.
     LaunchedEffect(attachmentIds.size) {
@@ -214,6 +325,13 @@ fun IMessagePhotoStack(
             PhotoStackDisplayMode.STACK
         }
     }
+
+    val currentCycleBy by rememberUpdatedState(cycleBy)
+    val currentOnDragActiveChange by rememberUpdatedState(onDragActiveChange)
+    val currentOnInteractionLockChange by rememberUpdatedState(onInteractionLockChange)
+    val currentOnPrefetchOriginal by rememberUpdatedState(onPrefetchOriginal)
+    val currentActiveAttachmentId by rememberUpdatedState(activeAttachmentId)
+    val currentSwipeThresholdPx by rememberUpdatedState(swipeThresholdPx)
 
     DisposableEffect(Unit) {
         onDispose {
@@ -280,6 +398,7 @@ fun IMessagePhotoStack(
                 )
 
                 OriginalActionDecision.IGNORE_DOWNLOADING -> Unit
+                OriginalActionDecision.BLOCKED_EXPIRED -> Unit
             }
         }
     }
@@ -401,11 +520,17 @@ fun IMessagePhotoStack(
                                             Modifier
                                         },
                                     )
-                                    .shadow(
-                                        elevation = if (isFront) 10.dp else 5.dp,
-                                        shape = deckShape,
-                                        ambientColor = palette.imessagePhotoStackShadow,
-                                        spotColor = palette.imessagePhotoStackShadow,
+                                    .then(
+                                        if (isFront) {
+                                            Modifier.shadow(
+                                                elevation = 4.dp,
+                                                shape = deckShape,
+                                                ambientColor = palette.imessagePhotoStackShadow,
+                                                spotColor = palette.imessagePhotoStackShadow,
+                                            )
+                                        } else {
+                                            Modifier
+                                        },
                                     )
                                     .clip(deckShape)
                                     .background(palette.clearGlassSurface)
@@ -416,22 +541,26 @@ fun IMessagePhotoStack(
                                     )
                                     .then(
                                         if (isFront) {
-                                            val canTapFront = !enforceOriginalReadyGate ||
+                                            val isFrontExpired = layerState is OriginalDownloadState.Expired
+                                            val canTapFront = !isFrontExpired && (!enforceOriginalReadyGate ||
                                                 IMessageChatPresentation.resolveOriginalTapAction(layerState) !=
-                                                OriginalActionDecision.IGNORE_DOWNLOADING
+                                                OriginalActionDecision.IGNORE_DOWNLOADING)
                                             Modifier
-                                                .pointerInput(attachmentIds.size, safeIndex, reducedMotion) {
+                                                .pointerInput(attachmentIds.size, reducedMotion) {
                                                     val touchSlop = viewConfiguration.touchSlop
                                                     awaitEachGesture {
                                                         awaitFirstDown(
                                                             requireUnconsumed = false,
                                                             pass = PointerEventPass.Initial,
                                                         )
-                                                        onInteractionLockChange(true)
+                                                        currentOnInteractionLockChange(true)
                                                         var lockAxis = PhotoStackGestureAxis.UNDECIDED
                                                         var totalDx = 0f
                                                         var totalDy = 0f
+                                                        var dragAccumX = 0f
+                                                        var lastVelocityX = 0f
                                                         var dragging = false
+                                                        val dragTargetId = currentActiveAttachmentId
                                                         try {
                                                             while (true) {
                                                                 val event = awaitPointerEvent(pass = PointerEventPass.Initial)
@@ -440,6 +569,10 @@ fun IMessagePhotoStack(
                                                                 val delta = change.positionChange()
                                                                 totalDx += delta.x
                                                                 totalDy += delta.y
+                                                                val dtMs = (change.uptimeMillis - change.previousUptimeMillis)
+                                                                    .coerceAtLeast(1L)
+                                                                val instVelX = (delta.x / dtMs.toFloat()) * 1000f
+                                                                lastVelocityX = lastVelocityX * 0.4f + instVelX * 0.6f
 
                                                                 if (lockAxis == PhotoStackGestureAxis.UNDECIDED) {
                                                                     lockAxis = ReadReceiptPolicy.resolvePhotoStackGestureLock(
@@ -449,9 +582,9 @@ fun IMessagePhotoStack(
                                                                     )
                                                                     if (lockAxis == PhotoStackGestureAxis.HORIZONTAL) {
                                                                         dragging = true
-                                                                        onDragActiveChange(true)
-                                                                        onPrefetchOriginal?.let { prefetch ->
-                                                                            coroutineScope.launch { prefetch(id) }
+                                                                        currentOnDragActiveChange(true)
+                                                                        currentOnPrefetchOriginal?.let { prefetch ->
+                                                                            coroutineScope.launch { prefetch(dragTargetId) }
                                                                         }
                                                                     } else if (lockAxis == PhotoStackGestureAxis.VERTICAL) {
                                                                         // Yield vertical drag cleanly to LazyColumn scroll.
@@ -461,19 +594,27 @@ fun IMessagePhotoStack(
 
                                                                 if (lockAxis == PhotoStackGestureAxis.HORIZONTAL) {
                                                                     change.consume()
-                                                                    val next = (dragOffsetX.value + delta.x).coerceIn(-220f, 220f)
+                                                                    dragAccumX = IMessageChatPresentation.accumulatePhotoStackDrag(
+                                                                        currentAccumPx = dragAccumX,
+                                                                        deltaPx = delta.x,
+                                                                    )
+                                                                    val snapTarget = dragAccumX
                                                                     coroutineScope.launch {
-                                                                        dragOffsetX.snapTo(next)
+                                                                        dragOffsetX.snapTo(snapTarget)
                                                                     }
                                                                 }
                                                             }
                                                         } finally {
-                                                            onInteractionLockChange(false)
+                                                            currentOnInteractionLockChange(false)
                                                             if (dragging) {
-                                                                onDragActiveChange(false)
-                                                                val dx = dragOffsetX.value
-                                                                if (abs(dx) >= swipeThresholdPx) {
-                                                                    if (dx < 0f) cycleBy(1) else cycleBy(-1)
+                                                                currentOnDragActiveChange(false)
+                                                                val swipeDelta = IMessageChatPresentation.resolvePhotoStackSwipeDelta(
+                                                                    accumDxPx = dragAccumX,
+                                                                    thresholdPx = currentSwipeThresholdPx,
+                                                                    velocityXPxPerSec = lastVelocityX,
+                                                                )
+                                                                if (swipeDelta != 0) {
+                                                                    currentCycleBy(swipeDelta)
                                                                 }
                                                                 coroutineScope.launch {
                                                                     dragOffsetX.animateTo(
@@ -492,9 +633,28 @@ fun IMessagePhotoStack(
                                                         }
                                                     }
                                                 }
-                                                .clickable(enabled = canTapFront) {
-                                                    openOrGateAt(safeIndex, frontCardBounds)
-                                                }
+                                                .then(
+                                                    if (!isFrontExpired) {
+                                                        Modifier.pointerInput(activeAttachmentId, canTapFront, activeIsLivePhoto) {
+                                                            detectTapGestures(
+                                                                onTap = {
+                                                                    if (canTapFront) {
+                                                                        openOrGateAt(safeIndex, frontCardBounds)
+                                                                    }
+                                                                },
+                                                                onLongPress = {
+                                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                    if (activeIsLivePhoto && loadLiveVideoFile != null) {
+                                                                        startStackLivePlayback()
+                                                                    }
+                                                                    showStackContextMenu = true
+                                                                },
+                                                            )
+                                                        }
+                                                    } else {
+                                                        Modifier
+                                                    },
+                                                )
                                         } else {
                                             // Background cards remain responsive to tap-to-cycle even while downloading.
                                             Modifier.clickable {
@@ -503,72 +663,134 @@ fun IMessagePhotoStack(
                                         },
                                     ),
                             ) {
-                                AttachmentThumbnailImage(
-                                    attachmentId = id,
-                                    loadAttachmentBytes = loadAttachmentBytes,
-                                    readyOriginalFile = layerReadyFile,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
+                                if (layerState is OriginalDownloadState.Expired) {
+                                    ExpiredMediaPlaceholderCard(
+                                        compact = false,
+                                        retentionSeconds = attachmentRetentionSeconds,
+                                        isChinese = isChinese,
+                                        cornerRadius = NeoMumbleTokens.IMessageStackCornerRadius,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else {
+                                    AttachmentThumbnailImage(
+                                        attachmentId = id,
+                                        loadAttachmentBytes = loadAttachmentBytes,
+                                        readyOriginalFile = layerReadyFile,
+                                        contentScale = ContentScale.Crop,
+                                        retentionSeconds = attachmentRetentionSeconds,
+                                        isChinese = isChinese,
+                                        cornerRadius = NeoMumbleTokens.IMessageStackCornerRadius,
+                                        onExpired = { onAttachmentExpired?.invoke(id) },
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                    val liveFile = stackLiveVideoFile
+                                    if (isFront && stackLivePlaying && liveFile != null) {
+                                        LivePhotoVideoSurface(
+                                            videoFile = liveFile,
+                                            muted = stackEffectiveMuted,
+                                            centerCrop = true,
+                                            loop = false,
+                                            onCompleted = stopStackLivePlayback,
+                                            onError = stopStackLivePlayback,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
 
-                    // Sibling overlay outside card click targets: `1 / N`, Grid toggle, and
-                    // bottom-trailing Downloading / non-nested Retry pill (`README.md` §6).
+                    // Sibling overlay outside card click targets: `1 / N` + LIVE, HDR + Grid toggle,
+                    // bottom-leading audio toggle (playing only), and bottom-trailing Downloading /
+                    // non-nested Retry pill (`docs/ui-reference/hdr-and-live-photos/README.md`).
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .zIndex(NeoMumbleTokens.IMessageStackMaxLayers + 2f),
                     ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = palette.imessagePhotoBadgeBg,
-                            border = BorderStroke(
-                                width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
-                                color = palette.imessagePhotoBadgeBorder,
-                            ),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                             modifier = Modifier
                                 .align(Alignment.TopStart)
                                 .padding(10.dp),
                         ) {
-                            Text(
-                                text = "${safeIndex + 1} / ${attachmentIds.size}",
-                                color = Color.White,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFeatureSettings = "tnum",
+                            Surface(
+                                shape = CircleShape,
+                                color = palette.imessagePhotoBadgeBg,
+                                border = BorderStroke(
+                                    width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                    color = palette.imessagePhotoBadgeBorder,
                                 ),
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                            )
-                        }
-
-                        Surface(
-                            shape = CircleShape,
-                            color = palette.imessagePhotoBadgeBg,
-                            border = BorderStroke(
-                                width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
-                                color = palette.imessagePhotoBadgeBorder,
-                            ),
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(10.dp)
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = toggleMode)
-                                .semantics {
-                                    contentDescription = "Switch to grid view"
-                                },
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.GridView,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(16.dp),
+                            ) {
+                                Text(
+                                    text = "${safeIndex + 1} / ${attachmentIds.size}",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                                 )
                             }
+                            if (activeIsLivePhoto) {
+                                LivePhotoBadgePill(
+                                    isPlaying = stackLivePlaying,
+                                    compact = true,
+                                )
+                            }
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp),
+                        ) {
+                            if (activeIsHdr) {
+                                HdrBadgePill(compact = true)
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = palette.imessagePhotoBadgeBg,
+                                border = BorderStroke(
+                                    width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                    color = palette.imessagePhotoBadgeBorder,
+                                ),
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .clickable(onClick = toggleMode)
+                                    .semantics {
+                                        contentDescription = "Switch to grid view"
+                                    },
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.GridView,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        if (stackLivePlaying && stackLiveVideoFile != null) {
+                            LivePhotoAudioToggleButton(
+                                isMuted = stackEffectiveMuted,
+                                isChinese = isChinese,
+                                compact = true,
+                                onToggle = {
+                                    stackHasExplicitAudioOverride = true
+                                    stackExplicitMuted = !stackEffectiveMuted
+                                },
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(8.dp),
+                            )
                         }
 
                         if (enforceOriginalReadyGate) {
@@ -582,6 +804,31 @@ fun IMessagePhotoStack(
                                     .padding(8.dp),
                             )
                         }
+                    }
+
+                    if (!isActiveExpired) {
+                        PhotoContextMenu(
+                            expanded = showStackContextMenu,
+                            onDismiss = { showStackContextMenu = false },
+                            canOpenQuickLook = !enforceOriginalReadyGate ||
+                                IMessageChatPresentation.resolveOriginalTapAction(activeOriginalState) ==
+                                OriginalActionDecision.OPEN_GALLERY,
+                            showGridToggle = true,
+                            isCurrentlyGrid = false,
+                            showLiveAction = activeIsLivePhoto && loadLiveVideoFile != null,
+                            isLivePlaying = stackLivePlaying,
+                            onCopyImage = {
+                                copyImageToClipboard(
+                                    context = context,
+                                    attachmentId = activeAttachmentId,
+                                    readyFile = activeOriginalState.readyFileOrNull,
+                                    metadata = activeMeta,
+                                )
+                            },
+                            onOpenQuickLook = { openOrGateAt(safeIndex, frontCardBounds) },
+                            onToggleGridMode = toggleMode,
+                            onToggleLivePhoto = startStackLivePlayback,
+                        )
                     }
                 }
             }
@@ -636,12 +883,17 @@ fun IMessagePhotoStack(
                             Row(horizontalArrangement = Arrangement.spacedBy(NeoMumbleTokens.IMessageGridSpacing)) {
                                 rowIds.forEachIndexed { colIdx, id ->
                                     val globalIdx = rowIdx * 2 + colIdx
+                                    val tileMeta = metadataById[id]
                                     val tileState = originalStatesById[id] ?: OriginalDownloadState.Idle
+                                    val tileExpired = tileState is OriginalDownloadState.Expired
                                     val tileReadyFile = tileState.readyFileOrNull
-                                    val canTapTile = !enforceOriginalReadyGate ||
+                                    val tileShowLive = IMessageChatPresentation.shouldShowLiveBadge(tileMeta, tileExpired)
+                                    val tileShowHdr = IMessageChatPresentation.shouldShowHdrBadge(tileMeta, tileExpired)
+                                    val canTapTile = !tileExpired && (!enforceOriginalReadyGate ||
                                         IMessageChatPresentation.resolveOriginalTapAction(tileState) !=
-                                        OriginalActionDecision.IGNORE_DOWNLOADING
+                                        OriginalActionDecision.IGNORE_DOWNLOADING)
                                     var tileBounds by remember(id) { mutableStateOf<Rect?>(null) }
+                                    var showTileMenu by remember(id) { mutableStateOf(false) }
                                     val tileA11ySuffix = if (enforceOriginalReadyGate) {
                                         ". ${IMessageChatPresentation.originalAccessibilitySuffix(tileState)}"
                                     } else {
@@ -660,43 +912,108 @@ fun IMessagePhotoStack(
                                                 }
                                             },
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .clip(tileShape)
-                                                .background(palette.clearGlassSurface)
-                                                .border(
-                                                    width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
-                                                    color = palette.imessageSingleImageBorder,
-                                                    shape = tileShape,
-                                                )
-                                                .clickable(enabled = canTapTile) {
-                                                    activeIndex = globalIdx
-                                                    openOrGateAt(globalIdx, tileBounds)
-                                                }
-                                                .semantics {
-                                                    contentDescription = "Photo ${globalIdx + 1} of ${attachmentIds.size}$tileA11ySuffix"
-                                                },
-                                        ) {
-                                            AttachmentThumbnailImage(
-                                                attachmentId = id,
-                                                loadAttachmentBytes = loadAttachmentBytes,
-                                                readyOriginalFile = tileReadyFile,
-                                                contentScale = ContentScale.Crop,
+                                        if (tileExpired) {
+                                            ExpiredMediaPlaceholderCard(
+                                                compact = true,
+                                                retentionSeconds = attachmentRetentionSeconds,
+                                                isChinese = isChinese,
+                                                cornerRadius = NeoMumbleTokens.IMessageGridCornerRadius,
                                                 modifier = Modifier.fillMaxSize(),
                                             )
-                                        }
-
-                                        if (enforceOriginalReadyGate) {
-                                            OriginalDownloadBadgeOverlay(
-                                                state = tileState,
-                                                compact = true,
-                                                reducedMotion = reducedMotion,
-                                                onRetry = { onRetryOriginal?.invoke(id) },
+                                        } else {
+                                            Box(
                                                 modifier = Modifier
-                                                    .align(Alignment.BottomEnd)
-                                                    .padding(6.dp),
+                                                    .fillMaxSize()
+                                                    .clip(tileShape)
+                                                    .background(palette.clearGlassSurface)
+                                                    .border(
+                                                        width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                                        color = palette.imessageSingleImageBorder,
+                                                        shape = tileShape,
+                                                    )
+                                                    .combinedClickable(
+                                                        enabled = canTapTile,
+                                                        onClick = {
+                                                            activeIndex = globalIdx
+                                                            openOrGateAt(globalIdx, tileBounds)
+                                                        },
+                                                        onLongClick = {
+                                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            activeIndex = globalIdx
+                                                            showTileMenu = true
+                                                        },
+                                                    )
+                                                    .semantics {
+                                                        contentDescription = "Photo ${globalIdx + 1} of ${attachmentIds.size}$tileA11ySuffix"
+                                                    },
+                                            ) {
+                                                AttachmentThumbnailImage(
+                                                    attachmentId = id,
+                                                    loadAttachmentBytes = loadAttachmentBytes,
+                                                    readyOriginalFile = tileReadyFile,
+                                                    contentScale = ContentScale.Crop,
+                                                    retentionSeconds = attachmentRetentionSeconds,
+                                                    isChinese = isChinese,
+                                                    cornerRadius = NeoMumbleTokens.IMessageGridCornerRadius,
+                                                    onExpired = { onAttachmentExpired?.invoke(id) },
+                                                    modifier = Modifier.fillMaxSize(),
+                                                )
+                                            }
+
+                                            PhotoContextMenu(
+                                                expanded = showTileMenu,
+                                                onDismiss = { showTileMenu = false },
+                                                canOpenQuickLook = !enforceOriginalReadyGate ||
+                                                    IMessageChatPresentation.resolveOriginalTapAction(tileState) ==
+                                                    OriginalActionDecision.OPEN_GALLERY,
+                                                showGridToggle = true,
+                                                isCurrentlyGrid = true,
+                                                showLiveAction = false,
+                                                isLivePlaying = false,
+                                                onCopyImage = {
+                                                    copyImageToClipboard(
+                                                        context = context,
+                                                        attachmentId = id,
+                                                        readyFile = tileReadyFile,
+                                                        metadata = tileMeta,
+                                                    )
+                                                },
+                                                onOpenQuickLook = {
+                                                    activeIndex = globalIdx
+                                                    openOrGateAt(globalIdx, tileBounds)
+                                                },
+                                                onToggleGridMode = toggleMode,
+                                                onToggleLivePhoto = {},
                                             )
+
+                                            if (tileShowLive) {
+                                                LivePhotoBadgePill(
+                                                    isPlaying = false,
+                                                    compact = true,
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopStart)
+                                                        .padding(6.dp),
+                                                )
+                                            }
+                                            if (tileShowHdr) {
+                                                HdrBadgePill(
+                                                    compact = true,
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(6.dp),
+                                                )
+                                            }
+                                            if (enforceOriginalReadyGate) {
+                                                OriginalDownloadBadgeOverlay(
+                                                    state = tileState,
+                                                    compact = true,
+                                                    reducedMotion = reducedMotion,
+                                                    onRetry = { onRetryOriginal?.invoke(id) },
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomEnd)
+                                                        .padding(6.dp),
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -714,18 +1031,94 @@ private fun SingleFramelessPhotoCard(
     attachmentId: String,
     metadata: AttachmentResponse?,
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)?,
+    loadLiveVideoFile: (suspend (attachmentId: String) -> File?)?,
+    isInVoiceCall: Boolean,
+    isDeafened: Boolean,
+    attachmentRetentionSeconds: Long?,
+    isChinese: Boolean,
     originalState: OriginalDownloadState,
     enforceOriginalReadyGate: Boolean,
     reducedMotion: Boolean,
+    isOutgoing: Boolean,
+    bubblePosition: IMessageBubblePosition,
+    showsTail: Boolean,
     onEnqueueOriginal: () -> Unit,
     onRetryOriginal: () -> Unit,
+    onAttachmentExpired: () -> Unit,
     onOpen: (originBounds: Rect?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
-    val shape = RoundedCornerShape(NeoMumbleTokens.ChatImageCornerRadius)
+    val context = LocalContext.current
+    val layoutDirection = LocalLayoutDirection.current
+    val haptics = LocalHapticFeedback.current
+    val coroutineScope = rememberCoroutineScope()
+    val isTailOnRight = if (layoutDirection == LayoutDirection.Rtl) !isOutgoing else isOutgoing
+    val shape: Shape = remember(showsTail, bubblePosition, isOutgoing) {
+        if (showsTail) {
+            IMessageBubbleShape(
+                position = bubblePosition,
+                isOutgoing = isOutgoing,
+                showsTail = true,
+                outerRadius = NeoMumbleTokens.ChatImageCornerRadius,
+            )
+        } else {
+            RoundedCornerShape(NeoMumbleTokens.ChatImageCornerRadius)
+        }
+    }
+    val tailPadDp = if (showsTail) NeoMumbleTokens.IMessageTailWidth else 0.dp
     var decodedSize by remember(attachmentId) { mutableStateOf<Pair<Float, Float>?>(null) }
+    var sampledTailColors by remember(attachmentId) { mutableStateOf<SampledTailGradientColors?>(null) }
+    var showContextMenu by remember(attachmentId) { mutableStateOf(false) }
     var cardBounds by remember(attachmentId) { mutableStateOf<Rect?>(null) }
+    var isLivePlaying by remember(attachmentId) { mutableStateOf(false) }
+    var liveVideoFile by remember(attachmentId) { mutableStateOf<File?>(null) }
+    var hasExplicitAudioOverride by remember(attachmentId) { mutableStateOf(false) }
+    var explicitMuted by remember(attachmentId) { mutableStateOf(true) }
+    val currentLoadLiveVideo by rememberUpdatedState(loadLiveVideoFile)
+
+    val isExpired = originalState is OriginalDownloadState.Expired
+    val showHdrBadge = IMessageChatPresentation.shouldShowHdrBadge(metadata, isExpired)
+    val showLiveBadge = IMessageChatPresentation.shouldShowLiveBadge(metadata, isExpired)
+    val effectiveMuted = LivePhotoAudioPolicy.resolveEffectiveMuted(
+        isInVoiceCall = isInVoiceCall,
+        isDeafened = isDeafened,
+        hasExplicitUserOverride = hasExplicitAudioOverride,
+        explicitMutedValue = explicitMuted,
+        isPreview = false,
+    )
+
+    val stopLivePlayback: () -> Unit = {
+        isLivePlaying = false
+        hasExplicitAudioOverride = false
+        explicitMuted = true
+    }
+
+    val toggleLivePlayback: () -> Unit = {
+        val loader = currentLoadLiveVideo
+        if (loader != null && showLiveBadge && !isExpired) {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            if (isLivePlaying) {
+                stopLivePlayback()
+            } else {
+                hasExplicitAudioOverride = false
+                explicitMuted = LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall, isDeafened)
+                coroutineScope.launch {
+                    val file = runCatching { loader(attachmentId) }.getOrNull()
+                    if (file != null && file.isFile) {
+                        liveVideoFile = file
+                        isLivePlaying = true
+                    }
+                }
+            }
+        }
+    }
+
+    DisposableEffect(attachmentId) {
+        onDispose {
+            stopLivePlayback()
+        }
+    }
 
     val meta = metadata
     val decoded = decodedSize
@@ -755,16 +1148,20 @@ private fun SingleFramelessPhotoCard(
         NeoMumbleTokens.MinTouchTarget,
         NeoMumbleTokens.ChatImageMaxHeight,
     )
-    val canTapCard = !enforceOriginalReadyGate ||
+    val canTapCard = !isExpired && (!enforceOriginalReadyGate ||
         IMessageChatPresentation.resolveOriginalTapAction(originalState) !=
-        OriginalActionDecision.IGNORE_DOWNLOADING
+        OriginalActionDecision.IGNORE_DOWNLOADING)
     val readyFile = originalState.readyFileOrNull
-    val a11yDescription = if (enforceOriginalReadyGate) {
-        "Image attachment. ${IMessageChatPresentation.originalAccessibilitySuffix(originalState)}"
-    } else {
-        "Image attachment, tap to open fullscreen viewer"
+    val a11yDescription = when {
+        isExpired -> IMessageChatPresentation.expiredMediaTitle(isChinese)
+        enforceOriginalReadyGate ->
+            "Image attachment. ${IMessageChatPresentation.originalAccessibilitySuffix(originalState)}"
+        showLiveBadge -> "Live Photo, tap to open fullscreen viewer, long press to play"
+        else -> "Image attachment, tap to open fullscreen viewer"
     }
-    val cardCustomActions = if (enforceOriginalReadyGate) {
+    val cardCustomActions = if (isExpired) {
+        emptyList()
+    } else if (enforceOriginalReadyGate) {
         when (IMessageChatPresentation.resolveOriginalTapAction(originalState)) {
             OriginalActionDecision.RETRY_ORIGINAL -> listOf(
                 CustomAccessibilityAction("Retry download") {
@@ -788,36 +1185,83 @@ private fun SingleFramelessPhotoCard(
             )
 
             OriginalActionDecision.IGNORE_DOWNLOADING -> emptyList()
+            OriginalActionDecision.BLOCKED_EXPIRED -> emptyList()
         }
     } else {
         emptyList()
     }
 
-    // Outer Box has NO .clickable so the Retry pill is a true non-nested clickable sibling!
+    // Outer Box has NO .clickable so the Retry pill and audio toggle are true non-nested siblings!
+    val tailGradientBrush = remember(showsTail, sampledTailColors, palette.labelSecondary) {
+        if (!showsTail) {
+            null
+        } else {
+            val sampled = sampledTailColors
+            val colors = if (sampled != null) {
+                listOf(Color(sampled.topArgb), Color(sampled.bottomArgb))
+            } else {
+                listOf(
+                    palette.labelSecondary.copy(alpha = 0.28f),
+                    palette.labelSecondary.copy(alpha = 0.38f),
+                )
+            }
+            Brush.verticalGradient(colors = colors)
+        }
+    }
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .size(width = cardWidth, height = cardHeight)
+            .size(width = cardWidth + tailPadDp, height = cardHeight)
             .onGloballyPositioned { coords ->
                 if (coords.isAttached) {
                     cardBounds = coords.boundsInRoot()
                 }
             },
     ) {
+        if (isExpired) {
+            ExpiredMediaPlaceholderCard(
+                compact = false,
+                retentionSeconds = attachmentRetentionSeconds,
+                isChinese = isChinese,
+                cornerRadius = NeoMumbleTokens.ChatImageCornerRadius,
+                modifier = Modifier.fillMaxSize(),
+            )
+            return@Box
+        }
+
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .fillMaxSize()
                 .neoGlassShadow(palette, shape, elevation = 3.dp)
                 .clip(shape)
-                .background(palette.clearGlassSurface)
+                .then(
+                    if (tailGradientBrush != null) {
+                        Modifier.background(brush = tailGradientBrush)
+                    } else {
+                        Modifier.background(palette.clearGlassSurface)
+                    },
+                )
                 .border(
                     width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
                     color = palette.imessageSingleImageBorder,
                     shape = shape,
                 )
-                .clickable(enabled = canTapCard) {
-                    onOpen(cardBounds)
+                .pointerInput(attachmentId, canTapCard, showLiveBadge) {
+                    detectTapGestures(
+                        onTap = {
+                            if (canTapCard) {
+                                onOpen(cardBounds)
+                            }
+                        },
+                        onLongPress = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (showLiveBadge && loadLiveVideoFile != null) {
+                                toggleLivePlayback()
+                            }
+                            showContextMenu = true
+                        },
+                    )
                 }
                 .semantics {
                     contentDescription = a11yDescription
@@ -831,8 +1275,97 @@ private fun SingleFramelessPhotoCard(
                 loadAttachmentBytes = loadAttachmentBytes,
                 readyOriginalFile = readyFile,
                 contentScale = ContentScale.Fit,
+                retentionSeconds = attachmentRetentionSeconds,
+                isChinese = isChinese,
+                cornerRadius = NeoMumbleTokens.ChatImageCornerRadius,
+                sampleTailOnRight = if (showsTail) isTailOnRight else null,
+                onSampledTailColors = { colors ->
+                    if (colors != null) {
+                        sampledTailColors = colors
+                    }
+                },
+                onExpired = onAttachmentExpired,
                 onDecoded = { w, h -> decodedSize = w.toFloat() to h.toFloat() },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(
+                        start = if (isOutgoing) 0.dp else tailPadDp,
+                        end = if (isOutgoing) tailPadDp else 0.dp,
+                    ),
+            )
+            val activeLiveFile = liveVideoFile
+            if (isLivePlaying && activeLiveFile != null) {
+                LivePhotoVideoSurface(
+                    videoFile = activeLiveFile,
+                    muted = effectiveMuted,
+                    centerCrop = false,
+                    loop = false,
+                    onCompleted = stopLivePlayback,
+                    onError = stopLivePlayback,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(
+                            start = if (isOutgoing) 0.dp else tailPadDp,
+                            end = if (isOutgoing) tailPadDp else 0.dp,
+                        ),
+                )
+            }
+        }
+
+        PhotoContextMenu(
+            expanded = showContextMenu,
+            onDismiss = { showContextMenu = false },
+            canOpenQuickLook = !enforceOriginalReadyGate ||
+                IMessageChatPresentation.resolveOriginalTapAction(originalState) ==
+                OriginalActionDecision.OPEN_GALLERY,
+            showGridToggle = false,
+            isCurrentlyGrid = false,
+            showLiveAction = showLiveBadge && loadLiveVideoFile != null,
+            isLivePlaying = isLivePlaying,
+            onCopyImage = {
+                copyImageToClipboard(
+                    context = context,
+                    attachmentId = attachmentId,
+                    readyFile = readyFile,
+                    metadata = metadata,
+                )
+            },
+            onOpenQuickLook = { onOpen(cardBounds) },
+            onToggleGridMode = {},
+            onToggleLivePhoto = toggleLivePlayback,
+        )
+
+        if (showLiveBadge) {
+            LivePhotoBadgePill(
+                isPlaying = isLivePlaying,
+                compact = false,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp),
+            )
+        }
+
+        if (showHdrBadge) {
+            HdrBadgePill(
+                compact = false,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp),
+            )
+        }
+
+        if (isLivePlaying && liveVideoFile != null) {
+            LivePhotoAudioToggleButton(
+                isMuted = effectiveMuted,
+                isChinese = isChinese,
+                compact = false,
+                onToggle = {
+                    hasExplicitAudioOverride = true
+                    explicitMuted = !effectiveMuted
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp),
             )
         }
 
@@ -884,12 +1417,6 @@ private fun OriginalDownloadBadgeOverlay(
                         color = palette.imessageDownloadingBadgeBorder,
                     ),
                     modifier = Modifier
-                        .shadow(
-                            elevation = 4.dp,
-                            shape = CircleShape,
-                            ambientColor = Color.Black.copy(alpha = 0.24f),
-                            spotColor = Color.Black.copy(alpha = 0.24f),
-                        )
                         .semantics { contentDescription = "Downloading full-resolution image" },
                 ) {
                     Row(
@@ -925,12 +1452,6 @@ private fun OriginalDownloadBadgeOverlay(
                         color = palette.imessageRetryBadgeBorder,
                     ),
                     modifier = Modifier
-                        .shadow(
-                            elevation = 4.dp,
-                            shape = CircleShape,
-                            ambientColor = Color.Black.copy(alpha = 0.28f),
-                            spotColor = Color.Black.copy(alpha = 0.28f),
-                        )
                         .clip(CircleShape)
                         .clickable(onClick = onRetry)
                         .semantics { contentDescription = "Retry downloading full-resolution image" },
@@ -966,11 +1487,160 @@ private fun OriginalDownloadBadgeOverlay(
 }
 
 @Composable
+private fun PhotoContextMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    canOpenQuickLook: Boolean,
+    showGridToggle: Boolean,
+    isCurrentlyGrid: Boolean,
+    showLiveAction: Boolean,
+    isLivePlaying: Boolean,
+    onCopyImage: () -> Unit,
+    onOpenQuickLook: () -> Unit,
+    onToggleGridMode: () -> Unit,
+    onToggleLivePhoto: () -> Unit,
+) {
+    val palette = rememberNeoMumblePalette()
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        containerColor = palette.secondaryBackground,
+    ) {
+        DropdownMenuItem(
+            text = { Text("Copy Image", color = palette.labelPrimary) },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Default.ContentCopy,
+                    contentDescription = null,
+                    tint = palette.labelPrimary,
+                )
+            },
+            onClick = {
+                onDismiss()
+                onCopyImage()
+            },
+        )
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = "Open in Quick Look",
+                    color = if (canOpenQuickLook) palette.labelPrimary else palette.labelTertiary,
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Default.OpenInFull,
+                    contentDescription = null,
+                    tint = if (canOpenQuickLook) palette.labelPrimary else palette.labelTertiary,
+                )
+            },
+            enabled = canOpenQuickLook,
+            onClick = {
+                onDismiss()
+                onOpenQuickLook()
+            },
+        )
+        if (showGridToggle) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = if (isCurrentlyGrid) "Show as Stack" else "Show as Grid",
+                        color = palette.labelPrimary,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (isCurrentlyGrid) Icons.Default.Layers else Icons.Default.GridView,
+                        contentDescription = null,
+                        tint = palette.labelPrimary,
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    onToggleGridMode()
+                },
+            )
+        }
+        if (showLiveAction) {
+            HorizontalDivider(color = palette.glassBorder)
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = if (isLivePlaying) "Stop Live Photo" else "Play Live Photo",
+                        color = palette.labelPrimary,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (isLivePlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        tint = palette.labelPrimary,
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    onToggleLivePhoto()
+                },
+            )
+        }
+    }
+}
+
+private fun copyImageToClipboard(
+    context: Context,
+    attachmentId: String,
+    readyFile: File?,
+    metadata: AttachmentResponse?,
+) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    val authority = "${context.packageName}.fileprovider"
+    val hasFileProvider = runCatching {
+        context.packageManager.resolveContentProvider(authority, 0) != null
+    }.getOrDefault(false)
+    val clip = if (hasFileProvider && readyFile != null && readyFile.isFile) {
+        runCatching {
+            val uri = FileProvider.getUriForFile(context, authority, readyFile)
+            ClipData.newUri(context.contentResolver, "Image", uri)
+        }.getOrNull()
+    } else {
+        null
+    } ?: ClipData.newPlainText(
+        "Image",
+        metadata?.url?.takeIf { it.isNotBlank() } ?: attachmentId,
+    )
+    runCatching { clipboard.setPrimaryClip(clip) }
+}
+
+private fun sampleBottomCornerGradient(
+    bitmap: Bitmap,
+    isTailOnRight: Boolean,
+): SampledTailGradientColors? {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= 0 || h <= 0) return null
+    val patchW = minOf(16, w)
+    val patchH = minOf(16, h)
+    val startX = if (isTailOnRight) (w - patchW).coerceAtLeast(0) else 0
+    val startY = (h - patchH).coerceAtLeast(0)
+    val pixels = IntArray(patchW * patchH)
+    return runCatching {
+        bitmap.getPixels(pixels, 0, patchW, startX, startY, patchW, patchH)
+        IMessageChatPresentation.averageCornerPatchArgb(pixels, patchW, patchH)
+    }.getOrNull()
+}
+
+@Composable
 private fun AttachmentThumbnailImage(
     attachmentId: String,
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)?,
     readyOriginalFile: File? = null,
     contentScale: ContentScale,
+    retentionSeconds: Long? = null,
+    isChinese: Boolean = false,
+    cornerRadius: Dp = NeoMumbleTokens.ChatImageCornerRadius,
+    sampleTailOnRight: Boolean? = null,
+    onSampledTailColors: ((SampledTailGradientColors?) -> Unit)? = null,
+    onExpired: (() -> Unit)? = null,
     onDecoded: ((width: Int, height: Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -978,8 +1648,11 @@ private fun AttachmentThumbnailImage(
     var bitmap by remember(attachmentId) { mutableStateOf<ImageBitmap?>(null) }
     var isLoading by remember(attachmentId) { mutableStateOf(false) }
     var didFail by remember(attachmentId) { mutableStateOf(false) }
+    var isExpired by remember(attachmentId) { mutableStateOf(false) }
     var reloadNonce by remember(attachmentId) { mutableIntStateOf(0) }
     val currentOnDecoded by rememberUpdatedState(onDecoded)
+    val currentOnExpired by rememberUpdatedState(onExpired)
+    val currentOnSampledTailColors by rememberUpdatedState(onSampledTailColors)
 
     DisposableEffect(attachmentId) {
         onDispose {
@@ -988,28 +1661,72 @@ private fun AttachmentThumbnailImage(
     }
 
     // Immediate `.thumb` render while `.original` downloads in the background.
-    LaunchedEffect(attachmentId, reloadNonce, loadAttachmentBytes) {
+    LaunchedEffect(attachmentId, reloadNonce, loadAttachmentBytes, sampleTailOnRight) {
         if (loadAttachmentBytes == null) {
             didFail = true
             return@LaunchedEffect
         }
+        val thumbKey = AttachmentBitmapCache.cacheKey(AttachmentVariant.THUMB, attachmentId)
+        val cachedThumb = AttachmentBitmapCache.get(thumbKey)
+        if (cachedThumb != null) {
+            if (bitmap == null) {
+                bitmap = cachedThumb.imageBitmap
+            }
+            if (sampleTailOnRight != null) {
+                val sampled = withContext(Dispatchers.Default) {
+                    sampleBottomCornerGradient(cachedThumb.bitmap, sampleTailOnRight)
+                }
+                if (sampled != null) {
+                    currentOnSampledTailColors?.invoke(sampled)
+                }
+            }
+            currentOnDecoded?.invoke(cachedThumb.width, cachedThumb.height)
+            isLoading = false
+            didFail = false
+            return@LaunchedEffect
+        }
+        val cacheGen = SharedBitmapCacheRegistry.generation
         isLoading = true
         didFail = false
         try {
             val bytes = loadAttachmentBytes(attachmentId, AttachmentVariant.THUMB)
-            val decoded = withContext(Dispatchers.Default) {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }
-            if (decoded != null) {
-                if (bitmap == null) {
-                    bitmap = decoded
+            val result = withContext(Dispatchers.Default) {
+                val raw = decodeBoundedByteArrayBitmap(bytes, maxDimensionPx = THUMB_MAX_DECODE_DIMENSION_PX)
+                    ?: return@withContext null
+                val sampled = sampleTailOnRight?.let { right ->
+                    sampleBottomCornerGradient(raw, right)
                 }
-                currentOnDecoded?.invoke(decoded.width, decoded.height)
+                CachedBitmapEntry(
+                    bitmap = raw,
+                    imageBitmap = raw.asImageBitmap(),
+                    byteCount = raw.allocationByteCount.coerceAtLeast(1),
+                ) to sampled
+            }
+            if (result != null) {
+                val (entry, sampled) = result
+                if (SharedBitmapCacheRegistry.generation == cacheGen) {
+                    AttachmentBitmapCache.put(thumbKey, entry)
+                }
+                if (bitmap == null) {
+                    bitmap = entry.imageBitmap
+                }
+                if (sampled != null) {
+                    currentOnSampledTailColors?.invoke(sampled)
+                }
+                currentOnDecoded?.invoke(entry.width, entry.height)
             } else {
                 didFail = true
             }
         } catch (cancel: CancellationException) {
             throw cancel
+        } catch (httpErr: MumboApiException.HttpError) {
+            if (httpErr.isAttachmentExpired) {
+                isExpired = true
+                didFail = false
+                currentOnExpired?.invoke()
+            } else {
+                didFail = true
+            }
         } catch (_: Throwable) {
             didFail = true
         } finally {
@@ -1018,15 +1735,27 @@ private fun AttachmentThumbnailImage(
     }
 
     // Upgrade inline preview from cached local `.original` file off UI thread once Ready.
-    LaunchedEffect(attachmentId, readyOriginalFile?.path) {
+    LaunchedEffect(attachmentId, readyOriginalFile?.path, sampleTailOnRight) {
         val file = readyOriginalFile ?: return@LaunchedEffect
+        val originalKey = AttachmentBitmapCache.cacheKey(AttachmentVariant.ORIGINAL, attachmentId)
+        val cacheGen = SharedBitmapCacheRegistry.generation
         try {
-            val upgraded = withContext(Dispatchers.IO) {
-                decodeBoundedFileBitmap(file, maxDimensionPx = 1024)
+            val result = withContext(Dispatchers.IO) {
+                decodeBoundedFileBitmap(
+                    file = file,
+                    cacheKey = originalKey,
+                    cacheGeneration = cacheGen,
+                    maxDimensionPx = ORIGINAL_INLINE_MAX_DECODE_DIMENSION_PX,
+                    sampleTailOnRight = sampleTailOnRight,
+                )
             }
-            if (upgraded != null) {
+            if (result != null) {
+                val (upgraded, sampled) = result
                 bitmap = upgraded
                 didFail = false
+                if (sampled != null) {
+                    currentOnSampledTailColors?.invoke(sampled)
+                }
                 currentOnDecoded?.invoke(upgraded.width, upgraded.height)
             }
         } catch (cancel: CancellationException) {
@@ -1039,6 +1768,16 @@ private fun AttachmentThumbnailImage(
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
         val loaded = bitmap
         when {
+            isExpired -> {
+                ExpiredMediaPlaceholderCard(
+                    compact = cornerRadius <= NeoMumbleTokens.IMessageGridCornerRadius,
+                    retentionSeconds = retentionSeconds,
+                    isChinese = isChinese,
+                    cornerRadius = cornerRadius,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+
             loaded != null -> {
                 Image(
                     bitmap = loaded,
@@ -1081,16 +1820,94 @@ private fun AttachmentThumbnailImage(
     }
 }
 
-private fun decodeBoundedFileBitmap(file: File, maxDimensionPx: Int): ImageBitmap? {
+private const val THUMB_MAX_DECODE_DIMENSION_PX = 768
+private const val ORIGINAL_INLINE_MAX_DECODE_DIMENSION_PX = 1024
+
+internal class CachedBitmapEntry(
+    val bitmap: Bitmap,
+    val imageBitmap: ImageBitmap,
+    val byteCount: Int,
+) {
+    val width: Int get() = bitmap.width
+    val height: Int get() = bitmap.height
+}
+
+/**
+ * Shared byte-budgeted LRU cache for decoded inline `.thumb` and `.original` attachment bitmaps.
+ * Automatically clears on session scope reset / disconnect and trims on `Application.onTrimMemory`
+ * via [SharedBitmapCacheRegistry] (never recycling in-use Compose bitmaps).
+ */
+internal object AttachmentBitmapCache {
+    private val cache = BoundedBitmapCache<String, CachedBitmapEntry>(
+        maxBytes = computeDefaultBitmapCacheMaxBytes(),
+        sizeOf = { it.byteCount },
+    )
+
+    init {
+        SharedBitmapCacheRegistry.register(
+            token = this,
+            onClear = { cache.evictAll() },
+            onTrim = { level -> cache.onTrimMemory(level) },
+        )
+    }
+
+    fun cacheKey(variant: AttachmentVariant, attachmentId: String): String =
+        "${variant.name}:$attachmentId"
+
+    fun get(key: String): CachedBitmapEntry? = cache.get(key)
+
+    fun put(key: String, entry: CachedBitmapEntry) {
+        cache.put(key, entry)
+    }
+}
+
+private fun decodeBoundedByteArrayBitmap(
+    bytes: ByteArray,
+    maxDimensionPx: Int,
+): Bitmap? {
+    if (bytes.isEmpty()) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val sampleSize = IMessageChatPresentation.computeInSampleSize(
+        sourceWidth = bounds.outWidth,
+        sourceHeight = bounds.outHeight,
+        maxDimensionPx = maxDimensionPx,
+    )
+    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+}
+
+private fun decodeBoundedFileBitmap(
+    file: File,
+    cacheKey: String,
+    cacheGeneration: Long,
+    maxDimensionPx: Int,
+    sampleTailOnRight: Boolean? = null,
+): Pair<ImageBitmap, SampledTailGradientColors?>? {
+    val cached = AttachmentBitmapCache.get(cacheKey)
+    if (cached != null) {
+        val sampled = sampleTailOnRight?.let { right -> sampleBottomCornerGradient(cached.bitmap, right) }
+        return cached.imageBitmap to sampled
+    }
     if (!file.isFile) return null
     val path = file.absolutePath
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
-    var sampleSize = 1
-    val maxSource = maxOf(bounds.outWidth, bounds.outHeight)
-    while (maxSource / sampleSize > maxDimensionPx) {
-        sampleSize *= 2
-    }
+    val sampleSize = IMessageChatPresentation.computeInSampleSize(
+        sourceWidth = bounds.outWidth,
+        sourceHeight = bounds.outHeight,
+        maxDimensionPx = maxDimensionPx,
+    )
     val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-    return BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
+    val raw = BitmapFactory.decodeFile(path, opts) ?: return null
+    val entry = CachedBitmapEntry(
+        bitmap = raw,
+        imageBitmap = raw.asImageBitmap(),
+        byteCount = raw.allocationByteCount.coerceAtLeast(1),
+    )
+    if (SharedBitmapCacheRegistry.generation == cacheGeneration) {
+        AttachmentBitmapCache.put(cacheKey, entry)
+    }
+    val sampled = sampleTailOnRight?.let { right -> sampleBottomCornerGradient(raw, right) }
+    return entry.imageBitmap to sampled
 }

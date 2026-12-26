@@ -1522,6 +1522,41 @@ fn map_livekit_voice_error(err: mumbo_voice::VoiceError) -> VoiceError {
     }
 }
 
+/// Resolve each token independently so a warm switch can't carry an old room's policy.
+#[cfg(any(feature = "livekit-voice", test))]
+fn join_audio_policy(
+    token: &JoinTokenResponse,
+) -> (
+    mumbo_voice::AudioProfile,
+    Option<mumbo_voice::AudioProfilePreset>,
+) {
+    use mumbo_voice::{AudioProfile, AudioProfilePreset};
+
+    let room = token
+        .audio_profile
+        .as_deref()
+        .and_then(|p| AudioProfile::parse(p).ok());
+    let Some(p) = token.audio_preset.as_ref() else {
+        return (room.unwrap_or_default(), None);
+    };
+    let Ok(profile) = AudioProfile::parse(&p.profile) else {
+        return (room.unwrap_or_default(), None);
+    };
+    if room == Some(AudioProfile::LowBandwidth) && profile != AudioProfile::LowBandwidth {
+        return (AudioProfile::LowBandwidth, None);
+    }
+    let preset = Some(AudioProfilePreset {
+        max_bitrate_bps: p.max_bitrate_bps,
+        stereo: p.stereo,
+        dtx: p.dtx,
+        red: p.red,
+        in_band_fec: p.in_band_fec,
+        sample_rate_hz: p.sample_rate_hz,
+        ..profile.preset()
+    });
+    (profile, preset)
+}
+
 #[cfg(feature = "livekit-voice")]
 impl DesktopVoiceAdapter {
     fn build_join_params_and_options(
@@ -1541,7 +1576,10 @@ impl DesktopVoiceAdapter {
             identity: token.identity.clone(),
             display_name,
         };
+        let (audio_profile, audio_preset) = join_audio_policy(token);
         let options = mumbo_voice::VoiceMediaOptions {
+            audio_profile,
+            audio_preset,
             muted: self.is_muted,
             deafened: self.is_deafened,
             auto_gain_control: self.auto_gain_control,
@@ -2032,12 +2070,44 @@ mod tests {
             room_name: "mumbo-general".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
             allow_screen_share: false,
             allow_video: false,
             e2ee_enabled: false,
             e2ee_mode: "none".to_string(),
             expires_at: "2026-12-25T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn join_policy_applies_only_to_the_current_room() {
+        use mumbo_voice::{AudioPublishParams, VoiceMediaOptions};
+        let publish = |token: &JoinTokenResponse| {
+            let (audio_profile, audio_preset) = join_audio_policy(token);
+            AudioPublishParams::from_media_options(&VoiceMediaOptions {
+                audio_profile,
+                audio_preset,
+                target_bitrate_bps: Some(320_000),
+                ..Default::default()
+            })
+        };
+        let mut token: JoinTokenResponse = serde_json::from_str(include_str!(
+            "../../../protocol/fixtures/join_token_response.json"
+        ))
+        .unwrap();
+        assert_eq!(publish(&token).max_bitrate_bps, 320_000);
+        token.audio_preset.as_mut().unwrap().max_bitrate_bps = 48_000;
+        assert_eq!(publish(&token).max_bitrate_bps, 48_000);
+        token.audio_profile = Some("low_bandwidth".into());
+        assert_eq!(publish(&token).max_bitrate_bps, 12_000);
+        token.audio_preset.as_mut().unwrap().profile = "low_bandwidth".into();
+        assert_eq!(publish(&token).max_bitrate_bps, 12_000);
+        token.audio_preset = None;
+        assert_eq!(publish(&token).max_bitrate_bps, 12_000);
+        token.audio_profile = Some("music_hifi".into());
+        assert_eq!(publish(&token).channels, 2);
+        assert_eq!(publish(&sample_token()).max_bitrate_bps, 320_000);
     }
 
     #[test]

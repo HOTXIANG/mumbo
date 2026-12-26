@@ -7,6 +7,7 @@
  * and Node 22+/24+ native type stripping.
  */
 
+import type { AudioProfilePreset, ChannelAudioProfile } from "./index.ts";
 import type { WebConnectionState } from "./mcp.ts";
 
 export type { WebConnectionState };
@@ -20,6 +21,8 @@ export interface WebVoiceJoinParams {
   room_name: string;
   identity: string;
   display_name: string;
+  audio_profile?: ChannelAudioProfile;
+  audio_preset?: AudioProfilePreset;
 }
 
 export interface WebVoiceSessionSnapshot {
@@ -135,7 +138,11 @@ function normalizeJoinParams(params: WebVoiceJoinParams): WebVoiceJoinParams {
     throw new Error("url, token, channel_id, room_name, and identity are required");
   }
 
-  return { url, token, channel_id, room_name, identity, display_name };
+  // Forward only media join fields, including policy when supplied by the server.
+  const normalized: WebVoiceJoinParams = { url, token, channel_id, room_name, identity, display_name };
+  if (params.audio_profile) normalized.audio_profile = params.audio_profile;
+  if (params.audio_preset) normalized.audio_preset = params.audio_preset;
+  return normalized;
 }
 
 /**

@@ -45,6 +45,7 @@
         </ResourceDictionary>
     </ContentDialog.Resources>
 
+    <Grid>
     <ScrollViewer VerticalScrollBarVisibility="Auto"
                   HorizontalScrollBarVisibility="Disabled"
                   MaxHeight="600">
@@ -379,4 +380,6 @@
             </StackPanel>
         </StackPanel>
     </ScrollViewer>
+    <controls:SoftScrollEdgeOverlay Axis="Vertical" EdgeSize="22" MaxOpacity="0.75" />
+    </Grid>
 </ContentDialog>

@@ -11,7 +11,9 @@ public sealed record CompressedImageResult(
     string MimeType,
     string FileName,
     int Width,
-    int Height);
+    int Height,
+    bool IsHdrGainMap = false,
+    string? HdrFormat = null);
 
 /// <summary>
 /// Off-UI-thread image decoder, EXIF orientation normalizer, downscaler, metadata stripper,
@@ -127,6 +129,12 @@ public static class WindowsImageCompressor
                 Height: (int)orientedHeight);
         }
 
+        // Inspect WIC metadata off the UI thread for Gain-Map JPEG markers (ISO 21496-1 / Apple HDR).
+        // When decoding pixels below, gracefully fall back to SDR ColorManageToSRgb if the host WIC
+        // pipeline or display lacks HDR gain-map support.
+        bool isHdrGainMap = codecId == BitmapDecoder.JpegDecoderId
+            && await HasGainMapMetadataAsync(decoder, cancellationToken).ConfigureAwait(false);
+
         double scale = Math.Min(1.0, (double)boundedMaxDim / Math.Max(rawWidth, rawHeight));
         uint rawScaledWidth = Math.Max(1u, (uint)Math.Round(rawWidth * scale));
         uint rawScaledHeight = Math.Max(1u, (uint)Math.Round(rawHeight * scale));
@@ -182,7 +190,40 @@ public static class WindowsImageCompressor
             MimeType: "image/jpeg",
             FileName: NormalizeFileName(fileName, "jpg"),
             Width: (int)outputWidth,
-            Height: (int)outputHeight);
+            Height: (int)outputHeight,
+            IsHdrGainMap: isHdrGainMap,
+            HdrFormat: isHdrGainMap ? "gain_map_jpeg" : null);
+    }
+
+    private static async Task<bool> HasGainMapMetadataAsync(
+        BitmapDecoder decoder,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            BitmapFrame frame = await decoder.GetFrameAsync(0).AsTask(cancellationToken).ConfigureAwait(false);
+            string[] queries =
+            [
+                "/xmp/hdrgm:Version",
+                "/xmp/hdrgm:GainMapMax",
+                "/xmp/HDRGainMap:HDRGainMapVersion",
+                "/app1/xmp/hdrgm:Version",
+            ];
+            BitmapPropertySet props = await frame.BitmapProperties.GetPropertiesAsync(queries)
+                .AsTask(cancellationToken)
+                .ConfigureAwait(false);
+            return props.Count > 0;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            // Host WIC decoder may not expose HDR gain-map XMP metadata; fall back to SDR gracefully.
+            return false;
+        }
     }
 
     private static async Task<byte[]> EncodeJpegAsync(

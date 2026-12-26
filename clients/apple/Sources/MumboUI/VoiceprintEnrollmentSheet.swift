@@ -246,7 +246,7 @@ public struct VoiceprintEnrollmentSheet: View {
                 try? await Task.sleep(nanoseconds: 50_000_000) // 20 Hz polling
                 if Task.isCancelled || !isSheetVisible { break }
                 let reachedMax = controller.ingestSample(
-                    normalizedLevel: store.localAudioLevel,
+                    normalizedLevel: store.audioTelemetry.localAudioLevel,
                     deltaSeconds: 0.05
                 )
                 if reachedMax {
@@ -463,26 +463,10 @@ public struct VoiceprintEnrollmentSheet: View {
     }
 
     private var liveMeterCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Microphone Level")
-                    .font(.caption.weight(.semibold))
-                Spacer()
-                Text(controller.isSpeechActive ? "Speech Detected" : "Listening…")
-                    .font(.caption2)
-                    .foregroundStyle(controller.isSpeechActive ? .green : .secondary)
-            }
-            AudioBarView(
-                level: store.localAudioLevel,
-                lower: controller.speechLevelThreshold,
-                upper: max(controller.speechLevelThreshold + 0.12, 0.25),
-                height: 20
-            )
-        }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.primary.opacity(0.05))
+        VoiceprintLiveMeterCard(
+            audioTelemetry: store.audioTelemetry,
+            isSpeechActive: controller.isSpeechActive,
+            speechLevelThreshold: controller.speechLevelThreshold
         )
     }
 
@@ -544,5 +528,35 @@ public struct VoiceprintEnrollmentSheet: View {
                 }
             }
         }
+    }
+}
+
+private struct VoiceprintLiveMeterCard: View {
+    @ObservedObject var audioTelemetry: MumboAudioTelemetryStore
+    let isSpeechActive: Bool
+    let speechLevelThreshold: Float
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Microphone Level")
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                Text(isSpeechActive ? "Speech Detected" : "Listening…")
+                    .font(.caption2)
+                    .foregroundStyle(isSpeechActive ? .green : .secondary)
+            }
+            AudioBarView(
+                level: audioTelemetry.localAudioLevel,
+                lower: speechLevelThreshold,
+                upper: max(speechLevelThreshold + 0.12, 0.25),
+                height: 20
+            )
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+        )
     }
 }

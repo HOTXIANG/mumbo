@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -31,15 +32,11 @@ public sealed record WelcomeServerItem(
 /// <summary>
 /// Apple/NeoMumble-inspired Welcome screen replicating <c>WelcomeView.swift</c> and
 /// <c>FavouriteServerListView.swift</c> in WinUI 3 with responsive wide/narrow layout,
-/// dual-glow brand hero, glass server cards with RTT badges, quick-connect form,
+/// section navigation, glass server cards with RTT badges, quick-connect form,
 /// and VAD onboarding / Preferences shortcuts.
 /// </summary>
 public sealed partial class WelcomeView : UserControl
 {
-    private const double WideLayoutThreshold = 600.0;
-    private const double DesktopLogoSize = 130.0;
-    private const double CompactLogoSize = 112.0;
-
     // Apple HIG semantic palette (Dark / Light)
     private static readonly SolidColorBrush GreenDark = new(Color.FromArgb(0xFF, 0x30, 0xD1, 0x58));
     private static readonly SolidColorBrush GreenLight = new(Color.FromArgb(0xFF, 0x34, 0xC7, 0x59));
@@ -62,13 +59,6 @@ public sealed partial class WelcomeView : UserControl
     private static readonly SolidColorBrush LightSubtleBg = new(Color.FromArgb(0xB8, 0xFF, 0xFF, 0xFF));
     private static readonly SolidColorBrush LightGlassBorder = new(Color.FromArgb(0x1A, 0x00, 0x00, 0x00));
 
-    // Logo dual-glow tokens
-    private static readonly SolidColorBrush DarkOuterGlow = new(Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF));
-    private static readonly SolidColorBrush DarkInnerGlow = new(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF));
-    private static readonly SolidColorBrush LightOuterGlow = new(Color.FromArgb(0x29, 0x8C, 0x80, 0xFF));
-    private static readonly SolidColorBrush LightInnerGlow = new(Color.FromArgb(0x14, 0x8C, 0x80, 0xFF));
-    private static readonly SolidColorBrush LogoShadowDark = new(Color.FromArgb(0x38, 0x00, 0x00, 0x00));
-
     // Pill backgrounds
     private static readonly SolidColorBrush GreenPillBg = new(Color.FromArgb(0x24, 0x30, 0xD1, 0x58));
     private static readonly SolidColorBrush YellowPillBg = new(Color.FromArgb(0x24, 0xFF, 0xD6, 0x0A));
@@ -80,7 +70,7 @@ public sealed partial class WelcomeView : UserControl
 
     private readonly List<WelcomeServerItem> _favourites = [];
     private readonly List<WelcomeServerItem> _recents = [];
-    private bool _isWideLayout;
+    private bool _sectionSeeded;
     private bool _isBusy;
     private ImageSource? _logoSource;
 
@@ -94,6 +84,7 @@ public sealed partial class WelcomeView : UserControl
 
         ApplyThemeBrushes();
         ApplyResponsiveLayout(ActualWidth);
+        SelectSection(1);
         RebuildFavouriteCards();
         RebuildRecentCards();
     }
@@ -221,6 +212,7 @@ public sealed partial class WelcomeView : UserControl
 
         ErrorBannerText.Text = message.Trim();
         ErrorBanner.Visibility = Visibility.Visible;
+        DetailScroll.ChangeView(null, 0, null, true);
     }
 
     /// <summary>Clears and hides the inline error banner.</summary>
@@ -243,6 +235,11 @@ public sealed partial class WelcomeView : UserControl
         ArgumentNullException.ThrowIfNull(items);
         _favourites.Clear();
         _favourites.AddRange(items);
+        if (!_sectionSeeded)
+        {
+            SelectSection(_favourites.Count > 0 ? 0 : 1);
+            _sectionSeeded = true;
+        }
         RebuildFavouriteCards();
     }
 
@@ -269,33 +266,58 @@ public sealed partial class WelcomeView : UserControl
 
     private void ApplyResponsiveLayout(double availableWidth)
     {
-        bool wide = availableWidth >= WideLayoutThreshold;
-        _isWideLayout = wide;
+        bool wide = availableWidth >= 660;
+        NavigationColumn.Width = new GridLength(wide ? Math.Clamp(availableWidth * 0.23, 210, 240) : 0);
+        NavigationPane.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
+        CompactNavigation.Visibility = wide ? Visibility.Collapsed : Visibility.Visible;
+        DetailPanel.Padding = wide ? new Thickness(28, 24, 28, 24) : new Thickness(12);
+    }
 
-        if (wide)
+    private void Navigate(object sender, RoutedEventArgs args)
+    {
+        if (sender is Button { Tag: string tag } && int.TryParse(tag, out int index))
         {
-            LeftColumn.Width = new GridLength(1, GridUnitType.Star);
-            RightColumn.Width = new GridLength(1.15, GridUnitType.Star);
-            Grid.SetRow(ServersColumnPanel, 0);
-            Grid.SetColumn(ServersColumnPanel, 1);
-
-            LogoImage.Width = DesktopLogoSize;
-            LogoImage.Height = DesktopLogoSize;
-            LogoFallbackBadge.Width = 122;
-            LogoFallbackBadge.Height = 122;
+            SelectSection(index);
         }
-        else
+    }
+
+    private void CompactNavigationChanged(object sender, SelectionChangedEventArgs args)
+    {
+        if (CompactNavigation.SelectedIndex >= 0)
         {
-            LeftColumn.Width = new GridLength(1, GridUnitType.Star);
-            RightColumn.Width = new GridLength(0, GridUnitType.Pixel);
-            Grid.SetRow(ServersColumnPanel, 1);
-            Grid.SetColumn(ServersColumnPanel, 0);
-
-            LogoImage.Width = CompactLogoSize;
-            LogoImage.Height = CompactLogoSize;
-            LogoFallbackBadge.Width = 104;
-            LogoFallbackBadge.Height = 104;
+            SelectSection(CompactNavigation.SelectedIndex);
         }
+    }
+
+    private void SelectSection(int index)
+    {
+        if (CompactNavigation.SelectedIndex != index)
+        {
+            CompactNavigation.SelectedIndex = index;
+            return;
+        }
+
+        SectionTitle.Text = (string)CompactNavigation.Items[index];
+        SectionHint.Text = index switch
+        {
+            0 => "Select a saved server to join, or add a new one.",
+            1 => "Connect directly to any Mumbo server address.",
+            2 => "Rejoin servers you connected to recently.",
+            _ => "Calibrate voice activation and adjust app preferences.",
+        };
+        Button[] buttons = [FavouritesNav, QuickNav, RecentNav, AudioNav];
+        for (int i = 0; i < buttons.Length; i++)
+        {
+            buttons[i].Background = i == index ? new SolidColorBrush(Color.FromArgb(52, 10, 132, 255)) : TransparentBrush;
+            buttons[i].FontWeight = i == index ? FontWeights.SemiBold : FontWeights.Normal;
+        }
+
+        AddFavouriteButton.Visibility = FavouritesPanel.Visibility = index == 0 ? Visibility.Visible : Visibility.Collapsed;
+        QuickConnectCard.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
+        AudioPanel.Visibility = index == 3 ? Visibility.Visible : Visibility.Collapsed;
+        RecentHeading.Visibility = index == 1 ? Visibility.Visible : Visibility.Collapsed;
+        RebuildRecentCards();
+        DetailScroll.ChangeView(null, 0, null, true);
     }
 
     private void OnActualThemeChanged(FrameworkElement sender, object args)
@@ -308,19 +330,6 @@ public sealed partial class WelcomeView : UserControl
     private void ApplyThemeBrushes()
     {
         bool isLight = ActualTheme == ElementTheme.Light;
-
-        LogoBlockShadow.Visibility = isLight ? Visibility.Collapsed : Visibility.Visible;
-        LogoBlockShadow.Fill = LogoShadowDark;
-        LogoOuterGlow.Fill = isLight ? LightOuterGlow : DarkOuterGlow;
-        LogoInnerGlow.Fill = isLight ? LightInnerGlow : DarkInnerGlow;
-
-        LogoFallbackBadge.Background = isLight ? LightGlassBg : DarkGlassBg;
-        LogoFallbackBadge.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
-        LogoFallbackIcon.Foreground = isLight ? IndigoLight : IndigoDark;
-
-        FavouriteCtaButton.Background = isLight ? LightSubtleBg : DarkSubtleBg;
-        FavouriteCtaButton.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
-        FavouriteCtaChevron.Foreground = isLight ? IndigoLight : IndigoDark;
 
         QuickConnectCard.Background = isLight ? LightGlassBg : DarkGlassBg;
         QuickConnectCard.BorderBrush = isLight ? LightGlassBorder : DarkGlassBorder;
@@ -342,12 +351,25 @@ public sealed partial class WelcomeView : UserControl
         FavouritesListPanel.Children.Clear();
         bool hasItems = _favourites.Count > 0;
         FavouritesEmptyCard.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
-        FavouriteCtaSubtitle.Text = hasItems
-            ? $"{_favourites.Count} saved {(_favourites.Count == 1 ? "server" : "servers")}"
-            : "Your saved servers";
-
+        FavouritesCount.Text = _favourites.Count.ToString(CultureInfo.InvariantCulture);
+        SavedGroup.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
+        SavedServers.Children.Clear();
         foreach (WelcomeServerItem item in _favourites)
         {
+            var bookmark = item.Bookmark;
+            var button = new Button
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Background = TransparentBrush,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(10, 6, 10, 6),
+                ContextFlyout = BuildCardContextFlyout(bookmark, false),
+                Content = new TextBlock { Text = bookmark.Name, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis },
+            };
+            button.Click += (_, _) => ConnectServerRequested?.Invoke(this, bookmark);
+            ToolTipService.SetToolTip(button, bookmark.BaseUrl);
+            SavedServers.Children.Add(button);
             FavouritesListPanel.Children.Add(BuildServerCard(item, isRecent: false));
         }
     }
@@ -358,7 +380,11 @@ public sealed partial class WelcomeView : UserControl
         bool hasItems = _recents.Count > 0;
         RecentsEmptyText.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
 
-        foreach (WelcomeServerItem item in _recents)
+        RecentCount.Text = _recents.Count.ToString(CultureInfo.InvariantCulture);
+        bool quick = CompactNavigation.SelectedIndex == 1;
+        RecentPanel.Visibility = CompactNavigation.SelectedIndex == 2 || (quick && hasItems)
+            ? Visibility.Visible : Visibility.Collapsed;
+        foreach (WelcomeServerItem item in _recents.Take(quick ? 3 : _recents.Count))
         {
             RecentsListPanel.Children.Add(BuildServerCard(item, isRecent: true));
         }
@@ -664,24 +690,6 @@ public sealed partial class WelcomeView : UserControl
     {
         LogoImage.Visibility = Visibility.Collapsed;
         LogoFallbackBadge.Visibility = Visibility.Visible;
-    }
-
-    private void OnFavouriteCtaClicked(object sender, RoutedEventArgs e)
-    {
-        if (_favourites.Count == 0)
-        {
-            AddFavouriteRequested?.Invoke(this, EventArgs.Empty);
-            return;
-        }
-
-        if (!_isWideLayout)
-        {
-            ServersColumnPanel.StartBringIntoView();
-        }
-        else
-        {
-            AddFavouriteButton.Focus(FocusState.Programmatic);
-        }
     }
 
     private void OnAddFavouriteClicked(object sender, RoutedEventArgs e)

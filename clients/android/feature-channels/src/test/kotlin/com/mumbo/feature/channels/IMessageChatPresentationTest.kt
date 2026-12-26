@@ -1,11 +1,13 @@
 package com.mumbo.feature.channels
 
+import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.feature.channels.ui.BubbleCornerRadii
 import com.mumbo.feature.channels.ui.ChatGroupingEntry
 import com.mumbo.feature.channels.ui.GalleryOpenPayload
 import com.mumbo.feature.channels.ui.IMessageBubblePosition
 import com.mumbo.feature.channels.ui.IMessageChatPresentation
+import com.mumbo.feature.channels.ui.LivePhotoAudioPolicy
 import com.mumbo.feature.channels.ui.OriginalActionDecision
 import com.mumbo.feature.channels.ui.OriginalBadgeKind
 import com.mumbo.feature.channels.ui.PasteClassification
@@ -313,6 +315,349 @@ class IMessageChatPresentationTest {
             "Retry pill contrast over black must be >= 4.5:1, was ${contrastRatio(fgLum, overBlack)}",
             contrastRatio(fgLum, overBlack) >= 4.5,
         )
+    }
+
+    @Test
+    fun hdrAndLiveBadgesShowOnlyWhenPresentAndNotExpired() {
+        val plain = AttachmentResponse(
+            id = "att_0123456789abcdef0123456789abcdef",
+            mimeType = "image/jpeg",
+            width = 1280,
+            height = 960,
+            sizeBytes = 1024L,
+            url = "/api/v1/attachments/att_0123456789abcdef0123456789abcdef?variant=original",
+            thumbUrl = "/api/v1/attachments/att_0123456789abcdef0123456789abcdef?variant=thumb",
+            createdAt = "2026-12-25T00:00:00Z",
+        )
+        val hdrLive = plain.copy(
+            isHdr = true,
+            hdrFormat = "gain_map_jpeg",
+            mediaKind = "live_photo",
+            liveVideoUrl = "/api/v1/attachments/att_0123456789abcdef0123456789abcdef?variant=live_video",
+        )
+
+        assertFalse(IMessageChatPresentation.shouldShowHdrBadge(null, isExpired = false))
+        assertFalse(IMessageChatPresentation.shouldShowHdrBadge(plain, isExpired = false))
+        assertTrue(IMessageChatPresentation.shouldShowHdrBadge(hdrLive, isExpired = false))
+        assertFalse(IMessageChatPresentation.shouldShowHdrBadge(hdrLive, isExpired = true))
+
+        assertFalse(IMessageChatPresentation.shouldShowLiveBadge(null, isExpired = false))
+        assertFalse(IMessageChatPresentation.shouldShowLiveBadge(plain, isExpired = false))
+        assertTrue(IMessageChatPresentation.shouldShowLiveBadge(hdrLive, isExpired = false))
+        assertFalse(IMessageChatPresentation.shouldShowLiveBadge(hdrLive, isExpired = true))
+    }
+
+    @Test
+    fun livePhotoAudioPolicyStartsMutedDuringVoiceCallDeafenOrPreviewWithExplicitOverride() {
+        // Not in call, not deafened, not preview -> default unmuted.
+        assertFalse(LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall = false, isDeafened = false))
+        // Active voice call -> muted.
+        assertTrue(LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall = true, isDeafened = false))
+        // Deafened -> muted.
+        assertTrue(LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall = false, isDeafened = true))
+        // Preview -> muted.
+        assertTrue(LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall = false, isDeafened = false, isPreview = true))
+
+        // Explicit user override wins for current playback session.
+        assertFalse(
+            LivePhotoAudioPolicy.resolveEffectiveMuted(
+                isInVoiceCall = true,
+                isDeafened = true,
+                hasExplicitUserOverride = true,
+                explicitMutedValue = false,
+            ),
+        )
+        assertTrue(
+            LivePhotoAudioPolicy.resolveEffectiveMuted(
+                isInVoiceCall = false,
+                isDeafened = false,
+                hasExplicitUserOverride = true,
+                explicitMutedValue = true,
+            ),
+        )
+
+        assertEquals(
+            "Unmute Live Photo",
+            IMessageChatPresentation.liveAudioToggleContentDescription(isMuted = true, isChinese = false),
+        )
+        assertEquals(
+            "Mute Live Photo",
+            IMessageChatPresentation.liveAudioToggleContentDescription(isMuted = false, isChinese = false),
+        )
+        assertEquals(
+            "取消静音实况照片",
+            IMessageChatPresentation.liveAudioToggleContentDescription(isMuted = true, isChinese = true),
+        )
+        assertEquals(
+            "静音实况照片",
+            IMessageChatPresentation.liveAudioToggleContentDescription(isMuted = false, isChinese = true),
+        )
+    }
+
+    @Test
+    fun expiredMediaStateBlocksOpenHidesRetryAndLocalizesLabels() {
+        assertEquals(OriginalBadgeKind.NONE, IMessageChatPresentation.resolveOriginalBadge(OriginalDownloadState.Expired))
+        assertEquals(
+            OriginalActionDecision.BLOCKED_EXPIRED,
+            IMessageChatPresentation.resolveOriginalTapAction(OriginalDownloadState.Expired),
+        )
+        assertFalse(IMessageChatPresentation.canOpenOriginalViewer(OriginalDownloadState.Expired))
+        assertEquals("Media expired", IMessageChatPresentation.originalAccessibilitySuffix(OriginalDownloadState.Expired))
+        assertEquals("Media expired", IMessageChatPresentation.expiredMediaTitle(isChinese = false))
+        assertEquals("图片已过期", IMessageChatPresentation.expiredMediaTitle(isChinese = true))
+        assertEquals("Retention: 7d", IMessageChatPresentation.formatRetentionLabel(604_800L, isChinese = false))
+        assertEquals("保留期：7 天", IMessageChatPresentation.formatRetentionLabel(604_800L, isChinese = true))
+        assertEquals("Retention: 12h", IMessageChatPresentation.formatRetentionLabel(43_200L, isChinese = false))
+        assertNull(IMessageChatPresentation.formatRetentionLabel(null, isChinese = false))
+
+        val readyFile = File("/tmp/ready.jpg")
+        val ids = listOf("a", "expired", "c")
+        val states = mapOf(
+            "a" to OriginalDownloadState.Ready(readyFile),
+            "expired" to OriginalDownloadState.Expired,
+            "c" to OriginalDownloadState.Ready(readyFile),
+        )
+        assertNull(IMessageChatPresentation.resolveGalleryOpenPayload(ids, activeIndex = 1, statesById = states))
+        val payload = IMessageChatPresentation.resolveGalleryOpenPayload(ids, activeIndex = 2, statesById = states)
+        assertEquals(listOf("a", "c"), payload?.attachmentIds)
+        assertEquals(1, payload?.initialIndex)
+    }
+
+    @Test
+    fun hdrDisplayGatingFallsBackToSdrBelowApi34OrWithoutGainmap() {
+        assertFalse(
+            IMessageChatPresentation.shouldEnableHdrDisplay(
+                sdkInt = 33,
+                isHdrAttachment = true,
+                hasGainmap = true,
+                displaySupportsHdr = true,
+            ),
+        )
+        assertFalse(
+            IMessageChatPresentation.shouldEnableHdrDisplay(
+                sdkInt = 24,
+                isHdrAttachment = true,
+                hasGainmap = true,
+                displaySupportsHdr = true,
+            ),
+        )
+        assertFalse(
+            IMessageChatPresentation.shouldEnableHdrDisplay(
+                sdkInt = 34,
+                isHdrAttachment = true,
+                hasGainmap = false,
+                displaySupportsHdr = true,
+            ),
+        )
+        assertFalse(
+            IMessageChatPresentation.shouldEnableHdrDisplay(
+                sdkInt = 34,
+                isHdrAttachment = false,
+                hasGainmap = true,
+                displaySupportsHdr = true,
+            ),
+        )
+        assertFalse(
+            IMessageChatPresentation.shouldEnableHdrDisplay(
+                sdkInt = 34,
+                isHdrAttachment = true,
+                hasGainmap = true,
+                displaySupportsHdr = false,
+            ),
+        )
+        assertTrue(
+            IMessageChatPresentation.shouldEnableHdrDisplay(
+                sdkInt = 34,
+                isHdrAttachment = true,
+                hasGainmap = true,
+                displaySupportsHdr = true,
+            ),
+        )
+    }
+
+    @Test
+    fun expiredAndHdrLiveBadgeTokensMeetWcagAaContrast() {
+        val whiteLum = relativeLuminance(255.0, 255.0, 255.0)
+        // LIVE/HDR scrim: black @ 0.56 over #FFFFFF => #707070
+        val badgeBg = compositeOver(0, 0, 0, alpha = 0.56, bgR = 255, bgG = 255, bgB = 255)
+        assertTrue(contrastRatio(whiteLum, badgeBg) >= 4.5)
+
+        // Audio toggle scrim: black @ 0.58 over #FFFFFF => #6B6B6B
+        val toggleBg = compositeOver(0, 0, 0, alpha = 0.58, bgR = 255, bgG = 255, bgB = 255)
+        assertTrue(contrastRatio(whiteLum, toggleBg) >= 4.5)
+
+        // Expired card Light: #383D47 title / #5C616E caption / #575C69 icon on #F0F2F5
+        val lightBg = relativeLuminance(0xF0.toDouble(), 0xF2.toDouble(), 0xF5.toDouble())
+        assertTrue(contrastRatio(relativeLuminance(0x38.toDouble(), 0x3D.toDouble(), 0x47.toDouble()), lightBg) >= 4.5)
+        assertTrue(contrastRatio(relativeLuminance(0x5C.toDouble(), 0x61.toDouble(), 0x6E.toDouble()), lightBg) >= 4.5)
+        assertTrue(contrastRatio(relativeLuminance(0x57.toDouble(), 0x5C.toDouble(), 0x69.toDouble()), lightBg) >= 4.5)
+
+        // Expired card Dark: #DBE0EB title / #ADB5C4 caption / #BDC4D1 icon on #292B30
+        val darkBg = relativeLuminance(0x29.toDouble(), 0x2B.toDouble(), 0x30.toDouble())
+        assertTrue(contrastRatio(relativeLuminance(0xDB.toDouble(), 0xE0.toDouble(), 0xEB.toDouble()), darkBg) >= 4.5)
+        assertTrue(contrastRatio(relativeLuminance(0xAD.toDouble(), 0xB5.toDouble(), 0xC4.toDouble()), darkBg) >= 4.5)
+        assertTrue(contrastRatio(relativeLuminance(0xBD.toDouble(), 0xC4.toDouble(), 0xD1.toDouble()), darkBg) >= 4.5)
+    }
+
+    @Test
+    fun photoStackDragAccumulatorAndFlickCommitMath() {
+        var accum = 0f
+        // Many rapid small deltas must accumulate cleanly without losing increments.
+        repeat(10) {
+            accum = IMessageChatPresentation.accumulatePhotoStackDrag(accum, deltaPx = -6f)
+        }
+        assertEquals(-60f, accum, 0.001f)
+        assertEquals(1, IMessageChatPresentation.resolvePhotoStackSwipeDelta(accum, thresholdPx = 48f))
+
+        // NaN / Infinity deltas are ignored safely; clamping caps at +/-220px.
+        assertEquals(-60f, IMessageChatPresentation.accumulatePhotoStackDrag(accum, Float.NaN), 0.001f)
+        assertEquals(-60f, IMessageChatPresentation.accumulatePhotoStackDrag(accum, Float.POSITIVE_INFINITY), 0.001f)
+        assertEquals(-220f, IMessageChatPresentation.accumulatePhotoStackDrag(-200f, -80f), 0.001f)
+        assertEquals(220f, IMessageChatPresentation.accumulatePhotoStackDrag(200f, 80f), 0.001f)
+
+        // Slow short drag snaps back.
+        assertEquals(0, IMessageChatPresentation.resolvePhotoStackSwipeDelta(accumDxPx = -20f, thresholdPx = 48f))
+        // Right swipe past threshold cycles previous (-1).
+        assertEquals(-1, IMessageChatPresentation.resolvePhotoStackSwipeDelta(accumDxPx = 50f, thresholdPx = 48f))
+        // Fast flick commits at >= 50% threshold when velocity matches drag direction.
+        assertEquals(
+            1,
+            IMessageChatPresentation.resolvePhotoStackSwipeDelta(
+                accumDxPx = -26f,
+                thresholdPx = 48f,
+                velocityXPxPerSec = -900f,
+            ),
+        )
+        assertEquals(
+            -1,
+            IMessageChatPresentation.resolvePhotoStackSwipeDelta(
+                accumDxPx = 28f,
+                thresholdPx = 48f,
+                velocityXPxPerSec = 850f,
+            ),
+        )
+        // Opposing velocity does NOT falsely commit.
+        assertEquals(
+            0,
+            IMessageChatPresentation.resolvePhotoStackSwipeDelta(
+                accumDxPx = -26f,
+                thresholdPx = 48f,
+                velocityXPxPerSec = 900f,
+            ),
+        )
+    }
+
+    @Test
+    fun cornerColorSamplerAveragesTopAndBottomHalvesAndHandlesInvalidInputs() {
+        val topColor = 0xFF102030.toInt()
+        val bottomColor = 0xFF405060.toInt()
+        val patch = IntArray(4 * 4) { idx ->
+            if (idx < 8) topColor else bottomColor
+        }
+        val sampled = IMessageChatPresentation.averageCornerPatchArgb(patch, width = 4, height = 4)
+        assertEquals(topColor, sampled?.topArgb)
+        assertEquals(bottomColor, sampled?.bottomArgb)
+
+        // Mixed opaque red + blue averages cleanly to purple.
+        val mixed = intArrayOf(
+            0xFFFF0000.toInt(), 0xFF0000FF.toInt(),
+            0xFFFF0000.toInt(), 0xFF0000FF.toInt(),
+        )
+        val mixedAvg = IMessageChatPresentation.averageCornerPatchArgb(mixed, width = 2, height = 2)
+        assertEquals(0xFF7F007F.toInt(), mixedAvg?.topArgb)
+        assertEquals(0xFF7F007F.toInt(), mixedAvg?.bottomArgb)
+
+        // Invalid dimensions, undersized array, or fully transparent pixels return null.
+        assertNull(IMessageChatPresentation.averageCornerPatchArgb(IntArray(0), width = 0, height = 0))
+        assertNull(IMessageChatPresentation.averageCornerPatchArgb(intArrayOf(topColor), width = 2, height = 2))
+        assertNull(IMessageChatPresentation.averageCornerPatchArgb(IntArray(4) { 0x00000000 }, width = 2, height = 2))
+    }
+
+    @Test
+    fun scrollEdgeAlphaStrictlyZeroAtExactEdgesAndEmptyList() {
+        // Empty list or non-scrollable edge must be strictly 0f.
+        assertEquals(0f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = false, canScroll = true, scrollOffsetPx = 40f), 0f)
+        assertEquals(0f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = true, canScroll = false, scrollOffsetPx = 40f), 0f)
+        assertEquals(0f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = true, canScroll = true, scrollOffsetPx = 0f), 0f)
+        assertEquals(0f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = true, canScroll = true, scrollOffsetPx = -5f), 0f)
+        assertEquals(0f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = true, canScroll = true, scrollOffsetPx = Float.NaN), 0f)
+
+        // Smooth ramp from 0f -> 1f over rampPx.
+        assertEquals(0.5f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = true, canScroll = true, scrollOffsetPx = 12f, rampPx = 24f), 0.001f)
+        assertEquals(1f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = true, canScroll = true, scrollOffsetPx = 48f, rampPx = 24f), 0.001f)
+    }
+
+    @Test
+    fun quickLookInSampleSizeAndFitBoundsPreventOomAndKeepAspectRatio() {
+        assertEquals(1, IMessageChatPresentation.computeInSampleSize(1200, 900, maxDimensionPx = 2048))
+        assertEquals(2, IMessageChatPresentation.computeInSampleSize(4096, 3072, maxDimensionPx = 2048))
+        assertEquals(4, IMessageChatPresentation.computeInSampleSize(8192, 6144, maxDimensionPx = 2048))
+        assertEquals(1, IMessageChatPresentation.computeInSampleSize(0, -10, maxDimensionPx = 2048))
+
+        // Tablet viewport 1200x800dp @ 2x with 4000x3000px photo -> bounded to 78% height = 624dp keeping 4:3.
+        val (fitW, fitH) = IMessageChatPresentation.computeQuickLookFitBounds(
+            sourceWidthPx = 4000f,
+            sourceHeightPx = 3000f,
+            viewportWidthDp = 1200f,
+            viewportHeightDp = 800f,
+            density = 2f,
+            maxFraction = 0.78f,
+        )
+        assertEquals(832f, fitW, 0.5f)
+        assertEquals(624f, fitH, 0.5f)
+
+        // Small image never upscaled past 1x.
+        val (smallW, smallH) = IMessageChatPresentation.computeQuickLookFitBounds(
+            sourceWidthPx = 200f,
+            sourceHeightPx = 150f,
+            viewportWidthDp = 1200f,
+            viewportHeightDp = 800f,
+            density = 2f,
+        )
+        assertEquals(100f, smallW, 0.01f)
+        assertEquals(75f, smallH, 0.01f)
+
+        // Unknown dimensions fall back gracefully within viewport fraction.
+        val (fbW, fbH) = IMessageChatPresentation.computeQuickLookFitBounds(
+            sourceWidthPx = 0f,
+            sourceHeightPx = 0f,
+            viewportWidthDp = 400f,
+            viewportHeightDp = 800f,
+            density = 2f,
+        )
+        assertEquals(312f, fbW, 0.01f)
+        assertEquals(480f, fbH, 0.01f)
+    }
+
+    @Test
+    fun singleImageTailOnlyWhenBodyIsBlankAndPositionShowsTail() {
+        assertTrue(IMessageChatPresentation.effectiveShowsSingleImageTail(messageBodyIsBlank = true, showsTail = true))
+        assertFalse(IMessageChatPresentation.effectiveShowsSingleImageTail(messageBodyIsBlank = false, showsTail = true))
+        assertFalse(IMessageChatPresentation.effectiveShowsSingleImageTail(messageBodyIsBlank = true, showsTail = false))
+    }
+
+    @Test
+    fun appleParityPaletteContrastInvariantsMeetWcagAa() {
+        val whiteLum = relativeLuminance(255.0, 255.0, 255.0)
+        // Red unread badges: Light #D70015 / Dark #C62828 with #FFFFFF text.
+        val lightUnreadLum = relativeLuminance(0xD7.toDouble(), 0x00.toDouble(), 0x15.toDouble())
+        val darkUnreadLum = relativeLuminance(0xC6.toDouble(), 0x28.toDouble(), 0x28.toDouble())
+        assertTrue(contrastRatio(whiteLum, lightUnreadLum) >= 4.5)
+        assertTrue(contrastRatio(whiteLum, darkUnreadLum) >= 4.5)
+
+        // Self accent: Light #0070B8 on #FFFFFF and #F2F2F7; Dark #64D2FF on #000000, #1C1C1E, #2C2C2E.
+        val lightSelfLum = relativeLuminance(0x00.toDouble(), 0x70.toDouble(), 0xB8.toDouble())
+        val lightBg = relativeLuminance(0xF2.toDouble(), 0xF2.toDouble(), 0xF7.toDouble())
+        assertTrue(contrastRatio(lightSelfLum, whiteLum) >= 4.5)
+        assertTrue(contrastRatio(lightSelfLum, lightBg) >= 4.5)
+
+        val darkSelfLum = relativeLuminance(0x64.toDouble(), 0xD2.toDouble(), 0xFF.toDouble())
+        val darkBlack = relativeLuminance(0.0, 0.0, 0.0)
+        val darkSurface = relativeLuminance(0x1C.toDouble(), 0x1C.toDouble(), 0x1E.toDouble())
+        val darkElevated = relativeLuminance(0x2C.toDouble(), 0x2C.toDouble(), 0x2E.toDouble())
+        assertTrue(contrastRatio(darkSelfLum, darkBlack) >= 4.5)
+        assertTrue(contrastRatio(darkSelfLum, darkSurface) >= 4.5)
+        assertTrue(contrastRatio(darkSelfLum, darkElevated) >= 4.5)
     }
 
     private fun srgbChannelToLinear(channel: Double): Double {

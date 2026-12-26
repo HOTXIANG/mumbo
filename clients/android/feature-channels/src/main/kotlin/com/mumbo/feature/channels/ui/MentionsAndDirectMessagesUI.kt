@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.sp
 import com.mumbo.core.network.DirectConversation
 import com.mumbo.feature.channels.DirectPickerPerson
 import com.mumbo.feature.channels.MentionCandidate
+import com.mumbo.feature.channels.MentionPickerContentType
 import com.mumbo.feature.channels.MentionsAndDmPolicy
 import com.mumbo.feature.channels.ReadReceiptPolicy
 
@@ -159,6 +160,9 @@ fun MentionAutocompleteOverlay(
             itemsIndexed(
                 items = candidates,
                 key = { _, item -> if (item.isAll) "__mention_all__" else item.identity },
+                contentType = { _, item ->
+                    if (item.isAll) MentionPickerContentType.MENTION_ALL else MentionPickerContentType.MENTION_USER
+                },
             ) { index, candidate ->
                 val isSelected = index == clampedIndex
                 val rowShape = RoundedCornerShape(MentionTokens.PopoverRowCornerRadius)
@@ -860,7 +864,11 @@ fun NewDirectMessageSheet(
                         .heightIn(max = 320.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    items(people, key = { it.identity }) { person ->
+                    items(
+                        items = people,
+                        key = { it.identity },
+                        contentType = { MentionPickerContentType.DM_PICKER_PERSON },
+                    ) { person ->
                         val statusText = if (person.isOnline) {
                             if (isChinese) "在线" else "Online"
                         } else {

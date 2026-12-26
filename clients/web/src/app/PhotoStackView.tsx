@@ -1,27 +1,45 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { Component } from "preact";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
   IDLE_ORIGINAL_DOWNLOAD_STATE,
   evaluateQuickLookOpenGate,
   formatOriginalDownloadAriaLabel,
+  getExpiredMediaCopy,
+  isHdrAttachment,
+  isLivePhotoAttachment,
+  resolveLivePhotoAudioPolicy,
 } from "../attachments.ts";
 import type { Attachment, AttachmentVariant, OriginalDownloadState } from "../index.ts";
 import { computeImagePreviewSize } from "./state.ts";
 import {
   IMESSAGE_PHOTO_STACK_METRICS,
+  INITIAL_WHEEL_FLIP_STATE,
+  clampContextMenuPosition,
   clampStackIndex,
   cycleStackIndex,
   getPhotoStackLayerTransform,
   getVisibleStackLayers,
+  nextStackInteractionLockAfterDragEnd,
+  reducePhotoStackWheelFlip,
+  sampleCornerPatchGradient,
   shouldBlockQuickLookSpaceKey,
   shouldCommitStackSwipe,
+  shouldEngageStackDrag,
 } from "./imessage.ts";
-import type { RectLike } from "./imessage.ts";
+import type { RectLike, WheelFlipAccumulatorState } from "./imessage.ts";
 import {
   IconAlert,
   IconChevronLeft,
   IconChevronRight,
+  IconClockHistory,
+  IconCopy,
+  IconEye,
   IconGrid,
+  IconLivePhoto,
+  IconLivePhotoPlay,
   IconRefresh,
+  IconSpeaker,
+  IconSpeakerOff,
   IconStack,
 } from "./Icons.tsx";
 
@@ -38,17 +56,290 @@ export interface PhotoStackViewProps {
   originalDownloadStatesById?: Readonly<Record<string, OriginalDownloadState>>;
   cacheEpoch?: number;
   isSelf: boolean;
+  showsSingleTail?: boolean;
+  retentionSeconds?: number | null;
+  isVoiceCallActive?: boolean;
+  isDeafened?: boolean;
+  locale?: string;
   onLoadAttachmentUrl?: (
     attachmentId: string,
     variant: AttachmentVariant,
     options?: { forceRevalidate?: boolean },
   ) => Promise<string | null>;
+  onLoadLiveVideoUrl?: (attachmentId: string) => Promise<string | null>;
+  onReleaseLiveVideoUrl?: (attachmentId: string) => void;
   onPrefetchOriginal?: (attachmentId: string) => void;
   onEnqueueOriginal?: (attachmentId: string) => void;
   onRetryOriginal?: (attachmentId: string) => void;
+  onDownloadAttachment?: (
+    attachmentId: string,
+  ) => Promise<{ blob: Blob; filename: string; mimeType: string } | null>;
+  onNotify?: (tone: "info" | "success" | "error", title: string, detail?: string) => void;
   onOpen: (payload: PhotoOpenPayload) => void;
   onStackDragChange?: (dragging: boolean) => void;
   onStackInteractionLockChange?: (locked: boolean) => void;
+}
+
+interface PhotoContextMenuState {
+  attachmentId: string;
+  x: number;
+  y: number;
+  showViewToggle: boolean;
+  currentMode: "stack" | "grid";
+  triggerEl: HTMLElement | null;
+}
+
+let tailGradientCounter = 0;
+
+// Shared IntersectionObserver for lazy visibility gating on offscreen photo stacks.
+const visibilityCallbacks = new WeakMap<Element, (visible: boolean) => void>();
+let sharedVisibilityObserver: IntersectionObserver | null = null;
+let sharedObserverRefCount = 0;
+
+function getSharedVisibilityObserver(): IntersectionObserver | null {
+  if (typeof IntersectionObserver === "undefined") return null;
+  if (!sharedVisibilityObserver) {
+    sharedVisibilityObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const cb = visibilityCallbacks.get(entry.target);
+          if (cb) cb(entry.isIntersecting || entry.intersectionRatio > 0);
+        }
+      },
+      { rootMargin: "320px 0px" },
+    );
+  }
+  return sharedVisibilityObserver;
+}
+
+function useStackVisibility(ref: { readonly current: HTMLElement | null }): boolean {
+  const [hasEnteredViewport, setHasEnteredViewport] = useState<boolean>(
+    () => typeof IntersectionObserver === "undefined",
+  );
+
+  useEffect(() => {
+    if (hasEnteredViewport) return;
+    const el = ref.current;
+    if (!el) return;
+    const observer = getSharedVisibilityObserver();
+    if (!observer) {
+      setHasEnteredViewport(true);
+      return;
+    }
+    sharedObserverRefCount += 1;
+    visibilityCallbacks.set(el, (visible) => {
+      if (visible) {
+        setHasEnteredViewport(true);
+      }
+    });
+    observer.observe(el);
+    return () => {
+      visibilityCallbacks.delete(el);
+      observer.unobserve(el);
+      sharedObserverRefCount = Math.max(0, sharedObserverRefCount - 1);
+      if (sharedObserverRefCount === 0 && sharedVisibilityObserver) {
+        sharedVisibilityObserver.disconnect();
+        sharedVisibilityObserver = null;
+      }
+    };
+  }, [ref, hasEnteredViewport]);
+
+  return hasEnteredViewport;
+}
+
+function arePhotoStackPropsEqual(prev: PhotoStackViewProps, next: PhotoStackViewProps): boolean {
+  if (
+    prev.cacheEpoch !== next.cacheEpoch ||
+    prev.isSelf !== next.isSelf ||
+    prev.showsSingleTail !== next.showsSingleTail ||
+    prev.retentionSeconds !== next.retentionSeconds ||
+    prev.isVoiceCallActive !== next.isVoiceCallActive ||
+    prev.isDeafened !== next.isDeafened ||
+    prev.locale !== next.locale ||
+    prev.attachmentIds.length !== next.attachmentIds.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prev.attachmentIds.length; i += 1) {
+    const id = prev.attachmentIds[i];
+    if (id !== next.attachmentIds[i]) return false;
+    if (prev.metadataById[id] !== next.metadataById[id]) return false;
+    if (prev.originalDownloadStatesById?.[id] !== next.originalDownloadStatesById?.[id]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sampleImageCornerGradient(
+  imgEl: HTMLImageElement | null,
+  isSelf: boolean,
+): { topColor: string; bottomColor: string } | null {
+  if (!imgEl || typeof document === "undefined") return null;
+  const nw = imgEl.naturalWidth;
+  const nh = imgEl.naturalHeight;
+  if (!nw || !nh) return null;
+  try {
+    const patchW = Math.min(16, nw);
+    const patchH = Math.min(16, nh);
+    const canvas = document.createElement("canvas");
+    canvas.width = patchW;
+    canvas.height = patchH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    const rtl =
+      typeof document.documentElement?.dir === "string" &&
+      document.documentElement.dir.toLowerCase() === "rtl";
+    const onRightEdge = rtl ? !isSelf : isSelf;
+    const srcX = onRightEdge ? nw - patchW : 0;
+    const srcY = nh - patchH;
+    ctx.drawImage(imgEl, srcX, srcY, patchW, patchH, 0, 0, patchW, patchH);
+    const data = ctx.getImageData(0, 0, patchW, patchH).data;
+    return sampleCornerPatchGradient(data, patchW, patchH, { isSelf: false, rtl: false });
+  } catch {
+    // CORS/tainted canvas or restricted runtime — fall back cleanly.
+    return null;
+  }
+}
+
+function SinglePhotoTail({
+  isSelf,
+  gradient,
+}: {
+  isSelf: boolean;
+  gradient: { topColor: string; bottomColor: string } | null;
+}) {
+  const gradIdRef = useRef<string>("");
+  if (!gradIdRef.current) {
+    tailGradientCounter += 1;
+    gradIdRef.current = `mumbo-img-tail-grad-${tailGradientCounter}`;
+  }
+  const gradId = gradIdRef.current;
+  return (
+    <svg
+      class={`chat-bubble-tail chat-single-photo-tail${isSelf ? " self" : " peer"}`}
+      width="9"
+      height="12"
+      viewBox="0 0 9 12"
+      aria-hidden="true"
+    >
+      {gradient && (
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={gradient.topColor} />
+            <stop offset="100%" stopColor={gradient.bottomColor} />
+          </linearGradient>
+        </defs>
+      )}
+      <path
+        class="chat-single-photo-tail-fill"
+        d="M0 0 H2 V0.5 C2 5.9 5.36 9.46 9 11 C5.36 11.85 2.28 10.65 0.4 8.9 L0 11.5 Z"
+        style={gradient ? { fill: `url(#${gradId})` } : undefined}
+      />
+      <path
+        class="chat-single-photo-tail-stroke"
+        d="M2 0.5 C2 5.9 5.36 9.46 9 11 C5.36 11.85 2.28 10.65 0.4 8.9"
+        fill="none"
+      />
+    </svg>
+  );
+}
+
+function PhotoContextMenu({
+  menu,
+  canCopy,
+  onCopy,
+  onOpenQuickLook,
+  onToggleMode,
+  onClose,
+}: {
+  menu: PhotoContextMenuState;
+  canCopy: boolean;
+  onCopy: () => void;
+  onOpenQuickLook: () => void;
+  onToggleMode?: () => void;
+  onClose: () => void;
+}) {
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 768;
+  const estHeight = menu.showViewToggle ? 116 : 80;
+  const pos = clampContextMenuPosition(menu.x, menu.y, 188, estHeight, vw, vh);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target;
+      if (target instanceof Node && menuRef.current?.contains(target)) return;
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("mousedown", onOutside, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("mousedown", onOutside, true);
+    };
+  }, [onClose]);
+
+  return (
+    <div
+      ref={menuRef}
+      class="channel-context-menu chat-photo-context-menu"
+      role="menu"
+      aria-label="Photo actions"
+      style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        class="chat-plus-menu-item chat-msg-context-item"
+        disabled={!canCopy}
+        onClick={() => {
+          onCopy();
+          onClose();
+        }}
+      >
+        <IconCopy size={14} />
+        <span>Copy Image</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="chat-plus-menu-item chat-msg-context-item"
+        onClick={() => {
+          onOpenQuickLook();
+          onClose();
+        }}
+      >
+        <IconEye size={14} />
+        <span>Open in Quick Look</span>
+      </button>
+      {menu.showViewToggle && onToggleMode && (
+        <>
+          <div class="chat-plus-menu-divider" role="separator" />
+          <button
+            type="button"
+            role="menuitem"
+            class="chat-plus-menu-item chat-msg-context-item"
+            onClick={() => {
+              onToggleMode();
+              onClose();
+            }}
+          >
+            {menu.currentMode === "stack" ? <IconGrid size={14} /> : <IconStack size={14} />}
+            <span>{menu.currentMode === "stack" ? "Show as Grid" : "Show as Stack"}</span>
+          </button>
+        </>
+      )}
+    </div>
+  );
 }
 
 function usePrefersReducedMotion(): boolean {
@@ -74,6 +365,268 @@ function resolveOriginalState(
   return statesById?.[attachmentId] ?? IDLE_ORIGINAL_DOWNLOAD_STATE;
 }
 
+function LiveBadgePill({
+  playing = false,
+  compact = false,
+  inline = false,
+}: {
+  playing?: boolean;
+  compact?: boolean;
+  inline?: boolean;
+}) {
+  return (
+    <span
+      class={`chat-media-badge-live${compact ? " compact" : ""}${inline ? " inline" : ""}${playing ? " playing" : ""}`}
+      aria-hidden="true"
+    >
+      {playing ? (
+        <IconLivePhotoPlay size={compact ? 10 : 11} />
+      ) : (
+        <IconLivePhoto size={compact ? 10 : 11} />
+      )}
+      <span>LIVE</span>
+    </span>
+  );
+}
+
+function HdrBadgePill({
+  compact = false,
+  inline = false,
+}: {
+  compact?: boolean;
+  inline?: boolean;
+}) {
+  return (
+    <span
+      class={`chat-media-badge-hdr${compact ? " compact" : ""}${inline ? " inline" : ""}`}
+      aria-hidden="true"
+    >
+      HDR
+    </span>
+  );
+}
+
+function LiveAudioToggleButton({
+  muted,
+  compact = false,
+  locale,
+  onToggle,
+}: {
+  muted: boolean;
+  compact?: boolean;
+  locale?: string;
+  onToggle: () => void;
+}) {
+  const copy = getExpiredMediaCopy(locale);
+  const label = muted ? copy.unmuteLivePhotoLabel : copy.muteLivePhotoLabel;
+  return (
+    <button
+      type="button"
+      class={`chat-live-audio-toggle${compact ? " compact" : ""}`}
+      aria-label={label}
+      aria-pressed={!muted}
+      title={label}
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggle();
+      }}
+    >
+      {muted ? (
+        <IconSpeakerOff size={compact ? 10 : 12} />
+      ) : (
+        <IconSpeaker size={compact ? 10 : 12} />
+      )}
+    </button>
+  );
+}
+
+export function ExpiredMediaPlaceholder({
+  compact = false,
+  retentionSeconds,
+  locale,
+}: {
+  compact?: boolean;
+  retentionSeconds?: number | null;
+  locale?: string;
+}) {
+  const copy = getExpiredMediaCopy(locale);
+  const retentionText = compact ? null : copy.formatRetention(retentionSeconds);
+  return (
+    <div
+      class={`chat-attachment-expired${compact ? " compact" : ""}`}
+      role="img"
+      aria-label={retentionText ? `${copy.ariaLabel}. ${retentionText}` : copy.ariaLabel}
+    >
+      <IconClockHistory size={compact ? 18 : 22} className="chat-attachment-expired-icon" />
+      <span class="chat-attachment-expired-title">{copy.title}</span>
+      {retentionText && <span class="chat-attachment-expired-retention">{retentionText}</span>}
+    </div>
+  );
+}
+
+function useLivePhotoHoverPlayback({
+  attachmentId,
+  enabled,
+  isVoiceCallActive,
+  isDeafened,
+  onLoadLiveVideoUrl,
+  onReleaseLiveVideoUrl,
+}: {
+  attachmentId: string;
+  enabled: boolean;
+  isVoiceCallActive: boolean;
+  isDeafened: boolean;
+  onLoadLiveVideoUrl?: (attachmentId: string) => Promise<string | null>;
+  onReleaseLiveVideoUrl?: (attachmentId: string) => void;
+}) {
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
+  const [hasExplicitUserUnmute, setHasExplicitUserUnmute] = useState(false);
+  const [hasExplicitUserMute, setHasExplicitUserMute] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const playTokenRef = useRef(0);
+  const activeIdRef = useRef(attachmentId);
+  const leasedIdRef = useRef<string | null>(null);
+  const releaseCbRef = useRef(onReleaseLiveVideoUrl);
+
+  activeIdRef.current = attachmentId;
+  releaseCbRef.current = onReleaseLiveVideoUrl;
+
+  const stopPlayback = useCallback((releaseSource = true, targetId?: string) => {
+    playTokenRef.current += 1;
+    const video = videoRef.current;
+    if (video) {
+      try {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      } catch {
+        // Ignore media teardown errors in headless or restricted runtimes.
+      }
+    }
+    setIsPlaying(false);
+    setHasExplicitUserUnmute(false);
+    setHasExplicitUserMute(false);
+    if (releaseSource) {
+      setVideoUrl(null);
+      const leasedId = leasedIdRef.current;
+      if (leasedId && (!targetId || leasedId === targetId)) {
+        leasedIdRef.current = null;
+        releaseCbRef.current?.(leasedId);
+      }
+    }
+  }, []);
+
+  const startPlayback = useCallback(() => {
+    if (!enabled || !onLoadLiveVideoUrl || videoFailed) return;
+    const token = ++playTokenRef.current;
+    const requestedId = attachmentId;
+    void onLoadLiveVideoUrl(requestedId)
+      .then((nextUrl) => {
+        if (!nextUrl) {
+          if (playTokenRef.current === token && activeIdRef.current === requestedId) {
+            setVideoFailed(true);
+          }
+          return;
+        }
+        if (playTokenRef.current !== token || activeIdRef.current !== requestedId) {
+          releaseCbRef.current?.(requestedId);
+          return;
+        }
+        if (leasedIdRef.current === requestedId) {
+          releaseCbRef.current?.(requestedId);
+        } else {
+          if (leasedIdRef.current) {
+            releaseCbRef.current?.(leasedIdRef.current);
+          }
+          leasedIdRef.current = requestedId;
+        }
+        setVideoUrl(nextUrl);
+        setIsPlaying(true);
+      })
+      .catch(() => {
+        if (playTokenRef.current !== token || activeIdRef.current !== requestedId) return;
+        setVideoFailed(true);
+      });
+  }, [attachmentId, enabled, onLoadLiveVideoUrl, videoFailed]);
+
+  useEffect(() => {
+    const idForEffect = attachmentId;
+    setVideoFailed(false);
+    setVideoUrl(null);
+    return () => {
+      stopPlayback(true, idForEffect);
+    };
+  }, [attachmentId, stopPlayback]);
+
+  useEffect(() => {
+    if (!enabled && (isPlaying || videoUrl)) {
+      stopPlayback(true);
+    }
+  }, [enabled, isPlaying, videoUrl, stopPlayback]);
+
+  const audioPolicy = resolveLivePhotoAudioPolicy({
+    isVoiceCallActive,
+    isDeafened,
+    isHoverTriggered: true,
+    hasExplicitUserUnmute,
+    hasExplicitUserMute,
+  });
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.muted = audioPolicy.effectiveMuted;
+  }, [audioPolicy.effectiveMuted, videoUrl]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !isPlaying || !videoUrl) return;
+    video.muted = audioPolicy.effectiveMuted;
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.catch === "function") {
+      playPromise.catch(() => {
+        if (isPlaying) {
+          setIsPlaying(false);
+          setVideoFailed(true);
+        }
+      });
+    }
+  }, [audioPolicy.effectiveMuted, isPlaying, videoUrl]);
+
+  const toggleAudio = useCallback(() => {
+    if (audioPolicy.effectiveMuted) {
+      setHasExplicitUserUnmute(true);
+      setHasExplicitUserMute(false);
+    } else {
+      setHasExplicitUserUnmute(false);
+      setHasExplicitUserMute(true);
+    }
+  }, [audioPolicy.effectiveMuted]);
+
+  const handleVideoError = useCallback(() => {
+    setVideoFailed(true);
+    stopPlayback(true);
+  }, [stopPlayback]);
+
+  const handleVideoEnded = useCallback(() => {
+    stopPlayback(true);
+  }, [stopPlayback]);
+
+  return {
+    videoRef,
+    videoUrl,
+    isPlaying: isPlaying && Boolean(videoUrl) && !videoFailed,
+    muted: audioPolicy.effectiveMuted,
+    startPlayback,
+    stopPlayback,
+    toggleAudio,
+    handleVideoError,
+    handleVideoEnded,
+  };
+}
+
 function OriginalDownloadBadge({
   state,
   compact = false,
@@ -83,6 +636,9 @@ function OriginalDownloadBadge({
   compact?: boolean;
   onRetry?: () => void;
 }) {
+  if (state.status === "expired") {
+    return null;
+  }
   if (state.status === "downloading") {
     return (
       <span
@@ -119,12 +675,18 @@ function useAttachmentThumbUrl(
   onLoadAttachmentUrl?: PhotoStackViewProps["onLoadAttachmentUrl"],
   retrySeq = 0,
   cacheEpoch = 0,
+  enabled = true,
 ): { url: string | null; loading: boolean; failed: boolean } {
   const [url, setUrl] = useState<string | null>(null);
-  const [loading, setLoading] = useState(Boolean(onLoadAttachmentUrl));
+  const [loading, setLoading] = useState(enabled && Boolean(onLoadAttachmentUrl));
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    if (!enabled) {
+      setLoading(false);
+      setFailed(false);
+      return;
+    }
     if (!onLoadAttachmentUrl) {
       setLoading(false);
       setFailed(true);
@@ -157,7 +719,7 @@ function useAttachmentThumbUrl(
     return () => {
       active = false;
     };
-  }, [attachmentId, onLoadAttachmentUrl, retrySeq, cacheEpoch]);
+  }, [attachmentId, onLoadAttachmentUrl, retrySeq, cacheEpoch, enabled]);
 
   return { url, loading, failed };
 }
@@ -167,33 +729,84 @@ function SinglePhotoCard({
   metadata,
   originalState,
   cacheEpoch = 0,
+  isSelf = false,
+  showsTail = false,
+  retentionSeconds,
+  isVoiceCallActive = false,
+  isDeafened = false,
+  locale,
   onLoadAttachmentUrl,
+  onLoadLiveVideoUrl,
+  onReleaseLiveVideoUrl,
   onEnqueueOriginal,
   onRetryOriginal,
   onOpen,
+  onContextMenuRequest,
   tileClassName,
   showCaptionOverlay = false,
+  isVisible = true,
 }: {
   attachmentId: string;
   metadata?: Attachment;
   originalState: OriginalDownloadState;
   cacheEpoch?: number;
+  isSelf?: boolean;
+  showsTail?: boolean;
+  retentionSeconds?: number | null;
+  isVoiceCallActive?: boolean;
+  isDeafened?: boolean;
+  locale?: string;
   onLoadAttachmentUrl?: PhotoStackViewProps["onLoadAttachmentUrl"];
+  onLoadLiveVideoUrl?: PhotoStackViewProps["onLoadLiveVideoUrl"];
+  onReleaseLiveVideoUrl?: PhotoStackViewProps["onReleaseLiveVideoUrl"];
   onEnqueueOriginal?: (attachmentId: string) => void;
   onRetryOriginal?: (attachmentId: string) => void;
   onOpen: (payload: PhotoOpenPayload) => void;
+  onContextMenuRequest?: (e: MouseEvent, attachmentId: string, triggerEl: HTMLElement | null) => void;
   tileClassName?: string;
   showCaptionOverlay?: boolean;
+  isVisible?: boolean;
 }) {
+  const isExpired = originalState.status === "expired";
+  const isHdr = !isExpired && isHdrAttachment(metadata);
+  const isLivePhoto = !isExpired && isLivePhotoAttachment(metadata);
+
   const [retrySeq, setRetrySeq] = useState(0);
+  const [tailGradient, setTailGradient] = useState<{ topColor: string; bottomColor: string } | null>(null);
   const { url: thumbUrl, loading, failed } = useAttachmentThumbUrl(
     attachmentId,
     onLoadAttachmentUrl,
     retrySeq,
     cacheEpoch,
+    !isExpired && isVisible,
   );
   const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const displayUrl = originalState.status === "ready" ? originalState.objectUrl : thumbUrl;
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const displayUrl = isExpired
+    ? null
+    : originalState.status === "ready"
+      ? originalState.objectUrl
+      : thumbUrl;
+
+  useEffect(() => {
+    if (!showsTail || !displayUrl) {
+      setTailGradient(null);
+      return;
+    }
+    const imgEl = imgRef.current;
+    if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) {
+      setTailGradient(sampleImageCornerGradient(imgEl, isSelf));
+    }
+  }, [displayUrl, isSelf, showsTail]);
+
+  const livePlayback = useLivePhotoHoverPlayback({
+    attachmentId,
+    enabled: isLivePhoto && Boolean(displayUrl),
+    isVoiceCallActive,
+    isDeafened,
+    onLoadLiveVideoUrl,
+    onReleaseLiveVideoUrl,
+  });
 
   const boundedSize = showCaptionOverlay
     ? null
@@ -246,13 +859,47 @@ function SinglePhotoCard({
     }
   };
 
+  if (isExpired) {
+    return (
+      <div
+        class={`chat-attachment-card expired${tileClassName ? ` ${tileClassName}` : ""}`}
+        style={cardStyle}
+        data-original-state="expired"
+      >
+        <ExpiredMediaPlaceholder
+          compact={showCaptionOverlay}
+          retentionSeconds={retentionSeconds}
+          locale={locale}
+        />
+      </div>
+    );
+  }
+
   const isDownloading = originalState.status === "downloading";
+  const baseAriaLabel = [
+    isLivePhoto ? "Live Photo" : "Image attachment",
+    isHdr ? "HDR" : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
 
   return (
     <div
       class={`chat-attachment-card${tileClassName ? ` ${tileClassName}` : ""}${displayUrl ? " loaded" : " placeholder"}`}
       style={cardStyle}
       data-original-state={originalState.status}
+      onPointerEnter={() => {
+        if (isLivePhoto && displayUrl) livePlayback.startPlayback();
+      }}
+      onPointerLeave={() => {
+        if (isLivePhoto) livePlayback.stopPlayback(true);
+      }}
+      onContextMenu={(e) => {
+        if (!displayUrl || !onContextMenuRequest) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onContextMenuRequest(e, attachmentId, triggerRef.current);
+      }}
     >
       {displayUrl ? (
         <button
@@ -263,17 +910,36 @@ function SinglePhotoCard({
           aria-disabled={isDownloading ? true : undefined}
           onClick={(e) => openOrHandleGate(e.currentTarget as HTMLElement)}
           onKeyDown={handleKeyDown}
-          aria-label={formatOriginalDownloadAriaLabel("Image attachment", originalState)}
+          aria-label={formatOriginalDownloadAriaLabel(baseAriaLabel, originalState, locale)}
         >
           <img
+            ref={imgRef}
             src={displayUrl}
-            alt="Image attachment"
-            class="chat-attachment-img"
+            alt={baseAriaLabel}
+            class={`chat-attachment-img${isHdr ? " chat-hdr-media" : ""}`}
             width={boundedSize?.width}
             height={boundedSize?.height}
             loading="lazy"
             draggable={false}
+            onLoad={(e) => {
+              if (showsTail) {
+                setTailGradient(sampleImageCornerGradient(e.currentTarget as HTMLImageElement, isSelf));
+              }
+            }}
           />
+          {isLivePhoto && (
+            <video
+              ref={livePlayback.videoRef}
+              src={livePlayback.videoUrl ?? undefined}
+              class={`chat-live-video${livePlayback.isPlaying ? " playing" : ""}`}
+              playsInline
+              muted={livePlayback.muted}
+              preload="none"
+              aria-hidden="true"
+              onError={livePlayback.handleVideoError}
+              onEnded={livePlayback.handleVideoEnded}
+            />
+          )}
         </button>
       ) : failed ? (
         <button
@@ -294,7 +960,19 @@ function SinglePhotoCard({
         </div>
       )}
 
-      {/* Non-nested sibling badge so Retry <button> never nests inside open <button>. */}
+      {/* Non-nested sibling badges so Retry / audio <button>s never nest inside open <button>. */}
+      {displayUrl && isLivePhoto && (
+        <LiveBadgePill playing={livePlayback.isPlaying} compact={showCaptionOverlay} />
+      )}
+      {displayUrl && isHdr && <HdrBadgePill compact={showCaptionOverlay} />}
+      {displayUrl && isLivePhoto && livePlayback.isPlaying && (
+        <LiveAudioToggleButton
+          muted={livePlayback.muted}
+          compact={showCaptionOverlay}
+          locale={locale}
+          onToggle={livePlayback.toggleAudio}
+        />
+      )}
       {displayUrl && (
         <OriginalDownloadBadge
           state={originalState}
@@ -302,38 +980,88 @@ function SinglePhotoCard({
           onRetry={() => onRetryOriginal?.(attachmentId)}
         />
       )}
+      {showsTail && displayUrl && !showCaptionOverlay && (
+        <SinglePhotoTail isSelf={isSelf} gradient={tailGradient} />
+      )}
     </div>
   );
 }
 
 function StackLayerImage({
   attachmentId,
+  metadata,
   originalState,
   cacheEpoch = 0,
+  retentionSeconds,
+  locale,
   onLoadAttachmentUrl,
+  liveVideoRef,
+  liveVideoUrl,
+  liveVideoPlaying,
+  liveVideoMuted,
+  onLiveVideoError,
+  onLiveVideoEnded,
+  isVisible = true,
 }: {
   attachmentId: string;
+  metadata?: Attachment;
   originalState: OriginalDownloadState;
   cacheEpoch?: number;
+  retentionSeconds?: number | null;
+  locale?: string;
   onLoadAttachmentUrl?: PhotoStackViewProps["onLoadAttachmentUrl"];
+  liveVideoRef?: { current: HTMLVideoElement | null };
+  liveVideoUrl?: string | null;
+  liveVideoPlaying?: boolean;
+  liveVideoMuted?: boolean;
+  onLiveVideoError?: () => void;
+  onLiveVideoEnded?: () => void;
+  isVisible?: boolean;
 }) {
+  const isExpired = originalState.status === "expired";
+  const isHdr = !isExpired && isHdrAttachment(metadata);
   const [retrySeq, setRetrySeq] = useState(0);
   const { url: thumbUrl, loading, failed } = useAttachmentThumbUrl(
     attachmentId,
     onLoadAttachmentUrl,
     retrySeq,
     cacheEpoch,
+    !isExpired && isVisible,
   );
+  if (isExpired) {
+    return (
+      <ExpiredMediaPlaceholder
+        compact
+        retentionSeconds={retentionSeconds}
+        locale={locale}
+      />
+    );
+  }
   const displayUrl = originalState.status === "ready" ? originalState.objectUrl : thumbUrl;
   if (displayUrl) {
     return (
-      <img
-        src={displayUrl}
-        alt="Image attachment"
-        class="chat-stack-img"
-        loading="lazy"
-        draggable={false}
-      />
+      <>
+        <img
+          src={displayUrl}
+          alt={isHdr ? "Image attachment, HDR" : "Image attachment"}
+          class={`chat-stack-img${isHdr ? " chat-hdr-media" : ""}`}
+          loading="lazy"
+          draggable={false}
+        />
+        {liveVideoRef && (
+          <video
+            ref={liveVideoRef}
+            src={liveVideoUrl ?? undefined}
+            class={`chat-live-video${liveVideoPlaying ? " playing" : ""}`}
+            playsInline
+            muted={Boolean(liveVideoMuted)}
+            preload="none"
+            aria-hidden="true"
+            onError={onLiveVideoError}
+            onEnded={onLiveVideoEnded}
+          />
+        )}
+      </>
     );
   }
   if (failed) {
@@ -359,15 +1087,24 @@ function StackLayerImage({
   );
 }
 
-export function PhotoStackView({
+function PhotoStackViewInner({
   attachmentIds,
   metadataById,
   originalDownloadStatesById,
   cacheEpoch = 0,
   isSelf,
+  showsSingleTail = false,
+  retentionSeconds,
+  isVoiceCallActive = false,
+  isDeafened = false,
+  locale,
   onLoadAttachmentUrl,
+  onLoadLiveVideoUrl,
+  onReleaseLiveVideoUrl,
   onEnqueueOriginal,
   onRetryOriginal,
+  onDownloadAttachment,
+  onNotify,
   onOpen,
   onStackDragChange,
   onStackInteractionLockChange,
@@ -376,14 +1113,95 @@ export function PhotoStackView({
   const [activeIndex, setActiveIndex] = useState(0);
   const [dragOffsetX, setDragOffsetX] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
+  const [contextMenu, setContextMenu] = useState<PhotoContextMenuState | null>(null);
 
   const reducedMotion = usePrefersReducedMotion();
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const isVisible = useStackVisibility(rootRef);
   const frontCardRef = useRef<HTMLDivElement | null>(null);
   const dragStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
+  const isPointerHoveredRef = useRef(false);
+  const wheelStateRef = useRef<WheelFlipAccumulatorState>(INITIAL_WHEEL_FLIP_STATE);
   const didSwipeRef = useRef(false);
+
+  const copyAttachmentById = useCallback(
+    async (attachmentId: string) => {
+      if (
+        !onDownloadAttachment ||
+        typeof navigator === "undefined" ||
+        typeof navigator.clipboard?.write !== "function" ||
+        typeof ClipboardItem === "undefined"
+      ) {
+        onNotify?.("error", "Copy unavailable", "Browser blocked copying images.");
+        return;
+      }
+      try {
+        const file = await onDownloadAttachment(attachmentId);
+        if (!file) {
+          onNotify?.("error", "Copy failed", "Unable to fetch image.");
+          return;
+        }
+        await navigator.clipboard.write([new ClipboardItem({ [file.mimeType]: file.blob })]);
+        onNotify?.("success", "Image copied");
+      } catch {
+        onNotify?.("error", "Copy unavailable", "Browser blocked copying this image format.");
+      }
+    },
+    [onDownloadAttachment, onNotify],
+  );
+
+  const openAttachmentById = useCallback(
+    (attachmentId: string, triggerEl: HTMLElement | null, groupIds?: readonly string[]) => {
+      const targetState = resolveOriginalState(attachmentId, originalDownloadStatesById);
+      const gate = evaluateQuickLookOpenGate(targetState);
+      if (gate.kind === "allowed") {
+        const rect = triggerEl ? triggerEl.getBoundingClientRect() : null;
+        onOpen({
+          attachmentId,
+          ...(groupIds ? { groupIds } : {}),
+          originRect: rect
+            ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+            : null,
+          triggerElement: triggerEl,
+        });
+        return;
+      }
+      if (gate.kind === "retry_required") {
+        onRetryOriginal?.(attachmentId);
+        return;
+      }
+      if (gate.kind === "blocked_not_ready") {
+        onEnqueueOriginal?.(attachmentId);
+      }
+    },
+    [onEnqueueOriginal, onOpen, onRetryOriginal, originalDownloadStatesById],
+  );
+
+  const canCopyImage =
+    Boolean(onDownloadAttachment) &&
+    typeof navigator !== "undefined" &&
+    typeof navigator.clipboard?.write === "function" &&
+    typeof ClipboardItem !== "undefined";
 
   const count = attachmentIds.length;
   const safeIndex = clampStackIndex(activeIndex, count);
+  const frontId = count > 0 ? attachmentIds[safeIndex] : "";
+  const frontMeta = frontId ? metadataById[frontId] : undefined;
+  const frontOriginalState = frontId
+    ? resolveOriginalState(frontId, originalDownloadStatesById)
+    : IDLE_ORIGINAL_DOWNLOAD_STATE;
+  const frontIsExpired = frontOriginalState.status === "expired";
+  const frontIsHdr = !frontIsExpired && isHdrAttachment(frontMeta);
+  const frontIsLivePhoto = !frontIsExpired && isLivePhotoAttachment(frontMeta);
+
+  const stackLivePlayback = useLivePhotoHoverPlayback({
+    attachmentId: frontId,
+    enabled: count > 1 && mode === "stack" && frontIsLivePhoto,
+    isVoiceCallActive,
+    isDeafened,
+    onLoadLiveVideoUrl,
+    onReleaseLiveVideoUrl,
+  });
 
   useEffect(() => {
     if (activeIndex !== safeIndex) {
@@ -400,21 +1218,52 @@ export function PhotoStackView({
 
   if (count === 0) return null;
 
-  // Single image: frameless edge-to-edge card preserving true aspect ratio + 0.75px inner stroke.
+  // Single image: frameless edge-to-edge card preserving true aspect ratio + 0.75px inner stroke + optional bubble tail.
   if (count === 1) {
     const id = attachmentIds[0];
     return (
-      <div class={`chat-single-photo${isSelf ? " self" : " peer"}`}>
+      <div
+        ref={rootRef}
+        class={`chat-single-photo${isSelf ? " self" : " peer"}${showsSingleTail ? " has-tail" : ""}`}
+      >
         <SinglePhotoCard
           attachmentId={id}
           metadata={metadataById[id]}
           originalState={resolveOriginalState(id, originalDownloadStatesById)}
           cacheEpoch={cacheEpoch}
+          isSelf={isSelf}
+          showsTail={showsSingleTail}
+          retentionSeconds={retentionSeconds}
+          isVoiceCallActive={isVoiceCallActive}
+          isDeafened={isDeafened}
+          locale={locale}
+          isVisible={isVisible}
           onLoadAttachmentUrl={onLoadAttachmentUrl}
+          onLoadLiveVideoUrl={onLoadLiveVideoUrl}
+          onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
           onEnqueueOriginal={onEnqueueOriginal}
           onRetryOriginal={onRetryOriginal}
           onOpen={onOpen}
+          onContextMenuRequest={(e, attId, triggerEl) => {
+            setContextMenu({
+              attachmentId: attId,
+              x: e.clientX,
+              y: e.clientY,
+              showViewToggle: false,
+              currentMode: "stack",
+              triggerEl,
+            });
+          }}
         />
+        {contextMenu && (
+          <PhotoContextMenu
+            menu={contextMenu}
+            canCopy={canCopyImage && resolveOriginalState(contextMenu.attachmentId, originalDownloadStatesById).status !== "expired"}
+            onCopy={() => void copyAttachmentById(contextMenu.attachmentId)}
+            onOpenQuickLook={() => openAttachmentById(contextMenu.attachmentId, contextMenu.triggerEl)}
+            onClose={() => setContextMenu(null)}
+          />
+        )}
       </div>
     );
   }
@@ -422,7 +1271,7 @@ export function PhotoStackView({
   // Grid mode: 2-column 6px gap, 12px radius tiles with count pill & Stack toggle.
   if (mode === "grid") {
     return (
-      <div class={`chat-photo-grid-wrap${isSelf ? " self" : " peer"}`}>
+      <div ref={rootRef} class={`chat-photo-grid-wrap${isSelf ? " self" : " peer"}`}>
         <div class="chat-photo-grid-header">
           <span class="chat-photo-grid-count">{count} photos</span>
           <button
@@ -443,26 +1292,52 @@ export function PhotoStackView({
               metadata={metadataById[attId]}
               originalState={resolveOriginalState(attId, originalDownloadStatesById)}
               cacheEpoch={cacheEpoch}
+              isSelf={isSelf}
+              retentionSeconds={retentionSeconds}
+              isVoiceCallActive={isVoiceCallActive}
+              isDeafened={isDeafened}
+              locale={locale}
               onLoadAttachmentUrl={onLoadAttachmentUrl}
+              onLoadLiveVideoUrl={onLoadLiveVideoUrl}
+              onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
               onEnqueueOriginal={onEnqueueOriginal}
               onRetryOriginal={onRetryOriginal}
               onOpen={(payload) =>
                 onOpen({ ...payload, groupIds: attachmentIds })
               }
+              onContextMenuRequest={(e, targetId, triggerEl) => {
+                setContextMenu({
+                  attachmentId: targetId,
+                  x: e.clientX,
+                  y: e.clientY,
+                  showViewToggle: true,
+                  currentMode: "grid",
+                  triggerEl,
+                });
+              }}
               tileClassName="chat-photo-grid-tile"
               showCaptionOverlay
+              isVisible={isVisible}
             />
           ))}
         </div>
+        {contextMenu && (
+          <PhotoContextMenu
+            menu={contextMenu}
+            canCopy={canCopyImage && resolveOriginalState(contextMenu.attachmentId, originalDownloadStatesById).status !== "expired"}
+            onCopy={() => void copyAttachmentById(contextMenu.attachmentId)}
+            onOpenQuickLook={() =>
+              openAttachmentById(contextMenu.attachmentId, contextMenu.triggerEl, attachmentIds)
+            }
+            onToggleMode={() => setMode("stack")}
+            onClose={() => setContextMenu(null)}
+          />
+        )}
       </div>
     );
   }
 
   // Stack mode: fanned deck (max 4 visible layers, ±3°–6° alternating tilt).
-  const frontId = attachmentIds[safeIndex];
-  const frontOriginalState = frontId
-    ? resolveOriginalState(frontId, originalDownloadStatesById)
-    : IDLE_ORIGINAL_DOWNLOAD_STATE;
   const layers = getVisibleStackLayers(
     attachmentIds,
     safeIndex,
@@ -472,6 +1347,7 @@ export function PhotoStackView({
   const orderedBackToFront = [...layers].reverse();
 
   const cycleBy = (delta: number) => {
+    stackLivePlayback.stopPlayback(true);
     setActiveIndex((prev) => cycleStackIndex(prev, delta, count, true));
   };
 
@@ -520,7 +1396,7 @@ export function PhotoStackView({
     e.stopPropagation();
     const dx = e.clientX - start.x;
     const dy = e.clientY - start.y;
-    if (!isDragging && Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy) * 0.9) {
+    if (!isDragging && shouldEngageStackDrag(dx, dy)) {
       setIsDragging(true);
       onStackDragChange?.(true);
     }
@@ -547,7 +1423,27 @@ export function PhotoStackView({
     setIsDragging(false);
     setDragOffsetX(0);
     onStackDragChange?.(false);
-    onStackInteractionLockChange?.(false);
+    onStackInteractionLockChange?.(
+      nextStackInteractionLockAfterDragEnd(isPointerHoveredRef.current),
+    );
+  };
+
+  const handleWheel = (e: WheelEvent) => {
+    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const result = reducePhotoStackWheelFlip(wheelStateRef.current, {
+      deltaX: e.deltaX,
+      deltaY: e.deltaY,
+      nowMs,
+    });
+    wheelStateRef.current = result.state;
+    if (result.consumed) {
+      e.preventDefault();
+      e.stopPropagation();
+      onStackInteractionLockChange?.(true);
+    }
+    if (result.step !== 0) {
+      cycleBy(result.step);
+    }
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
@@ -586,7 +1482,7 @@ export function PhotoStackView({
   };
 
   return (
-    <div class={`chat-photo-stack-wrap${isSelf ? " self" : " peer"}`}>
+    <div ref={rootRef} class={`chat-photo-stack-wrap${isSelf ? " self" : " peer"}`}>
       <div
         ref={frontCardRef}
         class={`chat-photo-stack${isDragging ? " dragging" : ""}`}
@@ -595,19 +1491,42 @@ export function PhotoStackView({
         data-quicklook-trigger="true"
         data-original-state={frontOriginalState.status}
         aria-label={formatOriginalDownloadAriaLabel(
-          `Photo stack, ${count} images, showing ${safeIndex + 1} of ${count}`,
+          `Photo stack, ${count} images, showing ${safeIndex + 1} of ${count}${frontIsLivePhoto ? ", Live Photo" : ""}${frontIsHdr ? ", HDR" : ""}`,
           frontOriginalState,
+          locale,
         )}
         onPointerEnter={() => {
+          isPointerHoveredRef.current = true;
           onStackInteractionLockChange?.(true);
+          if (frontIsLivePhoto) {
+            stackLivePlayback.startPlayback();
+          }
         }}
         onPointerLeave={() => {
+          isPointerHoveredRef.current = false;
           if (!isDragging) onStackInteractionLockChange?.(false);
+          if (frontIsLivePhoto) {
+            stackLivePlayback.stopPlayback(true);
+          }
         }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishDrag}
         onPointerCancel={finishDrag}
+        onWheel={handleWheel}
+        onContextMenu={(e) => {
+          if (!frontId || frontIsExpired) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setContextMenu({
+            attachmentId: frontId,
+            x: e.clientX,
+            y: e.clientY,
+            showViewToggle: true,
+            currentMode: "stack",
+            triggerEl: frontCardRef.current,
+          });
+        }}
         onKeyDown={handleKeyDown}
         onClick={(e) => {
           const target = e.target as HTMLElement | null;
@@ -637,32 +1556,60 @@ export function PhotoStackView({
             >
               <StackLayerImage
                 attachmentId={layer.id}
+                metadata={metadataById[layer.id]}
                 originalState={resolveOriginalState(layer.id, originalDownloadStatesById)}
                 cacheEpoch={cacheEpoch}
+                retentionSeconds={retentionSeconds}
+                locale={locale}
                 onLoadAttachmentUrl={onLoadAttachmentUrl}
+                liveVideoRef={layer.isFront && frontIsLivePhoto ? stackLivePlayback.videoRef : undefined}
+                liveVideoUrl={layer.isFront && frontIsLivePhoto ? stackLivePlayback.videoUrl : null}
+                liveVideoPlaying={layer.isFront && frontIsLivePhoto && stackLivePlayback.isPlaying}
+                liveVideoMuted={layer.isFront && stackLivePlayback.muted}
+                onLiveVideoError={layer.isFront ? stackLivePlayback.handleVideoError : undefined}
+                onLiveVideoEnded={layer.isFront ? stackLivePlayback.handleVideoEnded : undefined}
+                isVisible={isVisible}
               />
             </div>
           );
         })}
 
         <div class="chat-stack-overlay" aria-hidden="false">
-          <span class="chat-stack-counter" aria-live="polite">
-            {safeIndex + 1} / {count}
-          </span>
+          <div class="chat-stack-overlay-group">
+            <span class="chat-stack-counter" aria-live="polite">
+              {safeIndex + 1} / {count}
+            </span>
+            {frontIsLivePhoto && (
+              <LiveBadgePill playing={stackLivePlayback.isPlaying} compact inline />
+            )}
+          </div>
 
-          <button
-            type="button"
-            class="chat-stack-grid-btn"
-            onClick={(e) => {
-              e.stopPropagation();
-              setMode("grid");
-            }}
-            aria-label="Switch to grid view"
-            title="Switch to grid view"
-          >
-            <IconGrid size={13} />
-          </button>
+          <div class="chat-stack-overlay-group">
+            {frontIsHdr && <HdrBadgePill compact inline />}
+            <button
+              type="button"
+              class="chat-stack-grid-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                stackLivePlayback.stopPlayback(true);
+                setMode("grid");
+              }}
+              aria-label="Switch to grid view"
+              title="Switch to grid view"
+            >
+              <IconGrid size={13} />
+            </button>
+          </div>
         </div>
+
+        {frontIsLivePhoto && stackLivePlayback.isPlaying && (
+          <LiveAudioToggleButton
+            muted={stackLivePlayback.muted}
+            compact
+            locale={locale}
+            onToggle={stackLivePlayback.toggleAudio}
+          />
+        )}
 
         <OriginalDownloadBadge
           state={frontOriginalState}
@@ -697,6 +1644,37 @@ export function PhotoStackView({
           <IconChevronRight size={16} />
         </button>
       </div>
+
+      {contextMenu && (
+        <PhotoContextMenu
+          menu={contextMenu}
+          canCopy={canCopyImage && resolveOriginalState(contextMenu.attachmentId, originalDownloadStatesById).status !== "expired"}
+          onCopy={() => void copyAttachmentById(contextMenu.attachmentId)}
+          onOpenQuickLook={() =>
+            openAttachmentById(contextMenu.attachmentId, contextMenu.triggerEl, attachmentIds)
+          }
+          onToggleMode={() => {
+            stackLivePlayback.stopPlayback(true);
+            setMode("grid");
+          }}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
     </div>
   );
+}
+
+/**
+ * Memoized photo stack container so unrelated ChatPane updates (typing,
+ * scroll-lock badge, unread counts, other messages' attachments) skip
+ * re-rendering unchanged stacks.
+ */
+export class PhotoStackView extends Component<PhotoStackViewProps> {
+  shouldComponentUpdate(nextProps: Readonly<PhotoStackViewProps>): boolean {
+    return !arePhotoStackPropsEqual(this.props, nextProps);
+  }
+
+  render() {
+    return <PhotoStackViewInner {...this.props} />;
+  }
 }

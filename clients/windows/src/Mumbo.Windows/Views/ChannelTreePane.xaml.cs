@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text;
 using Microsoft.UI;
 using Microsoft.UI.Text;
@@ -43,6 +42,15 @@ public sealed class ParticipantMovePickerRequestEventArgs(
     public ParticipantState Participant { get; } = participant;
 }
 
+/// <summary>Event args raised when the user clicks a participant row or selects "View Profile".</summary>
+public sealed class ParticipantProfileRequestedEventArgs(
+    ParticipantState participant,
+    FrameworkElement anchorElement) : EventArgs
+{
+    public ParticipantState Participant { get; } = participant;
+    public FrameworkElement AnchorElement { get; } = anchorElement;
+}
+
 /// <summary>
 /// NeoMumble-aligned hierarchical channel tree pane for WinUI 3.
 /// Replicates NeoMumble's compact macOS <c>ChannelView.swift</c> and <c>ChannelListView.swift</c>
@@ -52,43 +60,51 @@ public sealed class ParticipantMovePickerRequestEventArgs(
 /// </summary>
 public sealed partial class ChannelTreePane : UserControl
 {
-    private const double DesktopIndentUnit = 12.0;
+    private const double DesktopIndentUnit = 14.0;
     private const double ParticipantExtraIndent = 18.0;
     private const int MaxVisualIndentDepth = 6;
     private const double RowCornerRadius = 12.0;
-    private const double RowMinHeight = 24.0;
+    private const double RowMinHeight = 32.0;
 
     // NeoMumble Apple HIG Dark semantic palette (ARGB)
-    private static readonly SolidColorBrush BrushGreen = BrushFromArgb(0xFF, 0x30, 0xD1, 0x58);
+    private static readonly SolidColorBrush BrushGreenLight = BrushFromArgb(0xFF, 0, 0x83, 0x45);
+    private SolidColorBrush BrushGreen => ActualTheme == ElementTheme.Light ? BrushGreenLight : BrushGreenDark;
+    private static readonly SolidColorBrush BrushGreenDark = BrushFromArgb(0xFF, 0x30, 0xD1, 0x58);
     private static readonly SolidColorBrush BrushYellow = BrushFromArgb(0xFF, 0xFF, 0xD6, 0x0A);
     private static readonly SolidColorBrush BrushOrange = BrushFromArgb(0xFF, 0xFF, 0x9F, 0x0A);
     private static readonly SolidColorBrush BrushRed = BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A);
     private static readonly SolidColorBrush BrushLiveRed = BrushFromArgb(0xFF, 0xEB, 0x38, 0x45);
     private static readonly SolidColorBrush BrushBlue = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushIndigo = BrushFromArgb(0xFF, 0x5E, 0x5C, 0xE6);
-    private static readonly SolidColorBrush BrushCyan = BrushFromArgb(0xFF, 0x64, 0xD2, 0xFF);
-    private static readonly SolidColorBrush BrushPrimaryText = BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7);
-    private static readonly SolidColorBrush BrushMuted = BrushFromArgb(0xFF, 0x8E, 0x8E, 0x93);
+    private static readonly SolidColorBrush BrushPrimaryTextLight = BrushFromArgb(0xFF, 0x19, 0x19, 0x1B);
+    private SolidColorBrush BrushPrimaryText => ActualTheme == ElementTheme.Light ? BrushPrimaryTextLight : BrushPrimaryTextDark;
+    private static readonly SolidColorBrush BrushPrimaryTextDark = BrushFromArgb(0xFF, 0xEC, 0xEC, 0xEF);
+    private static readonly SolidColorBrush BrushMutedLight = BrushFromArgb(0xFF, 0x68, 0x68, 0x70);
+    private SolidColorBrush BrushMuted => ActualTheme == ElementTheme.Light ? BrushMutedLight : BrushMutedDark;
+    private static readonly SolidColorBrush BrushMutedDark = BrushFromArgb(0xFF, 0x8E, 0x8E, 0x93);
 
     // Tinted glass pill surfaces matching NeoMumble TintedGlassRowModifier
-    private static readonly SolidColorBrush BrushIdleRowBg = BrushFromArgb(0x18, 0xFF, 0xFF, 0xFF);
-    private static readonly SolidColorBrush BrushIdleRowBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
-    private static readonly SolidColorBrush BrushActiveChannelBg = BrushFromArgb(0x2E, 0x30, 0xD1, 0x58);
-    private static readonly SolidColorBrush BrushActiveChannelBorder = BrushFromArgb(0x80, 0x30, 0xD1, 0x58);
-    private static readonly SolidColorBrush BrushSelectedChannelBg = BrushFromArgb(0x2E, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush BrushIdleRowBgLight = BrushFromArgb(0xED, 0xFF, 0xFF, 0xFF);
+    private SolidColorBrush BrushIdleRowBg => ActualTheme == ElementTheme.Light ? BrushIdleRowBgLight : BrushIdleRowBgDark;
+    private static readonly SolidColorBrush BrushIdleRowBgDark = BrushFromArgb(0x18, 0xFF, 0xFF, 0xFF);
+    private static readonly SolidColorBrush BrushIdleRowBorderLight = BrushFromArgb(0x19, 0, 0, 0);
+    private SolidColorBrush BrushIdleRowBorder => ActualTheme == ElementTheme.Light ? BrushIdleRowBorderLight : BrushIdleRowBorderDark;
+    private static readonly SolidColorBrush BrushIdleRowBorderDark = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
+    private static readonly SolidColorBrush BrushSelectedChannelBgLight = BrushFromArgb(0xFF, 0xB1, 0xDF, 0xFF);
+    private SolidColorBrush BrushSelectedChannelBg => ActualTheme == ElementTheme.Light ? BrushSelectedChannelBgLight : BrushSelectedChannelBgDark;
+    private static readonly SolidColorBrush BrushSelectedChannelBgDark = BrushFromArgb(0x2E, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushSelectedChannelBorder = BrushFromArgb(0x73, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushSwitchingChannelBg = BrushFromArgb(0x24, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushSwitchingChannelBorder = BrushFromArgb(0x80, 0x0A, 0x84, 0xFF);
 
-    private static readonly SolidColorBrush BrushLocalUserBg = BrushFromArgb(0x2E, 0x5E, 0x5C, 0xE6);
-    private static readonly SolidColorBrush BrushLocalUserBorder = BrushFromArgb(0x66, 0x5E, 0x5C, 0xE6);
-    private static readonly SolidColorBrush BrushLocalTagBg = BrushFromArgb(0x28, 0x64, 0xD2, 0xFF);
     private static readonly SolidColorBrush BrushDropTargetBgDark = BrushFromArgb(0x28, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushDropTargetBorderDark = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushDropTargetBgLight = BrushFromArgb(0x24, 0x00, 0x7A, 0xFF);
     private static readonly SolidColorBrush BrushDropTargetBorderLight = BrushFromArgb(0xFF, 0x00, 0x7A, 0xFF);
 
-    private static readonly SolidColorBrush BrushPillBg = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
+    private static readonly SolidColorBrush BrushPillBgLight = BrushFromArgb(0x16, 0, 0, 0);
+    private SolidColorBrush BrushPillBg => ActualTheme == ElementTheme.Light ? BrushPillBgLight : BrushPillBgDark;
+    private static readonly SolidColorBrush BrushPillBgDark = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
     // Unread badge colors: Light #005EC4 (6.18:1) and Dark #0066CC (5.57:1) both meet WCAG AA >= 4.5:1 vs #FFFFFF.
     private static readonly SolidColorBrush BrushUnreadLightBg = BrushFromArgb(0xFF, 0x00, 0x5E, 0xC4);
     private static readonly SolidColorBrush BrushUnreadDarkBg = BrushFromArgb(0xFF, 0x00, 0x66, 0xCC);
@@ -106,6 +122,11 @@ public sealed partial class ChannelTreePane : UserControl
     private static readonly global::Windows.UI.Color ColorSpeakingGlowFadeLight = global::Windows.UI.Color.FromArgb(0x00, 0x34, 0xC7, 0x59);
 
     private static readonly IReadOnlyList<ParticipantState> EmptyParticipants = [];
+
+    private readonly ChannelTapTracker _channelTaps = new();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDoubleClickTime();
 
     private readonly HashSet<string> _collapsedChannelIds = new(StringComparer.Ordinal);
     private readonly Dictionary<(string ChannelId, string Identity), ParticipantRowVisual> _participantVisuals = new();
@@ -129,6 +150,7 @@ public sealed partial class ChannelTreePane : UserControl
     private string? _localIdentity;
     private bool _isDirectSectionExpanded = true;
     private Func<string, bool>? _canDeleteChannel;
+    private SocialListPreferences? _socialLists;
     private DraggedParticipantPayload? _activeDragPayload;
     private bool _hasActiveJoinToken;
     private bool _canModerateParticipants;
@@ -139,12 +161,35 @@ public sealed partial class ChannelTreePane : UserControl
     private bool _pendingRebuild;
     private bool _animationsEnabled = true;
     private double _pullWheelDelta;
+    private long _lastPullWheelMs;
+    private readonly System.Diagnostics.Stopwatch _searchCooldownClock = System.Diagnostics.Stopwatch.StartNew();
     private int _searchTransitionGeneration;
 
     public ChannelTreePane()
     {
         InitializeComponent();
+        ApplyTreeEdgeThemeColor();
+        ActualThemeChanged += ChannelTreePane_ActualThemeChanged;
         UpdateEmptyState(visibleChannelCount: 0);
+    }
+
+    private void ChannelTreePane_ActualThemeChanged(FrameworkElement sender, object args)
+    {
+        ApplyTreeEdgeThemeColor();
+        RebuildOrUpdateInPlace(forceRebuild: true);
+    }
+
+    private void ApplyTreeEdgeThemeColor()
+    {
+        TreeEdgeOverlay.EdgeColor = ActualTheme == ElementTheme.Light
+            ? global::Windows.UI.Color.FromArgb(0xFF, 0xEC, 0xEC, 0xEF)
+            : global::Windows.UI.Color.FromArgb(0xFF, 0x25, 0x25, 0x27);
+    }
+
+    private SolidColorBrush GetSelfAccentBrush(bool isLight)
+    {
+        var rgb = MumboAccentPalette.GetSelfAccent(isLight);
+        return BrushFromArgb(0xFF, rgb.R, rgb.G, rgb.B);
     }
 
     /// <summary>Raised when a channel row is single-clicked to select it.</summary>
@@ -155,6 +200,9 @@ public sealed partial class ChannelTreePane : UserControl
 
     /// <summary>Raised when the user picks Edit Channel from a channel's context menu.</summary>
     public event EventHandler<Channel>? ChannelEditRequested;
+
+    /// <summary>Raised when the user picks Channel Info… from a channel's context menu.</summary>
+    public event EventHandler<Channel>? ChannelInfoRequested;
 
     /// <summary>Raised when the user picks Create Subchannel from a channel's context menu.</summary>
     public event EventHandler<Channel>? ChannelCreateRequested;
@@ -185,6 +233,18 @@ public sealed partial class ChannelTreePane : UserControl
 
     /// <summary>Raised when the user chooses "Direct Message" from a participant context menu.</summary>
     public event EventHandler<string>? DirectMessageRequested;
+
+    /// <summary>Raised when the user clicks a participant row or chooses "View Profile".</summary>
+    public event EventHandler<ParticipantProfileRequestedEventArgs>? ParticipantProfileRequested;
+
+    /// <summary>Raised when the user toggles Add/Remove Friend from a participant context menu.</summary>
+    public event EventHandler<ParticipantState>? ParticipantFriendToggleRequested;
+
+    /// <summary>Raised when the user toggles Ignore/Unignore from a participant context menu.</summary>
+    public event EventHandler<ParticipantState>? ParticipantIgnoreToggleRequested;
+
+    /// <summary>Raised when the user chooses "Edit Alias &amp; Note…" from a participant context menu.</summary>
+    public event EventHandler<ParticipantState>? ParticipantEditAliasNoteRequested;
 
     /// <summary>Currently active voice channel ID highlighted in semantic green.</summary>
     public string? ActiveChannelId { get; private set; }
@@ -246,6 +306,7 @@ public sealed partial class ChannelTreePane : UserControl
         Func<string, bool>? canDeleteChannel = null,
         bool hasActiveJoinToken = false,
         bool canModerateParticipants = false,
+        SocialListPreferences? socialLists = null,
         IReadOnlyDictionary<string, int>? mentionCountsByChannel = null)
     {
         ArgumentNullException.ThrowIfNull(channelTree);
@@ -263,6 +324,7 @@ public sealed partial class ChannelTreePane : UserControl
             _mentionCountsByChannel = mentionCountsByChannel;
         }
         _canDeleteChannel = canDeleteChannel;
+        _socialLists = socialLists;
         _hasActiveJoinToken = hasActiveJoinToken;
         _canModerateParticipants = canModerateParticipants;
         ActiveChannelId = activeChannelId;
@@ -391,12 +453,44 @@ public sealed partial class ChannelTreePane : UserControl
             return;
         }
 
-        int delta = e.GetCurrentPoint(TreeScrollViewer).Properties.MouseWheelDelta;
-        if (delta > 0)
+        long nowMs = Environment.TickCount64;
+        if (_lastPullWheelMs > 0 && (nowMs - _lastPullWheelMs) > SidebarSearchState.DesktopWheelIdleResetMs)
         {
-            _pullWheelDelta = Math.Min(80.0, _pullWheelDelta + (delta * 0.25));
-            if (_searchState.OnPullOffsetChanged(_pullWheelDelta))
+            _pullWheelDelta = 0;
+        }
+
+        int delta = e.GetCurrentPoint(TreeScrollViewer).Properties.MouseWheelDelta;
+        if (delta == 0)
+        {
+            return;
+        }
+
+        // Reset accumulator on direction reversal so momentum never bounces search open/closed.
+        if (_pullWheelDelta != 0 && Math.Sign(_pullWheelDelta) != Math.Sign(delta))
+        {
+            _pullWheelDelta = 0;
+        }
+
+        _lastPullWheelMs = nowMs;
+        double nowSeconds = _searchCooldownClock.Elapsed.TotalSeconds;
+        _pullWheelDelta = Math.Clamp(_pullWheelDelta + (delta * 0.25), -80.0, 80.0);
+
+        if (_pullWheelDelta >= SidebarSearchState.DesktopWheelRevealThreshold)
+        {
+            if (_searchState.OnPullOffsetChanged(SidebarSearchState.RevealThreshold, nowSeconds))
             {
+                _pullWheelDelta = 0;
+                ApplySearchBarVisibility(focusSearchBox: false);
+            }
+        }
+        else if (_pullWheelDelta <= -SidebarSearchState.DesktopWheelDismissThreshold
+            && _searchState.ShouldShowBar
+            && !_searchState.IsFocused
+            && string.IsNullOrWhiteSpace(_searchState.Query))
+        {
+            if (_searchState.OnPullOffsetChanged(-SidebarSearchState.DismissThreshold, nowSeconds))
+            {
+                _pullWheelDelta = 0;
                 ApplySearchBarVisibility(focusSearchBox: false);
             }
         }
@@ -410,7 +504,9 @@ public sealed partial class ChannelTreePane : UserControl
         }
 
         double pullY = e.Cumulative.Translation.Y;
-        if (pullY > 0 && _searchState.OnPullOffsetChanged(pullY))
+        double nowSeconds = _searchCooldownClock.Elapsed.TotalSeconds;
+        if ((pullY >= SidebarSearchState.RevealThreshold || pullY <= -SidebarSearchState.DismissThreshold)
+            && _searchState.OnPullOffsetChanged(pullY, nowSeconds))
         {
             ApplySearchBarVisibility(focusSearchBox: false);
         }
@@ -422,6 +518,8 @@ public sealed partial class ChannelTreePane : UserControl
         {
             _pullWheelDelta = 0;
         }
+
+        TreeEdgeOverlay.Refresh();
     }
 
     private void ApplySearchBarVisibility(bool focusSearchBox)
@@ -647,6 +745,7 @@ public sealed partial class ChannelTreePane : UserControl
 
         foreach (ParticipantState p in GetParticipants(ch.Id))
         {
+            SocialEntry? social = !p.IsLocal ? _socialLists?.GetEntry(p.Identity) : null;
             sb.Append("P:").Append(p.Identity).Append(':').Append(p.DisplayName).Append(':')
                 .Append(p.IsLocal ? '1' : '0')
                 .Append(p.IsMuted ? '1' : '0')
@@ -654,6 +753,11 @@ public sealed partial class ChannelTreePane : UserControl
                 .Append(p.IsServerMuted ? '1' : '0')
                 .Append(p.IsServerDeafened ? '1' : '0')
                 .Append(p.IsLocalMuted ? '1' : '0')
+                .Append(social?.IsFriend == true ? 'F' : '-')
+                .Append(social?.IsIgnored == true ? 'I' : '-')
+                .Append(social?.IgnoreVoiceUnmuteOverride == true ? 'U' : '-')
+                .Append(':').Append(social?.Alias ?? string.Empty)
+                .Append(':').Append(social?.Note ?? string.Empty)
                 .Append(':').Append(p.AvatarUrl ?? string.Empty)
                 .Append(':').Append(p.AvatarBytes?.Length ?? 0)
                 .Append(':').Append((int)Math.Round(p.LocalVolume * 100.0)).Append(';');
@@ -706,7 +810,7 @@ public sealed partial class ChannelTreePane : UserControl
 
         AppendDirectMessagesSection(query);
 
-        ChannelCountText.Text = visibleChannelCount.ToString(CultureInfo.InvariantCulture);
+        AutomationProperties.SetName(TreeScrollViewer, $"Channels ({visibleChannelCount})");
         UpdateEmptyState(visibleChannelCount);
     }
 
@@ -1227,6 +1331,8 @@ public sealed partial class ChannelTreePane : UserControl
 
     private void UpdateEmptyState(int visibleChannelCount)
     {
+        TreeEdgeOverlay.HasContent = visibleChannelCount > 0;
+        TreeEdgeOverlay.Refresh();
         if (visibleChannelCount > 0)
         {
             EmptyStateText.Visibility = Visibility.Collapsed;
@@ -1326,9 +1432,31 @@ public sealed partial class ChannelTreePane : UserControl
         return false;
     }
 
-    private static bool ParticipantMatchesQuery(ParticipantState participant, string query) =>
-        participant.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)
-        || participant.Identity.Contains(query, StringComparison.OrdinalIgnoreCase);
+    private bool ParticipantMatchesQuery(ParticipantState participant, string query)
+    {
+        if (participant.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || participant.Identity.Contains(query, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (_socialLists is not null)
+        {
+            string? alias = _socialLists.GetAlias(participant.Identity);
+            if (alias is not null && alias.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            string? note = _socialLists.GetNote(participant.Identity);
+            if (note is not null && note.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private Border BuildChannelRow(ChannelNode node, int depth, int participantCount, bool isCollapsed)
     {
@@ -1342,12 +1470,12 @@ public sealed partial class ChannelTreePane : UserControl
         double leftIndent = Math.Min(depth, MaxVisualIndentDepth) * DesktopIndentUnit;
 
         SolidColorBrush normalBg = isActive
-            ? BrushActiveChannelBg
+            ? BrushSelectedChannelBg
             : (isSwitching
                 ? BrushSwitchingChannelBg
                 : (isSelected ? BrushSelectedChannelBg : BrushIdleRowBg));
         SolidColorBrush normalBorder = isActive
-            ? BrushActiveChannelBorder
+            ? BrushSelectedChannelBorder
             : (isSwitching
                 ? BrushSwitchingChannelBorder
                 : (isSelected ? BrushSelectedChannelBorder : BrushIdleRowBorder));
@@ -1355,8 +1483,9 @@ public sealed partial class ChannelTreePane : UserControl
 
         var card = new Border
         {
-            Margin = new Thickness(leftIndent, 0, 0, 0),
-            Padding = new Thickness(8, 4, 8, 4),
+            Padding = new Thickness(10 + leftIndent, 3, 8, 3),
+            IsTabStop = true,
+            UseSystemFocusVisuals = true,
             MinHeight = RowMinHeight,
             CornerRadius = new CornerRadius(RowCornerRadius),
             Background = normalBg,
@@ -1510,7 +1639,7 @@ public sealed partial class ChannelTreePane : UserControl
             Text = "#",
             Width = 14,
             TextAlignment = TextAlignment.Center,
-            FontSize = 12,
+            FontSize = 15,
             FontWeight = FontWeights.SemiBold,
             Foreground = isActive ? BrushGreen : (isSwitching ? BrushBlue : BrushMuted),
             VerticalAlignment = VerticalAlignment.Center,
@@ -1518,11 +1647,11 @@ public sealed partial class ChannelTreePane : UserControl
         Grid.SetColumn(hashText, 1);
         grid.Children.Add(hashText);
 
-        // Column 2: Channel name (13px desktop body)
+        // Column 2: Channel name (desktop body)
         var nameText = new TextBlock
         {
             Text = channel.Name,
-            FontSize = 13,
+            FontSize = 14,
             FontWeight = (isActive || isSwitching) ? FontWeights.SemiBold : FontWeights.Medium,
             Foreground = isActive ? BrushGreen : (isSwitching ? BrushBlue : BrushPrimaryText),
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -1682,15 +1811,14 @@ public sealed partial class ChannelTreePane : UserControl
         if (unreadCount > 0)
         {
             string badgeText = UnreadBadgeFormatter.FormatBadgeText(unreadCount);
-            SolidColorBrush badgeBg = ActualTheme == ElementTheme.Light
-                ? BrushUnreadLightBg
-                : BrushUnreadDarkBg;
+            (double badgePadX, double badgeMinSize) = MumboAccentPalette.GetUnreadBadgeMetrics(unreadCount);
+            SolidColorBrush badgeBg = BrushBlue;
             var unreadBadge = new Border
             {
-                Padding = new Thickness(6, 1, 6, 1),
-                MinWidth = 18,
-                MinHeight = 18,
-                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(badgePadX, 0, badgePadX, 0),
+                MinWidth = badgeMinSize,
+                MinHeight = badgeMinSize,
+                CornerRadius = new CornerRadius(badgeMinSize * 0.5),
                 Background = badgeBg,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
@@ -1737,6 +1865,14 @@ public sealed partial class ChannelTreePane : UserControl
 
         card.Child = grid;
         card.ContextFlyout = BuildChannelContextFlyout(channel, isActive, liveCount);
+        card.KeyDown += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Enter && ReferenceEquals(e.OriginalSource, card))
+            {
+                ChannelJoinRequested?.Invoke(this, channel);
+                e.Handled = true;
+            }
+        };
         card.Tapped += (_, _) =>
         {
             if (!string.Equals(SelectedChannelId, channel.Id, StringComparison.Ordinal))
@@ -1746,13 +1882,17 @@ public sealed partial class ChannelTreePane : UserControl
             }
 
             ChannelSelected?.Invoke(this, channel);
+            // Selecting can rebuild this card before the second tap arrives.
+            if (_channelTaps.ShouldJoin(channel.Id, Environment.TickCount64, GetDoubleClickTime()))
+            {
+                ChannelJoinRequested?.Invoke(this, channel);
+            }
         };
-        card.DoubleTapped += (_, _) => ChannelJoinRequested?.Invoke(this, channel);
 
         string tooltip = string.IsNullOrWhiteSpace(channel.Description)
             ? channel.Name
             : $"{channel.Name}\n{channel.Description}";
-        ToolTipService.SetToolTip(card, tooltip);
+        ToolTipService.SetToolTip(card, $"{tooltip}\nDouble-click or press Enter to join");
         AutomationProperties.SetName(card, $"Channel {channel.Name}");
 
         return card;
@@ -1798,6 +1938,14 @@ public sealed partial class ChannelTreePane : UserControl
             watchLiveItem.Click += (_, _) => WatchLiveRequested?.Invoke(this, channel);
             flyout.Items.Add(watchLiveItem);
         }
+
+        var infoItem = new MenuFlyoutItem
+        {
+            Text = "Channel Info…",
+            Icon = new FontIcon { Glyph = "\uE946" },
+        };
+        infoItem.Click += (_, _) => ChannelInfoRequested?.Invoke(this, channel);
+        flyout.Items.Add(infoItem);
 
         var editItem = new MenuFlyoutItem
         {
@@ -1849,6 +1997,14 @@ public sealed partial class ChannelTreePane : UserControl
             || (participant.AvatarBytes is { Length: > 0 });
         bool canDrag = ParticipantMoveResolver.CanDragParticipant(
             participant.IsLocal, channelId, _flatChannels, _canModerateParticipants);
+        SocialEntry? socialEntry = !participant.IsLocal ? _socialLists?.GetEntry(participant.Identity) : null;
+        bool isFriend = socialEntry is not null && socialEntry.IsFriend && !socialEntry.IsIgnored;
+        bool isIgnored = socialEntry?.IsIgnored == true;
+        string? localAlias = !participant.IsLocal ? _socialLists?.GetAlias(participant.Identity) : null;
+        string? localNote = !participant.IsLocal ? _socialLists?.GetNote(participant.Identity) : null;
+        string resolvedDisplayName = !participant.IsLocal && _socialLists is not null
+            ? _socialLists.ResolveDisplayName(participant.Identity, participant.DisplayName)
+            : participant.DisplayName;
 
         var rowBorder = new Border
         {
@@ -1858,6 +2014,7 @@ public sealed partial class ChannelTreePane : UserControl
             CornerRadius = new CornerRadius(RowCornerRadius),
             BorderThickness = new Thickness(1),
             CanDrag = canDrag,
+            Opacity = isIgnored ? 0.62 : 1.0,
         };
 
         if (canDrag)
@@ -1974,7 +2131,7 @@ public sealed partial class ChannelTreePane : UserControl
         Grid.SetColumn(avatarHost, 0);
         grid.Children.Add(avatarHost);
 
-        // Column 1: Participant display name + optional local user tag & volume pill
+        // Column 1: Participant display name + optional friend/note badges, local user tag & volume pill
         var namePanel = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -1984,31 +2141,42 @@ public sealed partial class ChannelTreePane : UserControl
 
         var nameText = new TextBlock
         {
-            Text = participant.DisplayName,
-            FontSize = 13,
+            Text = resolvedDisplayName,
+            FontSize = 14,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };
         namePanel.Children.Add(nameText);
 
-        if (participant.IsLocal)
+        if (isFriend)
         {
-            namePanel.Children.Add(new Border
+            var friendIcon = new FontIcon
             {
-                Padding = new Thickness(5, 0, 5, 1),
-                CornerRadius = new CornerRadius(6),
-                Background = BrushLocalTagBg,
+                Glyph = "\uEB52",
+                FontSize = 10,
+                Foreground = BrushFromArgb(0xFF, 0xFF, 0x37, 0x5F),
                 VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = "you",
-                    FontSize = 9,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = BrushCyan,
-                },
-            });
+            };
+            ToolTipService.SetToolTip(friendIcon, "Friend");
+            AutomationProperties.SetName(friendIcon, "Friend");
+            namePanel.Children.Add(friendIcon);
         }
-        else if (Math.Abs(participant.LocalVolume - ParticipantAudioPreference.DefaultVolume) > 0.01)
+
+        if (!string.IsNullOrEmpty(localNote))
+        {
+            var noteIcon = new FontIcon
+            {
+                Glyph = "\uE70B",
+                FontSize = 10,
+                Foreground = BrushMuted,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            ToolTipService.SetToolTip(noteIcon, $"Note: {localNote}");
+            AutomationProperties.SetName(noteIcon, $"Custom note: {localNote}");
+            namePanel.Children.Add(noteIcon);
+        }
+
+        if (!participant.IsLocal && Math.Abs(participant.LocalVolume - ParticipantAudioPreference.DefaultVolume) > 0.01)
         {
             namePanel.Children.Add(new Border
             {
@@ -2036,6 +2204,22 @@ public sealed partial class ChannelTreePane : UserControl
             Spacing = 4,
             VerticalAlignment = VerticalAlignment.Center,
         };
+
+        if (isIgnored)
+        {
+            var ignoredIcon = new FontIcon
+            {
+                Glyph = "\uED1A",
+                FontSize = 11,
+                Foreground = BrushMuted,
+            };
+            string ignoredTooltip = socialEntry?.IgnoreVoiceUnmuteOverride == true
+                ? "Ignored (chat hidden; voice manually unmuted)"
+                : "Ignored user";
+            ToolTipService.SetToolTip(ignoredIcon, ignoredTooltip);
+            AutomationProperties.SetName(ignoredIcon, "Ignored user");
+            statusIcons.Children.Add(ignoredIcon);
+        }
 
         if (participant.IsLocalMuted)
         {
@@ -2090,7 +2274,35 @@ public sealed partial class ChannelTreePane : UserControl
 
         rowBorder.Child = grid;
         rowBorder.ContextFlyout = BuildParticipantContextFlyout(channelId, participant, canDrag);
+        rowBorder.Tapped += (_, args) =>
+        {
+            if (args.Handled)
+            {
+                return;
+            }
+
+            ParticipantProfileRequested?.Invoke(
+                this,
+                new ParticipantProfileRequestedEventArgs(participant, rowBorder));
+        };
         string statusLabel = WorkspaceFormatting.FormatParticipantStatusLabel(participant);
+        if (!string.IsNullOrEmpty(localAlias) && !string.Equals(localAlias, participant.DisplayName, StringComparison.Ordinal))
+        {
+            statusLabel = $"{localAlias} ({participant.DisplayName}) — {statusLabel}";
+        }
+        if (isFriend)
+        {
+            statusLabel = $"{statusLabel} · Friend";
+        }
+        if (isIgnored)
+        {
+            statusLabel = $"{statusLabel} · Ignored";
+        }
+        if (!string.IsNullOrEmpty(localNote))
+        {
+            statusLabel = $"{statusLabel}\nNote: {localNote}";
+        }
+
         ToolTipService.SetToolTip(rowBorder, statusLabel);
         AutomationProperties.SetName(rowBorder, statusLabel);
 
@@ -2101,6 +2313,24 @@ public sealed partial class ChannelTreePane : UserControl
     {
         var flyout = new MenuFlyout();
         AttachFlyoutLifecycle(flyout);
+
+        var viewProfileItem = new MenuFlyoutItem
+        {
+            Text = "View Profile",
+            Icon = new FontIcon { Glyph = "\uE77B" },
+        };
+        AutomationProperties.SetName(viewProfileItem, $"View profile for {participant.DisplayName}");
+        viewProfileItem.Click += (_, _) =>
+        {
+            if (FindParticipantAnchor(channelId, participant.Identity) is FrameworkElement anchor)
+            {
+                ParticipantProfileRequested?.Invoke(
+                    this,
+                    new ParticipantProfileRequestedEventArgs(participant, anchor));
+            }
+        };
+        flyout.Items.Add(viewProfileItem);
+        flyout.Items.Add(new MenuFlyoutSeparator());
 
         if (canMove)
         {
@@ -2149,8 +2379,55 @@ public sealed partial class ChannelTreePane : UserControl
         localMuteItem.Click += (_, _) => ParticipantMuteToggleRequested?.Invoke(this, participant);
         flyout.Items.Add(localMuteItem);
 
+        if (!participant.IsLocal)
+        {
+            SocialEntry? social = _socialLists?.GetEntry(participant.Identity);
+            bool isFriend = social is not null && social.IsFriend && !social.IsIgnored;
+            bool isIgnored = social?.IsIgnored == true;
+
+            flyout.Items.Add(new MenuFlyoutSeparator());
+
+            var friendItem = new MenuFlyoutItem
+            {
+                Text = isFriend ? "Remove Friend" : "Add Friend",
+                Icon = new FontIcon
+                {
+                    Glyph = isFriend ? "\uEA92" : "\uEB51",
+                    Foreground = isFriend ? BrushMuted : BrushFromArgb(0xFF, 0xFF, 0x37, 0x5F),
+                },
+            };
+            friendItem.Click += (_, _) => ParticipantFriendToggleRequested?.Invoke(this, participant);
+            flyout.Items.Add(friendItem);
+
+            var aliasNoteItem = new MenuFlyoutItem
+            {
+                Text = "Edit Alias & Note…",
+                Icon = new FontIcon { Glyph = "\uE70B" },
+            };
+            aliasNoteItem.Click += (_, _) => ParticipantEditAliasNoteRequested?.Invoke(this, participant);
+            flyout.Items.Add(aliasNoteItem);
+
+            var ignoreItem = new MenuFlyoutItem
+            {
+                Text = isIgnored ? "Unignore" : "Ignore",
+                Icon = new FontIcon
+                {
+                    Glyph = isIgnored ? "\uE7B3" : "\uED1A",
+                    Foreground = isIgnored ? BrushPrimaryText : BrushRed,
+                },
+                Foreground = isIgnored ? BrushPrimaryText : BrushRed,
+            };
+            ignoreItem.Click += (_, _) => ParticipantIgnoreToggleRequested?.Invoke(this, participant);
+            flyout.Items.Add(ignoreItem);
+        }
+
         return flyout;
     }
+
+    private FrameworkElement? FindParticipantAnchor(string channelId, string identity) =>
+        _participantVisuals.TryGetValue((channelId, identity), out ParticipantRowVisual? visual)
+            ? visual.RowBorder
+            : this;
 
     private void AttachFlyoutLifecycle(MenuFlyout flyout)
     {
@@ -2242,17 +2519,8 @@ public sealed partial class ChannelTreePane : UserControl
         ParticipantState participant,
         bool speaking)
     {
-        // NeoMumble v3: ZERO full-row green background/border. Preserve subtle indigo tint on local row only when NOT speaking.
-        if (participant.IsLocal && !speaking)
-        {
-            visual.RowBorder.Background = BrushLocalUserBg;
-            visual.RowBorder.BorderBrush = BrushLocalUserBorder;
-        }
-        else
-        {
-            visual.RowBorder.Background = BrushTransparent;
-            visual.RowBorder.BorderBrush = BrushTransparent;
-        }
+        visual.RowBorder.Background = BrushTransparent;
+        visual.RowBorder.BorderBrush = BrushTransparent;
 
         if (_animationsEnabled)
         {
@@ -2287,7 +2555,7 @@ public sealed partial class ChannelTreePane : UserControl
             : FontWeights.Medium;
         visual.NameText.Foreground = speaking
             ? BrushGreen
-            : (participant.IsLocal ? BrushCyan : BrushPrimaryText);
+            : (participant.IsLocal ? GetSelfAccentBrush(ActualTheme == ElementTheme.Light) : BrushPrimaryText);
     }
 
     private static void CopyTextToClipboard(string text)

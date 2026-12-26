@@ -43,6 +43,22 @@ pub const TYPING_DOT_STAGGER_SECONDS: f64 = 0.16;
 pub const TYPING_DOT_CYCLE_DURATION: f64 = 0.96;
 /// Static dot opacity when reduced motion is enabled.
 pub const TYPING_REDUCED_MOTION_OPACITY: f64 = 0.45;
+/// Circular diameter (px) of overlapping typing-indicator mini-avatars.
+pub const TYPING_MINI_AVATAR_SIZE: i32 = 18;
+/// Horizontal overlap (px) between adjacent typing mini-avatars.
+pub const TYPING_MINI_AVATAR_OVERLAP: i32 = -4;
+/// Horizontal step (px) between consecutive typing mini-avatar origins (`18 - 4 = 14`).
+pub const TYPING_MINI_AVATAR_STEP: i32 = TYPING_MINI_AVATAR_SIZE + TYPING_MINI_AVATAR_OVERLAP;
+/// Width (px) of the separating canvas-colored ring around typing mini-avatars.
+pub const TYPING_MINI_AVATAR_RING_WIDTH: f64 = 1.5;
+/// Maximum visible mini-avatars inside the typing indicator capsule.
+pub const TYPING_MAX_VISIBLE_MINI_AVATARS: usize = 3;
+/// Maximum displayed typer names in the localized caption before overflowing.
+pub const TYPING_MAX_VISIBLE_NAMES: usize = 2;
+/// Interval (ms) between active typing heartbeats (`3.0s`).
+pub const TYPING_HEARTBEAT_INTERVAL_MS: i64 = 3_000;
+/// Idle timeout (ms) before automatically stopping an active typing indicator (`4.0s`).
+pub const TYPING_IDLE_TIMEOUT_MS: i64 = 4_000;
 
 /// Diameter (px) of the circular floating glass scroll-to-bottom button.
 pub const SCROLL_TO_BOTTOM_BUTTON_SIZE: i32 = 36;
@@ -498,6 +514,270 @@ pub fn typing_accessibility_summary(participants: &[String]) -> String {
         [one] => format!("{one} typing"),
         [one, two] => format!("{one} and {two} typing"),
         [one, two, rest @ ..] => format!("{one}, {two}, and {} more typing", rest.len()),
+    }
+}
+
+/// Formats a localized who-is-typing caption for pre-ordered active typers.
+///
+/// English directly delegates to `mumbo_core::format_typing_summary`.
+/// Simplified Chinese matches `docs/ui-reference/typing-indicator/` conventions:
+/// - 1 typer: `"Alice 正在输入…"`
+/// - 2 typers: `"Alice、Bob 正在输入…"`
+/// - 4 typers (`max_names = 2`): `"Alice、Bob 等 4 人正在输入…"`
+pub fn format_typing_summary_localized(
+    typers: &[mumbo_core::TypingUpdatedPayload],
+    max_names: usize,
+    locale: ReaderLocale,
+) -> Option<String> {
+    if typers.is_empty() {
+        return None;
+    }
+    if locale == ReaderLocale::En {
+        return mumbo_core::format_typing_summary(typers, max_names);
+    }
+    if max_names == 0 {
+        return Some(format!("{} 人正在输入…", typers.len()));
+    }
+    let names: Vec<&str> = typers
+        .iter()
+        .map(|payload| {
+            payload
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(payload.identity.as_str())
+        })
+        .collect();
+    if names.len() > max_names {
+        return Some(format!(
+            "{} 等 {} 人正在输入…",
+            names[..max_names].join("、"),
+            names.len()
+        ));
+    }
+    match names.as_slice() {
+        [only] => Some(format!("{only} 正在输入…")),
+        _ => Some(format!("{} 正在输入…", names.join("、"))),
+    }
+}
+
+/// Computes the clamped expiry delay (ms) until the earliest active typer expires
+/// relative to `now_ms`. Returns `None` when `typers` is empty.
+pub fn next_typing_expiry_delay_ms(
+    typers: &[mumbo_core::TypingUpdatedPayload],
+    now_ms: i64,
+) -> Option<u64> {
+    if typers.is_empty() {
+        return None;
+    }
+    let min_remaining = typers
+        .iter()
+        .map(|typer| {
+            typer
+                .expires_at
+                .as_deref()
+                .and_then(parse_rfc3339_millis)
+                .map(|exp_ms| {
+                    if exp_ms <= now_ms {
+                        0
+                    } else {
+                        exp_ms
+                            .saturating_sub(now_ms)
+                            .clamp(mumbo_core::MIN_TYPING_TTL_MS, mumbo_core::MAX_TYPING_TTL_MS)
+                    }
+                })
+                .unwrap_or(mumbo_core::DEFAULT_TYPING_TTL_MS)
+        })
+        .min()
+        .unwrap_or(mumbo_core::DEFAULT_TYPING_TTL_MS);
+    Some(min_remaining.max(50) as u64)
+}
+
+/// Conversation target for outgoing typing indicator emissions.
+#[derive(Clone, PartialEq, Eq)]
+pub enum TypingTarget {
+    Channel(String),
+    Direct(String),
+}
+
+impl std::fmt::Debug for TypingTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Channel(ch) => f.debug_tuple("Channel").field(ch).finish(),
+            Self::Direct(_) => f.debug_tuple("Direct").field(&"<redacted>").finish(),
+        }
+    }
+}
+
+/// Single typing indicator emission command produced by [`TypingComposerEmitter`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct TypingEmitCommand {
+    pub target: TypingTarget,
+    pub is_typing: bool,
+}
+
+impl std::fmt::Debug for TypingEmitCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.target {
+            TypingTarget::Channel(_) => f
+                .debug_struct("TypingEmitCommand")
+                .field("target", &self.target)
+                .field("is_typing", &self.is_typing)
+                .finish(),
+            TypingTarget::Direct(_) => f
+                .debug_struct("TypingEmitCommand")
+                .field("target", &self.target)
+                .field("is_typing", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+/// Pure, clock-injectable composer state machine for typing heartbeats and stops.
+///
+/// Guarantees:
+/// - Immediate `true` on first non-empty edit.
+/// - `3.0s` heartbeat while active and non-empty.
+/// - Immediate `false` on send, clearing to empty, channel/DM switch, focus blur,
+///   or `4.0s` idle — never emitting duplicate stop commands.
+#[derive(Debug, Clone, Default)]
+pub struct TypingComposerEmitter {
+    active_target: Option<TypingTarget>,
+    last_sent_ms: i64,
+    last_edit_ms: i64,
+}
+
+impl TypingComposerEmitter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active_target.is_some()
+    }
+
+    pub fn active_target(&self) -> Option<&TypingTarget> {
+        self.active_target.as_ref()
+    }
+
+    /// Processes a composer text change at `now_ms`.
+    pub fn on_text_changed(
+        &mut self,
+        target: Option<TypingTarget>,
+        has_non_empty_text: bool,
+        now_ms: i64,
+    ) -> Vec<TypingEmitCommand> {
+        let mut cmds = Vec::new();
+        if self.active_target.as_ref() != target.as_ref() {
+            if let Some(prev) = self.active_target.take() {
+                cmds.push(TypingEmitCommand {
+                    target: prev,
+                    is_typing: false,
+                });
+            }
+        }
+        let Some(target) = target else {
+            return cmds;
+        };
+        if !has_non_empty_text {
+            if let Some(prev) = self.active_target.take() {
+                cmds.push(TypingEmitCommand {
+                    target: prev,
+                    is_typing: false,
+                });
+            }
+            return cmds;
+        }
+        self.last_edit_ms = now_ms;
+        if self.active_target.is_none() {
+            self.active_target = Some(target.clone());
+            self.last_sent_ms = now_ms;
+            cmds.push(TypingEmitCommand {
+                target,
+                is_typing: true,
+            });
+        } else if now_ms.saturating_sub(self.last_sent_ms) >= TYPING_HEARTBEAT_INTERVAL_MS {
+            self.last_sent_ms = now_ms;
+            cmds.push(TypingEmitCommand {
+                target,
+                is_typing: true,
+            });
+        }
+        cmds
+    }
+
+    /// Advances timers at `now_ms`, emitting a `3.0s` heartbeat or `4.0s` idle stop.
+    pub fn on_tick(&mut self, now_ms: i64) -> Vec<TypingEmitCommand> {
+        let Some(target) = self.active_target.clone() else {
+            return Vec::new();
+        };
+        if now_ms.saturating_sub(self.last_edit_ms) >= TYPING_IDLE_TIMEOUT_MS {
+            self.active_target = None;
+            return vec![TypingEmitCommand {
+                target,
+                is_typing: false,
+            }];
+        }
+        if now_ms.saturating_sub(self.last_sent_ms) >= TYPING_HEARTBEAT_INTERVAL_MS {
+            self.last_sent_ms = now_ms;
+            return vec![TypingEmitCommand {
+                target,
+                is_typing: true,
+            }];
+        }
+        Vec::new()
+    }
+
+    /// Emits an immediate stop when the user submits a message (no-op if inactive).
+    pub fn on_submit(&mut self) -> Vec<TypingEmitCommand> {
+        self.stop_active()
+    }
+
+    /// Emits an immediate stop when the composer loses focus (no-op if inactive).
+    pub fn on_blur(&mut self) -> Vec<TypingEmitCommand> {
+        self.stop_active()
+    }
+
+    /// Emits an immediate stop if the active target differs from `new_target`.
+    pub fn on_target_switch(&mut self, new_target: Option<TypingTarget>) -> Vec<TypingEmitCommand> {
+        if self.active_target.as_ref() == new_target.as_ref() {
+            return Vec::new();
+        }
+        self.stop_active()
+    }
+
+    /// Resets local composer typing state on disconnect/session change without sending HTTP.
+    pub fn on_disconnect(&mut self) {
+        self.active_target = None;
+        self.last_sent_ms = 0;
+        self.last_edit_ms = 0;
+    }
+
+    /// Returns milliseconds until the next heartbeat or idle-stop transition.
+    pub fn next_tick_delay_ms(&self, now_ms: i64) -> Option<u64> {
+        self.active_target.as_ref()?;
+        let heartbeat_due = self
+            .last_sent_ms
+            .saturating_add(TYPING_HEARTBEAT_INTERVAL_MS)
+            .saturating_sub(now_ms)
+            .max(0);
+        let idle_due = self
+            .last_edit_ms
+            .saturating_add(TYPING_IDLE_TIMEOUT_MS)
+            .saturating_sub(now_ms)
+            .max(0);
+        Some(heartbeat_due.min(idle_due) as u64)
+    }
+
+    fn stop_active(&mut self) -> Vec<TypingEmitCommand> {
+        match self.active_target.take() {
+            Some(target) => vec![TypingEmitCommand {
+                target,
+                is_typing: false,
+            }],
+            None => Vec::new(),
+        }
     }
 }
 
@@ -1665,6 +1945,727 @@ pub fn dm_unread_a11y_label(count: u64, locale: ReaderLocale) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Apple #549 / #610 Liquid Glass Parity Helpers (Pure Headless)
+// ---------------------------------------------------------------------------
+
+/// Default vertical fade band height (px) for soft scroll-edge blur/fade overlays.
+pub const SCROLL_EDGE_FADE_BAND_PX: f64 = 24.0;
+/// Default horizontal fade band width (px) for horizontal attachment strips.
+pub const SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX: f64 = 20.0;
+
+/// Opacities `(start, end)` for soft scroll-edge fade masks (strictly `0.0` at exact edges).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollEdgeFadeOpacities {
+    pub start: f64,
+    pub end: f64,
+}
+
+/// Computes a smoothstep fade opacity in `[0.0, 1.0]` for a single scroll edge.
+/// Strictly `0.0` at exact edge (`distance_from_edge <= 0.0`), when empty, or non-scrollable.
+pub fn scroll_edge_fade_opacity(
+    distance_from_edge: f64,
+    fade_band_px: f64,
+    is_scrollable: bool,
+    has_content: bool,
+) -> f64 {
+    if !has_content
+        || !is_scrollable
+        || !distance_from_edge.is_finite()
+        || !fade_band_px.is_finite()
+        || fade_band_px <= 0.0
+        || distance_from_edge <= 0.0
+    {
+        return 0.0;
+    }
+    let t = (distance_from_edge / fade_band_px).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Computes `(start, end)` soft scroll-edge opacities from a GTK adjustment tuple.
+pub fn compute_scroll_edge_fade(
+    value: f64,
+    lower: f64,
+    upper: f64,
+    page_size: f64,
+    fade_band_px: f64,
+    has_content: bool,
+) -> ScrollEdgeFadeOpacities {
+    if !has_content
+        || !value.is_finite()
+        || !lower.is_finite()
+        || !upper.is_finite()
+        || !page_size.is_finite()
+        || page_size <= 0.0
+    {
+        return ScrollEdgeFadeOpacities {
+            start: 0.0,
+            end: 0.0,
+        };
+    }
+    let range = (upper - lower) - page_size;
+    let is_scrollable = range > 0.5;
+    if !is_scrollable {
+        return ScrollEdgeFadeOpacities {
+            start: 0.0,
+            end: 0.0,
+        };
+    }
+    let dist_start = (value - lower).max(0.0);
+    let dist_end = ((upper - page_size) - value).max(0.0);
+    ScrollEdgeFadeOpacities {
+        start: scroll_edge_fade_opacity(dist_start, fade_band_px, true, true),
+        end: scroll_edge_fade_opacity(dist_end, fade_band_px, true, true),
+    }
+}
+
+/// Canonical Apple `#610` Quick Look window sizing bounds.
+pub const QUICK_LOOK_MIN_WIDTH: i32 = 360;
+pub const QUICK_LOOK_MIN_HEIGHT: i32 = 280;
+pub const QUICK_LOOK_MAX_SCREEN_FRACTION: f64 = 0.78;
+pub const QUICK_LOOK_FALLBACK_WIDTH: i32 = 640;
+pub const QUICK_LOOK_FALLBACK_HEIGHT: i32 = 480;
+pub const QUICK_LOOK_CHROME_HEIGHT: i32 = 110;
+pub const QUICK_LOOK_STAGE_PAD_WIDTH: i32 = 48;
+
+/// Computes proportional 100%-scale Quick Look window dimensions bounded by
+/// `360×280` minimum and `78%` of the active monitor geometry.
+pub fn compute_proportional_quick_look_size(
+    img_w: Option<u32>,
+    img_h: Option<u32>,
+    monitor_w: i32,
+    monitor_h: i32,
+) -> (i32, i32) {
+    let max_w = ((monitor_w.max(QUICK_LOOK_MIN_WIDTH) as f64) * QUICK_LOOK_MAX_SCREEN_FRACTION)
+        .floor() as i32;
+    let max_h = ((monitor_h.max(QUICK_LOOK_MIN_HEIGHT) as f64) * QUICK_LOOK_MAX_SCREEN_FRACTION)
+        .floor() as i32;
+    let clamped_max_w = max_w.max(QUICK_LOOK_MIN_WIDTH);
+    let clamped_max_h = max_h.max(QUICK_LOOK_MIN_HEIGHT);
+    let max_content_w = (clamped_max_w - QUICK_LOOK_STAGE_PAD_WIDTH).max(1) as f64;
+    let max_content_h = (clamped_max_h - QUICK_LOOK_CHROME_HEIGHT).max(1) as f64;
+
+    let (content_w, content_h) = match (img_w, img_h) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => {
+            let wf = f64::from(w);
+            let hf = f64::from(h);
+            let fit_scale = 1.0_f64.min(max_content_w / wf).min(max_content_h / hf);
+            (
+                (wf * fit_scale).round() as i32,
+                (hf * fit_scale).round() as i32,
+            )
+        }
+        _ => (
+            QUICK_LOOK_FALLBACK_WIDTH.min(max_content_w as i32),
+            QUICK_LOOK_FALLBACK_HEIGHT.min(max_content_h as i32),
+        ),
+    };
+
+    (
+        (content_w + QUICK_LOOK_STAGE_PAD_WIDTH).clamp(QUICK_LOOK_MIN_WIDTH, clamped_max_w),
+        (content_h + QUICK_LOOK_CHROME_HEIGHT).clamp(QUICK_LOOK_MIN_HEIGHT, clamped_max_h),
+    )
+}
+
+/// Computes the aspect-fitted image rectangle centered inside a thumbnail container.
+pub fn fitted_thumbnail_rect(
+    origin_rect: (i32, i32, i32, i32),
+    img_w: Option<u32>,
+    img_h: Option<u32>,
+) -> (f64, f64, f64, f64) {
+    let (ox, oy, ow, oh) = origin_rect;
+    let cw = f64::from(ow.max(1));
+    let ch = f64::from(oh.max(1));
+    let (Some(iw), Some(ih)) = (img_w, img_h) else {
+        return (f64::from(ox), f64::from(oy), cw, ch);
+    };
+    if iw == 0 || ih == 0 {
+        return (f64::from(ox), f64::from(oy), cw, ch);
+    }
+    let scale = (cw / f64::from(iw)).min(ch / f64::from(ih));
+    let rw = f64::from(iw) * scale;
+    let rh = f64::from(ih) * scale;
+    let rx = f64::from(ox) + (cw - rw) * 0.5;
+    let ry = f64::from(oy) + (ch - rh) * 0.5;
+    (rx, ry, rw, rh)
+}
+
+/// Smooth wheel/trackpad scroll accumulator with debounce for Photo Stack flipping.
+pub const PHOTO_STACK_WHEEL_THRESHOLD: f64 = 0.8;
+pub const PHOTO_STACK_WHEEL_COOLDOWN_MS: u64 = 180;
+
+#[derive(Debug, Default)]
+pub struct PhotoStackWheelAccumulator {
+    accum: f64,
+    last_event_ms: Option<u64>,
+    last_flip_ms: Option<u64>,
+}
+
+impl PhotoStackWheelAccumulator {
+    pub fn reset(&mut self) {
+        self.accum = 0.0;
+        self.last_event_ms = None;
+    }
+
+    /// Feeds a horizontal/vertical scroll event and returns `Some(±1)` to flip one card.
+    pub fn feed(&mut self, dx: f64, dy: f64, is_discrete: bool, now_ms: u64) -> Option<isize> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        let dominant = if dx.abs() >= dy.abs() { dx } else { dy };
+        if dominant.abs() < 1e-4 {
+            return None;
+        }
+        if let Some(last_flip) = self.last_flip_ms {
+            if now_ms.saturating_sub(last_flip) < PHOTO_STACK_WHEEL_COOLDOWN_MS {
+                return None;
+            }
+        }
+        if is_discrete {
+            self.accum = 0.0;
+            self.last_event_ms = Some(now_ms);
+            self.last_flip_ms = Some(now_ms);
+            return Some(if dominant > 0.0 { 1 } else { -1 });
+        }
+        if let Some(prev) = self.last_event_ms {
+            if now_ms.saturating_sub(prev) > PHOTO_STACK_WHEEL_COOLDOWN_MS {
+                self.accum = 0.0;
+            }
+        }
+        if self.accum != 0.0 && self.accum.signum() != dominant.signum() {
+            self.accum = 0.0;
+        }
+        self.last_event_ms = Some(now_ms);
+        self.accum += dominant;
+        if self.accum.abs() >= PHOTO_STACK_WHEEL_THRESHOLD {
+            let step = if self.accum > 0.0 { 1 } else { -1 };
+            self.accum = 0.0;
+            self.last_flip_ms = Some(now_ms);
+            Some(step)
+        } else {
+            None
+        }
+    }
+}
+
+/// RGBA color in `[0.0, 1.0]` used for sampled single-image bubble tails.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TailColorRgba {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+/// Top/bottom vertical gradient fill sampled from the `min(16, w) × min(16, h)` corner patch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerTailGradient {
+    pub top: TailColorRgba,
+    pub bottom: TailColorRgba,
+}
+
+impl CornerTailGradient {
+    pub const fn fallback() -> Self {
+        Self {
+            top: TailColorRgba {
+                r: 0.50,
+                g: 0.50,
+                b: 0.52,
+                a: 0.28,
+            },
+            bottom: TailColorRgba {
+                r: 0.45,
+                g: 0.45,
+                b: 0.48,
+                a: 0.38,
+            },
+        }
+    }
+}
+
+/// Samples the bottom `min(16, w) × min(16, h)` corner patch of host-endian ARGB32
+/// pixels (matching `gdk::Texture::download`) and splits it into top/bottom halves.
+pub fn sample_bottom_corner_gradient_argb32(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    rowstride: usize,
+    physical_right: bool,
+) -> CornerTailGradient {
+    if width == 0 || height == 0 || rowstride < width.saturating_mul(4) {
+        return CornerTailGradient::fallback();
+    }
+    let patch_w = width.min(16);
+    let patch_h = height.min(16);
+    let x0 = if physical_right { width - patch_w } else { 0 };
+    let y0 = height - patch_h;
+    let split_y = y0 + (patch_h / 2).max(1);
+
+    let mut sum_top = [0.0_f64; 4];
+    let mut sum_bot = [0.0_f64; 4];
+    let mut cnt_top = 0.0_f64;
+    let mut cnt_bot = 0.0_f64;
+
+    for y in y0..height {
+        let row_base = y.saturating_mul(rowstride);
+        for x in x0..x0 + patch_w {
+            let idx = row_base + x.saturating_mul(4);
+            if idx + 4 > pixels.len() {
+                continue;
+            }
+            let word = u32::from_ne_bytes([
+                pixels[idx],
+                pixels[idx + 1],
+                pixels[idx + 2],
+                pixels[idx + 3],
+            ]);
+            let a = f64::from((word >> 24) & 0xff) / 255.0;
+            if a < 0.05 {
+                continue;
+            }
+            // Cairo ARGB32 is premultiplied; un-premultiply safely.
+            let r = (f64::from((word >> 16) & 0xff) / 255.0 / a).clamp(0.0, 1.0);
+            let g = (f64::from((word >> 8) & 0xff) / 255.0 / a).clamp(0.0, 1.0);
+            let b = (f64::from(word & 0xff) / 255.0 / a).clamp(0.0, 1.0);
+            let target = if y < split_y {
+                cnt_top += 1.0;
+                &mut sum_top
+            } else {
+                cnt_bot += 1.0;
+                &mut sum_bot
+            };
+            target[0] += r;
+            target[1] += g;
+            target[2] += b;
+            target[3] += a;
+        }
+    }
+
+    let avg = |s: [f64; 4], c: f64, fb: TailColorRgba| {
+        if c > 0.0 {
+            TailColorRgba {
+                r: s[0] / c,
+                g: s[1] / c,
+                b: s[2] / c,
+                a: (s[3] / c).clamp(0.85, 1.0),
+            }
+        } else {
+            fb
+        }
+    };
+    let fb = CornerTailGradient::fallback();
+    let bottom = avg(sum_bot, cnt_bot, fb.bottom);
+    let top = avg(sum_top, cnt_top, bottom);
+    CornerTailGradient { top, bottom }
+}
+
+/// Start-point-latched swipe state preventing mid-drag hijacking from Photo Stacks
+/// or active text-selection drags on selectable `gtk::Label` bubbles.
+#[derive(Debug, Default)]
+pub struct TimelineSwipeLatch {
+    allowed: Option<bool>,
+}
+
+impl TimelineSwipeLatch {
+    pub fn latch_start(
+        &mut self,
+        start_inside_photo_stack: bool,
+        photo_stack_dragging: bool,
+        active_text_selection: bool,
+    ) -> bool {
+        if let Some(existing) = self.allowed {
+            return existing;
+        }
+        let ok = should_allow_latched_timeline_swipe(
+            start_inside_photo_stack,
+            photo_stack_dragging,
+            active_text_selection,
+        );
+        self.allowed = Some(ok);
+        ok
+    }
+
+    pub fn current(&self) -> Option<bool> {
+        self.allowed
+    }
+
+    pub fn reset(&mut self) {
+        self.allowed = None;
+    }
+}
+
+/// Returns `true` when timeline left-swipe may start (outside Photo Stack and not selecting text).
+pub const fn should_allow_latched_timeline_swipe(
+    start_inside_photo_stack: bool,
+    photo_stack_dragging: bool,
+    active_text_selection: bool,
+) -> bool {
+    !start_inside_photo_stack && !photo_stack_dragging && !active_text_selection
+}
+
+/// Hover timestamp dwell delay (ms) and max bubble width cap when hover timestamp is shown.
+pub const HOVER_TIMESTAMP_DWELL_MS: u64 = 80;
+pub const HOVER_TIMESTAMP_MAX_BUBBLE_WIDTH_FRACTION: f64 = 0.90;
+
+pub fn max_bubble_width_for_hover(viewport_width: i32) -> i32 {
+    (f64::from(viewport_width.max(1)) * HOVER_TIMESTAMP_MAX_BUBBLE_WIDTH_FRACTION).floor() as i32
+}
+
+/// Concentric 3-button toolbar pill metrics & semantic palette tokens (`#610` / `#614`).
+pub const TOOLBAR_PILL_HEIGHT: i32 = 36;
+pub const TOOLBAR_PILL_RADIUS: i32 = 18;
+pub const TOOLBAR_SLOT_WIDTH: i32 = 36;
+pub const UNREAD_BADGE_RED_HEX: &str = "#ff3b30";
+pub const SELF_ACCENT_LIGHT_HEX: &str = "#0070b8";
+pub const SELF_ACCENT_DARK_HEX: &str = "#00e5ff";
+
+pub const fn toolbar_pill_order() -> [&'static str; 3] {
+    ["deafen", "mute", "leave"]
+}
+
+/// Deterministic FNV-1a 64-bit hash for compact structural diff keys (zero external deps).
+pub fn stable_text_hash(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Structural identity of a rendered timeline message row.
+/// Any change here triggers a full timeline reset so edits, deletes, or reorders render cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineRowStructuralKey {
+    pub id: u64,
+    pub server_id: Option<String>,
+    pub is_system: bool,
+    pub is_local: bool,
+    pub is_direct: bool,
+    pub sender_identity: String,
+    pub sender_display_name_hash: u64,
+    pub body_hash: u64,
+    pub attachment_ids: Vec<String>,
+    pub timestamp_label: String,
+    pub show_header: bool,
+    pub show_time_separator: bool,
+}
+
+/// Leaf-patchable state of a rendered timeline message row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineRenderKey {
+    pub structural: TimelineRowStructuralKey,
+    pub position: BubblePosition,
+    pub shows_tail: bool,
+    pub delivery_caption: Option<String>,
+    pub watermark_sig: String,
+    pub show_inline_watermark_summary: bool,
+    pub is_dm_read: bool,
+    pub dm_receipt_sig: String,
+}
+
+/// Deterministic incremental update plan returned by [`plan_timeline_diff`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineDiffOp {
+    NoOp,
+    Incremental {
+        /// Existing indices whose bubble tail/group position changed (e.g. previous tail neighbor).
+        updated_tail_indices: Vec<usize>,
+        /// Existing indices whose receipt/watermark/delivery footer changed.
+        updated_receipt_indices: Vec<usize>,
+        /// Start index (`..next.len()`) of newly appended rows.
+        appended_start: usize,
+    },
+    Reset,
+}
+
+/// Plans the minimal DOM/widget update from `prev` to `next` timeline render keys.
+///
+/// Guarantees:
+/// - Identical slices return [`TimelineDiffOp::NoOp`].
+/// - Empty-to-non-empty, non-empty-to-empty, shrinks, or structural edits return [`TimelineDiffOp::Reset`].
+/// - Single appends, tail-neighbor grouping updates, and read-receipt/watermark advances return
+///   [`TimelineDiffOp::Incremental`] so existing Photo Stack widgets remain alive.
+pub fn plan_timeline_diff(
+    prev: &[TimelineRenderKey],
+    next: &[TimelineRenderKey],
+) -> TimelineDiffOp {
+    if prev == next {
+        return TimelineDiffOp::NoOp;
+    }
+    if prev.is_empty() || next.is_empty() || next.len() < prev.len() {
+        return TimelineDiffOp::Reset;
+    }
+    let mut updated_tail_indices = Vec::new();
+    let mut updated_receipt_indices = Vec::new();
+    for (idx, (old_k, new_k)) in prev.iter().zip(next.iter()).enumerate() {
+        if old_k.structural != new_k.structural {
+            return TimelineDiffOp::Reset;
+        }
+        if old_k.position != new_k.position || old_k.shows_tail != new_k.shows_tail {
+            updated_tail_indices.push(idx);
+        }
+        if old_k.delivery_caption != new_k.delivery_caption
+            || old_k.watermark_sig != new_k.watermark_sig
+            || old_k.show_inline_watermark_summary != new_k.show_inline_watermark_summary
+            || old_k.is_dm_read != new_k.is_dm_read
+            || old_k.dm_receipt_sig != new_k.dm_receipt_sig
+        {
+            updated_receipt_indices.push(idx);
+        }
+    }
+    TimelineDiffOp::Incremental {
+        updated_tail_indices,
+        updated_receipt_indices,
+        appended_start: prev.len(),
+    }
+}
+
+/// Structural properties of a channel row; changes require rebuilding the channel tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelRowStructuralKey {
+    pub channel_id: String,
+    pub name: String,
+    pub depth: usize,
+    pub max_users: Option<u32>,
+    pub is_root: bool,
+    pub is_active: bool,
+    pub is_selected: bool,
+    pub is_switching: bool,
+    pub badges_sig: String,
+    pub first_stream_sid: Option<String>,
+    pub anim_on: bool,
+}
+
+/// Leaf-patchable properties of a channel row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelRowLeafKey {
+    pub unread_count: u64,
+    pub mention_count: u64,
+    pub live_count: usize,
+    pub participant_count: usize,
+    pub switch_progress_pct: u32,
+}
+
+/// Structural properties of a participant row; changes require rebuilding the channel tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParticipantRowStructuralKey {
+    pub channel_id: String,
+    pub identity: String,
+    pub display_name: String,
+    pub has_avatar: bool,
+    pub can_move_anywhere: bool,
+    pub is_self: bool,
+}
+
+/// Leaf-patchable properties of a participant row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParticipantRowLeafKey {
+    pub is_speaking: bool,
+    pub is_muted: bool,
+    pub is_deafened: bool,
+    pub user_volume_pct: u32,
+    pub user_muted: bool,
+}
+
+pub type ParticipantTreeEntryKey = (ParticipantRowStructuralKey, ParticipantRowLeafKey);
+pub type ChannelTreeEntryKey = (
+    ChannelRowStructuralKey,
+    ChannelRowLeafKey,
+    Vec<ParticipantTreeEntryKey>,
+);
+
+/// Combined channel-tree snapshot key for structural vs. leaf-only patch classification.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChannelTreeSnapshotKey {
+    pub channels: Vec<ChannelTreeEntryKey>,
+}
+
+/// Deterministic channel-tree patch plan returned by [`plan_channel_tree_patch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelTreePatchOp {
+    NoOp,
+    PatchLeaves {
+        channel_ids: Vec<String>,
+        participants: Vec<(String, String)>,
+    },
+    StructuralRebuild,
+}
+
+/// Classifies whether a channel tree update can patch retained leaf widgets in place
+/// or requires a structural rebuild.
+pub fn plan_channel_tree_patch(
+    prev: &ChannelTreeSnapshotKey,
+    next: &ChannelTreeSnapshotKey,
+) -> ChannelTreePatchOp {
+    if prev == next {
+        return ChannelTreePatchOp::NoOp;
+    }
+    if prev.channels.len() != next.channels.len() {
+        return ChannelTreePatchOp::StructuralRebuild;
+    }
+    let mut channel_ids = Vec::new();
+    let mut participants = Vec::new();
+    for ((p_ch_s, p_ch_l, p_parts), (n_ch_s, n_ch_l, n_parts)) in
+        prev.channels.iter().zip(next.channels.iter())
+    {
+        if p_ch_s != n_ch_s || p_parts.len() != n_parts.len() {
+            return ChannelTreePatchOp::StructuralRebuild;
+        }
+        if p_ch_l != n_ch_l {
+            channel_ids.push(n_ch_s.channel_id.clone());
+        }
+        for ((p_s, p_l), (n_s, n_l)) in p_parts.iter().zip(n_parts.iter()) {
+            if p_s != n_s {
+                return ChannelTreePatchOp::StructuralRebuild;
+            }
+            if p_l != n_l {
+                participants.push((n_s.channel_id.clone(), n_s.identity.clone()));
+            }
+        }
+    }
+    if channel_ids.is_empty() && participants.is_empty() {
+        ChannelTreePatchOp::NoOp
+    } else {
+        ChannelTreePatchOp::PatchLeaves {
+            channel_ids,
+            participants,
+        }
+    }
+}
+
+/// Bitmask of dirty UI subsystems for frame-coalesced main-loop updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UiDirtyFlags(u8);
+
+impl UiDirtyFlags {
+    pub const NONE: Self = Self(0);
+    pub const AUDIO_METER: Self = Self(1 << 0);
+    pub const SPEAKING: Self = Self(1 << 1);
+    pub const CHANNEL_TREE_LEAVES: Self = Self(1 << 2);
+    pub const CHANNEL_TREE_STRUCTURAL: Self = Self(1 << 3);
+    pub const MESSAGES: Self = Self(1 << 4);
+    pub const PENDING_ATTACHMENTS: Self = Self(1 << 5);
+    pub const DM_INBOX: Self = Self(1 << 6);
+    pub const FULL: Self = Self(1 << 7);
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Returns `true` when only meter and/or speaking leaf updates are pending.
+    pub const fn is_leaf_voice_only(self) -> bool {
+        let leaf_mask = Self::AUDIO_METER.0 | Self::SPEAKING.0;
+        self.0 != 0 && (self.0 & !leaf_mask) == 0
+    }
+
+    /// Returns `true` when a full structural channel tree rebuild is needed.
+    pub const fn needs_channel_tree_rebuild(self) -> bool {
+        (self.0 & (Self::CHANNEL_TREE_STRUCTURAL.0 | Self::FULL.0)) != 0
+    }
+
+    /// Returns `true` when the message timeline must be diffed/patched.
+    pub const fn needs_messages_patch(self) -> bool {
+        (self.0 & (Self::MESSAGES.0 | Self::FULL.0)) != 0
+    }
+}
+
+/// Coalesces bursty dirty-flag updates so at most one main-loop idle callback is queued.
+#[derive(Debug, Default)]
+pub struct UiCoalescer {
+    dirty: UiDirtyFlags,
+    scheduled: bool,
+}
+
+impl UiCoalescer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks `flags` dirty. Returns `true` iff the caller must schedule a single
+    /// main-loop flush callback (`glib::idle_add_local_once`).
+    pub fn mark(&mut self, flags: UiDirtyFlags) -> bool {
+        if flags.is_empty() {
+            return false;
+        }
+        self.dirty.insert(flags);
+        if self.scheduled {
+            false
+        } else {
+            self.scheduled = true;
+            true
+        }
+    }
+
+    /// Drains pending dirty flags and resets the scheduled latch.
+    pub fn take_pending(&mut self) -> UiDirtyFlags {
+        let pending = self.dirty;
+        self.dirty = UiDirtyFlags::NONE;
+        self.scheduled = false;
+        pending
+    }
+
+    pub fn pending(&self) -> UiDirtyFlags {
+        self.dirty
+    }
+
+    pub fn is_scheduled(&self) -> bool {
+        self.scheduled
+    }
+}
+
+/// Maps fine-grained snapshot change booleans into minimal [`UiDirtyFlags`].
+#[allow(clippy::too_many_arguments)]
+pub fn classify_snapshot_delta_flags(
+    meter_changed: bool,
+    speaking_changed: bool,
+    unread_or_badge_changed: bool,
+    tree_structural_changed: bool,
+    messages_changed: bool,
+    pending_changed: bool,
+    dm_changed: bool,
+    chrome_changed: bool,
+) -> UiDirtyFlags {
+    let mut flags = UiDirtyFlags::NONE;
+    if meter_changed {
+        flags.insert(UiDirtyFlags::AUDIO_METER);
+    }
+    if speaking_changed {
+        flags.insert(UiDirtyFlags::SPEAKING);
+    }
+    if unread_or_badge_changed {
+        flags.insert(UiDirtyFlags::CHANNEL_TREE_LEAVES);
+    }
+    if tree_structural_changed {
+        flags.insert(UiDirtyFlags::CHANNEL_TREE_STRUCTURAL);
+    }
+    if messages_changed {
+        flags.insert(UiDirtyFlags::MESSAGES);
+    }
+    if pending_changed {
+        flags.insert(UiDirtyFlags::PENDING_ATTACHMENTS);
+    }
+    if dm_changed {
+        flags.insert(UiDirtyFlags::DM_INBOX);
+    }
+    if chrome_changed {
+        flags.insert(UiDirtyFlags::FULL);
+    }
+    flags
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2233,5 +3234,539 @@ mod tests {
         assert!(wcag_contrast_ratio_hex("#92400E", "#FEF3C7").unwrap() >= 4.5);
         assert!(wcag_contrast_ratio_hex("#1D4ED8", "#DDEAF7").unwrap() >= 4.5);
         assert!(wcag_contrast_ratio_hex("#93C5FD", "#1F354D").unwrap() >= 4.5);
+    }
+
+    #[test]
+    fn scroll_edge_fade_is_strictly_zero_at_edges_and_when_empty() {
+        // Empty or non-scrollable containers always yield strictly 0.0.
+        assert_eq!(
+            compute_scroll_edge_fade(0.0, 0.0, 200.0, 400.0, SCROLL_EDGE_FADE_BAND_PX, true),
+            ScrollEdgeFadeOpacities {
+                start: 0.0,
+                end: 0.0
+            }
+        );
+        assert_eq!(
+            compute_scroll_edge_fade(100.0, 0.0, 1000.0, 400.0, SCROLL_EDGE_FADE_BAND_PX, false),
+            ScrollEdgeFadeOpacities {
+                start: 0.0,
+                end: 0.0
+            }
+        );
+        assert_eq!(
+            compute_scroll_edge_fade(f64::NAN, 0.0, 1000.0, 400.0, SCROLL_EDGE_FADE_BAND_PX, true),
+            ScrollEdgeFadeOpacities {
+                start: 0.0,
+                end: 0.0
+            }
+        );
+
+        // At exact top: start = 0.0, end = 1.0.
+        let top = compute_scroll_edge_fade(0.0, 0.0, 1000.0, 400.0, SCROLL_EDGE_FADE_BAND_PX, true);
+        assert_eq!(top.start, 0.0);
+        assert!((top.end - 1.0).abs() < 1e-9);
+
+        // At exact bottom: start = 1.0, end = 0.0.
+        let bottom =
+            compute_scroll_edge_fade(600.0, 0.0, 1000.0, 400.0, SCROLL_EDGE_FADE_BAND_PX, true);
+        assert!((bottom.start - 1.0).abs() < 1e-9);
+        assert_eq!(bottom.end, 0.0);
+
+        // Mid-band smoothstep ramps monotonically in (0, 1).
+        let mid =
+            compute_scroll_edge_fade(12.0, 0.0, 1000.0, 400.0, SCROLL_EDGE_FADE_BAND_PX, true);
+        assert!(mid.start > 0.0 && mid.start < 1.0);
+        assert!((mid.start - 0.5).abs() < 1e-9);
+        assert!((mid.end - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn proportional_quick_look_sizing_caps_at_100_percent_and_78_percent_monitor() {
+        // Small image stays at 100% scale clamped to min 360x280.
+        assert_eq!(
+            compute_proportional_quick_look_size(Some(120), Some(90), 1920, 1080),
+            (QUICK_LOOK_MIN_WIDTH, QUICK_LOOK_MIN_HEIGHT)
+        );
+        // Medium image fits 1:1 without upscaling.
+        assert_eq!(
+            compute_proportional_quick_look_size(Some(600), Some(400), 1920, 1080),
+            (
+                600 + QUICK_LOOK_STAGE_PAD_WIDTH,
+                400 + QUICK_LOOK_CHROME_HEIGHT
+            )
+        );
+        // Huge 4K image clamps within 78% of 1920x1080 monitor.
+        let (w, h) = compute_proportional_quick_look_size(Some(3840), Some(2160), 1920, 1080);
+        let max_w = (1920.0_f64 * QUICK_LOOK_MAX_SCREEN_FRACTION).floor() as i32;
+        let max_h = (1080.0_f64 * QUICK_LOOK_MAX_SCREEN_FRACTION).floor() as i32;
+        assert!(w >= QUICK_LOOK_MIN_WIDTH && w <= max_w);
+        assert!(h >= QUICK_LOOK_MIN_HEIGHT && h <= max_h);
+
+        // Unknown dimensions fall back safely within bounds.
+        let (fw, fh) = compute_proportional_quick_look_size(None, None, 1280, 720);
+        assert!(fw >= QUICK_LOOK_MIN_WIDTH && fw <= (1280.0 * 0.78_f64).floor() as i32);
+        assert!(fh >= QUICK_LOOK_MIN_HEIGHT && fh <= (720.0 * 0.78_f64).floor() as i32);
+
+        // Fitted thumbnail rect preserves aspect ratio centered inside container.
+        let (rx, ry, rw, rh) = fitted_thumbnail_rect((100, 50, 200, 200), Some(400), Some(200));
+        assert!((rw - 200.0).abs() < 1e-6);
+        assert!((rh - 100.0).abs() < 1e-6);
+        assert!((rx - 100.0).abs() < 1e-6);
+        assert!((ry - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn photo_stack_wheel_accumulator_handles_horizontal_vertical_and_debounce() {
+        let mut acc = PhotoStackWheelAccumulator::default();
+        // Smooth sub-threshold trackpad delta accumulates until threshold.
+        assert_eq!(acc.feed(0.3, 0.0, false, 100), None);
+        assert_eq!(acc.feed(0.3, 0.0, false, 120), None);
+        assert_eq!(acc.feed(0.3, 0.0, false, 140), Some(1));
+        // Cooldown suppresses rapid momentum overskip.
+        assert_eq!(acc.feed(1.0, 0.0, false, 200), None);
+        // After cooldown, vertical wheel flips one card too.
+        assert_eq!(acc.feed(0.0, -1.0, true, 400), Some(-1));
+        // Direction reversal clears accumulator cleanly.
+        assert_eq!(acc.feed(0.4, 0.0, false, 700), None);
+        assert_eq!(acc.feed(-0.4, 0.0, false, 720), None);
+        assert_eq!(acc.feed(-0.5, 0.0, false, 740), Some(-1));
+    }
+
+    #[test]
+    fn sample_bottom_corner_gradient_picks_physical_side_and_falls_back() {
+        // 4x4 ARGB32 little-endian image: left half red, right half blue.
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let idx = (y * 4 + x) * 4;
+                let (r, g, b): (u8, u8, u8) = if x < 2 { (255, 0, 0) } else { (0, 0, 255) };
+                let word =
+                    (255u32 << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                pixels[idx..idx + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+        }
+        let right = sample_bottom_corner_gradient_argb32(&pixels, 4, 4, 16, true);
+        assert!(right.top.b > 0.4 && right.bottom.b > 0.4);
+        let left = sample_bottom_corner_gradient_argb32(&pixels, 4, 4, 16, false);
+        assert!(left.top.r > 0.4 && left.bottom.r > 0.4);
+
+        // Empty buffer yields calm neutral fallback.
+        let empty = sample_bottom_corner_gradient_argb32(&[], 0, 0, 0, true);
+        assert!(empty.top.r >= 0.0 && empty.bottom.a > 0.0);
+    }
+
+    #[test]
+    fn swipe_latch_hover_dwell_and_palette_tokens_match_apple_610() {
+        let mut latch = TimelineSwipeLatch::default();
+        assert_eq!(latch.current(), None);
+        assert!(!latch.latch_start(true, false, false));
+        assert!(!latch.latch_start(false, false, false)); // stays latched for drag
+        latch.reset();
+        assert!(!latch.latch_start(false, true, false));
+        latch.reset();
+        assert!(!latch.latch_start(false, false, true));
+        latch.reset();
+        assert!(latch.latch_start(false, false, false));
+
+        assert_eq!(HOVER_TIMESTAMP_DWELL_MS, 80);
+        assert_eq!(max_bubble_width_for_hover(1000), 900);
+        assert_eq!(toolbar_pill_order(), ["deafen", "mute", "leave"]);
+        assert_eq!(TOOLBAR_PILL_HEIGHT, 36);
+        assert_eq!(TOOLBAR_PILL_RADIUS, 18);
+        assert_eq!(TOOLBAR_SLOT_WIDTH, 36);
+
+        use crate::read_receipts::wcag_contrast_ratio_hex;
+        assert!(wcag_contrast_ratio_hex(SELF_ACCENT_LIGHT_HEX, "#FFFFFF").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex(SELF_ACCENT_DARK_HEX, "#1C1C1E").unwrap() >= 4.5);
+        assert_eq!(UNREAD_BADGE_RED_HEX, "#ff3b30");
+    }
+
+    #[test]
+    fn typing_composer_emitter_transitions_and_no_duplicate_stops() {
+        let mut emitter = TypingComposerEmitter::new();
+        let ch = TypingTarget::Channel("root".to_string());
+        let dm = TypingTarget::Direct("bob".to_string());
+
+        // Empty input emits nothing.
+        assert!(emitter
+            .on_text_changed(Some(ch.clone()), false, 0)
+            .is_empty());
+        assert!(emitter.next_tick_delay_ms(0).is_none());
+
+        // First non-empty edit emits immediate true.
+        let c1 = emitter.on_text_changed(Some(ch.clone()), true, 1_000);
+        assert_eq!(
+            c1,
+            vec![TypingEmitCommand {
+                target: ch.clone(),
+                is_typing: true
+            }]
+        );
+        // Heartbeat due at 3.0s, idle due at 4.0s.
+        assert_eq!(emitter.next_tick_delay_ms(1_000), Some(3_000));
+
+        // Typing again before 3.0s refreshes idle timer without re-emitting.
+        assert!(emitter
+            .on_text_changed(Some(ch.clone()), true, 2_500)
+            .is_empty());
+        assert_eq!(emitter.next_tick_delay_ms(2_500), Some(1_500));
+
+        // At 4_000 (3.0s after last_sent), heartbeat fires true.
+        assert_eq!(
+            emitter.on_tick(4_000),
+            vec![TypingEmitCommand {
+                target: ch.clone(),
+                is_typing: true
+            }]
+        );
+        assert_eq!(emitter.next_tick_delay_ms(4_000), Some(2_500));
+
+        // At 6_500 (4.0s after last_edit=2_500), idle fires false once.
+        assert_eq!(
+            emitter.on_tick(6_500),
+            vec![TypingEmitCommand {
+                target: ch.clone(),
+                is_typing: false
+            }]
+        );
+        assert!(emitter.on_tick(10_000).is_empty());
+        assert!(emitter.on_blur().is_empty());
+        assert!(emitter.on_submit().is_empty());
+
+        // Clearing to empty emits immediate false once.
+        assert_eq!(
+            emitter
+                .on_text_changed(Some(ch.clone()), true, 10_000)
+                .len(),
+            1
+        );
+        assert_eq!(
+            emitter.on_text_changed(Some(ch.clone()), false, 10_200),
+            vec![TypingEmitCommand {
+                target: ch.clone(),
+                is_typing: false
+            }]
+        );
+        assert!(emitter
+            .on_text_changed(Some(ch.clone()), false, 10_300)
+            .is_empty());
+
+        // Switching channel -> DM emits stop for old channel.
+        assert_eq!(
+            emitter
+                .on_text_changed(Some(ch.clone()), true, 11_000)
+                .len(),
+            1
+        );
+        assert_eq!(
+            emitter.on_target_switch(Some(dm.clone())),
+            vec![TypingEmitCommand {
+                target: ch,
+                is_typing: false
+            }]
+        );
+        assert!(emitter.on_target_switch(Some(dm.clone())).is_empty());
+
+        // Submit and blur emit stop once each; Debug redacts DM targets.
+        let dm_start = emitter.on_text_changed(Some(dm.clone()), true, 12_000);
+        assert!(!format!("{dm_start:?}").contains("bob"));
+        assert_eq!(
+            emitter.on_submit(),
+            vec![TypingEmitCommand {
+                target: dm.clone(),
+                is_typing: false
+            }]
+        );
+        assert!(emitter.on_submit().is_empty());
+
+        assert_eq!(
+            emitter
+                .on_text_changed(Some(dm.clone()), true, 13_000)
+                .len(),
+            1
+        );
+        assert_eq!(
+            emitter.on_blur(),
+            vec![TypingEmitCommand {
+                target: dm,
+                is_typing: false
+            }]
+        );
+        assert!(emitter.on_blur().is_empty());
+    }
+
+    #[test]
+    fn localized_typing_summary_matches_en_and_zh_hans_conventions() {
+        let make = |id: &str, name: &str| mumbo_core::TypingUpdatedPayload {
+            scope: "channel".to_string(),
+            identity: id.to_string(),
+            channel_id: Some("root".to_string()),
+            peer_identity: None,
+            is_typing: true,
+            expires_at: None,
+            updated_at: "2026-12-26T09:00:00Z".to_string(),
+            display_name: Some(name.to_string()),
+            has_avatar: Some(false),
+            avatar_etag: None,
+        };
+        let one = [make("alice", "Alice")];
+        let two = [make("alice", "Alice"), make("bob", "Bob")];
+        let four = [
+            make("alice", "Alice"),
+            make("bob", "Bob"),
+            make("carol", "Carol"),
+            make("dave", "Dave"),
+        ];
+
+        assert_eq!(
+            format_typing_summary_localized(&[], 2, ReaderLocale::En),
+            None
+        );
+        assert_eq!(
+            format_typing_summary_localized(&one, 2, ReaderLocale::En).as_deref(),
+            Some("Alice is typing…")
+        );
+        assert_eq!(
+            format_typing_summary_localized(&two, 2, ReaderLocale::En).as_deref(),
+            Some("Alice and Bob are typing…")
+        );
+        assert_eq!(
+            format_typing_summary_localized(&four, 2, ReaderLocale::En).as_deref(),
+            Some("Alice, Bob, and 2 more are typing…")
+        );
+
+        assert_eq!(
+            format_typing_summary_localized(&one, 2, ReaderLocale::ZhHans).as_deref(),
+            Some("Alice 正在输入…")
+        );
+        assert_eq!(
+            format_typing_summary_localized(&two, 2, ReaderLocale::ZhHans).as_deref(),
+            Some("Alice、Bob 正在输入…")
+        );
+        assert_eq!(
+            format_typing_summary_localized(&four, 2, ReaderLocale::ZhHans).as_deref(),
+            Some("Alice、Bob 等 4 人正在输入…")
+        );
+
+        assert_eq!(TYPING_MINI_AVATAR_SIZE, 18);
+        assert_eq!(TYPING_MINI_AVATAR_OVERLAP, -4);
+        assert_eq!(TYPING_MAX_VISIBLE_MINI_AVATARS, 3);
+
+        // Clamped expiry delays match TypingTracker's [2s, 10s] bounds.
+        let now_ms = parse_rfc3339_millis("2026-12-26T09:00:00Z").unwrap();
+        assert_eq!(next_typing_expiry_delay_ms(&[], now_ms), None);
+        let mut short_ttl = make("alice", "Alice");
+        short_ttl.expires_at = Some("2026-12-26T09:00:00.500Z".to_string());
+        assert_eq!(
+            next_typing_expiry_delay_ms(&[short_ttl], now_ms),
+            Some(2_000)
+        );
+        let mut long_ttl = make("bob", "Bob");
+        long_ttl.expires_at = Some("2026-12-26T09:01:00Z".to_string());
+        assert_eq!(
+            next_typing_expiry_delay_ms(&[long_ttl], now_ms),
+            Some(10_000)
+        );
+        let mut past_ttl = make("carol", "Carol");
+        past_ttl.expires_at = Some("2026-12-26T08:59:59Z".to_string());
+        assert_eq!(next_typing_expiry_delay_ms(&[past_ttl], now_ms), Some(50));
+    }
+
+    fn render_key(id: u64, body: &str, pos: BubblePosition, wm: &str) -> TimelineRenderKey {
+        TimelineRenderKey {
+            structural: TimelineRowStructuralKey {
+                id,
+                server_id: Some(format!("srv-{id}")),
+                is_system: false,
+                is_local: true,
+                is_direct: false,
+                sender_identity: "me".to_string(),
+                sender_display_name_hash: stable_text_hash("Me"),
+                body_hash: stable_text_hash(body),
+                attachment_ids: Vec::new(),
+                timestamp_label: "10:00".to_string(),
+                show_header: false,
+                show_time_separator: false,
+            },
+            position: pos,
+            shows_tail: pos.shows_tail(),
+            delivery_caption: None,
+            watermark_sig: wm.to_string(),
+            show_inline_watermark_summary: !wm.is_empty(),
+            is_dm_read: false,
+            dm_receipt_sig: String::new(),
+        }
+    }
+
+    #[test]
+    fn plan_timeline_diff_handles_noop_append_receipt_and_reset() {
+        let a = render_key(1, "hello", BubblePosition::Single, "");
+        let b = render_key(2, "world", BubblePosition::Last, "alice");
+        assert_eq!(plan_timeline_diff(&[], &[]), TimelineDiffOp::NoOp);
+        assert_eq!(
+            plan_timeline_diff(&[], std::slice::from_ref(&a)),
+            TimelineDiffOp::Reset
+        );
+        assert_eq!(
+            plan_timeline_diff(std::slice::from_ref(&a), &[]),
+            TimelineDiffOp::Reset
+        );
+        assert_eq!(
+            plan_timeline_diff(std::slice::from_ref(&a), std::slice::from_ref(&a)),
+            TimelineDiffOp::NoOp
+        );
+
+        // Append updates previous tail neighbor position and appends only index 1.
+        let a_top = render_key(1, "hello", BubblePosition::First, "");
+        assert_eq!(
+            plan_timeline_diff(std::slice::from_ref(&a), &[a_top.clone(), b.clone()]),
+            TimelineDiffOp::Incremental {
+                updated_tail_indices: vec![0],
+                updated_receipt_indices: vec![],
+                appended_start: 1,
+            }
+        );
+
+        // Read-receipt watermark advance patches strictly receipt index without rebuilding rows.
+        let mut b_read = b.clone();
+        b_read.watermark_sig = "alice,bob".to_string();
+        assert_eq!(
+            plan_timeline_diff(&[a_top.clone(), b.clone()], &[a_top.clone(), b_read]),
+            TimelineDiffOp::Incremental {
+                updated_tail_indices: vec![],
+                updated_receipt_indices: vec![1],
+                appended_start: 2,
+            }
+        );
+
+        // Editing body text or shrinking timeline triggers Reset.
+        let a_edited = render_key(1, "hello edited", BubblePosition::Single, "");
+        assert_eq!(
+            plan_timeline_diff(std::slice::from_ref(&a), &[a_edited]),
+            TimelineDiffOp::Reset
+        );
+        assert_eq!(
+            plan_timeline_diff(&[a_top, b], std::slice::from_ref(&a)),
+            TimelineDiffOp::Reset
+        );
+    }
+
+    #[test]
+    fn plan_channel_tree_patch_distinguishes_leaf_from_structural() {
+        let base = ChannelTreeSnapshotKey {
+            channels: vec![(
+                ChannelRowStructuralKey {
+                    channel_id: "ch1".to_string(),
+                    name: "General".to_string(),
+                    depth: 0,
+                    max_users: Some(10),
+                    is_root: true,
+                    is_active: true,
+                    is_selected: true,
+                    is_switching: false,
+                    badges_sig: String::new(),
+                    first_stream_sid: None,
+                    anim_on: true,
+                },
+                ChannelRowLeafKey {
+                    unread_count: 0,
+                    mention_count: 0,
+                    live_count: 0,
+                    participant_count: 1,
+                    switch_progress_pct: 0,
+                },
+                vec![(
+                    ParticipantRowStructuralKey {
+                        channel_id: "ch1".to_string(),
+                        identity: "alice".to_string(),
+                        display_name: "Alice".to_string(),
+                        has_avatar: true,
+                        can_move_anywhere: false,
+                        is_self: true,
+                    },
+                    ParticipantRowLeafKey {
+                        is_speaking: false,
+                        is_muted: false,
+                        is_deafened: false,
+                        user_volume_pct: 100,
+                        user_muted: false,
+                    },
+                )],
+            )],
+        };
+        assert_eq!(
+            plan_channel_tree_patch(&base, &base),
+            ChannelTreePatchOp::NoOp
+        );
+
+        // Speaking & unread change -> PatchLeaves only.
+        let mut leaf = base.clone();
+        leaf.channels[0].1.unread_count = 3;
+        leaf.channels[0].2[0].1.is_speaking = true;
+        assert_eq!(
+            plan_channel_tree_patch(&base, &leaf),
+            ChannelTreePatchOp::PatchLeaves {
+                channel_ids: vec!["ch1".to_string()],
+                participants: vec![("ch1".to_string(), "alice".to_string())],
+            }
+        );
+
+        // Participant membership change -> StructuralRebuild.
+        let mut added = base.clone();
+        added.channels[0].2.push((
+            ParticipantRowStructuralKey {
+                channel_id: "ch1".to_string(),
+                identity: "bob".to_string(),
+                display_name: "Bob".to_string(),
+                has_avatar: false,
+                can_move_anywhere: false,
+                is_self: false,
+            },
+            ParticipantRowLeafKey {
+                is_speaking: false,
+                is_muted: false,
+                is_deafened: false,
+                user_volume_pct: 100,
+                user_muted: false,
+            },
+        ));
+        assert_eq!(
+            plan_channel_tree_patch(&base, &added),
+            ChannelTreePatchOp::StructuralRebuild
+        );
+
+        // Channel rename -> StructuralRebuild.
+        let mut renamed = base.clone();
+        renamed.channels[0].0.name = "Lounge".to_string();
+        assert_eq!(
+            plan_channel_tree_patch(&base, &renamed),
+            ChannelTreePatchOp::StructuralRebuild
+        );
+    }
+
+    #[test]
+    fn ui_coalescer_coalesces_bursty_marks_and_separates_voice_leaves() {
+        let mut c = UiCoalescer::new();
+        assert!(!c.mark(UiDirtyFlags::NONE));
+        assert!(!c.is_scheduled());
+        assert!(c.mark(UiDirtyFlags::AUDIO_METER));
+        assert!(c.is_scheduled());
+        // Subsequent marks before flush coalesce onto the same scheduled callback.
+        assert!(!c.mark(UiDirtyFlags::SPEAKING));
+        assert!(c.pending().is_leaf_voice_only());
+        assert!(!c.pending().needs_channel_tree_rebuild());
+        assert!(!c.pending().needs_messages_patch());
+
+        let drained = c.take_pending();
+        assert!(drained.contains(UiDirtyFlags::AUDIO_METER));
+        assert!(drained.contains(UiDirtyFlags::SPEAKING));
+        assert!(!c.is_scheduled());
+        assert!(c.pending().is_empty());
+
+        let msg_flags =
+            classify_snapshot_delta_flags(false, false, false, false, true, false, false, false);
+        assert!(msg_flags.needs_messages_patch());
+        assert!(!msg_flags.needs_channel_tree_rebuild());
+        assert!(!msg_flags.is_leaf_voice_only());
     }
 }

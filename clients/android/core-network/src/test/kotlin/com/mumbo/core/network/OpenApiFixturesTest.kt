@@ -87,6 +87,13 @@ class OpenApiFixturesTest {
         assertEquals("alice", decoded.identity)
         assertEquals("Alice", decoded.displayName)
         assertEquals("synthetic-test-token-not-a-jwt", decoded.token)
+        assertEquals("voice", decoded.audioProfile)
+        assertEquals(AudioProfilePreset("voice", 128_000), decoded.audioPreset)
+        assertFalse(decoded.toString().contains(decoded.token))
+        val legacy = json.decodeFromString<JoinTokenResponse>(
+            withoutKey(withoutKey(raw, "audio_profile"), "audio_preset"),
+        )
+        assertEquals(decoded.copy(audioProfile = null, audioPreset = null), legacy)
 
         val roundTripped = json.decodeFromString<JoinTokenResponse>(json.encodeToString(decoded))
         assertEquals(decoded, roundTripped)

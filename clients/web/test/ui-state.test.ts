@@ -7,10 +7,12 @@ import {
   AUDIO_PREFS_STORAGE_KEY,
   AVATAR_INITIAL_FALLBACK_PALETTE,
   CHANNEL_SWITCH_ERROR_MAX_LEN,
+  CHAT_AUTO_SCROLL_THRESHOLD_PX,
   CHAT_IMAGE_MAX_HEIGHT_PX,
   CHAT_IMAGE_MAX_WIDTH_PX,
   CHAT_PENDING_IMAGE_MAX_HEIGHT_PX,
   CHAT_PENDING_IMAGE_MAX_WIDTH_PX,
+  CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX,
   DEFAULT_AUDIO_PREFERENCES,
   DEFAULT_VAD_LOWER_THRESHOLD,
   DEFAULT_VAD_UPPER_THRESHOLD,
@@ -18,22 +20,31 @@ import {
   INITIAL_SIDEBAR_SEARCH_STATE,
   INITIAL_WEB_APP_STATE,
   READ_RECEIPT_UI_STYLE,
+  SIDEBAR_SEARCH_COOLDOWN_MS,
+  SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX,
   SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX,
+  SIDEBAR_SEARCH_WHEEL_IDLE_RESET_MS,
+  SIDEBAR_SEARCH_WHEEL_REVEAL_THRESHOLD_PX,
   SPLIT_ACTIVATE_WIDTH_PX,
   SPLIT_DEACTIVATE_WIDTH_PX,
   SYSTEM_DEFAULT_DEVICE_ID,
+  TOOLBAR_PILL_METRICS,
+  TOOLBAR_PILL_ORDER,
   VAD_THRESHOLD_SCALE_VERSION,
   amplitudeToNormalizedDbfs,
   applyPublicEvent,
   applyReadCursorUpdatedEvent,
+  applyTypingUpdatedEvent,
   audioDevicePickerSelection,
   buildFilteredChannelTree,
   buildHistorySenderNames,
+  buildLegacyTypingNamesByChannel,
   buildParticipantMapByChannel,
   buildReaderInspectorModel,
   canMoveParticipant,
   canSendComposerDraft,
   classifyLatencyTone,
+  clearTypingForMessage,
   collectChannelGalleryAttachmentIds,
   compareReaders,
   computeImagePreviewSize,
@@ -63,12 +74,15 @@ import {
   loadAudioPreferences,
   mergeChannelReadCursors,
   mergeReadReceiptMetadata,
+  nextTypingExpiryMs,
   normalizedToDbfs,
+  pruneExpiredTyping,
   readersForMessage,
   reduceSidebarSearchState,
   resolveParticipantDragMove,
   resolveReaderDisplayName,
   resolveSelectedDeviceId,
+  resolveTypingDisplayName,
   sanitizeAvatarUrl,
   sanitizeIdentity,
   sanitizeSwitchErrorMessage,
@@ -2602,4 +2616,332 @@ test("connectToServer runs endpoints concurrently, pre-warms LiveKit, handles sp
   } finally {
     controller.dispose();
   }
+});
+
+test("Issue #617: pull-up-to-hide sidebar search cooldown, toolbar pill order, red badges, and self accent tokens", () => {
+  assert.equal(CHAT_AUTO_SCROLL_THRESHOLD_PX, 24);
+  assert.equal(CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX, 120);
+  assert.equal(SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX, 18);
+  assert.equal(SIDEBAR_SEARCH_WHEEL_REVEAL_THRESHOLD_PX, 24);
+  assert.equal(SIDEBAR_SEARCH_COOLDOWN_MS, 280);
+  assert.equal(SIDEBAR_SEARCH_WHEEL_IDLE_RESET_MS, 180);
+
+  // Pull-down reveals at t=1000, pull-up blocked within 280ms cooldown, allowed after cooldown.
+  let s = INITIAL_SIDEBAR_SEARCH_STATE;
+  s = reduceSidebarSearchState(s, { type: "pull", offsetPx: SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX, nowMs: 1000 });
+  assert.equal(s.shouldShowBar, true);
+  s = reduceSidebarSearchState(s, { type: "pull_dismiss", offsetPx: -SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX, nowMs: 1100 });
+  assert.equal(s.shouldShowBar, true, "cooldown must prevent immediate dismissal");
+  s = reduceSidebarSearchState(s, { type: "pull_dismiss", offsetPx: -SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX, nowMs: 1300 });
+  assert.equal(s.shouldShowBar, false, "pull-up past threshold after cooldown must dismiss");
+
+  // Non-empty query blocks pull-up dismissal even after cooldown.
+  s = reduceSidebarSearchState(s, { type: "pull", offsetPx: SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX, nowMs: 2000 });
+  s = reduceSidebarSearchState(s, { type: "query_change", query: "lobby", nowMs: 2050 });
+  s = reduceSidebarSearchState(s, { type: "pull_dismiss", offsetPx: -SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX, nowMs: 3000 });
+  assert.equal(s.shouldShowBar, true, "non-empty query must keep search bar pinned");
+
+  // Toolbar concentric pill order [Deafen | Mute | Leave] & metrics.
+  assert.deepEqual(TOOLBAR_PILL_ORDER, ["deafen", "mute", "leave"]);
+  assert.deepEqual(TOOLBAR_PILL_METRICS, { heightPx: 36, radiusPx: 18, slotWidthPx: 36, gapPx: 0 });
+
+  const webRoot = join(import.meta.dirname, "..");
+  const appSrc = readFileSync(join(webRoot, "src/app/App.tsx"), "utf8");
+  const pillMatch = appSrc.match(/class="toolbar-pill-group"[\s\S]*?<\/div>/);
+  assert.ok(pillMatch, "Expected .toolbar-pill-group in App.tsx");
+  const deafenIdx = pillMatch[0].indexOf("toggleDeafened");
+  const muteIdx = pillMatch[0].indexOf("toggleMuted");
+  const leaveIdx = pillMatch[0].indexOf("leaveChannel");
+  assert.ok(deafenIdx > 0 && muteIdx > deafenIdx && leaveIdx > muteIdx, "Expected [Deafen | Mute | Leave] order");
+
+  // Red circular unread badges WCAG AA >= 4.5:1 & Light/Dark self-accent tokens.
+  const cssSrc = readFileSync(join(webRoot, "src/styles/theme.css"), "utf8");
+  assert.ok(cssSrc.includes("--self-accent: #0070b8;"));
+  assert.ok(cssSrc.includes("--self-accent: #64d2ff;"));
+  assert.ok(cssSrc.includes("--unread-badge-bg: #d70015;"));
+  assert.ok(cssSrc.includes("--unread-badge-bg: #d93025;"));
+  const channelBadgeRule = cssSrc.match(/\.channel-unread-badge\s*\{[^}]*\}/)?.[0] ?? "";
+  const scrollBadgeRule = cssSrc.match(/\.chat-scroll-badge\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.ok(channelBadgeRule.includes("var(--unread-badge-bg)"));
+  assert.ok(scrollBadgeRule.includes("var(--unread-badge-bg)"));
+
+  const contrastVsWhite = (hex: string) => {
+    const ch = (v: number) => {
+      const n = v / 255;
+      return n <= 0.03928 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+    };
+    const r = parseInt(hex.slice(1, 3), 16);
+    const g = parseInt(hex.slice(3, 5), 16);
+    const b = parseInt(hex.slice(5, 7), 16);
+    const lum = 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+    return 1.05 / (lum + 0.05);
+  };
+  assert.ok(contrastVsWhite("#d70015") >= 4.5);
+  assert.ok(contrastVsWhite("#d93025") >= 4.5);
+  assert.ok(contrastVsWhite("#0070b8") >= 4.5);
+});
+
+test("Issue #631 typing state: self/ignored filter, fail-closed DM guard, TTL clamping & expiry, message auto-clear, and display name fallback", () => {
+  const nowMs = Date.parse("2026-12-26T12:00:00Z");
+
+  // Display name fallback chain: local alias -> payload display_name -> presence -> history -> identity.
+  assert.equal(
+    resolveTypingDisplayName({
+      identity: "bob",
+      payloadDisplayName: "Bob Payload",
+      socialAliases: { bob: "Bobby Alias" },
+      presenceParticipants: [{ identity: "bob", display_name: "Bob Presence", channel_id: "c1", room_name: "r1", is_muted: false, joined_at: "" }],
+      historySenderNames: { bob: "Bob History" },
+    }),
+    "Bobby Alias",
+  );
+  assert.equal(
+    resolveTypingDisplayName({
+      identity: "bob",
+      payloadDisplayName: "Bob Payload",
+      presenceParticipants: [{ identity: "bob", display_name: "Bob Presence", channel_id: "c1", room_name: "r1", is_muted: false, joined_at: "" }],
+      historySenderNames: { bob: "Bob History" },
+    }),
+    "Bob Payload",
+  );
+  assert.equal(
+    resolveTypingDisplayName({
+      identity: "bob",
+      presenceParticipants: [{ identity: "bob", display_name: "Bob Presence", channel_id: "c1", room_name: "r1", is_muted: false, joined_at: "" }],
+      historySenderNames: { bob: "Bob History" },
+    }),
+    "Bob Presence",
+  );
+  assert.equal(
+    resolveTypingDisplayName({
+      identity: "bob",
+      historySenderNames: { bob: "Bob History" },
+    }),
+    "Bob History",
+  );
+  assert.equal(resolveTypingDisplayName({ identity: "bob" }), "bob");
+
+  // Ignores self and ignored identities.
+  let res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "channel",
+      identity: "alice",
+      channel_id: "lobby",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+    localIdentity: "alice",
+    ignoredIdentities: ["mallory"],
+    typingByChannel: {},
+    typingByDirectPeer: {},
+    nowMs,
+  });
+  assert.equal(res.applied, false);
+  assert.deepEqual(res.typingByChannel, {});
+
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "channel",
+      identity: "mallory",
+      channel_id: "lobby",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+    localIdentity: "alice",
+    ignoredIdentities: ["mallory"],
+    typingByChannel: res.typingByChannel,
+    typingByDirectPeer: res.typingByDirectPeer,
+    nowMs,
+  });
+  assert.equal(res.applied, false);
+
+  // Fail-closed bidirectional DM guard rejects unrelated pairs and empty localIdentity.
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "direct",
+      identity: "carol",
+      peer_identity: "dave",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+    localIdentity: "alice",
+    typingByChannel: {},
+    typingByDirectPeer: {},
+    nowMs,
+  });
+  assert.equal(res.applied, false);
+  assert.deepEqual(res.typingByDirectPeer, {});
+
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "direct",
+      identity: "bob",
+      peer_identity: "alice",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+    localIdentity: "",
+    typingByChannel: {},
+    typingByDirectPeer: {},
+    nowMs,
+  });
+  assert.equal(res.applied, false);
+  assert.deepEqual(res.typingByDirectPeer, {});
+
+  // Accepts valid DM typing and clamps TTL to [2000, 10000] ms.
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "direct",
+      identity: "bob",
+      peer_identity: "alice",
+      is_typing: true,
+      expires_at: "2026-12-26T12:00:00.500Z",
+      updated_at: "2026-12-26T12:00:00Z",
+      display_name: "Bob",
+      has_avatar: false,
+      avatar_etag: "drop-me",
+    },
+    localIdentity: "alice",
+    typingByChannel: {},
+    typingByDirectPeer: {},
+    nowMs,
+  });
+  assert.equal(res.applied, true);
+  assert.equal(res.typingByDirectPeer.bob?.length, 1);
+  assert.equal(res.typingByDirectPeer.bob[0].expiresAtMs, nowMs + 2000);
+  assert.equal(res.typingByDirectPeer.bob[0].avatarETag, undefined);
+
+  // Excess TTL clamps to 10000ms.
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "channel",
+      identity: "carol",
+      channel_id: "lobby",
+      is_typing: true,
+      expires_at: "2026-12-26T12:01:00Z",
+      updated_at: "2026-12-26T12:00:01Z",
+      display_name: "Carol",
+    },
+    localIdentity: "alice",
+    typingByChannel: res.typingByChannel,
+    typingByDirectPeer: res.typingByDirectPeer,
+    nowMs,
+  });
+  assert.equal(res.typingByChannel.lobby?.[0].expiresAtMs, nowMs + 10000);
+  assert.equal(nextTypingExpiryMs(res.typingByChannel, res.typingByDirectPeer), nowMs + 2000);
+  assert.deepEqual(buildLegacyTypingNamesByChannel(res.typingByChannel), { lobby: ["Carol"] });
+
+  // Deterministic sort: updatedAt DESC, displayName ASC, identity ASC.
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "channel",
+      identity: "zoe",
+      channel_id: "lobby",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:02Z",
+      display_name: "Zoe",
+    },
+    localIdentity: "alice",
+    typingByChannel: res.typingByChannel,
+    typingByDirectPeer: res.typingByDirectPeer,
+    nowMs,
+  });
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "channel",
+      identity: "amy",
+      channel_id: "lobby",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:02Z",
+      display_name: "Amy",
+    },
+    localIdentity: "alice",
+    typingByChannel: res.typingByChannel,
+    typingByDirectPeer: res.typingByDirectPeer,
+    nowMs,
+  });
+  assert.deepEqual(
+    res.typingByChannel.lobby?.map((e) => e.identity),
+    ["amy", "zoe", "carol"],
+  );
+
+  // Expired expires_at <= nowMs rejects and removes existing entry instead of extending.
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "direct",
+      identity: "bob",
+      peer_identity: "alice",
+      is_typing: true,
+      expires_at: "2026-12-26T12:00:00Z",
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+    localIdentity: "alice",
+    typingByChannel: res.typingByChannel,
+    typingByDirectPeer: res.typingByDirectPeer,
+    nowMs,
+  });
+  assert.equal(res.applied, true);
+  assert.equal(res.typingByDirectPeer.bob, undefined);
+
+  // Auto-clear on incoming channel and DM messages.
+  const cleared = clearTypingForMessage({
+    scope: "channel",
+    channelId: "lobby",
+    senderIdentity: "carol",
+    typingByChannel: res.typingByChannel,
+    typingByDirectPeer: res.typingByDirectPeer,
+  });
+  assert.equal(cleared.changed, true);
+  assert.deepEqual(
+    cleared.typingByChannel.lobby?.map((e) => e.identity),
+    ["amy", "zoe"],
+  );
+
+  const dmActive = applyTypingUpdatedEvent({
+    payload: {
+      scope: "direct",
+      identity: "bob",
+      peer_identity: "alice",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+    localIdentity: "alice",
+    typingByChannel: {},
+    typingByDirectPeer: {},
+    nowMs,
+  });
+  const dmCleared = clearTypingForMessage({
+    scope: "direct",
+    peerIdentity: "bob",
+    senderIdentity: "bob",
+    typingByChannel: dmActive.typingByChannel,
+    typingByDirectPeer: dmActive.typingByDirectPeer,
+  });
+  assert.equal(dmCleared.changed, true);
+  assert.equal(dmCleared.typingByDirectPeer.bob, undefined);
+
+  // Deterministic pruning clears expired entries.
+  const pruned = pruneExpiredTyping(
+    cleared.typingByChannel,
+    dmActive.typingByDirectPeer,
+    nowMs + 10000,
+  );
+  assert.equal(pruned.changed, true);
+  assert.deepEqual(pruned.typingByChannel, {});
+  assert.deepEqual(pruned.typingByDirectPeer, {});
+
+  // applyPublicEvent passes typing_updated through cleanly.
+  const pub = applyPublicEvent([], [], {
+    id: 0,
+    timestamp: "2026-12-26T12:00:00Z",
+    type: "typing_updated",
+    typing: {
+      scope: "channel",
+      identity: "bob",
+      channel_id: "lobby",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+  });
+  assert.equal(pub.typingUpdated?.identity, "bob");
 });

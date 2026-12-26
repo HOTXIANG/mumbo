@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -47,6 +48,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,6 +80,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.AttachmentVariant
+import com.mumbo.core.network.MumboApiException
+import com.mumbo.core.network.OriginalDownloadState
+import com.mumbo.feature.channels.ReadReceiptPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -95,6 +100,7 @@ private data class DecodedGalleryImage(
     val width: Int,
     val height: Int,
     val sizeBytes: Long,
+    val hasGainmap: Boolean = false,
 )
 
 /**
@@ -118,12 +124,19 @@ fun FullScreenImageGalleryDialog(
     originBounds: Rect? = null,
     reducedMotion: Boolean = false,
     readyOriginalFilesById: Map<String, File> = emptyMap(),
+    originalStatesById: Map<String, OriginalDownloadState> = emptyMap(),
+    loadLiveVideoFile: (suspend (attachmentId: String) -> File?)? = null,
+    isInVoiceCall: Boolean = false,
+    isDeafened: Boolean = false,
+    attachmentRetentionSeconds: Long? = null,
+    onAttachmentExpired: ((attachmentId: String) -> Unit)? = null,
 ) {
     if (attachmentIds.isEmpty()) {
         LaunchedEffect(Unit) { onDismiss() }
         return
     }
 
+    val isChinese = remember { ReadReceiptPolicy.isChineseLocale() }
     val safeInitialIndex = IMessageChatPresentation.clampPagerIndex(initialIndex, attachmentIds.size)
     val pagerState = rememberPagerState(
         initialPage = safeInitialIndex,
@@ -136,7 +149,9 @@ fun FullScreenImageGalleryDialog(
     val fadeDistancePx = with(density) { 360.dp.toPx() }
 
     val loadedImages = remember { mutableStateMapOf<String, DecodedGalleryImage>() }
+    val thumbnailImages = remember { mutableStateMapOf<String, ImageBitmap>() }
     val failedIds = remember { mutableStateMapOf<String, Boolean>() }
+    val expiredIds = remember { mutableStateMapOf<String, Boolean>() }
     val retryTokens = remember { mutableStateMapOf<String, Int>() }
 
     var scale by remember { mutableFloatStateOf(1f) }
@@ -144,50 +159,41 @@ fun FullScreenImageGalleryDialog(
     var dismissDragY by remember { mutableFloatStateOf(0f) }
     var isClosing by remember { mutableStateOf(false) }
 
+    var isLivePlaying by remember { mutableStateOf(false) }
+    var activeLiveVideoFile by remember { mutableStateOf<File?>(null) }
+    var activeLiveVideoFileId by remember { mutableStateOf<String?>(null) }
+    var liveReplayToken by remember { mutableIntStateOf(0) }
+    var hasExplicitLiveAudioOverride by remember { mutableStateOf(false) }
+    var explicitLiveMuted by remember { mutableStateOf(true) }
+
+    val effectiveLiveMuted = LivePhotoAudioPolicy.resolveEffectiveMuted(
+        isInVoiceCall = isInVoiceCall,
+        isDeafened = isDeafened,
+        hasExplicitUserOverride = hasExplicitLiveAudioOverride,
+        explicitMutedValue = explicitLiveMuted,
+        isPreview = false,
+    )
+
+    val stopLivePlayback: () -> Unit = {
+        isLivePlaying = false
+        activeLiveVideoFileId = null
+        hasExplicitLiveAudioOverride = false
+        explicitLiveMuted = true
+    }
+
     val currentOnDismiss by rememberUpdatedState(onDismiss)
     val currentOnCleanup by rememberUpdatedState(onCleanup)
     val currentLoadBytes by rememberUpdatedState(loadAttachmentBytes)
     val currentReadyFiles by rememberUpdatedState(readyOriginalFilesById)
+    val currentLoadLiveVideo by rememberUpdatedState(loadLiveVideoFile)
+    val currentOnAttachmentExpired by rememberUpdatedState(onAttachmentExpired)
 
-    // Preload ORIGINAL image and real pixel dimensions BEFORE running the open animation so
-    // gallery presentation is single-phase with zero two-stage flicker and zero size jump.
+    // Start the zoom transition immediately (zero black hold) while seeding from cached thumbnail
+    // and decoding the bounded `inSampleSize` original off the UI thread.
     val initialAttachmentId = attachmentIds.getOrNull(safeInitialIndex)
-    var initialPreloadReady by remember(initialAttachmentId) { mutableStateOf(false) }
-
     val transitionProgress = remember { Animatable(0f) }
-    LaunchedEffect(initialAttachmentId) {
-        if (initialAttachmentId != null && !loadedImages.containsKey(initialAttachmentId)) {
-            try {
-                val localFile = currentReadyFiles[initialAttachmentId]
-                val imageFromDisk = if (localFile != null) {
-                    withContext(Dispatchers.IO) {
-                        decodeGalleryImageFromFile(localFile)
-                    }
-                } else {
-                    null
-                }
-                val image = imageFromDisk ?: run {
-                    val bytes = currentLoadBytes(initialAttachmentId, AttachmentVariant.ORIGINAL)
-                    withContext(Dispatchers.Default) {
-                        decodeGalleryImage(bytes)
-                    }
-                }
-                if (image != null) {
-                    loadedImages[initialAttachmentId] = image
-                } else {
-                    failedIds[initialAttachmentId] = true
-                }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Throwable) {
-                failedIds[initialAttachmentId] = true
-            }
-        }
-        initialPreloadReady = true
-    }
 
-    LaunchedEffect(initialPreloadReady, reducedMotion) {
-        if (!initialPreloadReady) return@LaunchedEffect
+    LaunchedEffect(reducedMotion) {
         if (reducedMotion) {
             transitionProgress.animateTo(1f, animationSpec = tween(durationMillis = 150))
         } else {
@@ -195,6 +201,67 @@ fun FullScreenImageGalleryDialog(
                 targetValue = 1f,
                 animationSpec = spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow),
             )
+        }
+    }
+
+    LaunchedEffect(initialAttachmentId) {
+        val targetId = initialAttachmentId ?: return@LaunchedEffect
+        if (loadedImages.containsKey(targetId)) return@LaunchedEffect
+        if (originalStatesById[targetId] is OriginalDownloadState.Expired) {
+            expiredIds[targetId] = true
+            return@LaunchedEffect
+        }
+        val localFile = currentReadyFiles[targetId]
+        // Seed thumbnail preview immediately if disk original is not already ready.
+        if (localFile == null && !thumbnailImages.containsKey(targetId)) {
+            launch {
+                try {
+                    val thumbBytes = currentLoadBytes(targetId, AttachmentVariant.THUMB)
+                    val thumbBitmap = withContext(Dispatchers.Default) {
+                        decodeBoundedByteArray(thumbBytes, maxDimensionPx = 512)
+                    }
+                    if (thumbBitmap != null && !loadedImages.containsKey(targetId)) {
+                        thumbnailImages[targetId] = thumbBitmap
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Throwable) {
+                    // Original decode below handles final error/expired state.
+                }
+            }
+        }
+        try {
+            val imageFromDisk = if (localFile != null) {
+                withContext(Dispatchers.IO) {
+                    decodeGalleryImageFromFile(localFile)
+                }
+            } else {
+                null
+            }
+            val image = imageFromDisk ?: run {
+                val bytes = currentLoadBytes(targetId, AttachmentVariant.ORIGINAL)
+                withContext(Dispatchers.Default) {
+                    decodeGalleryImage(bytes)
+                }
+            }
+            if (image != null) {
+                loadedImages[targetId] = image
+                thumbnailImages.remove(targetId)
+            } else {
+                failedIds[targetId] = true
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (httpErr: MumboApiException.HttpError) {
+            if (httpErr.isAttachmentExpired) {
+                expiredIds[targetId] = true
+                thumbnailImages.remove(targetId)
+                currentOnAttachmentExpired?.invoke(targetId)
+            } else {
+                failedIds[targetId] = true
+            }
+        } catch (_: Throwable) {
+            failedIds[targetId] = true
         }
     }
 
@@ -256,11 +323,13 @@ fun FullScreenImageGalleryDialog(
         }
     }
 
-    // Reset transform when changing pages.
+    // Reset transform and stop Live Photo playback when changing pages.
     LaunchedEffect(pagerState.currentPage) {
         scale = 1f
         panOffset = Offset.Zero
         dismissDragY = 0f
+        stopLivePlayback()
+        activeLiveVideoFile = null
     }
 
     // Subtle haptic tick when user settles on a different page.
@@ -273,11 +342,15 @@ fun FullScreenImageGalleryDialog(
             }
     }
 
-    // Ensure decoded images map is released when dialog leaves composition.
+    // Ensure decoded images map and Live Photo playback state are released on dispose.
     DisposableEffect(Unit) {
         onDispose {
+            stopLivePlayback()
+            activeLiveVideoFile = null
             loadedImages.clear()
+            thumbnailImages.clear()
             failedIds.clear()
+            expiredIds.clear()
             retryTokens.clear()
             invokeCleanupOnce()
         }
@@ -291,6 +364,37 @@ fun FullScreenImageGalleryDialog(
     val currentId = attachmentIds.getOrNull(safePageIndex)
     val currentMeta = currentId?.let { metadataById[it] }
     val currentDecoded = currentId?.let { loadedImages[it] }
+    val isCurrentExpired = currentId != null &&
+        (expiredIds[currentId] == true || originalStatesById[currentId] is OriginalDownloadState.Expired)
+    val latestCurrentId by rememberUpdatedState(currentId)
+    val latestCurrentExpired by rememberUpdatedState(isCurrentExpired)
+    val showCurrentHdr = IMessageChatPresentation.shouldShowHdrBadge(currentMeta, isCurrentExpired) ||
+        (!isCurrentExpired && currentDecoded?.hasGainmap == true)
+    val showCurrentLive = IMessageChatPresentation.shouldShowLiveBadge(currentMeta, isCurrentExpired)
+    val enableWindowHdr = showCurrentHdr && currentDecoded?.hasGainmap == true
+
+    val playOrReplayLivePhoto: () -> Unit = {
+        val id = currentId
+        val loader = currentLoadLiveVideo
+        if (id != null && loader != null && showCurrentLive && !isCurrentExpired) {
+            hasExplicitLiveAudioOverride = false
+            explicitLiveMuted = LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall, isDeafened)
+            coroutineScope.launch {
+                val cached = if (activeLiveVideoFileId == id) activeLiveVideoFile else null
+                val file = if (cached != null && cached.isFile) {
+                    cached
+                } else {
+                    runCatching { loader(id) }.getOrNull()
+                }
+                if (latestCurrentId == id && !latestCurrentExpired && file != null && file.isFile) {
+                    activeLiveVideoFileId = id
+                    activeLiveVideoFile = file
+                    liveReplayToken += 1
+                    isLivePlaying = true
+                }
+            }
+        }
+    }
     val validOrigin = originBounds?.takeIf {
         !it.isEmpty &&
             it.width > 0f && it.height > 0f &&
@@ -305,6 +409,9 @@ fun FullScreenImageGalleryDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
+        // Runtime-gated API 34+ HDR window color mode (deterministically restored on dispose).
+        HdrWindowColorModeEffect(enableHdr = enableWindowHdr)
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -313,7 +420,7 @@ fun FullScreenImageGalleryDialog(
                 .navigationBarsPadding(),
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // Top bar: N / M pill + 32.dp close button
+                // Top bar: N / M pill, optional LIVE/HDR pills, and 32.dp close button
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -321,20 +428,31 @@ fun FullScreenImageGalleryDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color.White.copy(alpha = 0.14f),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            text = "${safePageIndex + 1} / ${attachmentIds.size}",
-                            color = Color.White.copy(alpha = 0.90f),
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontFeatureSettings = "tnum",
-                            ),
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        )
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.14f),
+                        ) {
+                            Text(
+                                text = "${safePageIndex + 1} / ${attachmentIds.size}",
+                                color = Color.White.copy(alpha = 0.90f),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                        if (showCurrentLive) {
+                            LivePhotoBadgePill(isPlaying = isLivePlaying, compact = false)
+                        }
+                        if (showCurrentHdr) {
+                            HdrBadgePill(compact = false)
+                        }
                     }
 
                     Box(
@@ -407,16 +525,37 @@ fun FullScreenImageGalleryDialog(
                     ) { page ->
                         val id = attachmentIds.getOrNull(page) ?: return@HorizontalPager
                         val decoded = loadedImages[id]
+                        val thumbPreview = thumbnailImages[id]
                         val failed = failedIds[id] == true
+                        val expired = expiredIds[id] == true ||
+                            originalStatesById[id] is OriginalDownloadState.Expired
                         val retryCount = retryTokens[id] ?: 0
                         val isCurrentPage = page == pagerState.currentPage
+                        val pageMeta = metadataById[id]
 
-                        LaunchedEffect(id, retryCount, initialPreloadReady) {
-                            if (id == initialAttachmentId && !initialPreloadReady) return@LaunchedEffect
-                            if (loadedImages.containsKey(id)) return@LaunchedEffect
+                        LaunchedEffect(id, retryCount) {
+                            if (id == initialAttachmentId && retryCount == 0) return@LaunchedEffect
+                            if (expired || loadedImages.containsKey(id)) return@LaunchedEffect
                             failedIds.remove(id)
+                            val localFile = if (retryCount == 0) currentReadyFiles[id] else null
+                            if (localFile == null && !thumbnailImages.containsKey(id)) {
+                                launch {
+                                    try {
+                                        val thumbBytes = currentLoadBytes(id, AttachmentVariant.THUMB)
+                                        val thumbBitmap = withContext(Dispatchers.Default) {
+                                            decodeBoundedByteArray(thumbBytes, maxDimensionPx = 512)
+                                        }
+                                        if (thumbBitmap != null && !loadedImages.containsKey(id)) {
+                                            thumbnailImages[id] = thumbBitmap
+                                        }
+                                    } catch (cancel: CancellationException) {
+                                        throw cancel
+                                    } catch (_: Throwable) {
+                                        // Ignore thumbnail errors; full decode reports failures.
+                                    }
+                                }
+                            }
                             try {
-                                val localFile = if (retryCount == 0) currentReadyFiles[id] else null
                                 val imageFromDisk = if (localFile != null) {
                                     withContext(Dispatchers.IO) {
                                         decodeGalleryImageFromFile(localFile)
@@ -432,15 +571,45 @@ fun FullScreenImageGalleryDialog(
                                 }
                                 if (image != null) {
                                     loadedImages[id] = image
+                                    thumbnailImages.remove(id)
                                 } else {
                                     failedIds[id] = true
                                 }
                             } catch (cancel: CancellationException) {
                                 throw cancel
+                            } catch (httpErr: MumboApiException.HttpError) {
+                                if (httpErr.isAttachmentExpired) {
+                                    expiredIds[id] = true
+                                    thumbnailImages.remove(id)
+                                    currentOnAttachmentExpired?.invoke(id)
+                                } else {
+                                    failedIds[id] = true
+                                }
                             } catch (_: Throwable) {
                                 failedIds[id] = true
                             }
                         }
+
+                        val sourceW = when {
+                            decoded != null && decoded.width > 0 -> decoded.width.toFloat()
+                            pageMeta != null && pageMeta.width > 0 -> pageMeta.width.toFloat()
+                            thumbPreview != null && thumbPreview.width > 0 -> thumbPreview.width.toFloat()
+                            else -> 0f
+                        }
+                        val sourceH = when {
+                            decoded != null && decoded.height > 0 -> decoded.height.toFloat()
+                            pageMeta != null && pageMeta.height > 0 -> pageMeta.height.toFloat()
+                            thumbPreview != null && thumbPreview.height > 0 -> thumbPreview.height.toFloat()
+                            else -> 0f
+                        }
+                        val (fitW, fitH) = IMessageChatPresentation.computeQuickLookFitBounds(
+                            sourceWidthPx = sourceW,
+                            sourceHeightPx = sourceH,
+                            viewportWidthDp = stageMaxWidth.value,
+                            viewportHeightDp = stageMaxHeight.value,
+                            density = density.density,
+                            maxFraction = IMessageChatPresentation.QUICK_LOOK_MAX_SCREEN_FRACTION,
+                        )
 
                         Box(
                             modifier = Modifier
@@ -449,6 +618,16 @@ fun FullScreenImageGalleryDialog(
                             contentAlignment = Alignment.Center,
                         ) {
                             when {
+                                expired -> {
+                                    ExpiredMediaPlaceholderCard(
+                                        compact = false,
+                                        retentionSeconds = attachmentRetentionSeconds,
+                                        isChinese = isChinese,
+                                        cornerRadius = NeoMumbleTokens.ChatImageCornerRadius,
+                                        modifier = Modifier.size(width = 240.dp, height = 180.dp),
+                                    )
+                                }
+
                                 decoded != null -> {
                                     val pageScale = if (isCurrentPage) animatedScale else 1f
                                     val pageOffset = if (isCurrentPage) panOffset else Offset.Zero
@@ -457,7 +636,7 @@ fun FullScreenImageGalleryDialog(
                                         contentDescription = "Full-resolution image attachment",
                                         contentScale = ContentScale.Fit,
                                         modifier = Modifier
-                                            .fillMaxSize()
+                                            .size(width = fitW.dp, height = fitH.dp)
                                             .graphicsLayer {
                                                 scaleX = pageScale
                                                 scaleY = pageScale
@@ -547,6 +726,26 @@ fun FullScreenImageGalleryDialog(
                                                 }
                                             },
                                     )
+                                    val liveFile = activeLiveVideoFile
+                                    if (isCurrentPage && isLivePlaying && activeLiveVideoFileId == id && liveFile != null) {
+                                        LivePhotoVideoSurface(
+                                            videoFile = liveFile,
+                                            muted = effectiveLiveMuted,
+                                            centerCrop = false,
+                                            loop = false,
+                                            replayToken = liveReplayToken,
+                                            onCompleted = stopLivePlayback,
+                                            onError = stopLivePlayback,
+                                        modifier = Modifier
+                                            .size(width = fitW.dp, height = fitH.dp)
+                                            .graphicsLayer {
+                                                scaleX = pageScale
+                                                scaleY = pageScale
+                                                translationX = pageOffset.x
+                                                translationY = pageOffset.y
+                                            },
+                                        )
+                                    }
                                 }
 
                                 failed -> {
@@ -576,6 +775,25 @@ fun FullScreenImageGalleryDialog(
                                         ) {
                                             Text("Retry")
                                         }
+                                    }
+                                }
+
+                                thumbPreview != null -> {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.size(width = fitW.dp, height = fitH.dp),
+                                    ) {
+                                        Image(
+                                            bitmap = thumbPreview,
+                                            contentDescription = "Image preview loading full resolution",
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                        CircularProgressIndicator(
+                                            color = Color.White.copy(alpha = 0.88f),
+                                            strokeWidth = 2.5.dp,
+                                            modifier = Modifier.size(28.dp),
+                                        )
                                     }
                                 }
 
@@ -681,15 +899,70 @@ fun FullScreenImageGalleryDialog(
                         )
                     }
                     Spacer(modifier = Modifier.weight(1f))
-                    Text(
-                        text = "Double-tap to zoom",
-                        color = Color.White.copy(alpha = 0.55f),
-                        fontSize = 11.sp,
-                    )
+                    if (showCurrentLive && loadLiveVideoFile != null && !isCurrentExpired) {
+                        if (isLivePlaying && activeLiveVideoFile != null) {
+                            LivePhotoAudioToggleButton(
+                                isMuted = effectiveLiveMuted,
+                                isChinese = isChinese,
+                                compact = false,
+                                onToggle = {
+                                    hasExplicitLiveAudioOverride = true
+                                    explicitLiveMuted = !effectiveLiveMuted
+                                },
+                            )
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.16f),
+                            modifier = Modifier
+                                .clickable(onClick = playOrReplayLivePhoto)
+                                .semantics {
+                                    contentDescription = if (isChinese) "重播实况照片" else "Replay Live Photo"
+                                },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Replay,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = if (isChinese) "重播" else "Replay",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "Double-tap to zoom",
+                            color = Color.White.copy(alpha = 0.55f),
+                            fontSize = 11.sp,
+                        )
+                    }
                 }
             }
         }
     }
+}
+
+private fun decodeBoundedByteArray(bytes: ByteArray, maxDimensionPx: Int): ImageBitmap? {
+    if (bytes.isEmpty()) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val sampleSize = IMessageChatPresentation.computeInSampleSize(
+        sourceWidth = bounds.outWidth,
+        sourceHeight = bounds.outHeight,
+        maxDimensionPx = maxDimensionPx,
+    )
+    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
 }
 
 private fun decodeGalleryImageFromFile(file: File): DecodedGalleryImage? {
@@ -697,7 +970,13 @@ private fun decodeGalleryImageFromFile(file: File): DecodedGalleryImage? {
     val path = file.absolutePath
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
-    val bitmap = BitmapFactory.decodeFile(path) ?: return null
+    val sampleSize = IMessageChatPresentation.computeInSampleSize(
+        sourceWidth = bounds.outWidth,
+        sourceHeight = bounds.outHeight,
+        maxDimensionPx = IMessageChatPresentation.QUICK_LOOK_MAX_DECODE_DIMENSION_PX,
+    )
+    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    val bitmap = BitmapFactory.decodeFile(path, opts) ?: return null
     val width = if (bounds.outWidth > 0) bounds.outWidth else bitmap.width
     val height = if (bounds.outHeight > 0) bounds.outHeight else bitmap.height
     return DecodedGalleryImage(
@@ -705,6 +984,7 @@ private fun decodeGalleryImageFromFile(file: File): DecodedGalleryImage? {
         width = width,
         height = height,
         sizeBytes = file.length(),
+        hasGainmap = bitmapHasGainmap(bitmap),
     )
 }
 
@@ -712,7 +992,13 @@ private fun decodeGalleryImage(bytes: ByteArray): DecodedGalleryImage? {
     if (bytes.isEmpty()) return null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+    val sampleSize = IMessageChatPresentation.computeInSampleSize(
+        sourceWidth = bounds.outWidth,
+        sourceHeight = bounds.outHeight,
+        maxDimensionPx = IMessageChatPresentation.QUICK_LOOK_MAX_DECODE_DIMENSION_PX,
+    )
+    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
     val width = if (bounds.outWidth > 0) bounds.outWidth else bitmap.width
     val height = if (bounds.outHeight > 0) bounds.outHeight else bitmap.height
     return DecodedGalleryImage(
@@ -720,6 +1006,7 @@ private fun decodeGalleryImage(bytes: ByteArray): DecodedGalleryImage? {
         width = width,
         height = height,
         sizeBytes = bytes.size.toLong(),
+        hasGainmap = bitmapHasGainmap(bitmap),
     )
 }
 

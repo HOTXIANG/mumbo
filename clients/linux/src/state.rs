@@ -13,7 +13,8 @@ use mumbo_core::vad::VadConfig;
 use mumbo_core::{
     build_channel_tree, flatten_channel_tree, watermark_readers_by_message, Channel, ChannelNode,
     ChatMessage, CreateChannelRequest, FlatChannelEntry, JoinTokenRequest, JoinTokenResponse,
-    MessageFormat, MessageScope, PresenceParticipant, ServerInfo,
+    MessageFormat, MessageScope, PresenceParticipant, ServerInfo, TypingTracker,
+    TypingUpdatedEvent, TypingUpdatedPayload,
 };
 use mumbo_voice::{
     clamp_bitrate_bps, formatted_dbfs, AudioDeviceInfo, AudioDeviceList,
@@ -1270,6 +1271,7 @@ pub struct SessionSnapshot {
     pub channel_read_cursors: HashMap<String, Vec<ReadCursor>>,
     pub direct_peer_receipts: HashMap<String, PeerReadReceipt>,
     pub social_aliases: HashMap<String, String>,
+    pub active_typers: Vec<TypingUpdatedPayload>,
     pub session_scope_generation: u64,
     pub event_sequence_applied: u64,
     pub server_key: String,
@@ -1847,6 +1849,19 @@ impl SessionSnapshot {
                 .is_some_and(|c| c.e2ee_enabled)
     }
 
+    /// Returns `true` when voice transport is actively connected or connecting.
+    pub fn is_voice_connected(&self) -> bool {
+        matches!(self.voice_state, VoiceConnectionState::Connected { .. })
+    }
+
+    /// Returns optional server-advertised attachment retention period (seconds).
+    pub fn attachment_retention_seconds(&self) -> Option<i64> {
+        self.server_capabilities
+            .retention_policy
+            .as_ref()
+            .map(|p| p.attachment_retention_seconds)
+    }
+
     /// Returns `true` when WHIP ingress creation is available and allowed on `channel_id`.
     pub fn channel_whip_available(&self, channel_id: &str) -> bool {
         if self.channel_is_e2ee(channel_id) {
@@ -1945,6 +1960,8 @@ pub struct MumboSessionState {
     dm_section_expanded: bool,
     ignored_identities: HashSet<String>,
     pending_mention_notifications: Vec<MentionNotificationEvent>,
+    social_aliases: HashMap<String, String>,
+    typing_tracker: TypingTracker,
 }
 
 impl Drop for MumboSessionState {
@@ -2044,6 +2061,8 @@ impl MumboSessionState {
             dm_section_expanded: true,
             ignored_identities: HashSet::new(),
             pending_mention_notifications: Vec::new(),
+            social_aliases: HashMap::new(),
+            typing_tracker: TypingTracker::default(),
         }
     }
 
@@ -2183,6 +2202,24 @@ impl MumboSessionState {
 
     pub fn voice_state(&self) -> &VoiceConnectionState {
         self.voice.connection_state()
+    }
+
+    pub fn is_voice_connected(&self) -> bool {
+        matches!(
+            self.voice.connection_state(),
+            VoiceConnectionState::Connected { .. }
+        )
+    }
+
+    pub fn server_capabilities(&self) -> &ServerCapabilities {
+        &self.server_capabilities
+    }
+
+    pub fn attachment_retention_seconds(&self) -> Option<i64> {
+        self.server_capabilities
+            .retention_policy
+            .as_ref()
+            .map(|p| p.attachment_retention_seconds)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -2354,6 +2391,227 @@ impl MumboSessionState {
         std::mem::take(&mut self.pending_mention_notifications)
     }
 
+    /// Sets or clears a local display-name alias for `identity`.
+    pub fn set_social_alias(&mut self, identity: &str, alias: Option<&str>) {
+        let id = identity.trim();
+        if id.is_empty() {
+            return;
+        }
+        match alias.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(clean) => {
+                self.social_aliases
+                    .insert(id.to_string(), clean.to_string());
+            }
+            None => {
+                self.social_aliases.remove(id);
+            }
+        }
+    }
+
+    /// Prunes expired typing indicator entries relative to `now_ms`.
+    /// Returns `true` if at least one entry was removed.
+    pub fn prune_expired_typing(&mut self, now_ms: i64) -> bool {
+        self.typing_tracker.prune_expired(now_ms) > 0
+    }
+
+    /// Applies a `typing_updated` SSE event deterministically relative to `now_ms`.
+    ///
+    /// Enforces fail-closed bidirectional DM privacy isolation, ignores self and
+    /// `ignored_identities`, rejects blank/malformed scopes or channel IDs, and
+    /// delegates TTL clamping / expiry rejection to `mumbo_core::TypingTracker`.
+    /// Never logs DM typing events or peer identities.
+    pub fn apply_typing_event_at(&mut self, event: &TypingUpdatedEvent, now_ms: i64) -> bool {
+        let mut payload = event.typing.clone();
+        let scope = payload.scope.trim().to_string();
+        if scope != "channel" && scope != "direct" {
+            return false;
+        }
+        let sender = payload.identity.trim().to_string();
+        if sender.is_empty() {
+            return false;
+        }
+        payload.scope = scope.clone();
+        payload.identity = sender.clone();
+
+        let local_id = match self
+            .local_identity()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => id.to_string(),
+            None if scope == "direct" => return false,
+            None => String::new(),
+        };
+
+        if scope == "channel" {
+            let Some(ch) = payload
+                .channel_id
+                .as_deref()
+                .or(event.channel_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return false;
+            };
+            payload.channel_id = Some(ch);
+        } else {
+            let Some(peer) = payload
+                .peer_identity
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return false;
+            };
+            if sender != local_id && peer != local_id {
+                return false;
+            }
+            payload.peer_identity = Some(peer);
+        }
+
+        let changed =
+            self.typing_tracker
+                .apply_event(payload, &local_id, &self.ignored_identities, now_ms);
+        if changed && scope == "channel" {
+            self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Returns active non-self, non-ignored typers for `channel_id` at `now_ms`,
+    /// with display names resolved via the 5-step fallback chain:
+    /// `social_aliases -> payload display_name -> presence -> history -> identity`.
+    pub fn active_typing_for_channel_at(
+        &self,
+        channel_id: &str,
+        now_ms: i64,
+    ) -> Vec<TypingUpdatedPayload> {
+        let local_id = self.local_identity().unwrap_or("");
+        let mut tracker = self.typing_tracker.clone();
+        let mut active =
+            tracker.active_for_channel(channel_id, local_id, &self.ignored_identities, now_ms);
+        if active.is_empty() {
+            return active;
+        }
+        let history_names = self.collect_channel_history_names(channel_id);
+        let presence_names = self.collect_presence_names();
+        for payload in &mut active {
+            let resolved = resolve_reader_display_name(
+                &payload.identity,
+                payload.display_name.as_deref(),
+                &self.social_aliases,
+                &presence_names,
+                &history_names,
+            );
+            payload.display_name = Some(resolved);
+            if payload.has_avatar.is_none() {
+                if let Some(cursor) = self
+                    .channel_read_cursors
+                    .get(channel_id)
+                    .and_then(|list| list.iter().find(|c| c.identity.trim() == payload.identity))
+                {
+                    payload.has_avatar = cursor.has_avatar;
+                    if payload.avatar_etag.is_none() {
+                        payload.avatar_etag = cursor.avatar_etag.clone();
+                    }
+                }
+            }
+        }
+        active
+    }
+
+    /// Returns active non-self, non-ignored typers for DM peer `peer_identity` at
+    /// `now_ms`, with display names resolved via the 5-step fallback chain:
+    /// `social_aliases -> payload display_name -> presence -> history -> identity`.
+    pub fn active_typing_for_direct_at(
+        &self,
+        peer_identity: &str,
+        now_ms: i64,
+    ) -> Vec<TypingUpdatedPayload> {
+        let local_id = self.local_identity().unwrap_or("");
+        if local_id.is_empty() {
+            return Vec::new();
+        }
+        let mut tracker = self.typing_tracker.clone();
+        let mut active =
+            tracker.active_for_direct(peer_identity, local_id, &self.ignored_identities, now_ms);
+        if active.is_empty() {
+            return active;
+        }
+        let history_names = self.collect_direct_history_names(peer_identity);
+        let presence_names = self.collect_presence_names();
+        for payload in &mut active {
+            let resolved = resolve_reader_display_name(
+                &payload.identity,
+                payload.display_name.as_deref(),
+                &self.social_aliases,
+                &presence_names,
+                &history_names,
+            );
+            payload.display_name = Some(resolved);
+            if payload.has_avatar.is_none() {
+                if let Some(receipt) = self.direct_peer_receipts.get(&payload.identity) {
+                    payload.has_avatar = receipt.has_avatar;
+                    if payload.avatar_etag.is_none() {
+                        payload.avatar_etag = receipt.avatar_etag.clone();
+                    }
+                } else if let Some(conv) = self
+                    .direct_conversations
+                    .iter()
+                    .find(|c| c.peer_identity == payload.identity)
+                {
+                    payload.has_avatar = conv.peer_has_avatar;
+                    if payload.avatar_etag.is_none() {
+                        payload.avatar_etag = conv.peer_avatar_etag.clone();
+                    }
+                }
+            }
+        }
+        active
+    }
+
+    fn collect_presence_names(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for p in &self.presence {
+            if let Some(name) = normalize_optional_string(Some(&p.display_name)) {
+                map.insert(p.identity.trim().to_string(), name);
+            }
+        }
+        map
+    }
+
+    fn collect_channel_history_names(&self, channel_id: &str) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        if let Some(msgs) = self.messages_by_channel.get(channel_id) {
+            for msg in msgs {
+                if let Some(name) = normalize_optional_string(Some(&msg.sender_display_name)) {
+                    let id = msg.sender_identity.trim();
+                    if !id.is_empty() {
+                        map.insert(id.to_string(), name);
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    fn collect_direct_history_names(&self, peer_identity: &str) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        if let Some(msgs) = self.direct_messages_by_peer.get(peer_identity) {
+            for msg in msgs {
+                if let Some(name) = normalize_optional_string(Some(&msg.sender_display_name)) {
+                    let id = msg.sender_identity.trim();
+                    if !id.is_empty() {
+                        map.insert(id.to_string(), name);
+                    }
+                }
+            }
+        }
+        map
+    }
+
     /// Clears all DM inbox/thread/focus/mention state on disconnect or server switch.
     pub fn clear_direct_and_mention_state(&mut self) {
         self.direct_messages_by_peer.clear();
@@ -2364,6 +2622,7 @@ impl MumboSessionState {
         self.active_direct_target = None;
         self.channel_mention_counts.clear();
         self.pending_mention_notifications.clear();
+        self.typing_tracker.clear_all();
     }
 
     /// Merges an in-flight `GET /api/v1/direct-messages` snapshot only if no newer
@@ -4553,6 +4812,7 @@ impl MumboSessionState {
                 self.channel_capabilities.remove(channel_id);
                 self.live_streams_by_channel.remove(channel_id);
                 self.live_config_by_channel.remove(channel_id);
+                self.typing_tracker.clear_channel(channel_id);
                 self.presence.retain(|p| p.channel_id != *channel_id);
                 self.rebuild_filtered_tree();
                 true
@@ -4601,11 +4861,21 @@ impl MumboSessionState {
                 {
                     return false;
                 }
+                let mut core_msg = message.to_core_chat_message();
+                if core_msg
+                    .channel_id
+                    .as_deref()
+                    .is_none_or(|c| c.trim().is_empty())
+                {
+                    core_msg.channel_id = Some(channel_id.clone());
+                }
+                let local_id = self.local_identity().unwrap_or("").to_string();
+                let cleared_typing = self.typing_tracker.clear_on_message(&core_msg, &local_id);
                 let changed = self.upsert_server_message(channel_id, message, true);
                 if changed {
                     self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
                 }
-                changed
+                changed || cleared_typing
             }
             DecodedSseEvent::DirectMessageCreated { event } => {
                 // Fail-closed bidirectional participant isolation with zero logging.
@@ -4633,12 +4903,18 @@ impl MumboSessionState {
                 } else {
                     sender
                 };
+                let cleared_typing = self
+                    .typing_tracker
+                    .clear_on_message(&event.message, &local_id);
                 let dto = MessageDto::from_core_chat_message(&event.message);
                 let changed = self.upsert_direct_message(peer_id, &dto, true);
                 if changed {
                     self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
                 }
-                changed
+                changed || cleared_typing
+            }
+            DecodedSseEvent::TypingUpdated { event } => {
+                self.apply_typing_event_at(event, now_epoch_ms())
             }
             DecodedSseEvent::ReadCursorUpdated { event } => {
                 let payload = &event.read_cursor;
@@ -5254,6 +5530,7 @@ impl MumboSessionState {
         self.event_sequence_applied = 0;
         self.clear_read_receipt_state();
         self.clear_direct_and_mention_state();
+        self.typing_tracker.clear_all();
         self.api_client = None;
         self.active_bookmark = None;
         self.server_info = None;
@@ -5406,6 +5683,21 @@ impl MumboSessionState {
             let _ = self.force_release_ptt(PttReleaseReason::MutedOrDeafened);
         }
         self.voice.set_muted(next)?;
+        // Muting stopped transmission. Resume only on the current ready
+        // voice-activity session; PTT still requires another key press.
+        if !next
+            && !self.voice.is_muted()
+            && !self.voice.is_deafened()
+            && self.transmit_mode == TransmitMode::VoiceActivity
+            && self.switch_status.phase == ChannelSwitchPhase::Ready
+            && matches!(
+                self.voice.connection_state(),
+                VoiceConnectionState::Connected { .. }
+            )
+        {
+            self.voice.set_transmitting(true)?;
+            self.sync_local_speaking_context();
+        }
         Ok(self.voice.is_muted())
     }
 
@@ -5548,7 +5840,17 @@ impl MumboSessionState {
             ignored_identities: self.ignored_identities.clone(),
             channel_read_cursors: self.channel_read_cursors.clone(),
             direct_peer_receipts: self.direct_peer_receipts.clone(),
-            social_aliases: HashMap::new(),
+            social_aliases: self.social_aliases.clone(),
+            active_typers: {
+                let now_ms = now_epoch_ms();
+                if let Some(ref target) = self.active_direct_target {
+                    self.active_typing_for_direct_at(&target.identity, now_ms)
+                } else if let Some(ref ch_id) = self.selected_channel_id {
+                    self.active_typing_for_channel_at(ch_id, now_ms)
+                } else {
+                    Vec::new()
+                }
+            },
             session_scope_generation: self.session_scope_generation,
             event_sequence_applied: self.event_sequence_applied,
             server_key: self.server_key(),
@@ -5650,6 +5952,304 @@ pub fn filter_channels_preserving_ancestors(channels: &[Channel], query: &str) -
         .filter(|c| keep.contains(c.id.as_str()))
         .cloned()
         .collect()
+}
+
+/// Returns current wall-clock Unix epoch time in milliseconds.
+pub(crate) fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// Lightweight audio-meter payload delivered on meter-only 50 ms ticks
+/// without cloning messages, channels, presence, or read cursors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioMeterSnapshot {
+    pub in_voice: bool,
+    pub is_muted: bool,
+    pub is_deafened: bool,
+    pub local_mic_preview_active: bool,
+    pub local_mic_preview_level: f32,
+    pub local_input_monitor_level: f32,
+    pub local_input_monitor_dbfs: f32,
+    pub local_audio_level: f32,
+    pub mic_preview_error: Option<String>,
+    pub loopback_mode: crate::voice::LoopbackMode,
+    pub loopback_rtt_ms: Option<u32>,
+}
+
+impl AudioMeterSnapshot {
+    pub fn from_snapshot(s: &SessionSnapshot) -> Self {
+        Self {
+            in_voice: matches!(s.voice_state, VoiceConnectionState::Connected { .. }),
+            is_muted: s.is_muted,
+            is_deafened: s.is_deafened,
+            local_mic_preview_active: s.local_mic_preview_active,
+            local_mic_preview_level: s.local_mic_preview_level,
+            local_input_monitor_level: s.local_input_monitor_level,
+            local_input_monitor_dbfs: s.local_input_monitor_dbfs,
+            local_audio_level: s.local_audio_level,
+            mic_preview_error: s.mic_preview_error.clone(),
+            loopback_mode: s.loopback.mode,
+            loopback_rtt_ms: s.loopback.telemetry.as_ref().and_then(|t| t.rtt_ms),
+        }
+    }
+
+    pub fn level_changed(&self, other: &Self) -> bool {
+        (self.local_mic_preview_level - other.local_mic_preview_level).abs() > 0.002
+            || (self.local_input_monitor_level - other.local_input_monitor_level).abs() > 0.002
+            || (self.local_input_monitor_dbfs - other.local_input_monitor_dbfs).abs() > 0.1
+            || (self.local_audio_level - other.local_audio_level).abs() > 0.002
+            || self.loopback_rtt_ms != other.loopback_rtt_ms
+    }
+}
+
+/// Minimal speaking/mute/deafen projection of a voice participant for leaf-only updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParticipantSpeakingState {
+    pub identity: String,
+    pub is_local: bool,
+    pub is_speaking: bool,
+    pub is_muted: bool,
+    pub is_deafened: bool,
+}
+
+/// Compact voice-polling fingerprint compared on every 50 ms UI tick to avoid
+/// cloning full `SessionSnapshot` timelines when only meters/speaking changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoicePollTelemetry {
+    pub meter: AudioMeterSnapshot,
+    pub voice_state: VoiceConnectionState,
+    pub active_channel_id: Option<String>,
+    pub is_transmitting: bool,
+    pub local_speaking: bool,
+    pub participants: Vec<ParticipantSpeakingState>,
+    pub participant_membership: Vec<(String, String, bool)>,
+    pub ptt_backend: PttBackend,
+    pub loopback_uplink_paused: bool,
+    pub switch_status: ChannelSwitchStatus,
+    pub is_refreshing: bool,
+    pub live_streams_by_channel: HashMap<String, Vec<LiveStream>>,
+    pub live_config_by_channel: HashMap<String, ChannelLiveConfig>,
+    pub watched_stream_id: Option<String>,
+    pub subscribed_stream_ids: Vec<String>,
+    pub has_ephemeral_whip_session: bool,
+    pub live_tracks: LiveTracksSnapshot,
+    pub live_error: Option<String>,
+}
+
+/// Classification of what changed between two 50 ms voice poll ticks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VoicePollDelta {
+    Unchanged,
+    MeterOnly(AudioMeterSnapshot),
+    SpeakingOnly {
+        meter: AudioMeterSnapshot,
+        active_channel_id: Option<String>,
+        local_speaking: bool,
+        participants: Vec<ParticipantSpeakingState>,
+    },
+    SnapshotRequired,
+}
+
+impl VoicePollTelemetry {
+    pub fn from_snapshot(s: &SessionSnapshot) -> Self {
+        let mut participants: Vec<ParticipantSpeakingState> = s
+            .local_participants
+            .iter()
+            .map(|p| ParticipantSpeakingState {
+                identity: p.identity.clone(),
+                is_local: p.is_local,
+                is_speaking: if p.is_local {
+                    s.local_speaking
+                } else {
+                    p.is_speaking
+                },
+                is_muted: p.is_muted,
+                is_deafened: p.is_deafened,
+            })
+            .collect();
+        participants.sort_by(|a, b| {
+            a.identity
+                .cmp(&b.identity)
+                .then(a.is_local.cmp(&b.is_local))
+        });
+        let mut participant_membership: Vec<(String, String, bool)> = s
+            .local_participants
+            .iter()
+            .map(|p| (p.identity.clone(), p.display_name.clone(), p.is_local))
+            .collect();
+        participant_membership.sort();
+        Self {
+            meter: AudioMeterSnapshot::from_snapshot(s),
+            voice_state: s.voice_state.clone(),
+            active_channel_id: s.active_channel_id.clone(),
+            is_transmitting: s.is_transmitting,
+            local_speaking: s.local_speaking,
+            participants,
+            participant_membership,
+            ptt_backend: s.ptt_backend,
+            loopback_uplink_paused: s.loopback.uplink_paused,
+            switch_status: s.switch_status.clone(),
+            is_refreshing: s.is_refreshing,
+            live_streams_by_channel: s.live_streams_by_channel.clone(),
+            live_config_by_channel: s.live_config_by_channel.clone(),
+            watched_stream_id: s.watched_stream_id.clone(),
+            subscribed_stream_ids: s.subscribed_stream_ids.clone(),
+            has_ephemeral_whip_session: s.has_ephemeral_whip_session,
+            live_tracks: s.live_tracks.clone(),
+            live_error: s.live_error.clone(),
+        }
+    }
+
+    pub fn diff(&self, next: &Self) -> VoicePollDelta {
+        let structural_changed = self.voice_state != next.voice_state
+            || self.active_channel_id != next.active_channel_id
+            || self.is_transmitting != next.is_transmitting
+            || self.participant_membership != next.participant_membership
+            || self.ptt_backend != next.ptt_backend
+            || self.meter.local_mic_preview_active != next.meter.local_mic_preview_active
+            || self.meter.mic_preview_error != next.meter.mic_preview_error
+            || self.meter.loopback_mode != next.meter.loopback_mode
+            || self.loopback_uplink_paused != next.loopback_uplink_paused
+            || self.switch_status != next.switch_status
+            || self.is_refreshing != next.is_refreshing
+            || self.live_streams_by_channel != next.live_streams_by_channel
+            || self.live_config_by_channel != next.live_config_by_channel
+            || self.watched_stream_id != next.watched_stream_id
+            || self.subscribed_stream_ids != next.subscribed_stream_ids
+            || self.has_ephemeral_whip_session != next.has_ephemeral_whip_session
+            || self.live_tracks != next.live_tracks
+            || self.live_error != next.live_error
+            || self.meter.is_muted != next.meter.is_muted
+            || self.meter.is_deafened != next.meter.is_deafened;
+        if structural_changed {
+            return VoicePollDelta::SnapshotRequired;
+        }
+        let speaking_changed =
+            self.local_speaking != next.local_speaking || self.participants != next.participants;
+        if speaking_changed {
+            return VoicePollDelta::SpeakingOnly {
+                meter: next.meter.clone(),
+                active_channel_id: next.active_channel_id.clone(),
+                local_speaking: next.local_speaking,
+                participants: next.participants.clone(),
+            };
+        }
+        if self.meter.level_changed(&next.meter) {
+            return VoicePollDelta::MeterOnly(next.meter.clone());
+        }
+        VoicePollDelta::Unchanged
+    }
+}
+
+impl MumboSessionState {
+    /// Captures lightweight voice telemetry without cloning messages, channels,
+    /// presence lists, or read cursors.
+    pub fn voice_poll_telemetry(&self) -> VoicePollTelemetry {
+        let loopback = self.voice.loopback_state();
+        let ptt_active = self.is_ptt_active();
+        let voice_connected = self.is_connected
+            && matches!(
+                self.voice.connection_state(),
+                VoiceConnectionState::Connected { .. }
+            );
+        let transport_local_speaking = self
+            .voice
+            .participants()
+            .iter()
+            .find(|p| p.is_local)
+            .is_some_and(|p| p.is_speaking);
+        let local_gate_open = self
+            .local_gate_open_override
+            .unwrap_or(transport_local_speaking);
+        let local_speaking = resolve_local_speaking(LocalSpeakingInputs {
+            connected: voice_connected,
+            is_muted: self.voice.is_muted(),
+            is_deafened: self.voice.is_deafened(),
+            transmitting: self.voice.is_transmitting(),
+            loopback_active: loopback.mode.is_active() || loopback.uplink_paused,
+            transmit_mode: self.transmit_mode.to_voice_mode(),
+            ptt_active,
+            processor_active: self.local_processor_active,
+            gate_open: local_gate_open && transport_local_speaking,
+        });
+        let mut participants: Vec<ParticipantSpeakingState> = self
+            .voice
+            .participants()
+            .iter()
+            .map(|p| ParticipantSpeakingState {
+                identity: p.identity.clone(),
+                is_local: p.is_local,
+                is_speaking: if p.is_local {
+                    local_speaking
+                } else {
+                    p.is_speaking
+                },
+                is_muted: p.is_muted,
+                is_deafened: p.is_deafened,
+            })
+            .collect();
+        participants.sort_by(|a, b| {
+            a.identity
+                .cmp(&b.identity)
+                .then(a.is_local.cmp(&b.is_local))
+        });
+        let mut participant_membership: Vec<(String, String, bool)> = self
+            .voice
+            .participants()
+            .iter()
+            .map(|p| (p.identity.clone(), p.display_name.clone(), p.is_local))
+            .collect();
+        participant_membership.sort();
+        VoicePollTelemetry {
+            meter: AudioMeterSnapshot {
+                in_voice: matches!(
+                    self.voice.connection_state(),
+                    VoiceConnectionState::Connected { .. }
+                ),
+                is_muted: self.voice.is_muted(),
+                is_deafened: self.voice.is_deafened(),
+                local_mic_preview_active: self.voice.is_local_mic_preview_active(),
+                local_mic_preview_level: self.voice.local_mic_preview_level(),
+                local_input_monitor_level: self.voice.local_input_monitor_level(),
+                local_input_monitor_dbfs: self.voice.local_input_monitor_dbfs(),
+                local_audio_level: self.voice.local_audio_level(),
+                mic_preview_error: self.mic_preview_error.clone(),
+                loopback_mode: loopback.mode,
+                loopback_rtt_ms: loopback.telemetry.as_ref().and_then(|t| t.rtt_ms),
+            },
+            voice_state: self.voice.connection_state().clone(),
+            active_channel_id: self.voice.active_channel_id().map(str::to_string),
+            is_transmitting: self.voice.is_transmitting(),
+            local_speaking,
+            participants,
+            participant_membership,
+            ptt_backend: self.ptt_backend(),
+            loopback_uplink_paused: loopback.uplink_paused,
+            switch_status: self.switch_status.clone(),
+            is_refreshing: self.is_refreshing,
+            live_streams_by_channel: self.live_streams_by_channel.clone(),
+            live_config_by_channel: self.live_config_by_channel.clone(),
+            watched_stream_id: self.watched_stream_id.clone(),
+            subscribed_stream_ids: self.subscribed_stream_ids.clone(),
+            has_ephemeral_whip_session: self.ephemeral_whip_session.is_some(),
+            live_tracks: self.voice.live_tracks_snapshot(),
+            live_error: self.live_error.clone(),
+        }
+    }
+
+    /// Computes the minimal [`VoicePollDelta`] relative to `prev` without building
+    /// a full [`SessionSnapshot`].
+    pub fn poll_voice_delta(
+        &self,
+        prev: &VoicePollTelemetry,
+    ) -> (VoicePollDelta, VoicePollTelemetry) {
+        let next = self.voice_poll_telemetry();
+        let delta = prev.diff(&next);
+        (delta, next)
+    }
 }
 
 #[cfg(test)]
@@ -6541,6 +7141,7 @@ mod tests {
         assert!(session.toggle_mute().expect("mute"));
         assert!(!session.is_transmitting());
         assert!(!session.toggle_mute().expect("unmute"));
+        assert!(!session.is_transmitting());
 
         // Disconnect forces PTT release.
         session
@@ -6727,6 +7328,8 @@ mod tests {
             room_name: "mumbo-ch-1".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
             allow_screen_share: true,
             allow_video: true,
             e2ee_enabled: false,
@@ -6765,6 +7368,14 @@ mod tests {
             size_bytes: 54321,
             url: format!("/api/v1/attachments/{valid_id}?variant=original"),
             thumb_url: format!("/api/v1/attachments/{valid_id}?variant=thumb"),
+            is_hdr: Some(true),
+            hdr_format: Some("gain_map_jpeg".to_string()),
+            media_kind: Some("live_photo".to_string()),
+            live_video_mime_type: Some("video/mp4".to_string()),
+            live_video_size_bytes: Some(12345),
+            live_video_etag: Some("\"lv1\"".to_string()),
+            live_video_duration_ms: Some(1800),
+            live_video_url: Some(format!("/api/v1/attachments/{valid_id}?variant=live_video")),
             created_at: "2026-12-25T00:00:00Z".to_string(),
             expires_at: None,
         });
@@ -6846,6 +7457,8 @@ mod tests {
             room_name: room.to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
             allow_screen_share: true,
             allow_video: true,
             e2ee_enabled: false,
@@ -6965,6 +7578,8 @@ mod tests {
             room_name: "mumbo-studio-a".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
             allow_screen_share: true,
             allow_video: true,
             e2ee_enabled: false,
@@ -7052,6 +7667,8 @@ mod tests {
             room_name: "mumbo-studio".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
             allow_screen_share: true,
             allow_video: true,
             e2ee_enabled: false,
@@ -7716,20 +8333,33 @@ mod tests {
 
 /// Top pull-down / overscroll threshold (px) that reveals the hidden capsule search bar.
 pub const SIDEBAR_SEARCH_PULL_THRESHOLD_PX: f64 = 28.0;
+/// Pull-up threshold (px) that dismisses an empty sidebar search bar.
+pub const SIDEBAR_SEARCH_PULL_DISMISS_THRESHOLD_PX: f64 = 18.0;
+/// Transition cooldown (ms) preventing momentum trackpad bounce between hidden and revealed.
+pub const SIDEBAR_SEARCH_PULL_COOLDOWN_MS: u64 = 280;
 
 /// Hidden-by-default collapsible capsule search bar state machine matching
-/// `docs/ui-reference/neomumble-chrome-v3/README.md`.
+/// `docs/ui-reference/neomumble-chrome-v3/README.md` and Apple `#610` cooldown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SidebarSearchState {
     pub query: String,
     pub is_focused: bool,
     pub is_revealed: bool,
+    last_transition_ms: Option<u64>,
 }
 
 impl SidebarSearchState {
     /// Returns whether the search capsule should currently be revealed (`> 0px` height).
     pub fn should_show(&self) -> bool {
         self.is_revealed || self.is_focused || !self.query.is_empty()
+    }
+
+    /// Returns `true` when enough time has elapsed since the previous pull transition.
+    pub fn can_transition_at(&self, now_ms: u64) -> bool {
+        match self.last_transition_ms {
+            Some(prev) => now_ms.saturating_sub(prev) >= SIDEBAR_SEARCH_PULL_COOLDOWN_MS,
+            None => true,
+        }
     }
 
     /// Reveals the capsule when top pull-down / overscroll reaches `>= 28px`.
@@ -7741,6 +8371,26 @@ impl SidebarSearchState {
             return was_hidden;
         }
         false
+    }
+
+    /// Cooldown-guarded top pull-down reveal (prevents trackpad momentum oscillation).
+    pub fn reveal_from_pull_at(&mut self, overscroll_px: f64, now_ms: u64) -> bool {
+        if !self.can_transition_at(now_ms) {
+            return false;
+        }
+        if self.reveal_from_pull(overscroll_px) {
+            self.last_transition_ms = Some(now_ms);
+            return true;
+        }
+        false
+    }
+
+    /// Cooldown-guarded pull-up dismiss when empty and unfocused.
+    pub fn dismiss_from_pull_at(&mut self, pull_up_px: f64, now_ms: u64) -> bool {
+        if !pull_up_px.is_finite() || pull_up_px < SIDEBAR_SEARCH_PULL_DISMISS_THRESHOLD_PX {
+            return false;
+        }
+        self.dismiss_if_empty_at(now_ms)
     }
 
     /// Reveals and focuses the capsule when the user presses `Ctrl+F`.
@@ -7773,11 +8423,26 @@ impl SidebarSearchState {
         }
     }
 
+    /// Cooldown-guarded collapse when empty and unfocused.
+    pub fn dismiss_if_empty_at(&mut self, now_ms: u64) -> bool {
+        if !self.should_show() || !self.query.is_empty() || self.is_focused {
+            return false;
+        }
+        if !self.can_transition_at(now_ms) {
+            return false;
+        }
+        self.is_focused = false;
+        self.is_revealed = false;
+        self.last_transition_ms = Some(now_ms);
+        true
+    }
+
     /// Clears query text and immediately collapses and blurs the search bar (`Escape`).
     pub fn clear_and_dismiss(&mut self) {
         self.query.clear();
         self.is_focused = false;
         self.is_revealed = false;
+        self.last_transition_ms = None;
     }
 
     /// Resets search bar state on disconnect.
@@ -8132,6 +8797,33 @@ mod v3_chrome_tests {
         assert!(!s.should_show());
         assert!(!s.is_focused);
         assert!(s.query.is_empty());
+    }
+
+    #[test]
+    fn sidebar_search_pull_cooldown_prevents_momentum_bounce() {
+        let mut s = SidebarSearchState::default();
+        assert!(s.reveal_from_pull_at(SIDEBAR_SEARCH_PULL_THRESHOLD_PX, 1000));
+        assert!(s.should_show());
+
+        // Immediate pull-up inside 280ms cooldown is suppressed.
+        assert!(!s.dismiss_from_pull_at(SIDEBAR_SEARCH_PULL_DISMISS_THRESHOLD_PX, 1100));
+        assert!(s.should_show());
+
+        // Sub-threshold pull-up after cooldown stays open.
+        assert!(!s.dismiss_from_pull_at(10.0, 1400));
+        assert!(s.should_show());
+
+        // >= 18px pull-up after cooldown collapses cleanly.
+        assert!(s.dismiss_from_pull_at(SIDEBAR_SEARCH_PULL_DISMISS_THRESHOLD_PX, 1400));
+        assert!(!s.should_show());
+
+        // Immediate re-reveal inside 280ms cooldown is suppressed.
+        assert!(!s.reveal_from_pull_at(SIDEBAR_SEARCH_PULL_THRESHOLD_PX, 1550));
+        assert!(!s.should_show());
+
+        // After cooldown elapses, pull-down reveals again.
+        assert!(s.reveal_from_pull_at(SIDEBAR_SEARCH_PULL_THRESHOLD_PX, 1700));
+        assert!(s.should_show());
     }
 
     #[test]
@@ -8606,6 +9298,8 @@ mod join_latency_tests {
             room_name: "mumbo-ch-1".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
             allow_screen_share: true,
             allow_video: true,
             e2ee_enabled: false,
@@ -8653,6 +9347,10 @@ mod join_latency_tests {
             .expect("voice activity enables transmit"));
         assert!(session.snapshot().is_transmitting);
         assert!(session.last_join_timing().mic_publish_ms.is_some());
+        assert!(session.toggle_mute().expect("mute"));
+        assert!(!session.snapshot().is_transmitting);
+        assert!(!session.toggle_mute().expect("unmute"));
+        assert!(session.snapshot().is_transmitting);
     }
 
     #[test]
@@ -8727,6 +9425,8 @@ mod join_latency_tests {
             room_name: "mumbo-ch-1".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
             allow_screen_share: true,
             allow_video: true,
             e2ee_enabled: false,
@@ -9018,5 +9718,455 @@ mod join_latency_tests {
         // Viewing channel clears mention badge.
         session.set_selected_channel_id(Some("studio".to_string()));
         assert_eq!(session.channel_mention_count("studio"), 0);
+    }
+
+    #[test]
+    fn retention_policy_and_dm_attachment_metadata_clear_on_disconnect() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let bookmark = ServerBookmark {
+            id: "studio".to_string(),
+            name: "Studio".to_string(),
+            base_url: "http://127.0.0.1:8080".to_string(),
+            identity: "jordan".to_string(),
+            display_name: "Jordan".to_string(),
+        };
+        let info = ServerInfo {
+            name: "Studio".to_string(),
+            version: "1.0.0".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "wss://live.example.com".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 1,
+            mcp_endpoint: None,
+        };
+        let ch = Channel {
+            id: "root".to_string(),
+            parent_id: None,
+            name: "Lobby".to_string(),
+            description: String::new(),
+            position: 0,
+            max_users: 0,
+            temporary: false,
+            has_password: false,
+            allow_screen_share: true,
+            allow_video: true,
+            room_name: "mumbo-root".to_string(),
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+            my_permissions: None,
+        };
+        let client = MumboApiClient::new("http://127.0.0.1:8080").unwrap();
+        session
+            .apply_connected(client, bookmark, info, vec![ch], Vec::new(), 12)
+            .expect("connected");
+        session.set_server_capabilities(ServerCapabilities {
+            server_loopback_enabled: Some(true),
+            retention_policy: Some(crate::api::RetentionPolicyInfo {
+                message_retention_seconds: 2_592_000,
+                attachment_retention_seconds: 604_800,
+                max_retention_seconds: 7_776_000,
+            }),
+        });
+
+        assert_eq!(session.attachment_retention_seconds(), Some(604_800));
+        assert_eq!(
+            session.snapshot().attachment_retention_seconds(),
+            Some(604_800)
+        );
+
+        let dm_att_id = "att_fedcba9876543210fedcba9876543210";
+        session.record_attachment_metadata(AttachmentResponse {
+            id: dm_att_id.to_string(),
+            mime_type: "image/jpeg".to_string(),
+            width: 800,
+            height: 600,
+            size_bytes: 2048,
+            url: format!("/api/v1/attachments/{dm_att_id}?variant=original"),
+            thumb_url: format!("/api/v1/attachments/{dm_att_id}?variant=thumb"),
+            is_hdr: Some(true),
+            hdr_format: Some("gain_map_jpeg".to_string()),
+            media_kind: Some("live_photo".to_string()),
+            live_video_mime_type: Some("video/mp4".to_string()),
+            live_video_size_bytes: Some(512),
+            live_video_etag: None,
+            live_video_duration_ms: Some(1200),
+            live_video_url: Some(format!(
+                "/api/v1/attachments/{dm_att_id}?variant=live_video"
+            )),
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+            expires_at: None,
+        });
+        assert!(session
+            .attachment_metadata(dm_att_id)
+            .is_some_and(AttachmentResponse::is_live_photo));
+
+        session.disconnect().expect("disconnect");
+        assert_eq!(session.attachment_retention_seconds(), None);
+        assert!(session.attachment_metadata(dm_att_id).is_none());
+        assert!(!session.is_voice_connected());
+    }
+
+    #[test]
+    fn typing_tracker_enforces_dm_privacy_ignores_ttl_clear_and_name_fallback() {
+        let base_ms = mumbo_core::channel_switch::parse_rfc3339_millis("2026-12-26T09:00:00Z")
+            .expect("valid timestamp");
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let bookmark = ServerBookmark {
+            id: "local".to_string(),
+            name: "Local".to_string(),
+            base_url: "http://127.0.0.1:8080".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+        };
+        let info = ServerInfo {
+            name: "Mumbo".to_string(),
+            version: "0.1.0".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "ws://127.0.0.1:7880".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 1,
+            mcp_endpoint: None,
+        };
+        let root = Channel {
+            id: "root".to_string(),
+            parent_id: None,
+            name: "General".to_string(),
+            description: String::new(),
+            position: 0,
+            max_users: 0,
+            temporary: false,
+            has_password: false,
+            allow_screen_share: true,
+            allow_video: true,
+            room_name: "mumbo-root".to_string(),
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+            my_permissions: None,
+        };
+        let client = MumboApiClient::new("http://127.0.0.1:8080").unwrap();
+        session
+            .apply_connected(client, bookmark, info, vec![root], Vec::new(), 0)
+            .expect("connect");
+
+        let make_ch_event = |identity: &str,
+                             channel_id: &str,
+                             is_typing: bool,
+                             display_name: Option<&str>,
+                             expires_at: Option<&str>| {
+            TypingUpdatedEvent {
+                id: 0,
+                timestamp: "2026-12-26T09:00:00Z".to_string(),
+                event_type: mumbo_core::TYPING_UPDATED_EVENT_TYPE.to_string(),
+                channel_id: Some(channel_id.to_string()),
+                room_name: Some(format!("mumbo-{channel_id}")),
+                identity: Some(identity.to_string()),
+                typing: TypingUpdatedPayload {
+                    scope: "channel".to_string(),
+                    identity: identity.to_string(),
+                    channel_id: Some(channel_id.to_string()),
+                    peer_identity: None,
+                    is_typing,
+                    expires_at: expires_at.map(str::to_string),
+                    updated_at: "2026-12-26T09:00:00Z".to_string(),
+                    display_name: display_name.map(str::to_string),
+                    has_avatar: Some(false),
+                    avatar_etag: None,
+                },
+            }
+        };
+
+        // Ignore self and ignored_identities.
+        assert!(!session.apply_typing_event_at(
+            &make_ch_event("alice", "root", true, Some("Alice"), None),
+            base_ms
+        ));
+        session.set_identity_ignored("eve", true);
+        assert!(!session.apply_typing_event_at(
+            &make_ch_event("eve", "root", true, Some("Eve"), None),
+            base_ms
+        ));
+
+        // Reject malformed scopes and blank channel_id.
+        let mut bad_scope = make_ch_event("bob", "root", true, Some("Bob"), None);
+        bad_scope.typing.scope = "unknown".to_string();
+        assert!(!session.apply_typing_event_at(&bad_scope, base_ms));
+        let mut blank_ch = make_ch_event("bob", "", true, Some("Bob"), None);
+        blank_ch.channel_id = None;
+        blank_ch.typing.channel_id = Some("  ".to_string());
+        assert!(!session.apply_typing_event_at(&blank_ch, base_ms));
+
+        // Expired expires_at rejected immediately.
+        assert!(!session.apply_typing_event_at(
+            &make_ch_event(
+                "bob",
+                "root",
+                true,
+                Some("Bob"),
+                Some("2026-12-26T08:59:59Z")
+            ),
+            base_ms
+        ));
+
+        // TTL clamping: 500ms future gets clamped up to 2_000ms; 60s future clamped down to 10_000ms.
+        assert!(session.apply_typing_event_at(
+            &make_ch_event("bob", "root", true, None, Some("2026-12-26T09:00:00.500Z")),
+            base_ms
+        ));
+        assert_eq!(
+            session
+                .active_typing_for_channel_at("root", base_ms + 1_500)
+                .len(),
+            1
+        );
+        assert!(session.prune_expired_typing(base_ms + 2_000));
+        assert!(session
+            .active_typing_for_channel_at("root", base_ms + 2_000)
+            .is_empty());
+
+        assert!(session.apply_typing_event_at(
+            &make_ch_event("bob", "root", true, None, Some("2026-12-26T09:01:00Z")),
+            base_ms
+        ));
+        assert_eq!(
+            session
+                .active_typing_for_channel_at("root", base_ms + 9_999)
+                .len(),
+            1
+        );
+        assert!(session.prune_expired_typing(base_ms + 10_000));
+
+        // 5-step fallback name chain: alias -> payload -> presence -> history -> identity.
+        assert!(session
+            .apply_typing_event_at(&make_ch_event("carol", "root", true, None, None), base_ms));
+        assert_eq!(
+            session.active_typing_for_channel_at("root", base_ms)[0]
+                .display_name
+                .as_deref(),
+            Some("carol")
+        );
+        let _ = session.upsert_server_message(
+            "root",
+            &MessageDto {
+                id: "m-hist".to_string(),
+                seq: 1,
+                client_msg_id: "c-hist".to_string(),
+                scope: crate::attachments::MessageScope::Channel,
+                channel_id: Some("root".to_string()),
+                sender_identity: "carol".to_string(),
+                sender_display_name: "Carol Hist".to_string(),
+                recipient_identity: None,
+                body: "hi".to_string(),
+                format: crate::attachments::MessageFormat::Plain,
+                reply_to_id: None,
+                tree_root_id: None,
+                attachment_ids: Vec::new(),
+                mention_identities: Vec::new(),
+                mention_all: false,
+                created_at: "2026-12-26T08:59:00Z".to_string(),
+            },
+            false,
+        );
+        assert_eq!(
+            session.active_typing_for_channel_at("root", base_ms)[0]
+                .display_name
+                .as_deref(),
+            Some("Carol Hist")
+        );
+        session.presence.push(PresenceParticipant {
+            identity: "carol".to_string(),
+            display_name: "Carol Live".to_string(),
+            channel_id: "root".to_string(),
+            room_name: "mumbo-root".to_string(),
+            is_muted: false,
+            server_muted: false,
+            server_deafened: false,
+            joined_at: "2026-12-26T08:58:00Z".to_string(),
+        });
+        assert_eq!(
+            session.active_typing_for_channel_at("root", base_ms)[0]
+                .display_name
+                .as_deref(),
+            Some("Carol Live")
+        );
+        assert!(session.apply_typing_event_at(
+            &make_ch_event("carol", "root", true, Some("Carol Payload"), None),
+            base_ms
+        ));
+        assert_eq!(
+            session.active_typing_for_channel_at("root", base_ms)[0]
+                .display_name
+                .as_deref(),
+            Some("Carol Payload")
+        );
+        session.set_social_alias("carol", Some("Carol Alias"));
+        assert_eq!(
+            session.active_typing_for_channel_at("root", base_ms)[0]
+                .display_name
+                .as_deref(),
+            Some("Carol Alias")
+        );
+
+        // message_created immediately clears channel typing for sender.
+        assert!(session.apply_sse_event(&DecodedSseEvent::MessageCreated {
+            id: 5,
+            channel_id: "root".to_string(),
+            message: MessageDto {
+                id: "m-clear".to_string(),
+                seq: 2,
+                client_msg_id: "c-clear".to_string(),
+                scope: crate::attachments::MessageScope::Channel,
+                channel_id: Some("root".to_string()),
+                sender_identity: "carol".to_string(),
+                sender_display_name: "Carol".to_string(),
+                recipient_identity: None,
+                body: "sent!".to_string(),
+                format: crate::attachments::MessageFormat::Plain,
+                reply_to_id: None,
+                tree_root_id: None,
+                attachment_ids: Vec::new(),
+                mention_identities: Vec::new(),
+                mention_all: false,
+                created_at: "2026-12-26T09:00:01Z".to_string(),
+            },
+        }));
+        assert!(session
+            .active_typing_for_channel_at("root", base_ms)
+            .is_empty());
+
+        // Fail-closed bidirectional DM guard rejects third-party DM typing events.
+        let third_party_dm = TypingUpdatedEvent {
+            id: 0,
+            timestamp: "2026-12-26T09:00:00Z".to_string(),
+            event_type: mumbo_core::TYPING_UPDATED_EVENT_TYPE.to_string(),
+            channel_id: None,
+            room_name: None,
+            identity: Some("bob".to_string()),
+            typing: TypingUpdatedPayload {
+                scope: "direct".to_string(),
+                identity: "bob".to_string(),
+                channel_id: None,
+                peer_identity: Some("carol".to_string()),
+                is_typing: true,
+                expires_at: None,
+                updated_at: "2026-12-26T09:00:00Z".to_string(),
+                display_name: Some("Bob".to_string()),
+                has_avatar: Some(false),
+                avatar_etag: None,
+            },
+        };
+        assert!(!session.apply_typing_event_at(&third_party_dm, base_ms));
+
+        let valid_dm = TypingUpdatedEvent {
+            id: 0,
+            timestamp: "2026-12-26T09:00:00Z".to_string(),
+            event_type: mumbo_core::TYPING_UPDATED_EVENT_TYPE.to_string(),
+            channel_id: None,
+            room_name: None,
+            identity: Some("secret_peer".to_string()),
+            typing: TypingUpdatedPayload {
+                scope: "direct".to_string(),
+                identity: "secret_peer".to_string(),
+                channel_id: None,
+                peer_identity: Some("alice".to_string()),
+                is_typing: true,
+                expires_at: None,
+                updated_at: "2026-12-26T09:00:00Z".to_string(),
+                display_name: Some("Secret Name".to_string()),
+                has_avatar: Some(false),
+                avatar_etag: None,
+            },
+        };
+        let redacted = format!("{valid_dm:?}");
+        assert!(!redacted.contains("secret_peer"));
+        assert!(!redacted.contains("Secret Name"));
+        assert!(!redacted.contains("alice"));
+
+        assert!(session.apply_typing_event_at(&valid_dm, base_ms));
+        assert_eq!(
+            session
+                .active_typing_for_direct_at("secret_peer", base_ms)
+                .len(),
+            1
+        );
+
+        // direct_message_created clears DM typing immediately.
+        assert!(
+            session.apply_sse_event(&DecodedSseEvent::DirectMessageCreated {
+                event: mumbo_core::DirectMessageCreatedEvent {
+                    id: 0,
+                    timestamp: "2026-12-26T09:00:01Z".to_string(),
+                    event_type: mumbo_core::DIRECT_MESSAGE_CREATED_EVENT_TYPE.to_string(),
+                    identity: Some("alice".to_string()),
+                    message: ChatMessage {
+                        id: "dm-1".to_string(),
+                        seq: 1,
+                        client_msg_id: "c-dm-1".to_string(),
+                        scope: MessageScope::Direct,
+                        channel_id: None,
+                        sender_identity: "secret_peer".to_string(),
+                        sender_display_name: Some("Secret Name".to_string()),
+                        recipient_identity: Some("alice".to_string()),
+                        body: "hello".to_string(),
+                        format: MessageFormat::Plain,
+                        reply_to_id: None,
+                        tree_root_id: None,
+                        attachment_ids: Vec::new(),
+                        mention_identities: Vec::new(),
+                        mention_all: false,
+                        created_at: "2026-12-26T09:00:01Z".to_string(),
+                    },
+                },
+            })
+        );
+        assert!(session
+            .active_typing_for_direct_at("secret_peer", base_ms)
+            .is_empty());
+
+        // disconnect() wipes all tracked typing entries.
+        assert!(session.apply_typing_event_at(&valid_dm, base_ms));
+        assert!(session.apply_typing_event_at(
+            &make_ch_event("bob", "root", true, Some("Bob"), None),
+            base_ms
+        ));
+        session.disconnect().expect("disconnect");
+        assert!(session
+            .active_typing_for_channel_at("root", base_ms)
+            .is_empty());
+        assert!(session
+            .active_typing_for_direct_at("secret_peer", base_ms)
+            .is_empty());
+    }
+
+    #[test]
+    fn voice_poll_telemetry_separates_meter_speaking_and_structural_deltas() {
+        let session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let base = session.voice_poll_telemetry();
+        let (d0, _) = session.poll_voice_delta(&base);
+        assert_eq!(d0, VoicePollDelta::Unchanged);
+
+        let mut meter_next = base.clone();
+        meter_next.meter.local_input_monitor_level = 0.25;
+        assert!(matches!(
+            base.diff(&meter_next),
+            VoicePollDelta::MeterOnly(_)
+        ));
+
+        let mut speak_next = meter_next.clone();
+        speak_next.local_speaking = true;
+        assert!(matches!(
+            base.diff(&speak_next),
+            VoicePollDelta::SpeakingOnly {
+                local_speaking: true,
+                ..
+            }
+        ));
+
+        let mut member_next = base.clone();
+        member_next
+            .participant_membership
+            .push(("bob".to_string(), "Bob".to_string(), false));
+        assert_eq!(base.diff(&member_next), VoicePollDelta::SnapshotRequired);
     }
 }

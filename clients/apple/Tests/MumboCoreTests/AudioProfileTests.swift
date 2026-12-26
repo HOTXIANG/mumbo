@@ -177,6 +177,28 @@ final class AudioProfileTests: XCTestCase {
         XCTAssertTrue(transport.audioProcessingConfig.dtx)
     }
 
+    func testLowBandwidthCannotBeRelaxedByServerPresetOrUserPreferences() {
+        let oversized = AudioProfilePreset(
+            profile: .lowBandwidth, maxBitrateBps: 128_000, stereo: false, dtx: true, red: true,
+            recommendedAEC: true, recommendedNS: true, recommendedAGC: true, noiseCancellationMode: .webrtcNS
+        )
+        XCTAssertEqual(oversized.policyMaxBitrateBps, 12_000)
+        let preferences = UserAudioQualityPreferences(targetBitrateBps: 320_000, hiResAudioEnabled: true)
+        for preset in [oversized, ChannelAudioProfile.voice.preset] {
+            let token = JoinTokenResponse(
+                url: "ws://localhost:7880", token: "tok", channelID: "low", roomName: "mumbo-low",
+                identity: "alice", displayName: "Alice", audioProfile: .lowBandwidth,
+                audioPreset: preset, expiresAt: "2026-12-24T14:00:00Z"
+            )
+            let previous = AudioProcessingConfig.preset(.musicHiFi)
+            let base = previous.resolved(for: token)
+            XCTAssertEqual(base.profile, .lowBandwidth)
+            XCTAssertEqual(base.maxBitrateBps, 12_000)
+            XCTAssertEqual(previous.resolved(for: token, userPreferences: preferences).maxBitrateBps, 12_000)
+            XCTAssertEqual(base.applyingUserPreferences(preferences, policyCeilingBps: 128_000).maxBitrateBps, 12_000)
+        }
+    }
+
     func testUserAudioQualityPreferencesHiResCeilingAndRepublish() {
         let baseVoice = AudioProcessingConfig.preset(.voice)
         XCTAssertEqual(baseVoice.maxBitrateBps, 128_000)

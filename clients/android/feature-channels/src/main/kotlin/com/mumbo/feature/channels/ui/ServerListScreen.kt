@@ -54,8 +54,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.feature.channels.ChannelSessionUiState
+import com.mumbo.feature.channels.LocalInputMonitorState
+import com.mumbo.feature.channels.ServerListContentType
 import com.mumbo.feature.channels.TransmitMode
 import com.mumbo.feature.channels.VadDetectionMode
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Welcome & Favourite Servers screen faithfully replicating:
@@ -80,6 +83,7 @@ fun ServerListScreen(
     onStereoInputChange: (Boolean) -> Unit = {},
     onSelectAudioDevice: (String) -> Unit = {},
     onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
+    localInputMonitorFlow: StateFlow<LocalInputMonitorState>? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -166,7 +170,10 @@ fun ServerListScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(metrics.favouriteRowSpacing),
                 ) {
-                    item(key = "welcome-hero") {
+                    item(
+                        key = "welcome-hero",
+                        contentType = ServerListContentType.HERO,
+                    ) {
                         WelcomeBrandHero(
                             logoSize = 128.dp,
                             modifier = Modifier
@@ -175,7 +182,10 @@ fun ServerListScreen(
                         )
                     }
 
-                    item(key = "favourites-summary-card") {
+                    item(
+                        key = "favourites-summary-card",
+                        contentType = ServerListContentType.SUMMARY_CARD,
+                    ) {
                         FavouriteSummaryCard(
                             serverCount = state.bookmarks.size,
                             cornerRadius = NeoMumbleTokens.WelcomeCardCornerRadius,
@@ -191,7 +201,10 @@ fun ServerListScreen(
                     }
 
                     if (state.isLoading) {
-                        item(key = "loading-indicator") {
+                        item(
+                            key = "loading-indicator",
+                            contentType = ServerListContentType.LOADING,
+                        ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -207,7 +220,10 @@ fun ServerListScreen(
                         }
                     }
 
-                    item(key = "saved-servers-header") {
+                    item(
+                        key = "saved-servers-header",
+                        contentType = ServerListContentType.SECTION_HEADER,
+                    ) {
                         Text(
                             text = "Favourite Servers",
                             style = MaterialTheme.typography.titleMedium,
@@ -217,7 +233,10 @@ fun ServerListScreen(
                     }
 
                     if (state.bookmarks.isEmpty()) {
-                        item(key = "empty-state") {
+                        item(
+                            key = "empty-state",
+                            contentType = ServerListContentType.EMPTY_STATE,
+                        ) {
                             Text(
                                 text = "No saved servers yet. Tap + to add a Mumbo control plane server.",
                                 style = MaterialTheme.typography.bodyMedium,
@@ -229,7 +248,11 @@ fun ServerListScreen(
                             )
                         }
                     } else {
-                        items(state.bookmarks, key = { it.id }) { bookmark ->
+                        items(
+                            items = state.bookmarks,
+                            key = { it.id },
+                            contentType = { ServerListContentType.BOOKMARK },
+                        ) { bookmark ->
                             FavouriteServerCard(
                                 bookmark = bookmark,
                                 metrics = metrics,
@@ -268,6 +291,7 @@ fun ServerListScreen(
             onSelectAudioDevice = onSelectAudioDevice,
             localInputMonitorLevel = state.localInputMonitorLevel,
             localInputMonitorDbfs = state.localInputMonitorDbfs,
+            localInputMonitorFlow = localInputMonitorFlow,
             isMuted = state.isMuted,
             onLocalInputMonitorEnabledChange = onLocalInputMonitorEnabledChange,
             onDismiss = { showAudioSettings = false },
@@ -290,7 +314,10 @@ private fun ServerCardsColumn(
         verticalArrangement = Arrangement.spacedBy(metrics.favouriteRowSpacing),
         contentPadding = PaddingValues(vertical = 8.dp),
     ) {
-        item(key = "wide-summary-card") {
+        item(
+            key = "wide-summary-card",
+            contentType = ServerListContentType.SUMMARY_CARD,
+        ) {
             FavouriteSummaryCard(
                 serverCount = state.bookmarks.size,
                 cornerRadius = NeoMumbleTokens.WelcomeCardCornerRadius,
@@ -301,7 +328,10 @@ private fun ServerCardsColumn(
             )
         }
         if (state.isLoading) {
-            item(key = "wide-loading") {
+            item(
+                key = "wide-loading",
+                contentType = ServerListContentType.LOADING,
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.Center,
@@ -314,7 +344,11 @@ private fun ServerCardsColumn(
                 }
             }
         }
-        items(state.bookmarks, key = { it.id }) { bookmark ->
+        items(
+            items = state.bookmarks,
+            key = { it.id },
+            contentType = { ServerListContentType.BOOKMARK },
+        ) { bookmark ->
             FavouriteServerCard(
                 bookmark = bookmark,
                 metrics = metrics,

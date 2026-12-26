@@ -62,6 +62,7 @@ use crate::channel_switch::{
     is_same_server_origin, sanitize_switch_error, ChannelSwitchCoordinator, ChannelSwitchPhase,
     ChannelSwitchTransitionSnapshot,
 };
+use crate::uplink::{Report, SpeechUplink};
 use crate::video_stage::livekit_runtime::LiveKitVideoStageRuntime;
 use crate::video_stage::{
     apply_pcm_i16_gain, FrameCopyResult, LiveTracksSnapshot, ScreenSharePublishConfig,
@@ -87,6 +88,40 @@ fn meter_now_ms(origin: Instant) -> u64 {
 }
 
 const QOS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+// The per-track stats include RTCP feedback from the receiver of our audio.
+// Room-level QoS also includes subscriptions and must not drive this decision.
+fn microphone_report(stats: &[RtcStats]) -> Option<Report> {
+    let out = stats.iter().find_map(|stat| match stat {
+        RtcStats::OutboundRtp(o)
+            if o.stream.kind == "audio"
+                && !o.rtc.id.is_empty()
+                && !o.outbound.remote_id.is_empty() =>
+        {
+            Some(o)
+        }
+        _ => None,
+    })?;
+    stats.iter().find_map(|stat| {
+        let RtcStats::RemoteInboundRtp(remote) = stat else {
+            return None;
+        };
+        let feedback = &remote.remote_inbound;
+        let age = out.rtc.timestamp.checked_sub(remote.rtc.timestamp)?;
+        (remote.stream.kind == "audio"
+            && remote.rtc.id == out.outbound.remote_id
+            && feedback.local_id == out.rtc.id
+            && feedback.round_trip_time_measurements > 0
+            && (0..=15_000_000).contains(&age))
+        .then_some(Report {
+            ssrc: out.stream.ssrc,
+            timestamp_us: remote.rtc.timestamp,
+            sent: out.sent.packets_sent,
+            loss: feedback.fraction_lost,
+            rtt: feedback.round_trip_time,
+        })
+    })
+}
 
 /// Configuration for [`LiveKitVoiceAdapter`] and `livekit::Room` connections.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,6 +517,9 @@ struct SharedRoomState {
     server_speakers: HashMap<String, (bool, f32)>,
     meter_origin: Instant,
     qos: Option<AudioQoSStats>,
+    uplink: SpeechUplink,
+    feedback_epoch: u64,
+    refresh_on_resume: bool,
     transmitting: bool,
     recording_active: bool,
     selected_input_device_id: Option<String>,
@@ -507,6 +545,9 @@ impl SharedRoomState {
             server_speakers: HashMap::new(),
             meter_origin: Instant::now(),
             qos: None,
+            uplink: SpeechUplink::default(),
+            feedback_epoch: 0,
+            refresh_on_resume: false,
             transmitting: false,
             recording_active: false,
             selected_input_device_id: None,
@@ -573,7 +614,59 @@ impl SharedRoomState {
         }
     }
 
+    fn reset_feedback(&mut self) {
+        self.feedback_epoch = self.feedback_epoch.wrapping_add(1);
+        self.uplink.reset_feedback();
+    }
+
+    fn reset_uplink(&mut self) {
+        self.feedback_epoch = self.feedback_epoch.wrapping_add(1);
+        self.uplink = SpeechUplink::default();
+        self.refresh_on_resume = false;
+    }
+
+    fn prepare_same_server_uplink(&mut self, identity: &str, options: &VoiceMediaOptions) {
+        if self
+            .active_join
+            .as_ref()
+            .is_some_and(|j| j.identity == identity)
+            && SpeechUplink::eligible(options)
+        {
+            self.reset_feedback();
+            self.refresh_on_resume = false;
+        } else {
+            self.reset_uplink();
+        }
+    }
+
+    // Consume once on the first authorized transmit after a deliberate mute.
+    // Ordinary PTT/VAD transitions keep the existing publication warm.
+    fn take_resume_bitrate(&mut self, now: Instant) -> Option<u64> {
+        std::mem::take(&mut self.refresh_on_resume).then(|| {
+            self.uplink
+                .publish_params(&self.options, now)
+                .max_bitrate_bps
+        })
+    }
+
+    fn observe_microphone(&mut self, epoch: u64, report: Option<Report>, now: Instant) {
+        if self.feedback_epoch != epoch {
+            return;
+        }
+        if matches!(self.state, VoiceConnectionState::Connected)
+            && self.transmitting
+            && !self.loopback_active
+            && !self.options.muted
+            && !self.options.deafened
+        {
+            self.uplink.observe(&self.options, report, now);
+        } else {
+            self.uplink.reset_feedback();
+        }
+    }
+
     fn apply_reconnecting(&mut self, attempt: u32, jitter_sample: f64) -> Option<Duration> {
+        self.reset_uplink();
         match self
             .reconnect_policy
             .delay_for_attempt(attempt, jitter_sample)
@@ -595,6 +688,7 @@ impl SharedRoomState {
     }
 
     fn clear_session(&mut self) {
+        self.reset_uplink();
         self.reconnect_attempt = 0;
         self.state = VoiceConnectionState::Disconnected;
         if let Some(mut join) = self.active_join.take() {
@@ -2238,6 +2332,7 @@ impl LiveKitVoiceAdapter {
         };
 
         if let Ok(mut shared) = self.shared.lock() {
+            shared.reset_uplink();
             shared.state = VoiceConnectionState::Connecting;
             shared.options = options.clone();
         }
@@ -2627,6 +2722,7 @@ impl LiveKitVoiceAdapter {
                 self.spawn_detached_room_close(old_room);
             }
             if let Ok(mut shared) = self.shared.lock() {
+                shared.prepare_same_server_uplink(&params.identity, &options);
                 if let Some(mut old_join) = shared.active_join.take() {
                     zeroize_string(&mut old_join.token);
                 }
@@ -3045,6 +3141,36 @@ impl LiveKitVoiceAdapter {
         let effective = transmitting && !options.muted && !options.deafened;
         if effective {
             let room = self.room.clone().ok_or(VoiceError::NotConnected)?;
+            let resume_bitrate = self
+                .shared
+                .lock()
+                .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?
+                .take_resume_bitrate(Instant::now());
+            if let (Some(target), Some(publication)) =
+                (resume_bitrate, self.local_audio_pub.as_ref())
+            {
+                if publication.is_muted()
+                    && publication.track().is_some()
+                    && publication
+                        .publish_options()
+                        .audio_encoding
+                        .is_some_and(|a| a.max_bitrate != target)
+                {
+                    // LiveKit removes the publication even when sender teardown
+                    // fails. Discard its stats handle before trying a fresh publish.
+                    let result = room
+                        .local_participant()
+                        .unpublish_track(&publication.sid())
+                        .await;
+                    self.local_audio_pub = None;
+                    if let Ok(mut slot) = self.local_audio_track.lock() {
+                        *slot = None;
+                    }
+                    result.map_err(|e| {
+                        VoiceError::Transport(format!("unpublish_track failed: {e}"))
+                    })?;
+                }
+            }
             self.ensure_microphone_published(&room, &options).await?;
             let already_recording = self
                 .shared
@@ -3071,6 +3197,9 @@ impl LiveKitVoiceAdapter {
         }
 
         if let Ok(mut shared) = self.shared.lock() {
+            if shared.transmitting != effective {
+                shared.reset_feedback();
+            }
             shared.transmitting = effective;
             shared.sync_local_participant();
         }
@@ -3127,7 +3256,14 @@ impl LiveKitVoiceAdapter {
 
         let track = LocalAudioTrack::create_audio_track("microphone", audio.rtc_source());
         let track_for_stats = track.clone();
-        let publish_params = AudioPublishParams::from_media_options(options);
+        let publish_params = {
+            let mut shared = self
+                .shared
+                .lock()
+                .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
+            shared.reset_feedback();
+            shared.uplink.publish_params(options, Instant::now())
+        };
         let publish_options = audio_publish_options_from_profile(&publish_params);
         let pub_track = room
             .local_participant()
@@ -3525,6 +3661,7 @@ async fn run_qos_stats_poll_loop(
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
                 }
+                let Ok(epoch) = shared.lock().map(|s| s.feedback_epoch) else { break };
                 let local_track = local_audio_track.lock().ok().and_then(|g| g.clone());
                 let track_stats = match local_track {
                     Some(track) => track.get_stats().await.unwrap_or_default(),
@@ -3534,6 +3671,7 @@ async fn run_qos_stats_poll_loop(
                     break;
                 }
                 let sample = extract_audio_qos_sample(&session_stats, &track_stats);
+                let report = microphone_report(&track_stats);
                 let now = Instant::now();
                 let qos = match &prev {
                     Some((prev_sample, prev_at)) => compute_audio_qos_stats(
@@ -3550,6 +3688,7 @@ async fn run_qos_stats_poll_loop(
                     if let Ok(mut state) = shared.lock() {
                         if room_generation.load(Ordering::Acquire) == expected_room_gen {
                             state.qos = Some(qos);
+                            state.observe_microphone(epoch, report, now);
                         }
                     }
                 }
@@ -4269,9 +4408,13 @@ impl VoiceTransport for LiveKitVoiceAdapter {
                 .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
             let connected = matches!(shared.state, VoiceConnectionState::Connected);
             let effective_muted = muted || shared.options.deafened;
+            if connected && shared.options.muted && !effective_muted {
+                shared.refresh_on_resume = true;
+            }
             shared.options.muted = effective_muted;
             shared.input_gate.set_muted(effective_muted);
             if effective_muted {
+                shared.reset_feedback();
                 shared.transmitting = false;
             }
             shared.sync_local_participant();
@@ -4303,6 +4446,7 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             shared.options.deafened = deafened;
             shared.input_gate.set_deafened(deafened);
             if deafened {
+                shared.reset_feedback();
                 shared.options.muted = true;
                 shared.transmitting = false;
             }
@@ -4358,6 +4502,9 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             let effective_agc = shared.options.effective_post_vad_agc();
             shared.input_gate.set_post_vad_agc_enabled(effective_agc);
             let new_params = AudioPublishParams::from_media_options(&shared.options);
+            if old_params != new_params {
+                shared.reset_uplink();
+            }
             let connected = matches!(shared.state, VoiceConnectionState::Connected);
             (
                 connected,
@@ -4798,6 +4945,105 @@ mod tests {
         E2EE_DEFAULT_KEY_RING_SIZE, E2EE_DEFAULT_RATCHET_SALT, E2EE_DEFAULT_RATCHET_WINDOW_SIZE,
         E2EE_KEY_SIZE_128_BYTES, E2EE_KEY_SIZE_256_BYTES,
     };
+
+    #[test]
+    fn microphone_report_requires_fresh_matching_rtcp_feedback() {
+        use livekit::webrtc::stats::{OutboundRtpStats, RemoteInboundRtpStats};
+        let mut out = OutboundRtpStats::default();
+        out.stream.kind = "audio".into();
+        out.stream.ssrc = 123;
+        out.rtc.id = "local".into();
+        out.rtc.timestamp = 20_000_000;
+        out.outbound.remote_id = "remote".into();
+        out.sent.packets_sent = 90;
+        let mut remote = RemoteInboundRtpStats::default();
+        remote.stream.kind = "audio".into();
+        remote.rtc.timestamp = 19_000_000;
+        remote.rtc.id = "remote".into();
+        remote.remote_inbound.local_id = "local".into();
+        remote.remote_inbound.fraction_lost = 0.15;
+        remote.remote_inbound.round_trip_time = 0.21;
+        remote.remote_inbound.round_trip_time_measurements = 4;
+        let pair = |r| {
+            microphone_report(&[
+                RtcStats::RemoteInboundRtp(r),
+                RtcStats::OutboundRtp(out.clone()),
+            ])
+        };
+        let sample = pair(remote.clone()).unwrap();
+        assert_eq!(
+            (sample.ssrc, sample.sent, sample.timestamp_us),
+            (123, 90, 19_000_000)
+        );
+        assert_eq!((sample.loss, sample.rtt), (0.15, 0.21));
+        remote.remote_inbound.local_id = "screen".into();
+        assert!(pair(remote.clone()).is_none());
+        remote.remote_inbound.local_id = "local".into();
+        remote.rtc.timestamp = 1;
+        assert!(pair(remote.clone()).is_none());
+        remote.rtc.timestamp = 21_000_000;
+        assert!(pair(remote).is_none());
+    }
+
+    #[test]
+    fn microphone_budget_reaches_livekit_only_on_publication_or_deliberate_resume() {
+        let now = Instant::now();
+        let mut adapter = LiveKitVoiceAdapter::default();
+        let mut state = adapter.shared.lock().unwrap();
+        state.active_join = Some(sample_join("first"));
+        state.state = VoiceConnectionState::Connected;
+        state.transmitting = true;
+        let report = |n: i64| {
+            Some(Report {
+                ssrc: 1,
+                timestamp_us: n * 2_000_000,
+                sent: n as u64 * 100,
+                loss: 0.1,
+                rtt: if n == 1 { 0.04 } else { 0.20 },
+            })
+        };
+        state.observe_microphone(0, report(1), now);
+        state.observe_microphone(0, report(2), now);
+        state.observe_microphone(1, report(3), now);
+        assert_eq!(
+            state
+                .uplink
+                .publish_params(&state.options, now)
+                .max_bitrate_bps,
+            128_000
+        );
+        state.observe_microphone(0, report(3), now);
+        let params = state.uplink.publish_params(&state.options, now);
+        assert_eq!(
+            audio_publish_options_from_profile(&params)
+                .audio_encoding
+                .unwrap()
+                .max_bitrate,
+            64_000
+        );
+        assert_eq!(state.take_resume_bitrate(now), None);
+        drop(state);
+        adapter.set_muted(true).unwrap();
+        adapter.set_muted(false).unwrap();
+        let mut state = adapter.shared.lock().unwrap();
+        assert!(!state.transmitting);
+        assert_eq!(state.take_resume_bitrate(now), Some(64_000));
+        assert_eq!(state.take_resume_bitrate(now), None);
+        let options = VoiceMediaOptions::default();
+        state.prepare_same_server_uplink("alice", &options);
+        assert_eq!(
+            state.uplink.publish_params(&options, now).max_bitrate_bps,
+            64_000
+        );
+        state.prepare_same_server_uplink("bob", &options);
+        assert_eq!(
+            state
+                .uplink
+                .publish_params(&state.options, now)
+                .max_bitrate_bps,
+            128_000
+        );
+    }
 
     fn sample_join(room: &str) -> VoiceJoinParams {
         VoiceJoinParams {

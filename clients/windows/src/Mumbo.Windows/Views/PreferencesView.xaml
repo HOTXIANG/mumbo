@@ -10,14 +10,14 @@
         <ResourceDictionary>
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Default">
-                    <SolidColorBrush x:Key="PrefWindowBgBrush" Color="#FF161618" />
-                    <SolidColorBrush x:Key="PrefHeaderBgBrush" Color="#CC1C1C1E" />
+                    <SolidColorBrush x:Key="PrefWindowBgBrush" Color="#FF1F2020" />
+                    <SolidColorBrush x:Key="PrefHeaderBgBrush" Color="#FF272828" />
                     <SolidColorBrush x:Key="PrefCardBrush" Color="#B31E1E22" />
                     <SolidColorBrush x:Key="PrefSubCardBrush" Color="#6626262B" />
                     <SolidColorBrush x:Key="PrefCardBorderBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="PrefDividerBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="PrefPrimaryTextBrush" Color="#FFF5F5F7" />
-                    <SolidColorBrush x:Key="PrefSecondaryTextBrush" Color="#A68E8E93" />
+                    <SolidColorBrush x:Key="PrefSecondaryTextBrush" Color="#FFA6A6AA" />
                     <SolidColorBrush x:Key="PrefAccentBlueBrush" Color="#FF0A84FF" />
                     <SolidColorBrush x:Key="PrefAccentIndigoBrush" Color="#FF5E5CE6" />
                     <SolidColorBrush x:Key="PrefGreenBrush" Color="#FF30D158" />
@@ -81,116 +81,169 @@
                 BorderBrush="{ThemeResource PrefDividerBrush}"
                 BorderThickness="0,0,0,1"
                 Padding="16,10">
-            <ScrollViewer HorizontalScrollMode="Auto"
-                          HorizontalScrollBarVisibility="Hidden"
-                          VerticalScrollMode="Disabled"
-                          VerticalScrollBarVisibility="Disabled">
-                <StackPanel Orientation="Horizontal"
-                            HorizontalAlignment="Center"
-                            Spacing="6">
-                    <Button x:Name="GeneralTabButton"
-                            Tag="General"
-                            Click="TabButton_Click"
-                            MinWidth="82"
-                            Padding="12,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="GeneralTabIcon" Glyph="&#xE713;" FontSize="18" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="GeneralTabLabel" Text="General" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+            <StackPanel Spacing="7">
+                <TextBlock x:Name="PreferencesTitle" FontWeight="SemiBold" FontSize="14"
+                           HorizontalAlignment="Center" Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                <Grid>
+                    <ScrollViewer HorizontalContentAlignment="Center" HorizontalScrollMode="Auto"
+                                  HorizontalScrollBarVisibility="Hidden"
+                                  VerticalScrollMode="Disabled"
+                                  VerticalScrollBarVisibility="Disabled">
+                        <StackPanel Orientation="Horizontal"
+                                    HorizontalAlignment="Center"
+                                    Spacing="4">
+                            <Button x:Name="ProfileTabButton"
+                                    Tag="Profile"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="ProfileTabIcon" Glyph="&#xE77B;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="ProfileTabLabel" Text="Profile" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
 
-                    <Button x:Name="InputTabButton"
-                            Tag="Input"
-                            Click="TabButton_Click"
-                            MinWidth="82"
-                            Padding="12,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="InputTabIcon" Glyph="&#xE720;" FontSize="18" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="InputTabLabel" Text="Input" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+                            <Button x:Name="AudioTabButton"
+                                    Tag="Audio"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="AudioTabIcon" Glyph="&#xE9D9;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AudioTabLabel" Text="Audio" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
 
-                    <Button x:Name="OutputTabButton"
-                            Tag="Output"
-                            Click="TabButton_Click"
-                            MinWidth="82"
-                            Padding="12,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="OutputTabIcon" Glyph="&#xE767;" FontSize="18" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="OutputTabLabel" Text="Output" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+                            <Button x:Name="RackTabButton"
+                                    Tag="Rack"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="RackTabIcon" Glyph="&#xE9E9;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="RackTabLabel" Text="Audio Rack" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
 
-                    <Button x:Name="NotificationsTabButton"
-                            Tag="Notifications"
-                            Click="TabButton_Click"
-                            MinWidth="82"
-                            Padding="12,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="NotificationsTabIcon" Glyph="&#xEA8F;" FontSize="18" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="NotificationsTabLabel" Text="Notifications" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+                            <Button x:Name="AccountTabButton"
+                                    Tag="Account"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="AccountTabIcon" Glyph="&#xE8D7;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AccountTabLabel" Text="Account" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
 
-                    <Button x:Name="LoggingTabButton"
-                            Tag="Logging"
-                            Click="TabButton_Click"
-                            MinWidth="82"
-                            Padding="12,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="LoggingTabIcon" Glyph="&#xEBE8;" FontSize="18" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="LoggingTabLabel" Text="Logging" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+                            <Button x:Name="AppearanceTabButton"
+                                    Tag="Appearance"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="AppearanceTabIcon" Glyph="&#xE790;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AppearanceTabLabel" Text="Appearance" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
 
-                    <Button x:Name="AboutTabButton"
-                            Tag="About"
-                            Click="TabButton_Click"
-                            MinWidth="82"
-                            Padding="12,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="AboutTabIcon" Glyph="&#xE946;" FontSize="18" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="AboutTabLabel" Text="About" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                            <Button x:Name="NotificationsTabButton"
+                                    Tag="Notifications"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="NotificationsTabIcon" Glyph="&#xEA8F;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="NotificationsTabLabel" Text="Notifications" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="LoggingTabButton"
+                                    Tag="Logging"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="LoggingTabIcon" Glyph="&#xEBE8;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="LoggingTabLabel" Text="Logging" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="AdvancedTabButton"
+                                    Tag="Advanced"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="AdvancedTabIcon" Glyph="&#xE713;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AdvancedTabLabel" Text="Advanced" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="AboutTabButton"
+                                    Tag="About"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="AboutTabIcon" Glyph="&#xE946;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AboutTabLabel" Text="About" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
                         </StackPanel>
-                    </Button>
-                </StackPanel>
-            </ScrollViewer>
+                    </ScrollViewer>
+                    <controls:SoftScrollEdgeOverlay Axis="Horizontal" EdgeSize="20" MaxOpacity="0.72" />
+                </Grid>
+            </StackPanel>
         </Border>
 
         <!-- Centered Scrollable Tab Content -->
-        <ScrollViewer Grid.Row="1"
-                      VerticalScrollBarVisibility="Auto"
+        <Grid Grid.Row="1">
+        <ScrollViewer x:Name="PreferenceScroll" HorizontalContentAlignment="Stretch" VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
-            <Grid MaxWidth="720"
+            <Grid>
+            <Grid MaxWidth="760"
                   HorizontalAlignment="Stretch"
                   Padding="24,20,24,24">
 
-                <!-- 1. GENERAL TAB -->
-                <StackPanel x:Name="GeneralPanel" Spacing="16" Visibility="Visible">
+                <!-- 5. APPEARANCE TAB (Preserves General settings + Theme/Density/Animations) -->
+                <StackPanel x:Name="AppearancePanel" Spacing="16" Visibility="Collapsed">
                     <Border CornerRadius="12"
                             Padding="20,18"
                             Background="{ThemeResource PrefCardBrush}"
@@ -202,6 +255,8 @@
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
                             <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
@@ -227,7 +282,7 @@
                             </ComboBox>
 
                             <TextBlock Grid.Row="1" Grid.Column="0"
-                                       Text="Appearance:"
+                                       Text="Theme Mode:"
                                        FontSize="13"
                                        HorizontalAlignment="Right"
                                        VerticalAlignment="Center"
@@ -236,56 +291,89 @@
                                       Grid.Row="1" Grid.Column="1"
                                       MinWidth="220"
                                       SelectedIndex="0"
+                                      AutomationProperties.Name="Theme Mode"
                                       SelectionChanged="GeneralControl_Changed">
                                 <ComboBoxItem Content="System Default" Tag="system" />
-                                <ComboBoxItem Content="Dark" Tag="dark" />
                                 <ComboBoxItem Content="Light" Tag="light" />
+                                <ComboBoxItem Content="Dark" Tag="dark" />
                             </ComboBox>
 
                             <TextBlock Grid.Row="2" Grid.Column="0"
+                                       Text="Compact Density:"
+                                       FontSize="13"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                            <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                <ToggleSwitch x:Name="CompactDensityToggle"
+                                              IsOn="False"
+                                              OnContent="Compact"
+                                              OffContent="Comfortable"
+                                              MinWidth="0"
+                                              AutomationProperties.Name="Compact density"
+                                              Toggled="AppearanceToggle_Toggled" />
+                            </StackPanel>
+
+                            <TextBlock Grid.Row="3" Grid.Column="0"
+                                       Text="Animations:"
+                                       FontSize="13"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                            <StackPanel Grid.Row="3" Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                <ToggleSwitch x:Name="AnimationsToggle"
+                                              IsOn="True"
+                                              OnContent="Enabled"
+                                              OffContent="Reduced"
+                                              MinWidth="0"
+                                              AutomationProperties.Name="Enable animations"
+                                              Toggled="AppearanceToggle_Toggled" />
+                            </StackPanel>
+
+                            <TextBlock Grid.Row="4" Grid.Column="0"
                                        Text="Channels:"
                                        FontSize="13"
                                        HorizontalAlignment="Right"
                                        VerticalAlignment="Center"
                                        Foreground="{ThemeResource PrefPrimaryTextBrush}" />
                             <CheckBox x:Name="ShowHiddenChannelsCheckBox"
-                                      Grid.Row="2" Grid.Column="1"
+                                      Grid.Row="4" Grid.Column="1"
                                       Content="Show Hidden Channels"
                                       Checked="GeneralCheckBox_Changed"
                                       Unchecked="GeneralCheckBox_Changed" />
 
-                            <TextBlock Grid.Row="3" Grid.Column="0"
+                            <TextBlock Grid.Row="5" Grid.Column="0"
                                        Text="Window:"
                                        FontSize="13"
                                        HorizontalAlignment="Right"
                                        VerticalAlignment="Center"
                                        Foreground="{ThemeResource PrefPrimaryTextBrush}" />
                             <CheckBox x:Name="MinimizeToTrayCheckBox"
-                                      Grid.Row="3" Grid.Column="1"
+                                      Grid.Row="5" Grid.Column="1"
                                       Content="Keep running in system tray on close"
                                       Checked="GeneralCheckBox_Changed"
                                       Unchecked="GeneralCheckBox_Changed" />
 
-                            <TextBlock Grid.Row="4" Grid.Column="0"
+                            <TextBlock Grid.Row="6" Grid.Column="0"
                                        Text="Disconnect:"
                                        FontSize="13"
                                        HorizontalAlignment="Right"
                                        VerticalAlignment="Center"
                                        Foreground="{ThemeResource PrefPrimaryTextBrush}" />
                             <CheckBox x:Name="ConfirmDisconnectCheckBox"
-                                      Grid.Row="4" Grid.Column="1"
+                                      Grid.Row="6" Grid.Column="1"
                                       Content="Confirm before disconnecting from voice"
                                       Checked="GeneralCheckBox_Changed"
                                       Unchecked="GeneralCheckBox_Changed" />
 
-                            <TextBlock Grid.Row="5" Grid.Column="0"
+                            <TextBlock Grid.Row="7" Grid.Column="0"
                                        Text="About:"
                                        FontSize="13"
                                        HorizontalAlignment="Right"
                                        VerticalAlignment="Center"
                                        Foreground="{ThemeResource PrefPrimaryTextBrush}" />
                             <Button x:Name="OpenAboutButton"
-                                    Grid.Row="5" Grid.Column="1"
+                                    Grid.Row="7" Grid.Column="1"
                                     Content="Open About Mumbo"
                                     CornerRadius="8"
                                     Padding="14,6"
@@ -294,8 +382,395 @@
                     </Border>
                 </StackPanel>
 
-                <!-- 2. INPUT TAB -->
-                <StackPanel x:Name="InputPanel" Spacing="14" Visibility="Collapsed">
+                <!-- 4. ACCOUNT TAB (Identity Summary + Social Lists Card) -->
+                <StackPanel x:Name="AccountPanel" Spacing="16" Visibility="Collapsed">
+                    <Border CornerRadius="12"
+                            Padding="20,16"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1">
+                        <Grid RowSpacing="10" ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="140" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <TextBlock Grid.Row="0" Grid.Column="0"
+                                       Text="Status:"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            <TextBlock x:Name="AccountStatusText"
+                                       Grid.Row="0" Grid.Column="1"
+                                       Text="Disconnected"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+
+                            <TextBlock Grid.Row="1" Grid.Column="0"
+                                       Text="Identity:"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            <TextBlock x:Name="AccountIdentityText"
+                                       Grid.Row="1" Grid.Column="1"
+                                       Text="—"
+                                       FontSize="12"
+                                       FontFamily="Consolas"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+
+                            <TextBlock Grid.Row="2" Grid.Column="0"
+                                       Text="Display Name:"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            <TextBlock x:Name="AccountDisplayNameText"
+                                       Grid.Row="2" Grid.Column="1"
+                                       Text="—"
+                                       FontSize="12"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+
+                            <TextBlock Grid.Row="3" Grid.Column="0"
+                                       Text="Server Scope:"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            <TextBlock x:Name="AccountServerUrlText"
+                                       Grid.Row="3" Grid.Column="1"
+                                       Text="Not connected"
+                                       FontSize="11"
+                                       FontFamily="Consolas"
+                                       TextTrimming="CharacterEllipsis"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                        </Grid>
+                    </Border>
+
+                    <!-- Social Lists Card (Local-Only: Friends, Ignored, Aliases & Notes) -->
+                    <Border x:Name="SocialListsCard"
+                            CornerRadius="12"
+                            Padding="20,16"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1">
+                        <StackPanel Spacing="12">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="Social Lists"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                    <TextBlock Text="Friends, ignored users, local aliases, and private notes stored only on this device."
+                                               FontSize="11"
+                                               TextWrapping="Wrap"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="1"
+                                            Orientation="Horizontal"
+                                            Spacing="6"
+                                            VerticalAlignment="Center">
+                                    <Border CornerRadius="999"
+                                            Padding="8,3"
+                                            Background="{ThemeResource PrefSubCardBrush}"
+                                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                            BorderThickness="1">
+                                        <TextBlock x:Name="SocialFriendsCountText"
+                                                   Text="0 Friends"
+                                                   FontSize="11"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="#FFFF375F" />
+                                    </Border>
+                                    <Border CornerRadius="999"
+                                            Padding="8,3"
+                                            Background="{ThemeResource PrefSubCardBrush}"
+                                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                            BorderThickness="1">
+                                        <TextBlock x:Name="SocialIgnoredCountText"
+                                                   Text="0 Ignored"
+                                                   FontSize="11"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                    </Border>
+                                    <Border CornerRadius="999"
+                                            Padding="8,3"
+                                            Background="{ThemeResource PrefSubCardBrush}"
+                                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                            BorderThickness="1">
+                                        <TextBlock x:Name="SocialAliasesCountText"
+                                                   Text="0 Aliases"
+                                                   FontSize="11"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{ThemeResource PrefAccentIndigoBrush}" />
+                                    </Border>
+                                </StackPanel>
+                            </Grid>
+
+                            <Border Height="1" Background="{ThemeResource PrefDividerBrush}" />
+
+                            <TextBlock x:Name="SocialEmptyStateText"
+                                       Text="No friends, ignored users, or local aliases yet. Right-click a user in the channel tree to manage them."
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+
+                            <StackPanel x:Name="SocialEntriesListPanel"
+                                        Spacing="8"
+                                        Visibility="Collapsed" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- 1. PROFILE TAB -->
+                <StackPanel x:Name="ProfilePanel" Spacing="14" Visibility="Visible">
+                    <!-- Disconnected / Not-in-channel empty state -->
+                    <Border x:Name="ProfileDisconnectedCard"
+                            CornerRadius="12"
+                            Padding="20,18"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1"
+                            Visibility="Visible">
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <FontIcon Glyph="&#xE77B;"
+                                      FontSize="20"
+                                      Foreground="{ThemeResource PrefSecondaryTextBrush}"
+                                      VerticalAlignment="Center" />
+                            <TextBlock Text="Join a voice channel on a connected server to edit your profile and avatar."
+                                       FontSize="13"
+                                       TextWrapping="Wrap"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                        </StackPanel>
+                    </Border>
+
+                    <StackPanel x:Name="ProfileEditorContent" Spacing="14" Visibility="Collapsed">
+                        <!-- Avatar Card -->
+                        <Border CornerRadius="12"
+                                Padding="20,16"
+                                Background="{ThemeResource PrefCardBrush}"
+                                BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                BorderThickness="1">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+
+                                <Grid Grid.Column="0" Width="72" Height="72" VerticalAlignment="Center">
+                                    <Border x:Name="ProfileAvatarFallbackCircle"
+                                            Width="72"
+                                            Height="72"
+                                            CornerRadius="36">
+                                        <TextBlock x:Name="ProfileAvatarInitialsText"
+                                                   Text="?"
+                                                   FontSize="26"
+                                                   FontWeight="Bold"
+                                                   Foreground="White"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center" />
+                                    </Border>
+                                    <Ellipse x:Name="ProfileAvatarImageEllipse"
+                                             Width="72"
+                                             Height="72"
+                                             Visibility="Collapsed" />
+                                </Grid>
+
+                                <StackPanel Grid.Column="1" Spacing="8" VerticalAlignment="Center">
+                                    <TextBlock x:Name="ProfileIdentityLabel"
+                                               Text="@user"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button x:Name="ProfileChangeAvatarButton"
+                                                CornerRadius="8"
+                                                Padding="12,6"
+                                                Click="ProfileChangeAvatarButton_Click">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <FontIcon Glyph="&#xE8B9;" FontSize="12" />
+                                                <TextBlock Text="Choose Image…" FontSize="12" />
+                                            </StackPanel>
+                                        </Button>
+
+                                        <Button x:Name="ProfileRemoveAvatarButton"
+                                                CornerRadius="8"
+                                                Padding="12,6"
+                                                Visibility="Collapsed"
+                                                Click="ProfileRemoveAvatarButton_Click">
+                                            <TextBlock Text="Remove" FontSize="12" Foreground="{ThemeResource PrefRedBrush}" />
+                                        </Button>
+                                    </StackPanel>
+
+                                    <TextBlock x:Name="ProfileAvatarSummaryText"
+                                               Text="Automatically cropped to a square, resized to ≤512 px, and compressed off the UI thread."
+                                               FontSize="11"
+                                               TextWrapping="Wrap"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+
+                        <!-- Identity & Bio Card -->
+                        <Border CornerRadius="12"
+                                Padding="20,16"
+                                Background="{ThemeResource PrefCardBrush}"
+                                BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                BorderThickness="1">
+                            <StackPanel Spacing="12">
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="Display Name"
+                                               FontSize="12"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                    <TextBox x:Name="ProfileDisplayNameTextBox"
+                                             PlaceholderText="Display Name"
+                                             TextChanged="ProfileDraft_TextChanged" />
+                                    <TextBlock x:Name="ProfileDisplayNameCounterText"
+                                               Text="0 / 128"
+                                               FontSize="11"
+                                               FontFamily="Cascadia Mono, Consolas"
+                                               HorizontalAlignment="Right"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+
+                                <StackPanel Spacing="8">
+                                    <Grid>
+                                        <TextBlock Text="Bio (Restricted Safe Markdown)"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   VerticalAlignment="Center"
+                                                   Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                        <Border HorizontalAlignment="Right"
+                                                CornerRadius="8"
+                                                Padding="2"
+                                                Background="{ThemeResource PrefSegmentedTrackBrush}"
+                                                BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                                BorderThickness="1">
+                                            <StackPanel Orientation="Horizontal" Spacing="2">
+                                                <Button x:Name="ProfileBioEditTabButton"
+                                                        Content="Edit"
+                                                        FontSize="11.5"
+                                                        Padding="12,4"
+                                                        CornerRadius="6"
+                                                        BorderThickness="0"
+                                                        Click="ProfileBioEditTabButton_Click" />
+                                                <Button x:Name="ProfileBioPreviewTabButton"
+                                                        Content="Preview"
+                                                        FontSize="11.5"
+                                                        Padding="12,4"
+                                                        CornerRadius="6"
+                                                        BorderThickness="0"
+                                                        Click="ProfileBioPreviewTabButton_Click" />
+                                            </StackPanel>
+                                        </Border>
+                                    </Grid>
+
+                                    <TextBox x:Name="ProfileBioTextBox"
+                                             AcceptsReturn="True"
+                                             TextWrapping="Wrap"
+                                             MinHeight="110"
+                                             MaxHeight="200"
+                                             PlaceholderText="Write a short bio (no raw HTML)…"
+                                             ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                             TextChanged="ProfileDraft_TextChanged" />
+
+                                    <Border x:Name="ProfileBioPreviewBorder"
+                                            Visibility="Collapsed"
+                                            MinHeight="110"
+                                            MaxHeight="180"
+                                            CornerRadius="8"
+                                            Padding="12,10"
+                                            Background="{ThemeResource PrefSubCardBrush}"
+                                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                            BorderThickness="1">
+                                        <Grid>
+                                            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                                                          HorizontalScrollBarVisibility="Disabled">
+                                                <RichTextBlock x:Name="ProfileBioPreviewRichText"
+                                                               FontSize="13"
+                                                               TextWrapping="Wrap"
+                                                               IsTextSelectionEnabled="True"
+                                                               Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                            </ScrollViewer>
+                                            <controls:SoftScrollEdgeOverlay Axis="Vertical" EdgeSize="16" MaxOpacity="0.65" />
+                                        </Grid>
+                                    </Border>
+
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0"
+                                                   Text="Supports plain text and safe links (http/https/mailto/mumbo). No raw HTML."
+                                                   FontSize="11"
+                                                   TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                        <TextBlock x:Name="ProfileBioByteCounterText"
+                                                   Grid.Column="1"
+                                                   Text="0 / 2048 bytes"
+                                                   FontSize="11"
+                                                   FontFamily="Cascadia Mono, Consolas"
+                                                   VerticalAlignment="Center"
+                                                   Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                    </Grid>
+                                </StackPanel>
+
+                                <Border x:Name="ProfileStatusBanner"
+                                        Visibility="Collapsed"
+                                        CornerRadius="8"
+                                        Padding="10,8"
+                                        BorderThickness="1">
+                                    <TextBlock x:Name="ProfileStatusText"
+                                               FontSize="12"
+                                               TextWrapping="Wrap" />
+                                </Border>
+
+                                <Grid>
+                                    <Button x:Name="ProfileRevertButton"
+                                            Content="Revert"
+                                            CornerRadius="8"
+                                            Padding="14,6"
+                                            HorizontalAlignment="Left"
+                                            Click="ProfileRevertButton_Click" />
+                                    <StackPanel Orientation="Horizontal"
+                                                Spacing="8"
+                                                HorizontalAlignment="Right">
+                                        <ProgressRing x:Name="ProfileBusyRing"
+                                                      Width="18"
+                                                      Height="18"
+                                                      IsActive="False"
+                                                      Visibility="Collapsed" />
+                                        <Button x:Name="ProfileSaveButton"
+                                                Content="Save Profile"
+                                                CornerRadius="8"
+                                                Padding="16,6"
+                                                Click="ProfileSaveButton_Click" />
+                                    </StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </StackPanel>
+
+                <!-- 2. AUDIO TAB (Input + Output + Quality + AI 3A + Loopback) -->
+                <StackPanel x:Name="AudioPanel" Spacing="14" Visibility="Collapsed">
                     <!-- Input Device Picker + Async Refresh + Status Banner -->
                     <Border CornerRadius="12"
                             Padding="20,16"
@@ -936,7 +1411,11 @@
                     </Border>
 
                     <!-- Voice AI 3A & BVC Settings (Apple #428 parity) -->
-                    <views:VoiceEnhancementSettingsCard x:Name="VoiceEnhancementCard" />
+                    <StackPanel Spacing="9">
+                        <TextBlock x:Name="VoiceHeading" Text="Voice AI &amp; Background Voice Cancellation"
+                                   FontSize="14" FontWeight="SemiBold" Margin="10,0,0,0" TextWrapping="Wrap" />
+                        <views:VoiceEnhancementSettingsCard x:Name="VoiceEnhancementCard" />
+                    </StackPanel>
 
                     <!-- Audio Loopback Test (consolidated from MainWindow overlay per #377) -->
                     <Border x:Name="LoopbackTestCard"
@@ -1164,10 +1643,14 @@
                             </Border>
                         </StackPanel>
                     </Border>
-                </StackPanel>
+                    <!-- Output Section Header -->
+                    <TextBlock Text="OUTPUT"
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               CharacterSpacing="60"
+                               Margin="4,6,0,0"
+                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
 
-                <!-- 3. OUTPUT TAB -->
-                <StackPanel x:Name="OutputPanel" Spacing="14" Visibility="Collapsed">
                     <!-- Deafen Notice Banner -->
                     <Border x:Name="DeafenNoticeBanner"
                             Visibility="Collapsed"
@@ -1342,7 +1825,145 @@
                     </Border>
                 </StackPanel>
 
-                <!-- 4. NOTIFICATIONS TAB -->
+                <!-- 3. AUDIO RACK TAB (Built-in DSP Plugin Chain) -->
+                <StackPanel x:Name="RackPanel" Spacing="14" Visibility="Collapsed">
+                    <Border CornerRadius="12"
+                            Padding="20,16"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1">
+                        <Grid RowSpacing="12" ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="150" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <TextBlock Grid.Row="0" Grid.Column="0"
+                                       Text="Rack Preset:"
+                                       FontSize="13"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                            <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <ComboBox x:Name="RackPresetComboBox"
+                                          MinWidth="200"
+                                          AutomationProperties.Name="DSP Rack Preset"
+                                          SelectionChanged="RackPresetComboBox_SelectionChanged" />
+                                <Button x:Name="RackResetButton"
+                                        Content="Clear Rack"
+                                        CornerRadius="8"
+                                        Padding="12,6"
+                                        Click="RackResetButton_Click" />
+                            </StackPanel>
+
+                            <TextBlock Grid.Row="1" Grid.Column="0"
+                                       Text="Target Buffer:"
+                                       FontSize="13"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                            <ComboBox x:Name="RackBufferSizeComboBox"
+                                      Grid.Row="1" Grid.Column="1"
+                                      MinWidth="140"
+                                      AutomationProperties.Name="Plugin Host Buffer Size"
+                                      SelectionChanged="RackBufferSizeComboBox_SelectionChanged">
+                                <ComboBoxItem Content="128 frames (2.7 ms)" Tag="128" />
+                                <ComboBoxItem Content="256 frames (5.3 ms)" Tag="256" />
+                                <ComboBoxItem Content="512 frames (10.7 ms)" Tag="512" />
+                            </ComboBox>
+
+                            <TextBlock Grid.Row="2" Grid.Column="0"
+                                       Text="Safe Mode:"
+                                       FontSize="13"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                            <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                                <ToggleSwitch x:Name="RackSafeModeToggle"
+                                              IsOn="False"
+                                              OnContent="Bypassed"
+                                              OffContent="Active"
+                                              MinWidth="0"
+                                              AutomationProperties.Name="Rack Safe Mode"
+                                              Toggled="RackSafeModeToggle_Toggled" />
+                                <TextBlock x:Name="RackSummaryText"
+                                           Text="0 active · 0 total slots · 48 kHz"
+                                           FontSize="11"
+                                           FontFamily="Consolas"
+                                           VerticalAlignment="Center"
+                                           Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <!-- Insert Chain Card -->
+                    <Border CornerRadius="12"
+                            Padding="20,16"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1">
+                        <StackPanel Spacing="12">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="DSP Insert Chain"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                    <TextBlock Text="Processors execute top-to-bottom on your microphone input bus."
+                                               FontSize="11"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <Button x:Name="RackOpenMixerButton"
+                                            CornerRadius="8"
+                                            Padding="10,6"
+                                            Click="RackOpenMixerButton_Click">
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <FontIcon Glyph="&#xE9E9;" FontSize="12" />
+                                            <TextBlock Text="Open Audio Mixer&#x2026;" FontSize="12" />
+                                        </StackPanel>
+                                    </Button>
+                                    <Button x:Name="RackAddPluginButton"
+                                            CornerRadius="8"
+                                            Padding="12,6"
+                                            Background="{ThemeResource PrefAccentBlueBrush}"
+                                            Foreground="White"
+                                            Click="RackAddPluginButton_Click">
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <FontIcon Glyph="&#xE710;" FontSize="12" />
+                                            <TextBlock Text="Add Plugin&#x2026;" FontSize="12" FontWeight="SemiBold" />
+                                        </StackPanel>
+                                    </Button>
+                                </StackPanel>
+                            </Grid>
+
+                            <Border Height="1" Background="{ThemeResource PrefDividerBrush}" />
+
+                            <TextBlock x:Name="RackEmptyStateText"
+                                       Text="No DSP plugins in this rack yet. Choose a preset above or click Add Plugin… to build your chain."
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+
+                            <StackPanel x:Name="RackSlotsPanel"
+                                        Spacing="8"
+                                        Visibility="Collapsed" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- 6. NOTIFICATIONS TAB -->
                 <StackPanel x:Name="NotificationsPanel" Spacing="14" Visibility="Collapsed">
                     <Border CornerRadius="12"
                             Padding="20,14"
@@ -1551,7 +2172,106 @@
                     </Border>
                 </StackPanel>
 
-                <!-- 6. ABOUT TAB -->
+                <!-- 8. ADVANCED TAB -->
+                <StackPanel x:Name="AdvancedPanel" Spacing="14" Visibility="Collapsed">
+                    <Border CornerRadius="12"
+                            Padding="20,16"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1">
+                        <StackPanel Spacing="12">
+                            <TextBlock Text="Connection &amp; Transport"
+                                       FontSize="14"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="Auto Reconnect" FontSize="13" Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                    <TextBlock Text="Automatically reconnect after transient network drops using backoff retry." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+                                <ToggleSwitch x:Name="AutoReconnectToggle"
+                                              Grid.Column="1"
+                                              IsOn="True"
+                                              OnContent=""
+                                              OffContent=""
+                                              MinWidth="0"
+                                              AutomationProperties.Name="Auto Reconnect"
+                                              Toggled="AppearanceToggle_Toggled" />
+                            </Grid>
+
+                            <Border Height="1" Background="{ThemeResource PrefDividerBrush}" />
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="Force TURN Relay" FontSize="13" Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                    <TextBlock Text="Routes WebRTC media exclusively through TURN relay (ICE relay policy). Takes effect on next connection." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+                                <ToggleSwitch x:Name="ForceTurnRelayToggle"
+                                              Grid.Column="1"
+                                              IsOn="False"
+                                              OnContent=""
+                                              OffContent=""
+                                              MinWidth="0"
+                                              AutomationProperties.Name="Force TURN Relay"
+                                              Toggled="AppearanceToggle_Toggled" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <Border CornerRadius="12"
+                            Padding="20,16"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1">
+                        <StackPanel Spacing="10">
+                            <TextBlock Text="Diagnostics Export Path"
+                                       FontSize="14"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                            <TextBlock Text="Diagnostic logs and rack configuration are stored locally under your user profile."
+                                       FontSize="11"
+                                       TextWrapping="Wrap"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            <Border CornerRadius="8"
+                                    Padding="10,7"
+                                    Background="{ThemeResource PrefSubCardBrush}"
+                                    BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                    BorderThickness="1">
+                                <TextBlock x:Name="AdvancedLogPathText"
+                                           FontSize="11"
+                                           FontFamily="Consolas"
+                                           TextWrapping="Wrap"
+                                           Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            </Border>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button CornerRadius="8"
+                                        Padding="12,6"
+                                        Click="OpenLogFolderButton_Click">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon Glyph="&#xE838;" FontSize="13" />
+                                        <TextBlock Text="Open Log Folder" FontSize="12" />
+                                    </StackPanel>
+                                </Button>
+                                <Button x:Name="ResetPreferencesButton"
+                                        Content="Reset Preferences"
+                                        CornerRadius="8"
+                                        Padding="12,6"
+                                        Click="ResetPreferencesButton_Click" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- 9. ABOUT TAB -->
                 <StackPanel x:Name="AboutPanel"
                             Spacing="16"
                             Visibility="Collapsed"
@@ -1633,6 +2353,9 @@
                     </Border>
                 </StackPanel>
             </Grid>
+            </Grid>
         </ScrollViewer>
+        <controls:SoftScrollEdgeOverlay Axis="Vertical" EdgeSize="26" MaxOpacity="0.82" />
+        </Grid>
     </Grid>
 </UserControl>

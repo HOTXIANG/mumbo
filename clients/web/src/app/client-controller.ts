@@ -21,6 +21,8 @@ import {
   compressImageBlob,
   generateClientMessageUuid,
   isAllowedAttachmentMimeType,
+  isAllowedLiveVideoMimeType,
+  isAttachmentExpiredError,
   isValidAttachmentId,
   redactSecretsFromError,
   resolveLocalSpeakingState,
@@ -69,8 +71,14 @@ import {
   TOAST_SYSTEM_DURATION_MS,
   applyPublicEvent,
   applyReadCursorUpdatedEvent,
+  applyTypingUpdatedEvent,
+  buildHistorySenderNames,
+  buildLegacyTypingNamesByChannel,
   clampSilenceHoldMs,
   clampVadThresholds,
+  clearTypingForMessage,
+  areSpeakingStatesEqual,
+  clearMessageTokenCache,
   dedupeAndMergeMessages,
   describeMoveError,
   dtoToChatMessageEntry,
@@ -79,10 +87,13 @@ import {
   getChannelMaxConcurrentStreams,
   getUploadedAttachmentIds,
   hasInFlightPendingAttachments,
+  isLocalMicPreviewStructuralChange,
   isSystemDefaultDeviceId,
   loadAudioPreferences,
   mergeChannelReadCursors,
   mergeReadReceiptMetadata,
+  nextTypingExpiryMs,
+  pruneExpiredTyping,
   resolveSelectedDeviceId,
   sanitizeIdentity,
   sanitizeSwitchErrorMessage,
@@ -99,6 +110,8 @@ import {
   upsertDirectConversationFromMessage,
 } from "./state.ts";
 import { sanitizeMentionIdentities } from "../attachments.ts";
+import { TypingComposerEmitter } from "./imessage.ts";
+import type { TypingStopReason, TypingTarget } from "./imessage.ts";
 import type {
   AudioPreferencesState,
   ChannelSwitchState,
@@ -106,10 +119,12 @@ import type {
   EphemeralWhipSession,
   GoLiveTab,
   LiveChannelConfig,
+  LocalMicPreviewState,
   MixerTrackId,
   MixerTrackState,
   PendingAttachmentState,
   PreferencesTab,
+  SpeakingStateSnapshot,
   StorageLike,
   ThemePreference,
   ToastNotice,
@@ -193,6 +208,13 @@ export class MumboWebClientController {
   private readonly localMicPreview: LocalMicPreviewController;
   private readonly storage: StorageLike | null | undefined;
   private readonly listeners = new Set<(state: WebAppViewState) => void>();
+  private readonly micPreviewListeners = new Set<(preview: LocalMicPreviewState) => void>();
+  private readonly speakingListeners = new Set<(speaking: SpeakingStateSnapshot) => void>();
+  private lastEmittedSpeakingState: SpeakingStateSnapshot = {
+    activeSpeakerIds: [],
+    isLocalSpeaking: false,
+    localGateOpen: false,
+  };
   private readonly toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingChatTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly unregisterStreamHandlers: Array<() => void> = [];
@@ -208,6 +230,7 @@ export class MumboWebClientController {
   >();
   private readonly canceledPendingIds = new Set<string>();
   private readonly inflightAttachmentLoads = new Map<string, Promise<string | null>>();
+  private readonly liveVideoConsumerCounts = new Map<string, number>();
   private readonly prefetchedDimensionsById = new Map<string, { width: number; height: number }>();
   private readonly userAvatarCache = new Map<
     string,
@@ -249,6 +272,9 @@ export class MumboWebClientController {
     directSectionCollapsed: false,
     ignoredIdentities: [],
     notifyChatMention: true,
+    typingParticipantsByChannel: {},
+    typingByChannel: {},
+    typingByDirectPeer: {},
     attachmentsById: {},
     originalDownloadStatesById: {},
     attachmentCacheEpoch: 0,
@@ -276,8 +302,15 @@ export class MumboWebClientController {
   private liveRefreshGen = 0;
   private joinTiming: JoinTimingDiagnostics | null = null;
   private speculativeToken: SpeculativeTokenEntry | null = null;
+  private typingExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly typingEmitter: TypingComposerEmitter;
 
   constructor(options: MumboWebClientControllerOptions) {
+    this.typingEmitter = new TypingComposerEmitter({
+      onEmit: (target, isTyping) => {
+        this.dispatchComposerTyping(target, isTyping);
+      },
+    });
     this.transport = options.transport;
     this.session = new MumboWebSessionController(this.transport, {
       onMediaPublishError: (safeMessage) => {
@@ -432,6 +465,7 @@ export class MumboWebClientController {
       });
     }
     this.unsubMicPreview = this.localMicPreview.subscribe((preview) => {
+      const prevPreview = this.state.localMicPreview;
       let nextAudioPrefs = this.state.audioPrefs;
       let prefsChanged = false;
       if (
@@ -451,17 +485,62 @@ export class MumboWebClientController {
         nextAudioPrefs = { ...nextAudioPrefs, outputDeviceId: null };
         prefsChanged = true;
       }
-      if (prefsChanged) {
-        saveAudioPreferences(nextAudioPrefs, this.storage);
-        this.patch({ localMicPreview: preview, audioPrefs: nextAudioPrefs });
+
+      const structuralChanged =
+        prefsChanged || isLocalMicPreviewStructuralChange(prevPreview, preview);
+      if (structuralChanged) {
+        if (prefsChanged) {
+          saveAudioPreferences(nextAudioPrefs, this.storage);
+          this.patch({ localMicPreview: preview, audioPrefs: nextAudioPrefs });
+        } else {
+          this.patch({ localMicPreview: preview });
+        }
       } else {
-        this.patch({ localMicPreview: preview });
+        // High-frequency rms/peak/level tick: keep controller.getState() fresh
+        // without notifying App root / ChatPane subscribers.
+        this.state = { ...this.state, localMicPreview: preview };
+      }
+
+      for (const listener of this.micPreviewListeners) {
+        listener(preview);
       }
     });
   }
 
   getState(): WebAppViewState {
     return this.state;
+  }
+
+  getSessionScopeGeneration(): number {
+    return this.sessionScopeGeneration;
+  }
+
+  getLocalMicPreviewState(): LocalMicPreviewState {
+    return this.state.localMicPreview;
+  }
+
+  subscribeLocalMicPreview(listener: (preview: LocalMicPreviewState) => void): () => void {
+    this.micPreviewListeners.add(listener);
+    listener(this.state.localMicPreview);
+    return () => {
+      this.micPreviewListeners.delete(listener);
+    };
+  }
+
+  getSpeakingState(): SpeakingStateSnapshot {
+    return {
+      activeSpeakerIds: this.state.activeSpeakerIds,
+      isLocalSpeaking: this.state.isLocalSpeaking,
+      localGateOpen: this.state.localGateOpen,
+    };
+  }
+
+  subscribeSpeakingState(listener: (speaking: SpeakingStateSnapshot) => void): () => void {
+    this.speakingListeners.add(listener);
+    listener(this.getSpeakingState());
+    return () => {
+      this.speakingListeners.delete(listener);
+    };
   }
 
   get lastJoinTiming(): JoinTimingDiagnostics | null {
@@ -730,6 +809,7 @@ export class MumboWebClientController {
       this.adminBearerToken = null;
       this.clearReadReceiptAndSyncState(true);
       this.clearAttachmentSessionState(true);
+      clearMessageTokenCache();
       if (this.activeEventStreamToken !== null) {
         this.stopEventStream();
       }
@@ -792,6 +872,9 @@ export class MumboWebClientController {
     const trimmedPeer = peerIdentity.trim();
     if (!trimmedPeer) return;
     if (this.state.identity && trimmedPeer === this.state.identity) return;
+    if (this.state.activeDirectPeer !== trimmedPeer) {
+      this.typingEmitter.stop("switch");
+    }
     const resolvedName =
       displayName?.trim() ||
       this.state.directConversations.find((c) => c.peer_identity === trimmedPeer)
@@ -828,6 +911,7 @@ export class MumboWebClientController {
   }
 
   closeDirectMessage(): void {
+    this.typingEmitter.stop("switch");
     if (this.state.activeDirectPeer === null && this.state.activeDirectPeerDisplayName === null) {
       return;
     }
@@ -840,6 +924,9 @@ export class MumboWebClientController {
   selectChannel(channelId: string): void {
     const prevChannelId = this.state.selectedChannelId;
     const channelChanged = prevChannelId !== channelId;
+    if (channelChanged || this.state.activeDirectPeer !== null) {
+      this.typingEmitter.stop("switch");
+    }
     if (
       channelChanged &&
       this.state.ephemeralWhipSession &&
@@ -935,6 +1022,7 @@ export class MumboWebClientController {
     this.adminBearerToken = null;
     this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
+    clearMessageTokenCache();
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
     if (this.state.joinedChannelId !== null) {
       try {
@@ -1245,14 +1333,7 @@ export class MumboWebClientController {
       // Register chat stream handlers before session.connect() so LiveKitWebVoiceTransport
       // binds them onto the new room before room.connect() finishes.
       this.registerChatStreamHandlers(join.channel_id);
-      await this.session.connect({
-        url: join.url,
-        token: join.token,
-        channel_id: join.channel_id,
-        room_name: join.room_name,
-        identity: join.identity,
-        display_name: join.display_name,
-      });
+      await this.session.connect(join);
       if (isStale()) {
         pendingToken = null;
         if (this.sessionConnectClaimGen === gen) {
@@ -1438,8 +1519,10 @@ export class MumboWebClientController {
     this.stopEventStream();
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
     this.clearStreamHandlers();
+    this.clearAllTyping(true);
     this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
+    clearMessageTokenCache();
     try {
       await this.session.disconnect();
     } catch {
@@ -2219,6 +2302,12 @@ export class MumboWebClientController {
       attachmentId,
       variant,
     };
+    if (this.state.originalDownloadStatesById[attachmentId]?.status === "expired") {
+      return null;
+    }
+    if (variant === "live_video" && this.isLiveVideoBlockedByE2EE(attachmentId)) {
+      return null;
+    }
     const cached = this.attachmentCache.get(scope);
     if (cached && !options?.forceRevalidate) {
       return cached.objectUrl;
@@ -2277,6 +2366,18 @@ export class MumboWebClientController {
           return null;
         }
         return this.storeDownloadedAttachment(scope, attachmentId, token, expectedEpoch, result);
+      } catch (err) {
+        if (
+          !this.disposed &&
+          this.attachmentEpoch === expectedEpoch &&
+          this.activeJoinToken === token &&
+          this.state.serverUrl === scope.serverUrl &&
+          this.state.identity === scope.identity &&
+          isAttachmentExpiredError(err)
+        ) {
+          this.markAttachmentExpired(attachmentId);
+        }
+        throw err;
       } finally {
         if (this.inflightAttachmentLoads.get(cacheKey) === promise) {
           this.inflightAttachmentLoads.delete(cacheKey);
@@ -2295,6 +2396,9 @@ export class MumboWebClientController {
     expectedEpoch: number,
     result: Extract<AttachmentDownloadResult, { status: "ok" }>,
   ): string | null {
+    if (scope.variant === "live_video" && !isAllowedLiveVideoMimeType(result.mimeType)) {
+      return null;
+    }
     const blob = result.blob ?? new Blob([result.data], { type: result.mimeType });
     const objectUrl = this.safeCreateObjectUrl(blob);
     if (!objectUrl) {
@@ -2318,6 +2422,171 @@ export class MumboWebClientController {
       metadata: this.state.attachmentsById[attachmentId],
     });
     return objectUrl;
+  }
+
+  /**
+   * Transitions an attachment into terminal `expired` state (`410 Gone` / `attachment_expired`),
+   * evicting all cached `blob:` URLs across variants without emitting an error toast.
+   */
+  markAttachmentExpired(attachmentId: string): void {
+    if (!isValidAttachmentId(attachmentId)) return;
+    this.liveVideoConsumerCounts.delete(
+      buildAttachmentCacheKey({
+        serverUrl: this.state.serverUrl,
+        identity: this.state.identity,
+        attachmentId,
+        variant: "live_video",
+      }),
+    );
+    this.attachmentCache.deleteAllVariants(this.state.serverUrl, this.state.identity, attachmentId);
+    this.prefetchedDimensionsById.delete(attachmentId);
+    this.originalDownloadQueue.markExpired(attachmentId);
+  }
+
+  private isLiveVideoBlockedByE2EE(attachmentId: string): boolean {
+    if (this.state.attachmentsById[attachmentId]?.encrypted === true) {
+      return true;
+    }
+    if (this.state.e2eeEnabled) {
+      return true;
+    }
+    const activeChannelId = this.state.selectedChannelId ?? this.state.joinedChannelId;
+    if (activeChannelId) {
+      const channel = this.state.channels.find((ch) => ch.id === activeChannelId);
+      if (channel?.e2ee_enabled) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Loads the Live Photo companion video (`variant=live_video`) into the bounded LRU
+   * object-URL cache. Fails closed for encrypted/E2EE and expired attachments.
+   */
+  async loadLiveVideoUrl(
+    attachmentId: string,
+    options?: { forceRevalidate?: boolean; signal?: AbortSignal },
+  ): Promise<string | null> {
+    if (this.disposed || !isValidAttachmentId(attachmentId)) return null;
+    if (this.state.originalDownloadStatesById[attachmentId]?.status === "expired") return null;
+    if (this.isLiveVideoBlockedByE2EE(attachmentId)) return null;
+    const cacheKey = buildAttachmentCacheKey({
+      serverUrl: this.state.serverUrl,
+      identity: this.state.identity,
+      attachmentId,
+      variant: "live_video",
+    });
+    const expectedEpoch = this.attachmentEpoch;
+    this.liveVideoConsumerCounts.set(cacheKey, (this.liveVideoConsumerCounts.get(cacheKey) ?? 0) + 1);
+    const url = await this.loadAttachmentPreviewUrl(attachmentId, "live_video", options);
+    if (!url) {
+      if (this.attachmentEpoch === expectedEpoch) {
+        const nextCount = (this.liveVideoConsumerCounts.get(cacheKey) ?? 1) - 1;
+        if (nextCount <= 0) {
+          this.liveVideoConsumerCounts.delete(cacheKey);
+        } else {
+          this.liveVideoConsumerCounts.set(cacheKey, nextCount);
+        }
+      }
+      return null;
+    }
+    if (this.attachmentEpoch !== expectedEpoch) {
+      return null;
+    }
+    return url;
+  }
+
+  /**
+   * Fetches an HTTP `Range` slice of a Live Photo companion video (`206 Partial Content` or `200`).
+   * Never stores partial slices in the full object-URL cache and fails closed on E2EE/expired media.
+   */
+  async loadLiveVideoRange(
+    attachmentId: string,
+    range: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<{
+    data: ArrayBuffer;
+    mimeType: string;
+    contentRange: string | null;
+    isPartial: boolean;
+  } | null> {
+    if (this.disposed || !isValidAttachmentId(attachmentId)) return null;
+    const trimmedRange = range.trim();
+    if (!trimmedRange) return null;
+    if (this.state.originalDownloadStatesById[attachmentId]?.status === "expired") return null;
+    if (this.isLiveVideoBlockedByE2EE(attachmentId)) return null;
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) return null;
+
+    const expectedEpoch = this.attachmentEpoch;
+    const expectedServer = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    try {
+      const result = await api.downloadAttachment(attachmentId, {
+        token,
+        variant: "live_video",
+        range: trimmedRange,
+        signal: options?.signal,
+      });
+      if (
+        this.disposed ||
+        this.attachmentEpoch !== expectedEpoch ||
+        this.activeJoinToken !== token ||
+        this.state.serverUrl !== expectedServer ||
+        this.state.identity !== expectedIdentity ||
+        result.status !== "ok"
+      ) {
+        return null;
+      }
+      if (!isAllowedLiveVideoMimeType(result.mimeType)) {
+        return null;
+      }
+      return {
+        data: result.data,
+        mimeType: result.mimeType,
+        contentRange: result.contentRange ?? null,
+        isPartial: Boolean(result.isPartial),
+      };
+    } catch (err) {
+      if (
+        !this.disposed &&
+        this.attachmentEpoch === expectedEpoch &&
+        this.activeJoinToken === token &&
+        this.state.serverUrl === expectedServer &&
+        this.state.identity === expectedIdentity &&
+        isAttachmentExpiredError(err)
+      ) {
+        this.markAttachmentExpired(attachmentId);
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Releases one consumer lease on the cached `live_video` object URL for an attachment.
+   * Only evicts and revokes the underlying `blob:` URL once the final active consumer releases it.
+   */
+  releaseLiveVideoUrl(attachmentId: string): void {
+    if (!isValidAttachmentId(attachmentId)) return;
+    const scope = {
+      serverUrl: this.state.serverUrl,
+      identity: this.state.identity,
+      attachmentId,
+      variant: "live_video" as const,
+    };
+    const cacheKey = buildAttachmentCacheKey(scope);
+    const current = this.liveVideoConsumerCounts.get(cacheKey);
+    if (current === undefined || current <= 0) {
+      return;
+    }
+    if (current > 1) {
+      this.liveVideoConsumerCounts.set(cacheKey, current - 1);
+      return;
+    }
+    this.liveVideoConsumerCounts.delete(cacheKey);
+    this.attachmentCache.delete(scope);
   }
 
   async downloadAttachmentFile(
@@ -2348,7 +2617,10 @@ export class MumboWebClientController {
         filename: sanitizeUploadFilename(`${attachmentId}.${ext}`, ext),
         mimeType: result.mimeType,
       };
-    } catch {
+    } catch (err) {
+      if (isAttachmentExpiredError(err)) {
+        this.markAttachmentExpired(attachmentId);
+      }
       return null;
     }
   }
@@ -2381,7 +2653,11 @@ export class MumboWebClientController {
 
   enqueueEagerOriginalDownloads(attachmentIds: readonly string[]): void {
     if (this.disposed || !this.api || !this.activeJoinToken) return;
-    const validIds = attachmentIds.filter((id) => isValidAttachmentId(id));
+    const validIds = attachmentIds.filter(
+      (id) =>
+        isValidAttachmentId(id) &&
+        this.state.originalDownloadStatesById[id]?.status !== "expired",
+    );
     if (validIds.length === 0) return;
     this.originalDownloadQueue.enqueue(validIds, (attachmentId, context) =>
       this.downloadOriginalForQueue(attachmentId, context),
@@ -2391,6 +2667,7 @@ export class MumboWebClientController {
   retryOriginalDownload(attachmentId: string): void {
     if (this.disposed || !this.api || !this.activeJoinToken) return;
     if (!isValidAttachmentId(attachmentId)) return;
+    if (this.state.originalDownloadStatesById[attachmentId]?.status === "expired") return;
     this.originalDownloadQueue.retry(attachmentId, (id, context) =>
       this.downloadOriginalForQueue(id, context),
     );
@@ -2404,6 +2681,7 @@ export class MumboWebClientController {
     this.attachmentEpoch += 1;
     this.originalDownloadQueue.clearForChannelSwitch();
     this.inflightAttachmentLoads.clear();
+    this.liveVideoConsumerCounts.clear();
     this.prefetchedDimensionsById.clear();
     this.attachmentCache.clearAll();
     this.patch({
@@ -2970,6 +3248,7 @@ export class MumboWebClientController {
 
     if (!body && attachmentIds.length === 0) return false;
 
+    this.typingEmitter.stop("send");
     const mentionIdentities = sanitizeMentionIdentities(explicitMentionIdentities);
     const msgId = retryMessageId ?? generateClientMessageUuid();
     const sentAtIso = new Date().toISOString();
@@ -3452,6 +3731,7 @@ export class MumboWebClientController {
 
     if (!body && attachmentIds.length === 0) return;
 
+    this.typingEmitter.stop("send");
     const retryEntry = retryMessageId
       ? this.state.messagesByChannel[channelId]?.find((m) => m.id === retryMessageId)
       : undefined;
@@ -4091,8 +4371,10 @@ export class MumboWebClientController {
     this.stopEventStream();
     this.wipeEphemeralWhipSession();
     this.clearStreamHandlers();
+    this.clearAllTyping(false);
     this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
+    clearMessageTokenCache();
     this.unsubOriginalDownloads();
     this.unsubSession?.();
     this.unsubExtended?.();
@@ -4105,6 +4387,8 @@ export class MumboWebClientController {
     for (const timer of this.pendingChatTimers.values()) clearTimeout(timer);
     this.pendingChatTimers.clear();
     this.listeners.clear();
+    this.micPreviewListeners.clear();
+    this.speakingListeners.clear();
   }
 
   private pickInitialChannel(channels: readonly Channel[]): string | null {
@@ -4196,6 +4480,9 @@ export class MumboWebClientController {
     let nextUnreadByChannel = this.state.unreadCountByChannel;
     let nextMentionUnreadByChannel = this.state.mentionUnreadCountByChannel;
     let nextUnreadByPeer = this.state.unreadCountByPeer;
+    let nextTypingByChannel = this.state.typingByChannel ?? {};
+    let nextTypingByDirectPeer = this.state.typingByDirectPeer ?? {};
+    let typingChanged = false;
 
     if (event.type === "live_stream_ended" || event.type === "channel_deleted") {
       const survivingStreamIds = new Set<string>();
@@ -4227,6 +4514,19 @@ export class MumboWebClientController {
       };
       this.clearPendingChatTimer(entry.id);
       if (entry.clientMsgId) this.clearPendingChatTimer(entry.clientMsgId);
+
+      const clearedTyping = clearTypingForMessage({
+        scope: "channel",
+        channelId,
+        senderIdentity: entry.senderId,
+        typingByChannel: nextTypingByChannel,
+        typingByDirectPeer: nextTypingByDirectPeer,
+      });
+      if (clearedTyping.changed) {
+        nextTypingByChannel = clearedTyping.typingByChannel;
+        nextTypingByDirectPeer = clearedTyping.typingByDirectPeer;
+        typingChanged = true;
+      }
 
       const isSelf = Boolean(this.state.identity) && entry.senderId === this.state.identity;
       const isFocused =
@@ -4277,6 +4577,18 @@ export class MumboWebClientController {
             : m.clientMsgId === entry.id),
       );
       if (!isIgnored) {
+        const clearedDmTyping = clearTypingForMessage({
+          scope: "direct",
+          peerIdentity,
+          senderIdentity: entry.senderId,
+          typingByChannel: nextTypingByChannel,
+          typingByDirectPeer: nextTypingByDirectPeer,
+        });
+        if (clearedDmTyping.changed) {
+          nextTypingByChannel = clearedDmTyping.typingByChannel;
+          nextTypingByDirectPeer = clearedDmTyping.typingByDirectPeer;
+          typingChanged = true;
+        }
         this.directConversationsMutationGeneration += 1;
         nextDirectMessagesByPeer = {
           ...nextDirectMessagesByPeer,
@@ -4342,6 +4654,30 @@ export class MumboWebClientController {
       }
     }
 
+    if (next.typingUpdated) {
+      const tp = next.typingUpdated;
+      const historyEntries =
+        tp.scope === "direct"
+          ? (nextDirectMessagesByPeer[tp.identity.trim()] ?? [])
+          : (tp.channel_id ? (nextMessagesByChannel[tp.channel_id.trim()] ?? []) : []);
+      const appliedTyping = applyTypingUpdatedEvent({
+        payload: tp,
+        localIdentity: this.state.identity,
+        ignoredIdentities: this.state.ignoredIdentities,
+        typingByChannel: nextTypingByChannel,
+        typingByDirectPeer: nextTypingByDirectPeer,
+        nowMs: Date.now(),
+        socialAliases: this.state.socialAliasesByIdentity,
+        presenceParticipants: next.participants,
+        historySenderNames: buildHistorySenderNames(historyEntries),
+      });
+      if (appliedTyping.applied) {
+        nextTypingByChannel = appliedTyping.typingByChannel;
+        nextTypingByDirectPeer = appliedTyping.typingByDirectPeer;
+        typingChanged = true;
+      }
+    }
+
     this.patch({
       channels: next.channels,
       participants: next.participants,
@@ -4355,12 +4691,23 @@ export class MumboWebClientController {
       unreadCountByChannel: nextUnreadByChannel,
       mentionUnreadCountByChannel: nextMentionUnreadByChannel,
       unreadCountByPeer: nextUnreadByPeer,
+      ...(typingChanged
+        ? {
+            typingByChannel: nextTypingByChannel,
+            typingByDirectPeer: nextTypingByDirectPeer,
+            typingParticipantsByChannel: buildLegacyTypingNamesByChannel(nextTypingByChannel),
+          }
+        : {}),
       subscribedStreamIds: nextSubscribed,
       watchedStreamId: nextWatched,
       selectedChannelId: activeChannelStillExists
         ? this.state.selectedChannelId
         : (next.channels[0]?.id ?? null),
     });
+
+    if (typingChanged) {
+      this.scheduleNextTypingExpiry();
+    }
 
     if (
       next.directMessageCreated &&
@@ -4854,6 +5201,106 @@ export class MumboWebClientController {
     this.patch({ pendingAttachmentsByChannel: nextMap });
   }
 
+  /**
+   * Notifies the controller of composer text edits for throttled typing emission.
+   */
+  notifyComposerTypingChanged(
+    text: string,
+    isDirect: boolean,
+    targetId: string | null,
+  ): void {
+    const trimmedTarget = targetId?.trim() ?? "";
+    if (
+      this.disposed ||
+      !this.state.serverConnected ||
+      !this.activeJoinToken ||
+      !trimmedTarget
+    ) {
+      this.typingEmitter.stop("switch");
+      return;
+    }
+    if (isDirect && this.state.identity && trimmedTarget === this.state.identity) {
+      this.typingEmitter.stop("switch");
+      return;
+    }
+    this.typingEmitter.notifyChanged(text, {
+      scope: isDirect ? "direct" : "channel",
+      id: trimmedTarget,
+    });
+  }
+
+  /**
+   * Immediately stops outbound composer typing emission if active.
+   */
+  notifyComposerTypingStopped(reason: TypingStopReason = "empty"): void {
+    this.typingEmitter.stop(reason);
+  }
+
+  private dispatchComposerTyping(target: TypingTarget, isTyping: boolean): void {
+    const api = this.api;
+    const token = this.activeJoinToken;
+    const selfId = this.state.identity;
+    if (this.disposed || !api || !token || !this.state.serverConnected) {
+      return;
+    }
+    if (target.scope === "direct") {
+      if (selfId && target.id === selfId) return;
+      // Best-effort; swallow offline/429 and never log DM typing failures or peer identity.
+      void api.setDirectTyping(target.id, isTyping, token, selfId || undefined).catch(() => {});
+      return;
+    }
+    // Best-effort; swallow offline/429 without breaking chat UX.
+    void api.setChannelTyping(target.id, isTyping, token).catch(() => {});
+  }
+
+  private scheduleNextTypingExpiry(): void {
+    if (this.typingExpiryTimer !== null) {
+      clearTimeout(this.typingExpiryTimer);
+      this.typingExpiryTimer = null;
+    }
+    if (this.disposed) return;
+    const nextMs = nextTypingExpiryMs(
+      this.state.typingByChannel ?? {},
+      this.state.typingByDirectPeer ?? {},
+    );
+    if (nextMs === null) return;
+    const delayMs = Math.max(0, nextMs - Date.now());
+    this.typingExpiryTimer = setTimeout(() => {
+      this.typingExpiryTimer = null;
+      if (this.disposed) return;
+      const pruned = pruneExpiredTyping(
+        this.state.typingByChannel ?? {},
+        this.state.typingByDirectPeer ?? {},
+        Date.now(),
+      );
+      if (pruned.changed) {
+        this.patch({
+          typingByChannel: pruned.typingByChannel,
+          typingByDirectPeer: pruned.typingByDirectPeer,
+          typingParticipantsByChannel: buildLegacyTypingNamesByChannel(pruned.typingByChannel),
+        });
+      }
+      this.scheduleNextTypingExpiry();
+    }, delayMs);
+  }
+
+  private clearAllTyping(emitStop: boolean): void {
+    if (this.typingExpiryTimer !== null) {
+      clearTimeout(this.typingExpiryTimer);
+      this.typingExpiryTimer = null;
+    }
+    if (emitStop) {
+      this.typingEmitter.stop("disconnect");
+    } else {
+      this.typingEmitter.dispose();
+    }
+    this.patch({
+      typingByChannel: {},
+      typingByDirectPeer: {},
+      typingParticipantsByChannel: {},
+    });
+  }
+
   private clearReadReceiptAndSyncState(clearMessages: boolean): void {
     for (const timer of this.channelReadDebounceTimers.values()) {
       clearTimeout(timer);
@@ -4897,6 +5344,7 @@ export class MumboWebClientController {
       this.originalDownloadQueue.clearForChannelSwitch();
     }
     this.inflightAttachmentLoads.clear();
+    this.liveVideoConsumerCounts.clear();
     this.prefetchedDimensionsById.clear();
     this.attachmentCache.clearAll();
     if (clearMetadata) {
@@ -5002,9 +5450,42 @@ export class MumboWebClientController {
   }
 
   private patch(partial: Partial<WebAppViewState>): void {
-    this.state = { ...this.state, ...partial };
-    for (const listener of this.listeners) {
-      listener(this.state);
+    const prevState = this.state;
+    const nextState = { ...prevState, ...partial };
+    this.state = nextState;
+
+    const nextSpeaking: SpeakingStateSnapshot = {
+      activeSpeakerIds: nextState.activeSpeakerIds,
+      isLocalSpeaking: nextState.isLocalSpeaking,
+      localGateOpen: nextState.localGateOpen,
+    };
+    const speakingChanged = !areSpeakingStatesEqual(this.lastEmittedSpeakingState, nextSpeaking);
+    if (speakingChanged) {
+      this.lastEmittedSpeakingState = nextSpeaking;
+      for (const listener of this.speakingListeners) {
+        listener(nextSpeaking);
+      }
+    }
+
+    let hasNonSpeakingChange = false;
+    for (const key of Object.keys(partial) as Array<keyof WebAppViewState>) {
+      if (
+        key === "activeSpeakerIds" ||
+        key === "isLocalSpeaking" ||
+        key === "localGateOpen"
+      ) {
+        continue;
+      }
+      if (!Object.is(prevState[key], partial[key])) {
+        hasNonSpeakingChange = true;
+        break;
+      }
+    }
+
+    if (hasNonSpeakingChange) {
+      for (const listener of this.listeners) {
+        listener(this.state);
+      }
     }
   }
 }

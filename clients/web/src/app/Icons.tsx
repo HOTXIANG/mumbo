@@ -520,3 +520,32 @@ export function IconBan({ size = 14, className }: IconProps) {
     </svg>
   );
 }
+
+export function IconLivePhoto({ size = 12, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" className={className} aria-hidden="true">
+      <circle cx="12" cy="12" r="9.5" stroke-dasharray="2.4 2.4" />
+      <circle cx="12" cy="12" r="5.5" />
+      <circle cx="12" cy="12" r="2" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function IconLivePhotoPlay({ size = 12, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" className={className} aria-hidden="true">
+      <circle cx="12" cy="12" r="9.5" />
+      <polygon points="10 8.5 16.5 12 10 15.5 10 8.5" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function IconClockHistory({ size = 22, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" className={className} aria-hidden="true">
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <polyline points="3 3 3 8 8 8" />
+      <polyline points="12 7 12 12 15.5 14" />
+    </svg>
+  );
+}

@@ -83,6 +83,26 @@ struct FfiConnectRequest {
     options: Option<VoiceMediaOptions>,
 }
 
+impl FfiConnectRequest {
+    // Cold joins and warm switches must resolve the same channel policy.
+    fn take_media_options(&mut self, transport: &impl VoiceTransport) -> VoiceMediaOptions {
+        self.options.take().unwrap_or_else(|| {
+            let current = transport.media_options();
+            VoiceMediaOptions {
+                muted: current.muted || current.deafened,
+                deafened: current.deafened,
+                auto_reconnect: current.auto_reconnect,
+                force_relay: current.force_relay,
+                audio_profile: current.audio_profile,
+                target_bitrate_bps: current.target_bitrate_bps,
+                hi_res_audio: current.hi_res_audio,
+                auto_gain_control: current.auto_gain_control,
+                ..VoiceMediaOptions::default()
+            }
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct FfiStateSnapshot {
     backend: &'static str,
@@ -384,20 +404,7 @@ pub unsafe extern "C" fn mumbo_voice_connect(
             }
         };
 
-        let options = req.options.take().unwrap_or_else(|| {
-            let current = session.transport.media_options();
-            VoiceMediaOptions {
-                muted: current.muted || current.deafened,
-                deafened: current.deafened,
-                auto_reconnect: current.auto_reconnect,
-                force_relay: current.force_relay,
-                audio_profile: current.audio_profile,
-                target_bitrate_bps: current.target_bitrate_bps,
-                hi_res_audio: current.hi_res_audio,
-                auto_gain_control: current.auto_gain_control,
-                ..VoiceMediaOptions::default()
-            }
-        });
+        let options = req.take_media_options(&session.transport);
         let e2ee_cfg = match E2eeConfig::from_media_options(&options) {
             Ok(cfg) => cfg,
             Err(err) => {
@@ -2118,20 +2125,7 @@ pub unsafe extern "C" fn mumbo_voice_switch_connect(
             }
         };
 
-        let options = req.options.take().unwrap_or_else(|| {
-            let current = session.transport.media_options();
-            VoiceMediaOptions {
-                muted: current.muted || current.deafened,
-                deafened: current.deafened,
-                auto_reconnect: current.auto_reconnect,
-                force_relay: current.force_relay,
-                audio_profile: current.audio_profile,
-                target_bitrate_bps: current.target_bitrate_bps,
-                hi_res_audio: current.hi_res_audio,
-                auto_gain_control: current.auto_gain_control,
-                ..VoiceMediaOptions::default()
-            }
-        });
+        let options = req.take_media_options(&session.transport);
 
         let e2ee_cfg = match E2eeConfig::from_media_options(&options) {
             Ok(cfg) => cfg,
@@ -4067,14 +4061,25 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
-            assert_eq!(
-                mumbo_voice_connect(handle, join_json.as_ptr()),
-                MUMBO_VOICE_OK
-            );
-            let connected = read_and_free(mumbo_voice_state_json(handle));
-            assert_eq!(connected["target_bitrate_bps"], 320_000);
-            assert_eq!(connected["hi_res_audio"], true);
-            assert_eq!(connected["auto_gain_control"], false);
+            let mut request: FfiConnectRequest =
+                serde_json::from_slice(join_json.as_bytes()).unwrap();
+            let options = request.take_media_options(&(*handle).session.lock().unwrap().transport);
+            assert_eq!(options.target_bitrate_bps, Some(320_000));
+            assert!(options.hi_res_audio);
+            assert!(!options.auto_gain_control);
+
+            // Only the offline transport accepts synthetic tokens.
+            #[cfg(not(feature = "livekit"))]
+            {
+                assert_eq!(
+                    mumbo_voice_connect(handle, join_json.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+                let connected = read_and_free(mumbo_voice_state_json(handle));
+                assert_eq!(connected["target_bitrate_bps"], 320_000);
+                assert_eq!(connected["hi_res_audio"], true);
+                assert_eq!(connected["auto_gain_control"], false);
+            }
 
             // Clamps out-of-range bitrate and resets on 0.
             assert_eq!(
@@ -4104,14 +4109,22 @@ mod tests {
         assert!(!handle.is_null());
         unsafe {
             let cases = [
-                ("low_bandwidth", 64_000_u64, false, 12_000_u64),
-                ("voice", 1_000_u64, false, 12_000_u64),
-                ("voice", 192_000_u64, false, 192_000_u64),
-                ("music_hifi", 999_999_u64, true, 510_000_u64),
-                ("music_hifi", 256_000_u64, true, 256_000_u64),
+                ("low_bandwidth", None, 64_000_u64, false, 12_000_u64),
+                ("low_bandwidth", Some(128_000), 510_000, false, 12_000),
+                ("voice", Some(48_000), 320_000, false, 48_000),
+                ("voice", None, 1_000, false, 12_000),
+                ("voice", None, 192_000, false, 192_000),
+                ("music_hifi", Some(96_000), 256_000, true, 96_000),
+                ("music_hifi", None, 999_999, true, 510_000),
+                ("music_hifi", None, 256_000, true, 256_000),
             ];
 
-            for (profile, requested_bps, hi_res, expected_bps) in cases {
+            for (profile, preset_bps, requested_bps, hi_res, expected_bps) in cases {
+                let preset = preset_bps.map(|bps| {
+                    let mut preset = crate::AudioProfile::parse(profile).unwrap().preset();
+                    preset.max_bitrate_bps = bps;
+                    preset
+                });
                 let connect_json = CString::new(
                     serde_json::json!({
                         "url": "ws://127.0.0.1:7880",
@@ -4129,6 +4142,7 @@ mod tests {
                             "e2ee_enabled": false,
                             "e2ee_mode": "none",
                             "audio_profile": profile,
+                            "audio_preset": preset,
                             "allow_screen_share": false,
                             "allow_video": false,
                             "auto_reconnect": true,
@@ -4141,70 +4155,93 @@ mod tests {
                 )
                 .unwrap();
 
+                let mut request: FfiConnectRequest =
+                    serde_json::from_slice(connect_json.as_bytes()).unwrap();
+                let options =
+                    request.take_media_options(&(*handle).session.lock().unwrap().transport);
+                assert_eq!(options.audio_profile.as_str(), profile);
+                assert_eq!(options.hi_res_audio, hi_res);
+                let params = crate::AudioPublishParams::from_media_options(&options);
+                assert_eq!(params.max_bitrate_bps, expected_bps);
+                #[cfg(feature = "livekit")]
                 assert_eq!(
-                    mumbo_voice_connect(handle, connect_json.as_ptr()),
-                    MUMBO_VOICE_OK
+                    crate::livekit_adapter::audio_publish_options_from_profile(&params)
+                        .audio_encoding
+                        .unwrap()
+                        .max_bitrate,
+                    expected_bps
                 );
-                let state = read_and_free(mumbo_voice_state_json(handle));
-                assert_eq!(state["audio_profile"], profile);
-                assert_eq!(state["target_bitrate_bps"], expected_bps);
-                assert_eq!(state["hi_res_audio"], hi_res);
-                assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_OK);
+
+                #[cfg(not(feature = "livekit"))]
+                {
+                    assert_eq!(
+                        mumbo_voice_connect(handle, connect_json.as_ptr()),
+                        MUMBO_VOICE_OK
+                    );
+                    let state = read_and_free(mumbo_voice_state_json(handle));
+                    assert_eq!(state["audio_profile"], profile);
+                    assert_eq!(state["target_bitrate_bps"], expected_bps);
+                    assert_eq!(state["hi_res_audio"], hi_res);
+                    assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_OK);
+                }
             }
 
-            // Reconnecting without explicit `options` carries over audio_profile.
-            let carryover_json = CString::new(
-                serde_json::json!({
-                    "url": "ws://127.0.0.1:7880",
-                    "token": "join-tok-redacted",
-                    "channel_id": "ch-audio-2",
-                    "room_name": "mumbo-audio-2",
-                    "identity": "alice",
-                    "display_name": "Alice"
-                })
-                .to_string(),
-            )
-            .unwrap();
-            assert_eq!(
-                mumbo_voice_connect(handle, carryover_json.as_ptr()),
-                MUMBO_VOICE_OK
-            );
-            let carried = read_and_free(mumbo_voice_state_json(handle));
-            assert_eq!(carried["audio_profile"], "music_hifi");
-            assert_eq!(carried["target_bitrate_bps"], 256_000);
-            assert_eq!(carried["hi_res_audio"], true);
+            #[cfg(not(feature = "livekit"))]
+            {
+                // Reconnecting without explicit `options` carries over audio_profile.
+                let carryover_json = CString::new(
+                    serde_json::json!({
+                        "url": "ws://127.0.0.1:7880",
+                        "token": "join-tok-redacted",
+                        "channel_id": "ch-audio-2",
+                        "room_name": "mumbo-audio-2",
+                        "identity": "alice",
+                        "display_name": "Alice"
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                assert_eq!(
+                    mumbo_voice_connect(handle, carryover_json.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+                let carried = read_and_free(mumbo_voice_state_json(handle));
+                assert_eq!(carried["audio_profile"], "music_hifi");
+                assert_eq!(carried["target_bitrate_bps"], 256_000);
+                assert_eq!(carried["hi_res_audio"], true);
 
-            // Warm channel switch without explicit `options` also carries over audio_profile.
-            let ch_id = CString::new("ch-audio-3").unwrap();
-            let room_name = CString::new("mumbo-audio-3").unwrap();
-            let server_url = CString::new("ws://127.0.0.1:7880").unwrap();
-            let gen = mumbo_voice_switch_begin(
-                handle,
-                ch_id.as_ptr(),
-                room_name.as_ptr(),
-                server_url.as_ptr(),
-            );
-            assert!(gen >= 1);
-            let switch_json = CString::new(
-                serde_json::json!({
-                    "url": "ws://127.0.0.1:7880",
-                    "token": "join-tok-redacted",
-                    "channel_id": "ch-audio-3",
-                    "room_name": "mumbo-audio-3",
-                    "identity": "alice",
-                    "display_name": "Alice"
-                })
-                .to_string(),
-            )
-            .unwrap();
-            assert_eq!(
-                mumbo_voice_switch_connect(handle, gen, switch_json.as_ptr()),
-                MUMBO_VOICE_OK
-            );
-            let switched = read_and_free(mumbo_voice_state_json(handle));
-            assert_eq!(switched["audio_profile"], "music_hifi");
-            assert_eq!(switched["target_bitrate_bps"], 256_000);
-            assert_eq!(switched["hi_res_audio"], true);
+                // Warm channel switch without explicit `options` also carries over audio_profile.
+                let ch_id = CString::new("ch-audio-3").unwrap();
+                let room_name = CString::new("mumbo-audio-3").unwrap();
+                let server_url = CString::new("ws://127.0.0.1:7880").unwrap();
+                let gen = mumbo_voice_switch_begin(
+                    handle,
+                    ch_id.as_ptr(),
+                    room_name.as_ptr(),
+                    server_url.as_ptr(),
+                );
+                assert!(gen >= 1);
+                let switch_json = CString::new(
+                    serde_json::json!({
+                        "url": "ws://127.0.0.1:7880",
+                        "token": "join-tok-redacted",
+                        "channel_id": "ch-audio-3",
+                        "room_name": "mumbo-audio-3",
+                        "identity": "alice",
+                        "display_name": "Alice"
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                assert_eq!(
+                    mumbo_voice_switch_connect(handle, gen, switch_json.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+                let switched = read_and_free(mumbo_voice_state_json(handle));
+                assert_eq!(switched["audio_profile"], "music_hifi");
+                assert_eq!(switched["target_bitrate_bps"], 256_000);
+                assert_eq!(switched["hi_res_audio"], true);
+            }
 
             mumbo_voice_destroy(handle);
         }

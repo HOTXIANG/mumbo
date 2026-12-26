@@ -138,13 +138,6 @@ public struct AudioLoopbackSectionView: View {
         store.serverLoopbackDisabledReason
     }
 
-    private var effectiveMeterLevel: Float {
-        guard store.loopbackMode.isActive, !store.isLoopbackOutputMuted else {
-            return 0.0
-        }
-        return store.loopbackAudioLevel
-    }
-
     private var modeStatusDescription: String {
         if store.isLoopbackStarting {
             return "Starting \(store.loopbackMode.displayName) loopback…"
@@ -209,24 +202,14 @@ public struct AudioLoopbackSectionView: View {
                 )
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                AudioBarView(
-                    level: effectiveMeterLevel,
-                    lower: preferences.vadLowerThreshold,
-                    upper: preferences.vadUpperThreshold,
-                    height: 22
-                )
-                HStack(alignment: .firstTextBaseline) {
-                    Text(modeStatusDescription)
-                        .font(.caption)
-                        .foregroundStyle(store.isLoopbackOutputMuted && store.loopbackMode.isActive ? .red : .secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: effectiveMeterLevel, showInfinityAtFloor: true)) (\(Int((Double(effectiveMeterLevel) * 100).rounded()))%)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
+            LoopbackLiveMeterRow(
+                audioTelemetry: store.audioTelemetry,
+                isLoopbackActive: store.loopbackMode.isActive,
+                isOutputMuted: store.isLoopbackOutputMuted,
+                lower: preferences.vadLowerThreshold,
+                upper: preferences.vadUpperThreshold,
+                statusDescription: modeStatusDescription
+            )
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
@@ -255,7 +238,7 @@ public struct AudioLoopbackSectionView: View {
             headphoneFeedbackWarning
 
             if store.loopbackMode == .server {
-                LoopbackTelemetryGridView(telemetry: store.loopbackTelemetry)
+                LoopbackLiveTelemetrySection(audioTelemetry: store.audioTelemetry)
             }
 
             if let errorMessage = store.loopbackError, !errorMessage.isEmpty {
@@ -475,5 +458,48 @@ public struct LoopbackTelemetryGridView: View {
             Color.primary.opacity(colorScheme == .light ? 0.04 : 0.08),
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
+    }
+}
+
+private struct LoopbackLiveMeterRow: View {
+    @ObservedObject var audioTelemetry: MumboAudioTelemetryStore
+    let isLoopbackActive: Bool
+    let isOutputMuted: Bool
+    let lower: Float
+    let upper: Float
+    let statusDescription: String
+
+    private var effectiveLevel: Float {
+        guard isLoopbackActive, !isOutputMuted else { return 0.0 }
+        return audioTelemetry.loopbackAudioLevel
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            AudioBarView(
+                level: effectiveLevel,
+                lower: lower,
+                upper: upper,
+                height: 22
+            )
+            HStack(alignment: .firstTextBaseline) {
+                Text(statusDescription)
+                    .font(.caption)
+                    .foregroundStyle(isOutputMuted && isLoopbackActive ? .red : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Text("\(MumboAudioDSPHelpers.formattedDBFS(fromNormalized: effectiveLevel, showInfinityAtFloor: true)) (\(Int((Double(effectiveLevel) * 100).rounded()))%)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct LoopbackLiveTelemetrySection: View {
+    @ObservedObject var audioTelemetry: MumboAudioTelemetryStore
+
+    var body: some View {
+        LoopbackTelemetryGridView(telemetry: audioTelemetry.loopbackTelemetry)
     }
 }

@@ -223,6 +223,7 @@ class MainActivity : ComponentActivity() {
                         onStereoInputChange = viewModel::setStereoInput,
                         onSelectAudioDevice = viewModel::selectAudioDevice,
                         onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
+                        localInputMonitorFlow = viewModel.localInputMonitor,
                     )
                 } else {
                     ChannelTreeScreen(
@@ -279,6 +280,10 @@ class MainActivity : ComponentActivity() {
                         onToggleDmSectionExpanded = viewModel::toggleDmSectionExpanded,
                         onSetNotifyChatMention = viewModel::setNotifyChatMention,
                         onToggleIgnoreUser = viewModel::toggleIgnoreUser,
+                        onComposerTypingChanged = { text, isDirect, targetId, isFocused ->
+                            viewModel.onComposerTypingChanged(text, isDirect, targetId, isFocused)
+                        },
+                        onComposerTypingStopped = viewModel::onComposerTypingStopped,
                         onPickImages = {
                             pickImagesLauncher.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
@@ -292,7 +297,11 @@ class MainActivity : ComponentActivity() {
                         onEnqueueEagerOriginals = viewModel::enqueueEagerOriginals,
                         onEnqueueOriginal = viewModel::enqueueOriginalDownload,
                         onRetryOriginal = viewModel::retryOriginalDownload,
+                        loadLiveVideoFile = viewModel::loadLiveVideoFile,
+                        onAttachmentExpired = viewModel::markAttachmentExpired,
                         onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
+                        localInputMonitorFlow = viewModel.localInputMonitor,
+                        speakingStateFlow = viewModel.speakingState,
                         onReportLatestRead = { viewModel.reportLatestChannelReadIfVisible() },
                         onPasteImage = { uri ->
                             lifecycleScope.launch {

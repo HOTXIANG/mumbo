@@ -413,6 +413,7 @@ public struct MumboWorkspaceView: View {
                 animation: searchRevealAnimation,
                 searchState: $searchState,
                 onDisconnect: {
+                    store.stopOutboundTyping()
                     directMessageTarget = nil
                     movePickerParticipant = nil
                     activePage = .channels
@@ -1019,8 +1020,9 @@ public struct MumboWorkspaceView: View {
                         store.isParticipantIgnored(id)
                     },
                     isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled,
-                    serverLatencyMs: store.serverLatencyMs,
-                    serverLatencyTier: store.activeServerLatencyTier,
+                    serverLatencyMs: store.latencyStore.serverLatencyMs,
+                    serverLatencyTier: store.latencyStore.activeServerLatencyTier(activeBookmarkID: store.activeBookmark?.id),
+                    audioTelemetry: store.audioTelemetry,
                     avatarServerKey: store.currentServerKey ?? "",
                     avatarIdentity: store.activeBookmark?.identity ?? "",
                     sessionScopeGeneration: store.sessionScopeGeneration,
@@ -1045,6 +1047,9 @@ public struct MumboWorkspaceView: View {
                 )
                 .onChange(of: store.sessionScopeGeneration) { _, _ in
                     AttachmentPrefetchCache.shared.clearAll()
+                    MumboAttachmentDimensionCache.shared.clearAll()
+                    MumboImageCornerColorSampler.shared.clearAll()
+                    MumboRestrictedMessageBodyCache.shared.clearAll()
                     Task { await MumboAvatarDecodeBatcher.shared.clearAll() }
                 }
                 Divider()
@@ -1106,6 +1111,9 @@ public struct MumboWorkspaceView: View {
     private func openDirectMessage(identity: String, displayName: String) {
         let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty, trimmedID != store.activeBookmark?.identity else { return }
+        if directMessageTarget?.identity != trimmedID {
+            store.stopOutboundTyping()
+        }
         let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         directMessageTarget = MessagesView.DirectMessageTarget(
             identity: trimmedID,
@@ -1497,10 +1505,10 @@ public struct MumboWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func sidebarLatencyBadge(ms: Int) -> some View {
-        SidebarLatencyBadgeView(
-            latencyMs: ms,
-            tier: store.activeServerLatencyTier
+    private func sidebarLatencyBadge() -> some View {
+        LiveSidebarLatencyBadge(
+            latencyStore: store.latencyStore,
+            activeBookmarkID: store.activeBookmark?.id
         )
     }
 
@@ -1547,9 +1555,7 @@ public struct MumboWorkspaceView: View {
 
                     Spacer(minLength: 4)
 
-                    if let ms = store.serverLatencyMs {
-                        sidebarLatencyBadge(ms: ms)
-                    }
+                    sidebarLatencyBadge()
                 }
             } else {
                 HStack {
@@ -1557,9 +1563,7 @@ public struct MumboWorkspaceView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    if let ms = store.serverLatencyMs {
-                        sidebarLatencyBadge(ms: ms)
-                    }
+                    sidebarLatencyBadge()
                 }
             }
         }
@@ -1587,10 +1591,10 @@ public struct MumboWorkspaceView: View {
                 .background(Color.orange.opacity(0.14))
             }
             if store.loopbackMode.isActive {
-                MumboLoopbackBannerView(
+                LiveLoopbackBannerContainer(
                     mode: store.loopbackMode,
                     isOutputMuted: store.isLoopbackOutputMuted,
-                    telemetry: store.loopbackTelemetry,
+                    audioTelemetry: store.audioTelemetry,
                     onStop: {
                         Task { await store.stopLoopback() }
                     }
@@ -1679,6 +1683,9 @@ public struct MumboWorkspaceView: View {
                     isLoadingHistory: store.isLoadingChatHistoryByChannel.contains(channel.id),
                     attachmentsByID: store.attachmentsByID,
                     directMessageTarget: directMessageTarget,
+                    typingParticipantItems: directMessageTarget.map {
+                        store.typingParticipants(forDirectPeer: $0.identity)
+                    } ?? store.typingParticipants(forChannel: channel.id),
                     channelReadCursors: store.channelReadCursors(for: channel.id),
                     directPeerReceipt: directMessageTarget.flatMap { store.directPeerReceipt(for: $0.identity) },
                     channelParticipants: store.participantsByChannel[channel.id] ?? [],
@@ -1744,7 +1751,21 @@ public struct MumboWorkspaceView: View {
                             )
                         }
                     },
+                    onComposerTypingChanged: { isTyping in
+                        if let pmTarget = directMessageTarget {
+                            store.reportDirectComposerTyping(
+                                peerIdentity: pmTarget.identity,
+                                isTyping: isTyping
+                            )
+                        } else {
+                            store.reportChannelComposerTyping(
+                                channelID: channel.id,
+                                isTyping: isTyping
+                            )
+                        }
+                    },
                     onClearDirectMessageTarget: {
+                        store.stopOutboundTyping()
                         directMessageTarget = nil
                         store.setFocusedDirectPeer(nil)
                     },
@@ -1801,9 +1822,35 @@ public struct MumboWorkspaceView: View {
                             recipientIdentity: recipientIdentity
                         )
                     },
+                    onUploadImageHDR: { data, mimeType, filename, recipientIdentity, isHDR in
+                        try await store.uploadImageAttachment(
+                            data: data,
+                            mimeType: mimeType,
+                            filename: filename,
+                            channelID: recipientIdentity == nil ? channel.id : nil,
+                            recipientIdentity: recipientIdentity,
+                            isHDR: isHDR
+                        )
+                    },
+                    onUploadLivePhotoVideo: { attachmentID, data, mimeType in
+                        try await store.uploadLivePhotoVideo(
+                            attachmentID: attachmentID,
+                            data: data,
+                            mimeType: mimeType,
+                            channelID: directMessageTarget == nil ? channel.id : nil,
+                            recipientIdentity: directMessageTarget?.identity
+                        )
+                    },
                     onLoadAttachmentData: { id, variant in
                         try await store.loadAttachmentData(id: id, variant: variant)
                     },
+                    onLoadLivePhotoVideo: { id in
+                        try await store.loadAttachmentData(id: id, variant: .liveVideo)
+                    },
+                    isVoiceCallActive: store.isVoiceActive,
+                    isAudioOutputMuted: store.isLoopbackOutputMuted,
+                    isChannelE2EE: directMessageTarget == nil && store.isChannelE2EEEnabled(channelID: channel.id),
+                    retentionPolicy: store.serverInfo?.retentionPolicy,
                     onLoadUserAvatar: { userID, knownETag in
                         try await store.loadUserAvatarData(userID: userID, knownETag: knownETag)
                     },
@@ -2207,5 +2254,35 @@ struct SidebarLatencyBadgeView: View {
             .accessibilityIdentifier(SidebarLatencyPresentation.accessibilityIdentifier)
             .help(SidebarLatencyPresentation.helpText)
         }
+    }
+}
+
+private struct LiveSidebarLatencyBadge: View {
+    @ObservedObject var latencyStore: MumboLatencyStore
+    let activeBookmarkID: UUID?
+
+    var body: some View {
+        if let ms = latencyStore.serverLatencyMs {
+            SidebarLatencyBadgeView(
+                latencyMs: ms,
+                tier: latencyStore.activeServerLatencyTier(activeBookmarkID: activeBookmarkID)
+            )
+        }
+    }
+}
+
+private struct LiveLoopbackBannerContainer: View {
+    let mode: MumboLoopbackMode
+    let isOutputMuted: Bool
+    @ObservedObject var audioTelemetry: MumboAudioTelemetryStore
+    let onStop: () -> Void
+
+    var body: some View {
+        MumboLoopbackBannerView(
+            mode: mode,
+            isOutputMuted: isOutputMuted,
+            telemetry: audioTelemetry.loopbackTelemetry,
+            onStop: onStop
+        )
     }
 }

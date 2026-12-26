@@ -2,6 +2,7 @@ import MumboCore
 import SwiftUI
 import UniformTypeIdentifiers
 #if os(iOS)
+import Photos
 import PhotosUI
 #endif
 #if canImport(AppKit)
@@ -114,6 +115,9 @@ public enum MumboComposerLayout {
     }
 
     public static func isSupportedRasterImageURL(_ url: URL) -> Bool {
+        if MumboLivePhotoPairing.isLivePhotoBundleURL(url) {
+            return true
+        }
         guard MumboPasteInspector.isImageFileURL(url) else { return false }
         let ext = url.pathExtension
         guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return false }
@@ -121,10 +125,20 @@ public enum MumboComposerLayout {
     }
 
     public static func partitionFileSelection(_ urls: [URL]) -> (supported: [URL], unsupported: [URL]) {
+        let paired = MumboLivePhotoPairing.partitionSelections(urls)
+        let pairedVideoSet = Set(paired.unpairedVideoURLs)
         var supported: [URL] = []
         var unsupported: [URL] = []
         for url in urls {
-            if isSupportedRasterImageURL(url) {
+            if MumboLivePhotoPairing.isLivePhotoBundleURL(url) {
+                supported.append(url)
+            } else if MumboLivePhotoPairing.isCompanionVideoURL(url) {
+                if pairedVideoSet.contains(url) {
+                    unsupported.append(url)
+                } else {
+                    supported.append(url)
+                }
+            } else if isSupportedRasterImageURL(url) {
                 supported.append(url)
             } else {
                 unsupported.append(url)
@@ -194,6 +208,7 @@ public struct MessagesView: View {
     public let attachmentsByID: [String: MumboAttachment]
     public let directMessageTarget: DirectMessageTarget?
     public let typingParticipants: [String]
+    public let typingParticipantItems: [TypingParticipant]
     public let channelReadCursors: [MumboReadCursor]
     public let directPeerReceipt: MumboPeerReadReceipt?
     public let channelParticipants: [MumboParticipant]
@@ -221,6 +236,8 @@ public struct MessagesView: View {
     public let onToggleCamera: (() -> Void)?
     public let onOpenStreamsPanel: (() -> Void)?
     public let onMarkConversationRead: ((String, UInt64?) -> Void)?
+    public let onComposerTypingChanged: ((Bool) -> Void)?
+    public let onComposerDraftEdited: ((Bool) -> Void)?
     public let onClearDirectMessageTarget: (() -> Void)?
     public let onLoadMoreHistory: (() async -> Void)?
     public let onSendMessage: (String) async -> Bool
@@ -231,7 +248,14 @@ public struct MessagesView: View {
     public let onStartDirectMessage: ((DirectMessageTarget) -> Void)?
     public let onRetryMessage: ((MumboChatMessage) async -> Bool)?
     public let onUploadImage: ((Data, String, String, String?) async throws -> MumboAttachment)?
+    public let onUploadImageHDR: ((Data, String, String, String?, Bool) async throws -> MumboAttachment)?
+    public let onUploadLivePhotoVideo: ((String, Data, String) async throws -> MumboAttachment)?
     public let onLoadAttachmentData: ((String, MumboAttachmentVariant) async throws -> Data)?
+    public let onLoadLivePhotoVideo: ((String) async throws -> Data)?
+    public let isVoiceCallActive: Bool
+    public let isAudioOutputMuted: Bool
+    public let isChannelE2EE: Bool
+    public let retentionPolicy: MumboRetentionPolicy?
     public let onLoadUserAvatar: ((String, String?) async throws -> Data?)?
     public let onCleanupGalleryPreviews: (() -> Void)?
 
@@ -278,9 +302,12 @@ public struct MessagesView: View {
     @State private var isMacQuickLookOpen: Bool = false
     #endif
     @State private var previewNotice: String?
+    @State private var fullscreenLivePhotoAttachment: MumboAttachment?
     @State private var isDropTargeted: Bool = false
     @State private var isComposerFocused: Bool = false
+    @State private var suppressTypingOnNextDraftChange: Bool = false
     @StateObject private var quickLookFrameStore = MumboQuickLookFrameStore()
+    @State private var timelineMemoizer = MumboMessageTimelineMemoizer()
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
@@ -308,6 +335,7 @@ public struct MessagesView: View {
         attachmentsByID: [String: MumboAttachment] = [:],
         directMessageTarget: DirectMessageTarget? = nil,
         typingParticipants: [String] = [],
+        typingParticipantItems: [TypingParticipant] = [],
         channelReadCursors: [MumboReadCursor] = [],
         directPeerReceipt: MumboPeerReadReceipt? = nil,
         channelParticipants: [MumboParticipant] = [],
@@ -335,6 +363,8 @@ public struct MessagesView: View {
         onToggleCamera: (() -> Void)? = nil,
         onOpenStreamsPanel: (() -> Void)? = nil,
         onMarkConversationRead: ((String, UInt64?) -> Void)? = nil,
+        onComposerTypingChanged: ((Bool) -> Void)? = nil,
+        onComposerDraftEdited: ((Bool) -> Void)? = nil,
         onClearDirectMessageTarget: (() -> Void)? = nil,
         onLoadMoreHistory: (() async -> Void)? = nil,
         onSendMessage: @escaping (String) async -> Bool,
@@ -345,7 +375,14 @@ public struct MessagesView: View {
         onStartDirectMessage: ((DirectMessageTarget) -> Void)? = nil,
         onRetryMessage: ((MumboChatMessage) async -> Bool)? = nil,
         onUploadImage: ((Data, String, String, String?) async throws -> MumboAttachment)? = nil,
+        onUploadImageHDR: ((Data, String, String, String?, Bool) async throws -> MumboAttachment)? = nil,
+        onUploadLivePhotoVideo: ((String, Data, String) async throws -> MumboAttachment)? = nil,
         onLoadAttachmentData: ((String, MumboAttachmentVariant) async throws -> Data)? = nil,
+        onLoadLivePhotoVideo: ((String) async throws -> Data)? = nil,
+        isVoiceCallActive: Bool = false,
+        isAudioOutputMuted: Bool = false,
+        isChannelE2EE: Bool = false,
+        retentionPolicy: MumboRetentionPolicy? = nil,
         onLoadUserAvatar: ((String, String?) async throws -> Data?)? = nil,
         onCleanupGalleryPreviews: (() -> Void)? = nil
     ) {
@@ -359,6 +396,7 @@ public struct MessagesView: View {
         self.attachmentsByID = attachmentsByID
         self.directMessageTarget = directMessageTarget
         self.typingParticipants = typingParticipants
+        self.typingParticipantItems = typingParticipantItems
         self.channelReadCursors = channelReadCursors
         self.directPeerReceipt = directPeerReceipt
         self.channelParticipants = channelParticipants
@@ -386,6 +424,8 @@ public struct MessagesView: View {
         self.onToggleCamera = onToggleCamera
         self.onOpenStreamsPanel = onOpenStreamsPanel
         self.onMarkConversationRead = onMarkConversationRead
+        self.onComposerTypingChanged = onComposerTypingChanged
+        self.onComposerDraftEdited = onComposerDraftEdited
         self.onClearDirectMessageTarget = onClearDirectMessageTarget
         self.onLoadMoreHistory = onLoadMoreHistory
         self.onSendMessage = onSendMessage
@@ -396,7 +436,14 @@ public struct MessagesView: View {
         self.onStartDirectMessage = onStartDirectMessage
         self.onRetryMessage = onRetryMessage
         self.onUploadImage = onUploadImage
+        self.onUploadImageHDR = onUploadImageHDR
+        self.onUploadLivePhotoVideo = onUploadLivePhotoVideo
         self.onLoadAttachmentData = onLoadAttachmentData
+        self.onLoadLivePhotoVideo = onLoadLivePhotoVideo
+        self.isVoiceCallActive = isVoiceCallActive
+        self.isAudioOutputMuted = isAudioOutputMuted
+        self.isChannelE2EE = isChannelE2EE
+        self.retentionPolicy = retentionPolicy
         self.onLoadUserAvatar = onLoadUserAvatar
         self.onCleanupGalleryPreviews = onCleanupGalleryPreviews
         #if os(macOS)
@@ -606,6 +653,31 @@ public struct MessagesView: View {
         avatarIdentity.isEmpty ? (localIdentity ?? "") : avatarIdentity
     }
 
+    private var hasActiveTypingIndicator: Bool {
+        !typingParticipantItems.isEmpty || !typingParticipants.isEmpty
+    }
+
+    private func emitTypingChanged(_ isTyping: Bool) {
+        if let onComposerTypingChanged {
+            onComposerTypingChanged(isTyping)
+        } else {
+            onComposerDraftEdited?(isTyping)
+        }
+    }
+
+    private func handleDraftTypingChange(_ newValue: String) {
+        if suppressTypingOnNextDraftChange {
+            suppressTypingOnNextDraftChange = false
+            return
+        }
+        let hasText = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasText && isJoined && isComposerFocused {
+            emitTypingChanged(true)
+        } else {
+            emitTypingChanged(false)
+        }
+    }
+
     private var effectiveReaderLocale: Locale {
         if let preferred = Bundle.main.preferredLocalizations.first, !preferred.isEmpty {
             return Locale(identifier: preferred)
@@ -657,21 +729,22 @@ public struct MessagesView: View {
 
     public var body: some View {
         let currentVisible = visibleMessages
-        let timeline = MumboMessageGrouper.group(currentVisible)
-        let separatorIDs = computeTimeSeparatorIDs(for: timeline)
-        let latestSentMineID = latestSentOutgoingMessageID
-        let latestReadChannelMineID = latestReadChannelOutgoingMessageID
-        let latestReadDMMineID = latestReadDMOutgoingMessageID
-        let historySenderNames = MumboReadReceiptPolicy.historySenderNames(from: currentVisible)
-        let watermarksByMessageID = MumboReadReceiptPolicy.watermarkReadersByMessage(
+        let memoSnapshot = timelineMemoizer.resolve(
             messages: currentVisible,
             cursors: channelReadCursors,
             excludingIdentity: localIdentity,
             socialPreferences: socialPreferences,
             presenceParticipants: presenceParticipants,
-            channelParticipants: channelParticipants,
-            historySenderNames: historySenderNames
+            channelParticipants: channelParticipants
         )
+        let timeline = memoSnapshot.timeline
+        let separatorIDs = memoSnapshot.separatorIDs
+        let latestSentMineID = latestSentOutgoingMessageID
+        let latestReadChannelMineID = latestReadChannelOutgoingMessageID
+        let latestReadDMMineID = latestReadDMOutgoingMessageID
+        let historySenderNames = memoSnapshot.historySenderNames
+        let watermarksByMessageID = memoSnapshot.watermarksByMessageID
+        let positionsByGroupID = memoSnapshot.positionsByGroupID
 
         let isDedicatedDM = (directMessageTarget != nil)
 
@@ -700,102 +773,45 @@ public struct MessagesView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(spacing: 0) {
-                            VStack(alignment: .leading, spacing: MumboChatStyle.timelineGroupSpacing) {
-                            if hasMoreHistory || foldedOlderCount > 0 {
-                                loadEarlierHeader
-                            }
-
-                            if timeline.isEmpty {
-                                if let pmTarget = directMessageTarget {
-                                    let isPeerOnline = presenceParticipants.contains { $0.identity == pmTarget.identity }
-                                        || channelParticipants.contains { $0.id == pmTarget.identity }
-                                    MumboDirectMessageEmptyStateView(
-                                        peerIdentity: pmTarget.identity,
-                                        displayName: pmTarget.displayName,
-                                        isOnline: isPeerOnline,
-                                        serverKey: avatarServerKey,
-                                        localIdentity: effectiveAvatarLocalIdentity,
-                                        sessionScopeGeneration: sessionScopeGeneration,
-                                        avatarVersionKey: avatarVersionsByID[pmTarget.identity],
-                                        onLoadAvatar: onLoadUserAvatar
-                                    )
-                                } else {
-                                    emptyStateView
-                                }
-                            } else {
-                                ForEach(timeline) { item in
-                                    switch item {
-                                    case let .systemEvent(event):
-                                        VStack(spacing: 6) {
-                                            if separatorIDs.contains(item.id) {
-                                                timeSeparatorHeader(for: event.sentAt)
-                                            }
-                                            systemEventPill(event)
-                                        }
-                                        .id(event.id)
-                                    case let .group(group):
-                                        let isMine = (group.senderID == localIdentity)
-                                        let isPM = (group.kind == .directMessage)
-                                        let showsGroupHeader = isDedicatedDM ? !isMine : (!isMine || isPM)
-                                        let showSeparator = separatorIDs.contains(item.id)
-                                        let positions = IMessageBubblePosition.classifyGroup(group.messages)
-
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            if showSeparator {
-                                                timeSeparatorHeader(for: group.startedAt)
-                                            }
-                                            if showsGroupHeader {
-                                                stickyGroupHeader(group)
-                                            }
-                                            VStack(alignment: .leading, spacing: MumboChatStyle.timelineMessageSpacing) {
-                                                ForEach(Array(group.messages.enumerated()), id: \.element.id) { idx, message in
-                                                    let pos = positions.indices.contains(idx) ? positions[idx] : .single
-                                                    let isNewArrival = hasSeededInitialMessages && !knownMessageIDs.contains(message.id)
-                                                    let scopedLatestReadID = (message.kind == .directMessage)
-                                                        ? latestReadDMMineID
-                                                        : latestReadChannelMineID
-                                                    messageRow(
-                                                        message,
-                                                        position: pos,
-                                                        latestSentOutgoingMessageID: latestSentMineID,
-                                                        latestReadOutgoingMessageID: scopedLatestReadID,
-                                                        historySenderNames: historySenderNames,
-                                                        watermarkReaders: message.serverMessageID.flatMap { watermarksByMessageID[$0] } ?? []
-                                                    )
-                                                    .modifier(
-                                                        IMessageEntranceModifier(
-                                                            isOutgoing: isDedicatedDM ? (message.senderID == localIdentity) : (message.senderID == localIdentity && message.kind != .directMessage),
-                                                            shouldAnimate: isNewArrival,
-                                                            reduceMotion: reduceMotion
-                                                        )
-                                                    )
-                                                    .id(message.id)
-                                                }
-                                            }
-                                            .padding(.bottom, 4)
-                                        }
-                                        .id(item.id)
-                                    }
-                                }
-                            }
-
-                            if !typingParticipants.isEmpty {
-                                HStack {
-                                    IMessageTypingIndicatorBubble(participants: typingParticipants)
-                                    Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
-                                }
-                                .padding(.top, 2)
-                                .transition(
-                                    reduceMotion
-                                        ? .opacity
-                                        : .scale(scale: 0.90, anchor: .bottomLeading).combined(with: .opacity)
+                            #if os(iOS)
+                            // iOS / iPadOS: LazyVStack cell recycling for ProMotion 120 Hz scrolling & memory hygiene.
+                            LazyVStack(alignment: .leading, spacing: MumboChatStyle.timelineGroupSpacing) {
+                                timelineItemsContent(
+                                    timeline: timeline,
+                                    separatorIDs: separatorIDs,
+                                    positionsByGroupID: positionsByGroupID,
+                                    latestSentMineID: latestSentMineID,
+                                    latestReadChannelMineID: latestReadChannelMineID,
+                                    latestReadDMMineID: latestReadDMMineID,
+                                    historySenderNames: historySenderNames,
+                                    watermarksByMessageID: watermarksByMessageID,
+                                    isDedicatedDM: isDedicatedDM
                                 )
                             }
-                        }
-                        .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
-                        .padding(.top, MumboChatStyle.timelineVerticalPadding)
-                        .padding(.bottom, 4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
+                            .padding(.top, MumboChatStyle.timelineVerticalPadding)
+                            .padding(.bottom, 4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            #else
+                            // macOS: Strictly preserve bounded non-lazy VStack fixed-length scrollbar guarantee (#610).
+                            VStack(alignment: .leading, spacing: MumboChatStyle.timelineGroupSpacing) {
+                                timelineItemsContent(
+                                    timeline: timeline,
+                                    separatorIDs: separatorIDs,
+                                    positionsByGroupID: positionsByGroupID,
+                                    latestSentMineID: latestSentMineID,
+                                    latestReadChannelMineID: latestReadChannelMineID,
+                                    latestReadDMMineID: latestReadDMMineID,
+                                    historySenderNames: historySenderNames,
+                                    watermarksByMessageID: watermarksByMessageID,
+                                    isDedicatedDM: isDedicatedDM
+                                )
+                            }
+                            .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
+                            .padding(.top, MumboChatStyle.timelineVerticalPadding)
+                            .padding(.bottom, 4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            #endif
 
                         Color.clear
                             .frame(height: 1)
@@ -819,6 +835,9 @@ public struct MessagesView: View {
                                 }
                         }
                     }
+                    #if os(iOS)
+                    .scrollDismissesKeyboard(.interactively)
+                    #endif
                     .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft, hasContent: !timeline.isEmpty)
                     .frame(minWidth: 0, maxWidth: .infinity)
                     .defaultScrollAnchor(.bottom)
@@ -908,9 +927,12 @@ public struct MessagesView: View {
                     .onChange(of: scenePhase) { _, newPhase in
                         if newPhase == .active {
                             reportLatestReadIfVisible()
+                        } else {
+                            emitTypingChanged(false)
                         }
                     }
                     .onChange(of: channel.id) { _, _ in
+                        emitTypingChanged(false)
                         inspectedMessageID = nil
                         inspectedMentionParticipant = nil
                         inspectedMentionMessageID = nil
@@ -930,6 +952,7 @@ public struct MessagesView: View {
                         reportLatestReadIfVisible()
                     }
                     .onChange(of: directMessageTarget?.identity) { _, _ in
+                        emitTypingChanged(false)
                         inspectedMessageID = nil
                         inspectedMentionParticipant = nil
                         inspectedMentionMessageID = nil
@@ -951,6 +974,8 @@ public struct MessagesView: View {
                     .onChange(of: isJoined) { wasJoined, nowJoined in
                         if !wasJoined && nowJoined {
                             reportLatestReadIfVisible()
+                        } else if wasJoined && !nowJoined {
+                            emitTypingChanged(false)
                         }
                     }
                     .onPreferenceChange(BottomAnchorOffsetKey.self) { bottomMaxY in
@@ -1003,8 +1028,8 @@ public struct MessagesView: View {
                             knownMessageIDs.formUnion(currentIDs)
                         }
                     }
-                    .onChange(of: typingParticipants.isEmpty) { _, isEmpty in
-                        if !isEmpty && isLockedToBottom {
+                    .onChange(of: hasActiveTypingIndicator) { _, isActive in
+                        if isActive && isLockedToBottom {
                             withAnimation(IMessageMotionTokens.scrollToBottomAnimation(reduceMotion: reduceMotion)) {
                                 proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
                             }
@@ -1125,7 +1150,7 @@ public struct MessagesView: View {
         #endif
         .fileImporter(
             isPresented: $showingImageImporter,
-            allowedContentTypes: [.image],
+            allowedContentTypes: Self.imageAndLivePhotoImporterTypes,
             allowsMultipleSelection: true
         ) { result in
             if case let .success(urls) = result {
@@ -1146,9 +1171,35 @@ public struct MessagesView: View {
             isPresented: $showingIOSPhotosPicker,
             selection: $selectedPhotoItems,
             maxSelectionCount: max(1, attachmentQueue.remainingCapacity),
-            matching: .images,
+            matching: .any(of: [.images, .livePhotos]),
+            preferredItemEncoding: .current,
             photoLibrary: .shared()
         )
+        .fullScreenCover(item: $fullscreenLivePhotoAttachment) { att in
+            MumboLivePhotoFullscreenOverlay(
+                attachment: att,
+                stillImage: quickLookFrameStore.image(for: att.id),
+                isVoiceCallActive: isVoiceCallActive,
+                isAudioOutputMuted: isAudioOutputMuted,
+                loadLiveVideo: onLoadLivePhotoVideo.map { loader in
+                    { try await loader(att.id) }
+                },
+                onDismiss: { fullscreenLivePhotoAttachment = nil }
+            )
+        }
+        #elseif os(macOS)
+        .sheet(item: $fullscreenLivePhotoAttachment) { att in
+            MumboLivePhotoFullscreenOverlay(
+                attachment: att,
+                stillImage: quickLookFrameStore.image(for: att.id),
+                isVoiceCallActive: isVoiceCallActive,
+                isAudioOutputMuted: isAudioOutputMuted,
+                loadLiveVideo: onLoadLivePhotoVideo.map { loader in
+                    { try await loader(att.id) }
+                },
+                onDismiss: { fullscreenLivePhotoAttachment = nil }
+            )
+        }
         #endif
         #if os(iOS)
         .sheet(item: compactSheetMessageBinding) { targetMessage in
@@ -1167,10 +1218,15 @@ public struct MessagesView: View {
             .presentationDragIndicator(.visible)
         }
         #endif
+        .onChange(of: sessionScopeGeneration) { _, _ in
+            timelineMemoizer.clearAll()
+        }
         .onDisappear {
+            emitTypingChanged(false)
             hoverDelayTask?.cancel()
             hoverDelayTask = nil
             hoveredMessageID = nil
+            timelineMemoizer.clearAll()
             interactionStore.resetForConversationChange()
             #if os(iOS)
             // Presenting `.fullScreenCover` can trigger `onDisappear` on the underlying
@@ -1450,30 +1506,124 @@ public struct MessagesView: View {
     }
 
     private func computeTimeSeparatorIDs(for timeline: [MumboMessageTimelineItem]) -> Set<String> {
-        var ids = Set<String>()
-        var previousDate: Date?
-        for item in timeline {
-            let itemDate: Date
-            switch item {
-            case let .systemEvent(event):
-                itemDate = event.sentAt
-            case let .group(group):
-                itemDate = group.startedAt
+        MumboMessageTimelineMemoizer.computeTimeSeparatorIDs(for: timeline)
+    }
+
+    @ViewBuilder
+    private func timelineItemsContent(
+        timeline: [MumboMessageTimelineItem],
+        separatorIDs: Set<String>,
+        positionsByGroupID: [String: [IMessageBubblePosition]],
+        latestSentMineID: UUID?,
+        latestReadChannelMineID: UUID?,
+        latestReadDMMineID: UUID?,
+        historySenderNames: [String: String],
+        watermarksByMessageID: [String: [MumboMessageReader]],
+        isDedicatedDM: Bool
+    ) -> some View {
+        if hasMoreHistory || foldedOlderCount > 0 {
+            loadEarlierHeader
+        }
+
+        if timeline.isEmpty {
+            if let pmTarget = directMessageTarget {
+                let isPeerOnline = presenceParticipants.contains { $0.identity == pmTarget.identity }
+                    || channelParticipants.contains { $0.id == pmTarget.identity }
+                MumboDirectMessageEmptyStateView(
+                    peerIdentity: pmTarget.identity,
+                    displayName: pmTarget.displayName,
+                    isOnline: isPeerOnline,
+                    serverKey: avatarServerKey,
+                    localIdentity: effectiveAvatarLocalIdentity,
+                    sessionScopeGeneration: sessionScopeGeneration,
+                    avatarVersionKey: avatarVersionsByID[pmTarget.identity],
+                    onLoadAvatar: onLoadUserAvatar
+                )
+            } else {
+                emptyStateView
             }
-            if IMessageTimeSeparatorHelper.shouldShowSeparator(
-                previousDate: previousDate,
-                currentDate: itemDate
-            ) {
-                ids.insert(item.id)
-            }
-            switch item {
-            case let .systemEvent(event):
-                previousDate = event.sentAt
-            case let .group(group):
-                previousDate = group.lastSentAt
+        } else {
+            ForEach(timeline) { item in
+                switch item {
+                case let .systemEvent(event):
+                    VStack(spacing: 6) {
+                        if separatorIDs.contains(item.id) {
+                            timeSeparatorHeader(for: event.sentAt)
+                        }
+                        systemEventPill(event)
+                    }
+                    .id(event.id)
+                case let .group(group):
+                    let isMine = (group.senderID == localIdentity)
+                    let isPM = (group.kind == .directMessage)
+                    let showsGroupHeader = isDedicatedDM ? !isMine : (!isMine || isPM)
+                    let showSeparator = separatorIDs.contains(item.id)
+                    let positions = positionsByGroupID[group.id] ?? IMessageBubblePosition.classifyGroup(group.messages)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        if showSeparator {
+                            timeSeparatorHeader(for: group.startedAt)
+                        }
+                        if showsGroupHeader {
+                            stickyGroupHeader(group)
+                        }
+                        VStack(alignment: .leading, spacing: MumboChatStyle.timelineMessageSpacing) {
+                            ForEach(Array(group.messages.enumerated()), id: \.element.id) { idx, message in
+                                let pos = positions.indices.contains(idx) ? positions[idx] : .single
+                                let isNewArrival = hasSeededInitialMessages && !knownMessageIDs.contains(message.id)
+                                let scopedLatestReadID = (message.kind == .directMessage)
+                                    ? latestReadDMMineID
+                                    : latestReadChannelMineID
+                                messageRow(
+                                    message,
+                                    position: pos,
+                                    latestSentOutgoingMessageID: latestSentMineID,
+                                    latestReadOutgoingMessageID: scopedLatestReadID,
+                                    historySenderNames: historySenderNames,
+                                    watermarkReaders: message.serverMessageID.flatMap { watermarksByMessageID[$0] } ?? []
+                                )
+                                .modifier(
+                                    IMessageEntranceModifier(
+                                        isOutgoing: isDedicatedDM ? (message.senderID == localIdentity) : (message.senderID == localIdentity && message.kind != .directMessage),
+                                        shouldAnimate: isNewArrival,
+                                        reduceMotion: reduceMotion
+                                    )
+                                )
+                                .id(message.id)
+                            }
+                        }
+                        .padding(.bottom, 4)
+                    }
+                    .id(item.id)
+                }
             }
         }
-        return ids
+
+        if hasActiveTypingIndicator {
+            HStack {
+                if !typingParticipantItems.isEmpty {
+                    IMessageTypingIndicatorBubble(
+                        typingParticipants: typingParticipantItems,
+                        ringColor: .secondarySystemBackground,
+                        serverKey: avatarServerKey,
+                        localIdentity: effectiveAvatarLocalIdentity,
+                        sessionScopeGeneration: sessionScopeGeneration,
+                        avatarVersionsByID: avatarVersionsByID,
+                        locale: effectiveReaderLocale,
+                        loadAvatar: onLoadUserAvatar
+                    )
+                } else {
+                    IMessageTypingIndicatorBubble(participants: typingParticipants)
+                }
+                Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
+            }
+            .padding(.top, 2)
+            .transition(
+                reduceMotion
+                    ? .opacity
+                    : .scale(scale: 0.90, anchor: .bottomLeading).combined(with: .opacity)
+            )
+        }
     }
 
     private func timeSeparatorHeader(for date: Date) -> some View {
@@ -1660,6 +1810,10 @@ public struct MessagesView: View {
                                 interactionStore.setPhotoStackHovered(message.id, locked)
                             },
                             loadData: onLoadAttachmentData,
+                            onLoadLivePhotoVideo: onLoadLivePhotoVideo,
+                            isVoiceCallActive: isVoiceCallActive,
+                            isAudioOutputMuted: isAudioOutputMuted,
+                            retentionPolicy: retentionPolicy,
                             onOpenQuickLook: { groupIDs, tappedIndex in
                                 if groupIDs.indices.contains(tappedIndex) {
                                     let selectedID = groupIDs[tappedIndex]
@@ -2151,6 +2305,12 @@ public struct MessagesView: View {
                                 caretUTF16Offset = newValue.utf16.count
                                 refreshActiveMentionQuery(caret: caretUTF16Offset)
                             }
+                            handleDraftTypingChange(newValue)
+                        }
+                        .onChange(of: isComposerFocused) { wasFocused, nowFocused in
+                            if wasFocused && !nowFocused {
+                                emitTypingChanged(false)
+                            }
                         }
                         .padding(.vertical, 8)
                         .frame(maxWidth: .infinity, minHeight: MumboChatStyle.composerButtonSize, alignment: .leading)
@@ -2480,6 +2640,7 @@ public struct MessagesView: View {
             return
         }
         isComposerFocused = false
+        emitTypingChanged(false)
         #if os(macOS)
         NSApp.keyWindow?.makeFirstResponder(nil)
         #elseif os(iOS)
@@ -2492,7 +2653,7 @@ public struct MessagesView: View {
             switch MumboQuickLookOpenGate.evaluate(state: prefetchCache.originalDownloadState(for: attachmentID)) {
             case .allowed:
                 break
-            case .blockedDownloading, .retryRequired:
+            case .blockedDownloading, .retryRequired, .blockedExpired:
                 return
             case .blockedNotReady:
                 if let onLoadAttachmentData {
@@ -2552,7 +2713,7 @@ public struct MessagesView: View {
             switch MumboQuickLookOpenGate.evaluate(state: prefetchCache.originalDownloadState(for: targetID)) {
             case .allowed:
                 break
-            case .blockedDownloading, .retryRequired:
+            case .blockedDownloading, .retryRequired, .blockedExpired:
                 return
             case .blockedNotReady:
                 prefetchCache.enqueueEagerOriginalDownloads(
@@ -2564,6 +2725,11 @@ public struct MessagesView: View {
             }
         }
         previewNotice = nil
+
+        if let targetMeta = attachmentsByID[targetID], targetMeta.isLivePhoto, onLoadLivePhotoVideo != nil {
+            fullscreenLivePhotoAttachment = targetMeta
+            return
+        }
 
         #if os(macOS)
         macQuickLookController.prefetchCache = prefetchCache
@@ -2907,6 +3073,7 @@ public struct MessagesView: View {
             isDirectMessage: isPM
         )
         isSending = true
+        emitTypingChanged(false)
         let submitChannelID = channel.id
         let savedDraft = draftText
         let savedSelectedMentions = selectedMentionIdentities
@@ -2934,6 +3101,9 @@ public struct MessagesView: View {
                 sent = await onSendMessage(text)
             }
             if !sent && channel.id == submitChannelID {
+                if draftText != savedDraft {
+                    suppressTypingOnNextDraftChange = true
+                }
                 draftText = savedDraft
                 selectedMentionIdentities = savedSelectedMentions
                 attachmentQueue.restoreItems(savedItems)
@@ -2953,6 +3123,14 @@ public struct MessagesView: View {
         }
     }
 
+    private static var imageAndLivePhotoImporterTypes: [UTType] {
+        var types: [UTType] = [.image, .quickTimeMovie, .mpeg4Movie]
+        if let pvt = UTType(filenameExtension: MumboLivePhotoPairing.pvtExtension) {
+            types.append(pvt)
+        }
+        return types
+    }
+
     private func enqueueFileURLs(_ urls: [URL]) {
         guard onUploadImage != nil else { return }
         let remaining = attachmentQueue.remainingCapacity
@@ -2960,11 +3138,50 @@ public struct MessagesView: View {
             uploadNotice = maxAttachmentNotice
             return
         }
-        if urls.count > remaining {
+        let partitioned = MumboLivePhotoPairing.partitionSelections(urls)
+        let totalIncoming = partitioned.livePhotos.count + partitioned.stillURLs.count
+        if totalIncoming > remaining {
             uploadNotice = maxAttachmentNotice
         }
+        var budget = remaining
         let targetChannelID = channel.id
-        for url in urls.prefix(remaining) {
+
+        for liveSelection in partitioned.livePhotos {
+            guard budget > 0, let stillURL = liveSelection.stillURL else { continue }
+            budget -= 1
+            let companionVideoURL = liveSelection.videoURL
+            let companionMIME = liveSelection.videoMIMEType
+            let filename = liveSelection.filename
+            Task { @MainActor in
+                let result: (still: Data?, video: Data?) = await Task.detached(priority: .userInitiated) {
+                    let didAccessStill = stillURL.startAccessingSecurityScopedResource()
+                    defer { if didAccessStill { stillURL.stopAccessingSecurityScopedResource() } }
+                    let stillData = try? Data(contentsOf: stillURL)
+                    var videoData: Data?
+                    if let companionVideoURL {
+                        let didAccessVideo = companionVideoURL.startAccessingSecurityScopedResource()
+                        defer { if didAccessVideo { companionVideoURL.stopAccessingSecurityScopedResource() } }
+                        videoData = try? Data(contentsOf: companionVideoURL)
+                    }
+                    return (stillData, videoData)
+                }.value
+                guard channel.id == targetChannelID else { return }
+                guard let stillData = result.still else {
+                    uploadNotice = "Could not read image file."
+                    return
+                }
+                enqueueAndUploadImage(
+                    data: stillData,
+                    filename: filename,
+                    liveVideoData: result.video,
+                    liveVideoMIMEType: companionMIME
+                )
+            }
+        }
+
+        for url in partitioned.stillURLs {
+            guard budget > 0 else { break }
+            budget -= 1
             Task { @MainActor in
                 let data: Data? = await Task.detached(priority: .userInitiated) {
                     let didAccess = url.startAccessingSecurityScopedResource()
@@ -2994,9 +3211,23 @@ public struct MessagesView: View {
         }
         let targetChannelID = channel.id
         for item in items.prefix(remaining) {
+            let isLive = item.supportedContentTypes.contains { $0.conforms(to: .livePhoto) }
             let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
             let filename = "photo.\(ext)"
             Task { @MainActor in
+                if isLive, let livePhoto = try? await item.loadTransferable(type: PHLivePhoto.self) {
+                    let extracted = await Self.extractLivePhotoResources(livePhoto)
+                    guard channel.id == targetChannelID else { return }
+                    if let stillData = extracted.stillData {
+                        enqueueAndUploadImage(
+                            data: stillData,
+                            filename: extracted.stillFilename ?? "live-photo.heic",
+                            liveVideoData: extracted.videoData,
+                            liveVideoMIMEType: extracted.videoMIMEType
+                        )
+                        return
+                    }
+                }
                 do {
                     guard let data = try await item.loadTransferable(type: Data.self) else {
                         if channel.id == targetChannelID {
@@ -3014,9 +3245,57 @@ public struct MessagesView: View {
             }
         }
     }
+
+    private static func extractLivePhotoResources(
+        _ livePhoto: PHLivePhoto
+    ) async -> (stillData: Data?, stillFilename: String?, videoData: Data?, videoMIMEType: String) {
+        let resources = PHAssetResource.assetResources(for: livePhoto)
+        let stillResource = resources.first { $0.type == .photo || $0.type == .fullSizePhoto }
+        let videoResource = resources.first { $0.type == .pairedVideo || $0.type == .fullSizePairedVideo }
+        let manager = PHAssetResourceManager.default()
+
+        func loadData(for resource: PHAssetResource?) async -> Data? {
+            guard let resource else { return nil }
+            let options = PHAssetResourceRequestOptions()
+            options.isNetworkAccessAllowed = true
+            return await withCheckedContinuation { continuation in
+                var buffer = Data()
+                manager.requestData(
+                    for: resource,
+                    options: options,
+                    dataReceivedHandler: { chunk in
+                        buffer.append(chunk)
+                    },
+                    completionHandler: { error in
+                        if error != nil || buffer.isEmpty {
+                            continuation.resume(returning: nil)
+                        } else {
+                            continuation.resume(returning: buffer)
+                        }
+                    }
+                )
+            }
+        }
+
+        async let stillTask = loadData(for: stillResource)
+        async let videoTask = loadData(for: videoResource)
+        let (stillData, videoData) = await (stillTask, videoTask)
+        let videoMIME: String
+        if let orig = videoResource?.originalFilename.lowercased(), orig.hasSuffix(".mp4") {
+            videoMIME = "video/mp4"
+        } else {
+            videoMIME = "video/quicktime"
+        }
+        return (stillData, stillResource?.originalFilename, videoData, videoMIME)
+    }
     #endif
 
-    private func enqueueAndUploadImage(data: Data, filename: String) {
+    private func enqueueAndUploadImage(
+        data: Data,
+        filename: String,
+        liveVideoData: Data? = nil,
+        liveVideoMIMEType: String = "video/quicktime"
+    ) {
         guard onUploadImage != nil else { return }
         guard let item = attachmentQueue.enqueue(
             channelID: channel.id,
@@ -3029,7 +3308,12 @@ public struct MessagesView: View {
         if uploadNotice == "No image in clipboard." || uploadNotice == "Could not read image file." {
             uploadNotice = nil
         }
-        startUploadTask(for: item, data: data)
+        startUploadTask(
+            for: item,
+            data: data,
+            liveVideoData: liveVideoData,
+            liveVideoMIMEType: liveVideoMIMEType
+        )
     }
 
     private func retryAttachment(localID: UUID) {
@@ -3050,20 +3334,29 @@ public struct MessagesView: View {
         }
     }
 
-    private func startUploadTask(for item: PendingAttachmentQueueItem, data: Data) {
+    private func startUploadTask(
+        for item: PendingAttachmentQueueItem,
+        data: Data,
+        liveVideoData: Data? = nil,
+        liveVideoMIMEType: String = "video/quicktime"
+    ) {
         guard let onUploadImage else { return }
         activeUploadTasks[item.localID]?.cancel()
         let localID = item.localID
         let targetChannelID = item.channelID
         let filename = item.filename
         let recipientID = directMessageTarget?.identity
+        let channelIsE2EE = (recipientID == nil) && isChannelE2EE
+        let liveVideoUploader = onUploadLivePhotoVideo
+        let hdrImageUploader = onUploadImageHDR
 
         let task = Task { @MainActor in
             defer { activeUploadTasks.removeValue(forKey: localID) }
             do {
                 let compressed = try await MumboImageCompressor.compressOffMainThread(
                     data: data,
-                    filename: filename
+                    filename: filename,
+                    preserveHDRGainMap: !channelIsE2EE
                 )
                 guard !Task.isCancelled else { return }
                 let preview = MumboImageCompressor.decodePlatformImage(from: compressed.data)
@@ -3075,12 +3368,52 @@ public struct MessagesView: View {
                 ) else {
                     return
                 }
-                let uploaded = try await onUploadImage(
-                    compressed.data,
-                    compressed.mimeType,
-                    compressed.filename,
-                    recipientID
-                )
+                var uploaded: MumboAttachment
+                if let hdrImageUploader {
+                    uploaded = try await hdrImageUploader(
+                        compressed.data,
+                        compressed.mimeType,
+                        compressed.filename,
+                        recipientID,
+                        compressed.isHDR
+                    )
+                } else {
+                    uploaded = try await onUploadImage(
+                        compressed.data,
+                        compressed.mimeType,
+                        compressed.filename,
+                        recipientID
+                    )
+                }
+                guard !Task.isCancelled else { return }
+
+                if let liveVideoData, !liveVideoData.isEmpty {
+                    if channelIsE2EE {
+                        if channel.id == targetChannelID {
+                            uploadNotice = String(localized: "Live Photo video skipped in end-to-end encrypted channel; still image uploaded.")
+                        }
+                    } else if let liveVideoUploader {
+                        do {
+                            let sanitized = try await MumboLivePhotoVideoSanitizer.sanitizeOffMainThread(
+                                data: liveVideoData,
+                                mimeType: liveVideoMIMEType
+                            )
+                            guard !Task.isCancelled else { return }
+                            uploaded = try await liveVideoUploader(
+                                uploaded.id,
+                                sanitized.data,
+                                sanitized.mimeType
+                            )
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            if channel.id == targetChannelID {
+                                uploadNotice = String(localized: "Could not upload Live Photo video; still image uploaded.")
+                            }
+                        }
+                    }
+                }
+
                 guard !Task.isCancelled else { return }
                 attachmentQueue.markUploaded(
                     localID: localID,
@@ -3207,7 +3540,10 @@ public struct MessagesView: View {
                     } else {
                         url = item as? URL
                     }
-                    guard let url, MumboPasteInspector.isImageFileURL(url) else { return }
+                    guard let url,
+                          MumboPasteInspector.isImageFileURL(url)
+                            || MumboLivePhotoPairing.isLivePhotoBundleURL(url)
+                            || MumboLivePhotoPairing.isCompanionVideoURL(url) else { return }
                     Task { @MainActor in
                         guard channel.id == targetChannelID else { return }
                         enqueueFileURLs([url])
@@ -3253,10 +3589,12 @@ private struct ChatGlassCapsuleModifier: ViewModifier {
         if #available(iOS 26.0, macOS 26.0, *) {
             content
                 .glassEffect(.regular.interactive(), in: Capsule())
-                .shadow(
-                    color: colorScheme == .light ? .black.opacity(isElevated ? 0.12 : 0.06) : .clear,
-                    radius: isElevated ? 8 : 4,
-                    y: isElevated ? 3 : 1
+                .modifier(
+                    ConditionalShadowModifier(
+                        color: colorScheme == .light ? .black.opacity(isElevated ? 0.12 : 0.06) : nil,
+                        radius: isElevated ? 8 : 4,
+                        y: isElevated ? 3 : 1
+                    )
                 )
         } else {
             fallbackBody(content)
@@ -3276,10 +3614,12 @@ private struct ChatGlassCapsuleModifier: ViewModifier {
                         lineWidth: 1
                     )
             )
-            .shadow(
-                color: colorScheme == .light ? .black.opacity(isElevated ? 0.12 : 0.05) : .clear,
-                radius: isElevated ? 7 : 3,
-                y: isElevated ? 2 : 1
+            .modifier(
+                ConditionalShadowModifier(
+                    color: colorScheme == .light ? .black.opacity(isElevated ? 0.12 : 0.05) : nil,
+                    radius: isElevated ? 7 : 3,
+                    y: isElevated ? 2 : 1
+                )
             )
     }
 }
@@ -3365,7 +3705,7 @@ private struct ChatBubbleGlassModifier: ViewModifier {
                         lineWidth: 0.75
                     )
                 )
-                .shadow(color: shadowColor, radius: shadowRadius, y: shadowYOffset)
+                .modifier(ConditionalShadowModifier(color: shadowColor, radius: shadowRadius, y: shadowYOffset))
         } else {
             #if compiler(>=6.2)
             if #available(iOS 26.0, macOS 26.0, *) {
@@ -3388,10 +3728,12 @@ private struct ChatBubbleGlassModifier: ViewModifier {
                     .overlay(
                         shape.strokeBorder(borderColor, lineWidth: borderWidth)
                     )
-                    .shadow(
-                        color: shadowColor,
-                        radius: shadowRadius,
-                        y: shadowYOffset
+                    .modifier(
+                        ConditionalShadowModifier(
+                            color: shadowColor,
+                            radius: shadowRadius,
+                            y: shadowYOffset
+                        )
                     )
             } else {
                 fallbackBody(content, shape: shape)
@@ -3464,7 +3806,7 @@ private struct ChatBubbleGlassModifier: ViewModifier {
                 }
             }
             .overlay(shape.strokeBorder(borderColor, lineWidth: borderWidth))
-            .shadow(color: shadowColor, radius: shadowRadius, y: shadowYOffset)
+            .modifier(ConditionalShadowModifier(color: shadowColor, radius: shadowRadius, y: shadowYOffset))
     }
 
     @ViewBuilder
@@ -3511,11 +3853,11 @@ private struct ChatBubbleGlassModifier: ViewModifier {
         style == .outgoing ? 0.5 : 1
     }
 
-    private var shadowColor: Color {
+    private var shadowColor: Color? {
         if style == .outgoing {
             return Color.blue.opacity(colorScheme == .light ? 0.26 : 0.22)
         }
-        return colorScheme == .light ? Color.black.opacity(0.06) : .clear
+        return colorScheme == .light ? Color.black.opacity(0.06) : nil
     }
 
     private var shadowRadius: CGFloat {
@@ -3535,10 +3877,12 @@ private struct ChatCircularGlassButtonModifier: ViewModifier {
         if #available(iOS 26.0, macOS 26.0, *) {
             content
                 .glassEffect(.regular.interactive(), in: Circle())
-                .shadow(
-                    color: colorScheme == .light ? .black.opacity(0.08) : .clear,
-                    radius: 5,
-                    y: 2
+                .modifier(
+                    ConditionalShadowModifier(
+                        color: colorScheme == .light ? .black.opacity(0.08) : nil,
+                        radius: 5,
+                        y: 2
+                    )
                 )
         } else {
             fallbackBody(content)
@@ -3558,10 +3902,12 @@ private struct ChatCircularGlassButtonModifier: ViewModifier {
                         lineWidth: 1
                     )
             )
-            .shadow(
-                color: colorScheme == .light ? .black.opacity(0.07) : .clear,
-                radius: 4,
-                y: 1
+            .modifier(
+                ConditionalShadowModifier(
+                    color: colorScheme == .light ? .black.opacity(0.07) : nil,
+                    radius: 4,
+                    y: 1
+                )
             )
     }
 }
@@ -3582,10 +3928,12 @@ private struct ChatComposerFieldGlassModifier: ViewModifier {
                         lineWidth: isFocused ? 1.5 : 0
                     )
                 )
-                .shadow(
-                    color: colorScheme == .light ? .black.opacity(0.07) : .clear,
-                    radius: 6,
-                    y: 2
+                .modifier(
+                    ConditionalShadowModifier(
+                        color: colorScheme == .light ? .black.opacity(0.07) : nil,
+                        radius: 6,
+                        y: 2
+                    )
                 )
         } else {
             fallbackBody(content, shape: shape)
@@ -3606,10 +3954,12 @@ private struct ChatComposerFieldGlassModifier: ViewModifier {
                     lineWidth: isFocused ? 1.5 : 1
                 )
             )
-            .shadow(
-                color: colorScheme == .light ? .black.opacity(0.06) : .clear,
-                radius: 5,
-                y: 2
+            .modifier(
+                ConditionalShadowModifier(
+                    color: colorScheme == .light ? .black.opacity(0.06) : nil,
+                    radius: 5,
+                    y: 2
+                )
             )
     }
 }
@@ -4047,3 +4397,178 @@ private struct MacComposerPlusMenuButton: NSViewRepresentable {
     }
 }
 #endif
+
+// MARK: - Memoized Timeline Grouping & Read-Receipt Computation (#637)
+
+/// Bounded LRU memoizer for `MessagesView`'s expensive per-body derivations:
+/// `MumboMessageGrouper.group`, time separator IDs, `historySenderNames`,
+/// `watermarkReadersByMessage`, and per-group `IMessageBubblePosition` arrays.
+///
+/// Intentionally NOT an `ObservableObject` so reading/updating inside `body`
+/// never triggers SwiftUI "Publishing changes from within view updates" warnings.
+@MainActor
+public final class MumboMessageTimelineMemoizer {
+    public struct Snapshot {
+        public let timeline: [MumboMessageTimelineItem]
+        public let separatorIDs: Set<String>
+        public let historySenderNames: [String: String]
+        public let watermarksByMessageID: [String: [MumboMessageReader]]
+        public let positionsByGroupID: [String: [IMessageBubblePosition]]
+    }
+
+    private struct Inputs: Equatable {
+        let messages: [MumboChatMessage]
+        let cursors: [MumboReadCursor]
+        let excludingIdentity: String?
+        let socialPreferences: [String: ParticipantSocialPreference]
+        let presenceParticipants: [PresenceParticipant]
+        let channelParticipants: [MumboParticipant]
+    }
+
+    private struct Entry {
+        let inputs: Inputs
+        let snapshot: Snapshot
+    }
+
+    public static let defaultCapacity = 16
+    public let capacity: Int
+    private var entries: [Entry] = []
+    public private(set) var hits: Int = 0
+    public private(set) var misses: Int = 0
+    public private(set) var evictions: Int = 0
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    public var count: Int { entries.count }
+
+    public init(capacity: Int = MumboMessageTimelineMemoizer.defaultCapacity) {
+        self.capacity = max(1, capacity)
+        #if os(iOS)
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleMemoryWarning()
+            }
+        }
+        #endif
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+
+    public func handleMemoryWarning() {
+        clearAll()
+    }
+
+    public func resolve(
+        messages: [MumboChatMessage],
+        cursors: [MumboReadCursor],
+        excludingIdentity: String?,
+        socialPreferences: [String: ParticipantSocialPreference],
+        presenceParticipants: [PresenceParticipant],
+        channelParticipants: [MumboParticipant]
+    ) -> Snapshot {
+        let inputs = Inputs(
+            messages: messages,
+            cursors: cursors,
+            excludingIdentity: excludingIdentity,
+            socialPreferences: socialPreferences,
+            presenceParticipants: presenceParticipants,
+            channelParticipants: channelParticipants
+        )
+
+        if let matchIndex = entries.firstIndex(where: { $0.inputs == inputs }) {
+            hits += 1
+            let entry = entries[matchIndex]
+            if matchIndex != entries.count - 1 {
+                entries.remove(at: matchIndex)
+                entries.append(entry)
+            }
+            return entry.snapshot
+        }
+
+        misses += 1
+        let timeline = MumboMessageGrouper.group(messages)
+        let separatorIDs = Self.computeTimeSeparatorIDs(for: timeline)
+        let historySenderNames = MumboReadReceiptPolicy.historySenderNames(from: messages)
+        let watermarksByMessageID = MumboReadReceiptPolicy.watermarkReadersByMessage(
+            messages: messages,
+            cursors: cursors,
+            excludingIdentity: excludingIdentity,
+            socialPreferences: socialPreferences,
+            presenceParticipants: presenceParticipants,
+            channelParticipants: channelParticipants,
+            historySenderNames: historySenderNames
+        )
+        var positionsByGroupID: [String: [IMessageBubblePosition]] = [:]
+        for item in timeline {
+            if case let .group(group) = item {
+                positionsByGroupID[group.id] = IMessageBubblePosition.classifyGroup(group.messages)
+            }
+        }
+        let snapshot = Snapshot(
+            timeline: timeline,
+            separatorIDs: separatorIDs,
+            historySenderNames: historySenderNames,
+            watermarksByMessageID: watermarksByMessageID,
+            positionsByGroupID: positionsByGroupID
+        )
+        entries.append(Entry(inputs: inputs, snapshot: snapshot))
+        while entries.count > capacity {
+            entries.removeFirst()
+            evictions += 1
+        }
+        return snapshot
+    }
+
+    public func clearAll() {
+        entries.removeAll(keepingCapacity: false)
+    }
+
+    public static func computeTimeSeparatorIDs(for timeline: [MumboMessageTimelineItem]) -> Set<String> {
+        var ids = Set<String>()
+        var previousDate: Date?
+        for item in timeline {
+            let itemDate: Date
+            switch item {
+            case let .systemEvent(event):
+                itemDate = event.sentAt
+            case let .group(group):
+                itemDate = group.startedAt
+            }
+            if IMessageTimeSeparatorHelper.shouldShowSeparator(
+                previousDate: previousDate,
+                currentDate: itemDate
+            ) {
+                ids.insert(item.id)
+            }
+            switch item {
+            case let .systemEvent(event):
+                previousDate = event.sentAt
+            case let .group(group):
+                previousDate = group.lastSentAt
+            }
+        }
+        return ids
+    }
+}
+
+private struct ConditionalShadowModifier: ViewModifier {
+    let color: Color?
+    let radius: CGFloat
+    let y: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let color {
+            content.shadow(color: color, radius: radius, y: y)
+        } else {
+            content
+        }
+    }
+}

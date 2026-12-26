@@ -3,6 +3,7 @@
     x:Class="Mumbo.Windows.Views.ChannelEditDialog"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Mumbo.Windows.Controls"
     PrimaryButtonText="Save"
     CloseButtonText="Cancel"
     DefaultButton="Primary"
@@ -121,9 +122,9 @@
         </Border>
 
         <!-- Tab 1: Properties -->
+        <Grid Grid.Row="2">
         <ScrollViewer
             x:Name="PropertiesScrollViewer"
-            Grid.Row="2"
             MaxHeight="440"
             VerticalScrollBarVisibility="Auto"
             HorizontalScrollBarVisibility="Disabled">
@@ -347,11 +348,13 @@
                 </Border>
             </StackPanel>
         </ScrollViewer>
+        <controls:SoftScrollEdgeOverlay Axis="Vertical" EdgeSize="22" MaxOpacity="0.78" />
+        </Grid>
 
         <!-- Tab 2: ACL -->
+        <Grid Grid.Row="2">
         <ScrollViewer
             x:Name="AclScrollViewer"
-            Grid.Row="2"
             Visibility="Collapsed"
             MaxHeight="440"
             VerticalScrollBarVisibility="Auto"
@@ -493,5 +496,7 @@
                 </StackPanel>
             </StackPanel>
         </ScrollViewer>
+        <controls:SoftScrollEdgeOverlay Axis="Vertical" EdgeSize="22" MaxOpacity="0.78" />
+        </Grid>
     </Grid>
 </ContentDialog>

@@ -627,11 +627,40 @@ public enum IMessageDeliveryCaption: Equatable, Sendable {
 
 // MARK: - 3-Dot Wave Typing Indicator Capsule
 
+/// Design tokens for the who-is-typing indicator bubble (overlapping mini-avatars,
+/// 3-dot wave, and localized caption).
+public enum MumboTypingIndicatorUIStyle {
+    public static let miniAvatarSize: CGFloat = 18
+    public static let miniAvatarOverlap: CGFloat = -4
+    public static let miniAvatarRingWidth: CGFloat = 1.5
+    public static let maxVisibleMiniAvatars: Int = 3
+    public static let contentSpacing: CGFloat = 6
+}
+
 /// Reusable Liquid Glass incoming-tail typing indicator bubble.
-/// Displays 3 oscillating dots when `reduceMotion` is disabled and degrades gracefully
-/// to a calm static low-contrast dot row with subtle `"Typing…"` caption otherwise.
+/// Shows up to `3` overlapping `18pt` circular mini-avatars (`-4pt` overlap, `1.5pt`
+/// background-matching ring), a 3-dot oscillating wave (degrading to calm static dots
+/// under `reduceMotion`), and a localized who-is-typing caption.
 public struct IMessageTypingIndicatorBubble: View {
+    public struct AvatarSlice: Equatable, Sendable {
+        public let visible: [TypingParticipant]
+        public let overflowCount: Int
+
+        public init(visible: [TypingParticipant], overflowCount: Int) {
+            self.visible = visible
+            self.overflowCount = overflowCount
+        }
+    }
+
     public let participants: [String]
+    public let typingParticipants: [TypingParticipant]
+    public let ringColor: Color
+    public let serverKey: String
+    public let localIdentity: String
+    public let sessionScopeGeneration: UInt64
+    public let avatarVersionsByID: [String: String]
+    public let locale: Locale
+    public let loadAvatar: ((String, String?) async throws -> Data?)?
     /// Optional frozen animation timestamp (seconds) for deterministic snapshot rendering.
     public let staticPhaseSeconds: TimeInterval?
 
@@ -639,12 +668,111 @@ public struct IMessageTypingIndicatorBubble: View {
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// Backward-compatible legacy initializer accepting display names only.
     public init(
         participants: [String],
         staticPhaseSeconds: TimeInterval? = nil
     ) {
         self.participants = participants
+        self.typingParticipants = []
+        self.ringColor = .secondarySystemBackground
+        self.serverKey = ""
+        self.localIdentity = ""
+        self.sessionScopeGeneration = 0
+        self.avatarVersionsByID = [:]
+        self.locale = .current
+        self.loadAvatar = nil
         self.staticPhaseSeconds = staticPhaseSeconds
+    }
+
+    /// Rich initializer displaying overlapping mini-avatars, 3-dot wave, and localized caption.
+    public init(
+        typingParticipants: [TypingParticipant],
+        ringColor: Color = .secondarySystemBackground,
+        serverKey: String = "",
+        localIdentity: String = "",
+        sessionScopeGeneration: UInt64 = 0,
+        avatarVersionsByID: [String: String] = [:],
+        locale: Locale = .current,
+        loadAvatar: ((String, String?) async throws -> Data?)? = nil,
+        staticPhaseSeconds: TimeInterval? = nil
+    ) {
+        self.participants = typingParticipants.map {
+            let trimmed = $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? $0.identity : trimmed
+        }
+        self.typingParticipants = typingParticipants
+        self.ringColor = ringColor
+        self.serverKey = serverKey
+        self.localIdentity = localIdentity
+        self.sessionScopeGeneration = sessionScopeGeneration
+        self.avatarVersionsByID = avatarVersionsByID
+        self.locale = locale
+        self.loadAvatar = loadAvatar
+        self.staticPhaseSeconds = staticPhaseSeconds
+    }
+
+    /// Bounds visible mini-avatars to `maxVisible` (default `3`) and computes overflow count.
+    public static func sliceAvatars(
+        for participants: [TypingParticipant],
+        maxVisible: Int = MumboTypingIndicatorUIStyle.maxVisibleMiniAvatars
+    ) -> AvatarSlice {
+        let cap = max(1, maxVisible)
+        if participants.count <= cap {
+            return AvatarSlice(visible: participants, overflowCount: 0)
+        }
+        return AvatarSlice(
+            visible: Array(participants.prefix(cap)),
+            overflowCount: participants.count - cap
+        )
+    }
+
+    private static func isChineseLocale(_ locale: Locale) -> Bool {
+        locale.identifier.lowercased().hasPrefix("zh")
+            || locale.language.languageCode?.identifier == "zh"
+    }
+
+    /// Formats a localized who-is-typing caption for rich `TypingParticipant` entries.
+    /// - `zh-Hans`: `"Alice 正在输入…"` / `"Alice、Bob 正在输入…"` / `"Alice、Bob 等 4 人正在输入…"`
+    /// - `en`: `"Alice is typing…"` / `"Alice and Bob are typing…"` / `"Alice, Bob, and 2 more are typing…"`
+    public static func localizedCaption(
+        for participants: [TypingParticipant],
+        locale: Locale = .current
+    ) -> String {
+        let names = participants.compactMap { participant -> String? in
+            let name = participant.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { return name }
+            let id = participant.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+            return id.isEmpty ? nil : id
+        }
+        return localizedCaption(forNames: names, locale: locale)
+    }
+
+    /// Formats a localized who-is-typing caption from raw display names.
+    public static func localizedCaption(
+        forNames names: [String],
+        locale: Locale = .current
+    ) -> String {
+        let cleaned = names
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return "" }
+        let isChinese = isChineseLocale(locale)
+        switch cleaned.count {
+        case 1:
+            return isChinese
+                ? "\(cleaned[0]) 正在输入…"
+                : "\(cleaned[0]) is typing…"
+        case 2:
+            return isChinese
+                ? "\(cleaned[0])、\(cleaned[1]) 正在输入…"
+                : "\(cleaned[0]) and \(cleaned[1]) are typing…"
+        default:
+            if isChinese {
+                return "\(cleaned[0])、\(cleaned[1]) 等 \(cleaned.count) 人正在输入…"
+            }
+            return "\(cleaned[0]), \(cleaned[1]), and \(cleaned.count - 2) more are typing…"
+        }
     }
 
     /// Generates a concise VoiceOver announcement describing active typers.
@@ -691,6 +819,14 @@ public struct IMessageTypingIndicatorBubble: View {
         return 0.36 + 0.54 * wave
     }
 
+    private var effectiveAccessibilityLabel: String {
+        if !typingParticipants.isEmpty {
+            let localized = Self.localizedCaption(for: typingParticipants, locale: locale)
+            if !localized.isEmpty { return localized }
+        }
+        return Self.accessibilitySummary(for: participants)
+    }
+
     public var body: some View {
         let shape = IMessageBubbleShape(
             position: .single,
@@ -698,15 +834,16 @@ public struct IMessageTypingIndicatorBubble: View {
             showsTail: true,
             layoutDirection: layoutDirection
         )
+        let richCaption = Self.localizedCaption(for: typingParticipants, locale: locale)
+        let legacyCaption = Self.localizedCaption(forNames: participants, locale: locale)
 
-        Group {
+        HStack(spacing: MumboTypingIndicatorUIStyle.contentSpacing) {
+            if !typingParticipants.isEmpty {
+                avatarStack
+            }
+
             if reduceMotion {
-                HStack(spacing: 6) {
-                    staticDots
-                    Text("Typing…")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
+                staticDots
             } else if let staticPhaseSeconds {
                 dotsRow(at: staticPhaseSeconds)
             } else {
@@ -714,13 +851,53 @@ public struct IMessageTypingIndicatorBubble: View {
                     dotsRow(at: context.date.timeIntervalSinceReferenceDate)
                 }
             }
+
+            if !richCaption.isEmpty {
+                Text(richCaption)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else if reduceMotion {
+                Text(legacyCaption.isEmpty ? (Self.isChineseLocale(locale) ? "正在输入…" : "Typing…") : legacyCaption)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .modifier(TypingBubbleSurfaceModifier(shape: shape, colorScheme: colorScheme))
         .padding(.leading, IMessageBubbleMetrics.tailWidth)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Self.accessibilitySummary(for: participants))
+        .accessibilityLabel(effectiveAccessibilityLabel)
+    }
+
+    private var avatarStack: some View {
+        let sliced = Self.sliceAvatars(for: typingParticipants)
+        return HStack(spacing: MumboTypingIndicatorUIStyle.miniAvatarOverlap) {
+            ForEach(Array(sliced.visible.enumerated()), id: \.element.id) { index, participant in
+                let avatarLoader: ((String, String?) async throws -> Data?)? =
+                    (participant.hasAvatar == false) ? nil : loadAvatar
+                let label = participant.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                MumboAvatarView(
+                    userID: participant.identity,
+                    displayName: label.isEmpty ? participant.identity : label,
+                    size: MumboTypingIndicatorUIStyle.miniAvatarSize,
+                    serverKey: serverKey,
+                    identity: localIdentity,
+                    sessionScopeGeneration: sessionScopeGeneration,
+                    versionKey: avatarVersionsByID[participant.identity] ?? participant.avatarETag,
+                    usesInitialFallback: true,
+                    loadAvatar: avatarLoader
+                )
+                .overlay {
+                    Circle()
+                        .strokeBorder(ringColor, lineWidth: MumboTypingIndicatorUIStyle.miniAvatarRingWidth)
+                }
+                .zIndex(Double(sliced.visible.count - index))
+                .accessibilityHidden(true)
+            }
+        }
     }
 
     private var staticDots: some View {

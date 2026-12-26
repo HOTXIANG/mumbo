@@ -33,6 +33,7 @@ data class NeoMumblePalette(
     val labelSecondary: Color,
     val labelTertiary: Color,
     val accentBlue: Color,
+    val selfAccent: Color,
     val accentPurple: Color,
     val activeGreen: Color,
     val activeGreenGlow: Color,
@@ -74,6 +75,19 @@ data class NeoMumblePalette(
     val imessageDownloadingBadgeBorder: Color = Color.White.copy(alpha = 0.24f),
     val imessageRetryBadgeBg: Color = Color(0xFFB71C1C).copy(alpha = 0.88f),
     val imessageRetryBadgeBorder: Color = Color.White.copy(alpha = 0.30f),
+    // HDR, Live Photo & expired-media tokens (`docs/ui-reference/hdr-and-live-photos/README.md`):
+    // White text over 0.56f black scrim => >= 4.94:1 contrast even on #FFFFFF photos.
+    val hdrLiveBadgeBg: Color = Color.Black.copy(alpha = 0.56f),
+    val hdrLiveBadgeBorder: Color = Color.White.copy(alpha = 0.28f),
+    // Audio toggle over 0.58f black scrim => >= 5.32:1 contrast even on #FFFFFF photos.
+    val liveAudioToggleBg: Color = Color.Black.copy(alpha = 0.58f),
+    val liveAudioToggleBorder: Color = Color.White.copy(alpha = 0.28f),
+    // Expired-media card WCAG AA palette (Light: 9.70:1 / 5.54:1 / 5.99:1, Dark: 10.70:1 / 6.86:1 / 8.07:1).
+    val expiredMediaBg: Color = Color(0xFFF0F2F5),
+    val expiredMediaBorder: Color = Color.Black.copy(alpha = 0.10f),
+    val expiredMediaIcon: Color = Color(0xFF575C69),
+    val expiredMediaTitle: Color = Color(0xFF383D47),
+    val expiredMediaCaption: Color = Color(0xFF5C616E),
     val imessagePhotoStackShadow: Color = Color.Black.copy(alpha = 0.14f),
     val imessageSingleImageBorder: Color = Color.Black.copy(alpha = 0.08f),
     val systemGray2: Color,
@@ -131,6 +145,19 @@ object NeoMumbleTokens {
     val SidebarMinWidth: Dp = 240.dp
     val SidebarMaxWidth: Dp = 400.dp
 
+    // Concentric 3-button voice toolbar pill (`docs/ui-reference/apple-native-parity/README.md` §1.2)
+    val ToolbarPillHeight: Dp = 36.dp
+    val ToolbarPillRadius: Dp = 18.dp
+    val ToolbarButtonSlotWidth: Dp = 36.dp
+
+    // Soft scroll-edge blur/fade (`docs/ui-reference/apple-native-parity/README.md` §1.1)
+    val ScrollEdgeHeight: Dp = 28.dp
+    val ScrollEdgeMaxBlurDp: Dp = 12.dp
+
+    // Unread circular badge minimum diameter (`docs/ui-reference/apple-native-parity/README.md` §1.9)
+    val UnreadBadgeMinSize: Dp = 18.dp
+    val UnreadBadgeWideHorizontalPadding: Dp = 5.dp
+
     // Chat Liquid Glass & aspect-ratio media metrics (`docs/ui-reference/chat-liquid-glass-quicklook/README.md`)
     val ChatBubbleCornerRadius: Dp = 18.dp
     val ChatImageCornerRadius: Dp = 16.dp
@@ -154,6 +181,10 @@ object NeoMumbleTokens {
     val IMessageTypingDotDiameter: Dp = 6.5.dp
     val IMessageTypingDotSpacing: Dp = 4.dp
     val IMessageTypingDotWaveOffset: Dp = (-3.5).dp
+    val IMessageTypingMiniAvatarSize: Dp = 18.dp
+    val IMessageTypingMiniAvatarOverlap: Dp = (-4).dp
+    val IMessageTypingMiniAvatarRingWidth: Dp = 1.5.dp
+    const val IMessageTypingMaxVisibleAvatars: Int = 3
     val IMessageScrollToBottomSize: Dp = 36.dp
     const val IMessageStackMaxLayers: Int = 4
     val IMessageStackCornerRadius: Dp = 18.dp
@@ -233,6 +264,9 @@ object NeoMumbleTokens {
         labelSecondary = Color(0xFFAEAEB2),
         labelTertiary = Color(0xFF6E6E73),
         accentBlue = Color(0xFF0A84FF),
+        // High-contrast cyan self-ID accent matching Apple `Color.mumboSelfAccent(for: .dark)`:
+        // #64D2FF on #000000 = 12.20:1, #1C1C1E = 9.89:1, #2C2C2E = 8.10:1 (>= 4.5:1 WCAG AA)
+        selfAccent = Color(0xFF64D2FF),
         accentPurple = Color(0xFF7D7AFF),
         activeGreen = Color(0xFF30D158),
         activeGreenGlow = Color(0xFF30D158).copy(alpha = 0.35f),
@@ -247,8 +281,8 @@ object NeoMumbleTokens {
         normalRowTint = Color(0xFF1C1C1E).copy(alpha = 0.92f),
         countBadgeBackground = Color.White.copy(alpha = 0.14f),
         countBadgeContent = Color(0xFFE5E5EA),
-        // WCAG AA contrast: #FFFFFF on #0066CC = 5.57:1 (>= 4.5:1)
-        unreadBadgeBackground = Color(0xFF0066CC),
+        // WCAG AA contrast: #FFFFFF on #C62828 = 5.62:1 (>= 4.5:1)
+        unreadBadgeBackground = Color(0xFFC62828),
         unreadBadgeContent = Color(0xFFFFFFFF),
         orangeBadgeBackground = Color(0xFFFF9F0A).copy(alpha = 0.22f),
         chatBubbleOutgoing = Color(0xFF148AFF),
@@ -268,6 +302,11 @@ object NeoMumbleTokens {
         chatGlassPillBorder = Color.White.copy(alpha = 0.12f),
         imessagePhotoBadgeBg = Color.Black.copy(alpha = 0.52f),
         imessagePhotoBadgeBorder = Color.White.copy(alpha = 0.24f),
+        expiredMediaBg = Color(0xFF292B30),
+        expiredMediaBorder = Color.White.copy(alpha = 0.12f),
+        expiredMediaIcon = Color(0xFFBDC4D1),
+        expiredMediaTitle = Color(0xFFDBE0EB),
+        expiredMediaCaption = Color(0xFFADB5C4),
         imessagePhotoStackShadow = Color.Black.copy(alpha = 0.35f),
         imessageSingleImageBorder = Color.White.copy(alpha = 0.14f),
         systemGray2 = Color(0xFF8E8E93).copy(alpha = 0.65f),
@@ -299,6 +338,9 @@ object NeoMumbleTokens {
         labelSecondary = Color(0xFF6C6C70),
         labelTertiary = Color(0xFF8E8E93),
         accentBlue = Color(0xFF007AFF),
+        // High-contrast blue-teal self-ID accent matching Apple `Color.mumboSelfAccent(for: .light)`:
+        // #0070B8 on #FFFFFF = 5.24:1, #F2F2F7 = 4.69:1 (>= 4.5:1 WCAG AA)
+        selfAccent = Color(0xFF0070B8),
         accentPurple = Color(0xFF5856D6),
         activeGreen = Color(0xFF28CD41),
         activeGreenGlow = Color(0xFF34C759).copy(alpha = 0.35f),
@@ -313,8 +355,8 @@ object NeoMumbleTokens {
         normalRowTint = Color.White.copy(alpha = 0.95f),
         countBadgeBackground = Color.Black.copy(alpha = 0.09f),
         countBadgeContent = Color(0xFF3C3C43),
-        // WCAG AA contrast: #FFFFFF on #0066CC = 5.57:1 (>= 4.5:1)
-        unreadBadgeBackground = Color(0xFF0066CC),
+        // WCAG AA contrast: #FFFFFF on #D70015 = 5.38:1 (>= 4.5:1)
+        unreadBadgeBackground = Color(0xFFD70015),
         unreadBadgeContent = Color(0xFFFFFFFF),
         orangeBadgeBackground = Color(0xFFFF9500).copy(alpha = 0.18f),
         chatBubbleOutgoing = Color(0xFF148AFF),
@@ -334,6 +376,11 @@ object NeoMumbleTokens {
         chatGlassPillBorder = Color.Black.copy(alpha = 0.08f),
         imessagePhotoBadgeBg = Color.Black.copy(alpha = 0.58f),
         imessagePhotoBadgeBorder = Color.White.copy(alpha = 0.24f),
+        expiredMediaBg = Color(0xFFF0F2F5),
+        expiredMediaBorder = Color.Black.copy(alpha = 0.10f),
+        expiredMediaIcon = Color(0xFF575C69),
+        expiredMediaTitle = Color(0xFF383D47),
+        expiredMediaCaption = Color(0xFF5C616E),
         imessagePhotoStackShadow = Color.Black.copy(alpha = 0.14f),
         imessageSingleImageBorder = Color.Black.copy(alpha = 0.08f),
         systemGray2 = Color(0xFF8E8E93).copy(alpha = 0.65f),

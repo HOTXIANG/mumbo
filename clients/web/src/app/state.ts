@@ -25,6 +25,7 @@ import type {
   ReadCursorUpdatedPayload,
   ScreenSharePreset,
   ServerInfo,
+  TypingUpdatedPayload,
   VideoQoSSnapshot,
   WebConnectionState,
 } from "../index.ts";
@@ -37,6 +38,7 @@ import {
   clampBitrateBps,
 } from "../livekit-transport.ts";
 import {
+  TYPING_UI_TOKENS,
   bubbleShowsTail,
   computeBubblePosition,
   computeEffectiveShowsTail,
@@ -362,6 +364,8 @@ export interface WebAppViewState {
   notifyChatMention: boolean;
   socialAliasesByIdentity?: Record<string, string>;
   typingParticipantsByChannel?: Record<string, string[]>;
+  typingByChannel?: Record<string, TypingParticipantEntry[]>;
+  typingByDirectPeer?: Record<string, TypingParticipantEntry[]>;
   attachmentsById: Record<string, Attachment>;
   originalDownloadStatesById: Record<string, OriginalDownloadState>;
   attachmentCacheEpoch: number;
@@ -396,6 +400,14 @@ export const SPLIT_DEACTIVATE_WIDTH_PX = 602;
 export const SPLIT_ACTIVATE_WIDTH_PX = 626;
 export const MIXER_SIDEBAR_BREAKPOINT_PX = 680;
 export const CHAT_AUTO_SCROLL_THRESHOLD_PX = 24;
+export const CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX = 120;
+export const TOOLBAR_PILL_ORDER = Object.freeze(["deafen", "mute", "leave"] as const);
+export const TOOLBAR_PILL_METRICS = Object.freeze({
+  heightPx: 36,
+  radiusPx: 18,
+  slotWidthPx: 36,
+  gapPx: 0,
+});
 export const CHAT_IMAGE_MAX_WIDTH_PX = 280;
 export const CHAT_IMAGE_MAX_HEIGHT_PX = 240;
 export const CHAT_PENDING_IMAGE_MAX_WIDTH_PX = 84;
@@ -752,6 +764,8 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   unreadCountByPeer: {},
   ignoredIdentities: [],
   notifyChatMention: true,
+  typingByChannel: {},
+  typingByDirectPeer: {},
   attachmentsById: {},
   originalDownloadStatesById: {},
   attachmentCacheEpoch: 0,
@@ -1891,6 +1905,337 @@ export function mergeChannelReadCursors(
  * Enforces fail-closed DM privacy isolation: `localIdentity` must be non-empty
  * and match either `payload.identity` or `payload.peer_identity`.
  */
+export interface TypingParticipantEntry {
+  identity: string;
+  displayName: string;
+  hasAvatar?: boolean;
+  avatarETag?: string;
+  updatedAt: string;
+  expiresAtMs: number;
+}
+
+/**
+ * Resolves a typer's display name using the exact 5-step fallback chain:
+ * 1. Local social alias/note
+ * 2. Payload `display_name`
+ * 3. Live presence participant display name
+ * 4. History message sender display name
+ * 5. Raw `identity`
+ */
+export function resolveTypingDisplayName(params: {
+  identity: string;
+  payloadDisplayName?: string | null;
+  socialAliases?: Readonly<Record<string, string>>;
+  presenceParticipants?: readonly PresenceParticipant[];
+  historySenderNames?: Readonly<Record<string, string>>;
+}): string {
+  return resolveReaderDisplayName({
+    identity: params.identity,
+    cursorDisplayName: params.payloadDisplayName,
+    socialAliases: params.socialAliases,
+    presenceParticipants: params.presenceParticipants,
+    historySenderNames: params.historySenderNames,
+  });
+}
+
+function resolveTypingExpiryMs(
+  expiresAt: string | undefined,
+  nowMs: number,
+): number | null {
+  if (typeof expiresAt === "string" && expiresAt.trim().length > 0) {
+    const parsed = Date.parse(expiresAt.trim());
+    if (Number.isFinite(parsed)) {
+      if (parsed <= nowMs) {
+        return null;
+      }
+      const remaining = Math.min(
+        TYPING_UI_TOKENS.maxTtlMs,
+        Math.max(TYPING_UI_TOKENS.minTtlMs, parsed - nowMs),
+      );
+      return nowMs + remaining;
+    }
+  }
+  return nowMs + TYPING_UI_TOKENS.defaultTtlMs;
+}
+
+function compareTypingEntries(a: TypingParticipantEntry, b: TypingParticipantEntry): number {
+  const aMs = Date.parse(a.updatedAt);
+  const bMs = Date.parse(b.updatedAt);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
+    return bMs - aMs;
+  }
+  if (a.updatedAt !== b.updatedAt) {
+    return a.updatedAt < b.updatedAt ? 1 : -1;
+  }
+  const aName = a.displayName.trim() || a.identity;
+  const bName = b.displayName.trim() || b.identity;
+  const aLower = aName.toLowerCase();
+  const bLower = bName.toLowerCase();
+  if (aLower !== bLower) {
+    return aLower < bLower ? -1 : 1;
+  }
+  if (aName !== bName) {
+    return aName < bName ? -1 : 1;
+  }
+  if (a.identity !== b.identity) {
+    return a.identity < b.identity ? -1 : 1;
+  }
+  return 0;
+}
+
+function pruneTypingBucketMap(
+  source: Readonly<Record<string, TypingParticipantEntry[]>>,
+  nowMs: number,
+): { map: Record<string, TypingParticipantEntry[]>; changed: boolean } {
+  const next: Record<string, TypingParticipantEntry[]> = {};
+  let changed = false;
+  for (const [key, list] of Object.entries(source)) {
+    const surviving = list.filter((entry) => entry.expiresAtMs > nowMs);
+    if (surviving.length !== list.length) {
+      changed = true;
+    }
+    if (surviving.length > 0) {
+      next[key] = surviving;
+    } else if (list.length > 0) {
+      changed = true;
+    }
+  }
+  return { map: changed ? next : { ...source }, changed };
+}
+
+function removeTypingIdentityFromMap(
+  map: Record<string, TypingParticipantEntry[]>,
+  bucketKey: string,
+  identity: string,
+): boolean {
+  const existing = map[bucketKey];
+  if (!existing || existing.length === 0) return false;
+  const filtered = existing.filter((entry) => entry.identity !== identity);
+  if (filtered.length === existing.length) return false;
+  if (filtered.length === 0) {
+    delete map[bucketKey];
+  } else {
+    map[bucketKey] = filtered;
+  }
+  return true;
+}
+
+/**
+ * Pure helper applying an ephemeral `typing_updated` payload to channel and DM
+ * typing maps with:
+ * - Self and ignored-user suppression
+ * - Fail-closed bidirectional DM guard
+ * - TTL clamping to `[2000, 10000]` ms (rejecting/removing already-expired `expires_at <= nowMs`)
+ * - Deterministic sorting (`updatedAt DESC`, display name `ASC`, `identity ASC`)
+ */
+export function applyTypingUpdatedEvent(params: {
+  payload: TypingUpdatedPayload;
+  localIdentity: string;
+  ignoredIdentities?: readonly string[];
+  typingByChannel: Readonly<Record<string, TypingParticipantEntry[]>>;
+  typingByDirectPeer: Readonly<Record<string, TypingParticipantEntry[]>>;
+  nowMs: number;
+  socialAliases?: Readonly<Record<string, string>>;
+  presenceParticipants?: readonly PresenceParticipant[];
+  historySenderNames?: Readonly<Record<string, string>>;
+}): {
+  applied: boolean;
+  typingByChannel: Record<string, TypingParticipantEntry[]>;
+  typingByDirectPeer: Record<string, TypingParticipantEntry[]>;
+} {
+  const { payload, nowMs } = params;
+  const trimmedSelf = params.localIdentity.trim();
+  const senderId = payload.identity.trim();
+  const ignoredSet = new Set(
+    (params.ignoredIdentities ?? []).map((id) => id.trim()).filter(Boolean),
+  );
+  const isSelfOrIgnored =
+    !senderId ||
+    (trimmedSelf.length > 0 && senderId === trimmedSelf) ||
+    ignoredSet.has(senderId);
+
+  const channelPruned = pruneTypingBucketMap(params.typingByChannel, nowMs);
+  const directPruned = pruneTypingBucketMap(params.typingByDirectPeer, nowMs);
+  const typingByChannel = channelPruned.map;
+  const typingByDirectPeer = directPruned.map;
+  let changed = channelPruned.changed || directPruned.changed;
+
+  const buildEntry = (expiresAtMs: number): TypingParticipantEntry => {
+    const displayName = resolveTypingDisplayName({
+      identity: senderId,
+      payloadDisplayName: payload.display_name,
+      socialAliases: params.socialAliases,
+      presenceParticipants: params.presenceParticipants,
+      historySenderNames: params.historySenderNames,
+    });
+    const entry: TypingParticipantEntry = {
+      identity: senderId,
+      displayName,
+      updatedAt: payload.updated_at || new Date(nowMs).toISOString(),
+      expiresAtMs,
+    };
+    if (typeof payload.has_avatar === "boolean") {
+      entry.hasAvatar = payload.has_avatar;
+    }
+    if (payload.has_avatar !== false && typeof payload.avatar_etag === "string") {
+      const etag = payload.avatar_etag.trim();
+      if (etag.length > 0) {
+        entry.avatarETag = etag;
+      }
+    }
+    return entry;
+  };
+
+  if (payload.scope === "channel") {
+    const channelId = payload.channel_id?.trim() ?? "";
+    if (!channelId || isSelfOrIgnored) {
+      return { applied: changed, typingByChannel, typingByDirectPeer };
+    }
+    if (!payload.is_typing) {
+      const removed = removeTypingIdentityFromMap(typingByChannel, channelId, senderId);
+      return { applied: changed || removed, typingByChannel, typingByDirectPeer };
+    }
+    const expiresAtMs = resolveTypingExpiryMs(payload.expires_at, nowMs);
+    if (expiresAtMs === null) {
+      const removed = removeTypingIdentityFromMap(typingByChannel, channelId, senderId);
+      return { applied: changed || removed, typingByChannel, typingByDirectPeer };
+    }
+    const existing = (typingByChannel[channelId] ?? []).filter((e) => e.identity !== senderId);
+    existing.push(buildEntry(expiresAtMs));
+    existing.sort(compareTypingEntries);
+    typingByChannel[channelId] = existing;
+    return { applied: true, typingByChannel, typingByDirectPeer };
+  }
+
+  if (payload.scope === "direct") {
+    const peerField = payload.peer_identity?.trim() ?? "";
+    // Fail-closed bidirectional DM guard.
+    if (
+      !trimmedSelf ||
+      !peerField ||
+      (senderId !== trimmedSelf && peerField !== trimmedSelf)
+    ) {
+      return { applied: changed, typingByChannel, typingByDirectPeer };
+    }
+    if (isSelfOrIgnored) {
+      return { applied: changed, typingByChannel, typingByDirectPeer };
+    }
+    if (!payload.is_typing) {
+      const removed = removeTypingIdentityFromMap(typingByDirectPeer, senderId, senderId);
+      return { applied: changed || removed, typingByChannel, typingByDirectPeer };
+    }
+    const expiresAtMs = resolveTypingExpiryMs(payload.expires_at, nowMs);
+    if (expiresAtMs === null) {
+      const removed = removeTypingIdentityFromMap(typingByDirectPeer, senderId, senderId);
+      return { applied: changed || removed, typingByChannel, typingByDirectPeer };
+    }
+    const existing = (typingByDirectPeer[senderId] ?? []).filter((e) => e.identity !== senderId);
+    existing.push(buildEntry(expiresAtMs));
+    existing.sort(compareTypingEntries);
+    typingByDirectPeer[senderId] = existing;
+    return { applied: true, typingByChannel, typingByDirectPeer };
+  }
+
+  return { applied: changed, typingByChannel, typingByDirectPeer };
+}
+
+/**
+ * Auto-clears the sender's typing indicator when an incoming message arrives.
+ */
+export function clearTypingForMessage(params: {
+  scope: "channel" | "direct";
+  channelId?: string;
+  peerIdentity?: string;
+  senderIdentity: string;
+  typingByChannel: Readonly<Record<string, TypingParticipantEntry[]>>;
+  typingByDirectPeer: Readonly<Record<string, TypingParticipantEntry[]>>;
+}): {
+  changed: boolean;
+  typingByChannel: Record<string, TypingParticipantEntry[]>;
+  typingByDirectPeer: Record<string, TypingParticipantEntry[]>;
+} {
+  const senderId = params.senderIdentity.trim();
+  const typingByChannel = { ...params.typingByChannel };
+  const typingByDirectPeer = { ...params.typingByDirectPeer };
+  if (!senderId) {
+    return { changed: false, typingByChannel, typingByDirectPeer };
+  }
+  if (params.scope === "channel") {
+    const channelId = params.channelId?.trim() ?? "";
+    if (!channelId) {
+      return { changed: false, typingByChannel, typingByDirectPeer };
+    }
+    const changed = removeTypingIdentityFromMap(typingByChannel, channelId, senderId);
+    return { changed, typingByChannel, typingByDirectPeer };
+  }
+  const peerKey = params.peerIdentity?.trim() || senderId;
+  const changed = removeTypingIdentityFromMap(typingByDirectPeer, peerKey, senderId);
+  return { changed, typingByChannel, typingByDirectPeer };
+}
+
+/**
+ * Prunes all expired typing entries from both channel and DM maps.
+ */
+export function pruneExpiredTyping(
+  typingByChannel: Readonly<Record<string, TypingParticipantEntry[]>>,
+  typingByDirectPeer: Readonly<Record<string, TypingParticipantEntry[]>>,
+  nowMs: number,
+): {
+  changed: boolean;
+  typingByChannel: Record<string, TypingParticipantEntry[]>;
+  typingByDirectPeer: Record<string, TypingParticipantEntry[]>;
+} {
+  const ch = pruneTypingBucketMap(typingByChannel, nowMs);
+  const dm = pruneTypingBucketMap(typingByDirectPeer, nowMs);
+  return {
+    changed: ch.changed || dm.changed,
+    typingByChannel: ch.map,
+    typingByDirectPeer: dm.map,
+  };
+}
+
+/**
+ * Returns the earliest expiry timestamp (ms) across all active typing entries,
+ * or `null` when no active typers remain.
+ */
+export function nextTypingExpiryMs(
+  typingByChannel: Readonly<Record<string, TypingParticipantEntry[]>>,
+  typingByDirectPeer: Readonly<Record<string, TypingParticipantEntry[]>>,
+): number | null {
+  let earliest: number | null = null;
+  for (const list of Object.values(typingByChannel)) {
+    for (const entry of list) {
+      if (earliest === null || entry.expiresAtMs < earliest) {
+        earliest = entry.expiresAtMs;
+      }
+    }
+  }
+  for (const list of Object.values(typingByDirectPeer)) {
+    for (const entry of list) {
+      if (earliest === null || entry.expiresAtMs < earliest) {
+        earliest = entry.expiresAtMs;
+      }
+    }
+  }
+  return earliest;
+}
+
+/**
+ * Mirrors typed channel typing entries into legacy `typingParticipantsByChannel`
+ * name arrays for backward compatibility.
+ */
+export function buildLegacyTypingNamesByChannel(
+  typingByChannel: Readonly<Record<string, TypingParticipantEntry[]>>,
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const [channelId, list] of Object.entries(typingByChannel)) {
+    if (list.length > 0) {
+      out[channelId] = list.map((e) => e.displayName);
+    }
+  }
+  return out;
+}
+
 export function applyReadCursorUpdatedEvent(params: {
   payload: ReadCursorUpdatedPayload;
   localIdentity: string;
@@ -2141,6 +2486,7 @@ export function applyPublicEvent(
   messageCreated?: { channelId: string; entry: ChatMessageEntry };
   directMessageCreated?: { peerIdentity: string; entry: ChatMessageEntry };
   readCursorUpdated?: ReadCursorUpdatedPayload;
+  typingUpdated?: TypingUpdatedPayload;
   systemNotice?: string;
 } {
   switch (event.type) {
@@ -2263,6 +2609,14 @@ export function applyPublicEvent(
         participants: [...participants],
         ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
         ...(event.read_cursor ? { readCursorUpdated: event.read_cursor } : {}),
+      };
+    }
+    case "typing_updated": {
+      return {
+        channels: [...channels],
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        ...(event.typing ? { typingUpdated: event.typing } : {}),
       };
     }
     default:
@@ -2675,25 +3029,32 @@ export function getConcentricSenderPillMetrics(
 
 /**
  * Hidden-by-default pull-to-reveal capsule sidebar search state machine.
- * Mirrors Apple `SidebarSearchState` in `docs/ui-reference/neomumble-chrome-v3/`.
+ * Mirrors Apple `SidebarSearchState` & `SidebarSearchPullCooldown` in
+ * `docs/ui-reference/apple-native-parity/`.
  */
 export const SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX = 28;
+export const SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX = 18;
+export const SIDEBAR_SEARCH_WHEEL_REVEAL_THRESHOLD_PX = 24;
+export const SIDEBAR_SEARCH_COOLDOWN_MS = 280;
+export const SIDEBAR_SEARCH_WHEEL_IDLE_RESET_MS = 180;
 
 export interface SidebarSearchState {
   revealed: boolean;
   focused: boolean;
   query: string;
   shouldShowBar: boolean;
+  lastTransitionAtMs?: number;
 }
 
 export type SidebarSearchAction =
-  | { type: "pull"; offsetPx: number }
-  | { type: "shortcut_focus" }
-  | { type: "focus" }
-  | { type: "blur" }
-  | { type: "query_change"; query: string }
-  | { type: "escape" }
-  | { type: "blank_tap" };
+  | { type: "pull"; offsetPx: number; nowMs?: number }
+  | { type: "pull_dismiss"; offsetPx: number; nowMs?: number }
+  | { type: "shortcut_focus"; nowMs?: number }
+  | { type: "focus"; nowMs?: number }
+  | { type: "blur"; nowMs?: number }
+  | { type: "query_change"; query: string; nowMs?: number }
+  | { type: "escape"; nowMs?: number }
+  | { type: "blank_tap"; nowMs?: number };
 
 export const INITIAL_SIDEBAR_SEARCH_STATE: Readonly<SidebarSearchState> = Object.freeze({
   revealed: false,
@@ -2706,9 +3067,27 @@ function finalizeSidebarSearchState(
   revealed: boolean,
   focused: boolean,
   query: string,
+  lastTransitionAtMs?: number,
 ): SidebarSearchState {
   const shouldShowBar = revealed || focused || query.trim().length > 0;
-  return { revealed, focused, query, shouldShowBar };
+  return {
+    revealed,
+    focused,
+    query,
+    shouldShowBar,
+    ...(typeof lastTransitionAtMs === "number" ? { lastTransitionAtMs } : {}),
+  };
+}
+
+function canTransitionWithCooldown(
+  state: SidebarSearchState,
+  nowMs?: number,
+): boolean {
+  if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) return true;
+  if (typeof state.lastTransitionAtMs !== "number" || !Number.isFinite(state.lastTransitionAtMs)) {
+    return true;
+  }
+  return nowMs - state.lastTransitionAtMs >= SIDEBAR_SEARCH_COOLDOWN_MS;
 }
 
 export function reduceSidebarSearchState(
@@ -2718,30 +3097,63 @@ export function reduceSidebarSearchState(
   switch (action.type) {
     case "pull": {
       const offset = Number.isFinite(action.offsetPx) ? action.offsetPx : 0;
+      const hasQuery = state.query.trim().length > 0;
       if (offset >= SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX) {
-        return finalizeSidebarSearchState(true, state.focused, state.query);
+        if (!state.shouldShowBar && !canTransitionWithCooldown(state, action.nowMs)) {
+          return state;
+        }
+        return finalizeSidebarSearchState(
+          true,
+          state.focused,
+          state.query,
+          state.shouldShowBar ? state.lastTransitionAtMs : action.nowMs,
+        );
       }
-      return finalizeSidebarSearchState(state.revealed, state.focused, state.query);
+      if (offset <= -SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX && !hasQuery) {
+        if (!state.shouldShowBar) return state;
+        if (!canTransitionWithCooldown(state, action.nowMs)) return state;
+        return finalizeSidebarSearchState(false, false, state.query, action.nowMs);
+      }
+      return finalizeSidebarSearchState(
+        state.revealed,
+        state.focused,
+        state.query,
+        state.lastTransitionAtMs,
+      );
+    }
+    case "pull_dismiss": {
+      const offset = Number.isFinite(action.offsetPx) ? action.offsetPx : 0;
+      const hasQuery = state.query.trim().length > 0;
+      if (offset <= -SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX && !hasQuery && state.shouldShowBar) {
+        if (!canTransitionWithCooldown(state, action.nowMs)) return state;
+        return finalizeSidebarSearchState(false, false, state.query, action.nowMs);
+      }
+      return finalizeSidebarSearchState(
+        state.revealed,
+        state.focused,
+        state.query,
+        state.lastTransitionAtMs,
+      );
     }
     case "shortcut_focus":
-      return finalizeSidebarSearchState(true, true, state.query);
+      return finalizeSidebarSearchState(true, true, state.query, action.nowMs ?? state.lastTransitionAtMs);
     case "focus":
-      return finalizeSidebarSearchState(true, true, state.query);
+      return finalizeSidebarSearchState(true, true, state.query, action.nowMs ?? state.lastTransitionAtMs);
     case "blur": {
       const hasQuery = state.query.trim().length > 0;
-      return finalizeSidebarSearchState(hasQuery, false, state.query);
+      return finalizeSidebarSearchState(hasQuery, false, state.query, action.nowMs ?? state.lastTransitionAtMs);
     }
     case "query_change": {
       const nextQuery = action.query;
       const hasQuery = nextQuery.trim().length > 0;
       const nextRevealed = hasQuery ? true : state.revealed || state.focused;
-      return finalizeSidebarSearchState(nextRevealed, state.focused, nextQuery);
+      return finalizeSidebarSearchState(nextRevealed, state.focused, nextQuery, state.lastTransitionAtMs);
     }
     case "escape":
-      return finalizeSidebarSearchState(false, false, "");
+      return finalizeSidebarSearchState(false, false, "", action.nowMs ?? state.lastTransitionAtMs);
     case "blank_tap": {
       const hasQuery = state.query.trim().length > 0;
-      return finalizeSidebarSearchState(hasQuery, false, state.query);
+      return finalizeSidebarSearchState(hasQuery, false, state.query, action.nowMs ?? state.lastTransitionAtMs);
     }
     default:
       return state;
@@ -3771,4 +4183,572 @@ export function sumDirectUnreadCount(
     }
   }
   return total;
+}
+
+// ============================================================================
+// UI Performance Helpers (Issue #640)
+// Pure zero-dependency primitives for bounded LRU caching, tokenization memo,
+// rAF coalescing, passive scroll options, telemetry isolation, and row diffs.
+// ============================================================================
+
+export const PASSIVE_SCROLL_LISTENER_OPTIONS = { passive: true } as const;
+
+export interface RafCoalescerDeps {
+  requestFrame?: (cb: (timestamp: number) => void) => number;
+  cancelFrame?: (handle: number) => void;
+}
+
+export interface RafCoalescer {
+  schedule(): void;
+  cancel(): void;
+  isPending(): boolean;
+}
+
+/**
+ * Coalesces burst events (e.g. scroll, touchmove, pointermove) into at most
+ * one callback per animation frame. Deterministic when fake frame hooks are passed.
+ */
+export function createRafCoalescer(
+  flush: () => void,
+  deps?: RafCoalescerDeps,
+): RafCoalescer {
+  const hasNativeRaf =
+    typeof globalThis.requestAnimationFrame === "function" &&
+    typeof globalThis.cancelAnimationFrame === "function";
+  const requestFrame: (cb: (timestamp: number) => void) => number =
+    deps?.requestFrame ??
+    (hasNativeRaf
+      ? (cb) => globalThis.requestAnimationFrame(cb)
+      : (cb) => Number(setTimeout(() => cb(Date.now()), 16)));
+  const cancelFrame: (handle: number) => void =
+    deps?.cancelFrame ??
+    (hasNativeRaf
+      ? (handle) => globalThis.cancelAnimationFrame(handle)
+      : (handle) => clearTimeout(handle as unknown as ReturnType<typeof setTimeout>));
+
+  let pendingHandle: number | null = null;
+  let disposed = false;
+
+  return {
+    schedule(): void {
+      if (disposed || pendingHandle !== null) return;
+      pendingHandle = requestFrame(() => {
+        pendingHandle = null;
+        if (disposed) return;
+        flush();
+      });
+    },
+    cancel(): void {
+      if (pendingHandle !== null) {
+        const handle = pendingHandle;
+        pendingHandle = null;
+        cancelFrame(handle);
+      }
+      disposed = true;
+    },
+    isPending(): boolean {
+      return pendingHandle !== null;
+    },
+  };
+}
+
+/**
+ * Deterministic bounded LRU cache using Map insertion order.
+ * Clears completely via `clear()` on disconnect/server-switch/session scope change.
+ */
+export class BoundedLruCache<K, V> {
+  private readonly maxSizeLimit: number;
+  private readonly entries = new Map<K, V>();
+  private hitCount = 0;
+  private missCount = 0;
+
+  constructor(maxSize = 512) {
+    this.maxSizeLimit = Number.isFinite(maxSize) ? Math.max(1, Math.floor(maxSize)) : 512;
+  }
+
+  get maxSize(): number {
+    return this.maxSizeLimit;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get hits(): number {
+    return this.hitCount;
+  }
+
+  get misses(): number {
+    return this.missCount;
+  }
+
+  has(key: K): boolean {
+    return this.entries.has(key);
+  }
+
+  get(key: K): V | undefined {
+    if (!this.entries.has(key)) {
+      this.missCount += 1;
+      return undefined;
+    }
+    const value = this.entries.get(key) as V;
+    // Promote to most-recently-used.
+    this.entries.delete(key);
+    this.entries.set(key, value);
+    this.hitCount += 1;
+    return value;
+  }
+
+  set(key: K, value: V): void {
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+      this.entries.set(key, value);
+      return;
+    }
+    while (this.entries.size >= this.maxSizeLimit) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.entries.delete(oldestKey);
+    }
+    this.entries.set(key, value);
+  }
+
+  delete(key: K): boolean {
+    return this.entries.delete(key);
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.hitCount = 0;
+    this.missCount = 0;
+  }
+}
+
+export const MESSAGE_TOKEN_CACHE_MAX_ENTRIES = 512;
+
+export interface MessageTokenCacheEntry {
+  mentionTokens: MessageMentionToken[];
+  linkSegmentsByTokenIndex: (TextSegment[] | null)[];
+}
+
+function normalizeUniqueMentionIds(mentionIdentities?: readonly string[]): string[] {
+  if (!mentionIdentities || mentionIdentities.length === 0) return [];
+  const seen = new Set<string>();
+  for (const raw of mentionIdentities) {
+    const trimmed = raw.trim();
+    if (trimmed) seen.add(trimmed);
+  }
+  return Array.from(seen).sort();
+}
+
+/**
+ * Builds a compact deterministic signature for only the identities referenced
+ * by a message so renaming unrelated participants does not bust cache entries.
+ */
+export function buildDisplayNameSignature(
+  mentionIdentities?: readonly string[],
+  displayNamesByIdentity?: Readonly<Record<string, string>>,
+): string {
+  const ids = normalizeUniqueMentionIds(mentionIdentities);
+  if (ids.length === 0 || !displayNamesByIdentity) return "";
+  const parts: string[] = [];
+  for (const id of ids) {
+    const name = nonEmptyTrimmed(displayNamesByIdentity[id]) ?? "";
+    parts.push(`${id.length}:${id}=${name.length}:${name}`);
+  }
+  return parts.join("|");
+}
+
+export function buildMessageTokenCacheKey(
+  body: string,
+  mentionIdentities?: readonly string[],
+  mentionAll?: boolean,
+  displayNamesByIdentity?: Readonly<Record<string, string>>,
+): string {
+  const ids = normalizeUniqueMentionIds(mentionIdentities);
+  const allFlag = mentionAll === true ? "1" : "0";
+  const idsKey = ids.map((id) => `${id.length}:${id}`).join(",");
+  const namesKey = buildDisplayNameSignature(ids, displayNamesByIdentity);
+  return `${allFlag}|${idsKey}|${namesKey}|${body.length}:${body}`;
+}
+
+export function tokenizeMessageWithCache(
+  cache: BoundedLruCache<string, MessageTokenCacheEntry>,
+  body: string,
+  mentionIdentities?: readonly string[],
+  mentionAll?: boolean,
+  displayNamesByIdentity?: Readonly<Record<string, string>>,
+): MessageTokenCacheEntry {
+  const key = buildMessageTokenCacheKey(body, mentionIdentities, mentionAll, displayNamesByIdentity);
+  const cached = cache.get(key);
+  if (cached) return cached;
+
+  const mentionTokens = tokenizeMessageMentions(
+    body,
+    mentionIdentities,
+    mentionAll,
+    displayNamesByIdentity,
+  );
+  const linkSegmentsByTokenIndex: (TextSegment[] | null)[] = mentionTokens.map((tok) =>
+    tok.kind === "text" ? tokenizeSafeMessageLinks(tok.raw) : null,
+  );
+  const entry: MessageTokenCacheEntry = { mentionTokens, linkSegmentsByTokenIndex };
+  cache.set(key, entry);
+  return entry;
+}
+
+export const messageTokenCache = new BoundedLruCache<string, MessageTokenCacheEntry>(
+  MESSAGE_TOKEN_CACHE_MAX_ENTRIES,
+);
+
+/**
+ * Clears cached tokenized message content. MUST be called on disconnect,
+ * server switch, identity change, or session scope change to prevent leaking
+ * decrypted DM content across sessions.
+ */
+export function clearMessageTokenCache(): void {
+  messageTokenCache.clear();
+}
+
+export interface SpeakingStateSnapshot {
+  activeSpeakerIds: readonly string[];
+  isLocalSpeaking: boolean;
+  localGateOpen: boolean;
+}
+
+export function areStringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Order- and duplicate-insensitive comparison for active speaker ID lists.
+ */
+export function areSpeakerSetsEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== setB.size) return false;
+  for (const id of setA) {
+    if (!setB.has(id)) return false;
+  }
+  return true;
+}
+
+export function areSpeakingStatesEqual(
+  a: SpeakingStateSnapshot,
+  b: SpeakingStateSnapshot,
+): boolean {
+  if (a === b) return true;
+  return (
+    a.isLocalSpeaking === b.isLocalSpeaking &&
+    a.localGateOpen === b.localGateOpen &&
+    areSpeakerSetsEqual(a.activeSpeakerIds, b.activeSpeakerIds)
+  );
+}
+
+export function areAudioDeviceListsEqual(
+  a: readonly AudioDeviceOption[],
+  b: readonly AudioDeviceOption[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const da = a[i];
+    const db = b[i];
+    if (
+      da.deviceId !== db.deviceId ||
+      da.label !== db.label ||
+      da.kind !== db.kind ||
+      Boolean(da.isDefault) !== Boolean(db.isDefault)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns true only when discrete mic-preview state changed.
+ * High-frequency `rms`, `peak`, and `level` meter ticks return false so App
+ * root and ChatPane never re-render at 20 Hz during calibration.
+ */
+export function isLocalMicPreviewStructuralChange(
+  prev: LocalMicPreviewState,
+  next: LocalMicPreviewState,
+): boolean {
+  if (prev === next) return false;
+  return (
+    prev.status !== next.status ||
+    prev.active !== next.active ||
+    prev.permissionError !== next.permissionError ||
+    prev.gateOpen !== next.gateOpen ||
+    !areAudioDeviceListsEqual(prev.inputDevices, next.inputDevices) ||
+    !areAudioDeviceListsEqual(prev.outputDevices, next.outputDevices)
+  );
+}
+
+export function areParticipantAudioPrefsEqual(
+  a: ParticipantAudioPreference | undefined,
+  b: ParticipantAudioPreference | undefined,
+): boolean {
+  if (a === b) return true;
+  const gainA = a?.gain ?? 1;
+  const gainB = b?.gain ?? 1;
+  const mutedA = a?.muted === true;
+  const mutedB = b?.muted === true;
+  return gainA === gainB && mutedA === mutedB;
+}
+
+export interface ParticipantRowComparable {
+  channelId: string;
+  identity: string;
+  displayName: string;
+  isSelf: boolean;
+  isMuted: boolean;
+  avatarUrl?: string;
+  isTalking: boolean;
+  audioPref?: ParticipantAudioPreference;
+  canDragMove: boolean;
+  hasFailedAvatar: boolean;
+  isDraggingThis: boolean;
+  depth: number;
+}
+
+export function areParticipantRowPropsEqual(
+  prev: ParticipantRowComparable,
+  next: ParticipantRowComparable,
+): boolean {
+  return (
+    prev.channelId === next.channelId &&
+    prev.identity === next.identity &&
+    prev.displayName === next.displayName &&
+    prev.isSelf === next.isSelf &&
+    prev.isMuted === next.isMuted &&
+    prev.avatarUrl === next.avatarUrl &&
+    prev.isTalking === next.isTalking &&
+    areParticipantAudioPrefsEqual(prev.audioPref, next.audioPref) &&
+    prev.canDragMove === next.canDragMove &&
+    prev.hasFailedAvatar === next.hasFailedAvatar &&
+    prev.isDraggingThis === next.isDraggingThis &&
+    prev.depth === next.depth
+  );
+}
+
+export interface ChannelRowComparable {
+  channelId: string;
+  name: string;
+  description: string;
+  maxUsers: number;
+  memberCount: number;
+  e2eeEnabled: boolean;
+  e2eeMode?: string;
+  audioProfile?: Channel["audio_profile"];
+  depth: number;
+  hasChildren: boolean;
+  isExpanded: boolean;
+  isSelected: boolean;
+  isCurrent: boolean;
+  isSwitching: boolean;
+  liveCount: number;
+  unreadCount: number;
+  mentionUnreadCount: number;
+  isDropTarget: boolean;
+  isDropDenied: boolean;
+}
+
+export function areChannelRowPropsEqual(
+  prev: ChannelRowComparable,
+  next: ChannelRowComparable,
+): boolean {
+  return (
+    prev.channelId === next.channelId &&
+    prev.name === next.name &&
+    prev.description === next.description &&
+    prev.maxUsers === next.maxUsers &&
+    prev.memberCount === next.memberCount &&
+    prev.e2eeEnabled === next.e2eeEnabled &&
+    prev.e2eeMode === next.e2eeMode &&
+    prev.audioProfile === next.audioProfile &&
+    prev.depth === next.depth &&
+    prev.hasChildren === next.hasChildren &&
+    prev.isExpanded === next.isExpanded &&
+    prev.isSelected === next.isSelected &&
+    prev.isCurrent === next.isCurrent &&
+    prev.isSwitching === next.isSwitching &&
+    prev.liveCount === next.liveCount &&
+    prev.unreadCount === next.unreadCount &&
+    prev.mentionUnreadCount === next.mentionUnreadCount &&
+    prev.isDropTarget === next.isDropTarget &&
+    prev.isDropDenied === next.isDropDenied
+  );
+}
+
+function areOptionalStringArraysEqual(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return areStringArraysEqual(a, b);
+}
+
+export interface ChatGroupRowComparable {
+  group: ChatMessageGroup;
+  isDirectMode: boolean;
+  selfIdentity: string;
+  locale: string;
+  cacheEpoch: number;
+  retentionSeconds: number | null;
+  isVoiceCallActive: boolean;
+  isDeafened: boolean;
+  ignoredIdentities: readonly string[];
+  displayNameByIdentity: Readonly<Record<string, string>>;
+  presenceAvatarUrlByIdentity: Readonly<Record<string, string | undefined>>;
+  attachmentsById: Readonly<Record<string, Attachment>>;
+  originalDownloadStatesById: Readonly<Record<string, OriginalDownloadState>>;
+  watermarksByMessageId: Readonly<Record<string, readonly MessageReaderInfo[]>>;
+  channelReadCursors: readonly ReadCursor[];
+  directPeerReceiptsByPeer: Readonly<Record<string, PeerReadReceipt | null | undefined>>;
+  socialAliasesByIdentity?: Readonly<Record<string, string>>;
+  participants: readonly PresenceParticipant[];
+  historySenderNames: Readonly<Record<string, string>>;
+}
+
+function areChatGroupEntriesEqual(prev: ChatMessageGroup, next: ChatMessageGroup): boolean {
+  if (prev === next) return true;
+  if (
+    prev.key !== next.key ||
+    prev.kind !== next.kind ||
+    prev.senderId !== next.senderId ||
+    prev.senderName !== next.senderName ||
+    prev.isSelf !== next.isSelf ||
+    prev.timeSeparatorLabel !== next.timeSeparatorLabel ||
+    prev.items.length !== next.items.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prev.items.length; i += 1) {
+    const a = prev.items[i];
+    const b = next.items[i];
+    if (
+      a.showTimestamp !== b.showTimestamp ||
+      a.timeLabel !== b.timeLabel ||
+      a.position !== b.position ||
+      a.showsTail !== b.showsTail ||
+      a.effectiveShowsTail !== b.effectiveShowsTail ||
+      a.isLatestSentOutgoing !== b.isLatestSentOutgoing
+    ) {
+      return false;
+    }
+    const ea = a.entry;
+    const eb = b.entry;
+    if (ea === eb) continue;
+    if (
+      ea.id !== eb.id ||
+      ea.channelId !== eb.channelId ||
+      ea.kind !== eb.kind ||
+      ea.senderId !== eb.senderId ||
+      ea.senderName !== eb.senderName ||
+      ea.body !== eb.body ||
+      ea.sentAtIso !== eb.sentAtIso ||
+      ea.status !== eb.status ||
+      ea.errorMessage !== eb.errorMessage ||
+      ea.variant !== eb.variant ||
+      ea.seq !== eb.seq ||
+      ea.clientMsgId !== eb.clientMsgId ||
+      ea.recipientIdentity !== eb.recipientIdentity ||
+      ea.mentionAll !== eb.mentionAll ||
+      !areOptionalStringArraysEqual(ea.attachmentIds, eb.attachmentIds) ||
+      !areOptionalStringArraysEqual(ea.mentionIdentities, eb.mentionIdentities)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Pure structural equality comparator for memoized chat message group rows.
+ * Only inspects attachments, watermarks, and DM receipts referenced by `group`,
+ * so unrelated state changes (activeSpeakerIds, localMicPreview, draft text,
+ * or updates to other messages) skip re-rendering unchanged rows.
+ */
+export function areChatGroupRowPropsEqual(
+  prev: ChatGroupRowComparable,
+  next: ChatGroupRowComparable,
+): boolean {
+  if (
+    prev.isDirectMode !== next.isDirectMode ||
+    prev.selfIdentity !== next.selfIdentity ||
+    prev.locale !== next.locale ||
+    prev.cacheEpoch !== next.cacheEpoch ||
+    prev.retentionSeconds !== next.retentionSeconds ||
+    prev.isVoiceCallActive !== next.isVoiceCallActive ||
+    prev.isDeafened !== next.isDeafened
+  ) {
+    return false;
+  }
+  if (!areChatGroupEntriesEqual(prev.group, next.group)) return false;
+
+  if (prev.displayNameByIdentity !== next.displayNameByIdentity) return false;
+  if (prev.presenceAvatarUrlByIdentity !== next.presenceAvatarUrlByIdentity) return false;
+  if (prev.socialAliasesByIdentity !== next.socialAliasesByIdentity) return false;
+  if (prev.historySenderNames !== next.historySenderNames) return false;
+  if (!areStringArraysEqual(prev.ignoredIdentities, next.ignoredIdentities)) return false;
+
+  // Check only attachments referenced by this group.
+  if (
+    prev.attachmentsById !== next.attachmentsById ||
+    prev.originalDownloadStatesById !== next.originalDownloadStatesById
+  ) {
+    for (const item of next.group.items) {
+      const ids = item.entry.attachmentIds;
+      if (!ids) continue;
+      for (const id of ids) {
+        if (prev.attachmentsById[id] !== next.attachmentsById[id]) return false;
+        if (prev.originalDownloadStatesById[id] !== next.originalDownloadStatesById[id]) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Check only watermarks and receipts relevant to this group.
+  if (prev.watermarksByMessageId !== next.watermarksByMessageId) {
+    for (const item of next.group.items) {
+      const id = item.entry.id;
+      if (prev.watermarksByMessageId[id] !== next.watermarksByMessageId[id]) return false;
+    }
+  }
+
+  const hasPm = next.group.items.some((item) => item.entry.variant === "pm");
+  const hasLatestChannelOutgoing = next.group.items.some(
+    (item) => item.entry.variant !== "pm" && item.isLatestSentOutgoing,
+  );
+  if (hasLatestChannelOutgoing && prev.channelReadCursors !== next.channelReadCursors) {
+    return false;
+  }
+  if (hasLatestChannelOutgoing && prev.participants !== next.participants) {
+    return false;
+  }
+  if (hasPm && prev.directPeerReceiptsByPeer !== next.directPeerReceiptsByPeer) {
+    for (const item of next.group.items) {
+      if (item.entry.variant !== "pm") continue;
+      const peerId =
+        item.entry.senderId === next.selfIdentity
+          ? (item.entry.recipientIdentity ?? "")
+          : item.entry.senderId;
+      if (!peerId) continue;
+      if (prev.directPeerReceiptsByPeer[peerId] !== next.directPeerReceiptsByPeer[peerId]) {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }

@@ -218,12 +218,21 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var connectionState: VoiceConnectionState = .disconnected
     @Published public private(set) var controlPlaneState: ControlPlaneState = .disconnected
     @Published public private(set) var mediaPlaneState: MediaPlaneState = .disconnected
+    // MARK: - Leaf-Only High-Frequency Sub-Stores (#637)
+
+    /// Isolates ~30 Hz audio level, loopback metering, and speaking-state updates so
+    /// scroll containers (`NavigationSplitView`, `MessagesView`, `ChannelTreeView`, sheets)
+    /// are never invalidated on metering ticks.
+    public let audioTelemetry = MumboAudioTelemetryStore()
+    /// Isolates ping tracking and active server RTT latency updates from root invalidations.
+    public let latencyStore = MumboLatencyStore()
+
     @Published public private(set) var liveParticipants: [MumboParticipant] = []
-    @Published public private(set) var localAudioLevel: Float = 0.0
-    @Published public private(set) var localInputMonitorLevel: Float = 0.0
+    public var localAudioLevel: Float { audioTelemetry.localAudioLevel }
+    public var localInputMonitorLevel: Float { audioTelemetry.localInputMonitorLevel }
     @Published public private(set) var isLocalInputCaptureActive: Bool = false
     public var localInputMonitorDBFS: Float {
-        MumboAudioDSPHelpers.normalizedToDBFS(localInputMonitorLevel)
+        audioTelemetry.localInputMonitorDBFS
     }
     @Published public private(set) var inputDevices: [MumboAudioDevice] = []
     @Published public private(set) var outputDevices: [MumboAudioDevice] = []
@@ -259,6 +268,8 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var channelReadCursorsByChannel: [String: [MumboReadCursor]] = [:]
     @Published public private(set) var directReadCursorsByPeer: [String: MumboDirectReadCursor] = [:]
     @Published public private(set) var directPeerReceiptsByPeer: [String: MumboPeerReadReceipt] = [:]
+    @Published public private(set) var typingParticipantsByChannel: [String: [TypingParticipant]] = [:]
+    @Published public private(set) var directTypingParticipantsByPeer: [String: [TypingParticipant]] = [:]
     @Published public private(set) var ignoredParticipantIDs: Set<String> = []
     @Published public private(set) var focusedChannelID: String?
     @Published public private(set) var focusedDirectPeerID: String?
@@ -283,6 +294,25 @@ public final class MumboSessionStore: ObservableObject {
     private var channelReadReportTaskIDs: [String: UUID] = [:]
     private var directReadReportTasks: [String: Task<Void, Never>] = [:]
     private var directReadReportTaskIDs: [String: UUID] = [:]
+    private enum TypingBucketKey: Hashable {
+        case channel(channelID: String, identity: String)
+        case direct(peerIdentity: String, identity: String)
+    }
+
+    private enum OutboundTypingTarget: Equatable {
+        case channel(String)
+        case direct(String)
+    }
+
+    private var typingExpiryTasks: [TypingBucketKey: Task<Void, Never>] = [:]
+    private var typingExpiryTaskIDs: [TypingBucketKey: UUID] = [:]
+    private var activeOutboundTypingTarget: OutboundTypingTarget?
+    private var outboundTypingHeartbeatTask: Task<Void, Never>?
+    private var outboundTypingIdleTask: Task<Void, Never>?
+    private var outboundTypingTaskGeneration: UInt64 = 0
+    private let typingHeartbeatInterval: Duration
+    private let typingIdleTimeout: Duration
+    private let typingClock: @Sendable () -> Date
     private var activeEventStreamToken: String?
     private var eventSequenceApplied: UInt64 = 0
     private let readCursorDebounceDuration: Duration
@@ -328,12 +358,12 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var isLoopbackActive: Bool = false
     @Published public private(set) var isLoopbackStarting: Bool = false
     @Published public private(set) var activeLoopbackSessionID: String?
-    @Published public private(set) var loopbackAudioLevel: Float = 0.0
+    public var loopbackAudioLevel: Float { audioTelemetry.loopbackAudioLevel }
     @Published public private(set) var loopbackAudioProfile: ChannelAudioProfile?
-    @Published public private(set) var loopbackTelemetry: MumboLoopbackTelemetry?
+    public var loopbackTelemetry: MumboLoopbackTelemetry? { audioTelemetry.loopbackTelemetry }
     @Published public private(set) var loopbackError: String?
     @Published public private(set) var isChannelUplinkPausedForLoopback: Bool = false
-    @Published public private(set) var pingTracker = MumboServerPingTracker()
+    public var pingTracker: MumboServerPingTracker { latencyStore.pingTracker }
     @Published public var pendingServerSwitch: MumboPendingDeepLinkSwitch?
     @Published public private(set) var isMuted: Bool = false
     @Published public private(set) var isDeafened: Bool = false
@@ -347,7 +377,7 @@ public final class MumboSessionStore: ObservableObject {
             }
             if transmitMode == .ptt && oldValue != .ptt {
                 isMuted = true
-                localAudioLevel = 0.0
+                audioTelemetry.updateLocalAudioLevel(0.0)
             }
         }
     }
@@ -362,7 +392,7 @@ public final class MumboSessionStore: ObservableObject {
     @Published public var toast: MumboToast?
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var channelSwitchTransition: ChannelSwitchTransition = .idle
-    @Published public private(set) var serverLatencyMs: Int?
+    public var serverLatencyMs: Int? { latencyStore.serverLatencyMs }
     private var channelSwitchGeneration: UInt64 = 0
     private var activeSwitchTask: Task<Bool, Never>?
     private var activeSwitchProgressTask: Task<Void, Never>?
@@ -379,10 +409,7 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public var activeServerLatencyTier: MumboLatencyTier {
-        if let activeID = activeBookmark?.id, pingTracker.activeGeneration(for: activeID) != nil || pingTracker.latencyMs(for: activeID) != nil || pingTracker.isFailed(for: activeID) {
-            return pingTracker.latencyTier(for: activeID)
-        }
-        return MumboLatencyTier.classify(latencyMs: serverLatencyMs)
+        latencyStore.activeServerLatencyTier(activeBookmarkID: activeBookmark?.id)
     }
 
     public var isConnectedToServer: Bool {
@@ -571,7 +598,10 @@ public final class MumboSessionStore: ObservableObject {
         eventStreamFactory: (@Sendable (MumboAPIClient, String?) -> AsyncThrowingStream<MumboServerEvent, Error>)? = nil,
         authenticatedEventStreamFactory: (@Sendable (MumboAPIClient, String?, String?) -> AsyncThrowingStream<MumboServerEvent, Error>)? = nil,
         apiClientFactory: @escaping @Sendable (URL) -> MumboAPIClient = { MumboAPIClient(baseURL: $0) },
-        avatarCache: MumboAvatarCache = MumboAvatarCache()
+        avatarCache: MumboAvatarCache = MumboAvatarCache(),
+        typingHeartbeatInterval: Duration = .milliseconds(3000),
+        typingIdleTimeout: Duration = .milliseconds(4000),
+        typingClock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.voiceTransport = voiceTransport ?? MockVoiceTransport()
         self.audioSessionCoordinator = audioSessionCoordinator
@@ -589,6 +619,9 @@ public final class MumboSessionStore: ObservableObject {
         self.presencePollInterval = presencePollInterval
         self.eventReconnectPolicy = eventReconnectPolicy
         self.readCursorDebounceDuration = readCursorDebounceDuration
+        self.typingHeartbeatInterval = typingHeartbeatInterval
+        self.typingIdleTimeout = typingIdleTimeout
+        self.typingClock = typingClock
         if let authenticatedEventStreamFactory {
             self.eventStreamFactory = authenticatedEventStreamFactory
             self.supportsAuthenticatedEventStream = true
@@ -610,6 +643,9 @@ public final class MumboSessionStore: ObservableObject {
 
         self.voiceTransport.onStateChange = { [weak self] in
             self?.syncFromTransport()
+        }
+        self.voiceTransport.onTelemetryChange = { [weak self] in
+            self?.syncTelemetryFromTransport()
         }
         self.voiceTransport.onMediaStateChange = { [weak self] in
             self?.syncMediaFromTransport()
@@ -644,7 +680,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         self.voiceTransport.onLoopbackTelemetryUpdate = { [weak self] telemetry in
             guard let self else { return }
-            self.loopbackTelemetry = telemetry
+            self.audioTelemetry.updateLoopbackTelemetry(telemetry)
         }
         if ttsAnnouncer == nil {
             self.ttsAnnouncer.setSessionStateProvider { [weak self] in
@@ -1192,7 +1228,10 @@ public final class MumboSessionStore: ObservableObject {
                 let effectiveDeafened = participant.isDeafened || serverDeafened
                 let effectiveTalking: MumboTalkingState = (effectiveMuted || effectiveDeafened || serverMuted || serverDeafened)
                     ? .passive
-                    : participant.talkingState
+                    : (audioTelemetry.isSpeaking(participant.id) ? .talking : .passive)
+                let effectiveAudioLevel: Float = (effectiveTalking == .passive && effectiveMuted)
+                    ? 0.0
+                    : audioTelemetry.audioLevel(for: participant.id)
                 let isPriority = moderatorPrioritySpeakerOverrides[participant.id]
                     ?? (participant.isPrioritySpeaker || (presencePriorityByID[participant.id] ?? false))
                 return MumboParticipant(
@@ -1207,7 +1246,7 @@ public final class MumboSessionStore: ObservableObject {
                     isSelf: isSelf,
                     isLocalMuted: isSelf ? false : (locallyMutedParticipantIDs.contains(participant.id) || participant.isLocalMuted),
                     localVolume: isSelf ? 1.0 : (participantVolumes[participant.id] ?? participant.localVolume),
-                    audioLevel: effectiveTalking == .passive && effectiveMuted ? 0.0 : participant.audioLevel,
+                    audioLevel: effectiveAudioLevel,
                     attributes: participant.attributes,
                     isHidden: participant.isHidden,
                     isAgent: participant.isAgent,
@@ -1466,6 +1505,9 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func setFocusedChannel(_ channelID: String?) {
+        if case let .channel(activeID) = activeOutboundTypingTarget, activeID != channelID {
+            stopOutboundTyping()
+        }
         focusedChannelID = channelID
         if let channelID {
             unreadTracker.clearChannel(channelID)
@@ -1474,6 +1516,9 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func setFocusedDirectPeer(_ peerIdentity: String?) {
+        if case let .direct(activePeer) = activeOutboundTypingTarget, activePeer != peerIdentity {
+            stopOutboundTyping()
+        }
         focusedDirectPeerID = peerIdentity
         if let peerIdentity {
             unreadTracker.clearDirectPeer(peerIdentity)
@@ -1506,6 +1551,9 @@ public final class MumboSessionStore: ObservableObject {
             locallyMutedParticipantIDs.insert(trimmed)
         } else {
             locallyMutedParticipantIDs.remove(trimmed)
+        }
+        if ignored {
+            pruneTypingParticipant(identity: trimmed)
         }
         Task { [weak self] in
             guard let self else { return }
@@ -2164,6 +2212,9 @@ public final class MumboSessionStore: ObservableObject {
         } else {
             locallyMutedParticipantIDs.remove(trimmed)
         }
+        if isIgnored {
+            pruneTypingParticipant(identity: trimmed)
+        }
         await voiceTransport.setParticipantLocalMuted(id: trimmed, muted: effectiveMuted)
         syncFromTransport()
     }
@@ -2212,19 +2263,19 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func latencyMs(for bookmarkID: UUID) -> Int? {
-        pingTracker.latencyMs(for: bookmarkID)
+        latencyStore.latencyMs(for: bookmarkID)
     }
 
     public func latencyTier(for bookmarkID: UUID) -> MumboLatencyTier {
-        pingTracker.latencyTier(for: bookmarkID)
+        latencyStore.latencyTier(for: bookmarkID)
     }
 
     public func isPingFailed(for bookmarkID: UUID) -> Bool {
-        pingTracker.isFailed(for: bookmarkID)
+        latencyStore.isFailed(for: bookmarkID)
     }
 
     public func cancelPing(for bookmarkID: UUID) {
-        pingTracker.cancel(id: bookmarkID)
+        latencyStore.cancel(id: bookmarkID)
     }
 
     // MARK: - Server Connection & Health
@@ -2233,7 +2284,7 @@ public final class MumboSessionStore: ObservableObject {
     public func pingServer(baseURL: URL) async -> Int? {
         let activeID = activeBookmark?.id
         let urlKey = (try? MumboServerURLNormalizer.canonicalKey(for: baseURL)) ?? baseURL.absoluteString
-        let generation = activeID.map { pingTracker.beginPing(for: $0, urlKey: urlKey) }
+        let generation = activeID.map { latencyStore.beginPing(for: $0, urlKey: urlKey) }
         let client = apiClientFactory(baseURL)
         let clock = ContinuousClock()
         let start = clock.now
@@ -2248,19 +2299,19 @@ public final class MumboSessionStore: ObservableObject {
                 )
             )
             if let activeID, let generation {
-                guard pingTracker.completePing(id: activeID, generation: generation, latencyMs: ms, urlKey: urlKey) else {
-                    return pingTracker.latencyMs(for: activeID)
+                guard latencyStore.completePing(id: activeID, generation: generation, latencyMs: ms, urlKey: urlKey) else {
+                    return latencyStore.latencyMs(for: activeID)
                 }
             }
-            serverLatencyMs = ms
+            latencyStore.setServerLatencyMs(ms)
             return ms
         } catch {
             if let activeID, let generation {
-                guard pingTracker.failPing(id: activeID, generation: generation, urlKey: urlKey) else {
-                    return pingTracker.latencyMs(for: activeID)
+                guard latencyStore.failPing(id: activeID, generation: generation, urlKey: urlKey) else {
+                    return latencyStore.latencyMs(for: activeID)
                 }
             }
-            serverLatencyMs = nil
+            latencyStore.setServerLatencyMs(nil)
             return nil
         }
     }
@@ -2272,12 +2323,12 @@ public final class MumboSessionStore: ObservableObject {
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               url.host != nil else {
-            let gen = pingTracker.beginPing(for: bookmark.id, urlKey: trimmed)
-            _ = pingTracker.failPing(id: bookmark.id, generation: gen, urlKey: trimmed)
+            let gen = latencyStore.beginPing(for: bookmark.id, urlKey: trimmed)
+            _ = latencyStore.failPing(id: bookmark.id, generation: gen, urlKey: trimmed)
             return nil
         }
         let urlKey = (try? MumboServerURLNormalizer.canonicalKey(for: url)) ?? trimmed
-        let generation = pingTracker.beginPing(for: bookmark.id, urlKey: urlKey)
+        let generation = latencyStore.beginPing(for: bookmark.id, urlKey: urlKey)
         let client = apiClientFactory(url)
         let clock = ContinuousClock()
         let start = clock.now
@@ -2291,15 +2342,15 @@ public final class MumboSessionStore: ObservableObject {
                         + elapsed.components.attoseconds / 1_000_000_000_000_000
                 )
             )
-            let accepted = pingTracker.completePing(id: bookmark.id, generation: generation, latencyMs: ms, urlKey: urlKey)
+            let accepted = latencyStore.completePing(id: bookmark.id, generation: generation, latencyMs: ms, urlKey: urlKey)
             if accepted, activeBookmark?.id == bookmark.id {
-                serverLatencyMs = ms
+                latencyStore.setServerLatencyMs(ms)
             }
-            return accepted ? ms : pingTracker.latencyMs(for: bookmark.id)
+            return accepted ? ms : latencyStore.latencyMs(for: bookmark.id)
         } catch {
-            let accepted = pingTracker.failPing(id: bookmark.id, generation: generation, urlKey: urlKey)
+            let accepted = latencyStore.failPing(id: bookmark.id, generation: generation, urlKey: urlKey)
             if accepted, activeBookmark?.id == bookmark.id {
-                serverLatencyMs = nil
+                latencyStore.setServerLatencyMs(nil)
             }
             return nil
         }
@@ -2425,13 +2476,13 @@ public final class MumboSessionStore: ObservableObject {
             let elapsed = start.duration(to: clock.now)
             let nowNs = mumboMonotonicNowNs()
             let serverConnectMs = nowNs >= startNs ? Double(nowNs - startNs) / 1_000_000.0 : 0.0
-            serverLatencyMs = max(
+            latencyStore.setServerLatencyMs(max(
                 0,
                 Int(
                     elapsed.components.seconds * 1000
                         + elapsed.components.attoseconds / 1_000_000_000_000_000
                 )
-            )
+            ))
 
             let previousServerKey = currentServerKey
             let previousIdentity = activeBookmark?.identity
@@ -2584,8 +2635,7 @@ public final class MumboSessionStore: ObservableObject {
         serverParticipants = []
         activeChannelID = nil
         liveParticipants = []
-        localAudioLevel = 0.0
-        localInputMonitorLevel = 0.0
+        audioTelemetry.resetAll()
         isLocalInputCaptureActive = false
         isServerMuted = false
         isServerDeafened = false
@@ -2622,6 +2672,7 @@ public final class MumboSessionStore: ObservableObject {
         for task in directReadReportTasks.values { task.cancel() }
         directReadReportTasks = [:]
         directReadReportTaskIDs = [:]
+        clearAllTypingState()
         activeEventStreamToken = nil
         unreadTracker.reset()
         ignoredParticipantIDs = []
@@ -3227,7 +3278,7 @@ public final class MumboSessionStore: ObservableObject {
                 isLoopbackActive = true
                 activeLoopbackSessionID = nil
                 loopbackAudioProfile = nil
-                loopbackTelemetry = nil
+                audioTelemetry.updateLoopbackTelemetry(nil)
                 syncFromTransport()
             } catch {
                 guard expectedGeneration == loopbackOperationGeneration else { return }
@@ -3287,7 +3338,7 @@ public final class MumboSessionStore: ObservableObject {
                 }
                 isLoopbackStarting = false
                 isLoopbackActive = true
-                loopbackTelemetry = voiceTransport.loopbackTelemetry
+                audioTelemetry.updateLoopbackTelemetry(voiceTransport.loopbackTelemetry)
                 startLoopbackTelemetryPolling()
                 syncFromTransport()
             } catch {
@@ -3316,8 +3367,7 @@ public final class MumboSessionStore: ObservableObject {
 
         activeLoopbackSessionID = nil
         loopbackAudioProfile = nil
-        loopbackTelemetry = nil
-        loopbackAudioLevel = 0.0
+        audioTelemetry.resetLoopback()
         isLoopbackStarting = false
         isLoopbackActive = false
         loopbackMode = .off
@@ -3348,7 +3398,7 @@ public final class MumboSessionStore: ObservableObject {
     public func refreshLoopbackTelemetry() async {
         guard loopbackMode == .server, isLoopbackActive else { return }
         if let snapshot = await voiceTransport.fetchLoopbackTelemetry() {
-            loopbackTelemetry = snapshot
+            audioTelemetry.updateLoopbackTelemetry(snapshot)
         }
     }
 
@@ -3367,8 +3417,7 @@ public final class MumboSessionStore: ObservableObject {
         stopLoopbackTelemetryPolling()
         activeLoopbackSessionID = nil
         loopbackAudioProfile = nil
-        loopbackTelemetry = nil
-        loopbackAudioLevel = 0.0
+        audioTelemetry.resetLoopback()
         isLoopbackStarting = false
         isLoopbackActive = false
         loopbackMode = .off
@@ -3560,7 +3609,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         persistAudioIntent(muted: isMuted, deafened: isDeafened)
         if isLoopbackOutputMuted {
-            loopbackAudioLevel = 0.0
+            audioTelemetry.updateLoopbackAudioLevel(0.0)
         }
         await applyAudioStateToTransport(
             previousMuted: previousMuted,
@@ -3588,7 +3637,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         persistAudioIntent(muted: isMuted, deafened: isDeafened)
         if isLoopbackOutputMuted {
-            loopbackAudioLevel = 0.0
+            audioTelemetry.updateLoopbackAudioLevel(0.0)
         }
         await applyAudioStateToTransport(
             previousMuted: previousMuted,
@@ -3902,6 +3951,9 @@ public final class MumboSessionStore: ObservableObject {
             mentionAll: mentionAll,
             sentAt: Date()
         )
+        if activeOutboundTypingTarget == .channel(targetChannelID) {
+            stopOutboundTyping()
+        }
         upsertChannelMessage(optimistic, fromHistory: false)
         return await dispatchChannelMessage(optimistic, apiClient: apiClient, bearerToken: token)
     }
@@ -4172,6 +4224,9 @@ public final class MumboSessionStore: ObservableObject {
             mentionAll: false,
             sentAt: Date()
         )
+        if activeOutboundTypingTarget == .direct(trimmedPeer) {
+            stopOutboundTyping()
+        }
         upsertDirectMessage(optimistic, peerIdentity: trimmedPeer, fromHistory: false)
         return await dispatchDirectMessage(optimistic, peerIdentity: trimmedPeer, apiClient: apiClient, bearerToken: token)
     }
@@ -4245,11 +4300,77 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
+    /// Returns `true` when the given channel (or the active channel) has E2EE enabled
+    /// according to either live channel metadata or the channel directory snapshot.
+    public func isChannelE2EEEnabled(channelID: String? = nil) -> Bool {
+        guard let targetID = channelID ?? activeChannelID else { return false }
+        if channelLiveMetaByChannel[targetID]?.e2eeEnabled == true {
+            return true
+        }
+        if channels.first(where: { $0.id == targetID })?.isE2EEEnabled == true {
+            return true
+        }
+        return false
+    }
+
     /// Uploads a pre-compressed image via the authenticated attachment API (#315).
+    /// Fails closed if a plaintext HDR image is targeted at an E2EE-enabled channel.
+    /// Uses a full 4-field session-scope guard across the async await boundary.
     public func uploadImageAttachment(
         data: Data,
         mimeType: String,
         filename: String,
+        channelID: String? = nil,
+        recipientIdentity: String? = nil,
+        isHDR: Bool = false
+    ) async throws -> MumboAttachment {
+        guard let apiClient, let token = activeJoinToken else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "join a channel before uploading attachments"
+            )
+        }
+        let resolvedChannelID = recipientIdentity == nil ? (channelID ?? activeChannelID) : nil
+        if recipientIdentity == nil,
+           isHDR,
+           mimeType != "application/octet-stream",
+           let resolvedChannelID,
+           isChannelE2EEEnabled(channelID: resolvedChannelID) {
+            throw MumboAPIError.httpError(
+                statusCode: 409,
+                code: "e2ee_attachment_plaintext_forbidden",
+                message: "Plaintext HDR images cannot be uploaded to end-to-end encrypted channels."
+            )
+        }
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let attachment = try await apiClient.uploadAttachment(
+            data: data,
+            mimeType: mimeType,
+            filename: filename,
+            channelID: resolvedChannelID,
+            recipientIdentity: recipientIdentity,
+            bearerToken: token
+        )
+        if sessionScopeGeneration == expectedScope,
+           currentServerKey == expectedServerKey,
+           activeBookmark?.identity == expectedIdentity,
+           activeJoinToken == token {
+            attachmentsByID[attachment.id] = attachment
+        }
+        return attachment
+    }
+
+    /// Uploads a Live Photo companion video via `PUT /api/v1/attachments/{id}/live-video`.
+    /// Fails closed when plaintext video targets an E2EE-enabled channel (never falsely
+    /// blocking 1:1 DMs sent while viewing an E2EE channel), enforces full 4-field session
+    /// scope guards across awaits/catches, and never logs attachment bytes, filenames, or DM peers.
+    public func uploadLivePhotoVideo(
+        attachmentID: String,
+        data: Data,
+        mimeType: String,
         channelID: String? = nil,
         recipientIdentity: String? = nil
     ) async throws -> MumboAttachment {
@@ -4260,21 +4381,54 @@ public final class MumboSessionStore: ObservableObject {
                 message: "join a channel before uploading attachments"
             )
         }
-        let attachment = try await apiClient.uploadAttachment(
-            data: data,
-            mimeType: mimeType,
-            filename: filename,
-            channelID: recipientIdentity == nil ? (channelID ?? activeChannelID) : nil,
-            recipientIdentity: recipientIdentity,
-            bearerToken: token
-        )
-        attachmentsByID[attachment.id] = attachment
-        return attachment
+        let normalizedMIME = mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isEncryptedPayload = (normalizedMIME == "application/octet-stream")
+        let resolvedChannelID = recipientIdentity == nil ? (channelID ?? activeChannelID) : nil
+        if recipientIdentity == nil,
+           !isEncryptedPayload,
+           let resolvedChannelID,
+           isChannelE2EEEnabled(channelID: resolvedChannelID) {
+            throw MumboAPIError.httpError(
+                statusCode: 409,
+                code: "e2ee_attachment_plaintext_forbidden",
+                message: "Plaintext Live Photos cannot be uploaded to end-to-end encrypted channels."
+            )
+        }
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let cacheServerKey = expectedServerKey ?? ""
+        let cacheIdentity = expectedIdentity ?? ""
+        do {
+            let updated = try await apiClient.uploadLivePhotoVideo(
+                attachmentID: attachmentID,
+                data: data,
+                mimeType: normalizedMIME,
+                encrypted: isEncryptedPayload ? true : nil,
+                bearerToken: token
+            )
+            if sessionScopeGeneration == expectedScope,
+               currentServerKey == expectedServerKey,
+               activeBookmark?.identity == expectedIdentity,
+               activeJoinToken == token {
+                attachmentsByID[updated.id] = updated
+            }
+            return updated
+        } catch let error as MumboAPIError where error.isAttachmentExpired {
+            if sessionScopeGeneration == expectedScope,
+               currentServerKey == expectedServerKey,
+               activeBookmark?.identity == expectedIdentity,
+               activeJoinToken == token {
+                attachmentCache.removeAllVariants(id: attachmentID, serverKey: cacheServerKey, identity: cacheIdentity)
+            }
+            throw error
+        }
     }
 
-    /// Downloads an authenticated attachment (`thumb` or `original`) using in-memory LRU cache
+    /// Downloads an authenticated attachment (`thumb`, `original`, or `live_video`) using in-memory LRU cache
     /// scoped to `(serverKey, identity)` with ETag revalidation. Fails closed when no session
-    /// join token is active and never logs bearer JWTs.
+    /// join token is active, validates full 4-field session scope across awaits/catches,
+    /// evicts stale entries on HTTP `410 Gone`, and never logs bearer JWTs.
     public func loadAttachmentData(
         id: String,
         variant: MumboAttachmentVariant = .thumb
@@ -4286,29 +4440,48 @@ public final class MumboSessionStore: ObservableObject {
                 message: "join a channel to load attachments"
             )
         }
-        let serverKey = currentServerKey ?? ""
-        let identity = activeBookmark?.identity ?? ""
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let serverKey = expectedServerKey ?? ""
+        let identity = expectedIdentity ?? ""
         let cached = attachmentCache.get(id: id, variant: variant, serverKey: serverKey, identity: identity)
-        let result = try await apiClient.downloadAttachment(
-            id: id,
-            variant: variant,
-            bearerToken: token,
-            ifNoneMatch: cached?.eTag
-        )
+        let result: MumboAttachmentDownloadResult
+        do {
+            result = try await apiClient.downloadAttachment(
+                id: id,
+                variant: variant,
+                bearerToken: token,
+                ifNoneMatch: cached?.eTag
+            )
+        } catch let error as MumboAPIError where error.isAttachmentExpired {
+            if sessionScopeGeneration == expectedScope,
+               currentServerKey == expectedServerKey,
+               activeBookmark?.identity == expectedIdentity,
+               activeJoinToken == token {
+                attachmentCache.removeAllVariants(id: id, serverKey: serverKey, identity: identity)
+            }
+            throw error
+        }
         switch result {
         case .notModified:
             if let cached { return cached.data }
             throw MumboAPIError.invalidResponse
         case let .data(data, mimeType, eTag):
-            attachmentCache.set(
-                id: id,
-                variant: variant,
-                data: data,
-                mimeType: mimeType,
-                eTag: eTag,
-                serverKey: serverKey,
-                identity: identity
-            )
+            if sessionScopeGeneration == expectedScope,
+               currentServerKey == expectedServerKey,
+               activeBookmark?.identity == expectedIdentity,
+               activeJoinToken == token {
+                attachmentCache.set(
+                    id: id,
+                    variant: variant,
+                    data: data,
+                    mimeType: mimeType,
+                    eTag: eTag,
+                    serverKey: serverKey,
+                    identity: identity
+                )
+            }
             return data
         }
     }
@@ -5460,6 +5633,7 @@ public final class MumboSessionStore: ObservableObject {
         chatMessagesByChannel[targetChannelID] = list
 
         if !fromHistory && message.kind != .systemEvent {
+            clearTypingParticipant(channelID: targetChannelID, identity: message.senderID)
             let isFromSelf = (message.senderID == activeBookmark?.identity)
             let isFocused = (focusedChannelID == targetChannelID)
             let isIgnored = ignoredParticipantIDs.contains(message.senderID)
@@ -5646,6 +5820,7 @@ public final class MumboSessionStore: ObservableObject {
         directMessagesByPeer[peerIdentity] = list
 
         if !fromHistory {
+            clearDirectTypingParticipant(peerIdentity: peerIdentity, identity: message.senderID)
             let isFromSelf = (message.senderID == activeBookmark?.identity)
             let isFocused = (focusedDirectPeerID == peerIdentity)
             let isIgnored = ignoredParticipantIDs.contains(message.senderID)
@@ -5889,10 +6064,10 @@ public final class MumboSessionStore: ObservableObject {
         if nextServerDeafened {
             isDeafened = true
             isMuted = true
-            localAudioLevel = 0.0
+            audioTelemetry.updateLocalAudioLevel(0.0)
         } else if nextServerMuted {
             isMuted = true
-            localAudioLevel = 0.0
+            audioTelemetry.updateLocalAudioLevel(0.0)
         }
         if (nextServerMuted || nextServerDeafened) && !wasEnforced {
             let enforcedDeafened = isDeafened || nextServerDeafened
@@ -5906,61 +6081,85 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
+    /// High-frequency (~30 Hz) telemetry sync path. Only mutates the leaf-only
+    /// `audioTelemetry` store so `MumboSessionStore.objectWillChange` never fires on metering ticks.
+    private func syncTelemetryFromTransport() {
+        let isLocalMonitorOnly = (audioSessionCoordinator.currentMode == .localMonitor)
+        let suppressLocalLevel = !isLocalMonitorOnly && (isMuted || isDeafened || isServerMuted || isServerDeafened || isChannelUplinkPausedForLoopback)
+        audioTelemetry.updateLocalAudioLevel(suppressLocalLevel ? Float(0.0) : voiceTransport.localAudioLevel)
+        audioTelemetry.updateLocalInputMonitorLevel(voiceTransport.localInputMonitorLevel)
+        audioTelemetry.updateLoopbackAudioLevel((isLoopbackActive && !isDeafened) ? voiceTransport.loopbackAudioLevel : Float(0.0))
+        if voiceTransport.loopbackTelemetry != nil || loopbackMode == .server {
+            audioTelemetry.updateLoopbackTelemetry(voiceTransport.loopbackTelemetry)
+        }
+        audioTelemetry.updateParticipants(voiceTransport.participants)
+    }
+
     private func syncFromTransport() {
-        connectionState = voiceTransport.connectionState
-        mediaPlaneState = voiceTransport.mediaPlaneState
-        if liveParticipants != voiceTransport.participants {
-            liveParticipants = voiceTransport.participants
+        if connectionState != voiceTransport.connectionState {
+            connectionState = voiceTransport.connectionState
+        }
+        if mediaPlaneState != voiceTransport.mediaPlaneState {
+            mediaPlaneState = voiceTransport.mediaPlaneState
+        }
+        let nextStructuralParticipants = voiceTransport.participants.map(MumboAudioTelemetryStore.stripTelemetry(from:))
+        if !MumboAudioTelemetryStore.structuralParticipantsEqual(liveParticipants, nextStructuralParticipants) {
+            liveParticipants = nextStructuralParticipants
         }
         let presenceMod = selfServerModerationFromPresence()
         let nextServerDeafened = voiceTransport.isServerDeafened || presenceMod.deafened
         let nextServerMuted = voiceTransport.isServerMuted || presenceMod.muted || nextServerDeafened
-        isServerDeafened = nextServerDeafened
-        isServerMuted = nextServerMuted
+        if isServerDeafened != nextServerDeafened {
+            isServerDeafened = nextServerDeafened
+        }
+        if isServerMuted != nextServerMuted {
+            isServerMuted = nextServerMuted
+        }
         let previousDeafened = isDeafened
         let preservingIntent = isRestoringOrReconnecting
+        let nextDeafened: Bool
+        let nextMuted: Bool
         if preservingIntent {
             // Do not let transient transport/OS mute callbacks during reconnect clobber saved user intent.
-            isDeafened = savedIntentDeafened || nextServerDeafened
-            isMuted = savedIntentMuted || nextServerMuted || isDeafened
+            nextDeafened = savedIntentDeafened || nextServerDeafened
+            nextMuted = savedIntentMuted || nextServerMuted || nextDeafened
         } else {
-            isDeafened = voiceTransport.isDeafened || nextServerDeafened
-            isMuted = voiceTransport.isMuted || nextServerMuted || isDeafened
+            nextDeafened = voiceTransport.isDeafened || nextServerDeafened
+            nextMuted = voiceTransport.isMuted || nextServerMuted || nextDeafened
+        }
+        if isDeafened != nextDeafened {
+            isDeafened = nextDeafened
+        }
+        if isMuted != nextMuted {
+            isMuted = nextMuted
         }
         if isDeafened != previousDeafened {
             voiceTransport.setLoopbackOutputMuted(isDeafened)
         }
         let isLocalMonitorOnly = (audioSessionCoordinator.currentMode == .localMonitor)
-        let suppressLocalLevel = !isLocalMonitorOnly && (isMuted || isDeafened || isServerMuted || isServerDeafened || isChannelUplinkPausedForLoopback)
-        let nextLocalAudioLevel = suppressLocalLevel ? Float(0.0) : voiceTransport.localAudioLevel
-        if localAudioLevel != nextLocalAudioLevel {
-            localAudioLevel = nextLocalAudioLevel
-        }
-        let nextLocalInputMonitorLevel = voiceTransport.localInputMonitorLevel
-        if localInputMonitorLevel != nextLocalInputMonitorLevel {
-            localInputMonitorLevel = nextLocalInputMonitorLevel
-        }
         let nextCaptureActive = isLocalMonitorOnly || voiceTransport.isLocalInputCaptureActive
         if isLocalInputCaptureActive != nextCaptureActive {
             isLocalInputCaptureActive = nextCaptureActive
         }
-        let nextLoopbackLevel = (isLoopbackActive && !isDeafened) ? voiceTransport.loopbackAudioLevel : Float(0.0)
-        if loopbackAudioLevel != nextLoopbackLevel {
-            loopbackAudioLevel = nextLoopbackLevel
+        syncTelemetryFromTransport()
+        if inputDevices != voiceTransport.inputDevices {
+            inputDevices = voiceTransport.inputDevices
         }
-        if voiceTransport.loopbackTelemetry != nil || loopbackMode == .server {
-            if loopbackTelemetry != voiceTransport.loopbackTelemetry {
-                loopbackTelemetry = voiceTransport.loopbackTelemetry
-            }
+        if outputDevices != voiceTransport.outputDevices {
+            outputDevices = voiceTransport.outputDevices
         }
-        inputDevices = voiceTransport.inputDevices
-        outputDevices = voiceTransport.outputDevices
-        selectedInputDeviceID = voiceTransport.selectedInputDeviceID
-        selectedOutputDeviceID = voiceTransport.selectedOutputDeviceID
+        if selectedInputDeviceID != voiceTransport.selectedInputDeviceID {
+            selectedInputDeviceID = voiceTransport.selectedInputDeviceID
+        }
+        if selectedOutputDeviceID != voiceTransport.selectedOutputDeviceID {
+            selectedOutputDeviceID = voiceTransport.selectedOutputDeviceID
+        }
         if selectedInputDeviceChannelCount > 0 {
             preferences.clampInputChannelMapping(forDeviceChannelCount: selectedInputDeviceChannelCount)
         }
-        isRecording = voiceTransport.isRecording
+        if isRecording != voiceTransport.isRecording {
+            isRecording = voiceTransport.isRecording
+        }
         syncMediaFromTransport()
         syncE2EEFromTransport()
         if case .disconnected = voiceTransport.connectionState,
@@ -6691,6 +6890,8 @@ public final class MumboSessionStore: ObservableObject {
         case "read_cursor_updated":
             eventSequenceApplied &+= 1
             applyReadCursorUpdatedEvent(event)
+        case "typing_updated":
+            applyTypingUpdatedEvent(event)
         case "live_stream_started", "live_stream_updated", "live_stream_ended":
             applyLiveStreamEvent(event)
         default:
@@ -6752,6 +6953,428 @@ public final class MumboSessionStore: ObservableObject {
                 applyDirectCursorUpdate(peerIdentity: payload.identity, selfCursor: nil, peerCursor: receipt)
             }
         }
+    }
+
+    // MARK: - Ephemeral Typing Indicators
+
+    /// Returns currently active, non-expired, non-self, non-ignored typers for a channel,
+    /// sorted deterministically via `MumboTypingPolicy.sortParticipants`.
+    public func typingParticipants(forChannel channelID: String) -> [TypingParticipant] {
+        let trimmedChannel = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedChannel.isEmpty else { return [] }
+        let now = typingClock()
+        let localID = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let entries = (typingParticipantsByChannel[trimmedChannel] ?? []).filter { entry in
+            guard entry.expiresAt > now else { return false }
+            if let localID, !localID.isEmpty, entry.identity == localID { return false }
+            return !shouldSuppressMessage(from: entry.identity)
+        }
+        return MumboTypingPolicy.sortParticipants(entries)
+    }
+
+    /// Returns currently active, non-expired, non-self, non-ignored typers for a 1:1 DM peer,
+    /// sorted deterministically via `MumboTypingPolicy.sortParticipants`.
+    public func typingParticipants(forDirectPeer peerIdentity: String) -> [TypingParticipant] {
+        let peer = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !peer.isEmpty else { return [] }
+        let now = typingClock()
+        let localID = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let entries = (directTypingParticipantsByPeer[peer] ?? []).filter { entry in
+            guard entry.expiresAt > now else { return false }
+            if let localID, !localID.isEmpty, entry.identity == localID { return false }
+            return !shouldSuppressMessage(from: entry.identity)
+        }
+        return MumboTypingPolicy.sortParticipants(entries)
+    }
+
+    /// Drives throttled channel composer typing emission:
+    /// immediate `is_typing: true`, `3.0s` heartbeat while active, immediate
+    /// `is_typing: false` on stop or `4.0s` idle after the last edit.
+    public func reportChannelComposerTyping(channelID: String, isTyping: Bool) {
+        let trimmed = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            if !isTyping { stopOutboundTyping() }
+            return
+        }
+        handleOutboundTyping(target: .channel(trimmed), isTyping: isTyping)
+    }
+
+    /// Drives throttled 1:1 DM composer typing emission with `Cache-Control: no-store`.
+    /// Never logs DM peer identities, payloads, or tokens.
+    public func reportDirectComposerTyping(peerIdentity: String, isTyping: Bool) {
+        let trimmed = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            if !isTyping { stopOutboundTyping() }
+            return
+        }
+        handleOutboundTyping(target: .direct(trimmed), isTyping: isTyping)
+    }
+
+    /// Immediately cancels outbound typing heartbeat/idle timers and sends
+    /// `is_typing: false` if an outbound typing session is currently active.
+    public func stopOutboundTyping() {
+        guard let target = activeOutboundTypingTarget else { return }
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let expectedToken = activeJoinToken
+        outboundTypingHeartbeatTask?.cancel()
+        outboundTypingHeartbeatTask = nil
+        outboundTypingIdleTask?.cancel()
+        outboundTypingIdleTask = nil
+        outboundTypingTaskGeneration &+= 1
+        activeOutboundTypingTarget = nil
+        dispatchOutboundTyping(
+            target: target,
+            isTyping: false,
+            expectedScope: expectedScope,
+            expectedServerKey: expectedServerKey,
+            expectedIdentity: expectedIdentity,
+            expectedToken: expectedToken
+        )
+    }
+
+    private func handleOutboundTyping(target: OutboundTypingTarget, isTyping: Bool) {
+        guard isTyping else {
+            if activeOutboundTypingTarget == target {
+                stopOutboundTyping()
+            }
+            return
+        }
+        guard apiClient != nil, activeJoinToken != nil else { return }
+        if case let .direct(peer) = target {
+            let localID = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let localID, !localID.isEmpty, peer == localID {
+                return
+            }
+        }
+        if let current = activeOutboundTypingTarget, current != target {
+            stopOutboundTyping()
+        }
+
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let expectedToken = activeJoinToken
+
+        if activeOutboundTypingTarget != target {
+            activeOutboundTypingTarget = target
+            outboundTypingTaskGeneration &+= 1
+            let generation = outboundTypingTaskGeneration
+            dispatchOutboundTyping(
+                target: target,
+                isTyping: true,
+                expectedScope: expectedScope,
+                expectedServerKey: expectedServerKey,
+                expectedIdentity: expectedIdentity,
+                expectedToken: expectedToken
+            )
+            let heartbeatInterval = typingHeartbeatInterval
+            outboundTypingHeartbeatTask?.cancel()
+            outboundTypingHeartbeatTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    if heartbeatInterval > .zero {
+                        try? await Task.sleep(for: heartbeatInterval)
+                    } else {
+                        break
+                    }
+                    guard !Task.isCancelled, let self else { return }
+                    guard self.outboundTypingTaskGeneration == generation,
+                          self.activeOutboundTypingTarget == target,
+                          self.sessionScopeGeneration == expectedScope,
+                          self.currentServerKey == expectedServerKey,
+                          self.activeBookmark?.identity == expectedIdentity,
+                          let token = self.activeJoinToken,
+                          token == expectedToken,
+                          let apiClient = self.apiClient else {
+                        return
+                    }
+                    await self.performOutboundTypingRequest(
+                        target: target,
+                        isTyping: true,
+                        apiClient: apiClient,
+                        bearerToken: token
+                    )
+                }
+            }
+        }
+
+        let generation = outboundTypingTaskGeneration
+        let idleTimeout = typingIdleTimeout
+        outboundTypingIdleTask?.cancel()
+        outboundTypingIdleTask = Task { [weak self] in
+            if idleTimeout > .zero {
+                try? await Task.sleep(for: idleTimeout)
+            }
+            guard !Task.isCancelled, let self else { return }
+            guard self.outboundTypingTaskGeneration == generation,
+                  self.activeOutboundTypingTarget == target,
+                  self.sessionScopeGeneration == expectedScope,
+                  self.currentServerKey == expectedServerKey,
+                  self.activeBookmark?.identity == expectedIdentity else {
+                return
+            }
+            self.stopOutboundTyping()
+        }
+    }
+
+    private func dispatchOutboundTyping(
+        target: OutboundTypingTarget,
+        isTyping: Bool,
+        expectedScope: UInt64,
+        expectedServerKey: String?,
+        expectedIdentity: String?,
+        expectedToken: String?
+    ) {
+        guard sessionScopeGeneration == expectedScope,
+              currentServerKey == expectedServerKey,
+              activeBookmark?.identity == expectedIdentity,
+              let token = activeJoinToken,
+              token == expectedToken,
+              let apiClient else {
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.performOutboundTypingRequest(
+                target: target,
+                isTyping: isTyping,
+                apiClient: apiClient,
+                bearerToken: token
+            )
+        }
+    }
+
+    private func performOutboundTypingRequest(
+        target: OutboundTypingTarget,
+        isTyping: Bool,
+        apiClient: MumboAPIClient,
+        bearerToken: String
+    ) async {
+        // Best-effort only: never log DM typing state, peer identities, or tokens,
+        // and never surface transient typing errors as toasts or block sending.
+        switch target {
+        case let .channel(channelID):
+            _ = try? await apiClient.sendChannelTyping(
+                channelID: channelID,
+                isTyping: isTyping,
+                bearerToken: bearerToken
+            )
+        case let .direct(peerIdentity):
+            _ = try? await apiClient.sendDirectTyping(
+                peerIdentity: peerIdentity,
+                isTyping: isTyping,
+                bearerToken: bearerToken
+            )
+        }
+    }
+
+    private func applyTypingUpdatedEvent(_ event: MumboServerEvent) {
+        // Strictly ephemeral with zero logging (especially zero DM peer/name/payload logging).
+        guard let payload = event.typing else { return }
+        let senderID = payload.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !senderID.isEmpty else { return }
+        let localID = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !localID.isEmpty && senderID == localID {
+            return
+        }
+
+        let now = typingClock()
+
+        if payload.scope == "channel" {
+            let channelID = (payload.channelID ?? event.channelID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !channelID.isEmpty else { return }
+            if !payload.isTyping {
+                clearTypingParticipant(channelID: channelID, identity: senderID)
+                return
+            }
+            if let rawExpiry = MumboReadReceiptPolicy.nonEmptyTrimmed(payload.expiresAt),
+               let parsedExpiry = MumboChatMessage.parseISO8601Date(rawExpiry),
+               parsedExpiry <= now {
+                clearTypingParticipant(channelID: channelID, identity: senderID)
+                return
+            }
+            guard !shouldSuppressMessage(from: senderID) else { return }
+
+            let ttl = MumboTypingPolicy.clampedTTL(expiresAt: payload.expiresAt, now: now)
+            let expiresAt = now.addingTimeInterval(ttl)
+            let updatedAt = MumboChatMessage.parseISO8601Date(payload.updatedAt) ?? now
+            let historyNames = MumboReadReceiptPolicy.historySenderNames(from: chatMessagesByChannel[channelID] ?? [])
+            let displayName = MumboTypingPolicy.resolveDisplayName(
+                identity: senderID,
+                payloadDisplayName: payload.displayName,
+                socialPreferences: participantSocialPreferences,
+                userProfilesByID: userProfilesByID,
+                presenceParticipants: serverParticipants,
+                channelParticipants: participantsByChannel[channelID] ?? [],
+                historySenderNames: historyNames
+            )
+            let existing = typingParticipantsByChannel[channelID]?.first(where: { $0.identity == senderID })
+            let profile = userProfilesByID[senderID]
+            let avatarMeta = MumboReadReceiptPolicy.mergedMetadata(
+                existingDisplayName: existing?.displayName ?? profile?.displayName,
+                existingHasAvatar: existing?.hasAvatar ?? profile?.hasAvatar,
+                existingAvatarETag: existing?.avatarETag ?? profile?.avatarETag ?? avatarVersionsByID[senderID],
+                incomingDisplayName: payload.displayName,
+                incomingHasAvatar: payload.hasAvatar,
+                incomingAvatarETag: payload.avatarETag
+            )
+            let participant = TypingParticipant(
+                identity: senderID,
+                displayName: displayName,
+                hasAvatar: avatarMeta.hasAvatar,
+                avatarETag: avatarMeta.avatarETag,
+                expiresAt: expiresAt,
+                updatedAt: updatedAt
+            )
+            var list = (typingParticipantsByChannel[channelID] ?? []).filter {
+                $0.identity != senderID && $0.expiresAt > now && !shouldSuppressMessage(from: $0.identity)
+            }
+            list.append(participant)
+            typingParticipantsByChannel[channelID] = MumboTypingPolicy.sortParticipants(list)
+            scheduleTypingExpiry(for: .channel(channelID: channelID, identity: senderID), ttl: ttl)
+        } else if payload.scope == "direct" {
+            // Fail closed: reject any DM typing event unless localIdentity is an authorized participant.
+            guard MumboTypingPolicy.isAuthorizedDirectTypingEvent(payload, localIdentity: localID) else {
+                return
+            }
+            if !payload.isTyping {
+                clearDirectTypingParticipant(peerIdentity: senderID, identity: senderID)
+                return
+            }
+            if let rawExpiry = MumboReadReceiptPolicy.nonEmptyTrimmed(payload.expiresAt),
+               let parsedExpiry = MumboChatMessage.parseISO8601Date(rawExpiry),
+               parsedExpiry <= now {
+                clearDirectTypingParticipant(peerIdentity: senderID, identity: senderID)
+                return
+            }
+            guard !shouldSuppressMessage(from: senderID) else { return }
+
+            let ttl = MumboTypingPolicy.clampedTTL(expiresAt: payload.expiresAt, now: now)
+            let expiresAt = now.addingTimeInterval(ttl)
+            let updatedAt = MumboChatMessage.parseISO8601Date(payload.updatedAt) ?? now
+            let historyNames = MumboReadReceiptPolicy.historySenderNames(from: directMessagesByPeer[senderID] ?? [])
+            let allChannelParticipants = participantsByChannel.values.flatMap { $0 }
+            let displayName = MumboTypingPolicy.resolveDisplayName(
+                identity: senderID,
+                payloadDisplayName: payload.displayName,
+                socialPreferences: participantSocialPreferences,
+                userProfilesByID: userProfilesByID,
+                presenceParticipants: serverParticipants,
+                channelParticipants: allChannelParticipants,
+                historySenderNames: historyNames
+            )
+            let existing = directTypingParticipantsByPeer[senderID]?.first(where: { $0.identity == senderID })
+            let fallbackMeta = resolvedDirectPeerMetadata(for: senderID)
+            let avatarMeta = MumboReadReceiptPolicy.mergedMetadata(
+                existingDisplayName: existing?.displayName ?? fallbackMeta.displayName,
+                existingHasAvatar: existing?.hasAvatar ?? fallbackMeta.hasAvatar,
+                existingAvatarETag: existing?.avatarETag ?? fallbackMeta.avatarETag,
+                incomingDisplayName: payload.displayName,
+                incomingHasAvatar: payload.hasAvatar,
+                incomingAvatarETag: payload.avatarETag
+            )
+            let participant = TypingParticipant(
+                identity: senderID,
+                displayName: displayName,
+                hasAvatar: avatarMeta.hasAvatar,
+                avatarETag: avatarMeta.avatarETag,
+                expiresAt: expiresAt,
+                updatedAt: updatedAt
+            )
+            var list = (directTypingParticipantsByPeer[senderID] ?? []).filter {
+                $0.identity != senderID && $0.expiresAt > now && !shouldSuppressMessage(from: $0.identity)
+            }
+            list.append(participant)
+            directTypingParticipantsByPeer[senderID] = MumboTypingPolicy.sortParticipants(list)
+            scheduleTypingExpiry(for: .direct(peerIdentity: senderID, identity: senderID), ttl: ttl)
+        }
+    }
+
+    private func scheduleTypingExpiry(for key: TypingBucketKey, ttl: TimeInterval) {
+        typingExpiryTasks[key]?.cancel()
+        let taskID = UUID()
+        typingExpiryTaskIDs[key] = taskID
+        let expectedScope = sessionScopeGeneration
+        let sleepMillis = max(1, Int64((ttl * 1000.0).rounded()))
+        typingExpiryTasks[key] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(sleepMillis))
+            guard !Task.isCancelled, let self else { return }
+            guard self.sessionScopeGeneration == expectedScope,
+                  self.typingExpiryTaskIDs[key] == taskID else {
+                return
+            }
+            self.removeTypingEntry(for: key)
+        }
+    }
+
+    private func clearTypingParticipant(channelID: String, identity: String) {
+        let trimmedChannel = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedChannel.isEmpty, !trimmedID.isEmpty else { return }
+        removeTypingEntry(for: .channel(channelID: trimmedChannel, identity: trimmedID))
+    }
+
+    private func clearDirectTypingParticipant(peerIdentity: String, identity: String) {
+        let trimmedPeer = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPeer.isEmpty, !trimmedID.isEmpty else { return }
+        removeTypingEntry(for: .direct(peerIdentity: trimmedPeer, identity: trimmedID))
+    }
+
+    private func pruneTypingParticipant(identity: String) {
+        let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return }
+        for channelID in Array(typingParticipantsByChannel.keys) {
+            removeTypingEntry(for: .channel(channelID: channelID, identity: trimmedID))
+        }
+        for peerID in Array(directTypingParticipantsByPeer.keys) {
+            removeTypingEntry(for: .direct(peerIdentity: peerID, identity: trimmedID))
+        }
+    }
+
+    private func removeTypingEntry(for key: TypingBucketKey) {
+        typingExpiryTasks[key]?.cancel()
+        typingExpiryTasks.removeValue(forKey: key)
+        typingExpiryTaskIDs.removeValue(forKey: key)
+        switch key {
+        case let .channel(channelID, identity):
+            guard var list = typingParticipantsByChannel[channelID] else { return }
+            let before = list.count
+            list.removeAll { $0.identity == identity }
+            if list.count != before {
+                if list.isEmpty {
+                    typingParticipantsByChannel.removeValue(forKey: channelID)
+                } else {
+                    typingParticipantsByChannel[channelID] = list
+                }
+            }
+        case let .direct(peerIdentity, identity):
+            guard var list = directTypingParticipantsByPeer[peerIdentity] else { return }
+            let before = list.count
+            list.removeAll { $0.identity == identity }
+            if list.count != before {
+                if list.isEmpty {
+                    directTypingParticipantsByPeer.removeValue(forKey: peerIdentity)
+                } else {
+                    directTypingParticipantsByPeer[peerIdentity] = list
+                }
+            }
+        }
+    }
+
+    private func clearAllTypingState() {
+        for task in typingExpiryTasks.values { task.cancel() }
+        typingExpiryTasks = [:]
+        typingExpiryTaskIDs = [:]
+        typingParticipantsByChannel = [:]
+        directTypingParticipantsByPeer = [:]
+        outboundTypingHeartbeatTask?.cancel()
+        outboundTypingHeartbeatTask = nil
+        outboundTypingIdleTask?.cancel()
+        outboundTypingIdleTask = nil
+        outboundTypingTaskGeneration &+= 1
+        activeOutboundTypingTarget = nil
     }
 
     private func startPresencePolling() {

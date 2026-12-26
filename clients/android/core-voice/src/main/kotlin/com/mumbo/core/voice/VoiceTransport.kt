@@ -22,6 +22,8 @@ interface VoiceTransport {
     suspend fun disconnect()
     fun cancelChannelSwitch(generation: Long? = null) {}
     suspend fun setMuted(muted: Boolean)
+    /** Manual mute control only. PTT and lifecycle gates always use [setMuted]. */
+    suspend fun setUserMuted(muted: Boolean) = setMuted(muted)
     suspend fun setDeafened(deafened: Boolean)
     fun setForceHandleAudioRouting(enabled: Boolean) {}
     fun selectAudioDevice(deviceId: String) {}

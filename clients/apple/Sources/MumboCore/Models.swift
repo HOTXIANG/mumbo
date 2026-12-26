@@ -94,6 +94,33 @@ public struct MumboStatusProbeResult: Equatable, Sendable {
     }
 }
 
+/// Server retention policy metadata advertised by `GET /api/v1/server`.
+public struct MumboRetentionPolicy: Codable, Equatable, Sendable {
+    public let messageRetentionSeconds: Int64
+    public let attachmentRetentionSeconds: Int64
+    public let maxRetentionSeconds: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case messageRetentionSeconds = "message_retention_seconds"
+        case attachmentRetentionSeconds = "attachment_retention_seconds"
+        case maxRetentionSeconds = "max_retention_seconds"
+    }
+
+    public init(
+        messageRetentionSeconds: Int64,
+        attachmentRetentionSeconds: Int64,
+        maxRetentionSeconds: Int64
+    ) {
+        self.messageRetentionSeconds = messageRetentionSeconds
+        self.attachmentRetentionSeconds = attachmentRetentionSeconds
+        self.maxRetentionSeconds = maxRetentionSeconds
+    }
+
+    public var attachmentRetentionDays: Int {
+        max(1, Int((Double(attachmentRetentionSeconds) / 86_400.0).rounded()))
+    }
+}
+
 public struct MumboServerInfo: Codable, Equatable, Sendable {
     public let serverID: String?
     public let name: String
@@ -104,6 +131,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
     public let channelCount: Int
     public let mcpEndpoint: String?
     public let serverLoopbackEnabled: Bool?
+    public let retentionPolicy: MumboRetentionPolicy?
 
     public var isServerLoopbackEnabled: Bool {
         serverLoopbackEnabled ?? false
@@ -119,6 +147,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         case channelCount = "channel_count"
         case mcpEndpoint = "mcp_endpoint"
         case serverLoopbackEnabled = "server_loopback_enabled"
+        case retentionPolicy = "retention_policy"
     }
 
     public init(
@@ -130,7 +159,8 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         channelCount: Int,
         mcpEndpoint: String? = nil,
         serverID: String? = nil,
-        serverLoopbackEnabled: Bool? = nil
+        serverLoopbackEnabled: Bool? = nil,
+        retentionPolicy: MumboRetentionPolicy? = nil
     ) {
         self.serverID = serverID
         self.name = name
@@ -141,6 +171,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         self.channelCount = channelCount
         self.mcpEndpoint = mcpEndpoint
         self.serverLoopbackEnabled = serverLoopbackEnabled
+        self.retentionPolicy = retentionPolicy
     }
 
     public init(from decoder: Decoder) throws {
@@ -154,6 +185,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         self.channelCount = try container.decode(Int.self, forKey: .channelCount)
         self.mcpEndpoint = try container.decodeIfPresent(String.self, forKey: .mcpEndpoint)
         self.serverLoopbackEnabled = try container.decodeIfPresent(Bool.self, forKey: .serverLoopbackEnabled)
+        self.retentionPolicy = try container.decodeIfPresent(MumboRetentionPolicy.self, forKey: .retentionPolicy)
     }
 }
 
@@ -1377,10 +1409,13 @@ public struct CreateMessageRequest: Codable, Equatable, Sendable {
 public enum MumboAttachmentVariant: String, Codable, Equatable, Sendable {
     case original
     case thumb
+    case liveVideo = "live_video"
 }
 
 public enum MumboAttachmentUploadLimits {
     public static let maxUploadBytes: Int = 10 * 1024 * 1024 // 10 MiB
+    public static let maxLiveVideoBytes: Int = 15 * 1024 * 1024 // 15 MiB
+    public static let maxLiveVideoDurationMs: Int = 6_000
     public static let maxImageDimension: Int = 2048
     public static let defaultJPEGQuality: Double = 0.82
     public static let maxAttachmentsPerMessage: Int = 10
@@ -1389,6 +1424,10 @@ public enum MumboAttachmentUploadLimits {
         "image/png",
         "image/gif",
         "image/webp"
+    ]
+    public static let allowedLiveVideoMIMETypes: Set<String> = [
+        "video/quicktime",
+        "video/mp4"
     ]
 }
 
@@ -1400,8 +1439,29 @@ public struct MumboAttachment: Codable, Identifiable, Equatable, Sendable {
     public let sizeBytes: Int64
     public let url: String
     public let thumbURL: String
+    public let encrypted: Bool?
+    public let isHDR: Bool?
+    public let hdrFormat: String?
+    public let mediaKind: String?
+    public let liveVideoMIMEType: String?
+    public let liveVideoSizeBytes: Int64?
+    public let liveVideoETag: String?
+    public let liveVideoDurationMs: Int?
+    public let liveVideoURL: String?
     public let createdAt: String
     public let expiresAt: String?
+
+    public var isEncryptedBlob: Bool {
+        encrypted == true
+    }
+
+    public var isHDREnabled: Bool {
+        isHDR == true
+    }
+
+    public var isLivePhoto: Bool {
+        mediaKind == "live_photo" || liveVideoURL != nil || liveVideoMIMEType != nil
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -1411,6 +1471,15 @@ public struct MumboAttachment: Codable, Identifiable, Equatable, Sendable {
         case sizeBytes = "size_bytes"
         case url
         case thumbURL = "thumb_url"
+        case encrypted
+        case isHDR = "is_hdr"
+        case hdrFormat = "hdr_format"
+        case mediaKind = "media_kind"
+        case liveVideoMIMEType = "live_video_mime_type"
+        case liveVideoSizeBytes = "live_video_size_bytes"
+        case liveVideoETag = "live_video_etag"
+        case liveVideoDurationMs = "live_video_duration_ms"
+        case liveVideoURL = "live_video_url"
         case createdAt = "created_at"
         case expiresAt = "expires_at"
     }
@@ -1424,7 +1493,16 @@ public struct MumboAttachment: Codable, Identifiable, Equatable, Sendable {
         url: String,
         thumbURL: String,
         createdAt: String,
-        expiresAt: String? = nil
+        expiresAt: String? = nil,
+        encrypted: Bool? = nil,
+        isHDR: Bool? = nil,
+        hdrFormat: String? = nil,
+        mediaKind: String? = nil,
+        liveVideoMIMEType: String? = nil,
+        liveVideoSizeBytes: Int64? = nil,
+        liveVideoETag: String? = nil,
+        liveVideoDurationMs: Int? = nil,
+        liveVideoURL: String? = nil
     ) {
         self.id = id
         self.mimeType = mimeType
@@ -1433,6 +1511,15 @@ public struct MumboAttachment: Codable, Identifiable, Equatable, Sendable {
         self.sizeBytes = sizeBytes
         self.url = url
         self.thumbURL = thumbURL
+        self.encrypted = encrypted
+        self.isHDR = isHDR
+        self.hdrFormat = hdrFormat
+        self.mediaKind = mediaKind
+        self.liveVideoMIMEType = liveVideoMIMEType
+        self.liveVideoSizeBytes = liveVideoSizeBytes
+        self.liveVideoETag = liveVideoETag
+        self.liveVideoDurationMs = liveVideoDurationMs
+        self.liveVideoURL = liveVideoURL
         self.createdAt = createdAt
         self.expiresAt = expiresAt
     }
@@ -1532,6 +1619,24 @@ public final class MumboAttachmentCache: @unchecked Sendable {
         defer { lock.unlock() }
         if let existing = entries.removeValue(forKey: key) {
             totalBytes -= existing.data.count
+        }
+    }
+
+    /// Removes all cached variants (`original`, `thumb`, `liveVideo`) for an attachment ID
+    /// (for example after receiving HTTP `410 Gone`).
+    public func removeAllVariants(
+        id: String,
+        serverKey: String = "",
+        identity: String = ""
+    ) {
+        let variants: [MumboAttachmentVariant] = [.original, .thumb, .liveVideo]
+        lock.lock()
+        defer { lock.unlock() }
+        for variant in variants {
+            let key = Self.cacheKey(id: id, variant: variant, serverKey: serverKey, identity: identity)
+            if let existing = entries.removeValue(forKey: key) {
+                totalBytes -= existing.data.count
+            }
         }
     }
 
@@ -1920,10 +2025,12 @@ public enum MumboDirectMessagePolicy {
         return nil
     }
 
-    /// Private ephemeral `direct_message_created` frames carry `id == 0` (SSE `id:` omitted)
-    /// and must never overwrite or rewind the public SSE `Last-Event-ID` reconnect cursor.
+    /// Private ephemeral `direct_message_created` and `typing_updated` frames carry
+    /// `id == 0` (SSE `id:` omitted) and must never overwrite or rewind the public
+    /// SSE `Last-Event-ID` reconnect cursor.
     public static func shouldAdvancePublicEventID(_ event: MumboServerEvent) -> Bool {
         guard event.type != "direct_message_created",
+              event.type != "typing_updated",
               let eventID = event.id,
               eventID > 0 else {
             return false
@@ -2547,6 +2654,252 @@ public struct MessageListResponse: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Ephemeral Typing Indicators
+
+/// Request body for `POST /api/v1/channels/{id}/typing` and
+/// `POST /api/v1/direct-messages/{identity}/typing`.
+public struct SetTypingRequest: Codable, Equatable, Sendable {
+    public let isTyping: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case isTyping = "is_typing"
+    }
+
+    public init(isTyping: Bool = true) {
+        self.isTyping = isTyping
+    }
+}
+
+/// Response echoed by `POST /api/v1/channels/{id}/typing` and
+/// `POST /api/v1/direct-messages/{identity}/typing`.
+public struct TypingStatusResponse: Codable, Equatable, Sendable, CustomDebugStringConvertible {
+    public let scope: String
+    public let channelID: String?
+    public let peerIdentity: String?
+    public let identity: String
+    public let isTyping: Bool
+    public let expiresAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case scope
+        case channelID = "channel_id"
+        case peerIdentity = "peer_identity"
+        case identity
+        case isTyping = "is_typing"
+        case expiresAt = "expires_at"
+    }
+
+    public init(
+        scope: String,
+        channelID: String? = nil,
+        peerIdentity: String? = nil,
+        identity: String,
+        isTyping: Bool,
+        expiresAt: String? = nil
+    ) {
+        self.scope = scope
+        self.channelID = channelID
+        self.peerIdentity = peerIdentity
+        self.identity = identity
+        self.isTyping = isTyping
+        self.expiresAt = expiresAt
+    }
+
+    public var debugDescription: String {
+        if scope == "direct" {
+            return "TypingStatusResponse(scope: direct, identity: <redacted>, peerIdentity: \(peerIdentity == nil ? "nil" : "<redacted>"), isTyping: \(isTyping))"
+        }
+        return "TypingStatusResponse(scope: \(scope), channelID: \(channelID ?? "nil"), identity: \(identity), isTyping: \(isTyping))"
+    }
+}
+
+/// Ephemeral typing indicator payload emitted inside `typing_updated` SSE frames.
+/// Redacts `identity`, `peerIdentity`, `displayName`, and `avatarETag` in
+/// `debugDescription` when `scope == "direct"`.
+public struct TypingUpdatedPayload: Codable, Equatable, Sendable, CustomDebugStringConvertible {
+    public let scope: String // "channel" | "direct"
+    public let identity: String
+    public let channelID: String?
+    public let peerIdentity: String?
+    public let isTyping: Bool
+    public let expiresAt: String?
+    public let updatedAt: String
+    public let displayName: String?
+    public let hasAvatar: Bool?
+    public let avatarETag: String?
+
+    enum CodingKeys: String, CodingKey {
+        case scope
+        case identity
+        case channelID = "channel_id"
+        case peerIdentity = "peer_identity"
+        case isTyping = "is_typing"
+        case expiresAt = "expires_at"
+        case updatedAt = "updated_at"
+        case displayName = "display_name"
+        case hasAvatar = "has_avatar"
+        case avatarETag = "avatar_etag"
+    }
+
+    public init(
+        scope: String,
+        identity: String,
+        channelID: String? = nil,
+        peerIdentity: String? = nil,
+        isTyping: Bool,
+        expiresAt: String? = nil,
+        updatedAt: String,
+        displayName: String? = nil,
+        hasAvatar: Bool? = nil,
+        avatarETag: String? = nil
+    ) {
+        self.scope = scope
+        self.identity = identity
+        self.channelID = channelID
+        self.peerIdentity = peerIdentity
+        self.isTyping = isTyping
+        self.expiresAt = expiresAt
+        self.updatedAt = updatedAt
+        self.displayName = displayName
+        self.hasAvatar = hasAvatar
+        self.avatarETag = avatarETag
+    }
+
+    public var debugDescription: String {
+        if scope == "direct" {
+            return "TypingUpdatedPayload(scope: direct, identity: <redacted>, peerIdentity: \(peerIdentity == nil ? "nil" : "<redacted>"), isTyping: \(isTyping), displayName: \(displayName == nil ? "nil" : "<redacted>"), hasAvatar: \(hasAvatar.map(String.init) ?? "nil"), avatarETag: \(avatarETag == nil ? "nil" : "<redacted>"), expiresAt: \(expiresAt ?? "nil"), updatedAt: \(updatedAt))"
+        }
+        return "TypingUpdatedPayload(scope: \(scope), channelID: \(channelID ?? "nil"), identity: \(identity), isTyping: \(isTyping), displayName: \(displayName ?? "nil"), hasAvatar: \(hasAvatar.map(String.init) ?? "nil"), expiresAt: \(expiresAt ?? "nil"), updatedAt: \(updatedAt))"
+    }
+}
+
+/// Resolved active typer entry rendered inside the typing indicator bubble.
+public struct TypingParticipant: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { identity }
+    public let identity: String
+    public let displayName: String
+    public let hasAvatar: Bool?
+    public let avatarETag: String?
+    public let expiresAt: Date
+    public let updatedAt: Date
+
+    public init(
+        identity: String,
+        displayName: String,
+        hasAvatar: Bool? = nil,
+        avatarETag: String? = nil,
+        expiresAt: Date,
+        updatedAt: Date
+    ) {
+        self.identity = identity
+        self.displayName = displayName
+        self.hasAvatar = hasAvatar
+        self.avatarETag = avatarETag
+        self.expiresAt = expiresAt
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Pure policy helpers enforcing fail-closed DM typing isolation, clamped local
+/// TTL expiry, deterministic ordering, and display-name resolution.
+public enum MumboTypingPolicy {
+    public static let defaultTTLSeconds: TimeInterval = 6.0
+    public static let minTTLSeconds: TimeInterval = 2.0
+    public static let maxTTLSeconds: TimeInterval = 10.0
+    public static let heartbeatIntervalSeconds: TimeInterval = 3.0
+    public static let idleTimeoutSeconds: TimeInterval = 4.0
+
+    /// Fail-closed check for `scope == "direct"` SSE `typing_updated` payloads.
+    /// Rejects any event when `localIdentity`, `identity`, or `peerIdentity` is
+    /// missing/empty or when `localIdentity` is neither participant.
+    public static func isAuthorizedDirectTypingEvent(
+        _ payload: TypingUpdatedPayload,
+        localIdentity: String?
+    ) -> Bool {
+        guard payload.scope == "direct",
+              let local = localIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !local.isEmpty else {
+            return false
+        }
+        let sender = payload.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let peer = payload.peerIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !sender.isEmpty, !peer.isEmpty else { return false }
+        return local == sender || local == peer
+    }
+
+    /// Clamps local typing indicator TTL strictly to `[2.0, 10.0]` seconds
+    /// (default `6.0s` when `expiresAt` is absent or unparseable).
+    public static func clampedTTL(
+        expiresAt: String?,
+        now: Date = Date(),
+        defaultTTL: TimeInterval = defaultTTLSeconds
+    ) -> TimeInterval {
+        let raw: TimeInterval
+        if let trimmed = MumboReadReceiptPolicy.nonEmptyTrimmed(expiresAt),
+           let parsed = MumboChatMessage.parseISO8601Date(trimmed) {
+            raw = parsed.timeIntervalSince(now)
+        } else {
+            raw = defaultTTL
+        }
+        guard raw.isFinite else {
+            return min(max(defaultTTL, minTTLSeconds), maxTTLSeconds)
+        }
+        return min(max(raw, minTTLSeconds), maxTTLSeconds)
+    }
+
+    /// Deterministic ordering: `updatedAt` descending, then `displayName` ascending
+    /// (case-insensitive), then `identity` ascending.
+    public static func sortParticipants(_ participants: [TypingParticipant]) -> [TypingParticipant] {
+        participants.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            let nameOrder = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
+            }
+            if lhs.displayName != rhs.displayName {
+                return lhs.displayName < rhs.displayName
+            }
+            return lhs.identity < rhs.identity
+        }
+    }
+
+    /// Resolves a typer's display name using the exact 5-step fallback chain:
+    /// 1. Local social alias/note (`ParticipantSocialPreference.note`)
+    /// 2. Payload `display_name`
+    /// 3. Live presence / cached profile (`userProfilesByID`, `presenceParticipants`, `channelParticipants`)
+    /// 4. Message history sender display name
+    /// 5. Raw `identity`
+    public static func resolveDisplayName(
+        identity: String,
+        payloadDisplayName: String? = nil,
+        socialPreferences: [String: ParticipantSocialPreference] = [:],
+        userProfilesByID: [String: MumboUserProfile] = [:],
+        presenceParticipants: [PresenceParticipant] = [],
+        channelParticipants: [MumboParticipant] = [],
+        historySenderNames: [String: String] = [:]
+    ) -> String {
+        let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profileName = MumboReadReceiptPolicy.nonEmptyTrimmed(userProfilesByID[trimmedID]?.displayName)
+        let presenceName = presenceParticipants
+            .first(where: { $0.identity.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedID })
+            .flatMap { MumboReadReceiptPolicy.nonEmptyTrimmed($0.displayName) }
+            ?? channelParticipants
+            .first(where: { $0.id.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedID })
+            .flatMap { MumboReadReceiptPolicy.nonEmptyTrimmed($0.displayName) }
+        let baseName = MumboReadReceiptPolicy.nonEmptyTrimmed(payloadDisplayName)
+            ?? profileName
+            ?? presenceName
+            ?? MumboReadReceiptPolicy.nonEmptyTrimmed(historySenderNames[trimmedID])
+            ?? trimmedID
+        if let pref = socialPreferences[trimmedID] {
+            return pref.resolvedDisplayLabel(serverDisplayName: baseName)
+        }
+        return baseName
+    }
+}
+
 public struct MumboServerEvent: Codable, Equatable, Sendable {
     public let id: UInt64?
     public let timestamp: String?
@@ -2560,6 +2913,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
     public let message: MumboMessage?
     public let liveStream: LiveStream?
     public let readCursor: MumboReadCursorEventPayload?
+    public let typing: TypingUpdatedPayload?
     public let reason: String?
     public let dropped: UInt64?
 
@@ -2576,6 +2930,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         case message
         case liveStream = "live_stream"
         case readCursor = "read_cursor"
+        case typing
         case reason
         case dropped
     }
@@ -2593,6 +2948,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         message: MumboMessage? = nil,
         liveStream: LiveStream? = nil,
         readCursor: MumboReadCursorEventPayload? = nil,
+        typing: TypingUpdatedPayload? = nil,
         reason: String? = nil,
         dropped: UInt64? = nil
     ) {
@@ -2608,6 +2964,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         self.message = message
         self.liveStream = liveStream
         self.readCursor = readCursor
+        self.typing = typing
         self.reason = reason
         self.dropped = dropped
     }
@@ -2690,6 +3047,7 @@ public struct MumboSSEEventParser: Sendable {
             message: decoded.message,
             liveStream: decoded.liveStream,
             readCursor: decoded.readCursor,
+            typing: decoded.typing,
             reason: decoded.reason,
             dropped: decoded.dropped
         )

@@ -17,7 +17,7 @@
               Grid.Row="0"
               Padding="16,0">
             <TextBlock x:Name="WindowTitleText"
-                       Text="Preferences — General"
+                       Text="Preferences — Profile"
                        FontSize="12"
                        FontWeight="SemiBold"
                        HorizontalAlignment="Center"

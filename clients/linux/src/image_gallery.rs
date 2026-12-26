@@ -12,42 +12,319 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use gtk4 as gtk;
 use gtk4::prelude::*;
-use gtk4::{gdk, gdk_pixbuf, glib};
+use gtk4::{cairo, gdk, gdk_pixbuf, glib};
 
-use crate::api::MumboApiClient;
+use crate::api::{is_attachment_expired_error, MumboApiClient};
 use crate::attachments::{
-    compute_gallery_window_size, compute_scaled_dimensions, fetch_attachment_with_cache,
-    format_byte_size, is_animated_gif, is_valid_attachment_id, normalize_image_mime_type,
+    attachment_badge_visibility, compute_scaled_dimensions, estimate_decoded_rgba_bytes,
+    fetch_attachment_with_cache, format_byte_size, is_animated_gif, is_attachment_expired_message,
+    is_live_photo_playback_allowed, is_valid_attachment_id, normalize_image_mime_type,
     resolve_image_dimensions_from_bytes, sanitize_filename_with_ext,
-    sanitize_original_download_error, sniff_image_mime, AttachmentCache, AttachmentResponse,
-    AttachmentVariant, CompressedImage, OriginalDownloadState, DEFAULT_JPEG_QUALITY,
-    MAX_IMAGE_DIMENSION, MAX_UPLOAD_BYTES, MIN_JPEG_QUALITY,
+    sanitize_original_download_error, sniff_image_mime, AttachmentCache, AttachmentDownloadResult,
+    AttachmentResponse, AttachmentVariant, BoundedLruCache, CompressedImage,
+    DecodedTextureCacheKey, LivePhotoAudioPolicy, OriginalDownloadState,
+    ATTACHMENT_EXPIRED_SENTINEL, DEFAULT_JPEG_QUALITY, MAX_IMAGE_DIMENSION, MAX_UPLOAD_BYTES,
+    MIN_JPEG_QUALITY,
 };
 use crate::chat_presentation::{
-    decide_quick_look_key_action, gallery_transition_frame, QuickLookKeyAction,
-    GALLERY_TRANSITION_DURATION_MS, REDUCED_MOTION_FADE_DURATION_MS,
+    compute_proportional_quick_look_size, compute_scroll_edge_fade, decide_quick_look_key_action,
+    fitted_thumbnail_rect, gallery_transition_frame, QuickLookKeyAction,
+    GALLERY_TRANSITION_DURATION_MS, QUICK_LOOK_CHROME_HEIGHT, QUICK_LOOK_MIN_HEIGHT,
+    QUICK_LOOK_MIN_WIDTH, REDUCED_MOTION_FADE_DURATION_MS, SCROLL_EDGE_FADE_BAND_PX,
+    SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX,
+};
+use crate::photo_stack::{
+    apply_live_audio_button_state, build_expired_media_placeholder, build_hdr_badge_pill,
+    build_live_audio_toggle_button, build_live_badge_pill, set_live_badge_playing,
+    start_media_file_playback, stop_media_file,
 };
 
 static GALLERY_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+static MAIN_CALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const MIN_GALLERY_WIDTH: i32 = 680;
-const MIN_GALLERY_HEIGHT: i32 = 500;
-const DEFAULT_GALLERY_WIDTH: i32 = 900;
-const DEFAULT_GALLERY_HEIGHT: i32 = 640;
+type BoxedMainCallback = Box<dyn FnOnce(Box<dyn std::any::Any>)>;
+
+thread_local! {
+    static MAIN_CALLBACKS: RefCell<HashMap<u64, BoxedMainCallback>> = RefCell::new(HashMap::new());
+}
+
+/// Runs `work` on a worker thread and invokes `on_done` on the GTK main loop
+/// via one-shot `glib::idle_add_once` with zero timer polling.
+pub(crate) fn spawn_to_main<T, W, F>(work: W, on_done: F)
+where
+    T: Send + 'static,
+    W: FnOnce() -> T + Send + 'static,
+    F: FnOnce(T) + 'static,
+{
+    let id = MAIN_CALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let boxed: BoxedMainCallback = Box::new(move |val| {
+        if let Ok(typed) = val.downcast::<T>() {
+            on_done(*typed);
+        }
+    });
+    MAIN_CALLBACKS.with(|map| {
+        map.borrow_mut().insert(id, boxed);
+    });
+    std::thread::spawn(move || {
+        let res = work();
+        glib::idle_add_once(move || {
+            let cb = MAIN_CALLBACKS.with(|map| map.borrow_mut().remove(&id));
+            if let Some(cb) = cb {
+                cb(Box::new(res));
+            }
+        });
+    });
+}
+
+/// Shared bounded `gdk::Texture` LRU cache with entry-count and estimated byte caps
+/// plus session/channel generation invalidation to prevent cross-session leakage.
+#[derive(Clone, Default)]
+pub struct SharedTextureCache {
+    inner: Arc<Mutex<BoundedLruCache<gdk::Texture>>>,
+}
+
+impl SharedTextureCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn generations(&self) -> (u64, u64) {
+        match self.inner.lock() {
+            Ok(guard) => (guard.session_generation(), guard.channel_generation()),
+            Err(_) => (0, 0),
+        }
+    }
+
+    pub fn get(&self, key: &DecodedTextureCacheKey) -> Option<gdk::Texture> {
+        self.inner.lock().ok()?.get(key).cloned()
+    }
+
+    pub fn insert_if_current(
+        &self,
+        key: DecodedTextureCacheKey,
+        texture: gdk::Texture,
+        expected_session_gen: u64,
+        expected_channel_gen: u64,
+    ) -> bool {
+        let estimated_bytes = estimate_decoded_rgba_bytes(
+            texture.width().max(1) as u32,
+            texture.height().max(1) as u32,
+        );
+        self.inner
+            .lock()
+            .map(|mut guard| {
+                guard.insert_if_current(
+                    key,
+                    texture,
+                    estimated_bytes,
+                    expected_session_gen,
+                    expected_channel_gen,
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn clear_for_channel_switch(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.clear_for_channel_switch();
+        }
+    }
+
+    pub fn clear_for_server_switch(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.clear_for_server_switch();
+        }
+    }
+
+    pub fn clear_for_disconnect(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.clear_for_disconnect();
+        }
+    }
+}
+
+/// Checks `cache` synchronously on hit; on miss decodes `bytes` off the GTK main thread,
+/// inserts the resulting `gdk::Texture` if the session/channel generation is still current,
+/// and delivers it via one-shot `glib::idle_add_once`.
+pub fn decode_texture_async<F>(
+    bytes: Vec<u8>,
+    mime_type: Option<String>,
+    cache: SharedTextureCache,
+    key: DecodedTextureCacheKey,
+    on_done: F,
+) where
+    F: FnOnce(Option<gdk::Texture>) + 'static,
+{
+    if let Some(hit) = cache.get(&key) {
+        on_done(Some(hit));
+        return;
+    }
+    let (expected_session_gen, expected_channel_gen) = cache.generations();
+    spawn_to_main(
+        move || {
+            let tex = texture_from_bytes(&bytes, mime_type.as_deref());
+            if let Some(ref decoded) = tex {
+                let _ = cache.insert_if_current(
+                    key,
+                    decoded.clone(),
+                    expected_session_gen,
+                    expected_channel_gen,
+                );
+            }
+            tex
+        },
+        on_done,
+    );
+}
+
 const MIN_ZOOM: f64 = 1.0;
 const MAX_ZOOM: f64 = 4.0;
 const DOUBLE_CLICK_ZOOM: f64 = 2.0;
 
+fn active_monitor_geometry(parent: &gtk::Window) -> (i32, i32) {
+    if let Some(surface) = parent.surface() {
+        let display = surface.display();
+        if let Some(monitor) = display.monitor_at_surface(&surface) {
+            let geo = monitor.geometry();
+            if geo.width() > 0 && geo.height() > 0 {
+                return (geo.width(), geo.height());
+            }
+        }
+    }
+    (1440, 900)
+}
+
+fn wrap_gallery_scroll_edge_fade(scroller: &gtk::ScrolledWindow) -> gtk::Overlay {
+    let overlay = gtk::Overlay::new();
+    overlay.set_hexpand(true);
+    overlay.set_vexpand(true);
+    overlay.set_child(Some(scroller));
+
+    let make_edge = |is_top: bool, is_bottom: bool, is_start: bool, _is_end: bool| {
+        let area = gtk::DrawingArea::new();
+        area.set_can_target(false);
+        area.set_focusable(false);
+        if is_top || is_bottom {
+            area.set_content_height(SCROLL_EDGE_FADE_BAND_PX as i32);
+            area.set_hexpand(true);
+            area.set_valign(if is_top {
+                gtk::Align::Start
+            } else {
+                gtk::Align::End
+            });
+        } else {
+            area.set_content_width(SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX as i32);
+            area.set_vexpand(true);
+            area.set_halign(if is_start {
+                gtk::Align::Start
+            } else {
+                gtk::Align::End
+            });
+        }
+        let sc_weak = scroller.downgrade();
+        area.set_draw_func(move |_a, cr, w, h| {
+            let Some(sc) = sc_weak.upgrade() else {
+                return;
+            };
+            let adj = if is_top || is_bottom {
+                sc.vadjustment()
+            } else {
+                sc.hadjustment()
+            };
+            let band = if is_top || is_bottom {
+                SCROLL_EDGE_FADE_BAND_PX
+            } else {
+                SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX
+            };
+            let opacities = compute_scroll_edge_fade(
+                adj.value(),
+                adj.lower(),
+                adj.upper(),
+                adj.page_size(),
+                band,
+                true,
+            );
+            let strength = if is_top || is_start {
+                opacities.start
+            } else {
+                opacities.end
+            };
+            if strength <= 0.0 {
+                return;
+            }
+            let wf = f64::from(w);
+            let hf = f64::from(h);
+            let grad = if is_top {
+                cairo::LinearGradient::new(0.0, 0.0, 0.0, hf)
+            } else if is_bottom {
+                cairo::LinearGradient::new(0.0, hf, 0.0, 0.0)
+            } else if is_start {
+                cairo::LinearGradient::new(0.0, 0.0, wf, 0.0)
+            } else {
+                cairo::LinearGradient::new(wf, 0.0, 0.0, 0.0)
+            };
+            grad.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.72 * strength);
+            grad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0);
+            let _ = cr.set_source(&grad);
+            cr.rectangle(0.0, 0.0, wf, hf);
+            let _ = cr.fill();
+        });
+        area
+    };
+
+    let top = make_edge(true, false, false, false);
+    let bottom = make_edge(false, true, false, false);
+    let start = make_edge(false, false, true, false);
+    let end = make_edge(false, false, false, true);
+    overlay.add_overlay(&top);
+    overlay.add_overlay(&bottom);
+    overlay.add_overlay(&start);
+    overlay.add_overlay(&end);
+
+    let vadj = scroller.vadjustment();
+    let tw = top.downgrade();
+    let bw = bottom.downgrade();
+    let queue_v = move || {
+        if let Some(a) = tw.upgrade() {
+            a.queue_draw();
+        }
+        if let Some(a) = bw.upgrade() {
+            a.queue_draw();
+        }
+    };
+    let qv1 = queue_v.clone();
+    vadj.connect_value_changed(move |_| qv1());
+    vadj.connect_changed(move |_| queue_v());
+
+    let hadj = scroller.hadjustment();
+    let sw = start.downgrade();
+    let ew = end.downgrade();
+    let queue_h = move || {
+        if let Some(a) = sw.upgrade() {
+            a.queue_draw();
+        }
+        if let Some(a) = ew.upgrade() {
+            a.queue_draw();
+        }
+    };
+    let qh1 = queue_h.clone();
+    hadj.connect_value_changed(move |_| qh1());
+    hadj.connect_changed(move |_| queue_h());
+
+    overlay
+}
+
 /// Compresses, EXIF-orients, downscales (`<= 2048 px`), and strips metadata
 /// from raw raster image bytes using `gdk-pixbuf`.
 ///
-/// Animated GIFs within [`MAX_UPLOAD_BYTES`] pass through untouched. SVG, HTML,
-/// and non-image payloads are strictly rejected.
+/// Gain-Map JPEG inputs decode gracefully to their primary SDR image and
+/// re-encode without panicking. Animated GIFs within [`MAX_UPLOAD_BYTES`] pass
+/// through untouched. SVG, HTML, and non-image payloads are strictly rejected.
 pub fn compress_image_bytes(bytes: &[u8], filename: &str) -> Result<CompressedImage, String> {
     if bytes.is_empty() {
         return Err("Selected image file is empty.".to_string());
@@ -203,9 +480,8 @@ pub fn fetch_attachment_async<F>(
         return;
     }
 
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let res = (|| -> Result<(Vec<u8>, String), String> {
+    spawn_to_main(
+        move || {
             let client = api_client
                 .as_ref()
                 .ok_or_else(|| "Not connected to a server.".to_string())?;
@@ -222,9 +498,89 @@ pub fn fetch_attachment_async<F>(
                 |if_none_match| {
                     client
                         .download_attachment(token, &attachment_id, variant, if_none_match)
-                        .map_err(|err| sanitize_original_download_error(&err.to_string()))
+                        .map_err(|err| {
+                            if is_attachment_expired_error(&err) {
+                                ATTACHMENT_EXPIRED_SENTINEL.to_string()
+                            } else {
+                                sanitize_original_download_error(&err.to_string())
+                            }
+                        })
                 },
             )
+        },
+        on_done,
+    );
+}
+
+/// Fetches a Live Photo companion video (`variant=live_video`) off the main thread
+/// into the `0700`/`0600` temp-disk cache scoped by `(server_url, identity, attachment_id)`.
+/// Marks `attachment_id` terminally expired on HTTP `410 Gone`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fetch_live_video_async<F>(
+    server_url: String,
+    identity: String,
+    attachment_id: String,
+    cache: Arc<AttachmentCache>,
+    api_client: Option<MumboApiClient>,
+    bearer_token: Option<String>,
+    on_done: F,
+) where
+    F: FnOnce(Result<std::path::PathBuf, String>) + 'static,
+{
+    if !is_valid_attachment_id(&attachment_id) {
+        on_done(Err("Invalid attachment identifier.".to_string()));
+        return;
+    }
+    if cache.original_download_state(&attachment_id).is_expired() {
+        on_done(Err("Media expired".to_string()));
+        return;
+    }
+    if let Some(path) = cache.cached_live_video_file_path(&server_url, &identity, &attachment_id) {
+        on_done(Ok(path));
+        return;
+    }
+    let expected_gen = cache.generation();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = (|| -> Result<std::path::PathBuf, String> {
+            let client = api_client
+                .as_ref()
+                .ok_or_else(|| "Not connected to a server.".to_string())?;
+            let token = bearer_token
+                .as_deref()
+                .ok_or_else(|| "Join a channel to view authenticated media.".to_string())?;
+            match client.download_attachment_with_range(
+                token,
+                &attachment_id,
+                AttachmentVariant::LiveVideo,
+                None,
+                None,
+            ) {
+                Ok(AttachmentDownloadResult::Data {
+                    bytes, mime_type, ..
+                }) => cache
+                    .store_live_video_file(
+                        &server_url,
+                        &identity,
+                        &attachment_id,
+                        &bytes,
+                        &mime_type,
+                        expected_gen,
+                    )
+                    .map_err(|_| "Could not cache Live Photo video locally.".to_string())?
+                    .ok_or_else(|| "Live Photo video unavailable.".to_string()),
+                Ok(AttachmentDownloadResult::NotModified) => cache
+                    .cached_live_video_file_path(&server_url, &identity, &attachment_id)
+                    .ok_or_else(|| "Live Photo video unavailable.".to_string()),
+                Err(err) => {
+                    if is_attachment_expired_error(&err) {
+                        cache.mark_expired(&attachment_id);
+                        Err("Media expired".to_string())
+                    } else {
+                        Err(sanitize_original_download_error(&err.to_string()))
+                    }
+                }
+            }
         })();
         let _ = tx.send(res);
     });
@@ -254,6 +610,11 @@ pub struct GalleryOptions {
     pub bearer_token: Option<String>,
     pub origin_rect: Option<(i32, i32, i32, i32)>,
     pub reduced_motion: bool,
+    pub is_voice_active: bool,
+    pub is_deafened: bool,
+    pub is_e2ee: bool,
+    pub is_zh_hans: bool,
+    pub attachment_retention_seconds: Option<i64>,
     pub return_focus_widget: Option<glib::WeakRef<gtk::Widget>>,
 }
 
@@ -269,12 +630,19 @@ struct GalleryState {
     textures: RefCell<HashMap<String, gdk::Texture>>,
     failed_ids: RefCell<HashSet<String>>,
     loading_ids: RefCell<HashSet<String>>,
+    active_media: Rc<RefCell<Option<gtk::MediaFile>>>,
+    audio_policy: Rc<RefCell<LivePhotoAudioPolicy>>,
     closed: Cell<bool>,
     closing: Cell<bool>,
     transition_gen: Cell<u64>,
     transition_tick_id: RefCell<Option<gtk::TickCallbackId>>,
     origin_rect: Option<(i32, i32, i32, i32)>,
+    target_win_w: i32,
+    target_win_h: i32,
+    initial_img_dims: Option<(u32, u32)>,
     reduced_motion: bool,
+    is_e2ee: bool,
+    is_zh_hans: bool,
     return_focus_widget: Option<glib::WeakRef<gtk::Widget>>,
     anim_class: String,
     anim_provider: RefCell<Option<gtk::CssProvider>>,
@@ -285,11 +653,18 @@ struct GalleryState {
     root: gtk::Box,
     stage_overlay: gtk::Overlay,
     counter_label: gtk::Label,
+    hdr_pill: gtk::Label,
+    live_pill: gtk::Box,
+    live_icon: gtk::Image,
+    replay_button: gtk::Button,
+    audio_button: gtk::Button,
+    audio_icon: gtk::Image,
     meta_label: gtk::Label,
     picture: gtk::Picture,
     scroller: gtk::ScrolledWindow,
     spinner: gtk::Spinner,
     error_box: gtk::Box,
+    expired_box: gtk::Box,
     prev_button: gtk::Button,
     next_button: gtk::Button,
 }
@@ -375,6 +750,11 @@ where
     let initial_id = valid_ids[start_index].clone();
 
     // Prefer ready eager local disk cache for zero-wait instant open.
+    if opts.is_e2ee || opts.cache.original_download_state(&initial_id).is_expired() {
+        let parent_win = parent.clone().upcast::<gtk::Window>();
+        present_gallery_with_preloaded(&parent_win, opts, None, on_cleanup);
+        return;
+    }
     if let Some((bytes, mime)) =
         load_cached_original_from_disk(&opts.cache, &initial_id, &opts.metadata)
     {
@@ -449,31 +829,43 @@ fn present_gallery_with_preloaded<F>(
         .as_ref()
         .and_then(|(bytes, _)| resolve_image_dimensions_from_bytes(bytes))
         .or_else(|| opts.metadata.get(&initial_id).map(|m| (m.width, m.height)));
-    let (init_win_w, init_win_h) = preloaded_dims
-        .map(|(w, h)| {
-            compute_gallery_window_size(
-                w,
-                h,
-                MIN_GALLERY_WIDTH,
-                MIN_GALLERY_HEIGHT,
-                DEFAULT_GALLERY_WIDTH,
-                DEFAULT_GALLERY_HEIGHT,
-            )
-        })
-        .unwrap_or((DEFAULT_GALLERY_WIDTH, DEFAULT_GALLERY_HEIGHT));
+    let (monitor_w, monitor_h) = active_monitor_geometry(parent);
+    let (init_win_w, init_win_h) = compute_proportional_quick_look_size(
+        preloaded_dims.map(|(w, _)| w),
+        preloaded_dims.map(|(_, h)| h),
+        monitor_w,
+        monitor_h,
+    );
 
     let window = gtk::Window::new();
     window.set_title(Some("Image Gallery"));
     window.set_modal(true);
     window.set_transient_for(Some(parent));
     window.set_default_size(init_win_w, init_win_h);
-    window.set_size_request(MIN_GALLERY_WIDTH, MIN_GALLERY_HEIGHT);
+    window.set_size_request(QUICK_LOOK_MIN_WIDTH, QUICK_LOOK_MIN_HEIGHT);
     window.add_css_class("mumbo-gallery-backdrop");
 
-    // Top bar: `N / M` capsule pill + `32×32` circular close button.
+    // Top bar: `N / M` capsule pill + `LIVE` / `HDR` badges + replay / audio + `32×32` close button.
     let counter_label = gtk::Label::new(None);
     counter_label.add_css_class("mumbo-gallery-pill");
     counter_label.set_halign(gtk::Align::Start);
+
+    let (live_pill, live_icon) = build_live_badge_pill(false);
+    let hdr_pill = build_hdr_badge_pill(false);
+
+    let replay_button = gtk::Button::from_icon_name("view-refresh-symbolic");
+    replay_button.add_css_class("mumbo-gallery-close-btn");
+    replay_button.add_css_class("flat");
+    replay_button.set_size_request(32, 32);
+    replay_button.set_tooltip_text(Some(if opts.is_zh_hans {
+        "重播实况照片"
+    } else {
+        "Replay Live Photo"
+    }));
+    replay_button.set_visible(false);
+
+    let (audio_button, audio_icon) = build_live_audio_toggle_button(false, opts.is_zh_hans);
+    audio_button.set_valign(gtk::Align::Center);
 
     let close_button = gtk::Button::from_icon_name("window-close-symbolic");
     close_button.add_css_class("mumbo-gallery-close-btn");
@@ -490,7 +882,11 @@ fn present_gallery_with_preloaded<F>(
     top_bar.set_margin_top(16);
     top_bar.set_margin_bottom(8);
     top_bar.append(&counter_label);
+    top_bar.append(&live_pill);
+    top_bar.append(&hdr_pill);
     top_bar.append(&top_spacer);
+    top_bar.append(&replay_button);
+    top_bar.append(&audio_button);
     top_bar.append(&close_button);
 
     // Center stage: scrollable zoomable image + spinner + error/retry + prev/next pills.
@@ -533,6 +929,12 @@ fn present_gallery_with_preloaded<F>(
     error_box.append(&err_label);
     error_box.append(&retry_button);
 
+    let expired_box =
+        build_expired_media_placeholder(opts.is_zh_hans, opts.attachment_retention_seconds, false);
+    expired_box.set_halign(gtk::Align::Center);
+    expired_box.set_valign(gtk::Align::Center);
+    expired_box.set_size_request(280, 220);
+
     let prev_button = gtk::Button::from_icon_name("go-previous-symbolic");
     prev_button.add_css_class("mumbo-gallery-nav-btn");
     prev_button.set_size_request(40, 40);
@@ -553,12 +955,15 @@ fn present_gallery_with_preloaded<F>(
     prev_button.set_visible(has_multiple);
     next_button.set_visible(has_multiple);
 
+    let scroller_fade = wrap_gallery_scroll_edge_fade(&scroller);
+
     let stage_overlay = gtk::Overlay::new();
     stage_overlay.set_vexpand(true);
     stage_overlay.set_hexpand(true);
-    stage_overlay.set_child(Some(&scroller));
+    stage_overlay.set_child(Some(&scroller_fade));
     stage_overlay.add_overlay(&spinner);
     stage_overlay.add_overlay(&error_box);
+    stage_overlay.add_overlay(&expired_box);
     stage_overlay.add_overlay(&prev_button);
     stage_overlay.add_overlay(&next_button);
 
@@ -606,7 +1011,6 @@ fn present_gallery_with_preloaded<F>(
     root.append(&top_bar);
     root.append(&stage_overlay);
     root.append(&bottom_bar);
-    root.set_opacity(0.0);
     window.set_child(Some(&root));
 
     let expected_cache_gen = opts.cache.generation();
@@ -622,12 +1026,22 @@ fn present_gallery_with_preloaded<F>(
         textures: RefCell::new(HashMap::new()),
         failed_ids: RefCell::new(HashSet::new()),
         loading_ids: RefCell::new(HashSet::new()),
+        active_media: Rc::new(RefCell::new(None)),
+        audio_policy: Rc::new(RefCell::new(LivePhotoAudioPolicy::new(
+            opts.is_voice_active,
+            opts.is_deafened,
+        ))),
         closed: Cell::new(false),
         closing: Cell::new(false),
         transition_gen: Cell::new(0),
         transition_tick_id: RefCell::new(None),
         origin_rect: opts.origin_rect,
+        target_win_w: init_win_w,
+        target_win_h: init_win_h,
+        initial_img_dims: preloaded_dims,
         reduced_motion: opts.reduced_motion,
+        is_e2ee: opts.is_e2ee,
+        is_zh_hans: opts.is_zh_hans,
         return_focus_widget: opts.return_focus_widget,
         anim_class,
         anim_provider: RefCell::new(anim_provider),
@@ -638,11 +1052,18 @@ fn present_gallery_with_preloaded<F>(
         root: root.clone(),
         stage_overlay: stage_overlay.clone(),
         counter_label,
+        hdr_pill,
+        live_pill,
+        live_icon,
+        replay_button: replay_button.clone(),
+        audio_button: audio_button.clone(),
+        audio_icon,
         meta_label,
         picture: picture.clone(),
         scroller: scroller.clone(),
         spinner,
         error_box,
+        expired_box,
         prev_button: prev_button.clone(),
         next_button: next_button.clone(),
     });
@@ -678,9 +1099,27 @@ fn present_gallery_with_preloaded<F>(
     let st_retry = Rc::clone(&state);
     retry_button.connect_clicked(move |_| {
         if let Some(id) = current_id(&st_retry) {
+            if st_retry.cache.original_download_state(&id).is_expired() {
+                refresh_gallery_view(&st_retry);
+                return;
+            }
             st_retry.failed_ids.borrow_mut().remove(&id);
             ensure_current_loaded(&st_retry);
         }
+    });
+
+    // Live Photo replay & audio toggle buttons (audio isolated from voice transport).
+    let st_replay = Rc::clone(&state);
+    replay_button.connect_clicked(move |_| {
+        start_gallery_live_playback(&st_replay);
+    });
+    let st_audio = Rc::clone(&state);
+    audio_button.connect_clicked(move |btn| {
+        let muted = st_audio.audio_policy.borrow_mut().toggle_audio();
+        if let Some(media) = st_audio.active_media.borrow().as_ref() {
+            media.set_muted(muted);
+        }
+        apply_live_audio_button_state(btn, &st_audio.audio_icon, muted, st_audio.is_zh_hans);
     });
 
     // Double-click toggles 1× / 2× zoom.
@@ -808,12 +1247,97 @@ fn present_gallery_with_preloaded<F>(
     };
     if !initial_settled {
         ensure_current_loaded(&state);
+    } else {
+        start_gallery_live_playback(&state);
     }
     window.present();
     run_gallery_transition(&state, false);
 }
 
+fn stop_gallery_live_playback(state: &GalleryState) {
+    state.audio_policy.borrow_mut().end_playback();
+    let still = current_id(state).and_then(|id| state.textures.borrow().get(&id).cloned());
+    stop_media_file(&state.active_media, Some(&state.picture), still.as_ref());
+    state.audio_button.set_visible(false);
+    set_live_badge_playing(&state.live_icon, false);
+}
+
+fn start_gallery_live_playback(state: &Rc<GalleryState>) {
+    if state.closed.get() {
+        return;
+    }
+    let Some(id) = current_id(state) else {
+        return;
+    };
+    let is_expired = state.cache.original_download_state(&id).is_expired();
+    if !is_live_photo_playback_allowed(state.is_e2ee, is_expired, state.metadata.get(&id)) {
+        return;
+    }
+    let st_weak = Rc::downgrade(state);
+    let play_id = id.clone();
+    fetch_live_video_async(
+        state.server_url.clone(),
+        state.identity.clone(),
+        id,
+        Arc::clone(&state.cache),
+        state.api_client.clone(),
+        state.bearer_token.clone(),
+        move |res| {
+            let Some(st) = st_weak.upgrade() else {
+                return;
+            };
+            if st.closed.get() || current_id(&st).as_deref() != Some(play_id.as_str()) {
+                return;
+            }
+            match res {
+                Ok(path) => {
+                    if st.cache.original_download_state(&play_id).is_expired() {
+                        refresh_gallery_view(&st);
+                        return;
+                    }
+                    st.audio_policy.borrow_mut().begin_playback(false);
+                    let muted = st.audio_policy.borrow().is_effective_muted();
+                    apply_live_audio_button_state(
+                        &st.audio_button,
+                        &st.audio_icon,
+                        muted,
+                        st.is_zh_hans,
+                    );
+                    st.audio_button.set_visible(true);
+                    set_live_badge_playing(&st.live_icon, true);
+                    let pic_weak = st.picture.downgrade();
+                    let st_still = Rc::downgrade(&st);
+                    let id_still = play_id.clone();
+                    let st_err = Rc::downgrade(&st);
+                    start_media_file_playback(
+                        &st.active_media,
+                        &path,
+                        muted,
+                        &pic_weak,
+                        move || {
+                            st_still
+                                .upgrade()
+                                .and_then(|s| s.textures.borrow().get(&id_still).cloned())
+                        },
+                        move || {
+                            if let Some(s) = st_err.upgrade() {
+                                stop_gallery_live_playback(&s);
+                            }
+                        },
+                    );
+                }
+                Err(err) => {
+                    if is_attachment_expired_message(&err) {
+                        refresh_gallery_view(&st);
+                    }
+                }
+            }
+        },
+    );
+}
+
 fn cleanup_gallery_resources(state: &GalleryState) {
+    stop_gallery_live_playback(state);
     state
         .transition_gen
         .set(state.transition_gen.get().wrapping_add(1));
@@ -840,13 +1364,33 @@ fn cleanup_gallery_resources(state: &GalleryState) {
 }
 
 fn apply_gallery_stage_frame(state: &GalleryState, raw_progress: f64) {
-    let target_w = state.stage_overlay.width().max(DEFAULT_GALLERY_WIDTH);
-    let target_h = state
-        .stage_overlay
-        .height()
-        .max(DEFAULT_GALLERY_HEIGHT - 110);
+    let allocated_w = state.stage_overlay.width();
+    let allocated_h = state.stage_overlay.height();
+    let target_w = if allocated_w > 1 {
+        allocated_w
+    } else {
+        state.target_win_w
+    };
+    let target_h = if allocated_h > 1 {
+        allocated_h
+    } else {
+        (state.target_win_h - QUICK_LOOK_CHROME_HEIGHT).max(1)
+    };
+    let exact_origin = state.origin_rect.map(|rect| {
+        let (rx, ry, rw, rh) = fitted_thumbnail_rect(
+            rect,
+            state.initial_img_dims.map(|(w, _)| w),
+            state.initial_img_dims.map(|(_, h)| h),
+        );
+        (
+            rx.round() as i32,
+            ry.round() as i32,
+            rw.round().max(1.0) as i32,
+            rh.round().max(1.0) as i32,
+        )
+    });
     let frame = gallery_transition_frame(
-        state.origin_rect,
+        exact_origin,
         target_w,
         target_h,
         raw_progress,
@@ -937,10 +1481,12 @@ fn step_gallery(state: &Rc<GalleryState>, delta: isize) {
     if next < 0 || next >= len {
         return;
     }
+    stop_gallery_live_playback(state);
     state.current_index.set(next as usize);
     state.zoom.set(MIN_ZOOM);
     refresh_gallery_view(state);
     ensure_current_loaded(state);
+    start_gallery_live_playback(state);
 }
 
 fn apply_zoom(state: &GalleryState, zoom: f64) {
@@ -962,8 +1508,8 @@ fn apply_zoom(state: &GalleryState, zoom: f64) {
     state.picture.set_hexpand(false);
     state.picture.set_vexpand(false);
 
-    let view_w = f64::from(state.scroller.width().max(MIN_GALLERY_WIDTH - 32));
-    let view_h = f64::from(state.scroller.height().max(MIN_GALLERY_HEIGHT - 120));
+    let view_w = f64::from(state.scroller.width().max(QUICK_LOOK_MIN_WIDTH - 32));
+    let view_h = f64::from(state.scroller.height().max(QUICK_LOOK_MIN_HEIGHT - 120));
     let (nat_w, nat_h) = current_id(state)
         .and_then(|id| state.textures.borrow().get(&id).cloned())
         .map(|t| (f64::from(t.width().max(1)), f64::from(t.height().max(1))))
@@ -996,8 +1542,30 @@ fn refresh_gallery_view(state: &GalleryState) {
     let Some(id) = current_id(state) else {
         return;
     };
+    let is_expired = state.cache.original_download_state(&id).is_expired();
+    let meta = state.metadata.get(&id);
+    let badge_vis = attachment_badge_visibility(meta, is_expired);
+    state.hdr_pill.set_visible(badge_vis.show_hdr);
+    state.live_pill.set_visible(badge_vis.show_live);
+    let can_play_live = is_live_photo_playback_allowed(state.is_e2ee, is_expired, meta);
+    state.replay_button.set_visible(can_play_live);
+    if !can_play_live {
+        state.audio_button.set_visible(false);
+    }
 
-    if let Some(meta) = state.metadata.get(&id) {
+    if is_expired {
+        state.meta_label.set_text("");
+        state.picture.set_paintable(None::<&gdk::Texture>);
+        state.picture.set_visible(false);
+        state.spinner.stop();
+        state.spinner.set_visible(false);
+        state.error_box.set_visible(false);
+        state.expired_box.set_visible(true);
+        return;
+    }
+    state.expired_box.set_visible(false);
+
+    if let Some(meta) = meta {
         state.meta_label.set_text(&format!(
             "{} × {} · {}",
             meta.width,
@@ -1046,6 +1614,15 @@ fn ensure_current_loaded(state: &Rc<GalleryState>) {
     if state.closed.get() {
         return;
     }
+    if state.cache.original_download_state(&id).is_expired() {
+        refresh_gallery_view(state);
+        return;
+    }
+    if state.is_e2ee {
+        state.failed_ids.borrow_mut().insert(id);
+        refresh_gallery_view(state);
+        return;
+    }
     if !state.textures.borrow().contains_key(&id) {
         if let Some((bytes, mime)) =
             load_cached_original_from_disk(&state.cache, &id, &state.metadata)
@@ -1091,8 +1668,10 @@ fn ensure_current_loaded(state: &Rc<GalleryState>) {
                         st_done.failed_ids.borrow_mut().insert(loaded_id.clone());
                     }
                 }
-                Err(_) => {
-                    st_done.failed_ids.borrow_mut().insert(loaded_id.clone());
+                Err(err) => {
+                    if !is_attachment_expired_message(&err) {
+                        st_done.failed_ids.borrow_mut().insert(loaded_id.clone());
+                    }
                 }
             }
             if current_id(&st_done).as_deref() == Some(loaded_id.as_str()) {

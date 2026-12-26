@@ -10,12 +10,14 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.OriginalDownloadState
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -80,6 +82,35 @@ enum class OriginalActionDecision {
     ENQUEUE_ORIGINAL,
     RETRY_ORIGINAL,
     IGNORE_DOWNLOADING,
+    BLOCKED_EXPIRED,
+}
+
+/**
+ * Pure JVM audio mute-by-default policy for Live Photo companion video playback.
+ * Always starts muted during an active voice call, when output is deafened, or during previews.
+ */
+object LivePhotoAudioPolicy {
+    fun shouldStartMuted(
+        isInVoiceCall: Boolean,
+        isDeafened: Boolean,
+        isPreview: Boolean = false,
+    ): Boolean = isInVoiceCall || isDeafened || isPreview
+
+    fun resolveEffectiveMuted(
+        isInVoiceCall: Boolean,
+        isDeafened: Boolean,
+        hasExplicitUserOverride: Boolean,
+        explicitMutedValue: Boolean,
+        isPreview: Boolean = false,
+    ): Boolean = if (hasExplicitUserOverride) {
+        explicitMutedValue
+    } else {
+        shouldStartMuted(
+            isInVoiceCall = isInVoiceCall,
+            isDeafened = isDeafened,
+            isPreview = isPreview,
+        )
+    }
 }
 
 /**
@@ -90,6 +121,15 @@ data class GalleryOpenPayload(
     val attachmentIds: List<String>,
     val initialIndex: Int,
     val readyFilesById: Map<String, File> = emptyMap(),
+)
+
+/**
+ * Top-half and bottom-half averaged ARGB colors sampled from a single image's bottom corner
+ * (`<= 16x16` patch) to paint the `IMessageBubbleShape` tail gradient fill.
+ */
+data class SampledTailGradientColors(
+    val topArgb: Int,
+    val bottomArgb: Int,
 )
 
 /**
@@ -341,14 +381,16 @@ object IMessageChatPresentation {
 
     /**
      * Maps [OriginalDownloadState] to its visual overlay badge.
-     * Critically, [OriginalDownloadState.Idle] (including LRU eviction) returns [OriginalBadgeKind.NONE]
-     * so evicted thumbnails never display a perpetual spinner.
+     * Critically, [OriginalDownloadState.Idle] (including LRU eviction) and
+     * [OriginalDownloadState.Expired] return [OriginalBadgeKind.NONE] so evicted thumbnails never
+     * spin and expired cards never display a Retry pill.
      */
     fun resolveOriginalBadge(state: OriginalDownloadState): OriginalBadgeKind = when (state) {
         is OriginalDownloadState.Idle -> OriginalBadgeKind.NONE
         is OriginalDownloadState.Ready -> OriginalBadgeKind.NONE
         is OriginalDownloadState.Downloading -> OriginalBadgeKind.DOWNLOADING
         is OriginalDownloadState.Failed -> OriginalBadgeKind.RETRY
+        is OriginalDownloadState.Expired -> OriginalBadgeKind.NONE
     }
 
     /**
@@ -359,6 +401,7 @@ object IMessageChatPresentation {
         is OriginalDownloadState.Downloading -> OriginalActionDecision.IGNORE_DOWNLOADING
         is OriginalDownloadState.Idle -> OriginalActionDecision.ENQUEUE_ORIGINAL
         is OriginalDownloadState.Failed -> OriginalActionDecision.RETRY_ORIGINAL
+        is OriginalDownloadState.Expired -> OriginalActionDecision.BLOCKED_EXPIRED
     }
 
     fun canOpenOriginalViewer(state: OriginalDownloadState): Boolean =
@@ -432,6 +475,220 @@ object IMessageChatPresentation {
         is OriginalDownloadState.Failed -> "Full-resolution download failed. Activate to retry download"
         is OriginalDownloadState.Idle -> "Full-resolution image not yet downloaded. Activate to download"
         is OriginalDownloadState.Ready -> "Double-tap to open fullscreen viewer"
+        is OriginalDownloadState.Expired -> "Media expired"
+    }
+
+    fun shouldShowHdrBadge(
+        metadata: AttachmentResponse?,
+        isExpired: Boolean,
+    ): Boolean = !isExpired && metadata?.isHdrImage == true
+
+    fun shouldShowLiveBadge(
+        metadata: AttachmentResponse?,
+        isExpired: Boolean,
+    ): Boolean = !isExpired && metadata?.isLivePhoto == true
+
+    fun shouldEnableHdrDisplay(
+        sdkInt: Int,
+        isHdrAttachment: Boolean,
+        hasGainmap: Boolean,
+        displaySupportsHdr: Boolean = true,
+    ): Boolean = sdkInt >= 34 && isHdrAttachment && hasGainmap && displaySupportsHdr
+
+    fun expiredMediaTitle(isChinese: Boolean): String =
+        if (isChinese) "图片已过期" else "Media expired"
+
+    fun formatRetentionLabel(
+        attachmentRetentionSeconds: Long?,
+        isChinese: Boolean,
+    ): String? {
+        val seconds = attachmentRetentionSeconds?.takeIf { it >= 3_600L } ?: return null
+        val days = seconds / 86_400L
+        return if (days >= 1L) {
+            if (isChinese) "保留期：$days 天" else "Retention: ${days}d"
+        } else {
+            val hours = seconds / 3_600L
+            if (isChinese) "保留期：$hours 小时" else "Retention: ${hours}h"
+        }
+    }
+
+    fun liveAudioToggleContentDescription(
+        isMuted: Boolean,
+        isChinese: Boolean,
+    ): String = when {
+        isMuted && isChinese -> "取消静音实况照片"
+        isMuted -> "Unmute Live Photo"
+        isChinese -> "静音实况照片"
+        else -> "Mute Live Photo"
+    }
+
+    const val STACK_DRAG_CLAMP_PX: Float = 220f
+    const val STACK_FLICK_MIN_DISTANCE_RATIO: Float = 0.5f
+    const val STACK_FLICK_MIN_VELOCITY_PX_PER_SEC: Float = 600f
+    const val QUICK_LOOK_MAX_SCREEN_FRACTION: Float = 0.78f
+    const val QUICK_LOOK_MAX_DECODE_DIMENSION_PX: Int = 2048
+
+    /**
+     * Synchronously accumulates horizontal Photo Stack drag deltas without async `Animatable` lag.
+     */
+    fun accumulatePhotoStackDrag(
+        currentAccumPx: Float,
+        deltaPx: Float,
+        maxClampPx: Float = STACK_DRAG_CLAMP_PX,
+    ): Float {
+        val safeClamp = maxClampPx.coerceAtLeast(1f)
+        val safeCurrent = if (currentAccumPx.isFinite()) currentAccumPx else 0f
+        if (!deltaPx.isFinite()) return safeCurrent.coerceIn(-safeClamp, safeClamp)
+        return (safeCurrent + deltaPx).coerceIn(-safeClamp, safeClamp)
+    }
+
+    /**
+     * Evaluates card cycle commit from synchronous [accumDxPx] and optional fling velocity:
+     * returns `+1` (next / swipe left), `-1` (prev / swipe right), or `0` (snap back).
+     */
+    fun resolvePhotoStackSwipeDelta(
+        accumDxPx: Float,
+        thresholdPx: Float,
+        velocityXPxPerSec: Float = 0f,
+        minFlickVelocityPxPerSec: Float = STACK_FLICK_MIN_VELOCITY_PX_PER_SEC,
+    ): Int {
+        if (!accumDxPx.isFinite()) return 0
+        val safeThreshold = thresholdPx.coerceAtLeast(1f)
+        if (abs(accumDxPx) >= safeThreshold) {
+            return if (accumDxPx < 0f) 1 else -1
+        }
+        if (velocityXPxPerSec.isFinite() &&
+            abs(velocityXPxPerSec) >= minFlickVelocityPxPerSec &&
+            abs(accumDxPx) >= safeThreshold * STACK_FLICK_MIN_DISTANCE_RATIO &&
+            accumDxPx * velocityXPxPerSec > 0f
+        ) {
+            return if (velocityXPxPerSec < 0f) 1 else -1
+        }
+        return 0
+    }
+
+    /**
+     * Single-image tail condition matching Apple `MessagesView.swift:1542` (`body.isEmpty && showsTail`).
+     */
+    fun effectiveShowsSingleImageTail(
+        messageBodyIsBlank: Boolean,
+        showsTail: Boolean,
+    ): Boolean = messageBodyIsBlank && showsTail
+
+    /**
+     * Averages the top half and bottom half of an ARGB pixel patch (`<= 16x16`), weighting RGB by
+     * alpha so semi-transparent edges blend cleanly. Returns `null` for invalid or fully transparent input.
+     */
+    fun averageCornerPatchArgb(
+        pixelsArgb: IntArray,
+        width: Int,
+        height: Int,
+    ): SampledTailGradientColors? {
+        if (width <= 0 || height <= 0 || pixelsArgb.isEmpty()) return null
+        val required = width.toLong() * height.toLong()
+        if (pixelsArgb.size.toLong() < required) return null
+        val splitRow = (height / 2).coerceAtLeast(1)
+        val topAvg = averagePixelRows(pixelsArgb, width, startRow = 0, endRowExclusive = splitRow)
+        val bottomStart = if (height > 1) splitRow else 0
+        val bottomAvg = averagePixelRows(pixelsArgb, width, startRow = bottomStart, endRowExclusive = height)
+        return if (topAvg != null && bottomAvg != null) {
+            SampledTailGradientColors(topArgb = topAvg, bottomArgb = bottomAvg)
+        } else {
+            null
+        }
+    }
+
+    private fun averagePixelRows(
+        pixelsArgb: IntArray,
+        width: Int,
+        startRow: Int,
+        endRowExclusive: Int,
+    ): Int? {
+        var sumR = 0L
+        var sumG = 0L
+        var sumB = 0L
+        var sumA = 0L
+        var count = 0L
+        for (row in startRow until endRowExclusive) {
+            val rowOffset = row * width
+            for (col in 0 until width) {
+                val argb = pixelsArgb[rowOffset + col]
+                val a = (argb ushr 24) and 0xFF
+                val r = (argb ushr 16) and 0xFF
+                val g = (argb ushr 8) and 0xFF
+                val b = argb and 0xFF
+                sumA += a
+                sumR += r * a
+                sumG += g * a
+                sumB += b * a
+                count += 1L
+            }
+        }
+        if (count == 0L || sumA == 0L) return null
+        val avgA = (sumA / count).toInt().coerceIn(0, 255)
+        val avgR = (sumR / sumA).toInt().coerceIn(0, 255)
+        val avgG = (sumG / sumA).toInt().coerceIn(0, 255)
+        val avgB = (sumB / sumA).toInt().coerceIn(0, 255)
+        return (avgA shl 24) or (avgR shl 16) or (avgG shl 8) or avgB
+    }
+
+    /**
+     * Computes scroll-edge blur/fade alpha (`0f..1f`): strictly `0f` when empty or exactly at an edge.
+     */
+    fun computeScrollEdgeAlpha(
+        hasContent: Boolean,
+        canScroll: Boolean,
+        scrollOffsetPx: Float,
+        rampPx: Float = 24f,
+    ): Float {
+        if (!hasContent || !canScroll) return 0f
+        if (!scrollOffsetPx.isFinite() || scrollOffsetPx <= 0f) return 0f
+        val safeRamp = rampPx.coerceAtLeast(1f)
+        return (scrollOffsetPx / safeRamp).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Computes power-of-two `BitmapFactory.Options.inSampleSize` capping the longest side at [maxDimensionPx].
+     */
+    fun computeInSampleSize(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        maxDimensionPx: Int = QUICK_LOOK_MAX_DECODE_DIMENSION_PX,
+    ): Int {
+        if (sourceWidth <= 0 || sourceHeight <= 0 || maxDimensionPx <= 0) return 1
+        var sampleSize = 1
+        val maxSource = max(sourceWidth, sourceHeight)
+        while (maxSource / sampleSize > maxDimensionPx) {
+            sampleSize *= 2
+        }
+        return sampleSize
+    }
+
+    /**
+     * Computes proportional aspect-fitted Quick Look display size bounded to `<= maxFraction`
+     * (default `0.78`) of viewport width/height without upscaling small images past 1x.
+     */
+    fun computeQuickLookFitBounds(
+        sourceWidthPx: Float,
+        sourceHeightPx: Float,
+        viewportWidthDp: Float,
+        viewportHeightDp: Float,
+        density: Float = 1f,
+        maxFraction: Float = QUICK_LOOK_MAX_SCREEN_FRACTION,
+    ): Pair<Float, Float> {
+        val safeDensity = if (density.isFinite()) density.coerceAtLeast(0.5f) else 1f
+        val safeFraction = if (maxFraction.isFinite()) maxFraction.coerceIn(0.25f, 1f) else QUICK_LOOK_MAX_SCREEN_FRACTION
+        val maxW = (viewportWidthDp * safeFraction).coerceAtLeast(1f)
+        val maxH = (viewportHeightDp * safeFraction).coerceAtLeast(1f)
+        if (!sourceWidthPx.isFinite() || !sourceHeightPx.isFinite() ||
+            sourceWidthPx <= 0f || sourceHeightPx <= 0f
+        ) {
+            return min(640f, maxW) to min(480f, maxH)
+        }
+        val logicalW = sourceWidthPx / safeDensity
+        val logicalH = sourceHeightPx / safeDensity
+        val fitScale = min(1f, min(maxW / logicalW, maxH / logicalH))
+        return (logicalW * fitScale) to (logicalH * fitScale)
     }
 }
 

@@ -2,24 +2,26 @@
 <UserControl
     x:Class="Mumbo.Windows.Views.MessagesPane"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Mumbo.Windows.Controls">
 
     <UserControl.Resources>
         <!-- Self-contained Light/Dark iMessage & NeoMumble Liquid Glass chat tokens (#473/#474/#509) -->
         <ResourceDictionary>
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Light">
-                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#FFFFFFFF" />
                     <SolidColorBrush x:Key="PaneCanvasRingBrush" Color="#FFF5F5F7" />
                     <SolidColorBrush x:Key="PaneHeaderBgBrush" Color="#E6F5F5F7" />
-                    <SolidColorBrush x:Key="PaneComposerFieldBgBrush" Color="#E8EFEFF4" />
-                    <SolidColorBrush x:Key="PaneComposerButtonBgBrush" Color="#E8EFEFF4" />
+                    <SolidColorBrush x:Key="PaneComposerFieldBgBrush" Color="#F7FFFFFF" />
+                    <SolidColorBrush x:Key="PaneComposerButtonBgBrush" Color="#F7FFFFFF" />
                     <SolidColorBrush x:Key="PaneComposerBorderBrush" Color="#1A000000" />
                     <SolidColorBrush x:Key="PaneSubtleBorderBrush" Color="#14000000" />
                     <SolidColorBrush x:Key="PanePrimaryTextBrush" Color="#FF1C1C1E" />
                     <SolidColorBrush x:Key="PaneSecondaryTextBrush" Color="#993C3C43" />
                     <SolidColorBrush x:Key="PaneTertiaryTextBrush" Color="#663C3C43" />
                     <SolidColorBrush x:Key="PaneAccentBlueBrush" Color="#FF005EC4" />
+                    <SolidColorBrush x:Key="PaneUnreadRedBrush" Color="#FFD70015" />
                     <SolidColorBrush x:Key="PaneUnreadPillBgBrush" Color="#E6FFFFFF" />
                     <SolidColorBrush x:Key="PaneUnreadPillBorderBrush" Color="#1A000000" />
                     <SolidColorBrush x:Key="PaneUnreadPillFgBrush" Color="#FF1C1C1E" />
@@ -37,7 +39,7 @@
                     <SolidColorBrush x:Key="PaneBackCapsulePressedBgBrush" Color="#FFBCD6F1" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Dark">
-                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#CC161618" />
+                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#FF1E1E1E" />
                     <SolidColorBrush x:Key="PaneCanvasRingBrush" Color="#FF161618" />
                     <SolidColorBrush x:Key="PaneHeaderBgBrush" Color="#CC1E1E22" />
                     <SolidColorBrush x:Key="PaneComposerFieldBgBrush" Color="#CC2C2C30" />
@@ -48,6 +50,7 @@
                     <SolidColorBrush x:Key="PaneSecondaryTextBrush" Color="#FFA1A1AA" />
                     <SolidColorBrush x:Key="PaneTertiaryTextBrush" Color="#80EBEBF5" />
                     <SolidColorBrush x:Key="PaneAccentBlueBrush" Color="#FF0A84FF" />
+                    <SolidColorBrush x:Key="PaneUnreadRedBrush" Color="#FFD70015" />
                     <SolidColorBrush x:Key="PaneUnreadPillBgBrush" Color="#CC2C2C30" />
                     <SolidColorBrush x:Key="PaneUnreadPillBorderBrush" Color="#24FFFFFF" />
                     <SolidColorBrush x:Key="PaneUnreadPillFgBrush" Color="#FFF5F5F7" />
@@ -65,7 +68,7 @@
                     <SolidColorBrush x:Key="PaneBackCapsulePressedBgBrush" Color="#FF325275" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Default">
-                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#CC161618" />
+                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#FF1E1E1E" />
                     <SolidColorBrush x:Key="PaneCanvasRingBrush" Color="#FF161618" />
                     <SolidColorBrush x:Key="PaneHeaderBgBrush" Color="#CC1E1E22" />
                     <SolidColorBrush x:Key="PaneComposerFieldBgBrush" Color="#CC2C2C30" />
@@ -76,6 +79,7 @@
                     <SolidColorBrush x:Key="PaneSecondaryTextBrush" Color="#FFA1A1AA" />
                     <SolidColorBrush x:Key="PaneTertiaryTextBrush" Color="#80EBEBF5" />
                     <SolidColorBrush x:Key="PaneAccentBlueBrush" Color="#FF0A84FF" />
+                    <SolidColorBrush x:Key="PaneUnreadRedBrush" Color="#FFD70015" />
                     <SolidColorBrush x:Key="PaneUnreadPillBgBrush" Color="#CC2C2C30" />
                     <SolidColorBrush x:Key="PaneUnreadPillBorderBrush" Color="#24FFFFFF" />
                     <SolidColorBrush x:Key="PaneUnreadPillFgBrush" Color="#FFF5F5F7" />
@@ -231,6 +235,7 @@
             <ScrollViewer x:Name="MessagesScrollViewer"
                           Background="Transparent"
                           ManipulationMode="TranslateX,System"
+                          ManipulationStarted="MessagesScrollViewer_ManipulationStarted"
                           ManipulationDelta="MessagesScrollViewer_ManipulationDelta"
                           ManipulationCompleted="MessagesScrollViewer_ManipulationCompleted"
                           VerticalScrollBarVisibility="Auto"
@@ -340,6 +345,14 @@
                 </Grid>
             </ScrollViewer>
 
+            <!-- Soft scroll-edge blur/fade overlays (#549 parity, strictly 0 at exact top/bottom edges) -->
+            <controls:SoftScrollEdgeOverlay x:Name="MessagesEdgeOverlay"
+                                            Axis="Vertical"
+                                            EdgeSize="28"
+                                            FadeDistance="40"
+                                            MaxOpacity="0.85"
+                                            HasContent="False" />
+
             <!-- Floating Circular 36x36 Glass Scroll-to-Bottom Button with Unread Capsule -->
             <Grid x:Name="JumpToLatestHost"
                   HorizontalAlignment="Right"
@@ -369,19 +382,21 @@
                 <Border x:Name="UnreadCountBadge"
                         Visibility="Collapsed"
                         CornerRadius="9"
-                        Padding="5,1"
+                        Padding="0"
                         MinWidth="18"
+                        MinHeight="18"
                         HorizontalAlignment="Right"
                         VerticalAlignment="Top"
                         Margin="0,-7,-5,0"
                         IsHitTestVisible="False"
-                        Background="{ThemeResource PaneAccentBlueBrush}">
+                        Background="{ThemeResource PaneUnreadRedBrush}">
                     <TextBlock x:Name="UnreadCountText"
                                Text="0"
                                FontSize="10"
                                FontWeight="Bold"
                                Foreground="White"
                                HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
                                TextAlignment="Center" />
                 </Border>
             </Grid>
@@ -440,17 +455,25 @@
                     </StackPanel>
 
                     <!-- Pending Attachment Thumbnail Strip (max 84x58, Stretch=Uniform, CornerRadius 12) -->
-                    <ScrollViewer x:Name="PendingAttachmentsStrip"
-                                  HorizontalScrollBarVisibility="Auto"
-                                  HorizontalScrollMode="Auto"
-                                  VerticalScrollBarVisibility="Disabled"
-                                  VerticalScrollMode="Disabled"
-                                  Visibility="Collapsed">
-                        <StackPanel x:Name="PendingAttachmentsPanel"
-                                    Orientation="Horizontal"
-                                    Spacing="8"
-                                    Padding="2,2,2,4" />
-                    </ScrollViewer>
+                    <Grid>
+                        <ScrollViewer x:Name="PendingAttachmentsStrip"
+                                      HorizontalScrollBarVisibility="Auto"
+                                      HorizontalScrollMode="Auto"
+                                      VerticalScrollBarVisibility="Disabled"
+                                      VerticalScrollMode="Disabled"
+                                      Visibility="Collapsed">
+                            <StackPanel x:Name="PendingAttachmentsPanel"
+                                        Orientation="Horizontal"
+                                        Spacing="8"
+                                        Padding="2,2,2,4" />
+                        </ScrollViewer>
+                        <controls:SoftScrollEdgeOverlay x:Name="PendingStripEdgeOverlay"
+                                                        Axis="Horizontal"
+                                                        EdgeSize="20"
+                                                        FadeDistance="28"
+                                                        MaxOpacity="0.80"
+                                                        HasContent="False" />
+                    </Grid>
 
                     <Grid ColumnSpacing="8">
                         <Grid.ColumnDefinitions>
@@ -463,7 +486,7 @@
                               VerticalAlignment="Bottom"
                               Width="34"
                               Height="34">
-                            <Button x:Name="ComposerPlusButton"
+                            <Button x:Name="ComposerPlusButton" Translation="0,0,6"
                                     Width="34"
                                     Height="34"
                                     Padding="0"
@@ -473,6 +496,7 @@
                                     BorderThickness="1"
                                     AutomationProperties.Name="More actions"
                                     ToolTipService.ToolTip="More actions">
+                                <Button.Shadow><ThemeShadow /></Button.Shadow>
                                 <Button.Flyout>
                                     <MenuFlyout x:Name="ComposerPlusFlyout">
                                         <MenuFlyoutItem x:Name="PlusGoLiveMenuItem"
@@ -537,7 +561,7 @@
                         </Grid>
 
                         <!-- Rounded Glass Capsule Text Field with Embedded Conditional 28x28 Send Button -->
-                        <Border x:Name="ComposerFieldBorder"
+                        <Border x:Name="ComposerFieldBorder" Translation="0,0,6"
                                 Grid.Column="1"
                                 CornerRadius="20"
                                 MinHeight="34"
@@ -545,6 +569,7 @@
                                 Background="{ThemeResource PaneComposerFieldBgBrush}"
                                 BorderBrush="{ThemeResource PaneComposerBorderBrush}"
                                 BorderThickness="1">
+                            <Border.Shadow><ThemeShadow /></Border.Shadow>
                             <Grid ColumnSpacing="6">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
@@ -557,7 +582,7 @@
                                          TextWrapping="Wrap"
                                          MaxHeight="120"
                                          MinHeight="30"
-                                         FontSize="13"
+                                         FontSize="14"
                                          Padding="0,5,0,5"
                                          BorderThickness="0"
                                          Background="Transparent"

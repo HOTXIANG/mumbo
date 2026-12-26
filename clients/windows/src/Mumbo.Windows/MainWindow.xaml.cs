@@ -10,7 +10,6 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Interop;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
@@ -42,10 +41,14 @@ public sealed partial class MainWindow : Window
 
     private readonly MumboSessionStore _session;
     private readonly WindowsAudioDeviceService? _audioDeviceService;
+    private readonly IAudioPluginRackStore _audioRackStore;
     private readonly WindowsMicLevelMonitor _micLevelMonitor = new();
     private readonly Win32HotKeyService _hotKeyService = new();
     private readonly AudioMeterModel _audioMeterModel = new();
     private readonly Stopwatch _meterClock = Stopwatch.StartNew();
+
+    private AudioPluginRackState _audioRackState;
+    private AudioAppearancePreferences _appearancePrefs;
 
     private PreferencesWindow? _preferencesWindow;
     private AudioMixerWindow? _audioMixerWindow;
@@ -92,12 +95,24 @@ public sealed partial class MainWindow : Window
     }
 
     public MainWindow(MumboSessionStore session, WindowsAudioDeviceService? audioDeviceService)
+        : this(session, audioDeviceService, audioRackStore: null)
+    {
+    }
+
+    public MainWindow(
+        MumboSessionStore session,
+        WindowsAudioDeviceService? audioDeviceService,
+        IAudioPluginRackStore? audioRackStore)
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _audioDeviceService = audioDeviceService;
+        _audioRackStore = audioRackStore ?? new JsonAudioPluginRackStore();
+        _audioRackState = _audioRackStore.LoadRack();
+        _appearancePrefs = _audioRackStore.LoadAppearance();
 
         InitializeComponent();
 
+        ApplyThemeMode(_appearancePrefs.ThemeMode);
         SystemBackdrop = new MicaBackdrop();
         ConfigureWindowBounds();
         LoadCoreVersionBadge();
@@ -111,7 +126,7 @@ public sealed partial class MainWindow : Window
         RegisterDefaultPttHotKey();
 
         Activated += MainWindow_Activated;
-        SizeChanged += MainWindow_SizeChanged;
+        RootGrid.SizeChanged += RootGrid_SizeChanged;
         RootGrid.ActualThemeChanged += RootGrid_ActualThemeChanged;
         _session.PropertyChanged += OnSessionPropertyChanged;
         Closed += MainWindow_Closed;
@@ -178,24 +193,16 @@ public sealed partial class MainWindow : Window
         {
             string version = MumboCoreNative.GetVersion();
             _coreVersionDisplay = string.IsNullOrWhiteSpace(version) ? "0.1.0" : version;
-            CoreVersionText.Text = $"v{_coreVersionDisplay}";
         }
         catch (DllNotFoundException)
         {
             _coreVersionDisplay = "native missing";
-            CoreVersionText.Text = "core DLL missing";
         }
     }
 
     private void ApplyBrandLogos()
     {
         ElementTheme theme = RootGrid.ActualTheme;
-        string headerLogoUri = NeoMumbleThemeHelper.GetHeaderLogoUri(theme);
-        if (Uri.TryCreate(headerLogoUri, UriKind.Absolute, out Uri? uri))
-        {
-            HeaderLogoImage.Source = new BitmapImage(uri);
-        }
-
         WelcomeView.TrySetLogoUri(NeoMumbleThemeHelper.GetWelcomeLogoUri(theme));
     }
 
@@ -219,11 +226,16 @@ public sealed partial class MainWindow : Window
 
         ChannelTreePane.ChannelSelected += ChannelTreePane_ChannelSelected;
         ChannelTreePane.ChannelJoinRequested += ChannelTreePane_ChannelJoinRequested;
+        ChannelTreePane.ChannelInfoRequested += ChannelTreePane_ChannelInfoRequested;
         ChannelTreePane.ChannelEditRequested += ChannelTreePane_ChannelEditRequested;
         ChannelTreePane.ChannelCreateRequested += ChannelTreePane_ChannelCreateRequested;
         ChannelTreePane.ChannelDeleteRequested += ChannelTreePane_ChannelDeleteRequested;
         ChannelTreePane.ParticipantAudioSettingsRequested += ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested += ChannelTreePane_ParticipantMuteToggleRequested;
+        ChannelTreePane.ParticipantProfileRequested += ChannelTreePane_ParticipantProfileRequested;
+        ChannelTreePane.ParticipantFriendToggleRequested += ChannelTreePane_ParticipantFriendToggleRequested;
+        ChannelTreePane.ParticipantIgnoreToggleRequested += ChannelTreePane_ParticipantIgnoreToggleRequested;
+        ChannelTreePane.ParticipantEditAliasNoteRequested += ChannelTreePane_ParticipantEditAliasNoteRequested;
         ChannelTreePane.ParticipantMoveRequested += ChannelTreePane_ParticipantMoveRequested;
         ChannelTreePane.ParticipantMovePickerRequested += ChannelTreePane_ParticipantMovePickerRequested;
         ChannelTreePane.DirectConversationSelected += ChannelTreePane_DirectConversationSelected;
@@ -241,6 +253,13 @@ public sealed partial class MainWindow : Window
             _session.LoadAttachmentBytesAsync(id, variant, ct);
         MessagesPane.AttachmentMetadataProvider = _session.GetAttachmentMetadata;
         MessagesPane.OriginalDownloadStateProvider = _session.GetOriginalDownloadState;
+        MessagesPane.OriginalAttachmentBytesProvider = id =>
+            _session.TryGetCachedAttachmentOriginal(id, out byte[]? data) ? data : null;
+        MessagesPane.LoadLiveVideoFileAsync = (id, ct) =>
+            _session.LoadLiveVideoFileAsync(id, ct);
+        MessagesPane.ShouldMuteLivePhotoByDefault = isHover =>
+            _session.ShouldMuteLivePhotoByDefault(isHover);
+        MessagesPane.RetentionPolicyProvider = () => _session.ServerInfo?.RetentionPolicy;
         MessagesPane.ReadReceiptCaptionProvider = msg =>
         {
             int readers = _session.GetChannelReadReceiptCount(msg.ChannelId, msg.Id, msg.Seq);
@@ -280,6 +299,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.EagerOriginalDownloadRequested += MessagesPane_EagerOriginalDownloadRequested;
         MessagesPane.RetryAttachmentOriginalRequested += MessagesPane_RetryAttachmentOriginalRequested;
         MessagesPane.EnqueueAttachmentOriginalRequested += MessagesPane_EnqueueAttachmentOriginalRequested;
+        MessagesPane.SenderProfileRequested += MessagesPane_SenderProfileRequested;
         _session.AttachmentCache.OriginalDownloadStateChanged += AttachmentCache_OriginalDownloadStateChanged;
 
         ToastBanner.Dismissed += ToastBanner_Dismissed;
@@ -300,11 +320,16 @@ public sealed partial class MainWindow : Window
 
         ChannelTreePane.ChannelSelected -= ChannelTreePane_ChannelSelected;
         ChannelTreePane.ChannelJoinRequested -= ChannelTreePane_ChannelJoinRequested;
+        ChannelTreePane.ChannelInfoRequested -= ChannelTreePane_ChannelInfoRequested;
         ChannelTreePane.ChannelEditRequested -= ChannelTreePane_ChannelEditRequested;
         ChannelTreePane.ChannelCreateRequested -= ChannelTreePane_ChannelCreateRequested;
         ChannelTreePane.ChannelDeleteRequested -= ChannelTreePane_ChannelDeleteRequested;
         ChannelTreePane.ParticipantAudioSettingsRequested -= ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested -= ChannelTreePane_ParticipantMuteToggleRequested;
+        ChannelTreePane.ParticipantProfileRequested -= ChannelTreePane_ParticipantProfileRequested;
+        ChannelTreePane.ParticipantFriendToggleRequested -= ChannelTreePane_ParticipantFriendToggleRequested;
+        ChannelTreePane.ParticipantIgnoreToggleRequested -= ChannelTreePane_ParticipantIgnoreToggleRequested;
+        ChannelTreePane.ParticipantEditAliasNoteRequested -= ChannelTreePane_ParticipantEditAliasNoteRequested;
         ChannelTreePane.ParticipantMoveRequested -= ChannelTreePane_ParticipantMoveRequested;
         ChannelTreePane.ParticipantMovePickerRequested -= ChannelTreePane_ParticipantMovePickerRequested;
         ChannelTreePane.DirectConversationSelected -= ChannelTreePane_DirectConversationSelected;
@@ -328,6 +353,11 @@ public sealed partial class MainWindow : Window
         MessagesPane.EagerOriginalDownloadRequested -= MessagesPane_EagerOriginalDownloadRequested;
         MessagesPane.RetryAttachmentOriginalRequested -= MessagesPane_RetryAttachmentOriginalRequested;
         MessagesPane.EnqueueAttachmentOriginalRequested -= MessagesPane_EnqueueAttachmentOriginalRequested;
+        MessagesPane.SenderProfileRequested -= MessagesPane_SenderProfileRequested;
+        MessagesPane.OriginalAttachmentBytesProvider = null;
+        MessagesPane.LoadLiveVideoFileAsync = null;
+        MessagesPane.ShouldMuteLivePhotoByDefault = null;
+        MessagesPane.RetentionPolicyProvider = null;
         MessagesPane.WindowHandleProvider = null;
         MessagesPane.UploadAttachmentAsync = null;
         MessagesPane.LoadAttachmentBytesAsync = null;
@@ -373,7 +403,7 @@ public sealed partial class MainWindow : Window
 
         _session.PropertyChanged -= OnSessionPropertyChanged;
         Activated -= MainWindow_Activated;
-        SizeChanged -= MainWindow_SizeChanged;
+        RootGrid.SizeChanged -= RootGrid_SizeChanged;
         RootGrid.ActualThemeChanged -= RootGrid_ActualThemeChanged;
         try
         {
@@ -459,17 +489,15 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void MainWindow_SizeChanged(object sender, WindowSizeChangedEventArgs args)
+    private void RootGrid_SizeChanged(object sender, SizeChangedEventArgs args)
     {
         if (_isClosed)
         {
             return;
         }
 
-        if (UpdateCompactLayoutState(args.Size.Width))
-        {
-            ApplyWorkspaceSplitLayout();
-        }
+        UpdateCompactLayoutState(args.NewSize.Width);
+        ApplyWorkspaceSplitLayout();
     }
 
     private void RootGrid_ActualThemeChanged(FrameworkElement sender, object args)
@@ -660,21 +688,25 @@ public sealed partial class MainWindow : Window
     {
         bool connected = _session.IsConnected;
 
+        WorkspaceToolbar.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
         WelcomeView.Visibility = !connected ? Visibility.Visible : Visibility.Collapsed;
         WelcomeView.SetBusy(_session.IsBusy);
         ConnectedWorkspaceGrid.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
 
-        BottomVoiceStrip.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
+        if (!connected)
+        {
+            SidebarHeader.Width = double.NaN;
+            JoinVoiceButton.Visibility = Visibility.Collapsed;
+        }
         SidebarToggleButton.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
         MoreGoLiveMenuItem.IsEnabled = connected && _session.VoiceState == VoiceConnectionState.Connected;
         MoreAudioMixerMenuItem.IsEnabled = true;
         MorePreferencesMenuItem.IsEnabled = true;
         MoreStatsMenuItem.IsEnabled = connected;
+        MoreModerationConsoleMenuItem.IsEnabled = connected;
         MoreRefreshMenuItem.IsEnabled = connected && !_session.IsBusy;
         MoreNewChannelMenuItem.IsEnabled = connected && !_session.IsBusy;
         MoreDisconnectMenuItem.IsEnabled = connected;
-        RefreshButton.IsEnabled = connected && !_session.IsBusy;
-        NewChannelButton.IsEnabled = connected && !_session.IsBusy;
 
         UpdateToolbarState(connected);
         UpdateChannelSwitchUi(connected);
@@ -729,6 +761,7 @@ public sealed partial class MainWindow : Window
                 _session.CanDeleteChannel,
                 _session.HasActiveJoinToken,
                 _session.CanModerateParticipants,
+                _session.SocialLists,
                 mentionCounts);
             ChannelTreePane.UpdateDirectMessages(
                 _session.GetDirectConversationsSnapshot(),
@@ -749,6 +782,7 @@ public sealed partial class MainWindow : Window
         UpdateAudioMeterTimerState();
         SyncToastBanner();
         SyncMixerParticipants();
+        SyncPreferencesSocialLists();
     }
 
     private void ApplyWorkspaceSplitLayout()
@@ -758,9 +792,18 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        LayoutConnectedPanes();
+    }
+
+    private void LayoutConnectedPanes()
+    {
+        bool split = !_isCompactLayout && !_session.IsSidebarCollapsed && !_isLiveStageFullscreen;
+        double sidebarWidth = Math.Clamp(RootGrid.ActualWidth * 0.25, MinSidebarWidth, 340);
+        SidebarHeader.Width = split ? sidebarWidth : double.NaN;
+
         if (_isLiveStageFullscreen)
         {
-            ChannelTreePane.Visibility = Visibility.Collapsed;
+            SidebarPane.Visibility = Visibility.Collapsed;
             SplitDivider.Visibility = Visibility.Collapsed;
             DetailPaneGrid.Visibility = Visibility.Visible;
             MessagesPane.Visibility = Visibility.Collapsed;
@@ -778,7 +821,7 @@ public sealed partial class MainWindow : Window
 
             if (_compactShowingMessages)
             {
-                ChannelTreePane.Visibility = Visibility.Collapsed;
+                SidebarPane.Visibility = Visibility.Collapsed;
                 DetailPaneGrid.Visibility = Visibility.Visible;
                 MessagesPane.Visibility = Visibility.Visible;
                 SidebarColumn.MinWidth = 0;
@@ -789,7 +832,7 @@ public sealed partial class MainWindow : Window
             }
             else
             {
-                ChannelTreePane.Visibility = Visibility.Visible;
+                SidebarPane.Visibility = Visibility.Visible;
                 DetailPaneGrid.Visibility = Visibility.Collapsed;
                 MessagesPane.Visibility = Visibility.Collapsed;
                 SidebarColumn.MinWidth = MinSidebarWidth;
@@ -803,15 +846,15 @@ public sealed partial class MainWindow : Window
         }
 
         bool collapsed = _session.IsSidebarCollapsed;
-        ChannelTreePane.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
+        SidebarPane.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
         SplitDivider.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
         DetailPaneGrid.Visibility = Visibility.Visible;
         MessagesPane.Visibility = Visibility.Visible;
         SidebarColumn.MinWidth = collapsed ? 0 : MinSidebarWidth;
-        SidebarColumn.Width = new GridLength(collapsed ? 0 : 300, GridUnitType.Pixel);
+        SidebarColumn.Width = new GridLength(collapsed ? 0 : sidebarWidth, GridUnitType.Pixel);
         DividerColumn.Width = new GridLength(collapsed ? 0 : 1, GridUnitType.Pixel);
         MessagesColumn.Width = new GridLength(1, GridUnitType.Star);
-        SidebarToggleIcon.Glyph = "\uE700";
+        SidebarToggleIcon.Glyph = "\uE8A0";
         ToolTipService.SetToolTip(SidebarToggleButton, collapsed ? "Show channel sidebar" : "Hide channel sidebar");
     }
 
@@ -827,12 +870,14 @@ public sealed partial class MainWindow : Window
             ? NeoMumbleThemeHelper.CreateLatencyBrush(_session.ActiveLatencyTier, theme)
             : NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetNeutralGray(1));
         ConnectionStatusText.Text = connected && _session.ServerInfo is not null
-            ? _session.ServerInfo.Name
+            ? $"{_session.ActiveBookmark?.DisplayName} · {_session.ServerInfo.Name}"
             : "Disconnected";
         HeaderLatencyText.Text = connected
             ? WorkspaceFormatting.FormatLatencyLabel(_session.LatencyMs)
             : string.Empty;
 
+        var controlInk = NeoMumbleThemeHelper.CreateBrush(theme == ElementTheme.Light
+            ? Microsoft.UI.Colors.Black : Microsoft.UI.Colors.White);
         DeafenButton.IsChecked = deafened;
         DeafenButton.IsEnabled = !serverDeafened;
         DeafenIcon.Glyph = deafened ? "\uE74F" : "\uE767";
@@ -840,7 +885,7 @@ public sealed partial class MainWindow : Window
             ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticBlue(theme))
             : (deafened
                 ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticRed(theme))
-                : NeoMumbleThemeHelper.CreateVoiceStatusBrush(VoiceStatusVisualState.Idle, theme));
+                : controlInk);
         ToolTipService.SetToolTip(
             DeafenButton,
             serverDeafened ? "Server Deafened" : (deafened ? "Undeafen" : "Deafen"));
@@ -850,7 +895,9 @@ public sealed partial class MainWindow : Window
         MuteIcon.Glyph = muted ? "\uEC54" : "\uE720";
         MuteIcon.Foreground = (serverMuted || serverDeafened)
             ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticBlue(theme))
-            : NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetMuteIconColor(deafened, muted, theme));
+            : muted || deafened
+                ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetMuteIconColor(deafened, muted, theme))
+                : controlInk;
         ToolTipService.SetToolTip(
             MuteButton,
             (serverMuted || serverDeafened) ? "Server Muted" : (muted ? "Unmute microphone" : "Mute microphone"));
@@ -1136,11 +1183,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.SetLiveStreamState(
             _session.GetLiveStreamsForChannel(selected.Id).Count,
             _session.IsScreenShareEnabled);
-        MessagesPane.SetConnected(
-            isJoined,
-            isJoined
-                ? $"Message #{selected.Name}..."
-                : $"Join #{selected.Name} to send messages...");
+        MessagesPane.SetConnected(isJoined);
 
         IReadOnlyList<ChatMessage> messages = _session.GetChatMessages(selected.Id);
         string? latestId = messages.Count > 0 ? messages[^1].Id : null;
@@ -1207,24 +1250,9 @@ public sealed partial class MainWindow : Window
         BottomChannelNameText.Text = WorkspaceFormatting.GetChannelJoinStateLabel(
             _session.VoiceState,
             activeChannel?.Name ?? _session.ActiveChannelId);
-        VoiceStateText.Text = inVoice ? _session.VoiceState.ToString() : string.Empty;
 
-        bool canJoinSelected = selectedChannel is not null;
-        if (inVoice)
-        {
-            // Leave action lives strictly in the top titlebar capsule (#474).
-            JoinVoiceButton.Visibility = Visibility.Collapsed;
-        }
-        else
-        {
-            JoinVoiceButton.Visibility = Visibility.Visible;
-            JoinVoiceButton.IsEnabled = canJoinSelected && !_session.IsBusy;
-            JoinVoiceButton.Background = NeoMumbleThemeHelper.CreateBrush(
-                NeoMumbleThemeHelper.GetSemanticBlue(theme));
-            JoinVoiceIcon.Glyph = "\uE717";
-            JoinVoiceText.Text = "Join Voice";
-            ToolTipService.SetToolTip(JoinVoiceButton, "Join selected voice channel");
-        }
+        JoinVoiceButton.Visibility = inVoice ? Visibility.Collapsed : Visibility.Visible;
+        JoinVoiceButton.IsEnabled = selectedChannel is not null && !_session.IsBusy;
     }
 
     private void AudioMeterTimer_Tick(DispatcherQueueTimer sender, object args)
@@ -1399,7 +1427,7 @@ public sealed partial class MainWindow : Window
 
         if (_preferencesWindow is not null)
         {
-            bool showInputTab = _preferencesWindow.View.SelectedTab == PreferencesTab.Input;
+            bool showInputTab = _preferencesWindow.View.SelectedTab == PreferencesTab.Audio;
             float prefsLevel = !showInputTab
                 ? 0f
                 : (inCallActive && hardMuted ? Math.Max(mutedMonitorLevel, previewLevel) : snapshot.Level);
@@ -1429,6 +1457,21 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private readonly JsonBookmarkStore _recentStore = new(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Mumbo", "recent-servers.json"));
+
+    private void RecordRecent(ServerBookmark server, bool remove = false)
+    {
+        try
+        {
+            _recentStore.Save(RecentServers.Update(_recentStore.Load(), server, remove));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ToastBanner.Show(ToastKind.Error, "Could not update recent servers", ex.Message);
+        }
+    }
+
     private void SyncWelcomeServers()
     {
         var items = _session.Bookmarks
@@ -1442,14 +1485,7 @@ public sealed partial class MainWindow : Window
 
         WelcomeView.SetFavouriteServers(items);
 
-        if (_session.ActiveBookmark is ServerBookmark active)
-        {
-            WelcomeView.SetRecentServers([new WelcomeServerItem(active, _session.LatencyMs)]);
-        }
-        else
-        {
-            WelcomeView.SetRecentServers(Array.Empty<WelcomeServerItem>());
-        }
+        WelcomeView.SetRecentServers(_recentStore.Load());
     }
 
     private void SyncToastBanner()
@@ -1500,6 +1536,16 @@ public sealed partial class MainWindow : Window
         {
             view.SetDeviceStatus(_session.AudioDeviceStatusMessage, isError: false, isSuccess: true);
         }
+    }
+
+    private void SyncPreferencesSocialLists()
+    {
+        if (_preferencesWindow is null || _isClosed)
+        {
+            return;
+        }
+
+        _preferencesWindow.View.UpdateSocialLists(_session.SocialLists);
     }
 
     private void SyncMixerParticipants()
@@ -1743,8 +1789,58 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void E2eeSettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var dialog = new E2eeSettingsDialog(_session);
+            await ShowDialogSafeAsync(dialog);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "E2EE settings error", ex.Message);
+            }
+        }
+    }
+
+    private async void ModerationConsoleButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        string? baseUrl = _session.ActiveBookmark?.BaseUrl;
+        if (string.IsNullOrWhiteSpace(baseUrl))
+        {
+            ToastBanner.Show(ToastKind.Error, "Moderation Console unavailable", "Connect to a server first.");
+            return;
+        }
+
+        try
+        {
+            var apiClient = new MumboApiClient(baseUrl);
+            var dialog = new ModerationConsoleDialog(apiClient, _session.Channels, _session.ActiveChannelId);
+            await ShowDialogSafeAsync(dialog);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Moderation Console error", ModerationErrorFormatter.FormatError(ex));
+            }
+        }
+    }
+
     private void PreferencesButton_Click(object sender, RoutedEventArgs e) =>
-        OpenPreferencesWindow(PreferencesTab.Input);
+        OpenPreferencesWindow(PreferencesTab.Audio);
 
     private async void LoopbackStopButton_Click(object sender, RoutedEventArgs e)
     {
@@ -1867,6 +1963,7 @@ public sealed partial class MainWindow : Window
         try
         {
             await _session.ConnectAsync(bookmark);
+            RecordRecent(bookmark);
         }
         catch (Exception ex)
         {
@@ -1892,11 +1989,11 @@ public sealed partial class MainWindow : Window
             BaseUrl: request.BaseUrl,
             Identity: request.Identity,
             DisplayName: request.DisplayName);
-        _session.AddOrUpdateBookmark(bookmark);
 
         try
         {
             await _session.ConnectAsync(bookmark);
+            RecordRecent(bookmark);
         }
         catch (Exception ex)
         {
@@ -1931,15 +2028,27 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void WelcomeView_DeleteFavouriteRequested(object? sender, ServerBookmark bookmark)
+    private async void WelcomeView_DeleteFavouriteRequested(object? sender, ServerBookmark bookmark)
     {
+        var confirm = new ContentDialog
+        {
+            Title = "Remove favourite?",
+            Content = $"Remove “{bookmark.Name}” from your favourite servers?",
+            PrimaryButtonText = "Remove",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        if (await ShowDialogSafeAsync(confirm) != ContentDialogResult.Primary)
+        {
+            return;
+        }
         _session.RemoveBookmark(bookmark.Id);
         SyncWelcomeServers();
     }
 
     private void WelcomeView_DeleteRecentRequested(object? sender, ServerBookmark bookmark)
     {
-        _session.RemoveBookmark(bookmark.Id);
+        RecordRecent(bookmark, remove: true);
         SyncWelcomeServers();
     }
 
@@ -1947,7 +2056,7 @@ public sealed partial class MainWindow : Window
         await ShowVadOnboardingDialogAsync();
 
     private void WelcomeView_OpenPreferencesRequested(object? sender, EventArgs e) =>
-        OpenPreferencesWindow(PreferencesTab.Input);
+        OpenPreferencesWindow(PreferencesTab.Audio);
 
     // -------------------------------------------------------------------------
     // ChannelTreePane & MessagesPane Handlers
@@ -1966,6 +2075,32 @@ public sealed partial class MainWindow : Window
     {
         _session.SelectedChannelId = channel.Id;
         await JoinChannelSafeAsync(channel.Id);
+        if (_isCompactLayout && _session.ActiveChannelId == channel.Id)
+        {
+            _compactShowingMessages = true;
+            ApplyWorkspaceSplitLayout();
+        }
+    }
+
+    private async void ChannelTreePane_ChannelInfoRequested(object? sender, Channel channel)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var dialog = ChannelInfoDialog.FromStore(_session, channel);
+            await ShowDialogSafeAsync(dialog);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Channel info error", ex.Message);
+            }
+        }
     }
 
     private async void ChannelTreePane_ChannelEditRequested(object? sender, Channel channel)
@@ -2051,6 +2186,85 @@ public sealed partial class MainWindow : Window
         }
 
         _session.SetParticipantLocalMuted(participant.Identity, !participant.IsLocalMuted);
+    }
+
+    private void ChannelTreePane_ParticipantFriendToggleRequested(object? sender, ParticipantState participant)
+    {
+        if (_isClosed || participant.IsLocal)
+        {
+            return;
+        }
+
+        _session.ToggleFriend(participant.Identity, participant.DisplayName);
+    }
+
+    private void ChannelTreePane_ParticipantIgnoreToggleRequested(object? sender, ParticipantState participant)
+    {
+        if (_isClosed || participant.IsLocal)
+        {
+            return;
+        }
+
+        _session.ToggleIgnored(participant.Identity, participant.DisplayName);
+    }
+
+    private async void ChannelTreePane_ParticipantEditAliasNoteRequested(object? sender, ParticipantState participant)
+    {
+        if (_isClosed || participant.IsLocal)
+        {
+            return;
+        }
+
+        await OpenSocialEditAliasDialogAsync(participant.Identity, participant.DisplayName, preferredXamlRoot: null);
+    }
+
+    private async Task OpenSocialEditAliasDialogAsync(
+        string userIdentity,
+        string? displayName,
+        XamlRoot? preferredXamlRoot)
+    {
+        if (_isClosed || _isDialogOpen)
+        {
+            return;
+        }
+
+        XamlRoot? targetRoot = preferredXamlRoot ?? RootGrid.XamlRoot;
+        if (targetRoot is null)
+        {
+            return;
+        }
+
+        SocialEntry? existing = _session.GetSocialEntry(userIdentity);
+        var dialog = new SocialEditAliasDialog(
+            userIdentity: userIdentity,
+            displayName: displayName ?? existing?.LastKnownDisplayName ?? userIdentity,
+            currentAlias: existing?.Alias,
+            currentNote: existing?.Note)
+        {
+            XamlRoot = targetRoot,
+        };
+
+        _isDialogOpen = true;
+        try
+        {
+            ContentDialogResult result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary && dialog.ShouldSave)
+            {
+                _session.SetLocalAliasAndNote(userIdentity, dialog.ResultAlias, dialog.ResultNote, displayName);
+            }
+            else if (result == ContentDialogResult.Secondary && dialog.ShouldClear)
+            {
+                _session.SetLocalAliasAndNote(userIdentity, null, null, displayName);
+            }
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Alias dialog error", ex.Message);
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
     }
 
     private async void MessagesPane_MessageWithAttachmentsSubmitted(object? sender, MessageSubmitRequest request)
@@ -2325,6 +2539,139 @@ public sealed partial class MainWindow : Window
         _session.EnqueueEagerOriginalDownloads([attachmentId]);
     }
 
+    private void MessagesPane_SenderProfileRequested(object? sender, SenderProfileRequestedEventArgs e)
+    {
+        if (_isClosed || string.IsNullOrWhiteSpace(e.SenderIdentity))
+        {
+            return;
+        }
+
+        ShowUserProfileInspectorFlyout(e.SenderIdentity, e.SenderDisplayName, e.AnchorElement);
+    }
+
+    private void ChannelTreePane_ParticipantProfileRequested(
+        object? sender,
+        ParticipantProfileRequestedEventArgs e)
+    {
+        if (_isClosed || e.Participant is null || string.IsNullOrWhiteSpace(e.Participant.Identity))
+        {
+            return;
+        }
+
+        ShowUserProfileInspectorFlyout(
+            e.Participant.Identity,
+            e.Participant.DisplayName,
+            e.AnchorElement,
+            e.Participant);
+    }
+
+    private void ShowUserProfileInspectorFlyout(
+        string userId,
+        string? fallbackDisplayName,
+        FrameworkElement anchorElement,
+        ParticipantState? knownParticipant = null)
+    {
+        bool isSelf = string.Equals(userId, _session.ActiveBookmark?.Identity, StringComparison.Ordinal);
+        ParticipantState? participant = knownParticipant ?? FindParticipantByIdentity(userId);
+        ParticipantAudioPreference pref = _session.GetParticipantAudioPreference(userId);
+        UserProfile? cachedProfile = _session.GetCachedUserProfile(userId);
+
+        string displayName = !string.IsNullOrWhiteSpace(fallbackDisplayName)
+            ? fallbackDisplayName
+            : (participant?.DisplayName ?? userId);
+
+        var inspector = new UserProfileInspectorFlyout
+        {
+            ShowMessageAction = false,
+            ShowMixerAction = !isSelf,
+            ShowResetBioAction = !isSelf && _session.IsConnected,
+            LoadProfileAsync = (id, ct) => _session.FetchUserProfileAsync(id, forceRefresh: false, ct),
+            LoadAvatarAsync = (id, etag, ct) => _session.LoadUserAvatarBytesAsync(id, etag, ct),
+        };
+
+        var flyout = new Flyout { Content = inspector };
+
+        inspector.VolumeChanged += (_, args) =>
+            _session.SetParticipantVolume(args.ParticipantIdentity, args.VolumeLinear);
+        inspector.LocalMuteChanged += (_, args) =>
+            _session.SetParticipantLocalMuted(args.ParticipantIdentity, args.IsLocalMuted);
+        inspector.OpenInMixerRequested += (_, args) =>
+        {
+            flyout.Hide();
+            OpenAudioMixerWindow(args.ParticipantIdentity);
+        };
+        inspector.ResetBioRequested += async (_, args) =>
+        {
+            flyout.Hide();
+            await OpenAdminResetBioDialogAsync(args.ParticipantIdentity, args.DisplayName);
+        };
+
+        inspector.Configure(new UserProfileInspectorTarget(
+            UserId: userId,
+            DisplayName: displayName,
+            IsSelf: isSelf,
+            IsTalking: participant?.IsSpeaking == true && participant.IsMuted == false && participant.IsServerMuted == false && participant.IsServerDeafened == false,
+            IsPrioritySpeaker: false,
+            IsMuted: participant?.IsMuted == true || participant?.IsServerMuted == true,
+            IsDeafened: participant?.IsDeafened == true || participant?.IsServerDeafened == true,
+            VolumeLinear: pref.Volume,
+            IsLocalMuted: pref.IsLocalMuted,
+            AvatarETag: cachedProfile?.AvatarETag,
+            InitialProfile: cachedProfile));
+
+        flyout.ShowAt(anchorElement);
+    }
+
+    private ParticipantState? FindParticipantByIdentity(string identity)
+    {
+        foreach (IReadOnlyList<ParticipantState> list in _session.ParticipantsByChannel.Values)
+        {
+            foreach (ParticipantState p in list)
+            {
+                if (string.Equals(p.Identity, identity, StringComparison.Ordinal))
+                {
+                    return p;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private async Task OpenAdminResetBioDialogAsync(string targetUserId, string targetDisplayName)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        _isDialogOpen = true;
+        try
+        {
+            var dialog = new AdminResetBioDialog
+            {
+                XamlRoot = RootGrid.XamlRoot,
+                ResetHandler = (id, reason, adminToken, ct) =>
+                    _session.AdminResetUserBioAsync(id, reason, adminToken, ct),
+            };
+            dialog.Configure(targetUserId, targetDisplayName);
+
+            ContentDialogResult result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary && dialog.ResultResponse is not null)
+            {
+                ToastBanner.Show(ToastKind.Success, "Bio reset", $"Cleared bio for @{targetUserId}.");
+            }
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Bio reset error", ex.Message);
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
+    }
+
     private void AttachmentCache_OriginalDownloadStateChanged(
         object? sender,
         OriginalDownloadStateChangedEventArgs e)
@@ -2356,6 +2703,7 @@ public sealed partial class MainWindow : Window
 
         switch (QuickLookOpenGate.Evaluate(initialState))
         {
+            case QuickLookOpenGateDecision.BlockedExpired:
             case QuickLookOpenGateDecision.BlockedDownloading:
                 return;
 
@@ -2403,7 +2751,11 @@ public sealed partial class MainWindow : Window
                 originBounds: request.OriginBounds,
                 preloadedBytesProvider: id => _session.TryGetCachedAttachmentOriginal(id, out byte[]? data) ? data : null,
                 dimensionsProvider: _session.ResolveAttachmentDimensions,
-                preloadedFilePathProvider: id => _session.TryGetCachedAttachmentOriginalPath(id, out string? path) ? path : null);
+                preloadedFilePathProvider: id => _session.TryGetCachedAttachmentOriginalPath(id, out string? path) ? path : null,
+                loadLiveVideoFileAsync: (id, ct) => _session.LoadLiveVideoFileAsync(id, ct),
+                shouldMuteLivePhotoByDefault: () => _session.ShouldMuteLivePhotoByDefault(isHoverTriggered: false),
+                retentionPolicyProvider: () => _session.ServerInfo?.RetentionPolicy,
+                originalStateProvider: _session.GetOriginalDownloadState);
             await ShowDialogSafeAsync(dialog);
         }
         finally
@@ -2493,6 +2845,9 @@ public sealed partial class MainWindow : Window
             _session.AudioQualityProfile);
         view.UpdateInputDevices(_session.InputDevices, _session.SelectedInputDeviceId);
         view.UpdateOutputDevices(_session.OutputDevices, _session.SelectedOutputDeviceId);
+        view.UpdateSocialLists(_session.SocialLists);
+        view.SetAudioRackState(_audioRackState);
+        view.SetAppearancePreferences(_appearancePrefs);
         view.UpdateLoopbackState(
             mode: _session.LoopbackMode,
             gain: _session.LoopbackGain,
@@ -2513,6 +2868,26 @@ public sealed partial class MainWindow : Window
                 SelectedOutputId: _session.SelectedOutputDeviceId);
         };
 
+        string? selfIdentity = _session.ActiveBookmark?.Identity;
+        bool canEditProfile = _session.IsConnected && !string.IsNullOrWhiteSpace(_session.ActiveChannelId) && !string.IsNullOrWhiteSpace(selfIdentity);
+        view.WindowHandleProvider = () => WindowNative.GetWindowHandle(window);
+        view.LoadProfileAsync = (id, ct) => _session.FetchUserProfileAsync(id, forceRefresh: true, ct);
+        view.SaveProfileAsync = (name, bio, ct) => _session.UpdateSelfProfileAsync(name, bio, ct);
+        view.UploadAvatarAsync = (data, mime, ct) => _session.UploadSelfAvatarAsync(data, mime, ct);
+        view.RemoveAvatarAsync = ct => _session.DeleteSelfAvatarAsync(ct);
+        view.LoadAvatarAsync = (id, etag, ct) => _session.LoadUserAvatarBytesAsync(id, etag, ct);
+        view.SetProfileContext(
+            selfIdentity,
+            _session.ActiveBookmark?.DisplayName,
+            canEditProfile,
+            selfIdentity is not null ? _session.GetCachedUserProfile(selfIdentity) : null);
+        view.SetAccountContext(
+            selfIdentity,
+            _session.ActiveBookmark?.DisplayName,
+            _session.ActiveBookmark?.BaseUrl,
+            _session.IsConnected);
+        ApplyThemeToWindow(window, _appearancePrefs.ThemeMode);
+
         view.SelectedTabChanged += PreferencesView_SelectedTabChanged;
         view.SetNotificationPreferences(_notificationPreferences);
         view.NotificationPreferencesChanged += PreferencesView_NotificationPreferencesChanged;
@@ -2528,10 +2903,24 @@ public sealed partial class MainWindow : Window
         view.LoopbackModeChanged += PreferencesView_LoopbackModeChanged;
         view.LoopbackStopRequested += PreferencesView_LoopbackStopRequested;
         view.LoopbackGainChanged += PreferencesView_LoopbackGainChanged;
+        view.SocialRemoveFriendRequested += PreferencesView_SocialRemoveFriendRequested;
+        view.SocialUnignoreRequested += PreferencesView_SocialUnignoreRequested;
+        view.SocialEditAliasNoteRequested += PreferencesView_SocialEditAliasNoteRequested;
+        view.SocialRemoveEntryRequested += PreferencesView_SocialRemoveEntryRequested;
+        view.AudioRackChanged += PreferencesView_AudioRackChanged;
+        view.AppearancePreferencesChanged += PreferencesView_AppearancePreferencesChanged;
+        view.OpenAudioMixerRequested += PreferencesView_OpenAudioMixerRequested;
+        view.ResetPreferencesRequested += PreferencesView_ResetPreferencesRequested;
 
         window.Closed += (_, _) =>
         {
             view.RefreshDevicesAsync = null;
+            view.WindowHandleProvider = null;
+            view.LoadProfileAsync = null;
+            view.SaveProfileAsync = null;
+            view.UploadAvatarAsync = null;
+            view.RemoveAvatarAsync = null;
+            view.LoadAvatarAsync = null;
             view.SelectedTabChanged -= PreferencesView_SelectedTabChanged;
             view.NotificationPreferencesChanged -= PreferencesView_NotificationPreferencesChanged;
             view.InputDeviceSelected -= PreferencesView_InputDeviceSelected;
@@ -2546,6 +2935,14 @@ public sealed partial class MainWindow : Window
             view.LoopbackModeChanged -= PreferencesView_LoopbackModeChanged;
             view.LoopbackStopRequested -= PreferencesView_LoopbackStopRequested;
             view.LoopbackGainChanged -= PreferencesView_LoopbackGainChanged;
+            view.SocialRemoveFriendRequested -= PreferencesView_SocialRemoveFriendRequested;
+            view.SocialUnignoreRequested -= PreferencesView_SocialUnignoreRequested;
+            view.SocialEditAliasNoteRequested -= PreferencesView_SocialEditAliasNoteRequested;
+            view.SocialRemoveEntryRequested -= PreferencesView_SocialRemoveEntryRequested;
+            view.AudioRackChanged -= PreferencesView_AudioRackChanged;
+            view.AppearancePreferencesChanged -= PreferencesView_AppearancePreferencesChanged;
+            view.OpenAudioMixerRequested -= PreferencesView_OpenAudioMixerRequested;
+            view.ResetPreferencesRequested -= PreferencesView_ResetPreferencesRequested;
 
             if (ReferenceEquals(_preferencesWindow, window))
             {
@@ -2589,7 +2986,7 @@ public sealed partial class MainWindow : Window
 
     private void SyncPreferencesMicPreviewLease(PreferencesView view)
     {
-        bool shouldHold = view.SelectedTab == PreferencesTab.Input;
+        bool shouldHold = view.SelectedTab == PreferencesTab.Audio;
         if (shouldHold && !_preferencesHoldsMicPreview)
         {
             _preferencesHoldsMicPreview = true;
@@ -2612,6 +3009,163 @@ public sealed partial class MainWindow : Window
         }
 
         SyncPreferencesMicPreviewLease(_preferencesWindow.View);
+    }
+
+    private void PreferencesView_SocialRemoveFriendRequested(object? sender, string userId)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _session.SetFriend(userId, isFriend: false);
+    }
+
+    private void PreferencesView_SocialUnignoreRequested(object? sender, string userId)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _session.SetIgnored(userId, isIgnored: false);
+    }
+
+    private async void PreferencesView_SocialEditAliasNoteRequested(object? sender, SocialEntry entry)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        await OpenSocialEditAliasDialogAsync(
+            entry.UserId,
+            entry.LastKnownDisplayName,
+            preferredXamlRoot: _preferencesWindow?.View.XamlRoot);
+    }
+
+    private void PreferencesView_SocialRemoveEntryRequested(object? sender, string userId)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _session.RemoveSocialEntry(userId);
+    }
+
+    private void PreferencesView_AudioRackChanged(object? sender, AudioPluginRackState state)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _audioRackState = state.Clone().Normalize();
+        try
+        {
+            _audioRackStore.SaveRack(_audioRackState);
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Rack save failed", ex.Message);
+        }
+
+        _audioMixerWindow?.View.SetActiveRackPreset(_audioRackState.ActivePresetId, _audioRackState.ActiveSlotCount);
+    }
+
+    private void PreferencesView_AppearancePreferencesChanged(object? sender, AudioAppearancePreferences preferences)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _appearancePrefs = preferences.Normalized();
+        try
+        {
+            _audioRackStore.SaveAppearance(_appearancePrefs);
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Preferences save failed", ex.Message);
+        }
+
+        ApplyThemeMode(_appearancePrefs.ThemeMode);
+    }
+
+    private void PreferencesView_OpenAudioMixerRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        OpenAudioMixerWindow();
+    }
+
+    private void PreferencesView_ResetPreferencesRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _appearancePrefs = AudioAppearancePreferences.CreateDefault();
+        _audioRackState = AudioPluginRackState.CreateDefault();
+
+        try
+        {
+            _audioRackStore.SaveAppearance(_appearancePrefs);
+            _audioRackStore.SaveRack(_audioRackState);
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Reset failed", ex.Message);
+            return;
+        }
+
+        ApplyThemeMode(_appearancePrefs.ThemeMode);
+        _preferencesWindow?.View.SetAppearancePreferences(_appearancePrefs);
+        _preferencesWindow?.View.SetAudioRackState(_audioRackState);
+        _audioMixerWindow?.View.SetActiveRackPreset(_audioRackState.ActivePresetId, _audioRackState.ActiveSlotCount);
+        ToastBanner.Show(ToastKind.Info, "Preferences reset", "Appearance, advanced, and DSP rack settings restored to defaults.");
+    }
+
+    private void ApplyThemeMode(AppThemeMode mode)
+    {
+        ElementTheme elementTheme = mode switch
+        {
+            AppThemeMode.Light => ElementTheme.Light,
+            AppThemeMode.Dark => ElementTheme.Dark,
+            _ => ElementTheme.Default,
+        };
+
+        RootGrid.RequestedTheme = elementTheme;
+        if (_preferencesWindow is not null)
+        {
+            ApplyThemeToWindow(_preferencesWindow, mode);
+        }
+
+        if (_audioMixerWindow is not null)
+        {
+            ApplyThemeToWindow(_audioMixerWindow, mode);
+        }
+
+        ApplyBrandLogos();
+    }
+
+    private static void ApplyThemeToWindow(Window window, AppThemeMode mode)
+    {
+        if (window.Content is FrameworkElement root)
+        {
+            root.RequestedTheme = mode switch
+            {
+                AppThemeMode.Light => ElementTheme.Light,
+                AppThemeMode.Dark => ElementTheme.Dark,
+                _ => ElementTheme.Default,
+            };
+        }
     }
 
     private async void PreferencesView_LoopbackModeChanged(object? sender, LoopbackMode mode)
@@ -2899,6 +3453,8 @@ public sealed partial class MainWindow : Window
         view.ShowsBackButton = false;
         view.SetRemoteUsers(_session.Participants);
         view.SetAudioMonitorStatus(_session.VoiceState == VoiceConnectionState.Connected, _localMicPreviewLeaseCount > 0);
+        view.SetActiveRackPreset(_audioRackState.ActivePresetId, _audioRackState.ActiveSlotCount);
+        ApplyThemeToWindow(window, _appearancePrefs.ThemeMode);
         if (!string.IsNullOrWhiteSpace(focusParticipantIdentity))
         {
             view.SelectTrack(focusParticipantIdentity);
@@ -2906,11 +3462,15 @@ public sealed partial class MainWindow : Window
 
         view.TrackChanged += MixerView_TrackChanged;
         view.ResetRequested += MixerView_ResetRequested;
+        view.PresetChanged += MixerView_PresetChanged;
+        view.EditRackRequested += MixerView_EditRackRequested;
 
         window.Closed += (_, _) =>
         {
             view.TrackChanged -= MixerView_TrackChanged;
             view.ResetRequested -= MixerView_ResetRequested;
+            view.PresetChanged -= MixerView_PresetChanged;
+            view.EditRackRequested -= MixerView_EditRackRequested;
 
             if (ReferenceEquals(_audioMixerWindow, window))
             {
@@ -2976,6 +3536,41 @@ public sealed partial class MainWindow : Window
                 _session.SetParticipantLocalMuted(identity, e.IsMutedOrBypassed);
             }
         }
+    }
+
+    private void MixerView_EditRackRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        OpenPreferencesWindow(PreferencesTab.Rack);
+    }
+
+    private void MixerView_PresetChanged(object? sender, string presetName)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        if (!_audioRackState.ApplyPreset(presetName))
+        {
+            return;
+        }
+
+        try
+        {
+            _audioRackStore.SaveRack(_audioRackState);
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Preset save failed", ex.Message);
+        }
+
+        _preferencesWindow?.View.SetAudioRackState(_audioRackState);
+        _audioMixerWindow?.View.SetActiveRackPreset(_audioRackState.ActivePresetId, _audioRackState.ActiveSlotCount);
     }
 
     private void MixerView_ResetRequested(object? sender, EventArgs e)
@@ -3150,15 +3745,62 @@ public sealed partial class MainWindow : Window
             ForceReleaseLocalMicPreview();
             await _session.JoinChannelAsync(channelId);
         }
+        catch (MumboApiException ex)
+            when (ChannelPasswordPromptValidator.IsPasswordChallengeError((int)ex.StatusCode, ex.ErrorCode))
+        {
+            Channel? channel = _session.Channels
+                .FirstOrDefault(c => string.Equals(c.Id, channelId, StringComparison.Ordinal));
+            if (channel is not null && !_isClosed)
+            {
+                string message = ChannelPasswordPromptValidator.FormatChallengeMessage(
+                    (int)ex.StatusCode,
+                    ex.ErrorCode,
+                    channel.Name);
+                string? password = await ShowChannelPasswordPromptAsync(channel, message);
+                // Clear transient password immediately; server join-token password field is not yet supported in JoinTokenRequest.
+                if (password is not null)
+                {
+                    password = null;
+                    ToastBanner.Show(
+                        ToastKind.Info,
+                        "Password join pending",
+                        "Password prompt submitted; server join-token password support is pending on Windows.");
+                }
+            }
+        }
         catch
         {
             // Error toast is already surfaced by MumboSessionStore.
         }
     }
 
+    /// <summary>
+    /// Displays <see cref="ChannelPasswordPromptDialog"/> for a password-protected channel.
+    /// Returns the transient password once if submitted, or <see langword="null"/> if cancelled.
+    /// </summary>
+    internal async Task<string?> ShowChannelPasswordPromptAsync(
+        Channel channel,
+        string? errorMessage = null,
+        string primaryButtonText = "Join",
+        string? subtitle = null)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return null;
+        }
+
+        var prompt = new ChannelPasswordPromptDialog(
+            channelName: channel.Name,
+            errorMessage: errorMessage,
+            primaryButtonText: primaryButtonText,
+            subtitle: subtitle);
+        _ = await ShowDialogSafeAsync(prompt);
+        return prompt.TakeSubmittedPassword();
+    }
+
     private void RootGrid_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (!_session.IsConnected || ChannelTreePane.Visibility != Visibility.Visible)
+        if (!_session.IsConnected || SidebarPane.Visibility != Visibility.Visible)
         {
             return;
         }
@@ -3324,42 +3966,19 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            string targetName = _session.Channels
-                .FirstOrDefault(c => string.Equals(c.Id, targetChannelId, StringComparison.Ordinal))?.Name
-                ?? targetChannelId;
-            var passwordBox = new PasswordBox
-            {
-                PlaceholderText = "Channel password",
-            };
-            AutomationProperties.SetName(passwordBox, "Target channel password");
-
-            var panel = new StackPanel { Spacing = 8, MinWidth = 300 };
-            panel.Children.Add(new TextBlock
-            {
-                Text = result.IsInvalidPassword
-                    ? "Incorrect password. Please try again."
-                    : $"Enter the password for \"{targetName}\" to move {displayName}.",
-                TextWrapping = TextWrapping.Wrap,
-            });
-            panel.Children.Add(passwordBox);
-
-            var prompt = new ContentDialog
-            {
-                Title = "Channel Password Required",
-                Content = panel,
-                PrimaryButtonText = "Move",
-                CloseButtonText = "Cancel",
-                DefaultButton = ContentDialogButton.Primary,
-                XamlRoot = RootGrid.XamlRoot,
-            };
-
-            if (await ShowDialogSafeAsync(prompt) != ContentDialogResult.Primary)
-            {
-                return;
-            }
-
-            password = passwordBox.Password;
-            passwordBox.Password = string.Empty;
+            Channel? targetChannel = _session.Channels
+                .FirstOrDefault(c => string.Equals(c.Id, targetChannelId, StringComparison.Ordinal));
+            string targetName = targetChannel?.Name ?? targetChannelId;
+            string promptMessage = result.IsInvalidPassword
+                ? ChannelPasswordPromptValidator.FormatChallengeMessage(403, "invalid_channel_password", targetName)
+                : $"Enter the password for \"{targetName}\" to move {displayName}.";
+            var prompt = new ChannelPasswordPromptDialog(
+                channelName: targetName,
+                errorMessage: result.IsInvalidPassword ? promptMessage : null,
+                primaryButtonText: "Move",
+                subtitle: $"Enter the password for \"{targetName}\" to move {displayName}.");
+            _ = await ShowDialogSafeAsync(prompt);
+            password = prompt.TakeSubmittedPassword();
             if (string.IsNullOrEmpty(password))
             {
                 return;
