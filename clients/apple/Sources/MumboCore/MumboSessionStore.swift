@@ -242,6 +242,7 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var chatHistoryHasMoreByChannel: [String: Bool] = [:]
     @Published public private(set) var isLoadingChatHistoryByChannel: Set<String> = []
     @Published public private(set) var directMessagesByPeer: [String: [MumboChatMessage]] = [:]
+    @Published public private(set) var directConversations: [MumboDirectConversation] = []
     @Published public private(set) var directHistoryCursorByPeer: [String: String] = [:]
     @Published public private(set) var directHistoryHasMoreByPeer: [String: Bool] = [:]
     @Published public private(set) var unreadCountsByChannel: [String: Int] = [:]
@@ -251,6 +252,10 @@ public final class MumboSessionStore: ObservableObject {
     /// gated by `preferences.notificationsEnabled && preferences.notificationPreferences.chatMention`,
     /// self-suppression, and `ignoredParticipantIDs`.
     public var onMentionNotification: ((MumboChatMessage, String) -> Void)?
+    /// Optional hook invoked when an incoming 1:1 direct message arrives while unfocused,
+    /// gated by `preferences.notificationsEnabled && preferences.notificationPreferences.directMessage`,
+    /// self-suppression, and `ignoredParticipantIDs`.
+    public var onDirectMessageNotification: ((MumboChatMessage, String) -> Void)?
     @Published public private(set) var channelReadCursorsByChannel: [String: [MumboReadCursor]] = [:]
     @Published public private(set) var directReadCursorsByPeer: [String: MumboDirectReadCursor] = [:]
     @Published public private(set) var directPeerReceiptsByPeer: [String: MumboPeerReadReceipt] = [:]
@@ -269,6 +274,7 @@ public final class MumboSessionStore: ObservableObject {
     public let avatarCache: MumboAvatarCache
     private var seenClientMsgKeysByChannel: [String: Set<String>] = [:]
     private var seenClientMsgKeysByPeer: [String: Set<String>] = [:]
+    private var directConversationsMutationGeneration: UInt64 = 0
     private var seenTextStreamKeysByChannel: [String: Set<String>] = [:]
     private var unreadTracker = MumboUnreadTracker()
     private var lastReportedChannelCursorByChannel: [String: (id: String, seq: UInt64?)] = [:]
@@ -1349,25 +1355,10 @@ public final class MumboSessionStore: ObservableObject {
         return messages.filter { !shouldSuppressMessage(from: $0.senderID) }
     }
 
-    /// Returns merged chronological channel chat plus any cross-channel direct message cards
-    /// (excluding ignored users) for rendering inside `MessagesView`.
+    /// Returns public channel messages only (excluding ignored users).
+    /// Cross-channel 1:1 direct messages are isolated in `directMessages(for:)` and never merged here.
     public func timelineMessages(for channelID: String) -> [MumboChatMessage] {
-        let channelMsgs = chatMessages(for: channelID)
-        let pmMsgs = directMessagesByPeer.values
-            .flatMap { $0 }
-            .filter { !shouldSuppressMessage(from: $0.senderID) }
-        if pmMsgs.isEmpty {
-            return channelMsgs
-        }
-        return (channelMsgs + pmMsgs).sorted { lhs, rhs in
-            if lhs.sentAt != rhs.sentAt {
-                return lhs.sentAt < rhs.sentAt
-            }
-            if let lSeq = lhs.seq, let rSeq = rhs.seq, lSeq != rSeq {
-                return lSeq < rSeq
-            }
-            return lhs.clientMsgID < rhs.clientMsgID
-        }
+        chatMessages(for: channelID)
     }
 
     public func unreadCount(forChannel channelID: String) -> Int {
@@ -2056,6 +2047,20 @@ public final class MumboSessionStore: ObservableObject {
         unreadCountsByChannel = unreadTracker.channelCounts
         unreadMentionCountsByChannel = unreadTracker.channelMentionCounts
         directUnreadCountsByPeer = unreadTracker.directPeerCounts
+        if !directConversations.isEmpty {
+            var changed = false
+            let updated = directConversations.map { conv -> MumboDirectConversation in
+                let targetUnread = directUnreadCountsByPeer[conv.peerIdentity] ?? 0
+                if conv.unreadCount != targetUnread {
+                    changed = true
+                    return conv.updating(unreadCount: targetUnread)
+                }
+                return conv
+            }
+            if changed {
+                directConversations = updated
+            }
+        }
     }
 
     public func textStreamEvents(for channelID: String) -> [MumboTextMessage] {
@@ -2598,6 +2603,8 @@ public final class MumboSessionStore: ObservableObject {
         chatHistoryHasMoreByChannel = [:]
         isLoadingChatHistoryByChannel = []
         directMessagesByPeer = [:]
+        directConversations = []
+        directConversationsMutationGeneration = 0
         directHistoryCursorByPeer = [:]
         directHistoryHasMoreByPeer = [:]
         unreadCountsByChannel = [:]
@@ -3009,7 +3016,9 @@ public final class MumboSessionStore: ObservableObject {
                     if let focusedPeer = self.focusedDirectPeerID?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !focusedPeer.isEmpty {
                         await self.refreshDirectReadCursor(peerIdentity: focusedPeer, expectedSwitchGeneration: generation)
+                        guard !Task.isCancelled, self.channelSwitchGeneration == generation else { return }
                     }
+                    _ = await self.refreshDirectConversations(expectedSwitchGeneration: generation)
                 }
 
                 self.ttsAnnouncer.announce(.channelJoined, text: "Joined \(channel.name)")
@@ -3942,6 +3951,79 @@ public final class MumboSessionStore: ObservableObject {
         chatMessagesByChannel[channelID] = list
     }
 
+    /// Loads the caller's 1:1 direct-message conversation inbox (`GET /api/v1/direct-messages`).
+    /// Never logs peer identities, previews, or response payloads.
+    @discardableResult
+    public func refreshDirectConversations(
+        limit: Int = 50,
+        expectedSwitchGeneration: UInt64? = nil
+    ) async -> Bool {
+        guard let apiClient, let token = activeJoinToken else { return false }
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let expectedMutationGen = directConversationsMutationGeneration
+        do {
+            let response = try await apiClient.listDirectConversations(
+                limit: limit,
+                bearerToken: token
+            )
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            if let expectedSwitchGeneration, channelSwitchGeneration != expectedSwitchGeneration {
+                return false
+            }
+            var mergedByPeer = Dictionary(uniqueKeysWithValues: response.conversations.map { ($0.peerIdentity, $0) })
+            let mutatedDuringFetch = (directConversationsMutationGeneration != expectedMutationGen)
+            if mutatedDuringFetch {
+                // Preserve any newer real-time SSE or optimistic sends received while GET was in flight.
+                for local in directConversations {
+                    if let remote = mergedByPeer[local.peerIdentity] {
+                        let localDate = local.lastMessageDate
+                        let remoteDate = remote.lastMessageDate
+                        if let localDate, let remoteDate, localDate > remoteDate {
+                            mergedByPeer[local.peerIdentity] = local
+                        } else if local.lastMessageSeq > remote.lastMessageSeq {
+                            mergedByPeer[local.peerIdentity] = local
+                        }
+                    } else {
+                        mergedByPeer[local.peerIdentity] = local
+                    }
+                }
+            }
+            let sorted = MumboDirectMessagePolicy.sortConversations(Array(mergedByPeer.values))
+            for conv in sorted {
+                let effectiveUnread: Int
+                if focusedDirectPeerID == conv.peerIdentity || ignoredParticipantIDs.contains(conv.peerIdentity) {
+                    effectiveUnread = 0
+                } else if mutatedDuringFetch {
+                    effectiveUnread = max(conv.unreadCount, unreadTracker.count(forDirectPeer: conv.peerIdentity))
+                } else {
+                    effectiveUnread = max(0, conv.unreadCount)
+                }
+                unreadTracker.setDirectPeerCount(effectiveUnread, for: conv.peerIdentity)
+            }
+            directConversations = sorted.map { conv in
+                let effectiveUnread = unreadTracker.count(forDirectPeer: conv.peerIdentity)
+                return conv.updating(unreadCount: effectiveUnread)
+            }
+            syncUnreadCounts()
+            return true
+        } catch {
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
+            return false
+        }
+    }
+
     /// Loads cursor-paginated cross-channel direct message history with `peerIdentity`.
     @discardableResult
     public func loadDirectMessages(
@@ -4059,6 +4141,9 @@ public final class MumboSessionStore: ObservableObject {
         apiClient: MumboAPIClient,
         bearerToken: String
     ) async -> Bool {
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
         let req = CreateMessageRequest(
             clientMsgID: optimistic.clientMsgID,
             senderIdentity: optimistic.senderID,
@@ -4075,6 +4160,12 @@ public final class MumboSessionStore: ObservableObject {
                 request: req,
                 bearerToken: bearerToken
             )
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == bearerToken else {
+                return false
+            }
             let reconciled = MumboChatMessage.fromServerMessage(
                 response.message,
                 defaultChannelID: optimistic.channelID,
@@ -4083,12 +4174,18 @@ public final class MumboSessionStore: ObservableObject {
             upsertDirectMessage(reconciled, peerIdentity: peerIdentity, fromHistory: false)
             return true
         } catch {
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == bearerToken else {
+                return false
+            }
             if var list = directMessagesByPeer[peerIdentity],
                let idx = list.firstIndex(where: { $0.clientMsgID == optimistic.clientMsgID }) {
                 list[idx] = list[idx].withDeliveryState(.failed, failureReason: "Not sent")
                 directMessagesByPeer[peerIdentity] = list
             }
-            showToast("Direct message not sent: \(error.localizedDescription)", type: .error)
+            showToast("Direct message could not be sent.", type: .error)
             return false
         }
     }
@@ -5351,6 +5448,102 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
+    private func resolvedDirectPeerMetadata(for peerIdentity: String) -> (displayName: String?, hasAvatar: Bool?, avatarETag: String?) {
+        let existing = directConversations.first { $0.peerIdentity == peerIdentity }
+        let profile = userProfilesByID[peerIdentity]
+        let participant = serverParticipants.first { $0.identity == peerIdentity }
+        let displayName = [
+            profile?.displayName,
+            participant?.displayName,
+            existing?.peerDisplayName
+        ]
+        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty }
+        let hasAvatar = profile?.hasAvatar ?? existing?.peerHasAvatar
+        let avatarETag = [
+            profile?.avatarETag,
+            avatarVersionsByID[peerIdentity],
+            existing?.peerAvatarETag
+        ]
+        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty }
+        return (displayName, hasAvatar, avatarETag)
+    }
+
+    private func upsertDirectConversation(from message: MumboChatMessage, peerIdentity: String) {
+        let tsFormatter = ISO8601DateFormatter()
+        tsFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let existingIdx = directConversations.firstIndex { $0.peerIdentity == peerIdentity }
+        let existing = existingIdx.map { directConversations[$0] }
+        let meta = resolvedDirectPeerMetadata(for: peerIdentity)
+        let messageDisplayName: String? = {
+            if message.senderID == peerIdentity {
+                let trimmed = message.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            if message.recipientID == peerIdentity {
+                let trimmed = message.recipientName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            return nil
+        }()
+        let resolvedName = meta.displayName ?? messageDisplayName ?? existing?.peerDisplayName
+        let resolvedTimestamp: String = {
+            if let existingDate = existing?.lastMessageDate, existingDate > message.sentAt {
+                return existing!.lastMessageAt
+            }
+            return tsFormatter.string(from: message.sentAt)
+        }()
+        let isNewerOrSame: Bool = {
+            guard let existing else { return true }
+            if let existingDate = existing.lastMessageDate {
+                if message.sentAt != existingDate {
+                    return message.sentAt > existingDate
+                }
+            }
+            let incomingSeq = message.seq ?? 0
+            if incomingSeq > 0 && existing.lastMessageSeq > 0 && incomingSeq != existing.lastMessageSeq {
+                return incomingSeq >= existing.lastMessageSeq
+            }
+            if existing.lastMessageID == message.clientMsgID || (message.serverMessageID != nil && existing.lastMessageID == message.serverMessageID) {
+                return true
+            }
+            return true
+        }()
+        let preview = isNewerOrSame
+            ? MumboDirectMessagePolicy.formatPreview(body: message.body, attachmentCount: message.attachmentIDs.count)
+            : (existing?.lastMessagePreview ?? "")
+        let lastID = isNewerOrSame
+            ? (message.serverMessageID ?? message.clientMsgID)
+            : (existing?.lastMessageID ?? message.clientMsgID)
+        let lastSeq = isNewerOrSame
+            ? (message.seq ?? existing?.lastMessageSeq ?? 0)
+            : (existing?.lastMessageSeq ?? 0)
+        let lastSender = isNewerOrSame
+            ? message.senderID
+            : (existing?.lastMessageSenderIdentity ?? message.senderID)
+        let updated = MumboDirectConversation(
+            peerIdentity: peerIdentity,
+            peerDisplayName: resolvedName,
+            peerHasAvatar: meta.hasAvatar,
+            peerAvatarETag: meta.avatarETag,
+            lastMessageID: lastID,
+            lastMessageSeq: lastSeq,
+            lastMessagePreview: preview,
+            lastMessageSenderIdentity: lastSender,
+            lastMessageAt: resolvedTimestamp,
+            unreadCount: unreadTracker.count(forDirectPeer: peerIdentity)
+        )
+        var next = directConversations
+        if let existingIdx {
+            next[existingIdx] = updated
+        } else {
+            next.append(updated)
+        }
+        directConversationsMutationGeneration &+= 1
+        directConversations = MumboDirectMessagePolicy.sortConversations(next)
+    }
+
     private func upsertDirectMessage(_ message: MumboChatMessage, peerIdentity: String, fromHistory: Bool) {
         let clientKey = MumboChatMessage.makeClientMsgDeduplicationKey(channelID: "pm:\(peerIdentity)", clientMsgID: message.clientMsgID)
         var list = directMessagesByPeer[peerIdentity] ?? []
@@ -5363,7 +5556,7 @@ public final class MumboSessionStore: ObservableObject {
             if message.serverMessageID != nil && (existing.serverMessageID == nil || existing.deliveryState != .sent) {
                 let tsFormatter = ISO8601DateFormatter()
                 tsFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                list[existingIdx] = existing.reconciled(with: MumboMessage(
+                let reconciled = existing.reconciled(with: MumboMessage(
                     id: message.serverMessageID!,
                     seq: message.seq ?? existing.seq ?? 0,
                     clientMsgID: message.clientMsgID,
@@ -5376,7 +5569,9 @@ public final class MumboSessionStore: ObservableObject {
                     attachmentIDs: message.attachmentIDs.isEmpty ? nil : message.attachmentIDs,
                     createdAt: tsFormatter.string(from: message.sentAt)
                 ))
+                list[existingIdx] = reconciled
                 directMessagesByPeer[peerIdentity] = list
+                upsertDirectConversation(from: reconciled, peerIdentity: peerIdentity)
             }
             seenClientMsgKeysByPeer[peerIdentity, default: []].insert(clientKey)
             return
@@ -5405,11 +5600,19 @@ public final class MumboSessionStore: ObservableObject {
                 isFromSelf: isFromSelf,
                 isIgnored: isIgnored
             )
+            if !isIgnored || isFromSelf {
+                upsertDirectConversation(from: message, peerIdentity: peerIdentity)
+            }
             syncUnreadCounts()
-            if !isFromSelf && message.senderID != "local" && !isIgnored {
-                let sender = message.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                let announcementText = sender.isEmpty ? message.body : "\(sender): \(message.body)"
-                ttsAnnouncer.announce(.chatMessageReceived, text: announcementText)
+            if MumboDirectMessagePolicy.shouldNotifyDirectMessage(
+                notificationsEnabled: preferences.notificationsEnabled,
+                directMessageEnabled: preferences.notificationPreferences.directMessage,
+                isFromSelf: isFromSelf || message.senderID == "local",
+                isIgnored: isIgnored,
+                isFocused: isFocused
+            ) {
+                onDirectMessageNotification?(message, peerIdentity)
+                ttsAnnouncer.announce(.chatMessageReceived, text: "New direct message")
             }
         }
     }
@@ -6298,6 +6501,9 @@ public final class MumboSessionStore: ObservableObject {
 
                 if needsFallbackRefresh {
                     await self.refreshChannelsAndPresence(silent: true)
+                    if self.activeJoinToken != nil {
+                        _ = await self.refreshDirectConversations()
+                    }
                     needsFallbackRefresh = false
                 }
 
@@ -6311,11 +6517,15 @@ public final class MumboSessionStore: ObservableObject {
                         if self.controlPlaneState != .connected {
                             self.controlPlaneState = .connected
                         }
-                        if let eventID = event.id {
+                        if MumboDirectMessagePolicy.shouldAdvancePublicEventID(event),
+                           let eventID = event.id {
                             self.lastEventID = String(eventID)
                         }
                         if event.type == "lag" {
                             await self.refreshChannelsAndPresence(silent: true)
+                            if self.activeJoinToken != nil {
+                                _ = await self.refreshDirectConversations()
+                            }
                             continue
                         }
                         await self.applyServerEvent(event)
@@ -6408,6 +6618,21 @@ public final class MumboSessionStore: ObservableObject {
                 let converted = MumboChatMessage.fromServerMessage(message, defaultChannelID: targetChannelID)
                 upsertChannelMessage(converted, fromHistory: false)
             }
+        case "direct_message_created":
+            guard let message = event.message,
+                  let localID = activeBookmark?.identity,
+                  MumboDirectMessagePolicy.isAuthorizedDirectMessageEvent(message, localIdentity: localID),
+                  let peer = MumboDirectMessagePolicy.peerIdentity(for: message, localIdentity: localID) else {
+                return
+            }
+            eventSequenceApplied &+= 1
+            let peerDisplayName = resolvedDirectPeerMetadata(for: peer).displayName
+            let converted = MumboChatMessage.fromServerMessage(
+                message,
+                defaultChannelID: activeChannelID ?? "root",
+                recipientName: peerDisplayName
+            )
+            upsertDirectMessage(converted, peerIdentity: peer, fromHistory: false)
         case "read_cursor_updated":
             eventSequenceApplied &+= 1
             applyReadCursorUpdatedEvent(event)

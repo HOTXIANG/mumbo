@@ -149,6 +149,13 @@ public struct ChannelTreeView: View {
     public let onSetParticipantNote: ((String, String?) -> Void)?
     public let unreadCountsByChannel: [String: Int]
     public let unreadMentionCountsByChannel: [String: Int]
+    public let directConversations: [MumboDirectConversation]
+    public let onlineParticipantIDs: Set<String>
+    public let directMessageCandidates: [MumboDirectMessageCandidate]
+    public let selectedDirectPeerIdentity: String?
+    public let onSelectDirectConversation: ((MumboDirectConversation) -> Void)?
+    public let onStartNewDirectMessage: ((MumboDirectMessageCandidate) -> Void)?
+    public let onExpandDirectMessagesSection: (() -> Void)?
     public let liveStreamCountByChannel: [String: Int]
     public let onGoLive: ((MumboChannel) -> Void)?
     public let onWatchLive: ((MumboChannel) -> Void)?
@@ -173,6 +180,7 @@ public struct ChannelTreeView: View {
     public let onBlankAreaTap: (() -> Void)?
 
     @State private var collapsedChannelIDs: Set<String> = []
+    @State private var isDirectMessagesExpanded: Bool = true
     @State private var activeUserPopover: UserPopoverTarget?
 
     public init(
@@ -222,6 +230,13 @@ public struct ChannelTreeView: View {
         onSetParticipantNote: ((String, String?) -> Void)? = nil,
         unreadCountsByChannel: [String: Int] = [:],
         unreadMentionCountsByChannel: [String: Int] = [:],
+        directConversations: [MumboDirectConversation] = [],
+        onlineParticipantIDs: Set<String> = [],
+        directMessageCandidates: [MumboDirectMessageCandidate] = [],
+        selectedDirectPeerIdentity: String? = nil,
+        onSelectDirectConversation: ((MumboDirectConversation) -> Void)? = nil,
+        onStartNewDirectMessage: ((MumboDirectMessageCandidate) -> Void)? = nil,
+        onExpandDirectMessagesSection: (() -> Void)? = nil,
         liveStreamCountByChannel: [String: Int] = [:],
         onGoLive: ((MumboChannel) -> Void)? = nil,
         onWatchLive: ((MumboChannel) -> Void)? = nil,
@@ -287,6 +302,13 @@ public struct ChannelTreeView: View {
         self.onSetParticipantNote = onSetParticipantNote
         self.unreadCountsByChannel = unreadCountsByChannel
         self.unreadMentionCountsByChannel = unreadMentionCountsByChannel
+        self.directConversations = directConversations
+        self.onlineParticipantIDs = onlineParticipantIDs
+        self.directMessageCandidates = directMessageCandidates
+        self.selectedDirectPeerIdentity = selectedDirectPeerIdentity
+        self.onSelectDirectConversation = onSelectDirectConversation
+        self.onStartNewDirectMessage = onStartNewDirectMessage
+        self.onExpandDirectMessagesSection = onExpandDirectMessagesSection
         self.liveStreamCountByChannel = liveStreamCountByChannel
         self.onGoLive = onGoLive
         self.onWatchLive = onWatchLive
@@ -408,6 +430,32 @@ public struct ChannelTreeView: View {
 
     private var channelTreeStack: some View {
         LazyVStack(alignment: .leading, spacing: MumboChannelMetrics.rowSpacing) {
+            if onSelectDirectConversation != nil || onStartNewDirectMessage != nil || !directConversations.isEmpty {
+                MumboDirectMessageSectionView(
+                    conversations: directConversations,
+                    onlineParticipantIDs: onlineParticipantIDs,
+                    candidateParticipants: directMessageCandidates,
+                    selectedPeerIdentity: selectedDirectPeerIdentity,
+                    localIdentity: avatarIdentity,
+                    socialPreferences: socialPreferences,
+                    serverKey: avatarServerKey,
+                    sessionScopeGeneration: sessionScopeGeneration,
+                    avatarVersionsByID: avatarVersionsByID,
+                    isExpanded: $isDirectMessagesExpanded,
+                    onLoadUserAvatar: onLoadUserAvatar,
+                    onSelectConversation: { conversation in
+                        onSelectDirectConversation?(conversation)
+                    },
+                    onStartNewDirectMessage: { candidate in
+                        onStartNewDirectMessage?(candidate)
+                    },
+                    onExpandSection: onExpandDirectMessagesSection
+                )
+                Divider()
+                    .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
+                    .padding(.vertical, 4)
+            }
+
             if !pinnedChannels.isEmpty {
                         HStack(spacing: 4) {
                             Image(systemName: "pin.fill")

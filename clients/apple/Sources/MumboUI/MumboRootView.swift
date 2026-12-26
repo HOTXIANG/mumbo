@@ -865,6 +865,31 @@ public struct MumboWorkspaceView: View {
                     },
                     unreadCountsByChannel: store.unreadCountsByChannel,
                     unreadMentionCountsByChannel: store.unreadMentionCountsByChannel,
+                    directConversations: store.directConversations,
+                    onlineParticipantIDs: Set(store.serverParticipants.map(\.identity)),
+                    directMessageCandidates: MumboDirectMessageCandidate.buildList(
+                        presenceParticipants: store.serverParticipants,
+                        channelParticipants: store.participantsByChannel.values.flatMap { $0 },
+                        existingConversations: store.directConversations,
+                        localIdentity: store.activeBookmark?.identity,
+                        ignoredIDs: store.ignoredParticipantIDs
+                    ),
+                    selectedDirectPeerIdentity: directMessageTarget?.identity,
+                    onSelectDirectConversation: { conversation in
+                        openDirectMessage(
+                            identity: conversation.peerIdentity,
+                            displayName: conversation.resolvedDisplayName
+                        )
+                    },
+                    onStartNewDirectMessage: { candidate in
+                        openDirectMessage(
+                            identity: candidate.identity,
+                            displayName: candidate.displayName
+                        )
+                    },
+                    onExpandDirectMessagesSection: {
+                        Task { await store.refreshDirectConversations() }
+                    },
                     liveStreamCountByChannel: store.liveStreamCountByChannel,
                     onGoLive: { channel in
                         selectedChannelID = channel.id
@@ -884,12 +909,10 @@ public struct MumboWorkspaceView: View {
                         }
                     },
                     onSendDirectMessage: { participant in
-                        directMessageTarget = MessagesView.DirectMessageTarget(
+                        openDirectMessage(
                             identity: participant.id,
                             displayName: participant.displayName
                         )
-                        store.setFocusedDirectPeer(participant.id)
-                        Task { await store.loadDirectMessages(peerIdentity: participant.id) }
                     },
                     onToggleIgnoreParticipant: { participant in
                         let next = !store.isParticipantIgnored(participant.id)
@@ -953,6 +976,21 @@ public struct MumboWorkspaceView: View {
                 detailView
             }
             #endif
+        }
+    }
+
+    private func openDirectMessage(identity: String, displayName: String) {
+        let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty, trimmedID != store.activeBookmark?.identity else { return }
+        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        directMessageTarget = MessagesView.DirectMessageTarget(
+            identity: trimmedID,
+            displayName: trimmedName.isEmpty ? trimmedID : trimmedName
+        )
+        store.setFocusedDirectPeer(trimmedID)
+        Task {
+            await store.loadDirectMessages(peerIdentity: trimmedID)
+            await store.refreshDirectReadCursor(peerIdentity: trimmedID)
         }
     }
 
@@ -1470,7 +1508,8 @@ public struct MumboWorkspaceView: View {
                 }
                 MessagesView(
                     channel: channel,
-                    messages: store.timelineMessages(for: channel.id),
+                    messages: directMessageTarget.map { store.directMessages(for: $0.identity) }
+                        ?? store.timelineMessages(for: channel.id),
                     isJoined: isJoined,
                     localIdentity: store.activeBookmark?.identity,
                     socialPreferences: store.participantSocialPreferences,
@@ -1568,9 +1607,7 @@ public struct MumboWorkspaceView: View {
                         )
                     },
                     onStartDirectMessage: { target in
-                        directMessageTarget = target
-                        store.setFocusedDirectPeer(target.identity)
-                        Task { await store.loadDirectMessages(peerIdentity: target.identity) }
+                        openDirectMessage(identity: target.identity, displayName: target.displayName)
                     },
                     onRetryMessage: { failedMessage in
                         if failedMessage.kind == .directMessage, let peer = failedMessage.recipientID {

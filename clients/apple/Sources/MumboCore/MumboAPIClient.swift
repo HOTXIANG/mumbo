@@ -560,6 +560,21 @@ public struct MumboAPIClient: Sendable {
         return try decode(TreeBroadcastResponse.self, from: data)
     }
 
+    public func listDirectConversations(
+        limit: Int = 50,
+        bearerToken: String
+    ) async throws -> DirectConversationListResponse {
+        let clampedLimit = min(max(limit, 1), 100)
+        let data = try await perform(
+            method: "GET",
+            path: "api/v1/direct-messages?limit=\(clampedLimit)",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
+        )
+        return try decode(DirectConversationListResponse.self, from: data)
+    }
+
     public func listDirectMessages(
         peerIdentity: String,
         before: String? = nil,
@@ -572,7 +587,8 @@ public struct MumboAPIClient: Sendable {
             method: "GET",
             path: path,
             cachePolicy: .reloadIgnoringLocalCacheData,
-            bearerToken: bearerToken
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
         )
         return try decode(DirectMessageListResponse.self, from: data)
     }
@@ -589,7 +605,8 @@ public struct MumboAPIClient: Sendable {
             path: "api/v1/direct-messages/\(encodedPeer)",
             bodyData: bodyData,
             cachePolicy: .reloadIgnoringLocalCacheData,
-            bearerToken: bearerToken
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
         )
         return try decode(MessageMutationResponse.self, from: data)
     }
@@ -646,7 +663,8 @@ public struct MumboAPIClient: Sendable {
             method: "GET",
             path: "api/v1/direct-messages/\(encodedPeer)/read-cursor",
             cachePolicy: .reloadIgnoringLocalCacheData,
-            bearerToken: bearerToken
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
         )
         return try decode(MumboDirectReadCursorResponse.self, from: data)
     }
@@ -663,7 +681,8 @@ public struct MumboAPIClient: Sendable {
             path: "api/v1/direct-messages/\(encodedPeer)/read-cursor",
             bodyData: bodyData,
             cachePolicy: .reloadIgnoringLocalCacheData,
-            bearerToken: bearerToken
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
         )
         return try decode(MumboDirectReadCursorResponse.self, from: data)
     }
@@ -1471,7 +1490,8 @@ public struct MumboAPIClient: Sendable {
         cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
         bearerToken: String? = nil,
         ifMatch: String? = nil,
-        csrfToken: String? = nil
+        csrfToken: String? = nil,
+        headers: [String: String] = [:]
     ) async throws -> Data {
         let (data, _) = try await performWithResponse(
             method: method,
@@ -1480,7 +1500,8 @@ public struct MumboAPIClient: Sendable {
             cachePolicy: cachePolicy,
             bearerToken: bearerToken,
             ifMatch: ifMatch,
-            csrfToken: csrfToken
+            csrfToken: csrfToken,
+            headers: headers
         )
         return data
     }
@@ -1492,12 +1513,20 @@ public struct MumboAPIClient: Sendable {
         cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
         bearerToken: String? = nil,
         ifMatch: String? = nil,
-        csrfToken: String? = nil
+        csrfToken: String? = nil,
+        headers: [String: String] = [:]
     ) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: try makeURL(path: path))
         request.httpMethod = method
         request.cachePolicy = cachePolicy
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        for (headerName, headerValue) in headers {
+            let trimmedName = headerName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedValue = headerValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedName.isEmpty, !trimmedValue.isEmpty {
+                request.setValue(trimmedValue, forHTTPHeaderField: trimmedName)
+            }
+        }
         if let bearerToken {
             let trimmed = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {

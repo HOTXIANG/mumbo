@@ -1793,6 +1793,201 @@ public struct MumboDirectReadCursorResponse: Codable, Equatable, Sendable {
     }
 }
 
+public struct DirectConversationListResponse: Codable, Equatable, Sendable {
+    public let conversations: [MumboDirectConversation]
+
+    public init(conversations: [MumboDirectConversation] = []) {
+        self.conversations = conversations
+    }
+}
+
+/// Summary of the caller's 1:1 direct-message thread with a peer (`GET /api/v1/direct-messages`).
+public struct MumboDirectConversation: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { peerIdentity }
+    public let peerIdentity: String
+    public let peerDisplayName: String?
+    public let peerHasAvatar: Bool?
+    public let peerAvatarETag: String?
+    public let lastMessageID: String
+    public let lastMessageSeq: UInt64
+    public let lastMessagePreview: String
+    public let lastMessageSenderIdentity: String
+    public let lastMessageAt: String
+    public let unreadCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case peerIdentity = "peer_identity"
+        case peerDisplayName = "peer_display_name"
+        case peerHasAvatar = "peer_has_avatar"
+        case peerAvatarETag = "peer_avatar_etag"
+        case lastMessageID = "last_message_id"
+        case lastMessageSeq = "last_message_seq"
+        case lastMessagePreview = "last_message_preview"
+        case lastMessageSenderIdentity = "last_message_sender_identity"
+        case lastMessageAt = "last_message_at"
+        case unreadCount = "unread_count"
+    }
+
+    public init(
+        peerIdentity: String,
+        peerDisplayName: String? = nil,
+        peerHasAvatar: Bool? = nil,
+        peerAvatarETag: String? = nil,
+        lastMessageID: String,
+        lastMessageSeq: UInt64,
+        lastMessagePreview: String,
+        lastMessageSenderIdentity: String,
+        lastMessageAt: String,
+        unreadCount: Int = 0
+    ) {
+        self.peerIdentity = peerIdentity
+        self.peerDisplayName = peerDisplayName
+        self.peerHasAvatar = peerHasAvatar
+        self.peerAvatarETag = peerAvatarETag
+        self.lastMessageID = lastMessageID
+        self.lastMessageSeq = lastMessageSeq
+        self.lastMessagePreview = lastMessagePreview
+        self.lastMessageSenderIdentity = lastMessageSenderIdentity
+        self.lastMessageAt = lastMessageAt
+        self.unreadCount = max(0, unreadCount)
+    }
+
+    public var lastMessageDate: Date? {
+        MumboChatMessage.parseISO8601Date(lastMessageAt)
+    }
+
+    public var resolvedDisplayName: String {
+        let trimmed = peerDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? peerIdentity : trimmed
+    }
+
+    public func updating(unreadCount: Int) -> MumboDirectConversation {
+        MumboDirectConversation(
+            peerIdentity: peerIdentity,
+            peerDisplayName: peerDisplayName,
+            peerHasAvatar: peerHasAvatar,
+            peerAvatarETag: peerAvatarETag,
+            lastMessageID: lastMessageID,
+            lastMessageSeq: lastMessageSeq,
+            lastMessagePreview: lastMessagePreview,
+            lastMessageSenderIdentity: lastMessageSenderIdentity,
+            lastMessageAt: lastMessageAt,
+            unreadCount: max(0, unreadCount)
+        )
+    }
+}
+
+/// Pure policy helpers for fail-closed 1:1 direct-message SSE handling, preview formatting,
+/// sorting, and notification gating.
+public enum MumboDirectMessagePolicy {
+    public static let maxPreviewCharacters: Int = 120
+
+    /// Fail-closed guard for private `direct_message_created` SSE frames.
+    /// Returns `true` only when `scope == .direct`, `localIdentity`, `senderIdentity`,
+    /// and `recipientIdentity` are all non-empty, and `localIdentity` is one of the two participants.
+    public static func isAuthorizedDirectMessageEvent(
+        _ message: MumboMessage,
+        localIdentity: String?
+    ) -> Bool {
+        guard message.scope == .direct,
+              let local = localIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !local.isEmpty else {
+            return false
+        }
+        let sender = message.senderIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recipient = message.recipientIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !sender.isEmpty, !recipient.isEmpty else { return false }
+        return local == sender || local == recipient
+    }
+
+    /// Deterministically derives the opposite participant identity for an authorized direct message.
+    public static func peerIdentity(
+        for message: MumboMessage,
+        localIdentity: String
+    ) -> String? {
+        guard isAuthorizedDirectMessageEvent(message, localIdentity: localIdentity) else {
+            return nil
+        }
+        let local = localIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sender = message.senderIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recipient = message.recipientIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if local == sender {
+            return recipient
+        }
+        if local == recipient {
+            return sender
+        }
+        return nil
+    }
+
+    /// Private ephemeral `direct_message_created` frames carry `id == 0` (SSE `id:` omitted)
+    /// and must never overwrite or rewind the public SSE `Last-Event-ID` reconnect cursor.
+    public static func shouldAdvancePublicEventID(_ event: MumboServerEvent) -> Bool {
+        guard event.type != "direct_message_created",
+              let eventID = event.id,
+              eventID > 0 else {
+            return false
+        }
+        return true
+    }
+
+    /// Produces a whitespace-collapsed single-line preview matching server `FormatDirectMessagePreview`.
+    public static func formatPreview(
+        body: String,
+        attachmentCount: Int,
+        maxCharacters: Int = maxPreviewCharacters
+    ) -> String {
+        let collapsed = body
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if !collapsed.isEmpty {
+            if collapsed.count > maxCharacters {
+                return String(collapsed.prefix(maxCharacters))
+            }
+            return collapsed
+        }
+        if attachmentCount > 0 {
+            return "[Image]"
+        }
+        return ""
+    }
+
+    /// Sorts conversations by `lastMessageAt` descending, breaking ties by `peerIdentity` ascending.
+    public static func sortConversations(
+        _ conversations: [MumboDirectConversation]
+    ) -> [MumboDirectConversation] {
+        conversations.sorted { lhs, rhs in
+            let lDate = lhs.lastMessageDate
+            let rDate = rhs.lastMessageDate
+            if let lDate, let rDate, lDate != rDate {
+                return lDate > rDate
+            }
+            if lhs.lastMessageAt != rhs.lastMessageAt {
+                return lhs.lastMessageAt > rhs.lastMessageAt
+            }
+            return lhs.peerIdentity < rhs.peerIdentity
+        }
+    }
+
+    /// Returns `true` only when an incoming DM should surface a notification/sound.
+    public static func shouldNotifyDirectMessage(
+        notificationsEnabled: Bool,
+        directMessageEnabled: Bool,
+        isFromSelf: Bool,
+        isIgnored: Bool,
+        isFocused: Bool
+    ) -> Bool {
+        guard !isFromSelf, !isIgnored, !isFocused else { return false }
+        return notificationsEnabled && directMessageEnabled
+    }
+
+    /// Formats unread badge counts with a `99+` cap.
+    public static func cappedBadgeText(for count: Int) -> String {
+        count > 99 ? "99+" : "\(max(0, count))"
+    }
+}
+
 public struct DirectMessageListResponse: Codable, Equatable, Sendable {
     public let messages: [MumboMessage]
     public let nextCursor: String?
