@@ -16,6 +16,16 @@ import (
 const (
 	// DefaultMaxBytes is the default maximum accepted upload size (10 MiB).
 	DefaultMaxBytes int64 = 10 << 20
+	// DefaultLiveVideoMaxBytes is the default maximum accepted Live Photo companion video size (15 MiB).
+	DefaultLiveVideoMaxBytes int64 = 15 << 20
+	// MaxLiveVideoDurationMS is the maximum allowed duration for a Live Photo companion video (6000 ms).
+	MaxLiveVideoDurationMS int64 = 6000
+	// HDRFormatGainMapJPEG identifies an ISO 21496-1 / Ultra HDR / Apple Gain-Map JPEG image.
+	HDRFormatGainMapJPEG = "gain_map_jpeg"
+	// MediaKindImage identifies a standard still image attachment.
+	MediaKindImage = "image"
+	// MediaKindLivePhoto identifies a still image attachment with a companion video variant.
+	MediaKindLivePhoto = "live_photo"
 	// EncryptedMIMEType is the canonical MIME type for opaque client-encrypted blobs.
 	EncryptedMIMEType = "application/octet-stream"
 	// DefaultMaxTotalBytes is the default total storage quota (0 = unlimited).
@@ -50,6 +60,8 @@ const (
 	VariantOriginal Variant = "original"
 	// VariantThumb serves the server-generated thumbnail image.
 	VariantThumb Variant = "thumb"
+	// VariantLiveVideo serves the Live Photo companion video blob.
+	VariantLiveVideo Variant = "live_video"
 )
 
 // ParseVariant validates and normalizes the requested variant query parameter.
@@ -60,6 +72,9 @@ func ParseVariant(raw string) (Variant, error) {
 	}
 	if trimmed == string(VariantThumb) {
 		return VariantThumb, nil
+	}
+	if trimmed == string(VariantLiveVideo) {
+		return VariantLiveVideo, nil
 	}
 	return "", ErrInvalidVariant
 }
@@ -82,7 +97,7 @@ var (
 	// ErrInvalidID indicates a malformed attachment identifier.
 	ErrInvalidID = errors.New("invalid attachment id")
 	// ErrInvalidVariant indicates an unsupported variant query parameter.
-	ErrInvalidVariant = errors.New("variant must be 'original' or 'thumb'")
+	ErrInvalidVariant = errors.New("variant must be 'original', 'thumb', or 'live_video'")
 	// ErrNotFound indicates the attachment does not exist or has expired.
 	ErrNotFound = errors.New("attachment not found")
 	// ErrExpired indicates the attachment has passed its orphan or retention TTL.
@@ -111,6 +126,14 @@ var (
 	ErrInvalidEncryptedBlob = errors.New("invalid encrypted blob payload")
 	// ErrVariantUnavailable indicates the requested variant is not available for this attachment.
 	ErrVariantUnavailable = errors.New("attachment variant unavailable")
+	// ErrInvalidVideo indicates a corrupt, truncated, or invalid ISO BMFF video payload.
+	ErrInvalidVideo = errors.New("invalid or corrupt video payload")
+	// ErrVideoTooLong indicates a Live Photo companion video exceeds MaxLiveVideoDurationMS.
+	ErrVideoTooLong = errors.New("live video duration exceeds maximum allowed length")
+	// ErrLiveVideoNotAllowed indicates a Live Photo companion video is incompatible with the attachment mode.
+	ErrLiveVideoNotAllowed = errors.New("live video is not allowed for this attachment")
+	// ErrRangeNotSatisfiable indicates the requested HTTP byte range cannot be satisfied.
+	ErrRangeNotSatisfiable = errors.New("requested byte range is not satisfiable")
 )
 
 var validIDPattern = regexp.MustCompile(`^att_[0-9a-f]{32}$`)
@@ -140,6 +163,10 @@ func ExtensionForMIME(mimeType string) string {
 		return "gif"
 	case "image/webp":
 		return "webp"
+	case "video/mp4":
+		return "mp4"
+	case "video/quicktime":
+		return "mov"
 	case EncryptedMIMEType:
 		return "enc"
 	default:
@@ -149,26 +176,54 @@ func ExtensionForMIME(mimeType string) string {
 
 // Metadata describes a stored image attachment and its access control binding.
 type Metadata struct {
-	ID                string    `json:"id"`
-	MIMEType          string    `json:"mime_type"`
-	ThumbMIMEType     string    `json:"thumb_mime_type"`
-	Width             int       `json:"width"`
-	Height            int       `json:"height"`
-	ThumbWidth        int       `json:"thumb_width"`
-	ThumbHeight       int       `json:"thumb_height"`
-	SizeBytes         int64     `json:"size_bytes"`
-	ThumbSizeBytes    int64     `json:"thumb_size_bytes"`
-	ETag              string    `json:"etag"`
-	ThumbETag         string    `json:"thumb_etag"`
-	UploaderIdentity  string    `json:"uploader_identity"`
-	Scope             Scope     `json:"scope,omitempty"`
-	ChannelID         string    `json:"channel_id,omitempty"`
-	RecipientIdentity string    `json:"recipient_identity,omitempty"`
-	MessageID         string    `json:"message_id,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
-	ExpiresAt         time.Time `json:"expires_at,omitempty"`
-	Referenced        bool      `json:"referenced"`
-	Encrypted         bool      `json:"encrypted,omitempty"`
+	ID                  string    `json:"id"`
+	MIMEType            string    `json:"mime_type"`
+	ThumbMIMEType       string    `json:"thumb_mime_type"`
+	Width               int       `json:"width"`
+	Height              int       `json:"height"`
+	ThumbWidth          int       `json:"thumb_width"`
+	ThumbHeight         int       `json:"thumb_height"`
+	SizeBytes           int64     `json:"size_bytes"`
+	ThumbSizeBytes      int64     `json:"thumb_size_bytes"`
+	ETag                string    `json:"etag"`
+	ThumbETag           string    `json:"thumb_etag"`
+	UploaderIdentity    string    `json:"uploader_identity"`
+	Scope               Scope     `json:"scope,omitempty"`
+	ChannelID           string    `json:"channel_id,omitempty"`
+	RecipientIdentity   string    `json:"recipient_identity,omitempty"`
+	MessageID           string    `json:"message_id,omitempty"`
+	CreatedAt           time.Time `json:"created_at"`
+	ExpiresAt           time.Time `json:"expires_at,omitempty"`
+	Referenced          bool      `json:"referenced"`
+	Encrypted           bool      `json:"encrypted,omitempty"`
+	IsHDR               bool      `json:"is_hdr,omitempty"`
+	HDRFormat           string    `json:"hdr_format,omitempty"`
+	MediaKind           string    `json:"media_kind,omitempty"`
+	LiveVideoMIMEType   string    `json:"live_video_mime_type,omitempty"`
+	LiveVideoSizeBytes  int64     `json:"live_video_size_bytes,omitempty"`
+	LiveVideoETag       string    `json:"live_video_etag,omitempty"`
+	LiveVideoDurationMS int64     `json:"live_video_duration_ms,omitempty"`
+}
+
+// ProcessedLiveVideo holds a validated, metadata-sanitized (or encrypted) Live Photo companion video.
+type ProcessedLiveVideo struct {
+	MIMEType   string
+	Data       []byte
+	SizeBytes  int64
+	ETag       string
+	DurationMS int64
+}
+
+// LiveVideoStore is an optional interface implemented by attachment stores that
+// attach a Live Photo companion video blob under an existing canonical attachment ID.
+type LiveVideoStore interface {
+	PutLiveVideo(ctx context.Context, id string, video ProcessedLiveVideo) (Metadata, error)
+}
+
+// RangeOpener is an optional interface implemented by attachment stores that
+// support byte-range reads for streaming variants (e.g., variant=live_video).
+type RangeOpener interface {
+	OpenRange(ctx context.Context, id string, variant Variant, start, end int64) (Metadata, io.ReadCloser, int64, error)
 }
 
 // BindRequest attaches one or more uploaded attachments to a persisted message and access scope.
@@ -252,6 +307,12 @@ type ObjectBackend interface {
 	GetObject(ctx context.Context, key string) (io.ReadCloser, error)
 	DeleteObject(ctx context.Context, key string) error
 	ListKeys(ctx context.Context, prefix string) ([]string, error)
+}
+
+// RangeObjectBackend is an optional interface implemented by ObjectBackend
+// implementations that support HTTP byte-range reads without buffering the full object.
+type RangeObjectBackend interface {
+	GetObjectRange(ctx context.Context, key string, start, end int64) (io.ReadCloser, int64, error)
 }
 
 // S3Config holds optional S3-compatible bucket configuration.

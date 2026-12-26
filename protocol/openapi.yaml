@@ -1833,19 +1833,149 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/attachments/{id}/live-video:
+    put:
+      tags: [attachments]
+      operationId: uploadAttachmentLiveVideo
+      summary: Attach a Live Photo companion video variant to an existing attachment
+      description: |
+        Attaches a companion short video (`video/mp4` or `video/quicktime`) or opaque
+        client-encrypted ciphertext blob (`application/octet-stream`) under an existing
+        canonical `att_<hex>` ID so it inherits ACLs, E2EE channel policy, DM privacy,
+        admin takedown, quota accounting, and retention policy.
+        Only the original uploader's bearer join token is accepted.
+        Plaintext uploads undergo strict ISO BMFF `ftyp` validation, `<= 15 MiB` default
+        cap (`MUMBO_ATTACHMENT_LIVE_VIDEO_MAX_BYTES`), `mvhd` duration validation
+        (`<= 6000ms`), and stripping of location/metadata atoms (`udta`, `meta`, `©xyz`,
+        `loci`) with recomputed container sizes and `stco`/`co64` chunk offsets.
+        Encrypted attachments require ciphertext blobs (rejecting plaintext media/markup
+        headers and `ftyp` signatures) and reject `encrypted=false` with HTTP 409
+        (`e2ee_attachment_plaintext_forbidden`).
+      security:
+        - bearerJoinToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^att_[0-9a-f]{32}$"
+        - name: encrypted
+          in: query
+          required: false
+          schema:
+            type: boolean
+          description: Optional boolean flag for raw binary uploads; must match the parent attachment's encryption mode.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                encrypted:
+                  type: boolean
+                  description: Optional boolean flag; must match the parent attachment's encryption mode.
+          video/mp4:
+            schema:
+              type: string
+              format: binary
+          video/quicktime:
+            schema:
+              type: string
+              format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Updated attachment metadata including Live Photo companion video fields
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AttachmentResponse"
+        "400":
+          description: Invalid attachment ID, malformed/corrupt video (`invalid_video`), duration over 6000ms (`video_too_long`), or invalid encrypted blob (`invalid_encrypted_blob`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Caller is not the attachment uploader or lacks channel access
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Attachment not found (`attachment_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Encryption mode mismatch (`encryption_mode_mismatch`) or plaintext live video on an encrypted/E2EE attachment (`e2ee_attachment_plaintext_forbidden`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "410":
+          description: Attachment has expired (`attachment_expired`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Live video exceeds max size (`attachment_too_large`) or uploader storage quota (`attachment_quota_exceeded`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "415":
+          description: Unsupported media type or disallowed ISO BMFF brand (`unsupported_media_type`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Upload rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "507":
+          description: Total attachment storage quota exceeded (`storage_full`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/attachments/{id}:
     get:
       tags: [attachments]
       operationId: downloadAttachment
-      summary: Download an authenticated image attachment or its thumbnail
+      summary: Download an authenticated image attachment, thumbnail, or Live Photo companion video
       description: |
         Streams the sanitized original image (`variant=original`, default), opaque
-        client-encrypted ciphertext (`application/octet-stream`), or server-generated
-        thumbnail (`variant=thumb`). For encrypted attachments (`encrypted=true`),
-        `variant=thumb` returns HTTP 404 (`variant_unavailable`), and `variant=original`
-        is served with `Content-Disposition: attachment; filename="<id>.enc"`,
-        `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`,
-        `Cache-Control: private, no-store`, and `ETag` (supporting `If-None-Match` -> HTTP 304).
+        client-encrypted ciphertext (`application/octet-stream`), server-generated
+        thumbnail (`variant=thumb`), or Live Photo companion video (`variant=live_video`).
+        For encrypted attachments (`encrypted=true`), `variant=thumb` returns HTTP 404
+        (`variant_unavailable`), `variant=original` is served with
+        `Content-Disposition: attachment; filename="<id>.enc"`, and `variant=live_video`
+        is served with `Content-Disposition: attachment; filename="<id>.live.enc"`,
+        `Cache-Control: private, no-store`, and HTTP `Range` support over ciphertext.
+        Plaintext `variant=live_video` supports HTTP `Range` (`206 Partial Content`,
+        `Accept-Ranges: bytes`, `Content-Range`, and `416 Range Not Satisfiable`).
         For WebP attachments (`image/webp`), `variant=thumb` currently serves the
         EXIF/XMP-stripped WebP without pixel downscaling (zero-dependency pass-through
         pending a separate dependency decision to adopt `golang.org/x/image/webp`).
@@ -1867,16 +1997,23 @@ paths:
           required: false
           schema:
             type: string
-            enum: [original, thumb]
+            enum: [original, thumb, live_video]
             default: original
         - name: If-None-Match
           in: header
           required: false
           schema:
             type: string
+        - name: Range
+          in: header
+          required: false
+          schema:
+            type: string
+            example: "bytes=0-1023"
+          description: Optional single byte range request (supported on `variant=live_video`).
       responses:
         "200":
-          description: Sanitized image binary payload
+          description: Sanitized image or Live Photo companion video binary payload
           headers:
             X-Content-Type-Options:
               schema:
@@ -1889,6 +2026,10 @@ paths:
             Content-Disposition:
               schema:
                 type: string
+            Accept-Ranges:
+              schema:
+                type: string
+                enum: [bytes]
             ETag:
               schema:
                 type: string
@@ -1913,6 +2054,56 @@ paths:
               schema:
                 type: string
                 format: binary
+            video/mp4:
+              schema:
+                type: string
+                format: binary
+            video/quicktime:
+              schema:
+                type: string
+                format: binary
+        "206":
+          description: Partial Content returned for valid HTTP `Range` requests on `variant=live_video`
+          headers:
+            X-Content-Type-Options:
+              schema:
+                type: string
+                enum: [nosniff]
+            Content-Security-Policy:
+              schema:
+                type: string
+                example: "default-src 'none'"
+            Content-Disposition:
+              schema:
+                type: string
+            Accept-Ranges:
+              schema:
+                type: string
+                enum: [bytes]
+            Content-Range:
+              schema:
+                type: string
+                example: "bytes 0-1023/4096"
+            Content-Length:
+              schema:
+                type: integer
+                format: int64
+            ETag:
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+            video/mp4:
+              schema:
+                type: string
+                format: binary
+            video/quicktime:
+              schema:
+                type: string
+                format: binary
         "304":
           description: Not Modified (ETag matched If-None-Match)
         "400":
@@ -1934,7 +2125,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
-          description: Attachment not found after deletion/purge (`attachment_not_found`), or requested variant unavailable for encrypted attachment (`variant_unavailable`)
+          description: Attachment not found after deletion/purge (`attachment_not_found`), or requested variant unavailable (`variant_unavailable`)
           content:
             application/json:
               schema:
@@ -1945,6 +2136,17 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "416":
+          description: Requested HTTP byte range is not satisfiable
+          headers:
+            Accept-Ranges:
+              schema:
+                type: string
+                enum: [bytes]
+            Content-Range:
+              schema:
+                type: string
+                example: "bytes */4096"
 
   /api/v1/presence:
     get:
@@ -9169,6 +9371,37 @@ components:
           type: boolean
           default: false
           description: True when stored as an opaque zero-knowledge client-encrypted blob.
+        is_hdr:
+          type: boolean
+          description: True when the uploaded image preserves HDR Gain-Map metadata.
+        hdr_format:
+          type: string
+          enum: [gain_map_jpeg]
+          description: HDR gain-map container format when `is_hdr` is `true`.
+        media_kind:
+          type: string
+          enum: [image, live_photo]
+          description: Attachment media kind (`image` by default, `live_photo` once a companion video is attached).
+        live_video_mime_type:
+          type: string
+          enum: [video/mp4, video/quicktime, application/octet-stream]
+          description: MIME type of the attached Live Photo companion video blob.
+        live_video_size_bytes:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Size in bytes of the attached Live Photo companion video blob.
+        live_video_etag:
+          type: string
+          description: Quoted SHA-256 ETag of the attached Live Photo companion video blob.
+        live_video_duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Duration in milliseconds parsed from `moov/mvhd` (`0` for encrypted blobs).
+        live_video_url:
+          type: string
+          description: Download/streaming URL for `variant=live_video` when a companion video is attached.
         created_at:
           type: string
           format: date-time
