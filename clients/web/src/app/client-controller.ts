@@ -2393,7 +2393,7 @@ export class MumboWebClientController {
   async loadUserAvatarUrl(userId: string, knownETag?: string): Promise<string | null> {
     const trimmedId = userId.trim();
     const api = this.api;
-    if (!trimmedId || !api || this.disposed) return null;
+    if (!trimmedId || !api || this.disposed || !this.activeJoinToken) return null;
 
     const normalizedKnown = knownETag?.trim() || null;
     const existing = this.userAvatarCache.get(trimmedId);
@@ -2423,7 +2423,9 @@ export class MumboWebClientController {
       try {
         const res = await api.getUserAvatar(trimmedId, {
           token: expectedToken ?? undefined,
-          ifNoneMatch: existing?.eTag ?? normalizedKnown,
+          // Only send If-None-Match when cached bytes actually exist locally;
+          // sending a cursor ETag on a cold cache causes a 304 empty body.
+          ifNoneMatch: existing?.objectUrl ? (existing.eTag ?? undefined) : undefined,
         });
         if (
           this.disposed ||
@@ -2469,6 +2471,15 @@ export class MumboWebClientController {
         });
         return nextUrl;
       } catch {
+        if (
+          this.disposed ||
+          expectedScope !== this.sessionScopeGeneration ||
+          expectedServerUrl !== this.state.serverUrl ||
+          expectedIdentity !== this.state.identity ||
+          expectedToken !== this.activeJoinToken
+        ) {
+          return null;
+        }
         return existing?.objectUrl ?? null;
       } finally {
         this.inflightUserAvatarLoads.delete(inflightKey);

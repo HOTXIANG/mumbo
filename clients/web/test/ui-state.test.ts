@@ -2196,7 +2196,9 @@ test("Issue #565 join-time cursor refresh, mark-read re-fire on selected channel
   let cursorGetCount = 0;
   let avatarFetchCount = 0;
   let ghostAvatarCount = 0;
+  let failNextMayaAvatarWith: (() => Promise<Response>) | null = null;
   const avatarAuthHeaders: Array<string | null> = [];
+  const avatarIfNoneMatchHeaders: Array<string | null> = [];
   const revokedUrls: string[] = [];
   let nextObjId = 1;
 
@@ -2300,6 +2302,17 @@ test("Issue #565 join-time cursor refresh, mark-read re-fire on selected channel
     if (url.includes("/api/v1/users/maya/avatar")) {
       avatarFetchCount += 1;
       avatarAuthHeaders.push(headers.get("authorization"));
+      const inm = headers.get("if-none-match");
+      avatarIfNoneMatchHeaders.push(inm);
+      if (failNextMayaAvatarWith) {
+        const fn = failNextMayaAvatarWith;
+        failNextMayaAvatarWith = null;
+        return fn();
+      }
+      // Enforce real Go server MatchesIfNoneMatch semantics: quote-stripped ETag returns 304.
+      if (inm && inm.replace(/^"|"$/g, "") === "etag-maya") {
+        return new Response(null, { status: 304, headers: { ETag: '"etag-maya"' } });
+      }
       return new Response(new Uint8Array([1, 2, 3, 4]), {
         status: 200,
         headers: { "Content-Type": "image/png", ETag: '"etag-maya"' },
@@ -2347,6 +2360,10 @@ test("Issue #565 join-time cursor refresh, mark-read re-fire on selected channel
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(putReadCalls.length, 0, "must not PUT read cursor without join token");
 
+    // Pre-join avatar load short-circuits cleanly without hitting 401.
+    assert.equal(await controller.loadUserAvatarUrl("maya", "etag-maya"), null);
+    assert.equal(avatarFetchCount, 0, "must not fetch user avatar without active join token");
+
     // Joining the already-selected channel refreshes read cursors AND re-fires mark-read.
     assert.equal(await controller.joinChannel("lobby"), true);
     await new Promise((r) => setTimeout(r, 30));
@@ -2357,20 +2374,39 @@ test("Issue #565 join-time cursor refresh, mark-read re-fire on selected channel
     assert.equal(mayaCursor?.has_avatar, true);
     assert.equal(mayaCursor?.avatar_etag, "etag-maya");
 
-    // Avatar cache uses Bearer header, deduplicates cached fetches, negative-caches 404s, and revokes on identity switch.
+    // Avatar cache uses Bearer header, never sends If-None-Match on cold cache,
+    // deduplicates cached fetches, negative-caches 404s, sends If-None-Match on warm cache,
+    // returns null if a fetch fails after scope change, and revokes on identity switch.
     const url1 = await controller.loadUserAvatarUrl("maya", "etag-maya");
     const url2 = await controller.loadUserAvatarUrl("maya", "etag-maya");
     assert.equal(url1, "blob:test-avatar-1");
     assert.equal(url2, "blob:test-avatar-1");
     assert.equal(avatarFetchCount, 1);
     assert.equal(avatarAuthHeaders[0], "Bearer jwt-565");
+    assert.equal(avatarIfNoneMatchHeaders[0], null, "cold cache must NOT send cursor ETag in If-None-Match");
+
+    // Warm cache with a new knownETag sends existing cached ETag and preserves URL on 304.
+    const url3 = await controller.loadUserAvatarUrl("maya", "etag-maya-v2");
+    assert.equal(url3, "blob:test-avatar-1");
+    assert.equal(avatarFetchCount, 2);
+    assert.equal(avatarIfNoneMatchHeaders[1], '"etag-maya"');
 
     assert.equal(await controller.loadUserAvatarUrl("ghost"), null);
     assert.equal(await controller.loadUserAvatarUrl("ghost"), null);
     assert.equal(ghostAvatarCount, 1, "404 avatar should be negative-cached");
 
+    // Failed fetch that rejects after identity switch must NOT return stale/revoked object URL.
+    const rejectHolder: { reject: ((err: Error) => void) | null } = { reject: null };
+    failNextMayaAvatarWith = () =>
+      new Promise<Response>((_resolve, reject) => {
+        rejectHolder.reject = reject;
+      });
+    const staleAvatarPromise = controller.loadUserAvatarUrl("maya", "etag-maya-v3");
+    await new Promise((r) => setTimeout(r, 5));
     controller.setIdentity("bob");
     assert.ok(revokedUrls.includes("blob:test-avatar-1"), "switching identity must revoke cached avatar URLs");
+    rejectHolder.reject?.(new Error("network reset"));
+    assert.equal(await staleAvatarPromise, null, "catch after scope change must return null");
     assert.equal(controller.getCachedUserAvatarUrl("maya"), null);
   } finally {
     controller.dispose();
