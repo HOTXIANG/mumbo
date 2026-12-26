@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   ATTACHMENT_UPLOAD_LIMITS,
   IDLE_ORIGINAL_DOWNLOAD_STATE,
@@ -9,6 +9,7 @@ import {
 import type { AttachmentVariant } from "../attachments.ts";
 import {
   CHAT_AUTO_SCROLL_THRESHOLD_PX,
+  CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX,
   DIRECT_MESSAGE_UI_STYLE,
   MENTION_UI_STYLE,
   READ_RECEIPT_UI_STYLE,
@@ -52,12 +53,14 @@ import {
   classifyClipboardPaste,
   getBubbleCornerRadii,
   isBlankAreaDomTarget,
+  shouldAllowTimelineSwipeStart,
   shouldBlurOnBlankAreaClick,
   shouldShowInlineSendButton,
   shouldTrackTimestampSwipe,
   validateSendFileSelection,
 } from "./imessage.ts";
 import type { RectLike } from "./imessage.ts";
+import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 import { ImageGalleryModal } from "./ImageGalleryModal.tsx";
 import { PhotoStackView } from "./PhotoStackView.tsx";
 import type { PhotoOpenPayload } from "./PhotoStackView.tsx";
@@ -255,6 +258,7 @@ export function ChatPane({
   const [intakeError, setIntakeError] = useState<string | null>(null);
   const [galleryState, setGalleryState] = useState<GalleryState | null>(null);
   const [isLockedToBottom, setIsLockedToBottom] = useState(true);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [unseenCount, setUnseenCount] = useState(0);
   const [swipeOffsetX, setSwipeOffsetX] = useState(0);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
@@ -283,6 +287,7 @@ export function ChatPane({
   const dragDepthRef = useRef(0);
   const stackDraggingRef = useRef(false);
   const stackInteractionLockRef = useRef(false);
+  const activeDragSwipeAllowedRef = useRef<boolean | null>(null);
   const swipeStartRef = useRef<{ x: number; y: number; active: boolean } | null>(null);
   const blankDownRef = useRef<{ x: number; y: number; blank: boolean } | null>(null);
   const lastGalleryTriggerRef = useRef<HTMLElement | null>(null);
@@ -373,7 +378,16 @@ export function ChatPane({
       ? Math.max(0, Math.min(mentionCandidates.length - 1, mentionActiveIdx))
       : 0;
 
-  useEffect(() => {
+  const { edges: chatScrollEdges, updateScrollEdges: updateChatScrollEdges } = useScrollEdges(
+    scrollRef,
+    {
+      hasContent: groups.length > 0,
+      deps: [viewKey, entries.length, activeTypingNames.length, pendingAttachments.length],
+    },
+  );
+
+  // Anchor initial open & channel/DM switches to bottom before paint so there is zero scroll jump.
+  useLayoutEffect(() => {
     const el = scrollRef.current;
     const viewChanged = prevViewKeyRef.current !== viewKey;
     prevViewKeyRef.current = viewKey;
@@ -382,9 +396,11 @@ export function ChatPane({
       prevEntriesLenRef.current = entries.length;
       pinnedRef.current = true;
       setIsLockedToBottom(true);
+      setShowScrollToBottom(false);
       setUnseenCount(0);
       setSwipeOffsetX(0);
       if (el) el.scrollTop = el.scrollHeight;
+      updateChatScrollEdges();
       return;
     }
 
@@ -394,10 +410,25 @@ export function ChatPane({
     if (pinnedRef.current) {
       if (el) el.scrollTop = el.scrollHeight;
       if (unseenCount !== 0) setUnseenCount(0);
+      updateChatScrollEdges();
     } else if (added > 0) {
       setUnseenCount((prev) => prev + added);
     }
-  }, [entries.length, viewKey, pendingAttachments.length, unseenCount]);
+  }, [entries.length, viewKey, pendingAttachments.length, unseenCount, updateChatScrollEdges]);
+
+  // Keep bottom-anchored chat pinned when images decode / expand height while pinned.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (pinnedRef.current) {
+        el.scrollTop = el.scrollHeight;
+        updateChatScrollEdges();
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [viewKey, updateChatScrollEdges]);
 
   useEffect(() => {
     setIntakeError(null);
@@ -513,8 +544,10 @@ export function ChatPane({
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     const locked = distance <= CHAT_AUTO_SCROLL_THRESHOLD_PX;
+    const revealButton = distance > CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX;
     pinnedRef.current = locked;
     setIsLockedToBottom(locked);
+    setShowScrollToBottom(revealButton);
     if (locked) {
       setUnseenCount(0);
     }
@@ -534,6 +567,7 @@ export function ChatPane({
     }
     pinnedRef.current = true;
     setIsLockedToBottom(true);
+    setShowScrollToBottom(false);
     setUnseenCount(0);
   }, []);
 
@@ -739,6 +773,7 @@ export function ChatPane({
     setIntakeError(null);
     pinnedRef.current = true;
     setIsLockedToBottom(true);
+    setShowScrollToBottom(false);
     setUnseenCount(0);
   };
 
@@ -864,17 +899,39 @@ export function ChatPane({
   };
 
   const handleScrollPointerDown = (e: PointerEvent) => {
-    if (e.pointerType !== "touch" && e.pointerType !== "pen") return;
-    if (stackDraggingRef.current || stackInteractionLockRef.current) return;
-    if (e.target instanceof Element && e.target.closest(".chat-photo-stack") !== null) {
+    if (e.pointerType !== "touch" && e.pointerType !== "pen") {
+      activeDragSwipeAllowedRef.current = false;
+      swipeStartRef.current = null;
+      return;
+    }
+    const startedInPhotoStack =
+      e.target instanceof Element && e.target.closest(".chat-photo-stack") !== null;
+    const hasActiveTextSelection =
+      typeof window !== "undefined" && (window.getSelection()?.toString().length ?? 0) > 0;
+    const allowed = shouldAllowTimelineSwipeStart({
+      isStackDragging: stackDraggingRef.current,
+      isStackInteractionLocked: stackInteractionLockRef.current,
+      startedInPhotoStack,
+      hasActiveTextSelection,
+    });
+    activeDragSwipeAllowedRef.current = allowed;
+    if (!allowed) {
+      swipeStartRef.current = null;
       return;
     }
     swipeStartRef.current = { x: e.clientX, y: e.clientY, active: false };
   };
 
   const handleScrollPointerMove = (e: PointerEvent) => {
+    if (activeDragSwipeAllowedRef.current !== true) return;
     const swipe = swipeStartRef.current;
     if (!swipe) return;
+    if (typeof window !== "undefined" && (window.getSelection()?.toString().length ?? 0) > 0) {
+      activeDragSwipeAllowedRef.current = false;
+      swipeStartRef.current = null;
+      if (swipeOffsetX !== 0) setSwipeOffsetX(0);
+      return;
+    }
     const dx = e.clientX - swipe.x;
     const dy = e.clientY - swipe.y;
     if (
@@ -887,6 +944,7 @@ export function ChatPane({
   };
 
   const handleScrollPointerEnd = () => {
+    activeDragSwipeAllowedRef.current = null;
     swipeStartRef.current = null;
     if (swipeOffsetX !== 0) {
       setSwipeOffsetX(0);
@@ -1091,15 +1149,16 @@ export function ChatPane({
         </header>
       )}
 
-      <div
-        class={`chat-scroll${swipeOffsetX < 0 ? " revealing-timestamps" : ""}`}
-        ref={scrollRef}
-        onScroll={handleScroll}
-        onPointerDown={handleScrollPointerDown}
-        onPointerMove={handleScrollPointerMove}
-        onPointerUp={handleScrollPointerEnd}
-        onPointerCancel={handleScrollPointerEnd}
-      >
+      <div class="scroll-edge-host chat-scroll-host">
+        <div
+          class={`chat-scroll${swipeOffsetX < 0 ? " revealing-timestamps" : ""}`}
+          ref={scrollRef}
+          onScroll={handleScroll}
+          onPointerDown={handleScrollPointerDown}
+          onPointerMove={handleScrollPointerMove}
+          onPointerUp={handleScrollPointerEnd}
+          onPointerCancel={handleScrollPointerEnd}
+        >
         {groups.length === 0 ? (
           isDirectMode && activeDirectPeer ? (
             <div class="dm-empty-state">
@@ -1165,13 +1224,30 @@ export function ChatPane({
                     const pillMetrics = getConcentricSenderPillMetrics(24, 3, 1);
                     const canDmSender = !group.isSelf && Boolean(onOpenDirectMessage);
                     return (
-                      <div
-                        class={`chat-sender${variantClass}${group.isSelf ? " is-self" : ""}`}
+                      <button
+                        type="button"
+                        class={`chat-sender chat-sender-btn${variantClass}${group.isSelf ? " is-self" : ""}`}
                         style={{
                           "--sender-pill-h": `${pillMetrics.height}px`,
                           "--sender-pill-pad": `${pillMetrics.innerPadding}px`,
                           "--sender-avatar-d": `${pillMetrics.avatarDiameter}px`,
                         } as Record<string, string>}
+                        aria-haspopup="dialog"
+                        aria-label={`View profile for ${group.senderName}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                          setProfilePopover({
+                            identity: group.senderId,
+                            displayName: group.senderName,
+                            anchorRect: {
+                              top: rect.top,
+                              left: rect.left,
+                              bottom: rect.bottom,
+                              right: rect.right,
+                            },
+                          });
+                        }}
                         onContextMenu={(e) => {
                           if (!canDmSender) return;
                           e.preventDefault();
@@ -1194,7 +1270,7 @@ export function ChatPane({
                         {group.items.length > 0 && (
                           <span class="chat-sender-time">{group.items[0].timeLabel}</span>
                         )}
-                      </div>
+                      </button>
                     );
                   })()}
 
@@ -1344,6 +1420,7 @@ export function ChatPane({
                               originalDownloadStatesById={state.originalDownloadStatesById}
                               cacheEpoch={state.attachmentCacheEpoch}
                               isSelf={group.isSelf}
+                              showsSingleTail={!hasBody && (position === "single" || position === "last")}
                               retentionSeconds={
                                 state.serverInfo?.retention_policy?.attachment_retention_seconds ??
                                 null
@@ -1360,6 +1437,8 @@ export function ChatPane({
                               onPrefetchOriginal={onPrefetchOriginal}
                               onEnqueueOriginal={onEnqueueOriginal}
                               onRetryOriginal={onRetryOriginal}
+                              onDownloadAttachment={onDownloadAttachment}
+                              onNotify={onNotify}
                               onOpen={handleOpenGallery}
                               onStackDragChange={handleStackDragChange}
                               onStackInteractionLockChange={handleStackInteractionLockChange}
@@ -1485,9 +1564,11 @@ export function ChatPane({
         )}
 
         {activeTypingNames.length > 0 && <TypingIndicatorBubble names={activeTypingNames} />}
+        </div>
+        <ScrollEdgeOverlays edges={chatScrollEdges} />
       </div>
 
-      {!isLockedToBottom && entries.length > 0 && (
+      {!isLockedToBottom && showScrollToBottom && entries.length > 0 && (
         <button
           type="button"
           class="chat-scroll-to-bottom"

@@ -1,7 +1,9 @@
+import { useRef } from "preact/hooks";
 import logoDarkGlass from "../assets/logo-dark-glass.png";
 import logoPurpleGlass from "../assets/logo-purple-glass.png";
 import type { ThemePreference, WebAppViewState } from "./state.ts";
 import { IconLink, IconMoon, IconServer, IconSun } from "./Icons.tsx";
+import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 
 interface WelcomeViewProps {
   state: WebAppViewState;
@@ -31,6 +33,12 @@ export function WelcomeView({
   onCycleTheme,
   onConnect,
 }: WelcomeViewProps) {
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const { edges: sidebarEdges } = useScrollEdges(sidebarRef, {
+    hasContent: true,
+    deps: [state.inviteChannelId, state.serverError],
+  });
+
   const handleSubmit = (event: Event) => {
     event.preventDefault();
     onConnect();
@@ -38,7 +46,8 @@ export function WelcomeView({
 
   return (
     <div class="welcome-shell">
-      <aside class="welcome-sidebar">
+      <div class="scroll-edge-host welcome-sidebar-host">
+        <aside ref={sidebarRef} class="welcome-sidebar">
         <div class="welcome-topbar">
           <button
             type="button"
@@ -143,7 +152,9 @@ export function WelcomeView({
             Microphone stays inactive until you explicitly join a voice channel.
           </p>
         </form>
-      </aside>
+        </aside>
+        <ScrollEdgeOverlays edges={sidebarEdges} />
+      </div>
 
       <main class="welcome-detail">
         <IconServer size={40} />

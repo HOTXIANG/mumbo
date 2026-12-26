@@ -396,6 +396,14 @@ export const SPLIT_DEACTIVATE_WIDTH_PX = 602;
 export const SPLIT_ACTIVATE_WIDTH_PX = 626;
 export const MIXER_SIDEBAR_BREAKPOINT_PX = 680;
 export const CHAT_AUTO_SCROLL_THRESHOLD_PX = 24;
+export const CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX = 120;
+export const TOOLBAR_PILL_ORDER = Object.freeze(["deafen", "mute", "leave"] as const);
+export const TOOLBAR_PILL_METRICS = Object.freeze({
+  heightPx: 36,
+  radiusPx: 18,
+  slotWidthPx: 36,
+  gapPx: 0,
+});
 export const CHAT_IMAGE_MAX_WIDTH_PX = 280;
 export const CHAT_IMAGE_MAX_HEIGHT_PX = 240;
 export const CHAT_PENDING_IMAGE_MAX_WIDTH_PX = 84;
@@ -2675,25 +2683,32 @@ export function getConcentricSenderPillMetrics(
 
 /**
  * Hidden-by-default pull-to-reveal capsule sidebar search state machine.
- * Mirrors Apple `SidebarSearchState` in `docs/ui-reference/neomumble-chrome-v3/`.
+ * Mirrors Apple `SidebarSearchState` & `SidebarSearchPullCooldown` in
+ * `docs/ui-reference/apple-native-parity/`.
  */
 export const SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX = 28;
+export const SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX = 18;
+export const SIDEBAR_SEARCH_WHEEL_REVEAL_THRESHOLD_PX = 24;
+export const SIDEBAR_SEARCH_COOLDOWN_MS = 280;
+export const SIDEBAR_SEARCH_WHEEL_IDLE_RESET_MS = 180;
 
 export interface SidebarSearchState {
   revealed: boolean;
   focused: boolean;
   query: string;
   shouldShowBar: boolean;
+  lastTransitionAtMs?: number;
 }
 
 export type SidebarSearchAction =
-  | { type: "pull"; offsetPx: number }
-  | { type: "shortcut_focus" }
-  | { type: "focus" }
-  | { type: "blur" }
-  | { type: "query_change"; query: string }
-  | { type: "escape" }
-  | { type: "blank_tap" };
+  | { type: "pull"; offsetPx: number; nowMs?: number }
+  | { type: "pull_dismiss"; offsetPx: number; nowMs?: number }
+  | { type: "shortcut_focus"; nowMs?: number }
+  | { type: "focus"; nowMs?: number }
+  | { type: "blur"; nowMs?: number }
+  | { type: "query_change"; query: string; nowMs?: number }
+  | { type: "escape"; nowMs?: number }
+  | { type: "blank_tap"; nowMs?: number };
 
 export const INITIAL_SIDEBAR_SEARCH_STATE: Readonly<SidebarSearchState> = Object.freeze({
   revealed: false,
@@ -2706,9 +2721,27 @@ function finalizeSidebarSearchState(
   revealed: boolean,
   focused: boolean,
   query: string,
+  lastTransitionAtMs?: number,
 ): SidebarSearchState {
   const shouldShowBar = revealed || focused || query.trim().length > 0;
-  return { revealed, focused, query, shouldShowBar };
+  return {
+    revealed,
+    focused,
+    query,
+    shouldShowBar,
+    ...(typeof lastTransitionAtMs === "number" ? { lastTransitionAtMs } : {}),
+  };
+}
+
+function canTransitionWithCooldown(
+  state: SidebarSearchState,
+  nowMs?: number,
+): boolean {
+  if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) return true;
+  if (typeof state.lastTransitionAtMs !== "number" || !Number.isFinite(state.lastTransitionAtMs)) {
+    return true;
+  }
+  return nowMs - state.lastTransitionAtMs >= SIDEBAR_SEARCH_COOLDOWN_MS;
 }
 
 export function reduceSidebarSearchState(
@@ -2718,30 +2751,63 @@ export function reduceSidebarSearchState(
   switch (action.type) {
     case "pull": {
       const offset = Number.isFinite(action.offsetPx) ? action.offsetPx : 0;
+      const hasQuery = state.query.trim().length > 0;
       if (offset >= SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX) {
-        return finalizeSidebarSearchState(true, state.focused, state.query);
+        if (!state.shouldShowBar && !canTransitionWithCooldown(state, action.nowMs)) {
+          return state;
+        }
+        return finalizeSidebarSearchState(
+          true,
+          state.focused,
+          state.query,
+          state.shouldShowBar ? state.lastTransitionAtMs : action.nowMs,
+        );
       }
-      return finalizeSidebarSearchState(state.revealed, state.focused, state.query);
+      if (offset <= -SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX && !hasQuery) {
+        if (!state.shouldShowBar) return state;
+        if (!canTransitionWithCooldown(state, action.nowMs)) return state;
+        return finalizeSidebarSearchState(false, false, state.query, action.nowMs);
+      }
+      return finalizeSidebarSearchState(
+        state.revealed,
+        state.focused,
+        state.query,
+        state.lastTransitionAtMs,
+      );
+    }
+    case "pull_dismiss": {
+      const offset = Number.isFinite(action.offsetPx) ? action.offsetPx : 0;
+      const hasQuery = state.query.trim().length > 0;
+      if (offset <= -SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX && !hasQuery && state.shouldShowBar) {
+        if (!canTransitionWithCooldown(state, action.nowMs)) return state;
+        return finalizeSidebarSearchState(false, false, state.query, action.nowMs);
+      }
+      return finalizeSidebarSearchState(
+        state.revealed,
+        state.focused,
+        state.query,
+        state.lastTransitionAtMs,
+      );
     }
     case "shortcut_focus":
-      return finalizeSidebarSearchState(true, true, state.query);
+      return finalizeSidebarSearchState(true, true, state.query, action.nowMs ?? state.lastTransitionAtMs);
     case "focus":
-      return finalizeSidebarSearchState(true, true, state.query);
+      return finalizeSidebarSearchState(true, true, state.query, action.nowMs ?? state.lastTransitionAtMs);
     case "blur": {
       const hasQuery = state.query.trim().length > 0;
-      return finalizeSidebarSearchState(hasQuery, false, state.query);
+      return finalizeSidebarSearchState(hasQuery, false, state.query, action.nowMs ?? state.lastTransitionAtMs);
     }
     case "query_change": {
       const nextQuery = action.query;
       const hasQuery = nextQuery.trim().length > 0;
       const nextRevealed = hasQuery ? true : state.revealed || state.focused;
-      return finalizeSidebarSearchState(nextRevealed, state.focused, nextQuery);
+      return finalizeSidebarSearchState(nextRevealed, state.focused, nextQuery, state.lastTransitionAtMs);
     }
     case "escape":
-      return finalizeSidebarSearchState(false, false, "");
+      return finalizeSidebarSearchState(false, false, "", action.nowMs ?? state.lastTransitionAtMs);
     case "blank_tap": {
       const hasQuery = state.query.trim().length > 0;
-      return finalizeSidebarSearchState(hasQuery, false, state.query);
+      return finalizeSidebarSearchState(hasQuery, false, state.query, action.nowMs ?? state.lastTransitionAtMs);
     }
     default:
       return state;

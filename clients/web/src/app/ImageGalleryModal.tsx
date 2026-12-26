@@ -14,6 +14,7 @@ import {
 import type { Attachment, AttachmentVariant, OriginalDownloadState } from "../attachments.ts";
 import {
   clampStackIndex,
+  computeQuickLookFrameSize,
   computeQuickLookMorphOrigin,
   shouldHandleGalleryKey,
 } from "./imessage.ts";
@@ -88,8 +89,15 @@ export function ImageGalleryModal({
   const [imageUrl, setImageUrl] = useState<string | null>(() => {
     const firstId = attachmentIds[clampStackIndex(initialIndex, attachmentIds.length)] ?? null;
     if (!firstId || !getCachedAttachmentUrl) return null;
-    return getCachedAttachmentUrl(firstId, "original");
+    return (
+      getCachedAttachmentUrl(firstId, "original") ??
+      getCachedAttachmentUrl(firstId, "thumb")
+    );
   });
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>(() => ({
+    width: typeof window !== "undefined" ? window.innerWidth : 1280,
+    height: typeof window !== "undefined" ? window.innerHeight : 800,
+  }));
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retrySeq, setRetrySeq] = useState(0);
@@ -146,12 +154,18 @@ export function ImageGalleryModal({
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-  const morphOrigin = !prefersReducedMotion && typeof window !== "undefined"
-    ? computeQuickLookMorphOrigin(originRect, {
-        width: window.innerWidth,
-        height: window.innerHeight,
-      })
+  const morphOrigin = !prefersReducedMotion
+    ? computeQuickLookMorphOrigin(originRect, viewportSize)
     : null;
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => {
+      setViewportSize({ width: window.innerWidth, height: window.innerHeight });
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const stopLivePlayback = useCallback((targetId?: string | null) => {
     livePlayTokenRef.current += 1;
@@ -360,23 +374,30 @@ export function ImageGalleryModal({
       return;
     }
 
+    // Retain cached thumbnail during original decode/morph so zoom has zero blank flash.
+    const thumbFallback = getCachedAttachmentUrl
+      ? getCachedAttachmentUrl(currentId, "thumb")
+      : null;
+
     let active = true;
     setLoading(true);
     setFailed(false);
-    setImageUrl(null);
+    setImageUrl(thumbFallback);
     void onLoadAttachmentUrl(currentId, "original", retrySeq > 0 ? { forceRevalidate: true } : undefined)
       .then((url) => {
         if (!active) return;
         if (url) {
           setImageUrl(url);
           setFailed(false);
-        } else {
+        } else if (!thumbFallback) {
           setFailed(true);
         }
       })
       .catch(() => {
         if (!active) return;
-        setFailed(true);
+        if (!thumbFallback) {
+          setFailed(true);
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -529,6 +550,12 @@ export function ImageGalleryModal({
   const prefetchedDims = currentId && getPrefetchedDimensions ? getPrefetchedDimensions(currentId) : null;
   const knownWidth = prefetchedDims?.width || currentMeta?.width || 0;
   const knownHeight = prefetchedDims?.height || currentMeta?.height || 0;
+  const quickLookFrame = computeQuickLookFrameSize(
+    knownWidth,
+    knownHeight,
+    viewportSize.width,
+    viewportSize.height,
+  );
   const dimensionsLabel =
     knownWidth > 0 && knownHeight > 0
       ? formatAttachmentDimensions(knownWidth, knownHeight)
@@ -727,10 +754,9 @@ export function ImageGalleryModal({
             <div
               class={`image-gallery-media-frame${zoom > 1.05 ? " zoomed" : ""}${dragging ? " dragging" : ""}`}
               style={{
+                width: `${quickLookFrame.width}px`,
+                height: `${quickLookFrame.height}px`,
                 transform: imageTransform,
-                ...(knownWidth > 0 && knownHeight > 0
-                  ? { aspectRatio: `${knownWidth} / ${knownHeight}` }
-                  : {}),
               }}
               onDblClick={handleDoubleClick}
               onPointerDown={handlePointerDown}
