@@ -3804,8 +3804,11 @@ public enum MumboRestrictedMarkdown {
     }
 
     private static let autoLinkRegex: NSRegularExpression? = {
-        try? NSRegularExpression(
-            pattern: #"(?i)(?<![A-Za-z0-9+.\-:])((?:https?|mumbo)://[^\s<>"]+|mailto:[^\s<>"]+)"#,
+        let schemePart = #"(?:https?|mumbo)://[^\s<>"]+|mailto:[^\s<>"]+"#
+        let wwwPart = #"www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d{1,5})?(?:/[^\s<>"]*)?"#
+        let bareDomainPart = #"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:com|org|net|io|dev|app|ai|cn|co|me|gg|tv|edu|gov|uk|jp|de|fr|kr|hk|tw|xyz|info|site|cloud|tech|live|news|blog|wiki|link)(?::\d{1,5})?(?:/[^\s<>"]*)?(?![A-Za-z0-9])"#
+        return try? NSRegularExpression(
+            pattern: "(?i)(?<![A-Za-z0-9+.\\-:@/])(\(schemePart)|\(wwwPart)|\(bareDomainPart))",
             options: []
         )
     }()
@@ -3830,7 +3833,13 @@ public enum MumboRestrictedMarkdown {
             }
             let rawCandidate = nsText.substring(with: matchRange)
             let (trimmedURL, trailingPunctuation) = trimTrailingLinkPunctuation(rawCandidate)
-            if let safeURL = sanitizeURL(trimmedURL) {
+            let normalizedForURL: String
+            if trimmedURL.range(of: #"^[A-Za-z][A-Za-z0-9+.\-]*:"#, options: .regularExpression) != nil {
+                normalizedForURL = trimmedURL
+            } else {
+                normalizedForURL = "https://\(trimmedURL)"
+            }
+            if let safeURL = sanitizeURL(normalizedForURL) {
                 result.append(.link(label: trimmedURL, url: safeURL))
                 if !trailingPunctuation.isEmpty {
                     result.append(.text(trailingPunctuation))
@@ -3850,7 +3859,7 @@ public enum MumboRestrictedMarkdown {
     private static func trimTrailingLinkPunctuation(_ raw: String) -> (String, String) {
         var value = raw
         var trailing = ""
-        let simplePunctuation: Set<Character> = [".", ",", ";", ":", "!", "?"]
+        let simplePunctuation: Set<Character> = [".", ",", ";", ":", "!", "?", "。", "，", "；", "：", "！", "？", "）", "】"]
         while let last = value.last {
             if simplePunctuation.contains(last) {
                 trailing.insert(last, at: trailing.startIndex)

@@ -207,12 +207,12 @@ final class SidebarLatencyAndFocusTests: XCTestCase {
     }
 
     func testSimplifiedThreeButtonToolbarLayoutRegressionGuard() {
-        XCTAssertEqual(MumboMacToolbarLayout.primaryItems, [.mute, .deafen, .leave])
-        XCTAssertEqual(MumboMacToolbarLayout.visiblePrimaryItems(isVoiceActive: false), [.mute, .deafen])
-        XCTAssertEqual(MumboMacToolbarLayout.visiblePrimaryItems(isVoiceActive: true), [.mute, .deafen, .leave])
-        XCTAssertEqual(MumboMacToolbarLayout.compactPrimaryItems, [.mute, .deafen, .leave, .more])
-        XCTAssertEqual(MumboMacToolbarLayout.visibleCompactPrimaryItems(isVoiceActive: false), [.mute, .deafen, .more])
-        XCTAssertEqual(MumboMacToolbarLayout.visibleCompactPrimaryItems(isVoiceActive: true), [.mute, .deafen, .leave, .more])
+        XCTAssertEqual(MumboMacToolbarLayout.primaryItems, [.deafen, .mute, .leave])
+        XCTAssertEqual(MumboMacToolbarLayout.visiblePrimaryItems(isVoiceActive: false), [.deafen, .mute])
+        XCTAssertEqual(MumboMacToolbarLayout.visiblePrimaryItems(isVoiceActive: true), [.deafen, .mute, .leave])
+        XCTAssertEqual(MumboMacToolbarLayout.compactPrimaryItems, [.deafen, .mute, .leave, .more])
+        XCTAssertEqual(MumboMacToolbarLayout.visibleCompactPrimaryItems(isVoiceActive: false), [.deafen, .mute, .more])
+        XCTAssertEqual(MumboMacToolbarLayout.visibleCompactPrimaryItems(isVoiceActive: true), [.deafen, .mute, .leave, .more])
     }
 
     func testWorkspaceSidebarFooterUsesSingleCanonicalLatencyHelperInBothStates() throws {

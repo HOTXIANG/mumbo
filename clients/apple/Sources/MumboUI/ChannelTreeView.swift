@@ -174,6 +174,7 @@ public struct ChannelTreeView: View {
 
     @State private var collapsedChannelIDs: Set<String> = []
     @State private var activeUserPopover: UserPopoverTarget?
+    @StateObject private var scrollEdgeTracker = ChannelScrollEdgeTracker()
 
     public init(
         nodes: [MumboChannelNode],
@@ -310,42 +311,65 @@ public struct ChannelTreeView: View {
     public var body: some View {
         ZStack(alignment: .bottom) {
             #if os(macOS)
-            GeometryReader { geometry in
-                ScrollView {
-                    channelTreeStack
-                        .background(alignment: .top) {
-                            scrollOffsetProbe
-                        }
-                        .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .topLeading)
-                        .background {
-                            Color.clear
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    handleBlankAreaTap()
-                                }
-                        }
-                }
-                .coordinateSpace(name: Self.scrollCoordinateSpaceName)
-                .onPreferenceChange(ChannelTreeScrollOffsetPreferenceKey.self) { offset in
-                    onPullOffsetChanged?(max(0, offset))
-                }
-                .mumboScrollEdgeEffect(
-                    edges: [.top, .bottom],
-                    style: .soft,
-                    hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty
+            ScrollView(.vertical, showsIndicators: false) {
+                channelTreeStack
+                    .background(alignment: .top) {
+                        scrollOffsetProbe
+                    }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .background {
+                        MacChannelScrollBarSuppressor()
+                    }
+            }
+            .scrollIndicators(.hidden)
+            .coordinateSpace(name: Self.scrollCoordinateSpaceName)
+            .scrollBounceBehavior(.always, axes: .vertical)
+            .modifier(
+                ChannelPullOffsetObserverModifier(
+                    onPullOffsetChanged: { offset in
+                        scrollEdgeTracker.isAtTop = offset >= -2
+                        onPullOffsetChanged?(offset)
+                    }
+                )
+            )
+            .background {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        handleBlankAreaTap()
+                    }
+            }
+            .background {
+                ChannelSidebarScrollPullOverlay(
+                    isAtTop: { scrollEdgeTracker.isAtTop },
+                    onPullOffsetChanged: { offset in
+                        onPullOffsetChanged?(offset)
+                    }
                 )
             }
+            .mumboScrollEdgeEffect(
+                edges: [.top, .bottom],
+                style: .soft,
+                hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty
+            )
             #else
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: false) {
                 channelTreeStack
                     .background(alignment: .top) {
                         scrollOffsetProbe
                     }
             }
+            .scrollIndicators(.hidden)
             .coordinateSpace(name: Self.scrollCoordinateSpaceName)
-            .onPreferenceChange(ChannelTreeScrollOffsetPreferenceKey.self) { offset in
-                onPullOffsetChanged?(max(0, offset))
-            }
+            .scrollBounceBehavior(.always, axes: .vertical)
+            .modifier(
+                ChannelPullOffsetObserverModifier(
+                    onPullOffsetChanged: { offset in
+                        scrollEdgeTracker.isAtTop = offset >= -2
+                        onPullOffsetChanged?(offset)
+                    }
+                )
+            )
             .mumboScrollEdgeEffect(
                 edges: [.top, .bottom],
                 style: .soft,
@@ -775,6 +799,7 @@ private struct ChannelRowView: View {
     let onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)?
 
     @State private var isDropTargeted: Bool = false
+    @State private var lastTapUptime: TimeInterval = 0
 
     private var isHighlightedForDrop: Bool {
         isMoveTarget || isDropTargeted
@@ -892,9 +917,9 @@ private struct ChannelRowView: View {
                     Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
                         .font(.system(size: 10, weight: .bold).monospacedDigit())
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, unreadCount < 10 ? 0 : 5)
                         .frame(minWidth: 18, minHeight: 18)
-                        .background(Color.accentColor, in: Capsule())
+                        .background(Color.red, in: Capsule())
                         .accessibilityLabel("\(unreadCount) unread messages")
                 }
 
@@ -944,8 +969,22 @@ private struct ChannelRowView: View {
             } isTargeted: { targeted in
                 isDropTargeted = targeted
             }
-            .onTapGesture(count: 2, perform: onJoin)
-            .onTapGesture(count: 1, perform: onSelect)
+            .onTapGesture {
+                let now = ProcessInfo.processInfo.systemUptime
+                #if os(macOS)
+                let interval = max(0.25, min(0.60, NSEvent.doubleClickInterval))
+                #else
+                let interval: TimeInterval = 0.35
+                #endif
+                // Select immediately at 0ms so chat preview switches without waiting for double-click.
+                onSelect()
+                if lastTapUptime > 0 && (now - lastTapUptime) <= interval {
+                    lastTapUptime = 0
+                    onJoin()
+                } else {
+                    lastTapUptime = now
+                }
+            }
             .contextMenu {
                 Button(action: onJoin) {
                     Label(isActive ? "Rejoin Channel" : "Join Channel", systemImage: "phone.connection")
@@ -1139,6 +1178,7 @@ private struct UserRowView: View {
     let isIgnored: Bool
     let onSendDirectMessage: (() -> Void)?
     let onToggleIgnore: (() -> Void)?
+    @Environment(\.colorScheme) private var colorScheme
     let isPriorityDuckingEnabled: Bool
 
     private var indentWidth: CGFloat {
@@ -1169,7 +1209,7 @@ private struct UserRowView: View {
 
     private var nameForegroundColor: Color {
         if participant.isSelf {
-            return Color.cyan
+            return Color.mumboSelfAccent(for: colorScheme)
         }
         if participant.effectiveIsTalking {
             return Color.green
@@ -1970,3 +2010,283 @@ private struct UserAudioSettingsPopover: View {
         .frame(width: 280)
     }
 }
+
+@MainActor
+private final class ChannelScrollEdgeTracker: ObservableObject {
+    var isAtTop: Bool = true
+}
+
+private struct ChannelPullOffsetObserverModifier: ViewModifier {
+    let onPullOffsetChanged: (CGFloat) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, iOS 18.0, *) {
+            content.onScrollGeometryChange(for: CGFloat.self) { geo in
+                -(geo.contentOffset.y + geo.contentInsets.top)
+            } action: { _, pullOffset in
+                onPullOffsetChanged(pullOffset)
+            }
+        } else {
+            content.onPreferenceChange(ChannelTreeScrollOffsetPreferenceKey.self) { offset in
+                onPullOffsetChanged(offset)
+            }
+        }
+    }
+}
+
+#if os(macOS)
+/// Zero-hit-test AppKit scroll monitor enabling pull-down-to-reveal and pull-up-to-hide
+/// search bar gestures on both trackpads and non-elastic mouse scroll wheels, including
+/// when the channel list is shorter than the sidebar viewport.
+private struct ChannelSidebarScrollPullOverlay: NSViewRepresentable {
+    let isAtTop: () -> Bool
+    let onPullOffsetChanged: (CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isAtTop: isAtTop, onPullOffsetChanged: onPullOffsetChanged)
+    }
+
+    func makeNSView(context: Context) -> PassthroughNSView {
+        let view = PassthroughNSView()
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: PassthroughNSView, context: Context) {
+        context.coordinator.isAtTop = isAtTop
+        context.coordinator.onPullOffsetChanged = onPullOffsetChanged
+        context.coordinator.attach(to: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: PassthroughNSView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class PassthroughNSView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    final class Coordinator {
+        var isAtTop: () -> Bool
+        var onPullOffsetChanged: (CGFloat) -> Void
+        private weak var hostView: NSView?
+        private var monitor: Any?
+        private var accumulatedDeltaY: CGFloat = 0
+        private var resetWorkItem: DispatchWorkItem?
+
+        init(isAtTop: @escaping () -> Bool, onPullOffsetChanged: @escaping (CGFloat) -> Void) {
+            self.isAtTop = isAtTop
+            self.onPullOffsetChanged = onPullOffsetChanged
+        }
+
+        deinit {
+            detach()
+        }
+
+        func attach(to view: NSView) {
+            hostView = view
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self else { return event }
+                self.handleScrollWheel(event)
+                return event
+            }
+        }
+
+        func detach() {
+            resetWorkItem?.cancel()
+            resetWorkItem = nil
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+            hostView = nil
+        }
+
+        private func handleScrollWheel(_ event: NSEvent) {
+            guard let hostView,
+                  let window = hostView.window,
+                  event.window === window else {
+                return
+            }
+            let localPoint = hostView.convert(event.locationInWindow, from: nil)
+            guard hostView.bounds.contains(localPoint) else {
+                return
+            }
+            if event.phase == .ended || event.phase == .cancelled || event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+                resetWorkItem?.cancel()
+                resetWorkItem = nil
+                accumulatedDeltaY = 0
+                return
+            }
+            if event.momentumPhase != [] {
+                return
+            }
+
+            let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 12
+            guard abs(dy) > 0.1 else { return }
+
+            if (dy > 0 && accumulatedDeltaY < 0) || (dy < 0 && accumulatedDeltaY > 0) {
+                accumulatedDeltaY = 0
+            }
+            accumulatedDeltaY += dy
+
+            if accumulatedDeltaY >= 24 && isAtTop() {
+                accumulatedDeltaY = 0
+                onPullOffsetChanged(SidebarSearchState.pullRevealThreshold)
+            } else if accumulatedDeltaY <= -18 {
+                accumulatedDeltaY = 0
+                onPullOffsetChanged(-SidebarSearchState.pullDismissThreshold)
+            }
+
+            resetWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.accumulatedDeltaY = 0
+            }
+            resetWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+        }
+    }
+}
+
+/// Zero-hit-test AppKit helper that permanently disables `NSScrollView` vertical/horizontal
+/// scrollers on the left channel sidebar so SwiftUI/AppKit cannot flash legacy scrollbars
+/// or compress channel rows while the search bar animates open or closed.
+private struct MacChannelScrollBarSuppressor: NSViewRepresentable {
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> SuppressorNSView {
+        let view = SuppressorNSView()
+        let coordinator = context.coordinator
+        view.onAttach = { [weak view, weak coordinator] in
+            guard let view, let coordinator else { return }
+            coordinator.attachAndSuppress(from: view)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: SuppressorNSView, context: Context) {
+        context.coordinator.attachAndSuppress(from: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: SuppressorNSView, coordinator: Coordinator) {
+        nsView.onAttach = nil
+        coordinator.detach()
+    }
+
+    final class SuppressorNSView: NSView {
+        var onAttach: (() -> Void)?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            onAttach?()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onAttach?()
+        }
+
+        override func layout() {
+            super.layout()
+            onAttach?()
+        }
+    }
+
+    final class Coordinator {
+        private weak var observedScrollView: NSScrollView?
+        private var observations: [NSKeyValueObservation] = []
+        private var isSuppressing = false
+
+        deinit {
+            detach()
+        }
+
+        func detach() {
+            observations.removeAll()
+            observedScrollView = nil
+        }
+
+        func attachAndSuppress(from view: NSView) {
+            guard let scrollView = resolveScrollView(from: view) else { return }
+            if observedScrollView !== scrollView {
+                detach()
+                observedScrollView = scrollView
+                observe(scrollView)
+            }
+            suppress(scrollView)
+        }
+
+        private func resolveScrollView(from view: NSView) -> NSScrollView? {
+            if let direct = view.enclosingScrollView {
+                return direct
+            }
+            var cursor = view.superview
+            while let current = cursor {
+                if let sv = current as? NSScrollView {
+                    return sv
+                }
+                cursor = current.superview
+            }
+            return nil
+        }
+
+        private func observe(_ scrollView: NSScrollView) {
+            observations.append(
+                scrollView.observe(\.hasVerticalScroller, options: [.new]) { [weak self] sv, _ in
+                    self?.suppress(sv)
+                }
+            )
+            observations.append(
+                scrollView.observe(\.hasHorizontalScroller, options: [.new]) { [weak self] sv, _ in
+                    self?.suppress(sv)
+                }
+            )
+            observations.append(
+                scrollView.observe(\.scrollerStyle, options: [.new]) { [weak self] sv, _ in
+                    self?.suppress(sv)
+                }
+            )
+            if let verticalScroller = scrollView.verticalScroller {
+                observations.append(
+                    verticalScroller.observe(\.isHidden, options: [.new]) { [weak self, weak scrollView] _, _ in
+                        guard let scrollView else { return }
+                        self?.suppress(scrollView)
+                    }
+                )
+            }
+        }
+
+        private func suppress(_ scrollView: NSScrollView) {
+            guard !isSuppressing else { return }
+            isSuppressing = true
+            defer { isSuppressing = false }
+
+            if scrollView.scrollerStyle != .overlay {
+                scrollView.scrollerStyle = .overlay
+            }
+            if scrollView.hasVerticalScroller {
+                scrollView.hasVerticalScroller = false
+            }
+            if scrollView.hasHorizontalScroller {
+                scrollView.hasHorizontalScroller = false
+            }
+            if !scrollView.autohidesScrollers {
+                scrollView.autohidesScrollers = true
+            }
+            if let v = scrollView.verticalScroller {
+                if !v.isHidden { v.isHidden = true }
+                if v.alphaValue != 0 { v.alphaValue = 0 }
+            }
+            if let h = scrollView.horizontalScroller {
+                if !h.isHidden { h.isHidden = true }
+                if h.alphaValue != 0 { h.alphaValue = 0 }
+            }
+        }
+    }
+}
+#endif

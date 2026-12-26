@@ -483,6 +483,50 @@ if ! otool -l "${APP_PATH}/Contents/MacOS/${EXECUTABLE_NAME}" \
   install_name_tool -add_rpath '@executable_path/../Frameworks' "${APP_PATH}/Contents/MacOS/${EXECUTABLE_NAME}"
 fi
 
+# SwiftPM's swiftbuild backend links via clang --sysroot (not -isysroot), which can stamp
+# LC_BUILD_VERSION sdk equal to minos (e.g. 14.0) instead of the active macOS SDK (e.g. 27.3).
+# On macOS 26+, Liquid Glass is gated on LC_BUILD_VERSION.sdk >= 26.0, so normalize sdk when lower.
+MACOS_SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)"
+MACOS_SDK_BUILD="$(xcrun --sdk macosx --show-sdk-build-version 2>/dev/null || true)"
+if command -v vtool >/dev/null 2>&1 && [[ -n "${MACOS_SDK_VERSION}" ]]; then
+  build_info="$(vtool -show-build "${APP_PATH}/Contents/MacOS/${EXECUTABLE_NAME}" 2>/dev/null || true)"
+  current_minos="$(awk '/^[[:space:]]*minos[[:space:]]+/ { print $2; exit }' <<<"${build_info}")"
+  current_sdk="$(awk '/^[[:space:]]*sdk[[:space:]]+/ { print $2; exit }' <<<"${build_info}")"
+  if [[ -n "${current_sdk}" ]] && awk -v a="${current_sdk}" -v b="${MACOS_SDK_VERSION}" '
+    BEGIN {
+      na = split(a, pa, "."); nb = split(b, pb, ".");
+      n = (na > nb ? na : nb);
+      for (i = 1; i <= n; i++) {
+        va = (i <= na ? pa[i] + 0 : 0);
+        vb = (i <= nb ? pb[i] + 0 : 0);
+        if (va < vb) exit 0;
+        if (va > vb) exit 1;
+      }
+      exit 1;
+    }'; then
+    target_minos="${current_minos:-14.0}"
+    vtool -set-build-version macos "${target_minos}" "${MACOS_SDK_VERSION}" \
+      -replace \
+      -output "${APP_PATH}/Contents/MacOS/${EXECUTABLE_NAME}" \
+      "${APP_PATH}/Contents/MacOS/${EXECUTABLE_NAME}"
+    log "Normalized LC_BUILD_VERSION sdk ${current_sdk} -> ${MACOS_SDK_VERSION} (minos ${target_minos})"
+  fi
+fi
+
+SDK_PLIST_ENTRIES=""
+if [[ -n "${MACOS_SDK_VERSION}" ]]; then
+  SDK_PLIST_ENTRIES+="  <key>DTPlatformName</key>"$'\n'
+  SDK_PLIST_ENTRIES+="  <string>macosx</string>"$'\n'
+  SDK_PLIST_ENTRIES+="  <key>DTPlatformVersion</key>"$'\n'
+  SDK_PLIST_ENTRIES+="  <string>${MACOS_SDK_VERSION}</string>"$'\n'
+  SDK_PLIST_ENTRIES+="  <key>DTSDKName</key>"$'\n'
+  SDK_PLIST_ENTRIES+="  <string>macosx${MACOS_SDK_VERSION}</string>"$'\n'
+fi
+if [[ -n "${MACOS_SDK_BUILD}" ]]; then
+  SDK_PLIST_ENTRIES+="  <key>DTSDKBuild</key>"$'\n'
+  SDK_PLIST_ENTRIES+="  <string>${MACOS_SDK_BUILD}</string>"$'\n'
+fi
+
 cat > "${APP_PATH}/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -508,7 +552,7 @@ cat > "${APP_PATH}/Contents/Info.plist" <<PLIST
   <string>${BUILD_NUMBER}</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
-  <key>NSHighResolutionCapable</key>
+${SDK_PLIST_ENTRIES}  <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>Mumbo requires microphone access for real-time voice communication.</string>

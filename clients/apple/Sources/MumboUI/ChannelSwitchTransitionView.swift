@@ -20,8 +20,8 @@ public enum ChannelSwitchVisualTokens {
     public static let rowSpinnerLineWidth: CGFloat = 1.75
     public static let rowHighlightCornerRadius: CGFloat = TintedGlassRowModifier.defaultCornerRadius
 
-    public static let progressSpringResponse: Double = 0.28
-    public static let progressSpringDamping: Double = 0.86
+    public static let progressSpringResponse: Double = 0.42
+    public static let progressSpringDamping: Double = 0.92
     public static let transitionFadeDuration: Double = 0.16
 }
 

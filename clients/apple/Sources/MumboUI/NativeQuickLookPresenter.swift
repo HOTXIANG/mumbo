@@ -17,6 +17,7 @@ import UIKit
 public final class MumboQuickLookFrameStore: ObservableObject {
     private var frames: [String: CGRect] = [:]
     private var frameResolvers: [String: () -> CGRect] = [:]
+    private var fallbackFrameResolvers: [String: () -> CGRect] = [:]
     private var images: [String: PlatformImage] = [:]
 
     public init() {}
@@ -46,6 +47,14 @@ public final class MumboQuickLookFrameStore: ObservableObject {
         }
     }
 
+    public func setFallbackFrameResolver(attachmentID: String, resolver: (() -> CGRect)?) {
+        if let resolver {
+            fallbackFrameResolvers[attachmentID] = resolver
+        } else {
+            fallbackFrameResolvers.removeValue(forKey: attachmentID)
+        }
+    }
+
     public func updateImage(attachmentID: String, image: PlatformImage?) {
         if let image {
             images[attachmentID] = image
@@ -57,6 +66,7 @@ public final class MumboQuickLookFrameStore: ObservableObject {
     public func unregister(attachmentID: String) {
         frames.removeValue(forKey: attachmentID)
         frameResolvers.removeValue(forKey: attachmentID)
+        fallbackFrameResolvers.removeValue(forKey: attachmentID)
         images.removeValue(forKey: attachmentID)
     }
 
@@ -66,6 +76,14 @@ public final class MumboQuickLookFrameStore: ObservableObject {
             if Self.isValidFrame(live) {
                 return live
             }
+        }
+        if let fallback = fallbackFrameResolvers[attachmentID] {
+            let live = fallback()
+            if Self.isValidFrame(live) {
+                return live
+            }
+        }
+        if frameResolvers[attachmentID] != nil {
             return .zero
         }
         guard let rect = frames[attachmentID], Self.isValidFrame(rect) else {
@@ -81,11 +99,15 @@ public final class MumboQuickLookFrameStore: ObservableObject {
     public func clearAll() {
         frames.removeAll()
         frameResolvers.removeAll()
+        fallbackFrameResolvers.removeAll()
         images.removeAll()
     }
 
     public var registeredAttachmentIDs: Set<String> {
-        Set(frames.keys).union(frameResolvers.keys).union(images.keys)
+        Set(frames.keys)
+            .union(frameResolvers.keys)
+            .union(fallbackFrameResolvers.keys)
+            .union(images.keys)
     }
 
     private static func isValidFrame(_ rect: CGRect) -> Bool {
@@ -219,6 +241,7 @@ public struct MumboQuickLookStateMachine: Equatable, Sendable {
 struct QuickLookThumbnailFrameProbe {
     let attachmentID: String
     let frameStore: MumboQuickLookFrameStore
+    var additionalAttachmentIDs: [String] = []
 }
 
 #if os(macOS)
@@ -230,8 +253,12 @@ extension QuickLookThumbnailFrameProbe: NSViewRepresentable {
         view.onFrameChange = { [weak store] rect in
             store?.updateFrame(attachmentID: currentID, frame: rect)
         }
-        frameStore.setFrameResolver(attachmentID: currentID) { [weak view] in
+        let resolver: () -> CGRect = { [weak view] in
             view?.currentScreenRect() ?? .zero
+        }
+        frameStore.setFrameResolver(attachmentID: currentID, resolver: resolver)
+        for extraID in additionalAttachmentIDs {
+            frameStore.setFallbackFrameResolver(attachmentID: extraID, resolver: resolver)
         }
         return view
     }
@@ -242,8 +269,12 @@ extension QuickLookThumbnailFrameProbe: NSViewRepresentable {
         nsView.onFrameChange = { [weak store] rect in
             store?.updateFrame(attachmentID: currentID, frame: rect)
         }
-        frameStore.setFrameResolver(attachmentID: currentID) { [weak nsView] in
+        let resolver: () -> CGRect = { [weak nsView] in
             nsView?.currentScreenRect() ?? .zero
+        }
+        frameStore.setFrameResolver(attachmentID: currentID, resolver: resolver)
+        for extraID in additionalAttachmentIDs {
+            frameStore.setFallbackFrameResolver(attachmentID: extraID, resolver: resolver)
         }
         nsView.reportFrame()
     }
@@ -296,8 +327,12 @@ extension QuickLookThumbnailFrameProbe: UIViewRepresentable {
         view.onFrameChange = { [weak store] rect in
             store?.updateFrame(attachmentID: currentID, frame: rect)
         }
-        frameStore.setFrameResolver(attachmentID: currentID) { [weak view] in
+        let resolver: () -> CGRect = { [weak view] in
             view?.currentWindowRect() ?? .zero
+        }
+        frameStore.setFrameResolver(attachmentID: currentID, resolver: resolver)
+        for extraID in additionalAttachmentIDs {
+            frameStore.setFallbackFrameResolver(attachmentID: extraID, resolver: resolver)
         }
         return view
     }
@@ -308,8 +343,12 @@ extension QuickLookThumbnailFrameProbe: UIViewRepresentable {
         uiView.onFrameChange = { [weak store] rect in
             store?.updateFrame(attachmentID: currentID, frame: rect)
         }
-        frameStore.setFrameResolver(attachmentID: currentID) { [weak uiView] in
+        let resolver: () -> CGRect = { [weak uiView] in
             uiView?.currentWindowRect() ?? .zero
+        }
+        frameStore.setFrameResolver(attachmentID: currentID, resolver: resolver)
+        for extraID in additionalAttachmentIDs {
+            frameStore.setFallbackFrameResolver(attachmentID: extraID, resolver: resolver)
         }
         uiView.reportFrame()
     }
@@ -438,6 +477,52 @@ extension QLPreviewPanel: MacQuickLookPanelPointerTarget {
 public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     public static let defaultTransitionMaxLogicalSize = CGSize(width: 960, height: 720)
     public static let maxTransitionPixelDimension = 2048
+    public static let minPanelContentSize = CGSize(width: 360, height: 280)
+    public static let maxPanelScreenFraction: CGFloat = 0.78
+
+    static func preferredPanelContentSize(
+        pixelSize: CGSize,
+        backingScale: CGFloat,
+        visibleScreenSize: CGSize
+    ) -> CGSize {
+        let scale = max(1.0, backingScale.isFinite ? backingScale : 2.0)
+        let screenW = (visibleScreenSize.width.isFinite && visibleScreenSize.width > 0) ? visibleScreenSize.width : 1440
+        let screenH = (visibleScreenSize.height.isFinite && visibleScreenSize.height > 0) ? visibleScreenSize.height : 900
+        let maxW = max(minPanelContentSize.width, floor(screenW * maxPanelScreenFraction))
+        let maxH = max(minPanelContentSize.height, floor(screenH * maxPanelScreenFraction))
+
+        guard pixelSize.width.isFinite, pixelSize.height.isFinite, pixelSize.width > 0, pixelSize.height > 0 else {
+            return CGSize(width: min(640, maxW), height: min(480, maxH))
+        }
+
+        let logicalW = pixelSize.width / scale
+        let logicalH = pixelSize.height / scale
+        let fitScale = min(1.0, min(maxW / logicalW, maxH / logicalH))
+        let targetW = ceil(logicalW * fitScale)
+        let targetH = ceil(logicalH * fitScale)
+
+        return CGSize(
+            width: min(maxW, max(minPanelContentSize.width, targetW)),
+            height: min(maxH, max(minPanelContentSize.height, targetH))
+        )
+    }
+
+    private func applyPreferredPanelFrame(on panel: QLPreviewPanel, for item: MacQuickLookPreviewItem) {
+        let visibleFrame = (anchorView?.window?.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let contentSize = Self.preferredPanelContentSize(
+            pixelSize: item.pixelSize,
+            backingScale: resolvedBackingScale(),
+            visibleScreenSize: visibleFrame.size
+        )
+        let rawWindowSize = panel.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize)).size
+        let windowWidth = min(visibleFrame.width, rawWindowSize.width)
+        let windowHeight = min(visibleFrame.height, rawWindowSize.height)
+        let originX = visibleFrame.minX + floor((visibleFrame.width - windowWidth) / 2)
+        let originY = visibleFrame.minY + floor((visibleFrame.height - windowHeight) / 2)
+        let targetFrame = NSRect(x: originX, y: originY, width: windowWidth, height: windowHeight)
+        panel.setFrame(targetFrame, display: panel.isVisible, animate: false)
+    }
 
     @Published public private(set) var openingAttachmentID: String?
     @Published public private(set) var lastErrorMessage: String?
@@ -945,7 +1030,13 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         }
         observePanelClose(panel)
         let safeIndex = previewItems.indices.contains(selectIndex) ? selectIndex : 0
-        panel.updatePanelAfterPresent(selectIndex: safeIndex)
+        let selectedItem = previewItems.indices.contains(safeIndex) ? previewItems[safeIndex] : nil
+        panel.reloadData()
+        panel.currentPreviewItemIndex = safeIndex
+        if let selectedItem {
+            applyPreferredPanelFrame(on: panel, for: selectedItem)
+        }
+        panel.makeKeyAndOrderFront(nil)
     }
 
     private func observePanelClose(_ panel: QLPreviewPanel) {
@@ -1091,6 +1182,54 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         )
     }
 
+    static func fittedContentRect(
+        pixelSize: CGSize,
+        transitionImage: PlatformImage?,
+        within containerSize: CGSize
+    ) -> NSRect {
+        guard containerSize.width.isFinite,
+              containerSize.height.isFinite,
+              containerSize.width > 0,
+              containerSize.height > 0 else {
+            return fittedTransitionContentRect(pixelSize: pixelSize, transitionImage: transitionImage)
+        }
+        let sourceSize: CGSize
+        if pixelSize.width.isFinite, pixelSize.height.isFinite, pixelSize.width > 0, pixelSize.height > 0 {
+            sourceSize = pixelSize
+        } else if let transitionImage,
+                  transitionImage.size.width.isFinite,
+                  transitionImage.size.height.isFinite,
+                  transitionImage.size.width > 0,
+                  transitionImage.size.height > 0 {
+            sourceSize = transitionImage.size
+        } else {
+            return NSRect(origin: .zero, size: containerSize)
+        }
+        let fitted = MumboImageAspectSizer.fittedSize(
+            width: sourceSize.width,
+            height: sourceSize.height,
+            maxWidth: containerSize.width,
+            maxHeight: containerSize.height
+        )
+        return NSRect(origin: .zero, size: fitted)
+    }
+
+    static func fittedScreenRect(
+        pixelSize: CGSize,
+        transitionImage: PlatformImage?,
+        within containerFrame: NSRect
+    ) -> NSRect {
+        let fitted = fittedContentRect(
+            pixelSize: pixelSize,
+            transitionImage: transitionImage,
+            within: containerFrame.size
+        )
+        guard fitted.width > 0, fitted.height > 0 else { return containerFrame }
+        let originX = containerFrame.minX + (containerFrame.width - fitted.width) / 2
+        let originY = containerFrame.minY + (containerFrame.height - fitted.height) / 2
+        return NSRect(x: originX, y: originY, width: fitted.width, height: fitted.height)
+    }
+
     static func fittedTransitionContentRect(
         pixelSize: CGSize,
         transitionImage: PlatformImage?
@@ -1229,8 +1368,10 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         let wasOpen = stateMachine.isOpen
         stateMachine.close()
         openingAttachmentID = nil
-        previewItems.removeAll()
 
+        // Order out the panel FIRST while `previewItems`, `dataSource`, `delegate`, and
+        // `frameStore` are still populated so macOS QLPreviewPanel zooms smoothly back into
+        // the originating thumbnail before pointers and scoped temp files are torn down.
         // QLPreviewPanel.dataSource and delegate are `@property(assign)` (unsafe_unretained),
         // so ALWAYS nil any pointer referencing `self` even if `ownsPanelControl` was already cleared.
         if let testPanel = activePanelForTesting?() {
@@ -1240,6 +1381,8 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         } else {
             ownsPanelControl = false
         }
+
+        previewItems.removeAll()
 
         if let exporter = sessionExporter {
             sessionExporter = nil
@@ -1294,7 +1437,16 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
                   let frameStore else {
                 return .zero
             }
-            return frameStore.frame(for: qlItem.attachmentID)
+            let rawFrame = frameStore.frame(for: qlItem.attachmentID)
+            guard rawFrame.width > 0 && rawFrame.height > 0 else {
+                return .zero
+            }
+            let image = qlItem.transitionImage ?? frameStore.image(for: qlItem.attachmentID)
+            return Self.fittedScreenRect(
+                pixelSize: qlItem.pixelSize,
+                transitionImage: image,
+                within: rawFrame
+            )
         }
     }
 
@@ -1308,6 +1460,26 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
                 return nil
             }
             let image = qlItem.transitionImage ?? frameStore?.image(for: qlItem.attachmentID)
+            let sourceFrame = frameStore?.frame(for: qlItem.attachmentID) ?? .zero
+            if sourceFrame.width > 0 && sourceFrame.height > 0 {
+                let screenRect = Self.fittedScreenRect(
+                    pixelSize: qlItem.pixelSize,
+                    transitionImage: image,
+                    within: sourceFrame
+                )
+                let targetSize = screenRect.size
+                if let contentRect, targetSize.width > 0 && targetSize.height > 0 {
+                    contentRect.pointee = NSRect(origin: .zero, size: targetSize)
+                }
+                if let image, targetSize.width > 0 && targetSize.height > 0 {
+                    let sized = NSImage(size: targetSize)
+                    for rep in image.representations {
+                        sized.addRepresentation(rep)
+                    }
+                    return sized
+                }
+                return image
+            }
             if let contentRect {
                 let resolvedRect = Self.fittedTransitionContentRect(
                     pixelSize: qlItem.pixelSize,

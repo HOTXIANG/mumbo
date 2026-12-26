@@ -228,6 +228,8 @@ public struct IMessagePhotoStackView: View {
     public let attachmentIDs: [String]
     public let attachmentsByID: [String: MumboAttachment]
     public let isOutgoing: Bool
+    public let bubblePosition: IMessageBubblePosition
+    public let showsTail: Bool
     public let openingAttachmentID: String?
     public let frameStore: MumboQuickLookFrameStore?
     public let prefetchCache: AttachmentPrefetchCache?
@@ -251,11 +253,14 @@ public struct IMessagePhotoStackView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.layoutDirection) private var layoutDirection
 
     public init(
         attachmentIDs: [String],
         attachmentsByID: [String: MumboAttachment] = [:],
         isOutgoing: Bool = false,
+        bubblePosition: IMessageBubblePosition = .single,
+        showsTail: Bool = false,
         openingAttachmentID: String? = nil,
         frameStore: MumboQuickLookFrameStore? = nil,
         prefetchCache: AttachmentPrefetchCache? = nil,
@@ -271,6 +276,8 @@ public struct IMessagePhotoStackView: View {
         self.attachmentIDs = attachmentIDs
         self.attachmentsByID = attachmentsByID
         self.isOutgoing = isOutgoing
+        self.bubblePosition = bubblePosition
+        self.showsTail = showsTail
         self.openingAttachmentID = openingAttachmentID
         self.frameStore = frameStore
         self.prefetchCache = prefetchCache
@@ -355,16 +362,17 @@ public struct IMessagePhotoStackView: View {
     // MARK: - Single Frameless Image
 
     private func framelessSingleImage(attachmentID: String) -> some View {
-        let shape = RoundedRectangle(
-            cornerRadius: IMessagePhotoStackMetrics.singleImageCornerRadius,
-            style: .continuous
+        let side: IMessageBubbleSide = isOutgoing ? .trailing : .leading
+        let shape = IMessageBubbleShape(
+            position: bubblePosition,
+            side: side,
+            showsTail: showsTail,
+            layoutDirection: layoutDirection,
+            outerCornerRadius: IMessagePhotoStackMetrics.singleImageCornerRadius
         )
         let image = resolvedImage(for: attachmentID)
         let metadata = attachmentsByID[attachmentID]
-        let sourceSize = MumboImageAspectSizer.resolvedSourceSize(
-            metadata: metadata,
-            decodedImage: image
-        )
+        let sourceSize = resolvedSourceSize(for: attachmentID, fallbackImage: image)
         let cardSize: CGSize = {
             if let sourceSize {
                 return MumboImageAspectSizer.cardSize(
@@ -385,11 +393,29 @@ public struct IMessagePhotoStackView: View {
         let isOpening = (openingAttachmentID == attachmentID)
         let origState = originalState(for: attachmentID)
         let isBlockedDownloading = isOpenBlockedByDownload(for: attachmentID)
+        let placesTailOnRight = shape.placesTailOnPhysicalRight
+        let tailGradientColors = showsTail
+            ? MumboImageCornerColorSampler.shared.colors(
+                for: attachmentID,
+                image: image,
+                isPhysicalRight: placesTailOnRight
+            )
+            : []
 
         return Button {
             handleCardPrimaryAction(attachmentID: attachmentID, at: 0)
         } label: {
             ZStack {
+                if showsTail {
+                    shape.fill(
+                        LinearGradient(
+                            colors: tailGradientColors,
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+
                 if let image {
                     Image(platformImage: image)
                         .resizable()
@@ -462,6 +488,20 @@ public struct IMessagePhotoStackView: View {
         .task(id: "\(attachmentID)-\(Int(cardSize.width))x\(Int(cardSize.height))-\(Int(MumboRetinaDecodeTarget.normalizedScale(displayScale) * 10))") {
             await loadThumbnailIfNeeded(attachmentID, logicalSize: cardSize)
         }
+        .contextMenu {
+            Button {
+                copyImageToPasteboard(attachmentID: attachmentID)
+            } label: {
+                Label("Copy Image", systemImage: "doc.on.doc")
+            }
+            if !isOpening && !isBlockedDownloading {
+                Button {
+                    openQuickLook(at: 0)
+                } label: {
+                    Label("Open in Quick Look", systemImage: "eye")
+                }
+            }
+        }
         .accessibilityLabel(singleImageAccessibilityLabel(metadata: metadata, state: origState))
         .accessibilityHint(quickLookAccessibilityHint(for: attachmentID))
     }
@@ -487,6 +527,28 @@ public struct IMessagePhotoStackView: View {
         .accessibilityElement(children: current.mode == .stack ? .ignore : .contain)
         .accessibilityLabel(current.mode == .stack ? stackAccessibilitySummary(current: current, activeID: activeID) : "Photo grid, \(attachmentIDs.count) images")
         .accessibilityHint(current.mode == .stack ? (activeID.map { quickLookAccessibilityHint(for: $0) } ?? "") : "")
+        .contextMenu {
+            if current.mode == .stack, let activeID {
+                Button {
+                    copyImageToPasteboard(attachmentID: activeID)
+                } label: {
+                    Label("Copy Image", systemImage: "doc.on.doc")
+                }
+                if !isOpenBlockedByDownload(for: activeID) {
+                    Button {
+                        openQuickLook(at: current.activeIndex)
+                    } label: {
+                        Label("Open in Quick Look", systemImage: "eye")
+                    }
+                }
+                Divider()
+                Button {
+                    toggleLayoutMode()
+                } label: {
+                    Label("Show as Grid", systemImage: "square.grid.2x2")
+                }
+            }
+        }
         .accessibilityActions {
             if current.mode == .stack {
                 Button("Next photo") { cycleForward() }
@@ -735,7 +797,8 @@ public struct IMessagePhotoStackView: View {
                 if isTopCard, let frameStore {
                     QuickLookThumbnailFrameProbe(
                         attachmentID: attachmentID,
-                        frameStore: frameStore
+                        frameStore: frameStore,
+                        additionalAttachmentIDs: attachmentIDs.filter { $0 != attachmentID }
                     )
                     .id("stack-probe-\(attachmentID)")
                     .allowsHitTesting(false)
@@ -875,6 +938,26 @@ public struct IMessagePhotoStackView: View {
         #endif
         .accessibilityLabel(gridTileAccessibilityLabel(index: index, state: origState))
         .accessibilityHint(quickLookAccessibilityHint(for: attachmentID))
+        .contextMenu {
+            Button {
+                copyImageToPasteboard(attachmentID: attachmentID)
+            } label: {
+                Label("Copy Image", systemImage: "doc.on.doc")
+            }
+            if !isOpening && !isBlockedDownloading {
+                Button {
+                    openQuickLook(at: index)
+                } label: {
+                    Label("Open in Quick Look", systemImage: "eye")
+                }
+            }
+            Divider()
+            Button {
+                toggleLayoutMode()
+            } label: {
+                Label("Show as Stack", systemImage: "square.stack.3d.down.right")
+            }
+        }
     }
 
     // MARK: - Overlay Controls
@@ -973,16 +1056,101 @@ public struct IMessagePhotoStackView: View {
         onOpenQuickLook?(attachmentIDs, index)
     }
 
+    private func resolvedSourceSize(for attachmentID: String, fallbackImage: PlatformImage? = nil) -> CGSize? {
+        if let meta = attachmentsByID[attachmentID], meta.width > 0, meta.height > 0 {
+            let size = CGSize(width: meta.width, height: meta.height)
+            MumboAttachmentDimensionCache.shared.record(size, for: attachmentID)
+            return size
+        }
+        if let cachedPixel = prefetchCache?.cachedOriginalPixelSize(for: attachmentID),
+           cachedPixel.width > 0, cachedPixel.height > 0 {
+            MumboAttachmentDimensionCache.shared.record(cachedPixel, for: attachmentID)
+            return cachedPixel
+        }
+        if let remembered = MumboAttachmentDimensionCache.shared.size(for: attachmentID) {
+            return remembered
+        }
+        if let img = fallbackImage ?? decodedImages[attachmentID] ?? preloadedImages[attachmentID],
+           let px = MumboImageAspectSizer.pixelSize(of: img) {
+            MumboAttachmentDimensionCache.shared.record(px, for: attachmentID)
+            return px
+        }
+        return nil
+    }
+
     private func resolvedImage(for attachmentID: String) -> PlatformImage? {
-        decodedImages[attachmentID] ?? preloadedImages[attachmentID]
+        if let local = decodedImages[attachmentID] ?? preloadedImages[attachmentID] {
+            return local
+        }
+        guard let prefetchCache else { return nil }
+        let logicalSize = logicalSizeForCurrentPresentation(attachmentID: attachmentID)
+        let scale = MumboRetinaDecodeTarget.normalizedScale(displayScale)
+        let maxPixel = MumboRetinaDecodeTarget.maxPixelDimension(
+            logicalSize: logicalSize,
+            displayScale: scale
+        )
+        return prefetchCache.cachedImage(attachmentID: attachmentID, variant: .original, maxPixelSize: maxPixel)
+            ?? prefetchCache.cachedImage(attachmentID: attachmentID, variant: .thumb, maxPixelSize: maxPixel)
+    }
+
+    private func copyImageToPasteboard(attachmentID: String) {
+        #if os(macOS)
+        if let origURL = prefetchCache?.cachedOriginalFileURL(for: attachmentID),
+           let data = try? Data(contentsOf: origURL),
+           let image = NSImage(data: data) {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.writeObjects([image])
+            if let tiff = image.tiffRepresentation {
+                pasteboard.setData(tiff, forType: .tiff)
+            }
+            return
+        }
+        if let image = resolvedImage(for: attachmentID) {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.writeObjects([image])
+            return
+        }
+        if let loadData {
+            Task { @MainActor in
+                guard let data = try? await loadData(attachmentID, .original),
+                      let image = NSImage(data: data) else {
+                    return
+                }
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                pasteboard.writeObjects([image])
+                if let tiff = image.tiffRepresentation {
+                    pasteboard.setData(tiff, forType: .tiff)
+                }
+            }
+        }
+        #elseif os(iOS)
+        if let origURL = prefetchCache?.cachedOriginalFileURL(for: attachmentID),
+           let image = UIImage(contentsOfFile: origURL.path) {
+            UIPasteboard.general.image = image
+            return
+        }
+        if let image = resolvedImage(for: attachmentID) {
+            UIPasteboard.general.image = image
+            return
+        }
+        if let loadData {
+            Task { @MainActor in
+                guard let data = try? await loadData(attachmentID, .original),
+                      let image = UIImage(data: data) else {
+                    return
+                }
+                UIPasteboard.general.image = image
+            }
+        }
+        #endif
     }
 
     private func resolvedStackCardSize() -> CGSize {
         if let firstID = attachmentIDs.first,
-           let sourceSize = MumboImageAspectSizer.resolvedSourceSize(
-               metadata: attachmentsByID[firstID],
-               decodedImage: resolvedImage(for: firstID)
-           ) {
+           let sourceSize = resolvedSourceSize(for: firstID) {
             let ratio = sourceSize.width / max(1, sourceSize.height)
             if ratio >= 1.15 {
                 // Landscape deck
@@ -1111,11 +1279,7 @@ public struct IMessagePhotoStackView: View {
 
     private func logicalSizeForCurrentPresentation(attachmentID: String) -> CGSize {
         if attachmentIDs.count == 1 {
-            let metadata = attachmentsByID[attachmentID]
-            let sourceSize = MumboImageAspectSizer.resolvedSourceSize(
-                metadata: metadata,
-                decodedImage: resolvedImage(for: attachmentID)
-            )
+            let sourceSize = resolvedSourceSize(for: attachmentID)
             if let sourceSize {
                 return MumboImageAspectSizer.cardSize(
                     width: sourceSize.width,
@@ -1155,6 +1319,9 @@ public struct IMessagePhotoStackView: View {
             variant: .original,
             maxPixelSize: maxPixel
         ) {
+            if let px = MumboImageAspectSizer.pixelSize(of: cached) {
+                MumboAttachmentDimensionCache.shared.record(px, for: attachmentID)
+            }
             decodedImages[attachmentID] = cached
             upgradedOriginalIDs.insert(attachmentID)
             failedIDs.remove(attachmentID)
@@ -1171,6 +1338,9 @@ public struct IMessagePhotoStackView: View {
             )
         }.value
         guard !Task.isCancelled, let decoded else { return }
+        if let px = MumboImageAspectSizer.pixelSize(of: decoded) {
+            MumboAttachmentDimensionCache.shared.record(px, for: attachmentID)
+        }
         decodedImages[attachmentID] = decoded
         upgradedOriginalIDs.insert(attachmentID)
         failedIDs.remove(attachmentID)
@@ -1255,6 +1425,9 @@ public struct IMessagePhotoStackView: View {
                     mimeType: metadata?.mimeType
                 ) ?? MumboImageCompressor.decodePlatformImage(from: data)
                 if let decoded {
+                    if let px = MumboImageAspectSizer.pixelSize(of: decoded) {
+                        MumboAttachmentDimensionCache.shared.record(px, for: attachmentID)
+                    }
                     // Never downgrade an already-decoded `.original` preview with `.thumb`.
                     if !upgradedOriginalIDs.contains(attachmentID) {
                         decodedImages[attachmentID] = decoded
@@ -1444,5 +1617,83 @@ private struct PhotoStackGlassCircleModifier: ViewModifier {
                 Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
             )
             .shadow(color: .black.opacity(0.26), radius: 4, y: 1)
+    }
+}
+
+/// Samples a small bottom-corner patch of a chat image to fill the curved iMessage
+/// bubble tail with an approximate matching gradient without cropping the image itself.
+@MainActor
+private final class MumboImageCornerColorSampler {
+    static let shared = MumboImageCornerColorSampler()
+
+    private var cache: [String: [Color]] = [:]
+
+    func colors(for attachmentID: String, image: PlatformImage?, isPhysicalRight: Bool) -> [Color] {
+        let key = "\(attachmentID)-\(isPhysicalRight ? "R" : "L")"
+        if let cached = cache[key] {
+            return cached
+        }
+        let fallback: [Color] = [
+            Color.secondary.opacity(0.28),
+            Color.secondary.opacity(0.38)
+        ]
+        guard let image, let cgImage = Self.cgImage(from: image), cgImage.width > 0, cgImage.height > 0 else {
+            return fallback
+        }
+        let sampleW = min(16, cgImage.width)
+        let sampleH = min(16, cgImage.height)
+        let originX = isPhysicalRight ? (cgImage.width - sampleW) : 0
+        // CGImage origin is top-left; sample the bottom edge corner.
+        let originY = max(0, cgImage.height - sampleH)
+        let cropRect = CGRect(x: originX, y: originY, width: sampleW, height: sampleH)
+        guard let patch = cgImage.cropping(to: cropRect) else {
+            return fallback
+        }
+        let topColor = Self.averageColor(of: patch, yStart: 0, yCount: max(1, sampleH / 2)) ?? fallback[0]
+        let bottomColor = Self.averageColor(of: patch, yStart: sampleH / 2, yCount: max(1, sampleH - sampleH / 2)) ?? fallback[1]
+        let result = [topColor, bottomColor]
+        cache[key] = result
+        return result
+    }
+
+    private static func cgImage(from image: PlatformImage) -> CGImage? {
+        #if canImport(UIKit)
+        return image.cgImage
+        #elseif canImport(AppKit)
+        var rect = CGRect(origin: .zero, size: image.size)
+        return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+        #else
+        return nil
+        #endif
+    }
+
+    private static func averageColor(of image: CGImage, yStart: Int, yCount: Int) -> Color? {
+        let w = image.width
+        let h = yCount
+        guard w > 0, h > 0,
+              let cropped = image.cropping(to: CGRect(x: 0, y: yStart, width: w, height: h)) else {
+            return nil
+        }
+        var pixel: [UInt8] = [0, 0, 0, 0]
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixel,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let alpha = Double(pixel[3]) / 255.0
+        guard alpha > 0.01 else { return nil }
+        let r = min(1.0, (Double(pixel[0]) / 255.0) / alpha)
+        let g = min(1.0, (Double(pixel[1]) / 255.0) / alpha)
+        let b = min(1.0, (Double(pixel[2]) / 255.0) / alpha)
+        return Color(red: r, green: g, blue: b, opacity: max(0.85, alpha))
     }
 }

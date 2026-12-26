@@ -315,29 +315,51 @@ public struct IMessageBubbleShape: InsettableShape, Equatable, Sendable {
         let bl = min(max(0, bottomOuterRadius), maxRadius)
         let br = min(max(0, bottomInnerRadius), maxRadius)
 
-        // Continuous-feel quadratic/cubic corner factor matching Apple's rounded rectangle cadence.
-        let k: CGFloat = 0.5522847498
+        // When no tail is rendered and all four corners match, delegate directly to SwiftUI's
+        // native continuous superellipse (squircle) rounded rectangle path.
+        if !includeTail && tl == tr && tr == bl && bl == br {
+            return Path(roundedRect: rect, cornerRadius: tl, style: .continuous)
+        }
+
+        // Compute Apple continuous-corner reach factor (1.0 -> 1.5286649466) smoothly per corner
+        // based on the available straight-edge half-spans so short single-line pills never overlap.
+        let topHalfW = rect.width * 0.5
+        let sideHalfH = rect.height * 0.5
+        let effTailW = includeTail ? max(0, tailWidth) : 0
+        let effTailH = includeTail ? min(max(6, tailHeight), max(6, rect.height - tr - 2)) : 0
+
+        let tlT = Self.continuousBlendFactor(radius: tl, availIn: sideHalfH, availOut: topHalfW)
+        let trAvailOut = includeTail ? max(tr, rect.height - effTailH - 1) : sideHalfH
+        let trT = Self.continuousBlendFactor(radius: tr, availIn: topHalfW, availOut: trAvailOut)
+        let blT = Self.continuousBlendFactor(radius: bl, availIn: topHalfW, availOut: sideHalfH)
+        let brT = Self.continuousBlendFactor(radius: br, availIn: sideHalfH, availOut: topHalfW)
+
+        let tlReach = tl * Self.continuousReach(for: tlT)
+        let trReach = tr * Self.continuousReach(for: trT)
+        let blReach = bl * Self.continuousReach(for: blT)
+        let brReach = br * Self.continuousReach(for: brT)
 
         var p = Path()
 
-        // Start after top-left corner along top edge.
-        p.move(to: CGPoint(x: minX + tl, y: minY))
-        p.addLine(to: CGPoint(x: maxX - tr, y: minY))
+        // Start after top-left continuous corner along top edge.
+        p.move(to: CGPoint(x: minX + tlReach, y: minY))
+        p.addLine(to: CGPoint(x: maxX - trReach, y: minY))
 
         // Top-right corner (inner top).
         if tr > 0 {
-            p.addCurve(
-                to: CGPoint(x: maxX, y: minY + tr),
-                control1: CGPoint(x: maxX - tr * (1 - k), y: minY),
-                control2: CGPoint(x: maxX, y: minY + tr * (1 - k))
+            Self.addContinuousCorner(
+                to: &p,
+                vertex: CGPoint(x: maxX, y: minY),
+                inDir: CGPoint(x: -1, y: 0),
+                outDir: CGPoint(x: 0, y: 1),
+                radius: tr,
+                blend: trT
             )
         }
 
         if includeTail {
-            let effTailW = max(0, tailWidth)
-            let effTailH = min(max(6, tailHeight), max(6, rect.height - tr - 2))
-            let tailStartY = maxY - effTailH
-            let bottomJoinX = max(minX + bl, maxX - max(br, effTailW + 7))
+            let tailStartY = max(minY + trReach, maxY - effTailH)
+            let bottomJoinX = max(minX + blReach, maxX - max(brReach, effTailW + 7))
 
             // Straight right edge down to the start of the tail flare.
             p.addLine(to: CGPoint(x: maxX, y: tailStartY))
@@ -361,45 +383,110 @@ public struct IMessageBubbleShape: InsettableShape, Equatable, Sendable {
                 control2: CGPoint(x: bottomJoinX + (maxX - bottomJoinX) * 0.45, y: maxY)
             )
         } else {
-            // Right edge down to bottom-right corner.
-            p.addLine(to: CGPoint(x: maxX, y: maxY - br))
+            // Right edge down to bottom-right continuous corner.
+            p.addLine(to: CGPoint(x: maxX, y: maxY - brReach))
 
             // Bottom-right corner (inner bottom).
             if br > 0 {
-                p.addCurve(
-                    to: CGPoint(x: maxX - br, y: maxY),
-                    control1: CGPoint(x: maxX, y: maxY - br * (1 - k)),
-                    control2: CGPoint(x: maxX - br * (1 - k), y: maxY)
+                Self.addContinuousCorner(
+                    to: &p,
+                    vertex: CGPoint(x: maxX, y: maxY),
+                    inDir: CGPoint(x: 0, y: -1),
+                    outDir: CGPoint(x: -1, y: 0),
+                    radius: br,
+                    blend: brT
                 )
             }
         }
 
-        // Bottom edge to bottom-left corner.
-        p.addLine(to: CGPoint(x: minX + bl, y: maxY))
+        // Bottom edge to bottom-left continuous corner.
+        p.addLine(to: CGPoint(x: minX + blReach, y: maxY))
 
         // Bottom-left corner (outer bottom).
         if bl > 0 {
-            p.addCurve(
-                to: CGPoint(x: minX, y: maxY - bl),
-                control1: CGPoint(x: minX + bl * (1 - k), y: maxY),
-                control2: CGPoint(x: minX, y: maxY - bl * (1 - k))
+            Self.addContinuousCorner(
+                to: &p,
+                vertex: CGPoint(x: minX, y: maxY),
+                inDir: CGPoint(x: 1, y: 0),
+                outDir: CGPoint(x: 0, y: -1),
+                radius: bl,
+                blend: blT
             )
         }
 
-        // Left edge back to top-left corner.
-        p.addLine(to: CGPoint(x: minX, y: minY + tl))
+        // Left edge back to top-left continuous corner.
+        p.addLine(to: CGPoint(x: minX, y: minY + tlReach))
 
         // Top-left corner (outer top).
         if tl > 0 {
-            p.addCurve(
-                to: CGPoint(x: minX + tl, y: minY),
-                control1: CGPoint(x: minX, y: minY + tl * (1 - k)),
-                control2: CGPoint(x: minX + tl * (1 - k), y: minY)
+            Self.addContinuousCorner(
+                to: &p,
+                vertex: CGPoint(x: minX, y: minY),
+                inDir: CGPoint(x: 0, y: 1),
+                outDir: CGPoint(x: 1, y: 0),
+                radius: tl,
+                blend: tlT
             )
         }
 
         p.closeSubpath()
         return p
+    }
+
+    /// Apple's canonical continuous-corner reach ratio (`1.5286649466 * r` when room permits).
+    private static let continuousCornerMaxReach: CGFloat = 1.5286649466
+
+    private static func continuousBlendFactor(
+        radius: CGFloat,
+        availIn: CGFloat,
+        availOut: CGFloat
+    ) -> CGFloat {
+        guard radius > 0 else { return 0 }
+        let ratio = min(availIn, availOut) / radius
+        return min(1, max(0, (ratio - 1.0) / (continuousCornerMaxReach - 1.0)))
+    }
+
+    private static func continuousReach(for blend: CGFloat) -> CGFloat {
+        1.0 + (continuousCornerMaxReach - 1.0) * blend
+    }
+
+    /// Appends Apple's exact 3-segment continuous superellipse (squircle) corner matching
+    /// `Path(roundedRect:cornerRadius:style:.continuous)`, smoothly blending toward a 3-segment
+    /// circular corner as straight-edge space tightens toward `radius`.
+    private static func addContinuousCorner(
+        to path: inout Path,
+        vertex: CGPoint,
+        inDir: CGPoint,
+        outDir: CGPoint,
+        radius r: CGFloat,
+        blend t: CGFloat
+    ) {
+        func lerp(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * t }
+        func pt(_ u: CGFloat, _ v: CGFloat) -> CGPoint {
+            CGPoint(
+                x: vertex.x + (inDir.x * u + outDir.x * v) * r,
+                y: vertex.y + (inDir.y * u + outDir.y * v) * r
+            )
+        }
+
+        // Normalized 3-segment cubic Bézier points in local (u = incoming edge, v = outgoing edge):
+        //   t = 0: 3-segment circular arc (reach = 1.0 * r)
+        //   t = 1: Apple continuous rounded-rect superellipse (reach = 1.5286649466 * r)
+        let c1 = pt(lerp(0.8734, 1.0884900093), 0)
+        let c2 = pt(lerp(0.7479, 0.8684070110), lerp(0.0241, 0))
+        let p1 = pt(lerp(0.6303, 0.6314939857), lerp(0.0709, 0.0749114007))
+
+        let c3 = pt(lerp(0.3750, 0.3728240132), lerp(0.1725, 0.1690600067))
+        let c4 = pt(lerp(0.1725, 0.1690600067), lerp(0.3750, 0.3728240132))
+        let p2 = pt(lerp(0.0709, 0.0749114007), lerp(0.6303, 0.6314939857))
+
+        let c5 = pt(lerp(0.0241, 0), lerp(0.7479, 0.8684070110))
+        let c6 = pt(0, lerp(0.8734, 1.0884900093))
+        let p3 = pt(0, lerp(1.0, continuousCornerMaxReach))
+
+        path.addCurve(to: p1, control1: c1, control2: c2)
+        path.addCurve(to: p2, control1: c3, control2: c4)
+        path.addCurve(to: p3, control1: c5, control2: c6)
     }
 }
 
