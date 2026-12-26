@@ -223,6 +223,7 @@ class MainActivity : ComponentActivity() {
                         onStereoInputChange = viewModel::setStereoInput,
                         onSelectAudioDevice = viewModel::selectAudioDevice,
                         onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
+                        localInputMonitorFlow = viewModel.localInputMonitor,
                     )
                 } else {
                     ChannelTreeScreen(
@@ -299,6 +300,8 @@ class MainActivity : ComponentActivity() {
                         loadLiveVideoFile = viewModel::loadLiveVideoFile,
                         onAttachmentExpired = viewModel::markAttachmentExpired,
                         onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
+                        localInputMonitorFlow = viewModel.localInputMonitor,
+                        speakingStateFlow = viewModel.speakingState,
                         onReportLatestRead = { viewModel.reportLatestChannelReadIfVisible() },
                         onPasteImage = { uri ->
                             lifecycleScope.launch {

@@ -1,5 +1,6 @@
 package com.mumbo.feature.channels
 
+import androidx.compose.runtime.Immutable
 import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.core.network.PeerReadReceipt
 import com.mumbo.core.network.PresenceParticipant
@@ -24,6 +25,7 @@ enum class PhotoStackGestureAxis {
  * Resolved reader entry for watermark mini-avatar stacks, inline reader summaries,
  * and the Reader Inspector sheet (`docs/ui-reference/read-receipts-who-read/README.md`).
  */
+@Immutable
 data class MessageReader(
     val identity: String,
     val displayName: String,
@@ -40,6 +42,7 @@ data class MessageReader(
 /**
  * Present channel participant who has not yet read a message.
  */
+@Immutable
 data class UnreadMember(
     val identity: String,
     val displayName: String,
@@ -48,6 +51,7 @@ data class UnreadMember(
 /**
  * Pure, offline-testable data model for the Reader Inspector bottom sheet.
  */
+@Immutable
 data class ReaderInspectorModel(
     val readers: List<MessageReader> = emptyList(),
     val unreadParticipants: List<UnreadMember> = emptyList(),
@@ -60,6 +64,7 @@ data class ReaderInspectorModel(
 /**
  * Non-regressively merged optional profile metadata from read-cursor payloads.
  */
+@Immutable
 data class ReaderMetadata(
     val displayName: String?,
     val hasAvatar: Boolean?,
@@ -69,6 +74,7 @@ data class ReaderMetadata(
 /**
  * Bounded avatar-stack slice (`visible` capped at `maxVisible` + `overflowCount` for `+N`).
  */
+@Immutable
 data class AvatarStackSlice(
     val visible: List<MessageReader>,
     val overflowCount: Int,

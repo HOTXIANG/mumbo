@@ -40,19 +40,23 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -143,11 +147,12 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -219,9 +224,12 @@ import com.mumbo.feature.channels.AudioSettingsState
 import com.mumbo.feature.channels.ConcentricPillMetrics
 import com.mumbo.feature.channels.MovePasswordPromptState
 import com.mumbo.feature.channels.ChannelChatMessage
+import com.mumbo.feature.channels.ChannelListContentType
 import com.mumbo.feature.channels.ChannelTab
+import com.mumbo.feature.channels.ChatTimelineContentType
 import com.mumbo.feature.channels.FeedbackMessage
 import com.mumbo.feature.channels.FeedbackType
+import com.mumbo.feature.channels.LocalInputMonitorState
 import com.mumbo.feature.channels.MentionCandidate
 import com.mumbo.feature.channels.MentionToken
 import com.mumbo.feature.channels.MentionsAndDmPolicy
@@ -229,6 +237,7 @@ import com.mumbo.feature.channels.MessageDeliveryState
 import com.mumbo.feature.channels.MessageReader
 import com.mumbo.feature.channels.PendingAttachment
 import com.mumbo.feature.channels.PendingAttachmentStatus
+import com.mumbo.feature.channels.ReaderInspectorContentType
 import com.mumbo.feature.channels.ReaderInspectorModel
 import com.mumbo.feature.channels.TransmitMode
 import com.mumbo.feature.channels.TypingIndicatorEntry
@@ -236,8 +245,11 @@ import com.mumbo.feature.channels.TypingIndicatorPolicy
 import com.mumbo.feature.channels.UnreadMember
 import com.mumbo.feature.channels.UserAudioOverride
 import com.mumbo.feature.channels.VadDetectionMode
+import com.mumbo.feature.channels.chatMessageContentType
+import com.mumbo.feature.channels.conversationScrollStateKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -856,6 +868,10 @@ fun RoomChatPane(
     onOpenDirectMessage: ((identity: String, displayName: String?) -> Unit)? = null,
     onTapMentionUser: ((identity: String, displayName: String) -> Unit)? = null,
     onToggleIgnoreUser: ((identity: String) -> Unit)? = null,
+    listState: LazyListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = if (messages.isNotEmpty()) messages.lastIndex else 0,
+    ),
+    conversationKey: String? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -880,22 +896,30 @@ fun RoomChatPane(
     }
     var mentionHighlightIndex by remember { mutableIntStateOf(0) }
     var mentionDismissedAtStart by remember { mutableIntStateOf(-1) }
-    val listState = rememberLazyListState(
-        initialFirstVisibleItemIndex = if (messages.isNotEmpty()) messages.lastIndex else 0,
+    val effectiveConversationKey = conversationKey ?: conversationScrollStateKey(
+        isDirectChat = isDirectChat,
+        directPeerIdentity = directPeerIdentity,
+        channelId = null,
+        channelName = channelName,
     )
-    var hasAnchoredInitialHistory by remember(channelName) { mutableStateOf(messages.isNotEmpty()) }
+    var hasAnchoredInitialHistory by rememberSaveable(effectiveConversationKey) {
+        mutableStateOf(false)
+    }
 
-    LaunchedEffect(channelName) {
+    LaunchedEffect(effectiveConversationKey) {
         photoStackBoundsByMsgId.clear()
         bubbleBoundsByMsgId.clear()
-        if (messages.isNotEmpty()) {
-            listState.scrollToItem(messages.lastIndex)
+        if (!hasAnchoredInitialHistory && messages.isNotEmpty()) {
+            if (listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0) {
+                listState.scrollToItem(messages.lastIndex)
+            }
             hasAnchoredInitialHistory = true
         }
     }
 
     val swipeRevealMaxPx = with(density) { NeoMumbleTokens.IMessageSwipeTimestampMax.toPx() }
     val swipeRevealOffset = remember { Animatable(0f) }
+    val swipeOffsetProvider = remember(swipeRevealOffset) { { swipeRevealOffset.value } }
 
     val currentOnPasteImage by rememberUpdatedState(onPasteImage)
     val currentOnEnqueueEagerOriginals by rememberUpdatedState(onEnqueueEagerOriginals)
@@ -1038,21 +1062,21 @@ fun RoomChatPane(
     val canSend = !hasInFlightAttachment && (draftText.isNotBlank() || hasReadyAttachment)
     val canPickMore = pendingAttachments.size < AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE
 
-    // Track pre-existing history IDs per channel so only newly arriving messages animate in.
-    val initialMessageIds = remember(channelName) { messages.mapTo(HashSet()) { it.id } }
+    // Track pre-existing history IDs per conversation so only newly arriving messages animate in.
+    val initialMessageIds = remember(effectiveConversationKey) { messages.mapTo(HashSet()) { it.id } }
 
     // Scroll-to-bottom tracking & unseen counter for floating glass jump button.
-    val isAtBottom by remember {
+    val isAtBottom by remember(listState) {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
             val totalItems = layoutInfo.totalItemsCount
-            if (totalItems == 0) return@derivedStateOf true
+            if (totalItems <= 1) return@derivedStateOf true
             val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf true
-            lastVisible.index >= totalItems - 1
+            lastVisible.index >= (totalItems - 2).coerceAtLeast(0)
         }
     }
-    var lastSeenMessageCount by remember(channelName) { mutableIntStateOf(messages.size) }
-    var unseenBelowCount by remember(channelName) { mutableIntStateOf(0) }
+    var lastSeenMessageCount by remember(effectiveConversationKey) { mutableIntStateOf(messages.size) }
+    var unseenBelowCount by remember(effectiveConversationKey) { mutableIntStateOf(0) }
 
     LaunchedEffect(isAtBottom, messages.size) {
         if (isAtBottom) {
@@ -1167,8 +1191,7 @@ fun RoomChatPane(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(palette.background)
-            .imePadding(),
+            .background(palette.background),
     ) {
         Box(
             modifier = Modifier
@@ -1276,7 +1299,10 @@ fun RoomChatPane(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 if (isDirectChat && messages.isEmpty()) {
-                    item(key = "dm-empty-state") {
+                    item(
+                        key = "dm-empty-state",
+                        contentType = ChatTimelineContentType.DM_EMPTY,
+                    ) {
                         val peerIdVal = directPeerIdentity.orEmpty()
                         val peerNameVal = directPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: channelName
                         DirectMessageEmptyState(
@@ -1292,6 +1318,7 @@ fun RoomChatPane(
                 itemsIndexed(
                     items = messages,
                     key = { _, msg -> msg.id },
+                    contentType = { _, msg -> chatMessageContentType(msg) },
                 ) { index, msg ->
                     if (msg.isSystem) {
                         SystemChatPill(message = msg)
@@ -1354,7 +1381,7 @@ fun RoomChatPane(
                                 onTapMentionUser = onTapMentionUser,
                                 onOpenDirectMessage = onOpenDirectMessage,
                                 onToggleIgnoreUser = onToggleIgnoreUser,
-                                swipeOffsetPx = swipeRevealOffset.value,
+                                swipeOffsetPxProvider = swipeOffsetProvider,
                                 isTimestampRevealed = isTimestampRevealed,
                                 animateEntrance = isNewArrival,
                                 reducedMotion = reducedMotion,
@@ -1415,7 +1442,10 @@ fun RoomChatPane(
 
                 val hasTypingIndicator = typingEntries.isNotEmpty() || typingUsers.isNotEmpty()
                 if (hasTypingIndicator) {
-                    item(key = "imessage-typing-indicator") {
+                    item(
+                        key = "imessage-typing-indicator",
+                        contentType = ChatTimelineContentType.TYPING_INDICATOR,
+                    ) {
                         if (typingEntries.isNotEmpty()) {
                             IMessageTypingIndicatorBubble(
                                 typingEntries = typingEntries,
@@ -1433,6 +1463,14 @@ fun RoomChatPane(
                             )
                         }
                     }
+                }
+
+                // Keyboard bottom spacer avoids resizing the LazyColumn viewport on every IME frame.
+                item(
+                    key = "ime-bottom-spacer",
+                    contentType = ChatTimelineContentType.IME_SPACER,
+                ) {
+                    Spacer(modifier = Modifier.windowInsetsBottomHeight(WindowInsets.ime))
                 }
             }
 
@@ -1462,6 +1500,7 @@ fun RoomChatPane(
             },
             modifier = Modifier
                 .align(Alignment.BottomEnd)
+                .imePadding()
                 .padding(end = 16.dp, bottom = scrollJumpBottomPadding),
         ) {
             FloatingScrollToBottomButton(
@@ -1510,6 +1549,7 @@ fun RoomChatPane(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .imePadding()
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
@@ -1559,7 +1599,11 @@ fun RoomChatPane(
                     contentPadding = PaddingValues(horizontal = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(pendingAttachments, key = { it.localId }) { pending ->
+                    items(
+                        items = pendingAttachments,
+                        key = { it.localId },
+                        contentType = { ChatTimelineContentType.PENDING_ATTACHMENT },
+                    ) { pending ->
                         PendingAttachmentThumbnail(
                             item = pending,
                             onRemove = { onRemovePendingAttachment(pending.localId) },
@@ -1851,12 +1895,6 @@ fun RoomChatPane(
                                     .then(
                                         if (canSend) {
                                             Modifier
-                                                .shadow(
-                                                    elevation = 3.dp,
-                                                    shape = CircleShape,
-                                                    ambientColor = palette.chatBubbleOutgoingEnd.copy(alpha = 0.35f),
-                                                    spotColor = palette.chatBubbleOutgoingEnd.copy(alpha = 0.35f),
-                                                )
                                                 .background(
                                                     brush = Brush.verticalGradient(
                                                         colors = listOf(
@@ -1864,6 +1902,11 @@ fun RoomChatPane(
                                                             palette.chatBubbleOutgoingEnd,
                                                         ),
                                                     ),
+                                                    shape = CircleShape,
+                                                )
+                                                .border(
+                                                    width = 0.75.dp,
+                                                    color = Color.White.copy(alpha = 0.28f),
                                                     shape = CircleShape,
                                                 )
                                         } else {
@@ -2419,7 +2462,7 @@ private fun ChatBubbleGroupItem(
     onTapMentionUser: ((identity: String, displayName: String) -> Unit)? = null,
     onOpenDirectMessage: ((identity: String, displayName: String?) -> Unit)? = null,
     onToggleIgnoreUser: ((identity: String) -> Unit)? = null,
-    swipeOffsetPx: Float,
+    swipeOffsetPxProvider: () -> Float,
     isTimestampRevealed: Boolean,
     animateEntrance: Boolean,
     reducedMotion: Boolean,
@@ -2534,12 +2577,6 @@ private fun ChatBubbleGroupItem(
 
     val bubbleModifier = when (tone) {
         ChatBubbleTone.OUTGOING -> Modifier
-            .shadow(
-                elevation = 3.dp,
-                shape = bubbleShape,
-                ambientColor = palette.chatBubbleOutgoingEnd.copy(alpha = 0.25f),
-                spotColor = palette.chatBubbleOutgoingEnd.copy(alpha = 0.25f),
-            )
             .clip(bubbleShape)
             .background(
                 brush = Brush.verticalGradient(
@@ -2611,30 +2648,35 @@ private fun ChatBubbleGroupItem(
             )
     }
 
-    val revealAlpha = ((abs(swipeOffsetPx) / with(density) { 40.dp.toPx() }).coerceIn(0f, 1f))
-        .let { if (isTimestampRevealed) 1f else it }
+    val revealRampPx = with(density) { 40.dp.toPx() }.coerceAtLeast(1f)
 
     Box(modifier = modifier.fillMaxWidth()) {
         // Revealed monospaced timestamp pinned to trailing edge on left-swipe.
-        if (revealAlpha > 0.02f) {
-            Text(
-                text = message.timestampLabel,
-                fontSize = 10.sp,
-                color = palette.labelTertiary.copy(alpha = revealAlpha),
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFeatureSettings = "tnum",
-                ),
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 2.dp),
-            )
-        }
+        // Offset is read strictly inside `graphicsLayer` so message rows never recompose per frame.
+        Text(
+            text = message.timestampLabel,
+            fontSize = 10.sp,
+            color = palette.labelTertiary,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFeatureSettings = "tnum",
+            ),
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 2.dp)
+                .graphicsLayer {
+                    alpha = if (isTimestampRevealed) {
+                        1f
+                    } else {
+                        (abs(swipeOffsetPxProvider()) / revealRampPx).coerceIn(0f, 1f)
+                    }
+                },
+        )
 
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer {
-                    translationX = swipeOffsetPx + enterTxPx
+                    translationX = swipeOffsetPxProvider() + enterTxPx
                     translationY = enterTyPx
                     scaleX = enterScale
                     scaleY = enterScale
@@ -3374,44 +3416,51 @@ fun ReaderInspectorBottomSheet(
         containerColor = palette.secondaryBackground,
         contentColor = palette.labelPrimary,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(
-                    horizontal = NeoMumbleTokens.ReadReceiptInspectorHorizontalPadding,
-                    vertical = NeoMumbleTokens.ReadReceiptInspectorVerticalPadding,
-                )
-                .padding(bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(NeoMumbleTokens.ReadReceiptInspectorSectionSpacing),
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(
+                start = NeoMumbleTokens.ReadReceiptInspectorHorizontalPadding,
+                end = NeoMumbleTokens.ReadReceiptInspectorHorizontalPadding,
+                top = NeoMumbleTokens.ReadReceiptInspectorVerticalPadding,
+                bottom = 28.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(NeoMumbleTokens.ReadReceiptInspectorRowSpacing),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            item(
+                key = "reader-inspector-header",
+                contentType = ReaderInspectorContentType.HEADER,
             ) {
-                Text(
-                    text = if (isChinese) "已读回执" else "Read receipts",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.labelPrimary,
-                    modifier = Modifier.semantics { heading() },
-                )
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(32.dp),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = if (isChinese) "关闭" else "Close",
-                        tint = palette.labelSecondary,
-                        modifier = Modifier.size(18.dp),
+                    Text(
+                        text = if (isChinese) "已读回执" else "Read receipts",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.labelPrimary,
+                        modifier = Modifier.semantics { heading() },
                     )
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = if (isChinese) "关闭" else "Close",
+                            tint = palette.labelSecondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
 
-            Column(
-                verticalArrangement = Arrangement.spacedBy(NeoMumbleTokens.ReadReceiptInspectorRowSpacing),
+            item(
+                key = "reader-section-header",
+                contentType = ReaderInspectorContentType.SECTION_HEADER,
             ) {
                 Text(
                     text = if (isChinese) {
@@ -3424,8 +3473,13 @@ fun ReaderInspectorBottomSheet(
                     color = palette.labelSecondary,
                     modifier = Modifier.semantics { heading() },
                 )
+            }
 
-                if (model.isEmpty) {
+            if (model.isEmpty) {
+                item(
+                    key = "reader-empty",
+                    contentType = ReaderInspectorContentType.EMPTY,
+                ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3445,21 +3499,34 @@ fun ReaderInspectorBottomSheet(
                             color = palette.labelSecondary,
                         )
                     }
-                } else {
-                    model.readers.forEach { reader ->
-                        ReaderInspectorRow(
-                            reader = reader,
-                            isChinese = isChinese,
-                            loadAvatar = loadAvatar,
-                        )
-                    }
+                }
+            } else {
+                items(
+                    items = model.readers,
+                    key = { reader -> "reader:${reader.identity}" },
+                    contentType = { ReaderInspectorContentType.READER_ROW },
+                ) { reader ->
+                    ReaderInspectorRow(
+                        reader = reader,
+                        isChinese = isChinese,
+                        loadAvatar = loadAvatar,
+                    )
                 }
             }
 
             if (!model.isDirectMessage && model.unreadParticipants.isNotEmpty()) {
-                HorizontalDivider(color = palette.glassBorder)
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(NeoMumbleTokens.ReadReceiptInspectorRowSpacing),
+                item(
+                    key = "reader-unread-divider",
+                    contentType = ReaderInspectorContentType.DIVIDER,
+                ) {
+                    HorizontalDivider(
+                        color = palette.glassBorder,
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    )
+                }
+                item(
+                    key = "reader-unread-header",
+                    contentType = ReaderInspectorContentType.SECTION_HEADER,
                 ) {
                     Text(
                         text = if (isChinese) {
@@ -3472,13 +3539,17 @@ fun ReaderInspectorBottomSheet(
                         color = palette.labelSecondary,
                         modifier = Modifier.semantics { heading() },
                     )
-                    model.unreadParticipants.forEach { member ->
-                        UnreadInspectorRow(
-                            member = member,
-                            isChinese = isChinese,
-                            loadAvatar = loadAvatar,
-                        )
-                    }
+                }
+                items(
+                    items = model.unreadParticipants,
+                    key = { member -> "unread:${member.identity}" },
+                    contentType = { ReaderInspectorContentType.UNREAD_ROW },
+                ) { member ->
+                    UnreadInspectorRow(
+                        member = member,
+                        isChinese = isChinese,
+                        loadAvatar = loadAvatar,
+                    )
                 }
             }
         }
@@ -3604,6 +3675,48 @@ private fun UnreadInspectorRow(
 }
 
 /**
+ * Leaf-only local microphone monitor readout + meter so PCM callbacks recompose
+ * strictly this tiny subtree without touching `AudioSettingsSheet` sliders or root screens.
+ */
+@Composable
+private fun LocalInputMonitorMeterSection(
+    monitorFlow: StateFlow<LocalInputMonitorState>?,
+    fallbackLevel: Float,
+    fallbackDbfs: Float,
+    isMuted: Boolean,
+    lowerThreshold: Float,
+    upperThreshold: Float,
+) {
+    val palette = rememberNeoMumblePalette()
+    val monitorState = if (monitorFlow != null) {
+        val collected by monitorFlow.collectAsStateWithLifecycle()
+        collected
+    } else {
+        LocalInputMonitorState(level = fallbackLevel, dbfs = fallbackDbfs)
+    }
+    val clampedDbfs = if (monitorState.dbfs.isFinite()) {
+        monitorState.dbfs.coerceIn(-60f, 0f).roundToInt()
+    } else {
+        -60
+    }
+    Text(
+        text = if (isMuted) {
+            "Input Level · $clampedDbfs dBFS (Muted · local monitor)"
+        } else {
+            "Input Level · $clampedDbfs dBFS"
+        },
+        style = MaterialTheme.typography.bodySmall,
+        color = palette.labelSecondary,
+    )
+    // Live zero-uplink local microphone monitor level (animates even while muted).
+    VadAudioMeter(
+        level = if (monitorState.level.isFinite()) monitorState.level.coerceIn(0f, 1f) else 0f,
+        lowerThreshold = lowerThreshold,
+        upperThreshold = upperThreshold,
+    )
+}
+
+/**
  * Audio / VAD / Speakerphone settings bottom sheet replicated from
  * `iphone-preferences-audio-dark.png` and `design-tokens.md` §3.3.
  */
@@ -3625,6 +3738,7 @@ fun AudioSettingsSheet(
     onOpenVoiceEnhancement: (() -> Unit)? = null,
     localInputMonitorLevel: Float = 0f,
     localInputMonitorDbfs: Float = -60f,
+    localInputMonitorFlow: StateFlow<LocalInputMonitorState>? = null,
     isMuted: Boolean = false,
     onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
 ) {
@@ -3743,23 +3857,11 @@ fun AudioSettingsSheet(
                     onSelect = onVadModeChange,
                 )
                 Spacer(modifier = Modifier.height(6.dp))
-                val clampedDbfs = if (localInputMonitorDbfs.isFinite()) {
-                    localInputMonitorDbfs.coerceIn(-60f, 0f).roundToInt()
-                } else {
-                    -60
-                }
-                Text(
-                    text = if (isMuted) {
-                        "Input Level · $clampedDbfs dBFS (Muted · local monitor)"
-                    } else {
-                        "Input Level · $clampedDbfs dBFS"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.labelSecondary,
-                )
-                // Live zero-uplink local microphone monitor level (animates even while muted).
-                VadAudioMeter(
-                    level = if (localInputMonitorLevel.isFinite()) localInputMonitorLevel.coerceIn(0f, 1f) else 0f,
+                LocalInputMonitorMeterSection(
+                    monitorFlow = localInputMonitorFlow,
+                    fallbackLevel = localInputMonitorLevel,
+                    fallbackDbfs = localInputMonitorDbfs,
+                    isMuted = isMuted,
                     lowerThreshold = audioSettings.lowerThreshold,
                     upperThreshold = audioSettings.upperThreshold,
                 )
@@ -4262,7 +4364,11 @@ fun MoveParticipantChannelPickerDialog(
                             modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            items(rows, key = { it.channel.id }) { row ->
+                            items(
+                                items = rows,
+                                key = { it.channel.id },
+                                contentType = { ChannelListContentType.MOVE_TARGET_CHANNEL },
+                            ) { row ->
                             val channel = row.channel
                             val isCurrent = channel.id == participant.channelId
                             val count = participantCountsByChannel[channel.id] ?: 0

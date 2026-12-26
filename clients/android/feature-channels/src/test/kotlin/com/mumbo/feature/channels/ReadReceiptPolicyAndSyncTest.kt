@@ -320,8 +320,11 @@ class ReadReceiptPolicyAndSyncTest {
         fakeVoice.emitLocalInputMonitorLevel(0.72f, -16.8f)
         advanceUntilIdle()
         assertTrue(vm.uiState.value.isMuted)
-        assertEquals(0.72f, vm.uiState.value.localInputMonitorLevel, 0.001f)
-        assertEquals(-16.8f, vm.uiState.value.localInputMonitorDbfs, 0.001f)
+        assertEquals(0.72f, vm.localInputMonitor.value.level, 0.001f)
+        assertEquals(-16.8f, vm.localInputMonitor.value.dbfs, 0.001f)
+        // Legacy monolithic fields remain frozen so PCM ticks never recompose uiState.
+        assertEquals(0f, vm.uiState.value.localInputMonitorLevel, 0.001f)
+        assertEquals(-60f, vm.uiState.value.localInputMonitorDbfs, 0.001f)
 
         // Leaving channel clears DM state and restarts SSE with null token (no stale Bearer open).
         vm.leaveChannel()

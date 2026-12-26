@@ -45,8 +45,10 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
@@ -149,12 +151,6 @@ internal fun LivePhotoBadgePill(
             color = palette.hdrLiveBadgeBorder,
         ),
         modifier = modifier
-            .shadow(
-                elevation = 3.dp,
-                shape = CircleShape,
-                ambientColor = Color.Black.copy(alpha = 0.24f),
-                spotColor = Color.Black.copy(alpha = 0.24f),
-            )
             .semantics {
                 contentDescription = if (isPlaying) "Live Photo playing" else "Live Photo"
             },
@@ -203,12 +199,6 @@ internal fun HdrBadgePill(
             color = palette.hdrLiveBadgeBorder,
         ),
         modifier = modifier
-            .shadow(
-                elevation = 3.dp,
-                shape = CircleShape,
-                ambientColor = Color.Black.copy(alpha = 0.22f),
-                spotColor = Color.Black.copy(alpha = 0.22f),
-            )
             .semantics { contentDescription = "HDR" },
     ) {
         Text(
@@ -251,12 +241,6 @@ internal fun LivePhotoAudioToggleButton(
         ),
         modifier = modifier
             .size(diameter)
-            .shadow(
-                elevation = 4.dp,
-                shape = CircleShape,
-                ambientColor = Color.Black.copy(alpha = 0.26f),
-                spotColor = Color.Black.copy(alpha = 0.26f),
-            )
             .clip(CircleShape)
             .clickable(onClick = onToggle)
             .semantics { contentDescription = label },
@@ -401,12 +385,27 @@ internal fun LivePhotoVideoSurface(
     modifier: Modifier = Modifier,
 ) {
     val holder = remember(videoFile.absolutePath, replayToken) { LiveVideoPlayerHolder() }
+    val lifecycleOwner = LocalLifecycleOwner.current
     val currentMuted by rememberUpdatedState(muted)
     val currentOnCompleted by rememberUpdatedState(onCompleted)
     val currentOnError by rememberUpdatedState(onError)
 
     LaunchedEffect(holder, muted) {
         holder.updateVolume(muted)
+    }
+
+    // Release MediaPlayer immediately when the host lifecycle pauses/stops (backgrounded).
+    DisposableEffect(lifecycleOwner, holder) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                holder.release()
+                currentOnCompleted()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     DisposableEffect(holder) {

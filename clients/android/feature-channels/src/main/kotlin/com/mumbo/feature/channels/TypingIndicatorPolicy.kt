@@ -1,5 +1,6 @@
 package com.mumbo.feature.channels
 
+import androidx.compose.runtime.Immutable
 import com.mumbo.core.network.PresenceParticipant
 import com.mumbo.core.network.TypingUpdatedPayload
 import com.mumbo.core.voice.VoiceParticipant
@@ -14,6 +15,7 @@ import java.util.Locale
  * Resolved active typing entry for channel and 1:1 DM typing indicator capsules.
  * [toString] redacts identifying fields so accidental logging never leaks DM metadata.
  */
+@Immutable
 data class TypingIndicatorEntry(
     val identity: String,
     val displayName: String,
@@ -31,6 +33,7 @@ data class TypingIndicatorEntry(
 /**
  * Bounded mini-avatar stack slice (`visible` capped at [TypingIndicatorPolicy.MAX_VISIBLE_AVATARS]).
  */
+@Immutable
 data class TypingAvatarStackSlice(
     val visible: List<TypingIndicatorEntry>,
     val overflowCount: Int,
@@ -39,6 +42,7 @@ data class TypingAvatarStackSlice(
 /**
  * Target conversation for outbound composer typing notifications.
  */
+@Immutable
 data class TypingTarget(
     val isDirect: Boolean,
     val targetId: String,
