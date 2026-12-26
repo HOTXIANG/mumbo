@@ -1,5 +1,9 @@
 package com.mumbo.feature.channels.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -15,10 +19,12 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -34,10 +40,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BrokenImage
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -58,8 +71,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -69,17 +84,21 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import androidx.core.content.FileProvider
 import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.MumboApiException
@@ -91,7 +110,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import kotlin.math.abs
 
 private enum class PhotoStackDisplayMode {
     STACK,
@@ -108,6 +126,7 @@ private enum class PhotoStackDisplayMode {
  *   sibling Retry pill outside the card click target; `Ready` opens the fullscreen gallery
  *   instantaneously with already-cached siblings included.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun IMessagePhotoStack(
     attachmentIds: List<String>,
@@ -128,6 +147,8 @@ fun IMessagePhotoStack(
     isDeafened: Boolean = false,
     attachmentRetentionSeconds: Long? = null,
     onAttachmentExpired: ((attachmentId: String) -> Unit)? = null,
+    bubblePosition: IMessageBubblePosition = IMessageBubblePosition.SINGLE,
+    showsTail: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     if (attachmentIds.isEmpty()) return
@@ -182,6 +203,9 @@ fun IMessagePhotoStack(
             originalState = singleState,
             enforceOriginalReadyGate = enforceOriginalReadyGate,
             reducedMotion = reducedMotion,
+            isOutgoing = isOutgoing,
+            bubblePosition = bubblePosition,
+            showsTail = showsTail,
             onEnqueueOriginal = { onEnqueueOriginal?.invoke(singleId) },
             onRetryOriginal = { onRetryOriginal?.invoke(singleId) },
             onAttachmentExpired = { onAttachmentExpired?.invoke(singleId) },
@@ -192,12 +216,14 @@ fun IMessagePhotoStack(
     }
 
     val palette = rememberNeoMumblePalette()
+    val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
 
     var mode by remember(attachmentIds) { mutableStateOf(PhotoStackDisplayMode.STACK) }
     var activeIndex by remember { mutableIntStateOf(0) }
+    var showStackContextMenu by remember { mutableStateOf(false) }
     val safeIndex = IMessageChatPresentation.clampStackIndex(activeIndex, attachmentIds.size)
     val activeAttachmentId = attachmentIds[safeIndex]
     val activeMeta = metadataById[activeAttachmentId]
@@ -296,6 +322,13 @@ fun IMessagePhotoStack(
             PhotoStackDisplayMode.STACK
         }
     }
+
+    val currentCycleBy by rememberUpdatedState(cycleBy)
+    val currentOnDragActiveChange by rememberUpdatedState(onDragActiveChange)
+    val currentOnInteractionLockChange by rememberUpdatedState(onInteractionLockChange)
+    val currentOnPrefetchOriginal by rememberUpdatedState(onPrefetchOriginal)
+    val currentActiveAttachmentId by rememberUpdatedState(activeAttachmentId)
+    val currentSwipeThresholdPx by rememberUpdatedState(swipeThresholdPx)
 
     DisposableEffect(Unit) {
         onDispose {
@@ -504,18 +537,21 @@ fun IMessagePhotoStack(
                                                 IMessageChatPresentation.resolveOriginalTapAction(layerState) !=
                                                 OriginalActionDecision.IGNORE_DOWNLOADING)
                                             Modifier
-                                                .pointerInput(attachmentIds.size, safeIndex, reducedMotion) {
+                                                .pointerInput(attachmentIds.size, reducedMotion) {
                                                     val touchSlop = viewConfiguration.touchSlop
                                                     awaitEachGesture {
                                                         awaitFirstDown(
                                                             requireUnconsumed = false,
                                                             pass = PointerEventPass.Initial,
                                                         )
-                                                        onInteractionLockChange(true)
+                                                        currentOnInteractionLockChange(true)
                                                         var lockAxis = PhotoStackGestureAxis.UNDECIDED
                                                         var totalDx = 0f
                                                         var totalDy = 0f
+                                                        var dragAccumX = 0f
+                                                        var lastVelocityX = 0f
                                                         var dragging = false
+                                                        val dragTargetId = currentActiveAttachmentId
                                                         try {
                                                             while (true) {
                                                                 val event = awaitPointerEvent(pass = PointerEventPass.Initial)
@@ -524,6 +560,10 @@ fun IMessagePhotoStack(
                                                                 val delta = change.positionChange()
                                                                 totalDx += delta.x
                                                                 totalDy += delta.y
+                                                                val dtMs = (change.uptimeMillis - change.previousUptimeMillis)
+                                                                    .coerceAtLeast(1L)
+                                                                val instVelX = (delta.x / dtMs.toFloat()) * 1000f
+                                                                lastVelocityX = lastVelocityX * 0.4f + instVelX * 0.6f
 
                                                                 if (lockAxis == PhotoStackGestureAxis.UNDECIDED) {
                                                                     lockAxis = ReadReceiptPolicy.resolvePhotoStackGestureLock(
@@ -533,9 +573,9 @@ fun IMessagePhotoStack(
                                                                     )
                                                                     if (lockAxis == PhotoStackGestureAxis.HORIZONTAL) {
                                                                         dragging = true
-                                                                        onDragActiveChange(true)
-                                                                        onPrefetchOriginal?.let { prefetch ->
-                                                                            coroutineScope.launch { prefetch(id) }
+                                                                        currentOnDragActiveChange(true)
+                                                                        currentOnPrefetchOriginal?.let { prefetch ->
+                                                                            coroutineScope.launch { prefetch(dragTargetId) }
                                                                         }
                                                                     } else if (lockAxis == PhotoStackGestureAxis.VERTICAL) {
                                                                         // Yield vertical drag cleanly to LazyColumn scroll.
@@ -545,19 +585,27 @@ fun IMessagePhotoStack(
 
                                                                 if (lockAxis == PhotoStackGestureAxis.HORIZONTAL) {
                                                                     change.consume()
-                                                                    val next = (dragOffsetX.value + delta.x).coerceIn(-220f, 220f)
+                                                                    dragAccumX = IMessageChatPresentation.accumulatePhotoStackDrag(
+                                                                        currentAccumPx = dragAccumX,
+                                                                        deltaPx = delta.x,
+                                                                    )
+                                                                    val snapTarget = dragAccumX
                                                                     coroutineScope.launch {
-                                                                        dragOffsetX.snapTo(next)
+                                                                        dragOffsetX.snapTo(snapTarget)
                                                                     }
                                                                 }
                                                             }
                                                         } finally {
-                                                            onInteractionLockChange(false)
+                                                            currentOnInteractionLockChange(false)
                                                             if (dragging) {
-                                                                onDragActiveChange(false)
-                                                                val dx = dragOffsetX.value
-                                                                if (abs(dx) >= swipeThresholdPx) {
-                                                                    if (dx < 0f) cycleBy(1) else cycleBy(-1)
+                                                                currentOnDragActiveChange(false)
+                                                                val swipeDelta = IMessageChatPresentation.resolvePhotoStackSwipeDelta(
+                                                                    accumDxPx = dragAccumX,
+                                                                    thresholdPx = currentSwipeThresholdPx,
+                                                                    velocityXPxPerSec = lastVelocityX,
+                                                                )
+                                                                if (swipeDelta != 0) {
+                                                                    currentCycleBy(swipeDelta)
                                                                 }
                                                                 coroutineScope.launch {
                                                                     dragOffsetX.animateTo(
@@ -577,8 +625,8 @@ fun IMessagePhotoStack(
                                                     }
                                                 }
                                                 .then(
-                                                    if (activeIsLivePhoto && loadLiveVideoFile != null && !isFrontExpired) {
-                                                        Modifier.pointerInput(activeAttachmentId, canTapFront) {
+                                                    if (!isFrontExpired) {
+                                                        Modifier.pointerInput(activeAttachmentId, canTapFront, activeIsLivePhoto) {
                                                             detectTapGestures(
                                                                 onTap = {
                                                                     if (canTapFront) {
@@ -586,14 +634,16 @@ fun IMessagePhotoStack(
                                                                     }
                                                                 },
                                                                 onLongPress = {
-                                                                    startStackLivePlayback()
+                                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                    if (activeIsLivePhoto && loadLiveVideoFile != null) {
+                                                                        startStackLivePlayback()
+                                                                    }
+                                                                    showStackContextMenu = true
                                                                 },
                                                             )
                                                         }
                                                     } else {
-                                                        Modifier.clickable(enabled = canTapFront) {
-                                                            openOrGateAt(safeIndex, frontCardBounds)
-                                                        }
+                                                        Modifier
                                                     },
                                                 )
                                         } else {
@@ -746,6 +796,31 @@ fun IMessagePhotoStack(
                             )
                         }
                     }
+
+                    if (!isActiveExpired) {
+                        PhotoContextMenu(
+                            expanded = showStackContextMenu,
+                            onDismiss = { showStackContextMenu = false },
+                            canOpenQuickLook = !enforceOriginalReadyGate ||
+                                IMessageChatPresentation.resolveOriginalTapAction(activeOriginalState) ==
+                                OriginalActionDecision.OPEN_GALLERY,
+                            showGridToggle = true,
+                            isCurrentlyGrid = false,
+                            showLiveAction = activeIsLivePhoto && loadLiveVideoFile != null,
+                            isLivePlaying = stackLivePlaying,
+                            onCopyImage = {
+                                copyImageToClipboard(
+                                    context = context,
+                                    attachmentId = activeAttachmentId,
+                                    readyFile = activeOriginalState.readyFileOrNull,
+                                    metadata = activeMeta,
+                                )
+                            },
+                            onOpenQuickLook = { openOrGateAt(safeIndex, frontCardBounds) },
+                            onToggleGridMode = toggleMode,
+                            onToggleLivePhoto = startStackLivePlayback,
+                        )
+                    }
                 }
             }
 
@@ -809,6 +884,7 @@ fun IMessagePhotoStack(
                                         IMessageChatPresentation.resolveOriginalTapAction(tileState) !=
                                         OriginalActionDecision.IGNORE_DOWNLOADING)
                                     var tileBounds by remember(id) { mutableStateOf<Rect?>(null) }
+                                    var showTileMenu by remember(id) { mutableStateOf(false) }
                                     val tileA11ySuffix = if (enforceOriginalReadyGate) {
                                         ". ${IMessageChatPresentation.originalAccessibilitySuffix(tileState)}"
                                     } else {
@@ -846,10 +922,18 @@ fun IMessagePhotoStack(
                                                         color = palette.imessageSingleImageBorder,
                                                         shape = tileShape,
                                                     )
-                                                    .clickable(enabled = canTapTile) {
-                                                        activeIndex = globalIdx
-                                                        openOrGateAt(globalIdx, tileBounds)
-                                                    }
+                                                    .combinedClickable(
+                                                        enabled = canTapTile,
+                                                        onClick = {
+                                                            activeIndex = globalIdx
+                                                            openOrGateAt(globalIdx, tileBounds)
+                                                        },
+                                                        onLongClick = {
+                                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            activeIndex = globalIdx
+                                                            showTileMenu = true
+                                                        },
+                                                    )
                                                     .semantics {
                                                         contentDescription = "Photo ${globalIdx + 1} of ${attachmentIds.size}$tileA11ySuffix"
                                                     },
@@ -866,6 +950,32 @@ fun IMessagePhotoStack(
                                                     modifier = Modifier.fillMaxSize(),
                                                 )
                                             }
+
+                                            PhotoContextMenu(
+                                                expanded = showTileMenu,
+                                                onDismiss = { showTileMenu = false },
+                                                canOpenQuickLook = !enforceOriginalReadyGate ||
+                                                    IMessageChatPresentation.resolveOriginalTapAction(tileState) ==
+                                                    OriginalActionDecision.OPEN_GALLERY,
+                                                showGridToggle = true,
+                                                isCurrentlyGrid = true,
+                                                showLiveAction = false,
+                                                isLivePlaying = false,
+                                                onCopyImage = {
+                                                    copyImageToClipboard(
+                                                        context = context,
+                                                        attachmentId = id,
+                                                        readyFile = tileReadyFile,
+                                                        metadata = tileMeta,
+                                                    )
+                                                },
+                                                onOpenQuickLook = {
+                                                    activeIndex = globalIdx
+                                                    openOrGateAt(globalIdx, tileBounds)
+                                                },
+                                                onToggleGridMode = toggleMode,
+                                                onToggleLivePhoto = {},
+                                            )
 
                                             if (tileShowLive) {
                                                 LivePhotoBadgePill(
@@ -920,6 +1030,9 @@ private fun SingleFramelessPhotoCard(
     originalState: OriginalDownloadState,
     enforceOriginalReadyGate: Boolean,
     reducedMotion: Boolean,
+    isOutgoing: Boolean,
+    bubblePosition: IMessageBubblePosition,
+    showsTail: Boolean,
     onEnqueueOriginal: () -> Unit,
     onRetryOriginal: () -> Unit,
     onAttachmentExpired: () -> Unit,
@@ -927,10 +1040,27 @@ private fun SingleFramelessPhotoCard(
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
+    val context = LocalContext.current
+    val layoutDirection = LocalLayoutDirection.current
     val haptics = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
-    val shape = RoundedCornerShape(NeoMumbleTokens.ChatImageCornerRadius)
+    val isTailOnRight = if (layoutDirection == LayoutDirection.Rtl) !isOutgoing else isOutgoing
+    val shape: Shape = remember(showsTail, bubblePosition, isOutgoing) {
+        if (showsTail) {
+            IMessageBubbleShape(
+                position = bubblePosition,
+                isOutgoing = isOutgoing,
+                showsTail = true,
+                outerRadius = NeoMumbleTokens.ChatImageCornerRadius,
+            )
+        } else {
+            RoundedCornerShape(NeoMumbleTokens.ChatImageCornerRadius)
+        }
+    }
+    val tailPadDp = if (showsTail) NeoMumbleTokens.IMessageTailWidth else 0.dp
     var decodedSize by remember(attachmentId) { mutableStateOf<Pair<Float, Float>?>(null) }
+    var sampledTailColors by remember(attachmentId) { mutableStateOf<SampledTailGradientColors?>(null) }
+    var showContextMenu by remember(attachmentId) { mutableStateOf(false) }
     var cardBounds by remember(attachmentId) { mutableStateOf<Rect?>(null) }
     var isLivePlaying by remember(attachmentId) { mutableStateOf(false) }
     var liveVideoFile by remember(attachmentId) { mutableStateOf<File?>(null) }
@@ -1053,10 +1183,26 @@ private fun SingleFramelessPhotoCard(
     }
 
     // Outer Box has NO .clickable so the Retry pill and audio toggle are true non-nested siblings!
+    val tailGradientBrush = remember(showsTail, sampledTailColors, palette.labelSecondary) {
+        if (!showsTail) {
+            null
+        } else {
+            val sampled = sampledTailColors
+            val colors = if (sampled != null) {
+                listOf(Color(sampled.topArgb), Color(sampled.bottomArgb))
+            } else {
+                listOf(
+                    palette.labelSecondary.copy(alpha = 0.28f),
+                    palette.labelSecondary.copy(alpha = 0.38f),
+                )
+            }
+            Brush.verticalGradient(colors = colors)
+        }
+    }
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .size(width = cardWidth, height = cardHeight)
+            .size(width = cardWidth + tailPadDp, height = cardHeight)
             .onGloballyPositioned { coords ->
                 if (coords.isAttached) {
                     cardBounds = coords.boundsInRoot()
@@ -1080,32 +1226,34 @@ private fun SingleFramelessPhotoCard(
                 .fillMaxSize()
                 .neoGlassShadow(palette, shape, elevation = 3.dp)
                 .clip(shape)
-                .background(palette.clearGlassSurface)
+                .then(
+                    if (tailGradientBrush != null) {
+                        Modifier.background(brush = tailGradientBrush)
+                    } else {
+                        Modifier.background(palette.clearGlassSurface)
+                    },
+                )
                 .border(
                     width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
                     color = palette.imessageSingleImageBorder,
                     shape = shape,
                 )
-                .then(
-                    if (showLiveBadge && loadLiveVideoFile != null) {
-                        Modifier.pointerInput(attachmentId, canTapCard) {
-                            detectTapGestures(
-                                onTap = {
-                                    if (canTapCard) {
-                                        onOpen(cardBounds)
-                                    }
-                                },
-                                onLongPress = {
-                                    toggleLivePlayback()
-                                },
-                            )
-                        }
-                    } else {
-                        Modifier.clickable(enabled = canTapCard) {
-                            onOpen(cardBounds)
-                        }
-                    },
-                )
+                .pointerInput(attachmentId, canTapCard, showLiveBadge) {
+                    detectTapGestures(
+                        onTap = {
+                            if (canTapCard) {
+                                onOpen(cardBounds)
+                            }
+                        },
+                        onLongPress = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (showLiveBadge && loadLiveVideoFile != null) {
+                                toggleLivePlayback()
+                            }
+                            showContextMenu = true
+                        },
+                    )
+                }
                 .semantics {
                     contentDescription = a11yDescription
                     if (cardCustomActions.isNotEmpty()) {
@@ -1121,9 +1269,20 @@ private fun SingleFramelessPhotoCard(
                 retentionSeconds = attachmentRetentionSeconds,
                 isChinese = isChinese,
                 cornerRadius = NeoMumbleTokens.ChatImageCornerRadius,
+                sampleTailOnRight = if (showsTail) isTailOnRight else null,
+                onSampledTailColors = { colors ->
+                    if (colors != null) {
+                        sampledTailColors = colors
+                    }
+                },
                 onExpired = onAttachmentExpired,
                 onDecoded = { w, h -> decodedSize = w.toFloat() to h.toFloat() },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(
+                        start = if (isOutgoing) 0.dp else tailPadDp,
+                        end = if (isOutgoing) tailPadDp else 0.dp,
+                    ),
             )
             val activeLiveFile = liveVideoFile
             if (isLivePlaying && activeLiveFile != null) {
@@ -1134,10 +1293,38 @@ private fun SingleFramelessPhotoCard(
                     loop = false,
                     onCompleted = stopLivePlayback,
                     onError = stopLivePlayback,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(
+                            start = if (isOutgoing) 0.dp else tailPadDp,
+                            end = if (isOutgoing) tailPadDp else 0.dp,
+                        ),
                 )
             }
         }
+
+        PhotoContextMenu(
+            expanded = showContextMenu,
+            onDismiss = { showContextMenu = false },
+            canOpenQuickLook = !enforceOriginalReadyGate ||
+                IMessageChatPresentation.resolveOriginalTapAction(originalState) ==
+                OriginalActionDecision.OPEN_GALLERY,
+            showGridToggle = false,
+            isCurrentlyGrid = false,
+            showLiveAction = showLiveBadge && loadLiveVideoFile != null,
+            isLivePlaying = isLivePlaying,
+            onCopyImage = {
+                copyImageToClipboard(
+                    context = context,
+                    attachmentId = attachmentId,
+                    readyFile = readyFile,
+                    metadata = metadata,
+                )
+            },
+            onOpenQuickLook = { onOpen(cardBounds) },
+            onToggleGridMode = {},
+            onToggleLivePhoto = toggleLivePlayback,
+        )
 
         if (showLiveBadge) {
             LivePhotoBadgePill(
@@ -1303,6 +1490,149 @@ private fun OriginalDownloadBadgeOverlay(
 }
 
 @Composable
+private fun PhotoContextMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    canOpenQuickLook: Boolean,
+    showGridToggle: Boolean,
+    isCurrentlyGrid: Boolean,
+    showLiveAction: Boolean,
+    isLivePlaying: Boolean,
+    onCopyImage: () -> Unit,
+    onOpenQuickLook: () -> Unit,
+    onToggleGridMode: () -> Unit,
+    onToggleLivePhoto: () -> Unit,
+) {
+    val palette = rememberNeoMumblePalette()
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        containerColor = palette.secondaryBackground,
+    ) {
+        DropdownMenuItem(
+            text = { Text("Copy Image", color = palette.labelPrimary) },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Default.ContentCopy,
+                    contentDescription = null,
+                    tint = palette.labelPrimary,
+                )
+            },
+            onClick = {
+                onDismiss()
+                onCopyImage()
+            },
+        )
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = "Open in Quick Look",
+                    color = if (canOpenQuickLook) palette.labelPrimary else palette.labelTertiary,
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Default.OpenInFull,
+                    contentDescription = null,
+                    tint = if (canOpenQuickLook) palette.labelPrimary else palette.labelTertiary,
+                )
+            },
+            enabled = canOpenQuickLook,
+            onClick = {
+                onDismiss()
+                onOpenQuickLook()
+            },
+        )
+        if (showGridToggle) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = if (isCurrentlyGrid) "Show as Stack" else "Show as Grid",
+                        color = palette.labelPrimary,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (isCurrentlyGrid) Icons.Default.Layers else Icons.Default.GridView,
+                        contentDescription = null,
+                        tint = palette.labelPrimary,
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    onToggleGridMode()
+                },
+            )
+        }
+        if (showLiveAction) {
+            HorizontalDivider(color = palette.glassBorder)
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = if (isLivePlaying) "Stop Live Photo" else "Play Live Photo",
+                        color = palette.labelPrimary,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (isLivePlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        tint = palette.labelPrimary,
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    onToggleLivePhoto()
+                },
+            )
+        }
+    }
+}
+
+private fun copyImageToClipboard(
+    context: Context,
+    attachmentId: String,
+    readyFile: File?,
+    metadata: AttachmentResponse?,
+) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    val authority = "${context.packageName}.fileprovider"
+    val hasFileProvider = runCatching {
+        context.packageManager.resolveContentProvider(authority, 0) != null
+    }.getOrDefault(false)
+    val clip = if (hasFileProvider && readyFile != null && readyFile.isFile) {
+        runCatching {
+            val uri = FileProvider.getUriForFile(context, authority, readyFile)
+            ClipData.newUri(context.contentResolver, "Image", uri)
+        }.getOrNull()
+    } else {
+        null
+    } ?: ClipData.newPlainText(
+        "Image",
+        metadata?.url?.takeIf { it.isNotBlank() } ?: attachmentId,
+    )
+    runCatching { clipboard.setPrimaryClip(clip) }
+}
+
+private fun sampleBottomCornerGradient(
+    bitmap: Bitmap,
+    isTailOnRight: Boolean,
+): SampledTailGradientColors? {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= 0 || h <= 0) return null
+    val patchW = minOf(16, w)
+    val patchH = minOf(16, h)
+    val startX = if (isTailOnRight) (w - patchW).coerceAtLeast(0) else 0
+    val startY = (h - patchH).coerceAtLeast(0)
+    val pixels = IntArray(patchW * patchH)
+    return runCatching {
+        bitmap.getPixels(pixels, 0, patchW, startX, startY, patchW, patchH)
+        IMessageChatPresentation.averageCornerPatchArgb(pixels, patchW, patchH)
+    }.getOrNull()
+}
+
+@Composable
 private fun AttachmentThumbnailImage(
     attachmentId: String,
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)?,
@@ -1311,6 +1641,8 @@ private fun AttachmentThumbnailImage(
     retentionSeconds: Long? = null,
     isChinese: Boolean = false,
     cornerRadius: Dp = NeoMumbleTokens.ChatImageCornerRadius,
+    sampleTailOnRight: Boolean? = null,
+    onSampledTailColors: ((SampledTailGradientColors?) -> Unit)? = null,
     onExpired: (() -> Unit)? = null,
     onDecoded: ((width: Int, height: Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -1323,6 +1655,7 @@ private fun AttachmentThumbnailImage(
     var reloadNonce by remember(attachmentId) { mutableIntStateOf(0) }
     val currentOnDecoded by rememberUpdatedState(onDecoded)
     val currentOnExpired by rememberUpdatedState(onExpired)
+    val currentOnSampledTailColors by rememberUpdatedState(onSampledTailColors)
 
     DisposableEffect(attachmentId) {
         onDispose {
@@ -1331,7 +1664,7 @@ private fun AttachmentThumbnailImage(
     }
 
     // Immediate `.thumb` render while `.original` downloads in the background.
-    LaunchedEffect(attachmentId, reloadNonce, loadAttachmentBytes) {
+    LaunchedEffect(attachmentId, reloadNonce, loadAttachmentBytes, sampleTailOnRight) {
         if (loadAttachmentBytes == null) {
             didFail = true
             return@LaunchedEffect
@@ -1340,12 +1673,20 @@ private fun AttachmentThumbnailImage(
         didFail = false
         try {
             val bytes = loadAttachmentBytes(attachmentId, AttachmentVariant.THUMB)
-            val decoded = withContext(Dispatchers.Default) {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            val result = withContext(Dispatchers.Default) {
+                val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@withContext null
+                val sampled = sampleTailOnRight?.let { right ->
+                    sampleBottomCornerGradient(raw, right)
+                }
+                raw.asImageBitmap() to sampled
             }
-            if (decoded != null) {
+            if (result != null) {
+                val (decoded, sampled) = result
                 if (bitmap == null) {
                     bitmap = decoded
+                }
+                if (sampled != null) {
+                    currentOnSampledTailColors?.invoke(sampled)
                 }
                 currentOnDecoded?.invoke(decoded.width, decoded.height)
             } else {
@@ -1369,15 +1710,19 @@ private fun AttachmentThumbnailImage(
     }
 
     // Upgrade inline preview from cached local `.original` file off UI thread once Ready.
-    LaunchedEffect(attachmentId, readyOriginalFile?.path) {
+    LaunchedEffect(attachmentId, readyOriginalFile?.path, sampleTailOnRight) {
         val file = readyOriginalFile ?: return@LaunchedEffect
         try {
-            val upgraded = withContext(Dispatchers.IO) {
-                decodeBoundedFileBitmap(file, maxDimensionPx = 1024)
+            val result = withContext(Dispatchers.IO) {
+                decodeBoundedFileBitmap(file, maxDimensionPx = 1024, sampleTailOnRight = sampleTailOnRight)
             }
-            if (upgraded != null) {
+            if (result != null) {
+                val (upgraded, sampled) = result
                 bitmap = upgraded
                 didFail = false
+                if (sampled != null) {
+                    currentOnSampledTailColors?.invoke(sampled)
+                }
                 currentOnDecoded?.invoke(upgraded.width, upgraded.height)
             }
         } catch (cancel: CancellationException) {
@@ -1442,16 +1787,22 @@ private fun AttachmentThumbnailImage(
     }
 }
 
-private fun decodeBoundedFileBitmap(file: File, maxDimensionPx: Int): ImageBitmap? {
+private fun decodeBoundedFileBitmap(
+    file: File,
+    maxDimensionPx: Int,
+    sampleTailOnRight: Boolean? = null,
+): Pair<ImageBitmap, SampledTailGradientColors?>? {
     if (!file.isFile) return null
     val path = file.absolutePath
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
-    var sampleSize = 1
-    val maxSource = maxOf(bounds.outWidth, bounds.outHeight)
-    while (maxSource / sampleSize > maxDimensionPx) {
-        sampleSize *= 2
-    }
+    val sampleSize = IMessageChatPresentation.computeInSampleSize(
+        sourceWidth = bounds.outWidth,
+        sourceHeight = bounds.outHeight,
+        maxDimensionPx = maxDimensionPx,
+    )
     val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-    return BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
+    val raw = BitmapFactory.decodeFile(path, opts) ?: return null
+    val sampled = sampleTailOnRight?.let { right -> sampleBottomCornerGradient(raw, right) }
+    return raw.asImageBitmap() to sampled
 }

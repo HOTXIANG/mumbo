@@ -499,6 +499,167 @@ class IMessageChatPresentationTest {
         assertTrue(contrastRatio(relativeLuminance(0xBD.toDouble(), 0xC4.toDouble(), 0xD1.toDouble()), darkBg) >= 4.5)
     }
 
+    @Test
+    fun photoStackDragAccumulatorAndFlickCommitMath() {
+        var accum = 0f
+        // Many rapid small deltas must accumulate cleanly without losing increments.
+        repeat(10) {
+            accum = IMessageChatPresentation.accumulatePhotoStackDrag(accum, deltaPx = -6f)
+        }
+        assertEquals(-60f, accum, 0.001f)
+        assertEquals(1, IMessageChatPresentation.resolvePhotoStackSwipeDelta(accum, thresholdPx = 48f))
+
+        // NaN / Infinity deltas are ignored safely; clamping caps at +/-220px.
+        assertEquals(-60f, IMessageChatPresentation.accumulatePhotoStackDrag(accum, Float.NaN), 0.001f)
+        assertEquals(-60f, IMessageChatPresentation.accumulatePhotoStackDrag(accum, Float.POSITIVE_INFINITY), 0.001f)
+        assertEquals(-220f, IMessageChatPresentation.accumulatePhotoStackDrag(-200f, -80f), 0.001f)
+        assertEquals(220f, IMessageChatPresentation.accumulatePhotoStackDrag(200f, 80f), 0.001f)
+
+        // Slow short drag snaps back.
+        assertEquals(0, IMessageChatPresentation.resolvePhotoStackSwipeDelta(accumDxPx = -20f, thresholdPx = 48f))
+        // Right swipe past threshold cycles previous (-1).
+        assertEquals(-1, IMessageChatPresentation.resolvePhotoStackSwipeDelta(accumDxPx = 50f, thresholdPx = 48f))
+        // Fast flick commits at >= 50% threshold when velocity matches drag direction.
+        assertEquals(
+            1,
+            IMessageChatPresentation.resolvePhotoStackSwipeDelta(
+                accumDxPx = -26f,
+                thresholdPx = 48f,
+                velocityXPxPerSec = -900f,
+            ),
+        )
+        assertEquals(
+            -1,
+            IMessageChatPresentation.resolvePhotoStackSwipeDelta(
+                accumDxPx = 28f,
+                thresholdPx = 48f,
+                velocityXPxPerSec = 850f,
+            ),
+        )
+        // Opposing velocity does NOT falsely commit.
+        assertEquals(
+            0,
+            IMessageChatPresentation.resolvePhotoStackSwipeDelta(
+                accumDxPx = -26f,
+                thresholdPx = 48f,
+                velocityXPxPerSec = 900f,
+            ),
+        )
+    }
+
+    @Test
+    fun cornerColorSamplerAveragesTopAndBottomHalvesAndHandlesInvalidInputs() {
+        val topColor = 0xFF102030.toInt()
+        val bottomColor = 0xFF405060.toInt()
+        val patch = IntArray(4 * 4) { idx ->
+            if (idx < 8) topColor else bottomColor
+        }
+        val sampled = IMessageChatPresentation.averageCornerPatchArgb(patch, width = 4, height = 4)
+        assertEquals(topColor, sampled?.topArgb)
+        assertEquals(bottomColor, sampled?.bottomArgb)
+
+        // Mixed opaque red + blue averages cleanly to purple.
+        val mixed = intArrayOf(
+            0xFFFF0000.toInt(), 0xFF0000FF.toInt(),
+            0xFFFF0000.toInt(), 0xFF0000FF.toInt(),
+        )
+        val mixedAvg = IMessageChatPresentation.averageCornerPatchArgb(mixed, width = 2, height = 2)
+        assertEquals(0xFF7F007F.toInt(), mixedAvg?.topArgb)
+        assertEquals(0xFF7F007F.toInt(), mixedAvg?.bottomArgb)
+
+        // Invalid dimensions, undersized array, or fully transparent pixels return null.
+        assertNull(IMessageChatPresentation.averageCornerPatchArgb(IntArray(0), width = 0, height = 0))
+        assertNull(IMessageChatPresentation.averageCornerPatchArgb(intArrayOf(topColor), width = 2, height = 2))
+        assertNull(IMessageChatPresentation.averageCornerPatchArgb(IntArray(4) { 0x00000000 }, width = 2, height = 2))
+    }
+
+    @Test
+    fun scrollEdgeAlphaStrictlyZeroAtExactEdgesAndEmptyList() {
+        // Empty list or non-scrollable edge must be strictly 0f.
+        assertEquals(0f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = false, canScroll = true, scrollOffsetPx = 40f), 0f)
+        assertEquals(0f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = true, canScroll = false, scrollOffsetPx = 40f), 0f)
+        assertEquals(0f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = true, canScroll = true, scrollOffsetPx = 0f), 0f)
+        assertEquals(0f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = true, canScroll = true, scrollOffsetPx = -5f), 0f)
+        assertEquals(0f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = true, canScroll = true, scrollOffsetPx = Float.NaN), 0f)
+
+        // Smooth ramp from 0f -> 1f over rampPx.
+        assertEquals(0.5f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = true, canScroll = true, scrollOffsetPx = 12f, rampPx = 24f), 0.001f)
+        assertEquals(1f, IMessageChatPresentation.computeScrollEdgeAlpha(hasContent = true, canScroll = true, scrollOffsetPx = 48f, rampPx = 24f), 0.001f)
+    }
+
+    @Test
+    fun quickLookInSampleSizeAndFitBoundsPreventOomAndKeepAspectRatio() {
+        assertEquals(1, IMessageChatPresentation.computeInSampleSize(1200, 900, maxDimensionPx = 2048))
+        assertEquals(2, IMessageChatPresentation.computeInSampleSize(4096, 3072, maxDimensionPx = 2048))
+        assertEquals(4, IMessageChatPresentation.computeInSampleSize(8192, 6144, maxDimensionPx = 2048))
+        assertEquals(1, IMessageChatPresentation.computeInSampleSize(0, -10, maxDimensionPx = 2048))
+
+        // Tablet viewport 1200x800dp @ 2x with 4000x3000px photo -> bounded to 78% height = 624dp keeping 4:3.
+        val (fitW, fitH) = IMessageChatPresentation.computeQuickLookFitBounds(
+            sourceWidthPx = 4000f,
+            sourceHeightPx = 3000f,
+            viewportWidthDp = 1200f,
+            viewportHeightDp = 800f,
+            density = 2f,
+            maxFraction = 0.78f,
+        )
+        assertEquals(832f, fitW, 0.5f)
+        assertEquals(624f, fitH, 0.5f)
+
+        // Small image never upscaled past 1x.
+        val (smallW, smallH) = IMessageChatPresentation.computeQuickLookFitBounds(
+            sourceWidthPx = 200f,
+            sourceHeightPx = 150f,
+            viewportWidthDp = 1200f,
+            viewportHeightDp = 800f,
+            density = 2f,
+        )
+        assertEquals(100f, smallW, 0.01f)
+        assertEquals(75f, smallH, 0.01f)
+
+        // Unknown dimensions fall back gracefully within viewport fraction.
+        val (fbW, fbH) = IMessageChatPresentation.computeQuickLookFitBounds(
+            sourceWidthPx = 0f,
+            sourceHeightPx = 0f,
+            viewportWidthDp = 400f,
+            viewportHeightDp = 800f,
+            density = 2f,
+        )
+        assertEquals(312f, fbW, 0.01f)
+        assertEquals(480f, fbH, 0.01f)
+    }
+
+    @Test
+    fun singleImageTailOnlyWhenBodyIsBlankAndPositionShowsTail() {
+        assertTrue(IMessageChatPresentation.effectiveShowsSingleImageTail(messageBodyIsBlank = true, showsTail = true))
+        assertFalse(IMessageChatPresentation.effectiveShowsSingleImageTail(messageBodyIsBlank = false, showsTail = true))
+        assertFalse(IMessageChatPresentation.effectiveShowsSingleImageTail(messageBodyIsBlank = true, showsTail = false))
+    }
+
+    @Test
+    fun appleParityPaletteContrastInvariantsMeetWcagAa() {
+        val whiteLum = relativeLuminance(255.0, 255.0, 255.0)
+        // Red unread badges: Light #D70015 / Dark #C62828 with #FFFFFF text.
+        val lightUnreadLum = relativeLuminance(0xD7.toDouble(), 0x00.toDouble(), 0x15.toDouble())
+        val darkUnreadLum = relativeLuminance(0xC6.toDouble(), 0x28.toDouble(), 0x28.toDouble())
+        assertTrue(contrastRatio(whiteLum, lightUnreadLum) >= 4.5)
+        assertTrue(contrastRatio(whiteLum, darkUnreadLum) >= 4.5)
+
+        // Self accent: Light #0070B8 on #FFFFFF and #F2F2F7; Dark #64D2FF on #000000, #1C1C1E, #2C2C2E.
+        val lightSelfLum = relativeLuminance(0x00.toDouble(), 0x70.toDouble(), 0xB8.toDouble())
+        val lightBg = relativeLuminance(0xF2.toDouble(), 0xF2.toDouble(), 0xF7.toDouble())
+        assertTrue(contrastRatio(lightSelfLum, whiteLum) >= 4.5)
+        assertTrue(contrastRatio(lightSelfLum, lightBg) >= 4.5)
+
+        val darkSelfLum = relativeLuminance(0x64.toDouble(), 0xD2.toDouble(), 0xFF.toDouble())
+        val darkBlack = relativeLuminance(0.0, 0.0, 0.0)
+        val darkSurface = relativeLuminance(0x1C.toDouble(), 0x1C.toDouble(), 0x1E.toDouble())
+        val darkElevated = relativeLuminance(0x2C.toDouble(), 0x2C.toDouble(), 0x2E.toDouble())
+        assertTrue(contrastRatio(darkSelfLum, darkBlack) >= 4.5)
+        assertTrue(contrastRatio(darkSelfLum, darkSurface) >= 4.5)
+        assertTrue(contrastRatio(darkSelfLum, darkElevated) >= 4.5)
+    }
+
     private fun srgbChannelToLinear(channel: Double): Double {
         val c = (channel / 255.0).coerceIn(0.0, 1.0)
         return if (c <= 0.04045) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)

@@ -726,6 +726,54 @@ class ReadReceiptPolicyAndSyncTest {
         assertEquals(countBeforeSelect + 1, fakeApi.getChannelCursorsCalls.size)
     }
 
+    @Test
+    fun `sidebar search supports pull-up-to-hide threshold and 280ms cooldown`() {
+        var state = SidebarSearchState()
+        // Reveal at t = 1000ms.
+        state = state.onPullAtTop(deltaDp = 28f, nowUptimeMs = 1000L)
+        assertTrue(state.isRevealed)
+        assertTrue(state.shouldShowBar)
+
+        // Within cooldown (< 280ms), pull-up must be ignored.
+        state = state.onPullUpToHide(deltaDp = -24f, nowUptimeMs = 1150L)
+        assertTrue(state.isRevealed)
+
+        // After cooldown (>= 280ms), partial pull-up accumulates without dismissing.
+        state = state.onPullUpToHide(deltaDp = -10f, nowUptimeMs = 1300L)
+        assertTrue(state.isRevealed)
+        assertEquals(10f, state.pullDismissOffsetDp, 0.001f)
+
+        // Crossing 18dp dismisses cleanly.
+        state = state.onPullUpToHide(deltaDp = -10f, nowUptimeMs = 1320L)
+        assertFalse(state.isRevealed)
+        assertFalse(state.shouldShowBar)
+        assertEquals(0f, state.pullDismissOffsetDp, 0.001f)
+
+        // Immediately trying to re-reveal within cooldown (< 280ms) must be ignored.
+        state = state.onPullAtTop(deltaDp = 30f, nowUptimeMs = 1400L)
+        assertFalse(state.isRevealed)
+
+        // Once cooldown elapses, pull-down reveals again.
+        state = state.onPullAtTop(deltaDp = 30f, nowUptimeMs = 1620L)
+        assertTrue(state.isRevealed)
+
+        // Focused or non-empty query prevents pull-up dismissal.
+        val nonEmpty = state.onQueryChanged("voice")
+        assertTrue(nonEmpty.onPullUpToHide(deltaDp = -40f, nowUptimeMs = 2000L).isRevealed)
+    }
+
+    @Test
+    fun `toolbar control order matches Apple Deafen Mute Leave contract`() {
+        assertEquals(
+            listOf(ToolbarControlSlot.DEAFEN, ToolbarControlSlot.MUTE),
+            resolveToolbarControlOrder(isInChannel = false),
+        )
+        assertEquals(
+            listOf(ToolbarControlSlot.DEAFEN, ToolbarControlSlot.MUTE, ToolbarControlSlot.LEAVE),
+            resolveToolbarControlOrder(isInChannel = true),
+        )
+    }
+
     companion object {
         private fun isoOffset(baseMs: Long, offsetMs: Long): String =
             SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {

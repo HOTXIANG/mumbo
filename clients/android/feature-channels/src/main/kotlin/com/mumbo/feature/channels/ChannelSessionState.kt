@@ -348,9 +348,9 @@ data class ConcentricPillMetrics(
 
     companion object {
         const val DEFAULT_PADDING_DP: Float = 3f
-        const val DEFAULT_TRAILING_PADDING_DP: Float = 10f
+        const val DEFAULT_TRAILING_PADDING_DP: Float = 12f
         const val MIN_AVATAR_DIAMETER_DP: Float = 12f
-        const val DEFAULT_HEIGHT_DP: Float = 24f
+        const val DEFAULT_HEIGHT_DP: Float = 30f
 
         fun compute(
             contentHeightDp: Float,
@@ -370,67 +370,167 @@ data class ConcentricPillMetrics(
 }
 
 /**
- * Pull-to-reveal capsule search bar state machine aligned with
- * `docs/ui-reference/neomumble-chrome-v3/README.md` §6 (`offset >= 28pt` or `Ctrl+F`).
+ * Canonical slot order for the concentric voice toolbar pill (`#610` / `#618` parity):
+ * `[Deafen | Mute | Leave]` (`Leave` shown only while actively connected to a voice channel).
+ */
+enum class ToolbarControlSlot {
+    DEAFEN,
+    MUTE,
+    LEAVE,
+}
+
+fun resolveToolbarControlOrder(isInChannel: Boolean): List<ToolbarControlSlot> =
+    if (isInChannel) {
+        listOf(ToolbarControlSlot.DEAFEN, ToolbarControlSlot.MUTE, ToolbarControlSlot.LEAVE)
+    } else {
+        listOf(ToolbarControlSlot.DEAFEN, ToolbarControlSlot.MUTE)
+    }
+
+/**
+ * Pull-to-reveal / pull-up-to-hide capsule search bar state machine aligned with
+ * `docs/ui-reference/apple-native-parity/README.md` §1.3:
+ * - Reveal threshold `>= 28.0dp`
+ * - Dismiss threshold `>= 18.0dp` pull-up when `query.isBlank() && !isFocused`
+ * - Transition cooldown `280ms` preventing open/close oscillation (when clock uptime is supplied).
  */
 data class SidebarSearchState(
     val isRevealed: Boolean = false,
     val isFocused: Boolean = false,
     val query: String = "",
     val pullOffsetDp: Float = 0f,
+    val pullDismissOffsetDp: Float = 0f,
+    val lastTransitionUptimeMs: Long = 0L,
     val focusRequestToken: Long = 0L,
 ) {
     val shouldShowBar: Boolean
         get() = isRevealed || isFocused || query.isNotBlank()
 
-    fun onPullAtTop(deltaDp: Float): SidebarSearchState {
+    private fun canTransition(nowUptimeMs: Long): Boolean {
+        if (nowUptimeMs < 0L || lastTransitionUptimeMs <= 0L) return true
+        return (nowUptimeMs - lastTransitionUptimeMs) >= TRANSITION_COOLDOWN_MS
+    }
+
+    fun onPullAtTop(deltaDp: Float, nowUptimeMs: Long = -1L): SidebarSearchState {
         if (!deltaDp.isFinite() || deltaDp <= 0f) return this
-        if (isRevealed) return copy(pullOffsetDp = 0f)
+        if (isRevealed) {
+            return if (pullOffsetDp != 0f || pullDismissOffsetDp != 0f) {
+                copy(pullOffsetDp = 0f, pullDismissOffsetDp = 0f)
+            } else {
+                this
+            }
+        }
+        if (!canTransition(nowUptimeMs)) return this
         val next = (pullOffsetDp + deltaDp).coerceAtLeast(0f)
         return if (next >= REVEAL_THRESHOLD_DP) {
-            copy(isRevealed = true, pullOffsetDp = 0f)
+            copy(
+                isRevealed = true,
+                pullOffsetDp = 0f,
+                pullDismissOffsetDp = 0f,
+                lastTransitionUptimeMs = if (nowUptimeMs >= 0L) nowUptimeMs else lastTransitionUptimeMs,
+            )
         } else {
-            copy(pullOffsetDp = next)
+            copy(pullOffsetDp = next, pullDismissOffsetDp = 0f)
+        }
+    }
+
+    /**
+     * Feeds a negative scroll delta (`available.y < 0f` converted to dp) to dismiss an empty,
+     * unfocused search bar after passing [DISMISS_THRESHOLD_DP] and [TRANSITION_COOLDOWN_MS].
+     */
+    fun onPullUpToHide(deltaDp: Float, nowUptimeMs: Long = -1L): SidebarSearchState {
+        if (!deltaDp.isFinite() || deltaDp >= 0f) return this
+        if (!isRevealed || isFocused || query.isNotBlank()) {
+            return if (pullDismissOffsetDp == 0f) this else copy(pullDismissOffsetDp = 0f)
+        }
+        if (!canTransition(nowUptimeMs)) return this
+        val next = (pullDismissOffsetDp + (-deltaDp)).coerceAtLeast(0f)
+        return if (next >= DISMISS_THRESHOLD_DP) {
+            copy(
+                isRevealed = false,
+                pullOffsetDp = 0f,
+                pullDismissOffsetDp = 0f,
+                lastTransitionUptimeMs = if (nowUptimeMs >= 0L) nowUptimeMs else lastTransitionUptimeMs,
+            )
+        } else {
+            copy(pullDismissOffsetDp = next, pullOffsetDp = 0f)
         }
     }
 
     fun onPullRelease(): SidebarSearchState =
-        if (pullOffsetDp == 0f) this else copy(pullOffsetDp = 0f)
+        if (pullOffsetDp == 0f && pullDismissOffsetDp == 0f) {
+            this
+        } else {
+            copy(pullOffsetDp = 0f, pullDismissOffsetDp = 0f)
+        }
 
-    fun onFocusShortcut(): SidebarSearchState =
+    fun onFocusShortcut(nowUptimeMs: Long = -1L): SidebarSearchState =
         copy(
             isRevealed = true,
             isFocused = true,
             pullOffsetDp = 0f,
+            pullDismissOffsetDp = 0f,
+            lastTransitionUptimeMs = if (nowUptimeMs >= 0L) nowUptimeMs else lastTransitionUptimeMs,
             focusRequestToken = focusRequestToken + 1L,
         )
 
-    fun onFocusChanged(focused: Boolean): SidebarSearchState =
+    fun onFocusChanged(focused: Boolean, nowUptimeMs: Long = -1L): SidebarSearchState =
         if (focused) {
-            copy(isFocused = true, isRevealed = true)
+            copy(
+                isFocused = true,
+                isRevealed = true,
+                pullDismissOffsetDp = 0f,
+            )
         } else {
-            copy(isFocused = false, isRevealed = query.isNotBlank())
+            val nextRevealed = query.isNotBlank()
+            copy(
+                isFocused = false,
+                isRevealed = nextRevealed,
+                pullDismissOffsetDp = 0f,
+                lastTransitionUptimeMs = if (nowUptimeMs >= 0L && isRevealed && !nextRevealed) {
+                    nowUptimeMs
+                } else {
+                    lastTransitionUptimeMs
+                },
+            )
         }
 
     fun onQueryChanged(nextQuery: String): SidebarSearchState =
         if (nextQuery.isNotBlank()) {
-            copy(query = nextQuery, isRevealed = true)
+            copy(query = nextQuery, isRevealed = true, pullDismissOffsetDp = 0f)
         } else {
-            copy(query = nextQuery, isRevealed = isRevealed && isFocused)
+            copy(query = nextQuery, isRevealed = isRevealed && isFocused, pullDismissOffsetDp = 0f)
         }
 
-    fun onClearAndUnfocus(): SidebarSearchState =
-        copy(query = "", isFocused = false, isRevealed = false, pullOffsetDp = 0f)
+    fun onClearAndUnfocus(nowUptimeMs: Long = -1L): SidebarSearchState =
+        copy(
+            query = "",
+            isFocused = false,
+            isRevealed = false,
+            pullOffsetDp = 0f,
+            pullDismissOffsetDp = 0f,
+            lastTransitionUptimeMs = if (nowUptimeMs >= 0L) nowUptimeMs else lastTransitionUptimeMs,
+        )
 
-    fun onDismissIfEmpty(): SidebarSearchState =
-        if (query.isBlank() && !isFocused) {
-            copy(isRevealed = false, pullOffsetDp = 0f)
+    fun onDismissIfEmpty(nowUptimeMs: Long = -1L): SidebarSearchState =
+        if (query.isBlank() && !isFocused && canTransition(nowUptimeMs)) {
+            copy(
+                isRevealed = false,
+                pullOffsetDp = 0f,
+                pullDismissOffsetDp = 0f,
+                lastTransitionUptimeMs = if (nowUptimeMs >= 0L && isRevealed) {
+                    nowUptimeMs
+                } else {
+                    lastTransitionUptimeMs
+                },
+            )
         } else {
             this
         }
 
     companion object {
         const val REVEAL_THRESHOLD_DP: Float = 28f
+        const val DISMISS_THRESHOLD_DP: Float = 18f
+        const val TRANSITION_COOLDOWN_MS: Long = 280L
     }
 }
 

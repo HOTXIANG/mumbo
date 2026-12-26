@@ -33,6 +33,7 @@ data class NeoMumblePalette(
     val labelSecondary: Color,
     val labelTertiary: Color,
     val accentBlue: Color,
+    val selfAccent: Color,
     val accentPurple: Color,
     val activeGreen: Color,
     val activeGreenGlow: Color,
@@ -144,6 +145,19 @@ object NeoMumbleTokens {
     val SidebarMinWidth: Dp = 240.dp
     val SidebarMaxWidth: Dp = 400.dp
 
+    // Concentric 3-button voice toolbar pill (`docs/ui-reference/apple-native-parity/README.md` §1.2)
+    val ToolbarPillHeight: Dp = 36.dp
+    val ToolbarPillRadius: Dp = 18.dp
+    val ToolbarButtonSlotWidth: Dp = 36.dp
+
+    // Soft scroll-edge blur/fade (`docs/ui-reference/apple-native-parity/README.md` §1.1)
+    val ScrollEdgeHeight: Dp = 28.dp
+    val ScrollEdgeMaxBlurDp: Dp = 12.dp
+
+    // Unread circular badge minimum diameter (`docs/ui-reference/apple-native-parity/README.md` §1.9)
+    val UnreadBadgeMinSize: Dp = 18.dp
+    val UnreadBadgeWideHorizontalPadding: Dp = 5.dp
+
     // Chat Liquid Glass & aspect-ratio media metrics (`docs/ui-reference/chat-liquid-glass-quicklook/README.md`)
     val ChatBubbleCornerRadius: Dp = 18.dp
     val ChatImageCornerRadius: Dp = 16.dp
@@ -246,6 +260,9 @@ object NeoMumbleTokens {
         labelSecondary = Color(0xFFAEAEB2),
         labelTertiary = Color(0xFF6E6E73),
         accentBlue = Color(0xFF0A84FF),
+        // High-contrast cyan self-ID accent matching Apple `Color.mumboSelfAccent(for: .dark)`:
+        // #64D2FF on #000000 = 12.20:1, #1C1C1E = 9.89:1, #2C2C2E = 8.10:1 (>= 4.5:1 WCAG AA)
+        selfAccent = Color(0xFF64D2FF),
         accentPurple = Color(0xFF7D7AFF),
         activeGreen = Color(0xFF30D158),
         activeGreenGlow = Color(0xFF30D158).copy(alpha = 0.35f),
@@ -260,8 +277,8 @@ object NeoMumbleTokens {
         normalRowTint = Color(0xFF1C1C1E).copy(alpha = 0.92f),
         countBadgeBackground = Color.White.copy(alpha = 0.14f),
         countBadgeContent = Color(0xFFE5E5EA),
-        // WCAG AA contrast: #FFFFFF on #0066CC = 5.57:1 (>= 4.5:1)
-        unreadBadgeBackground = Color(0xFF0066CC),
+        // WCAG AA contrast: #FFFFFF on #C62828 = 5.62:1 (>= 4.5:1)
+        unreadBadgeBackground = Color(0xFFC62828),
         unreadBadgeContent = Color(0xFFFFFFFF),
         orangeBadgeBackground = Color(0xFFFF9F0A).copy(alpha = 0.22f),
         chatBubbleOutgoing = Color(0xFF148AFF),
@@ -317,6 +334,9 @@ object NeoMumbleTokens {
         labelSecondary = Color(0xFF6C6C70),
         labelTertiary = Color(0xFF8E8E93),
         accentBlue = Color(0xFF007AFF),
+        // High-contrast blue-teal self-ID accent matching Apple `Color.mumboSelfAccent(for: .light)`:
+        // #0070B8 on #FFFFFF = 5.24:1, #F2F2F7 = 4.69:1 (>= 4.5:1 WCAG AA)
+        selfAccent = Color(0xFF0070B8),
         accentPurple = Color(0xFF5856D6),
         activeGreen = Color(0xFF28CD41),
         activeGreenGlow = Color(0xFF34C759).copy(alpha = 0.35f),
@@ -331,8 +351,8 @@ object NeoMumbleTokens {
         normalRowTint = Color.White.copy(alpha = 0.95f),
         countBadgeBackground = Color.Black.copy(alpha = 0.09f),
         countBadgeContent = Color(0xFF3C3C43),
-        // WCAG AA contrast: #FFFFFF on #0066CC = 5.57:1 (>= 4.5:1)
-        unreadBadgeBackground = Color(0xFF0066CC),
+        // WCAG AA contrast: #FFFFFF on #D70015 = 5.38:1 (>= 4.5:1)
+        unreadBadgeBackground = Color(0xFFD70015),
         unreadBadgeContent = Color(0xFFFFFFFF),
         orangeBadgeBackground = Color(0xFFFF9500).copy(alpha = 0.18f),
         chatBubbleOutgoing = Color(0xFF148AFF),

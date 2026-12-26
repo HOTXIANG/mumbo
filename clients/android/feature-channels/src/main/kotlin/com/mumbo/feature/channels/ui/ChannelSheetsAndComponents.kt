@@ -23,6 +23,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.content.MediaType
 import androidx.compose.foundation.content.ReceiveContentListener
 import androidx.compose.foundation.content.TransferableContent
@@ -39,6 +40,7 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -63,6 +65,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Message
@@ -76,7 +79,6 @@ import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Headset
@@ -124,6 +126,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import com.mumbo.feature.channels.ReadReceiptPolicy
@@ -173,8 +176,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.zIndex
@@ -862,13 +867,26 @@ fun RoomChatPane(
     var isPhotoStackLocked by remember { mutableStateOf(false) }
     var timelineRootOffset by remember { mutableStateOf(Offset.Zero) }
     val photoStackBoundsByMsgId = remember { mutableStateMapOf<String, FloatArray>() }
+    val bubbleBoundsByMsgId = remember { mutableStateMapOf<String, FloatArray>() }
     var revealedTimestampMsgId by remember { mutableStateOf<String?>(null) }
     var selectedMentionIdentities by remember(channelName, isDirectChat, directPeerIdentity) {
         mutableStateOf<List<String>>(emptyList())
     }
     var mentionHighlightIndex by remember { mutableIntStateOf(0) }
     var mentionDismissedAtStart by remember { mutableIntStateOf(-1) }
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = if (messages.isNotEmpty()) messages.lastIndex else 0,
+    )
+    var hasAnchoredInitialHistory by remember(channelName) { mutableStateOf(messages.isNotEmpty()) }
+
+    LaunchedEffect(channelName) {
+        photoStackBoundsByMsgId.clear()
+        bubbleBoundsByMsgId.clear()
+        if (messages.isNotEmpty()) {
+            listState.scrollToItem(messages.lastIndex)
+            hasAnchoredInitialHistory = true
+        }
+    }
 
     val swipeRevealMaxPx = with(density) { NeoMumbleTokens.IMessageSwipeTimestampMax.toPx() }
     val swipeRevealOffset = remember { Animatable(0f) }
@@ -1010,8 +1028,13 @@ fun RoomChatPane(
         }
     }
 
-    LaunchedEffect(messages.size) {
+    LaunchedEffect(channelName, messages.size) {
         if (messages.isEmpty()) return@LaunchedEffect
+        if (!hasAnchoredInitialHistory) {
+            hasAnchoredInitialHistory = true
+            listState.scrollToItem(messages.lastIndex)
+            return@LaunchedEffect
+        }
         val latest = messages.last()
         if (isAtBottom || latest.isLocal) {
             if (reducedMotion) {
@@ -1141,7 +1164,12 @@ fun RoomChatPane(
                             y = rootY,
                             leftTopRightBottoms = photoStackBoundsByMsgId.values,
                         )
-                        if (currentPhotoStackDragging || currentPhotoStackLocked || startedInPhotoStack) {
+                        val startedInBubble = ReadReceiptPolicy.isPointInsideAnyRect(
+                            x = rootX,
+                            y = rootY,
+                            leftTopRightBottoms = bubbleBoundsByMsgId.values,
+                        )
+                        if (currentPhotoStackDragging || currentPhotoStackLocked || startedInPhotoStack || startedInBubble) {
                             if (swipeRevealOffset.value != 0f) {
                                 coroutineScope.launch { swipeRevealOffset.snapTo(0f) }
                             }
@@ -1316,6 +1344,18 @@ fun RoomChatPane(
                                         photoStackBoundsByMsgId.remove(msg.id)
                                     }
                                 },
+                                onBubbleBoundsChanged = { bounds ->
+                                    if (bounds != null && !bounds.isEmpty) {
+                                        bubbleBoundsByMsgId[msg.id] = floatArrayOf(
+                                            bounds.left,
+                                            bounds.top,
+                                            bounds.right,
+                                            bounds.bottom,
+                                        )
+                                    } else {
+                                        bubbleBoundsByMsgId.remove(msg.id)
+                                    }
+                                },
                                 onPrefetchOriginal = onPrefetchOriginal,
                                 originalStatesById = originalStatesById,
                                 onEnqueueOriginal = onEnqueueOriginal,
@@ -1345,6 +1385,13 @@ fun RoomChatPane(
                     }
                 }
             }
+
+            MumboScrollEdgeOverlay(
+                listState = listState,
+                edgeColor = palette.background,
+                hasContent = messages.isNotEmpty(),
+                modifier = Modifier.fillMaxSize(),
+            )
         }
 
         // Floating glass scroll-to-bottom pill (`36.dp`, unread badge when new messages arrive below).
@@ -1972,19 +2019,34 @@ private fun FloatingScrollToBottomButton(
         if (unreadCount > 0) {
             Surface(
                 shape = CircleShape,
-                color = palette.accentBlue,
-                modifier = Modifier.offset(x = 4.dp, y = (-6).dp),
-            ) {
-                Text(
-                    text = if (unreadCount > 99) "99+" else unreadCount.toString(),
-                    color = Color.White,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFeatureSettings = "tnum",
+                color = palette.unreadBadgeBackground,
+                modifier = Modifier
+                    .offset(x = 4.dp, y = (-6).dp)
+                    .defaultMinSize(
+                        minWidth = NeoMumbleTokens.UnreadBadgeMinSize,
+                        minHeight = NeoMumbleTokens.UnreadBadgeMinSize,
                     ),
-                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                )
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.padding(
+                        horizontal = if (unreadCount >= 10) {
+                            NeoMumbleTokens.UnreadBadgeWideHorizontalPadding
+                        } else {
+                            0.dp
+                        },
+                    ),
+                ) {
+                    Text(
+                        text = ReadReceiptPolicy.formatUnreadBadge(unreadCount) ?: "",
+                        color = palette.unreadBadgeContent,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFeatureSettings = "tnum",
+                        ),
+                    )
+                }
             }
         }
     }
@@ -2154,6 +2216,7 @@ private fun SystemChatPill(message: ChannelChatMessage) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatBubbleGroupItem(
     message: ChannelChatMessage,
@@ -2188,6 +2251,7 @@ private fun ChatBubbleGroupItem(
     onPhotoStackDragActiveChange: (Boolean) -> Unit,
     onPhotoStackInteractionLockChange: (Boolean) -> Unit = {},
     onPhotoStackBoundsChanged: (Rect?) -> Unit = {},
+    onBubbleBoundsChanged: (Rect?) -> Unit = {},
     onPrefetchOriginal: (suspend (attachmentId: String) -> ByteArray?)? = null,
     originalStatesById: Map<String, OriginalDownloadState> = emptyMap(),
     onEnqueueOriginal: ((String) -> Unit)? = null,
@@ -2209,9 +2273,14 @@ private fun ChatBubbleGroupItem(
     val density = LocalDensity.current
     val locale = remember { Locale.getDefault() }
     val isChinese = ReadReceiptPolicy.isChineseLocale(locale)
-    var showContextMenu by remember(message.id) { mutableStateOf(false) }
     var showSenderMenu by remember(message.id) { mutableStateOf(false) }
     var bodyTextLayout by remember(message.id) { mutableStateOf<TextLayoutResult?>(null) }
+    val currentOnBubbleBoundsChanged by rememberUpdatedState(onBubbleBoundsChanged)
+    DisposableEffect(message.id) {
+        onDispose {
+            currentOnBubbleBoundsChanged(null)
+        }
+    }
     val isMentionHighlight = !isDirectChat &&
         !message.isLocal &&
         !message.isSystem &&
@@ -2411,6 +2480,7 @@ private fun ChatBubbleGroupItem(
                 val oppositePad = ConcentricPillMetrics.DEFAULT_TRAILING_PADDING_DP.dp
                 val avatarSize = pillMetrics.avatarDiameterDp.dp
                 val avatarGlyphSize = (pillMetrics.avatarDiameterDp * 0.66f).coerceAtLeast(10f).dp
+                val canInspectSender = message.senderId.isNotBlank() && onTapMentionUser != null
                 val canMessageSender = !message.isLocal &&
                     !message.isSystem &&
                     message.senderId.isNotBlank() &&
@@ -2430,17 +2500,34 @@ private fun ChatBubbleGroupItem(
                             )
                             .height(pillMetrics.heightDp.dp)
                             .neoGlassShadow(palette, CircleShape, elevation = 2.dp)
+                            .clip(CircleShape)
                             .then(
-                                if (canMessageSender) {
-                                    Modifier.pointerInput(message.id) {
-                                        detectTapGestures(
-                                            onLongPress = { showSenderMenu = true },
-                                        )
-                                    }
+                                if (canInspectSender || canMessageSender) {
+                                    Modifier.combinedClickable(
+                                        onClick = {
+                                            if (canInspectSender) {
+                                                onTapMentionUser?.invoke(message.senderId, message.senderName)
+                                            }
+                                        },
+                                        onLongClick = {
+                                            if (canMessageSender) {
+                                                showSenderMenu = true
+                                            }
+                                        },
+                                    )
                                 } else {
                                     Modifier
                                 },
-                            ),
+                            )
+                            .semantics {
+                                if (canInspectSender) {
+                                    contentDescription = if (isChinese) {
+                                        "查看 ${message.senderName} 的资料"
+                                    } else {
+                                        "Inspect ${message.senderName} profile"
+                                    }
+                                }
+                            },
                     ) {
                         Row(
                             modifier = Modifier.padding(
@@ -2496,7 +2583,7 @@ private fun ChatBubbleGroupItem(
                                     text = message.senderName,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = palette.labelPrimary,
+                                    color = palette.selfAccent,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -2504,13 +2591,13 @@ private fun ChatBubbleGroupItem(
                                     modifier = Modifier
                                         .size(avatarSize)
                                         .clip(CircleShape)
-                                        .background(palette.accentBlue),
+                                        .background(palette.selfAccent),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Person,
                                         contentDescription = null,
-                                        tint = Color.White,
+                                        tint = if (palette.isDark) Color(0xFF001F2E) else Color.White,
                                         modifier = Modifier.size(avatarGlyphSize),
                                     )
                                 }
@@ -2574,56 +2661,77 @@ private fun ChatBubbleGroupItem(
             }
 
             if (message.body.isNotBlank()) {
-                Box {
-                    Box(
-                        modifier = bubbleModifier.pointerInput(
-                            message.id,
-                            formattedBody,
-                            mentionDisplayNameLookup,
-                            canInspectReaders,
-                            onTapMentionUser,
-                        ) {
-                            detectTapGestures(
-                                onTap = { tapOffset ->
-                                    val layout = bodyTextLayout
-                                    val tapHandler = onTapMentionUser
-                                    if (layout != null && tapHandler != null) {
-                                        val padStartPx = with(density) {
-                                            (if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth).toPx()
-                                        }
-                                        val padTopPx = with(density) { 9.dp.toPx() }
-                                        val accentPx = if (isMentionHighlight) {
-                                            with(density) { (MentionTokens.HighlightAccentBarWidth + 8.dp).toPx() }
-                                        } else {
-                                            0f
-                                        }
-                                        val adjusted = Offset(
-                                            x = (tapOffset.x - padStartPx - accentPx).coerceAtLeast(0f),
-                                            y = (tapOffset.y - padTopPx).coerceAtLeast(0f),
-                                        )
-                                        val offset = layout.getOffsetForPosition(adjusted)
-                                        val hit = formattedBody.getStringAnnotations(
-                                            tag = MENTION_USER_ANNOTATION_TAG,
-                                            start = offset,
-                                            end = offset,
-                                        ).firstOrNull()
-                                        if (hit != null) {
-                                            val display = mentionDisplayNameLookup(hit.item) ?: hit.item
-                                            tapHandler(hit.item, display)
-                                            return@detectTapGestures
-                                        }
-                                    }
-                                    onToggleTimestampReveal()
-                                },
-                                onLongPress = {
-                                    if (canInspectReaders) {
-                                        showContextMenu = true
-                                    } else {
-                                        onToggleTimestampReveal()
-                                    }
+                val bubbleCustomActions = remember(canInspectReaders, isChinese, onInspectReaders, onToggleTimestampReveal) {
+                    buildList {
+                        if (canInspectReaders) {
+                            add(
+                                CustomAccessibilityAction(if (isChinese) "查看已读人员" else "Read by…") {
+                                    onInspectReaders?.invoke()
+                                    true
                                 },
                             )
-                        },
+                        }
+                        add(
+                            CustomAccessibilityAction(if (isChinese) "显示时间" else "Show timestamp") {
+                                onToggleTimestampReveal()
+                                true
+                            },
+                        )
+                    }
+                }
+                Box {
+                    Box(
+                        modifier = bubbleModifier
+                            .onGloballyPositioned { coords ->
+                                if (coords.isAttached) {
+                                    currentOnBubbleBoundsChanged(coords.boundsInRoot())
+                                }
+                            }
+                            .semantics {
+                                customActions = bubbleCustomActions
+                            }
+                            .pointerInput(
+                                message.id,
+                                formattedBody,
+                                mentionDisplayNameLookup,
+                                onTapMentionUser,
+                            ) {
+                                // Only observe tap here so `SelectionContainer` owns long-press text
+                                // selection cleanly, while `RoomChatPane` latches `startedInBubble`.
+                                detectTapGestures(
+                                    onTap = { tapOffset ->
+                                        val layout = bodyTextLayout
+                                        val tapHandler = onTapMentionUser
+                                        if (layout != null && tapHandler != null) {
+                                            val padStartPx = with(density) {
+                                                (if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth).toPx()
+                                            }
+                                            val padTopPx = with(density) { 9.dp.toPx() }
+                                            val accentPx = if (isMentionHighlight) {
+                                                with(density) { (MentionTokens.HighlightAccentBarWidth + 8.dp).toPx() }
+                                            } else {
+                                                0f
+                                            }
+                                            val adjusted = Offset(
+                                                x = (tapOffset.x - padStartPx - accentPx).coerceAtLeast(0f),
+                                                y = (tapOffset.y - padTopPx).coerceAtLeast(0f),
+                                            )
+                                            val offset = layout.getOffsetForPosition(adjusted)
+                                            val hit = formattedBody.getStringAnnotations(
+                                                tag = MENTION_USER_ANNOTATION_TAG,
+                                                start = offset,
+                                                end = offset,
+                                            ).firstOrNull()
+                                            if (hit != null) {
+                                                val display = mentionDisplayNameLookup(hit.item) ?: hit.item
+                                                tapHandler(hit.item, display)
+                                                return@detectTapGestures
+                                            }
+                                        }
+                                        onToggleTimestampReveal()
+                                    },
+                                )
+                            },
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -2647,64 +2755,33 @@ private fun ChatBubbleGroupItem(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                             }
-                            Text(
-                                text = formattedBody,
-                                color = textColor,
-                                style = MaterialTheme.typography.bodyLarge,
-                                onTextLayout = { bodyTextLayout = it },
-                            )
-                        }
-                    }
-
-                    if (canInspectReaders) {
-                        DropdownMenu(
-                            expanded = showContextMenu,
-                            onDismissRequest = { showContextMenu = false },
-                            containerColor = palette.secondaryBackground,
-                        ) {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = if (isChinese) "查看已读人员" else "Read by…",
-                                        color = palette.labelPrimary,
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.DoneAll,
-                                        contentDescription = null,
-                                        tint = palette.accentBlue,
-                                    )
-                                },
-                                onClick = {
-                                    showContextMenu = false
-                                    onInspectReaders?.invoke()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = if (isChinese) "显示时间" else "Show timestamp",
-                                        color = palette.labelPrimary,
-                                    )
-                                },
-                                onClick = {
-                                    showContextMenu = false
-                                    onToggleTimestampReveal()
-                                },
-                            )
+                            SelectionContainer {
+                                Text(
+                                    text = formattedBody,
+                                    color = textColor,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    onTextLayout = { bodyTextLayout = it },
+                                )
+                            }
                         }
                     }
                 }
             }
 
             if (message.attachmentIds.isNotEmpty()) {
+                val baseShowsTail = position == IMessageBubblePosition.SINGLE || position == IMessageBubblePosition.LAST
+                val singleImageShowsTail = IMessageChatPresentation.effectiveShowsSingleImageTail(
+                    messageBodyIsBlank = message.body.isBlank(),
+                    showsTail = baseShowsTail,
+                )
                 IMessagePhotoStack(
                     attachmentIds = message.attachmentIds,
                     metadataById = attachmentMetadataById,
                     loadAttachmentBytes = loadAttachmentBytes,
                     reducedMotion = reducedMotion,
                     isOutgoing = message.isLocal,
+                    bubblePosition = position,
+                    showsTail = singleImageShowsTail,
                     onOpenGallery = onOpenGallery,
                     onDragActiveChange = onPhotoStackDragActiveChange,
                     onInteractionLockChange = onPhotoStackInteractionLockChange,
@@ -3391,16 +3468,18 @@ fun AudioSettingsSheet(
         containerColor = palette.secondaryBackground,
         contentColor = palette.labelPrimary,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Text(
-                text = "Input & Audio Settings",
+        val scrollState = rememberScrollState()
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Text(
+                    text = "Input & Audio Settings",
                 style = MaterialTheme.typography.titleLarge,
                 color = palette.labelPrimary,
                 modifier = Modifier.fillMaxWidth(),
@@ -3608,6 +3687,14 @@ fun AudioSettingsSheet(
                     }
                 }
             }
+            }
+
+            MumboScrollEdgeOverlay(
+                scrollState = scrollState,
+                edgeColor = palette.secondaryBackground,
+                hasContent = true,
+                modifier = Modifier.matchParentSize(),
+            )
         }
     }
 }
@@ -3647,17 +3734,20 @@ fun UserAudioSheet(
         containerColor = palette.secondaryBackground,
         contentColor = palette.labelPrimary,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+        val scrollState = rememberScrollState()
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                 Box(
                     modifier = Modifier
                         .size(44.dp)
@@ -3839,22 +3929,30 @@ fun UserAudioSheet(
                 }
             }
 
-            OutlinedButton(
-                onClick = onReset,
-                enabled = !override.isDefault,
-                shape = glassRoundedShape(14.dp),
-                border = palette.glassBorderStroke(),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.accentBlue),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Icon(
-                    imageVector = Icons.Default.RestartAlt,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Reset to Defaults")
+                OutlinedButton(
+                    onClick = onReset,
+                    enabled = !override.isDefault,
+                    shape = glassRoundedShape(14.dp),
+                    border = palette.glassBorderStroke(),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.accentBlue),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.RestartAlt,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Reset to Defaults")
+                }
             }
+
+            MumboScrollEdgeOverlay(
+                scrollState = scrollState,
+                edgeColor = palette.secondaryBackground,
+                hasContent = true,
+                modifier = Modifier.matchParentSize(),
+            )
         }
     }
 
@@ -3975,13 +4073,18 @@ fun MoveParticipantChannelPickerDialog(
                         modifier = Modifier.padding(vertical = 16.dp),
                     )
                 } else {
-                    LazyColumn(
+                    val pickerListState = rememberLazyListState()
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(max = 320.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        items(rows, key = { it.channel.id }) { row ->
+                        LazyColumn(
+                            state = pickerListState,
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            items(rows, key = { it.channel.id }) { row ->
                             val channel = row.channel
                             val isCurrent = channel.id == participant.channelId
                             val count = participantCountsByChannel[channel.id] ?: 0
@@ -4063,6 +4166,14 @@ fun MoveParticipantChannelPickerDialog(
                             }
                             HorizontalDivider(color = palette.glassBorder.copy(alpha = 0.6f))
                         }
+                        }
+
+                        MumboScrollEdgeOverlay(
+                            listState = pickerListState,
+                            edgeColor = palette.secondaryBackground,
+                            hasContent = rows.isNotEmpty(),
+                            modifier = Modifier.matchParentSize(),
+                        )
                     }
                 }
             }
@@ -4176,17 +4287,20 @@ fun ConnectionStatsSheet(
         containerColor = palette.secondaryBackground,
         contentColor = palette.labelPrimary,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+        val scrollState = rememberScrollState()
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                 Icon(
                     imageVector = Icons.Default.NetworkCheck,
                     contentDescription = null,
@@ -4259,6 +4373,14 @@ fun ConnectionStatsSheet(
                     StatsRow("Updated", qos.updatedAt, valueColor = palette.labelSecondary)
                 }
             }
+            }
+
+            MumboScrollEdgeOverlay(
+                scrollState = scrollState,
+                edgeColor = palette.secondaryBackground,
+                hasContent = true,
+                modifier = Modifier.matchParentSize(),
+            )
         }
     }
 }
