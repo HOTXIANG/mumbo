@@ -7779,20 +7779,33 @@ mod tests {
 
 /// Top pull-down / overscroll threshold (px) that reveals the hidden capsule search bar.
 pub const SIDEBAR_SEARCH_PULL_THRESHOLD_PX: f64 = 28.0;
+/// Pull-up threshold (px) that dismisses an empty sidebar search bar.
+pub const SIDEBAR_SEARCH_PULL_DISMISS_THRESHOLD_PX: f64 = 18.0;
+/// Transition cooldown (ms) preventing momentum trackpad bounce between hidden and revealed.
+pub const SIDEBAR_SEARCH_PULL_COOLDOWN_MS: u64 = 280;
 
 /// Hidden-by-default collapsible capsule search bar state machine matching
-/// `docs/ui-reference/neomumble-chrome-v3/README.md`.
+/// `docs/ui-reference/neomumble-chrome-v3/README.md` and Apple `#610` cooldown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SidebarSearchState {
     pub query: String,
     pub is_focused: bool,
     pub is_revealed: bool,
+    last_transition_ms: Option<u64>,
 }
 
 impl SidebarSearchState {
     /// Returns whether the search capsule should currently be revealed (`> 0px` height).
     pub fn should_show(&self) -> bool {
         self.is_revealed || self.is_focused || !self.query.is_empty()
+    }
+
+    /// Returns `true` when enough time has elapsed since the previous pull transition.
+    pub fn can_transition_at(&self, now_ms: u64) -> bool {
+        match self.last_transition_ms {
+            Some(prev) => now_ms.saturating_sub(prev) >= SIDEBAR_SEARCH_PULL_COOLDOWN_MS,
+            None => true,
+        }
     }
 
     /// Reveals the capsule when top pull-down / overscroll reaches `>= 28px`.
@@ -7804,6 +7817,26 @@ impl SidebarSearchState {
             return was_hidden;
         }
         false
+    }
+
+    /// Cooldown-guarded top pull-down reveal (prevents trackpad momentum oscillation).
+    pub fn reveal_from_pull_at(&mut self, overscroll_px: f64, now_ms: u64) -> bool {
+        if !self.can_transition_at(now_ms) {
+            return false;
+        }
+        if self.reveal_from_pull(overscroll_px) {
+            self.last_transition_ms = Some(now_ms);
+            return true;
+        }
+        false
+    }
+
+    /// Cooldown-guarded pull-up dismiss when empty and unfocused.
+    pub fn dismiss_from_pull_at(&mut self, pull_up_px: f64, now_ms: u64) -> bool {
+        if !pull_up_px.is_finite() || pull_up_px < SIDEBAR_SEARCH_PULL_DISMISS_THRESHOLD_PX {
+            return false;
+        }
+        self.dismiss_if_empty_at(now_ms)
     }
 
     /// Reveals and focuses the capsule when the user presses `Ctrl+F`.
@@ -7836,11 +7869,26 @@ impl SidebarSearchState {
         }
     }
 
+    /// Cooldown-guarded collapse when empty and unfocused.
+    pub fn dismiss_if_empty_at(&mut self, now_ms: u64) -> bool {
+        if !self.should_show() || !self.query.is_empty() || self.is_focused {
+            return false;
+        }
+        if !self.can_transition_at(now_ms) {
+            return false;
+        }
+        self.is_focused = false;
+        self.is_revealed = false;
+        self.last_transition_ms = Some(now_ms);
+        true
+    }
+
     /// Clears query text and immediately collapses and blurs the search bar (`Escape`).
     pub fn clear_and_dismiss(&mut self) {
         self.query.clear();
         self.is_focused = false;
         self.is_revealed = false;
+        self.last_transition_ms = None;
     }
 
     /// Resets search bar state on disconnect.
@@ -8195,6 +8243,33 @@ mod v3_chrome_tests {
         assert!(!s.should_show());
         assert!(!s.is_focused);
         assert!(s.query.is_empty());
+    }
+
+    #[test]
+    fn sidebar_search_pull_cooldown_prevents_momentum_bounce() {
+        let mut s = SidebarSearchState::default();
+        assert!(s.reveal_from_pull_at(SIDEBAR_SEARCH_PULL_THRESHOLD_PX, 1000));
+        assert!(s.should_show());
+
+        // Immediate pull-up inside 280ms cooldown is suppressed.
+        assert!(!s.dismiss_from_pull_at(SIDEBAR_SEARCH_PULL_DISMISS_THRESHOLD_PX, 1100));
+        assert!(s.should_show());
+
+        // Sub-threshold pull-up after cooldown stays open.
+        assert!(!s.dismiss_from_pull_at(10.0, 1400));
+        assert!(s.should_show());
+
+        // >= 18px pull-up after cooldown collapses cleanly.
+        assert!(s.dismiss_from_pull_at(SIDEBAR_SEARCH_PULL_DISMISS_THRESHOLD_PX, 1400));
+        assert!(!s.should_show());
+
+        // Immediate re-reveal inside 280ms cooldown is suppressed.
+        assert!(!s.reveal_from_pull_at(SIDEBAR_SEARCH_PULL_THRESHOLD_PX, 1550));
+        assert!(!s.should_show());
+
+        // After cooldown elapses, pull-down reveals again.
+        assert!(s.reveal_from_pull_at(SIDEBAR_SEARCH_PULL_THRESHOLD_PX, 1700));
+        assert!(s.should_show());
     }
 
     #[test]

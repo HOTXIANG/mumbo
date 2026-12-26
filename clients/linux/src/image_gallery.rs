@@ -17,12 +17,12 @@ use std::time::Duration;
 
 use gtk4 as gtk;
 use gtk4::prelude::*;
-use gtk4::{gdk, gdk_pixbuf, glib};
+use gtk4::{cairo, gdk, gdk_pixbuf, glib};
 
 use crate::api::{is_attachment_expired_error, MumboApiClient};
 use crate::attachments::{
-    attachment_badge_visibility, compute_gallery_window_size, compute_scaled_dimensions,
-    fetch_attachment_with_cache, format_byte_size, is_animated_gif, is_attachment_expired_message,
+    attachment_badge_visibility, compute_scaled_dimensions, fetch_attachment_with_cache,
+    format_byte_size, is_animated_gif, is_attachment_expired_message,
     is_live_photo_playback_allowed, is_valid_attachment_id, normalize_image_mime_type,
     resolve_image_dimensions_from_bytes, sanitize_filename_with_ext,
     sanitize_original_download_error, sniff_image_mime, AttachmentCache, AttachmentDownloadResult,
@@ -31,8 +31,11 @@ use crate::attachments::{
     MAX_UPLOAD_BYTES, MIN_JPEG_QUALITY,
 };
 use crate::chat_presentation::{
-    decide_quick_look_key_action, gallery_transition_frame, QuickLookKeyAction,
-    GALLERY_TRANSITION_DURATION_MS, REDUCED_MOTION_FADE_DURATION_MS,
+    compute_proportional_quick_look_size, compute_scroll_edge_fade, decide_quick_look_key_action,
+    fitted_thumbnail_rect, gallery_transition_frame, QuickLookKeyAction,
+    GALLERY_TRANSITION_DURATION_MS, QUICK_LOOK_CHROME_HEIGHT, QUICK_LOOK_MIN_HEIGHT,
+    QUICK_LOOK_MIN_WIDTH, REDUCED_MOTION_FADE_DURATION_MS, SCROLL_EDGE_FADE_BAND_PX,
+    SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX,
 };
 use crate::photo_stack::{
     apply_live_audio_button_state, build_expired_media_placeholder, build_hdr_badge_pill,
@@ -42,13 +45,142 @@ use crate::photo_stack::{
 
 static GALLERY_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const MIN_GALLERY_WIDTH: i32 = 680;
-const MIN_GALLERY_HEIGHT: i32 = 500;
-const DEFAULT_GALLERY_WIDTH: i32 = 900;
-const DEFAULT_GALLERY_HEIGHT: i32 = 640;
 const MIN_ZOOM: f64 = 1.0;
 const MAX_ZOOM: f64 = 4.0;
 const DOUBLE_CLICK_ZOOM: f64 = 2.0;
+
+fn active_monitor_geometry(parent: &gtk::Window) -> (i32, i32) {
+    if let Some(surface) = parent.surface() {
+        let display = surface.display();
+        if let Some(monitor) = display.monitor_at_surface(&surface) {
+            let geo = monitor.geometry();
+            if geo.width() > 0 && geo.height() > 0 {
+                return (geo.width(), geo.height());
+            }
+        }
+    }
+    (1440, 900)
+}
+
+fn wrap_gallery_scroll_edge_fade(scroller: &gtk::ScrolledWindow) -> gtk::Overlay {
+    let overlay = gtk::Overlay::new();
+    overlay.set_hexpand(true);
+    overlay.set_vexpand(true);
+    overlay.set_child(Some(scroller));
+
+    let make_edge = |is_top: bool, is_bottom: bool, is_start: bool, is_end: bool| {
+        let area = gtk::DrawingArea::new();
+        area.set_can_target(false);
+        area.set_focusable(false);
+        if is_top || is_bottom {
+            area.set_content_height(SCROLL_EDGE_FADE_BAND_PX as i32);
+            area.set_hexpand(true);
+            area.set_valign(if is_top {
+                gtk::Align::Start
+            } else {
+                gtk::Align::End
+            });
+        } else {
+            area.set_content_width(SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX as i32);
+            area.set_vexpand(true);
+            area.set_halign(if is_start {
+                gtk::Align::Start
+            } else {
+                gtk::Align::End
+            });
+        }
+        let sc_weak = scroller.downgrade();
+        area.set_draw_func(move |_a, cr, w, h| {
+            let Some(sc) = sc_weak.upgrade() else {
+                return;
+            };
+            let adj = if is_top || is_bottom {
+                sc.vadjustment()
+            } else {
+                sc.hadjustment()
+            };
+            let band = if is_top || is_bottom {
+                SCROLL_EDGE_FADE_BAND_PX
+            } else {
+                SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX
+            };
+            let opacities = compute_scroll_edge_fade(
+                adj.value(),
+                adj.lower(),
+                adj.upper(),
+                adj.page_size(),
+                band,
+                true,
+            );
+            let strength = if is_top || is_start {
+                opacities.start
+            } else {
+                opacities.end
+            };
+            if strength <= 0.0 {
+                return;
+            }
+            let wf = f64::from(w);
+            let hf = f64::from(h);
+            let grad = if is_top {
+                cairo::LinearGradient::new(0.0, 0.0, 0.0, hf)
+            } else if is_bottom {
+                cairo::LinearGradient::new(0.0, hf, 0.0, 0.0)
+            } else if is_start {
+                cairo::LinearGradient::new(0.0, 0.0, wf, 0.0)
+            } else {
+                cairo::LinearGradient::new(wf, 0.0, 0.0, 0.0)
+            };
+            grad.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.72 * strength);
+            grad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0);
+            let _ = cr.set_source(&grad);
+            cr.rectangle(0.0, 0.0, wf, hf);
+            let _ = cr.fill();
+        });
+        area
+    };
+
+    let top = make_edge(true, false, false, false);
+    let bottom = make_edge(false, true, false, false);
+    let start = make_edge(false, false, true, false);
+    let end = make_edge(false, false, false, true);
+    overlay.add_overlay(&top);
+    overlay.add_overlay(&bottom);
+    overlay.add_overlay(&start);
+    overlay.add_overlay(&end);
+
+    let vadj = scroller.vadjustment();
+    let tw = top.downgrade();
+    let bw = bottom.downgrade();
+    let queue_v = move || {
+        if let Some(a) = tw.upgrade() {
+            a.queue_draw();
+        }
+        if let Some(a) = bw.upgrade() {
+            a.queue_draw();
+        }
+    };
+    let qv1 = queue_v.clone();
+    vadj.connect_value_changed(move |_| qv1());
+    vadj.connect_changed(move |_| queue_v());
+
+    let hadj = scroller.hadjustment();
+    let sw = start.downgrade();
+    let ew = end.downgrade();
+    let queue_h = move || {
+        if let Some(a) = sw.upgrade() {
+            a.queue_draw();
+        }
+        if let Some(a) = ew.upgrade() {
+            a.queue_draw();
+        }
+    };
+    let qh1 = queue_h.clone();
+    hadj.connect_value_changed(move |_| qh1());
+    hadj.connect_changed(move |_| queue_h());
+
+    overlay
+}
 
 /// Compresses, EXIF-orients, downscales (`<= 2048 px`), and strips metadata
 /// from raw raster image bytes using `gdk-pixbuf`.
@@ -381,6 +513,9 @@ struct GalleryState {
     transition_gen: Cell<u64>,
     transition_tick_id: RefCell<Option<gtk::TickCallbackId>>,
     origin_rect: Option<(i32, i32, i32, i32)>,
+    target_win_w: i32,
+    target_win_h: i32,
+    initial_img_dims: Option<(u32, u32)>,
     reduced_motion: bool,
     is_e2ee: bool,
     is_zh_hans: bool,
@@ -570,25 +705,20 @@ fn present_gallery_with_preloaded<F>(
         .as_ref()
         .and_then(|(bytes, _)| resolve_image_dimensions_from_bytes(bytes))
         .or_else(|| opts.metadata.get(&initial_id).map(|m| (m.width, m.height)));
-    let (init_win_w, init_win_h) = preloaded_dims
-        .map(|(w, h)| {
-            compute_gallery_window_size(
-                w,
-                h,
-                MIN_GALLERY_WIDTH,
-                MIN_GALLERY_HEIGHT,
-                DEFAULT_GALLERY_WIDTH,
-                DEFAULT_GALLERY_HEIGHT,
-            )
-        })
-        .unwrap_or((DEFAULT_GALLERY_WIDTH, DEFAULT_GALLERY_HEIGHT));
+    let (monitor_w, monitor_h) = active_monitor_geometry(parent);
+    let (init_win_w, init_win_h) = compute_proportional_quick_look_size(
+        preloaded_dims.map(|(w, _)| w),
+        preloaded_dims.map(|(_, h)| h),
+        monitor_w,
+        monitor_h,
+    );
 
     let window = gtk::Window::new();
     window.set_title(Some("Image Gallery"));
     window.set_modal(true);
     window.set_transient_for(Some(parent));
     window.set_default_size(init_win_w, init_win_h);
-    window.set_size_request(MIN_GALLERY_WIDTH, MIN_GALLERY_HEIGHT);
+    window.set_size_request(QUICK_LOOK_MIN_WIDTH, QUICK_LOOK_MIN_HEIGHT);
     window.add_css_class("mumbo-gallery-backdrop");
 
     // Top bar: `N / M` capsule pill + `LIVE` / `HDR` badges + replay / audio + `32×32` close button.
@@ -701,10 +831,12 @@ fn present_gallery_with_preloaded<F>(
     prev_button.set_visible(has_multiple);
     next_button.set_visible(has_multiple);
 
+    let scroller_fade = wrap_gallery_scroll_edge_fade(&scroller);
+
     let stage_overlay = gtk::Overlay::new();
     stage_overlay.set_vexpand(true);
     stage_overlay.set_hexpand(true);
-    stage_overlay.set_child(Some(&scroller));
+    stage_overlay.set_child(Some(&scroller_fade));
     stage_overlay.add_overlay(&spinner);
     stage_overlay.add_overlay(&error_box);
     stage_overlay.add_overlay(&expired_box);
@@ -755,7 +887,6 @@ fn present_gallery_with_preloaded<F>(
     root.append(&top_bar);
     root.append(&stage_overlay);
     root.append(&bottom_bar);
-    root.set_opacity(0.0);
     window.set_child(Some(&root));
 
     let expected_cache_gen = opts.cache.generation();
@@ -781,6 +912,9 @@ fn present_gallery_with_preloaded<F>(
         transition_gen: Cell::new(0),
         transition_tick_id: RefCell::new(None),
         origin_rect: opts.origin_rect,
+        target_win_w: init_win_w,
+        target_win_h: init_win_h,
+        initial_img_dims: preloaded_dims,
         reduced_motion: opts.reduced_motion,
         is_e2ee: opts.is_e2ee,
         is_zh_hans: opts.is_zh_hans,
@@ -1106,13 +1240,33 @@ fn cleanup_gallery_resources(state: &GalleryState) {
 }
 
 fn apply_gallery_stage_frame(state: &GalleryState, raw_progress: f64) {
-    let target_w = state.stage_overlay.width().max(DEFAULT_GALLERY_WIDTH);
-    let target_h = state
-        .stage_overlay
-        .height()
-        .max(DEFAULT_GALLERY_HEIGHT - 110);
+    let allocated_w = state.stage_overlay.width();
+    let allocated_h = state.stage_overlay.height();
+    let target_w = if allocated_w > 1 {
+        allocated_w
+    } else {
+        state.target_win_w
+    };
+    let target_h = if allocated_h > 1 {
+        allocated_h
+    } else {
+        (state.target_win_h - QUICK_LOOK_CHROME_HEIGHT).max(1)
+    };
+    let exact_origin = state.origin_rect.map(|rect| {
+        let (rx, ry, rw, rh) = fitted_thumbnail_rect(
+            rect,
+            state.initial_img_dims.map(|(w, _)| w),
+            state.initial_img_dims.map(|(_, h)| h),
+        );
+        (
+            rx.round() as i32,
+            ry.round() as i32,
+            rw.round().max(1.0) as i32,
+            rh.round().max(1.0) as i32,
+        )
+    });
     let frame = gallery_transition_frame(
-        state.origin_rect,
+        exact_origin,
         target_w,
         target_h,
         raw_progress,
@@ -1230,8 +1384,8 @@ fn apply_zoom(state: &GalleryState, zoom: f64) {
     state.picture.set_hexpand(false);
     state.picture.set_vexpand(false);
 
-    let view_w = f64::from(state.scroller.width().max(MIN_GALLERY_WIDTH - 32));
-    let view_h = f64::from(state.scroller.height().max(MIN_GALLERY_HEIGHT - 120));
+    let view_w = f64::from(state.scroller.width().max(QUICK_LOOK_MIN_WIDTH - 32));
+    let view_h = f64::from(state.scroller.height().max(QUICK_LOOK_MIN_HEIGHT - 120));
     let (nat_w, nat_h) = current_id(state)
         .and_then(|id| state.textures.borrow().get(&id).cloned())
         .map(|t| (f64::from(t.width().max(1)), f64::from(t.height().max(1))))
