@@ -547,6 +547,7 @@ export interface LiveKitRoomLike {
   readonly isRecording?: boolean;
   readonly localParticipant?: LiveKitLocalParticipantLike;
   readonly remoteParticipants?: Map<string, LiveKitParticipantLike>;
+  prepareConnection?(url: string, token?: string): Promise<void>;
   connect(url: string, token: string, options?: LiveKitRoomConnectOptions): Promise<void>;
   disconnect(stopTracks?: boolean): Promise<void>;
   setE2EEEnabled?(enabled: boolean): Promise<void>;
@@ -690,6 +691,39 @@ export interface LiveKitExtendedSnapshot extends WebVoiceSessionSnapshot {
   switch_target_channel_id?: string | null;
 }
 
+export interface LiveKitTransportTiming {
+  prewarmMs?: number;
+  roomConnectMs?: number;
+  micPublishMs?: number;
+}
+
+const PREWARM_ALLOWED_PROTOCOLS = new Set(["ws:", "wss:", "http:", "https:"]);
+const PREWARM_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F\s]/;
+const PREWARM_USERINFO_RE = /:\/\/[^/?#]*@/;
+
+/**
+ * Fail-closed validator for LiveKit SFU URLs passed to `prepareConnection`.
+ * Rejects empty strings, embedded control characters/whitespace, userinfo
+ * credentials (`user:pass@host` or empty `@host`), and schemes outside
+ * `ws:`, `wss:`, `http:`, `https:`.
+ */
+export function validateLiveKitPrewarmUrl(rawUrl: string): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || PREWARM_CONTROL_CHAR_RE.test(trimmed)) return null;
+  if (PREWARM_USERINFO_RE.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (!PREWARM_ALLOWED_PROTOCOLS.has(parsed.protocol)) return null;
+  if (parsed.username || parsed.password) return null;
+  if (!parsed.hostname) return null;
+  return trimmed;
+}
+
 export interface LiveKitWebVoiceTransportOptions {
   roomFactory: LiveKitRoomFactory;
   roomOptions?: Partial<LiveKitRoomOptions>;
@@ -698,6 +732,7 @@ export interface LiveKitWebVoiceTransportOptions {
   e2ee?: E2EEConfig;
   qosPollIntervalMs?: number;
   onQoSUpdate?: (snapshot: MediaQoSSnapshot) => void;
+  onTimingUpdate?: (timing: LiveKitTransportTiming) => void;
   now?: () => Date;
 }
 
@@ -1385,6 +1420,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   private readonly audioContextFactory: () => WebAudioContextLike;
   private readonly mixer: RemoteTrackAudioMixer;
   private readonly onQoSUpdate?: (snapshot: MediaQoSSnapshot) => void;
+  private readonly onTimingUpdate?: (timing: LiveKitTransportTiming) => void;
   private readonly qosPollIntervalMs: number;
   private readonly now: () => Date;
 
@@ -1399,11 +1435,17 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   private readonly streamAudioMixByKey = new Map<string, StreamAudioMixSettings>();
   private readonly whipParticipantIdentities = new Set<string>();
   private readonly boundHandlers: Array<{ event: string; handler: LiveKitEventHandler }> = [];
+  private readonly pendingTextStreamHandlers = new Map<
+    string,
+    (reader: LiveKitTextStreamReaderLike, participantInfo: { identity: string }) => void | Promise<void>
+  >();
 
   private streamAudioContext: WebAudioContextLike | null = null;
   private isScreenSharing = false;
   private autoWatchLive = false;
   private room: LiveKitRoomLike | null = null;
+  private prewarmRoom: LiveKitRoomLike | null = null;
+  private transportTiming: LiveKitTransportTiming = {};
   private keyProvider: ExternalE2EEKeyProviderLike | null = null;
   private e2eeConfig: E2EEConfig | null;
   private e2eeMeta: ValidatedE2EEMetadata = {
@@ -1467,6 +1509,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       this.e2eeMeta = validateE2EEConfig(this.e2eeConfig);
     }
     this.onQoSUpdate = options.onQoSUpdate;
+    this.onTimingUpdate = options.onTimingUpdate;
     this.qosPollIntervalMs = options.qosPollIntervalMs ?? 0;
     this.now = options.now ?? (() => new Date());
   }
@@ -1810,8 +1853,58 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       typeof deviceId === "string" && deviceId.trim().length > 0 ? deviceId.trim() : null;
   }
 
+  getLastTimingSnapshot(): LiveKitTransportTiming {
+    return { ...this.transportTiming };
+  }
+
+  /**
+   * Best-effort SFU DNS/TLS/edge pre-warm using `Room.prepareConnection`.
+   * Fail-closed URL validation rejects userinfo and invalid schemes.
+   * Never throws and never logs URL query strings or tokens.
+   */
+  async prepareConnection(url: string, token?: string): Promise<void> {
+    const safeUrl = validateLiveKitPrewarmUrl(url);
+    if (!safeUrl) {
+      return;
+    }
+    const safeToken =
+      typeof token === "string" && token.trim().length > 0 ? token.trim() : undefined;
+    const startMs = performance.now();
+    try {
+      let target: LiveKitRoomLike | null =
+        this.room && typeof this.room.prepareConnection === "function"
+          ? this.room
+          : this.prewarmRoom;
+      if (!target) {
+        target = this.roomFactory.createRoom(buildLiveKitRoomOptions(this.baseRoomOptions));
+        this.prewarmRoom = target;
+      }
+      if (typeof target.prepareConnection !== "function") {
+        return;
+      }
+      if (safeToken !== undefined) {
+        await target.prepareConnection(safeUrl, safeToken);
+      } else {
+        await target.prepareConnection(safeUrl);
+      }
+      this.transportTiming = {
+        ...this.transportTiming,
+        prewarmMs: Math.max(0, Math.round(performance.now() - startMs)),
+      };
+      this.onTimingUpdate?.(this.getLastTimingSnapshot());
+    } catch {
+      // Best-effort pre-warm never throws or logs secret-bearing URLs/tokens.
+    }
+  }
+
   async connect(params: WebVoiceJoinParams): Promise<void> {
     const generation = ++this.connectGeneration;
+    this.prewarmRoom = null;
+    this.transportTiming = {
+      ...(typeof this.transportTiming.prewarmMs === "number"
+        ? { prewarmMs: this.transportTiming.prewarmMs }
+        : {}),
+    };
 
     // Detach any existing room synchronously and tear it down asynchronously
     // so the new room handshake starts immediately without waiting on old-room close.
@@ -1875,6 +1968,11 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     const room = this.roomFactory.createRoom(roomOptions);
     this.room = room;
     this.bindRoomEvents(room, generation);
+    if (typeof room.registerTextStreamHandler === "function") {
+      for (const [topic, handler] of this.pendingTextStreamHandlers.entries()) {
+        room.registerTextStreamHandler(topic, handler);
+      }
+    }
 
     this.snapshot = {
       ...this.snapshot,
@@ -1906,11 +2004,17 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       }
       // Always join with autoSubscribe: false so video tracks stay unsubscribed
       // until explicitly watched; audio voice tracks are subscribed selectively.
+      const roomConnectStartMs = performance.now();
       await room.connect(params.url, params.token, { autoSubscribe: false });
       if (generation !== this.connectGeneration || this.room !== room) {
         this.fireAndForgetRoomDisconnect(room);
         return;
       }
+      this.transportTiming = {
+        ...this.transportTiming,
+        roomConnectMs: Math.max(0, Math.round(performance.now() - roomConnectStartMs)),
+      };
+      this.onTimingUpdate?.(this.getLastTimingSnapshot());
       this.isRecording = Boolean(room.isRecording);
       this.switchPhase = "finalizing";
       this.snapshot = {
@@ -1942,6 +2046,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
 
   async disconnect(options?: { preserveE2EE?: boolean }): Promise<void> {
     this.connectGeneration += 1;
+    this.prewarmRoom = null;
     const room = this.detachActiveRoom();
     if (!options?.preserveE2EE) {
       this.clearE2EEState();
@@ -1972,7 +2077,17 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       this.isGateOpen = false;
     }
     this.syncActiveSpeakers();
-    await this.room?.localParticipant?.setMicrophoneEnabled?.(!muted);
+    if (!muted && typeof this.room?.localParticipant?.setMicrophoneEnabled === "function") {
+      const micStartMs = performance.now();
+      await this.room.localParticipant.setMicrophoneEnabled(true);
+      this.transportTiming = {
+        ...this.transportTiming,
+        micPublishMs: Math.max(0, Math.round(performance.now() - micStartMs)),
+      };
+      this.onTimingUpdate?.(this.getLastTimingSnapshot());
+    } else {
+      await this.room?.localParticipant?.setMicrophoneEnabled?.(!muted);
+    }
     this.emit();
   }
 
@@ -2096,13 +2211,22 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     if (!isValidMumboTopic(topic)) {
       throw new Error(`invalid Mumbo topic: ${topic}`);
     }
+    this.pendingTextStreamHandlers.set(topic, handler);
     const room = this.room;
-    if (!room || typeof room.registerTextStreamHandler !== "function") {
-      throw new Error("LiveKit room is not connected or does not support text streams");
+    if (room && typeof room.registerTextStreamHandler === "function") {
+      room.registerTextStreamHandler(topic, handler);
     }
-    room.registerTextStreamHandler(topic, handler);
     return () => {
-      room.unregisterTextStreamHandler?.(topic);
+      const isActiveHandler = this.pendingTextStreamHandlers.get(topic) === handler;
+      if (isActiveHandler) {
+        this.pendingTextStreamHandlers.delete(topic);
+      }
+      if (room && room !== this.room) {
+        room.unregisterTextStreamHandler?.(topic);
+      }
+      if (isActiveHandler) {
+        this.room?.unregisterTextStreamHandler?.(topic);
+      }
     };
   }
 

@@ -1946,3 +1946,194 @@ test("moveParticipant moderator fallback (no token + 403 move_permission_denied)
     controller.dispose();
   }
 });
+
+test("connectToServer runs endpoints concurrently, pre-warms LiveKit, handles speculative token safely, and records privacy-safe lastJoinTiming", async () => {
+  const jsonResponse = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  const startedEndpoints: string[] = [];
+  const prewarmUrls: string[] = [];
+  let tokenFetchCount = 0;
+  let resolveHealthz!: () => void;
+  let resolveServerInfo!: () => void;
+  let resolveChannels!: () => void;
+  let resolvePresence!: () => void;
+  let specShouldFail = false;
+
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith("/healthz")) {
+      startedEndpoints.push("healthz");
+      await new Promise<void>((r) => {
+        resolveHealthz = r;
+      });
+      return jsonResponse({ status: "ok" });
+    }
+    if (url.endsWith("/api/v1/server")) {
+      startedEndpoints.push("server");
+      await new Promise<void>((r) => {
+        resolveServerInfo = r;
+      });
+      return jsonResponse({
+        name: "Fast Server",
+        version: "1.0.0",
+        protocol_version: "1",
+        livekit_url: "wss://lk.fast.example",
+        root_channel_id: "lobby",
+        channel_count: 1,
+      });
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      startedEndpoints.push("channels");
+      await new Promise<void>((r) => {
+        resolveChannels = r;
+      });
+      return jsonResponse({
+        channels: [
+          {
+            id: "lobby",
+            parent_id: null,
+            name: "Lobby",
+            description: "",
+            position: 0,
+            max_users: 0,
+            room_name: "mumbo-lobby",
+            created_at: "2026-12-26T00:00:00Z",
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/api/v1/presence")) {
+      startedEndpoints.push("presence");
+      await new Promise<void>((r) => {
+        resolvePresence = r;
+      });
+      return jsonResponse({ participants: [] });
+    }
+    if (url.endsWith("/api/v1/channels/lobby/token")) {
+      tokenFetchCount += 1;
+      if (specShouldFail) {
+        return jsonResponse({ error: { code: "password_required", message: "Locked" } }, 403);
+      }
+      return new Response(
+        JSON.stringify({
+          url: "wss://lk.fast.example",
+          token: "super-secret-jwt-token-xyz",
+          channel_id: "lobby",
+          room_name: "mumbo-lobby",
+          identity: "alice",
+          display_name: "Alice",
+          expires_at: "2026-12-26T01:00:00Z",
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "Server-Timing": "acl;dur=0.4, conflict;dur=0.9, mint;dur=1.3",
+          },
+        },
+      );
+    }
+    return jsonResponse({}, 404);
+  };
+
+  let createdRooms = 0;
+  const transport = new LiveKitWebVoiceTransport({
+    roomFactory: {
+      createRoom: () => {
+        createdRooms += 1;
+        return {
+          localParticipant: {
+            identity: "alice",
+            audioTrackPublications: new Map(),
+            setMicrophoneEnabled: async () => {},
+          },
+          prepareConnection: async (url: string) => {
+            prewarmUrls.push(url);
+          },
+          connect: async () => {},
+          disconnect: async () => {},
+          on: () => {},
+          off: () => {},
+          registerTextStreamHandler: () => {},
+          unregisterTextStreamHandler: () => {},
+        };
+      },
+    },
+  });
+
+  const controller = new MumboWebClientController({
+    transport,
+    fetchImpl,
+    storage: null,
+  });
+
+  try {
+    controller.setDisplayName("Alice");
+    // 1) Normal cold-start connectToServer runs all 4 requests concurrently and never fetches token.
+    const connectPromise = controller.connectToServer("http://127.0.0.1:8080");
+    await new Promise((r) => setTimeout(r, 1));
+    assert.deepEqual(startedEndpoints.sort(), ["channels", "healthz", "presence", "server"]);
+    assert.equal(tokenFetchCount, 0);
+
+    // Pre-warm fires as soon as /api/v1/server resolves, before /healthz finishes!
+    resolveServerInfo();
+    await new Promise((r) => setTimeout(r, 1));
+    assert.deepEqual(prewarmUrls, ["wss://lk.fast.example"]);
+
+    resolveChannels();
+    resolvePresence();
+    resolveHealthz();
+    assert.equal(await connectPromise, true);
+    assert.equal(tokenFetchCount, 0);
+    assert.equal(typeof controller.getLastJoinTiming()?.serverConnectMs, "number");
+
+    // 2) Speculative token fetch for explicit autoJoinChannelId is consumed once by joinChannel().
+    startedEndpoints.length = 0;
+    const specConnect = controller.connectToServer("http://127.0.0.1:8080", {
+      autoJoinChannelId: "lobby",
+    });
+    await new Promise((r) => setTimeout(r, 1));
+    resolveServerInfo();
+    resolveChannels();
+    resolvePresence();
+    resolveHealthz();
+    assert.equal(await specConnect, true);
+    assert.equal(tokenFetchCount, 1);
+
+    assert.equal(await controller.joinChannel("lobby"), true);
+    assert.equal(tokenFetchCount, 1, "speculative token should be consumed without duplicate fetch");
+
+    const timing = controller.getLastJoinTiming();
+    assert.ok(timing);
+    assert.equal(timing.serverAclMs, 0.4);
+    assert.equal(timing.serverConflictMs, 0.9);
+    assert.equal(timing.serverMintMs, 1.3);
+    assert.equal(typeof timing.tokenMintMs, "number");
+    assert.equal(typeof timing.roomConnectMs, "number");
+    assert.equal(typeof timing.timeToEnterMs, "number");
+    assert.equal(typeof timing.totalReadyMs, "number");
+    const serialized = JSON.stringify(timing);
+    assert.ok(!serialized.includes("super-secret-jwt-token-xyz"));
+    assert.ok(!serialized.includes("alice"));
+    assert.ok(!serialized.includes("lk.fast.example"));
+    assert.ok(createdRooms >= 2);
+
+    // 3) Failing speculative token (e.g. password-gated 403) does not fail connectToServer().
+    specShouldFail = true;
+    const fallbackConnect = controller.connectToServer("http://127.0.0.1:8080", {
+      autoJoinChannelId: "lobby",
+    });
+    await new Promise((r) => setTimeout(r, 1));
+    resolveServerInfo();
+    resolveChannels();
+    resolvePresence();
+    resolveHealthz();
+    assert.equal(await fallbackConnect, true);
+    assert.equal(await controller.joinChannel("lobby"), false);
+  } finally {
+    controller.dispose();
+  }
+});
