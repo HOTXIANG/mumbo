@@ -7194,29 +7194,6 @@ components:
         server_loopback_enabled:
           type: boolean
           description: Whether private server audio loopback sessions (`POST /api/v1/loopback/session`) are enabled.
-        retention_policy:
-          $ref: "#/components/schemas/RetentionPolicyInfo"
-
-    RetentionPolicyInfo:
-      type: object
-      additionalProperties: false
-      required:
-        - message_retention_seconds
-        - attachment_retention_seconds
-        - max_retention_seconds
-      properties:
-        message_retention_seconds:
-          type: integer
-          format: int64
-          minimum: 3600
-        attachment_retention_seconds:
-          type: integer
-          format: int64
-          minimum: 3600
-        max_retention_seconds:
-          type: integer
-          format: int64
-          minimum: 3600
         server_time:
           type: string
           format: date-time
