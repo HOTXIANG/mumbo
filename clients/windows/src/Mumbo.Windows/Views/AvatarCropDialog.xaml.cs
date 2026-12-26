@@ -215,7 +215,12 @@ public sealed partial class AvatarCropDialog : ContentDialog
 
     private async void RemoveAvatarButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_isBusy || RemoveAvatarAsync is null)
+        if (_isBusy)
+        {
+            return;
+        }
+
+        if (RemoveAvatarAsync is null)
         {
             AvatarRemoved = true;
             Hide();
@@ -431,6 +436,22 @@ public sealed partial class AvatarCropDialog : ContentDialog
             ExifOrientationMode.RespectExifOrientation,
             ColorManagementMode.ColorManageToSRgb).AsTask().ConfigureAwait(false);
         byte[] srcPixels = provider.DetachPixelData();
+        if (workW <= 0 || workH <= 0 || srcPixels.Length < workW * 4)
+        {
+            throw new InvalidDataException("Decoded image pixel buffer has invalid dimensions.");
+        }
+
+        long expectedBytes = (long)workW * workH * 4;
+        if (srcPixels.Length < expectedBytes)
+        {
+            int adjustedH = srcPixels.Length / (workW * 4);
+            if (adjustedH <= 0)
+            {
+                throw new InvalidDataException("Decoded image pixel buffer is smaller than expected.");
+            }
+
+            workH = adjustedH;
+        }
 
         double baseSide = Math.Min(workW, workH);
         double cropSide = Math.Max(1.0, baseSide / zoom);
@@ -497,14 +518,26 @@ public sealed partial class AvatarCropDialog : ContentDialog
         double cropSide,
         int outSize)
     {
+        if (srcW <= 0 || srcH <= 0 || outSize <= 0)
+        {
+            throw new InvalidDataException("Invalid image crop dimensions.");
+        }
+
+        int stride = srcW * 4;
+        int safeH = Math.Min(srcH, src.Length / stride);
+        if (safeH <= 0)
+        {
+            throw new InvalidDataException("Decoded image pixel buffer is empty.");
+        }
+
         byte[] dst = new byte[outSize * outSize * 4];
         double step = cropSide / outSize;
 
         for (int y = 0; y < outSize; y++)
         {
-            double sy = Math.Clamp(cropTop + ((y + 0.5) * step) - 0.5, 0.0, srcH - 1.0);
+            double sy = Math.Clamp(cropTop + ((y + 0.5) * step) - 0.5, 0.0, safeH - 1.0);
             int y0 = (int)Math.Floor(sy);
-            int y1 = Math.Min(y0 + 1, srcH - 1);
+            int y1 = Math.Min(y0 + 1, safeH - 1);
             double fy = sy - y0;
 
             for (int x = 0; x < outSize; x++)
@@ -514,12 +547,17 @@ public sealed partial class AvatarCropDialog : ContentDialog
                 int x1 = Math.Min(x0 + 1, srcW - 1);
                 double fx = sx - x0;
 
-                int i00 = ((y0 * srcW) + x0) * 4;
-                int i10 = ((y0 * srcW) + x1) * 4;
-                int i01 = ((y1 * srcW) + x0) * 4;
-                int i11 = ((y1 * srcW) + x1) * 4;
+                int i00 = (y0 * stride) + (x0 * 4);
+                int i10 = (y0 * stride) + (x1 * 4);
+                int i01 = (y1 * stride) + (x0 * 4);
+                int i11 = (y1 * stride) + (x1 * 4);
 
                 int di = ((y * outSize) + x) * 4;
+                if (i11 + 3 >= src.Length || i10 + 3 >= src.Length || i01 + 3 >= src.Length || i00 + 3 >= src.Length)
+                {
+                    continue;
+                }
+
                 for (int c = 0; c < 4; c++)
                 {
                     double top = src[i00 + c] + ((src[i10 + c] - src[i00 + c]) * fx);

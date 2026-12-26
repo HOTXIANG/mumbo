@@ -1158,51 +1158,64 @@ public sealed partial class PreferencesView : UserControl
             return;
         }
 
-        var dialog = new AvatarCropDialog
+        try
         {
-            XamlRoot = XamlRoot,
-            WindowHandleProvider = WindowHandleProvider,
-            UploadAvatarAsync = UploadAvatarAsync,
-            RemoveAvatarAsync = RemoveAvatarAsync,
-        };
-        dialog.Configure(_loadedProfile?.HasAvatar == true);
-
-        ContentDialogResult result = await dialog.ShowAsync();
-        if (dialog.AvatarRemoved)
-        {
-            if (_loadedProfile is not null)
+            var dialog = new AvatarCropDialog
             {
-                _loadedProfile = _loadedProfile with { HasAvatar = false, AvatarETag = null, AvatarMimeType = null, AvatarSizeBytes = null };
-            }
+                XamlRoot = XamlRoot,
+                WindowHandleProvider = WindowHandleProvider,
+                UploadAvatarAsync = UploadAvatarAsync,
+                RemoveAvatarAsync = RemoveAvatarAsync,
+            };
+            dialog.Configure(_loadedProfile?.HasAvatar == true);
 
-            ProfileAvatarSummaryText.Text = "Avatar removed.";
-            UpdateProfileAvatarVisuals();
-            ShowProfileStatus("Avatar removed.", isError: false);
-            return;
-        }
-
-        if (result == ContentDialogResult.Primary && dialog.Result is { } cropResult)
-        {
-            if (_loadedProfile is not null && cropResult.UploadResponse is { } upload)
+            ContentDialogResult result = await dialog.ShowAsync();
+            if (dialog.AvatarRemoved)
             {
-                _loadedProfile = _loadedProfile with
+                if (_loadedProfile is not null)
                 {
-                    HasAvatar = true,
-                    AvatarETag = upload.ETag,
-                    AvatarMimeType = upload.ContentType,
-                    AvatarSizeBytes = upload.SizeBytes,
-                    UpdatedAt = upload.UpdatedAt,
-                };
+                    _loadedProfile = _loadedProfile with { HasAvatar = false, AvatarETag = null, AvatarMimeType = null, AvatarSizeBytes = null };
+                }
+
+                ProfileAvatarSummaryText.Text = "Avatar removed.";
+                UpdateProfileAvatarVisuals();
+                ShowProfileStatus("Avatar removed.", isError: false);
+                return;
             }
 
-            string formatLabel = cropResult.MimeType.Equals("image/png", StringComparison.OrdinalIgnoreCase)
-                ? "PNG"
-                : "JPEG";
-            ProfileAvatarSummaryText.Text = string.Create(
-                CultureInfo.InvariantCulture,
-                $"Uploaded {cropResult.Width}×{cropResult.Height} · {UserProfileValidation.FormatFileSize(cropResult.Data.Length)} {formatLabel}");
-            UpdateProfileAvatarVisuals();
-            ShowProfileStatus("Avatar updated.", isError: false);
+            if (result == ContentDialogResult.Primary && dialog.Result is { } cropResult)
+            {
+                if (cropResult.UploadResponse is { } upload)
+                {
+                    UserProfile baseline = _loadedProfile ?? new UserProfile(
+                        UserId: _profileIdentity ?? upload.UserId,
+                        DisplayName: string.IsNullOrWhiteSpace(ProfileDisplayNameTextBox.Text)
+                            ? _profileFallbackDisplayName
+                            : ProfileDisplayNameTextBox.Text.Trim(),
+                        Bio: ProfileBioTextBox.Text ?? string.Empty);
+                    _loadedProfile = baseline with
+                    {
+                        HasAvatar = true,
+                        AvatarETag = upload.ETag,
+                        AvatarMimeType = upload.ContentType,
+                        AvatarSizeBytes = upload.SizeBytes,
+                        UpdatedAt = upload.UpdatedAt,
+                    };
+                }
+
+                string formatLabel = cropResult.MimeType.Equals("image/png", StringComparison.OrdinalIgnoreCase)
+                    ? "PNG"
+                    : "JPEG";
+                ProfileAvatarSummaryText.Text = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Uploaded {cropResult.Width}×{cropResult.Height} · {UserProfileValidation.FormatFileSize(cropResult.Data.Length)} {formatLabel}");
+                UpdateProfileAvatarVisuals();
+                ShowProfileStatus("Avatar updated.", isError: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowProfileStatus($"Failed to update avatar: {ex.Message}", isError: true);
         }
     }
 

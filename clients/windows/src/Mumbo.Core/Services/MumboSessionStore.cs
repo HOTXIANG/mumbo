@@ -5863,6 +5863,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _lastSentDirectCursorByPeer.Clear();
             _userAvatarCacheByKey.Clear();
             _userAvatarCacheLru.Clear();
+            _userProfilesById.Clear();
             CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
         }
 
