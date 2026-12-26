@@ -42,10 +42,14 @@ public sealed partial class MainWindow : Window
 
     private readonly MumboSessionStore _session;
     private readonly WindowsAudioDeviceService? _audioDeviceService;
+    private readonly IAudioPluginRackStore _audioRackStore;
     private readonly WindowsMicLevelMonitor _micLevelMonitor = new();
     private readonly Win32HotKeyService _hotKeyService = new();
     private readonly AudioMeterModel _audioMeterModel = new();
     private readonly Stopwatch _meterClock = Stopwatch.StartNew();
+
+    private AudioPluginRackState _audioRackState;
+    private AudioAppearancePreferences _appearancePrefs;
 
     private PreferencesWindow? _preferencesWindow;
     private AudioMixerWindow? _audioMixerWindow;
@@ -83,12 +87,24 @@ public sealed partial class MainWindow : Window
     }
 
     public MainWindow(MumboSessionStore session, WindowsAudioDeviceService? audioDeviceService)
+        : this(session, audioDeviceService, audioRackStore: null)
+    {
+    }
+
+    public MainWindow(
+        MumboSessionStore session,
+        WindowsAudioDeviceService? audioDeviceService,
+        IAudioPluginRackStore? audioRackStore)
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _audioDeviceService = audioDeviceService;
+        _audioRackStore = audioRackStore ?? new JsonAudioPluginRackStore();
+        _audioRackState = _audioRackStore.LoadRack();
+        _appearancePrefs = _audioRackStore.LoadAppearance();
 
         InitializeComponent();
 
+        ApplyThemeMode(_appearancePrefs.ThemeMode);
         SystemBackdrop = new MicaBackdrop();
         ConfigureWindowBounds();
         LoadCoreVersionBadge();
@@ -1301,7 +1317,7 @@ public sealed partial class MainWindow : Window
 
         if (_preferencesWindow is not null)
         {
-            bool showInputTab = _preferencesWindow.View.SelectedTab == PreferencesTab.Input;
+            bool showInputTab = _preferencesWindow.View.SelectedTab == PreferencesTab.Audio;
             float prefsLevel = !showInputTab
                 ? 0f
                 : (inCallActive && hardMuted ? Math.Max(mutedMonitorLevel, previewLevel) : snapshot.Level);
@@ -1677,7 +1693,7 @@ public sealed partial class MainWindow : Window
     }
 
     private void PreferencesButton_Click(object sender, RoutedEventArgs e) =>
-        OpenPreferencesWindow(PreferencesTab.Input);
+        OpenPreferencesWindow(PreferencesTab.Audio);
 
     private async void LoopbackStopButton_Click(object sender, RoutedEventArgs e)
     {
@@ -1880,7 +1896,7 @@ public sealed partial class MainWindow : Window
         await ShowVadOnboardingDialogAsync();
 
     private void WelcomeView_OpenPreferencesRequested(object? sender, EventArgs e) =>
-        OpenPreferencesWindow(PreferencesTab.Input);
+        OpenPreferencesWindow(PreferencesTab.Audio);
 
     // -------------------------------------------------------------------------
     // ChannelTreePane & MessagesPane Handlers
@@ -2451,6 +2467,8 @@ public sealed partial class MainWindow : Window
         view.UpdateInputDevices(_session.InputDevices, _session.SelectedInputDeviceId);
         view.UpdateOutputDevices(_session.OutputDevices, _session.SelectedOutputDeviceId);
         view.UpdateSocialLists(_session.SocialLists);
+        view.SetAudioRackState(_audioRackState);
+        view.SetAppearancePreferences(_appearancePrefs);
         view.UpdateLoopbackState(
             mode: _session.LoopbackMode,
             gain: _session.LoopbackGain,
@@ -2484,6 +2502,12 @@ public sealed partial class MainWindow : Window
             _session.ActiveBookmark?.DisplayName,
             canEditProfile,
             selfIdentity is not null ? _session.GetCachedUserProfile(selfIdentity) : null);
+        view.SetAccountContext(
+            selfIdentity,
+            _session.ActiveBookmark?.DisplayName,
+            _session.ActiveBookmark?.BaseUrl,
+            _session.IsConnected);
+        ApplyThemeToWindow(window, _appearancePrefs.ThemeMode);
 
         view.SelectedTabChanged += PreferencesView_SelectedTabChanged;
         view.InputDeviceSelected += PreferencesView_InputDeviceSelected;
@@ -2502,6 +2526,10 @@ public sealed partial class MainWindow : Window
         view.SocialUnignoreRequested += PreferencesView_SocialUnignoreRequested;
         view.SocialEditAliasNoteRequested += PreferencesView_SocialEditAliasNoteRequested;
         view.SocialRemoveEntryRequested += PreferencesView_SocialRemoveEntryRequested;
+        view.AudioRackChanged += PreferencesView_AudioRackChanged;
+        view.AppearancePreferencesChanged += PreferencesView_AppearancePreferencesChanged;
+        view.OpenAudioMixerRequested += PreferencesView_OpenAudioMixerRequested;
+        view.ResetPreferencesRequested += PreferencesView_ResetPreferencesRequested;
 
         window.Closed += (_, _) =>
         {
@@ -2529,6 +2557,10 @@ public sealed partial class MainWindow : Window
             view.SocialUnignoreRequested -= PreferencesView_SocialUnignoreRequested;
             view.SocialEditAliasNoteRequested -= PreferencesView_SocialEditAliasNoteRequested;
             view.SocialRemoveEntryRequested -= PreferencesView_SocialRemoveEntryRequested;
+            view.AudioRackChanged -= PreferencesView_AudioRackChanged;
+            view.AppearancePreferencesChanged -= PreferencesView_AppearancePreferencesChanged;
+            view.OpenAudioMixerRequested -= PreferencesView_OpenAudioMixerRequested;
+            view.ResetPreferencesRequested -= PreferencesView_ResetPreferencesRequested;
 
             if (ReferenceEquals(_preferencesWindow, window))
             {
@@ -2572,7 +2604,7 @@ public sealed partial class MainWindow : Window
 
     private void SyncPreferencesMicPreviewLease(PreferencesView view)
     {
-        bool shouldHold = view.SelectedTab == PreferencesTab.Input;
+        bool shouldHold = view.SelectedTab == PreferencesTab.Audio;
         if (shouldHold && !_preferencesHoldsMicPreview)
         {
             _preferencesHoldsMicPreview = true;
@@ -2638,6 +2670,120 @@ public sealed partial class MainWindow : Window
         }
 
         _session.RemoveSocialEntry(userId);
+    }
+
+    private void PreferencesView_AudioRackChanged(object? sender, AudioPluginRackState state)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _audioRackState = state.Clone().Normalize();
+        try
+        {
+            _audioRackStore.SaveRack(_audioRackState);
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Rack save failed", ex.Message);
+        }
+
+        _audioMixerWindow?.View.SetActiveRackPreset(_audioRackState.ActivePresetId, _audioRackState.ActiveSlotCount);
+    }
+
+    private void PreferencesView_AppearancePreferencesChanged(object? sender, AudioAppearancePreferences preferences)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _appearancePrefs = preferences.Normalized();
+        try
+        {
+            _audioRackStore.SaveAppearance(_appearancePrefs);
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Preferences save failed", ex.Message);
+        }
+
+        ApplyThemeMode(_appearancePrefs.ThemeMode);
+    }
+
+    private void PreferencesView_OpenAudioMixerRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        OpenAudioMixerWindow();
+    }
+
+    private void PreferencesView_ResetPreferencesRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _appearancePrefs = AudioAppearancePreferences.CreateDefault();
+        _audioRackState = AudioPluginRackState.CreateDefault();
+
+        try
+        {
+            _audioRackStore.SaveAppearance(_appearancePrefs);
+            _audioRackStore.SaveRack(_audioRackState);
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Reset failed", ex.Message);
+            return;
+        }
+
+        ApplyThemeMode(_appearancePrefs.ThemeMode);
+        _preferencesWindow?.View.SetAppearancePreferences(_appearancePrefs);
+        _preferencesWindow?.View.SetAudioRackState(_audioRackState);
+        _audioMixerWindow?.View.SetActiveRackPreset(_audioRackState.ActivePresetId, _audioRackState.ActiveSlotCount);
+        ToastBanner.Show(ToastKind.Info, "Preferences reset", "Appearance, advanced, and DSP rack settings restored to defaults.");
+    }
+
+    private void ApplyThemeMode(AppThemeMode mode)
+    {
+        ElementTheme elementTheme = mode switch
+        {
+            AppThemeMode.Light => ElementTheme.Light,
+            AppThemeMode.Dark => ElementTheme.Dark,
+            _ => ElementTheme.Default,
+        };
+
+        RootGrid.RequestedTheme = elementTheme;
+        if (_preferencesWindow is not null)
+        {
+            ApplyThemeToWindow(_preferencesWindow, mode);
+        }
+
+        if (_audioMixerWindow is not null)
+        {
+            ApplyThemeToWindow(_audioMixerWindow, mode);
+        }
+
+        ApplyBrandLogos();
+    }
+
+    private static void ApplyThemeToWindow(Window window, AppThemeMode mode)
+    {
+        if (window.Content is FrameworkElement root)
+        {
+            root.RequestedTheme = mode switch
+            {
+                AppThemeMode.Light => ElementTheme.Light,
+                AppThemeMode.Dark => ElementTheme.Dark,
+                _ => ElementTheme.Default,
+            };
+        }
     }
 
     private async void PreferencesView_LoopbackModeChanged(object? sender, LoopbackMode mode)
@@ -2925,6 +3071,8 @@ public sealed partial class MainWindow : Window
         view.ShowsBackButton = false;
         view.SetRemoteUsers(_session.Participants);
         view.SetAudioMonitorStatus(_session.VoiceState == VoiceConnectionState.Connected, _localMicPreviewLeaseCount > 0);
+        view.SetActiveRackPreset(_audioRackState.ActivePresetId, _audioRackState.ActiveSlotCount);
+        ApplyThemeToWindow(window, _appearancePrefs.ThemeMode);
         if (!string.IsNullOrWhiteSpace(focusParticipantIdentity))
         {
             view.SelectTrack(focusParticipantIdentity);
@@ -2932,11 +3080,15 @@ public sealed partial class MainWindow : Window
 
         view.TrackChanged += MixerView_TrackChanged;
         view.ResetRequested += MixerView_ResetRequested;
+        view.PresetChanged += MixerView_PresetChanged;
+        view.EditRackRequested += MixerView_EditRackRequested;
 
         window.Closed += (_, _) =>
         {
             view.TrackChanged -= MixerView_TrackChanged;
             view.ResetRequested -= MixerView_ResetRequested;
+            view.PresetChanged -= MixerView_PresetChanged;
+            view.EditRackRequested -= MixerView_EditRackRequested;
 
             if (ReferenceEquals(_audioMixerWindow, window))
             {
@@ -3002,6 +3154,41 @@ public sealed partial class MainWindow : Window
                 _session.SetParticipantLocalMuted(identity, e.IsMutedOrBypassed);
             }
         }
+    }
+
+    private void MixerView_EditRackRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        OpenPreferencesWindow(PreferencesTab.Rack);
+    }
+
+    private void MixerView_PresetChanged(object? sender, string presetName)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        if (!_audioRackState.ApplyPreset(presetName))
+        {
+            return;
+        }
+
+        try
+        {
+            _audioRackStore.SaveRack(_audioRackState);
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Preset save failed", ex.Message);
+        }
+
+        _preferencesWindow?.View.SetAudioRackState(_audioRackState);
+        _audioMixerWindow?.View.SetActiveRackPreset(_audioRackState.ActivePresetId, _audioRackState.ActiveSlotCount);
     }
 
     private void MixerView_ResetRequested(object? sender, EventArgs e)

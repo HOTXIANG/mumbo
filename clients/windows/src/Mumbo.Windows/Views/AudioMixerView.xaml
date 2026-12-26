@@ -168,6 +168,22 @@
                         </ComboBox>
                     </StackPanel>
 
+                    <!-- DSP Rack Editor Trigger -->
+                    <Button x:Name="EditRackButton"
+                            Padding="10,6"
+                            CornerRadius="8"
+                            ToolTipService.ToolTip="Open Preferences on the Audio Rack tab to edit DSP plugins"
+                            Click="EditRackButton_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE9E9;" FontSize="13" VerticalAlignment="Center" />
+                            <TextBlock x:Name="EditRackLabel"
+                                       Text="Edit Rack&#x2026;"
+                                       FontSize="12"
+                                       FontWeight="Medium"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
                     <!-- Undo / Reset Button -->
                     <Button x:Name="UndoResetButton"
                             Padding="10,6"
