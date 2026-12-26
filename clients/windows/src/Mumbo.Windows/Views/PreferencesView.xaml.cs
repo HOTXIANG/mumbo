@@ -15,16 +15,18 @@ using Mumbo.Windows.Services;
 
 namespace Mumbo.Windows.Views;
 
-/// <summary>Tabs available in the NeoMumble-aligned Preferences view.</summary>
+/// <summary>Tabs available in the NeoMumble-aligned Preferences view (matching macOS 9-tab layout).</summary>
 public enum PreferencesTab
 {
-    General = 0,
-    Profile = 1,
-    Input = 2,
-    Output = 3,
-    Notifications = 4,
-    Logging = 5,
-    About = 6,
+    Profile = 0,
+    Audio = 1,
+    Rack = 2,
+    Account = 3,
+    Appearance = 4,
+    Notifications = 5,
+    Logging = 6,
+    Advanced = 7,
+    About = 8,
 }
 
 /// <summary>Transmit mode options presented in Preferences Input settings.</summary>
@@ -119,8 +121,12 @@ public sealed partial class PreferencesView : UserControl
     private readonly List<DevicePickerItem> _outputItems = [];
     private readonly List<ProfilePickerItem> _profileItems = [];
     private readonly List<BitratePickerItem> _bitrateItems = [];
+    private readonly List<RackPresetPickerItem> _rackPresetItems = [];
+    private readonly FontFamily _rackMonospaceFont = new("Cascadia Mono, Consolas");
 
-    private PreferencesTab _selectedTab = PreferencesTab.General;
+    private PreferencesTab _selectedTab = PreferencesTab.Profile;
+    private AudioPluginRackState _rackState = AudioPluginRackState.CreateDefault();
+    private AudioAppearancePreferences _appearancePrefs = AudioAppearancePreferences.CreateDefault();
     private PreferencesTransmitMode _transmitMode = PreferencesTransmitMode.VoiceActivity;
     private PreferencesVadDetectionMode _vadDetectionMode = PreferencesVadDetectionMode.Amplitude;
     private float _vadLowerThreshold = VadMeterZones.DefaultLowerThreshold;
@@ -159,6 +165,7 @@ public sealed partial class PreferencesView : UserControl
             "Mumbo",
             "logs");
         LogFolderPathText.Text = _logFolderPath;
+        AdvancedLogPathText.Text = _logFolderPath;
 
         string? informationalVersion = Assembly.GetExecutingAssembly()
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
@@ -171,6 +178,9 @@ public sealed partial class PreferencesView : UserControl
         PopulateDefaultDevicePickers();
         PopulateAudioProfilePicker(_audioQualityProfile);
         PopulateAudioBitratePicker(_audioBitrateBps);
+        PopulateRackPresetPicker(_rackState.ActivePresetId);
+        SelectRackBufferSize(_rackState.BufferSizeFrames);
+        RebuildRackSlotsUi();
         UpdateAudioQualityVisuals();
         UpdateTabSelectionVisuals();
         UpdateTransmitModeVisuals();
@@ -284,6 +294,18 @@ public sealed partial class PreferencesView : UserControl
 
     /// <summary>Raised when the user removes an alias/note-only social entry.</summary>
     public event EventHandler<string>? SocialRemoveEntryRequested;
+
+    /// <summary>Raised when the Audio DSP Plugin Rack chain, preset, buffer size, or safe mode changes.</summary>
+    public event EventHandler<AudioPluginRackState>? AudioRackChanged;
+
+    /// <summary>Raised when Appearance or Advanced preferences change.</summary>
+    public event EventHandler<AudioAppearancePreferences>? AppearancePreferencesChanged;
+
+    /// <summary>Raised when the user clicks "Open Audio Mixer…" from the Rack tab.</summary>
+    public event EventHandler? OpenAudioMixerRequested;
+
+    /// <summary>Raised when the user clicks "Reset Preferences" from the Advanced tab.</summary>
+    public event EventHandler? ResetPreferencesRequested;
 
     /// <summary>Gets the currently selected tab.</summary>
     public PreferencesTab SelectedTab => _selectedTab;
@@ -754,7 +776,60 @@ public sealed partial class PreferencesView : UserControl
 
         _logFolderPath = path;
         LogFolderPathText.Text = path;
+        AdvancedLogPathText.Text = path;
     }
+
+    /// <summary>Updates the Account tab identity and server scope summary.</summary>
+    public void SetAccountContext(string? identity, string? displayName, string? serverUrl, bool isConnected)
+    {
+        AccountStatusText.Text = isConnected ? "Connected" : "Disconnected";
+        AccountIdentityText.Text = string.IsNullOrWhiteSpace(identity) ? "—" : identity.Trim();
+        AccountDisplayNameText.Text = string.IsNullOrWhiteSpace(displayName) ? "—" : displayName.Trim();
+        AccountServerUrlText.Text = string.IsNullOrWhiteSpace(serverUrl) ? "Not connected" : serverUrl.Trim();
+    }
+
+    /// <summary>Applies an <see cref="AudioAppearancePreferences"/> snapshot without firing change events.</summary>
+    public void SetAppearancePreferences(AudioAppearancePreferences? preferences)
+    {
+        AudioAppearancePreferences safe = (preferences ?? AudioAppearancePreferences.CreateDefault()).Normalized();
+        _appearancePrefs = safe;
+
+        _isUpdatingControls = true;
+        try
+        {
+            SelectComboItemByTag(LanguageComboBox, safe.LanguageCode);
+            SelectComboItemByTag(AppearanceComboBox, safe.ThemeMode.ToTag());
+            CompactDensityToggle.IsOn = safe.CompactDensity;
+            AnimationsToggle.IsOn = safe.AnimationsEnabled;
+            ShowHiddenChannelsCheckBox.IsChecked = safe.ShowHiddenChannels;
+            MinimizeToTrayCheckBox.IsChecked = safe.MinimizeToTray;
+            ConfirmDisconnectCheckBox.IsChecked = safe.ConfirmBeforeDisconnect;
+            AutoReconnectToggle.IsOn = safe.AutoReconnectEnabled;
+            ForceTurnRelayToggle.IsOn = safe.ForceTurnRelay;
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+    }
+
+    /// <summary>Applies an <see cref="AudioPluginRackState"/> snapshot without firing <see cref="AudioRackChanged"/>.</summary>
+    public void SetAudioRackState(AudioPluginRackState? state)
+    {
+        _rackState = (state ?? AudioPluginRackState.CreateDefault()).Clone().Normalize();
+
+        _isUpdatingControls = true;
+        try
+        {
+            PopulateRackPresetPicker(_rackState.ActivePresetId);
+            SelectRackBufferSize(_rackState.BufferSizeFrames);
+            RackSafeModeToggle.IsOn = _rackState.SafeModeEnabled;
+            RebuildRackSlotsUi();
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
 
     /// <summary>Applies a notification preferences snapshot without firing <see cref="NotificationPreferencesChanged"/>.</summary>
     public void SetNotificationPreferences(NotificationPreferencesSnapshot snapshot)
@@ -782,11 +857,20 @@ public sealed partial class PreferencesView : UserControl
     {
         ArgumentNullException.ThrowIfNull(snapshot);
 
+        _appearancePrefs = _appearancePrefs with
+        {
+            LanguageCode = snapshot.LanguageCode,
+            ThemeMode = AppThemeModeExtensions.Parse(snapshot.Appearance),
+            ShowHiddenChannels = snapshot.ShowHiddenChannels,
+            MinimizeToTray = snapshot.MinimizeToTray,
+            ConfirmBeforeDisconnect = snapshot.ConfirmBeforeDisconnect,
+        };
+
         _isUpdatingControls = true;
         try
         {
             SelectComboItemByTag(LanguageComboBox, snapshot.LanguageCode);
-            SelectComboItemByTag(AppearanceComboBox, snapshot.Appearance);
+            SelectComboItemByTag(AppearanceComboBox, _appearancePrefs.ThemeMode.ToTag());
             ShowHiddenChannelsCheckBox.IsChecked = snapshot.ShowHiddenChannels;
             MinimizeToTrayCheckBox.IsChecked = snapshot.MinimizeToTray;
             ConfirmDisconnectCheckBox.IsChecked = snapshot.ConfirmBeforeDisconnect;
@@ -1470,6 +1554,7 @@ public sealed partial class PreferencesView : UserControl
         UpdateTransmitModeVisuals();
         UpdateVadDetectionModeVisuals();
         UpdateProfileBioTabVisuals();
+        RebuildRackSlotsUi();
     }
 
     private void PreferencesView_Unloaded(object sender, RoutedEventArgs e)
@@ -2024,15 +2109,450 @@ public sealed partial class PreferencesView : UserControl
     {
         string language = (LanguageComboBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "system";
         string appearance = (AppearanceComboBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "system";
+        bool showHidden = ShowHiddenChannelsCheckBox.IsChecked == true;
+        bool minToTray = MinimizeToTrayCheckBox.IsChecked == true;
+        bool confirmDisconnect = ConfirmDisconnectCheckBox.IsChecked == true;
+
+        _appearancePrefs = (_appearancePrefs with
+        {
+            LanguageCode = language,
+            ThemeMode = AppThemeModeExtensions.Parse(appearance),
+            ShowHiddenChannels = showHidden,
+            MinimizeToTray = minToTray,
+            ConfirmBeforeDisconnect = confirmDisconnect,
+        }).Normalized();
 
         GeneralPreferencesChanged?.Invoke(
             this,
             new GeneralPreferencesSnapshot(
                 LanguageCode: language,
-                Appearance: appearance,
-                ShowHiddenChannels: ShowHiddenChannelsCheckBox.IsChecked == true,
-                MinimizeToTray: MinimizeToTrayCheckBox.IsChecked == true,
-                ConfirmBeforeDisconnect: ConfirmDisconnectCheckBox.IsChecked == true));
+                Appearance: _appearancePrefs.ThemeMode.ToTag(),
+                ShowHiddenChannels: showHidden,
+                MinimizeToTray: minToTray,
+                ConfirmBeforeDisconnect: confirmDisconnect));
+
+        AppearancePreferencesChanged?.Invoke(this, _appearancePrefs);
+    }
+
+    private void AppearanceToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        _appearancePrefs = (_appearancePrefs with
+        {
+            CompactDensity = CompactDensityToggle.IsOn,
+            AnimationsEnabled = AnimationsToggle.IsOn,
+            AutoReconnectEnabled = AutoReconnectToggle.IsOn,
+            ForceTurnRelay = ForceTurnRelayToggle.IsOn,
+        }).Normalized();
+
+        AppearancePreferencesChanged?.Invoke(this, _appearancePrefs);
+    }
+
+    private void ResetPreferencesButton_Click(object sender, RoutedEventArgs e)
+    {
+        ResetPreferencesRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    // -------------------------------------------------------------------------
+    // Audio DSP Plugin Rack Tab
+    // -------------------------------------------------------------------------
+
+    private void PopulateRackPresetPicker(string activePresetId)
+    {
+        _rackPresetItems.Clear();
+        int selectedIndex = 0;
+
+        foreach (AudioPluginPreset preset in AudioPluginPresets.AllPresets)
+        {
+            _rackPresetItems.Add(new RackPresetPickerItem(preset.Id, preset.Name));
+            if (string.Equals(preset.Id, activePresetId, StringComparison.OrdinalIgnoreCase))
+            {
+                selectedIndex = _rackPresetItems.Count - 1;
+            }
+        }
+
+        if (string.Equals(activePresetId, AudioPluginPresets.CustomPresetId, StringComparison.OrdinalIgnoreCase))
+        {
+            _rackPresetItems.Add(new RackPresetPickerItem(AudioPluginPresets.CustomPresetId, "Custom Chain"));
+            selectedIndex = _rackPresetItems.Count - 1;
+        }
+
+        RackPresetComboBox.ItemsSource = null;
+        RackPresetComboBox.ItemsSource = _rackPresetItems;
+        RackPresetComboBox.SelectedIndex = selectedIndex;
+    }
+
+    private void SelectRackBufferSize(int frames)
+    {
+        string targetTag = AudioPluginRackState.ClampBufferSize(frames).ToString(CultureInfo.InvariantCulture);
+        SelectComboItemByTag(RackBufferSizeComboBox, targetTag);
+    }
+
+    private void RackPresetComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        if (RackPresetComboBox.SelectedItem is RackPresetPickerItem item
+            && !string.Equals(item.PresetId, AudioPluginPresets.CustomPresetId, StringComparison.OrdinalIgnoreCase)
+            && _rackState.ApplyPreset(item.PresetId))
+        {
+            RebuildRackSlotsUi();
+            RaiseAudioRackChanged();
+        }
+    }
+
+    private void RackBufferSizeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        if (RackBufferSizeComboBox.SelectedItem is ComboBoxItem { Tag: string tag }
+            && int.TryParse(tag, NumberStyles.Integer, CultureInfo.InvariantCulture, out int frames))
+        {
+            _rackState.BufferSizeFrames = AudioPluginRackState.ClampBufferSize(frames);
+            UpdateRackSummaryText();
+            RaiseAudioRackChanged();
+        }
+    }
+
+    private void RackSafeModeToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        _rackState.SafeModeEnabled = RackSafeModeToggle.IsOn;
+        UpdateRackSummaryText();
+        RaiseAudioRackChanged();
+    }
+
+    private void RackResetButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_rackState.Slots.Count == 0 && _rackState.ActivePresetId == AudioPluginPresets.DefaultFlatId)
+        {
+            return;
+        }
+
+        _rackState.ApplyPreset(AudioPluginPresets.DefaultFlatId);
+        SyncRackPresetPickerSilently();
+        RebuildRackSlotsUi();
+        RaiseAudioRackChanged();
+    }
+
+    private void RackOpenMixerButton_Click(object sender, RoutedEventArgs e)
+    {
+        OpenAudioMixerRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private async void RackAddPluginButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (XamlRoot is null || _rackState.Slots.Count >= AudioPluginRackState.MaxSlots)
+        {
+            return;
+        }
+
+        try
+        {
+            var dialog = new AudioPluginPickerDialog { XamlRoot = XamlRoot };
+            await dialog.ShowAsync();
+            if (dialog.SelectedKind is { } kind && _rackState.AddSlot(kind))
+            {
+                SyncRackPresetPickerSilently();
+                RebuildRackSlotsUi();
+                RaiseAudioRackChanged();
+            }
+        }
+        catch (Exception ex)
+        {
+            SetDeviceStatus($"Unable to open plugin picker: {ex.Message}", isError: true);
+        }
+    }
+
+    private async Task EditRackSlotAsync(AudioPluginSlot slot)
+    {
+        if (XamlRoot is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var dialog = new AudioPluginParameterDialog(slot) { XamlRoot = XamlRoot };
+            ContentDialogResult result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary
+                && dialog.ResultSlot is { } updated
+                && _rackState.UpdateSlot(updated))
+            {
+                SyncRackPresetPickerSilently();
+                RebuildRackSlotsUi();
+                RaiseAudioRackChanged();
+            }
+        }
+        catch (Exception ex)
+        {
+            SetDeviceStatus($"Unable to edit plugin parameters: {ex.Message}", isError: true);
+        }
+    }
+
+    private void SyncRackPresetPickerSilently()
+    {
+        bool prev = _isUpdatingControls;
+        _isUpdatingControls = true;
+        try
+        {
+            PopulateRackPresetPicker(_rackState.ActivePresetId);
+        }
+        finally
+        {
+            _isUpdatingControls = prev;
+        }
+    }
+
+    private void RaiseAudioRackChanged()
+    {
+        AudioRackChanged?.Invoke(this, _rackState.Clone().Normalize());
+    }
+
+    private void UpdateRackSummaryText()
+    {
+        int total = _rackState.Slots.Count;
+        int active = _rackState.ActiveSlotCount;
+        string slotWord = total == 1 ? "slot" : "slots";
+        string suffix = _rackState.SafeModeEnabled ? " · SAFE MODE" : string.Empty;
+        RackSummaryText.Text = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{active} active · {total} {slotWord} · {_rackState.BufferSizeFrames} f · 48 kHz{suffix}");
+        RackAddPluginButton.IsEnabled = total < AudioPluginRackState.MaxSlots;
+    }
+
+    private void RebuildRackSlotsUi()
+    {
+        RackSlotsPanel.Children.Clear();
+        UpdateRackSummaryText();
+
+        if (_rackState.Slots.Count == 0)
+        {
+            RackEmptyStateText.Visibility = Visibility.Visible;
+            RackSlotsPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        RackEmptyStateText.Visibility = Visibility.Collapsed;
+        RackSlotsPanel.Visibility = Visibility.Visible;
+
+        Brush subCardBg = ResolveBrush("PrefSubCardBrush", BrushFromArgb(0x66, 0x26, 0x26, 0x2B));
+        Brush cardBorder = ResolveBrush("PrefCardBorderBrush", BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF));
+        Brush primaryText = ResolveBrush("PrefPrimaryTextBrush", BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7));
+        Brush secondaryText = ResolveBrush("PrefSecondaryTextBrush", BrushFromArgb(0xA6, 0x8E, 0x8E, 0x93));
+        Brush accentBrush = ResolveBrush("PrefAccentBlueBrush", BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF));
+        Brush orangeBrush = ResolveBrush("PrefOrangeBrush", BrushFromArgb(0xFF, 0xFF, 0x9F, 0x0A));
+        Brush redBrush = ResolveBrush("PrefRedBrush", BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A));
+
+        for (int i = 0; i < _rackState.Slots.Count; i++)
+        {
+            AudioPluginSlot slot = _rackState.Slots[i];
+            int index = i;
+            bool isFirst = index == 0;
+            bool isLast = index == _rackState.Slots.Count - 1;
+
+            var rowGrid = new Grid { ColumnSpacing = 10 };
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var indexBadge = new Border
+            {
+                Width = 34,
+                Height = 34,
+                CornerRadius = new CornerRadius(8),
+                Background = slot.Bypassed ? subCardBg : BrushFromArgb(0x28, 0x0A, 0x84, 0xFF),
+                BorderBrush = slot.Bypassed ? cardBorder : BrushFromArgb(0x55, 0x0A, 0x84, 0xFF),
+                BorderThickness = new Thickness(1),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new FontIcon
+                {
+                    Glyph = AudioPluginCatalog.Glyph(slot.Kind),
+                    FontSize = 14,
+                    Foreground = slot.Bypassed ? secondaryText : accentBrush,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+            Grid.SetColumn(indexBadge, 0);
+            rowGrid.Children.Add(indexBadge);
+
+            var infoStack = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            titleRow.Children.Add(new TextBlock
+            {
+                Text = $"{index + 1}. {slot.Name}",
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = slot.Bypassed ? secondaryText : primaryText,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+            titleRow.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(5, 1, 5, 1),
+                Background = subCardBg,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = AudioPluginCatalog.CategoryName(slot.Kind),
+                    FontSize = 9,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = secondaryText,
+                },
+            });
+            if (slot.Bypassed)
+            {
+                titleRow.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(4),
+                    Padding = new Thickness(5, 1, 5, 1),
+                    Background = BrushFromArgb(0x28, 0xFF, 0x9F, 0x0A),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock
+                    {
+                        Text = "BYPASSED",
+                        FontSize = 9,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = orangeBrush,
+                    },
+                });
+            }
+
+            infoStack.Children.Add(titleRow);
+            infoStack.Children.Add(new TextBlock
+            {
+                Text = slot.FormatParameterSummary(),
+                FontSize = 11,
+                FontFamily = _rackMonospaceFont,
+                Foreground = secondaryText,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+            Grid.SetColumn(infoStack, 1);
+            rowGrid.Children.Add(infoStack);
+
+            var actions = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            string slotId = slot.Id;
+            AudioPluginSlot capturedSlot = slot;
+
+            var bypassButton = new ToggleButton
+            {
+                Content = slot.Bypassed ? "Bypassed" : "Active",
+                IsChecked = !slot.Bypassed,
+                FontSize = 11,
+                Padding = new Thickness(8, 4, 8, 4),
+                CornerRadius = new CornerRadius(6),
+            };
+            bypassButton.Click += (_, _) =>
+            {
+                if (_rackState.ToggleSlotBypass(slotId))
+                {
+                    RebuildRackSlotsUi();
+                    RaiseAudioRackChanged();
+                }
+            };
+            actions.Children.Add(bypassButton);
+
+            var editButton = new Button
+            {
+                Content = "Edit…",
+                FontSize = 11,
+                Padding = new Thickness(9, 4, 9, 4),
+                CornerRadius = new CornerRadius(6),
+            };
+            editButton.Click += async (_, _) => await EditRackSlotAsync(capturedSlot);
+            actions.Children.Add(editButton);
+
+            var moveUpButton = new Button
+            {
+                IsEnabled = !isFirst,
+                Padding = new Thickness(6, 4, 6, 4),
+                CornerRadius = new CornerRadius(6),
+                Content = new FontIcon { Glyph = "\uE70E", FontSize = 11 },
+            };
+            ToolTipService.SetToolTip(moveUpButton, "Move slot up");
+            moveUpButton.Click += (_, _) =>
+            {
+                if (_rackState.MoveSlotUp(slotId))
+                {
+                    SyncRackPresetPickerSilently();
+                    RebuildRackSlotsUi();
+                    RaiseAudioRackChanged();
+                }
+            };
+            actions.Children.Add(moveUpButton);
+
+            var moveDownButton = new Button
+            {
+                IsEnabled = !isLast,
+                Padding = new Thickness(6, 4, 6, 4),
+                CornerRadius = new CornerRadius(6),
+                Content = new FontIcon { Glyph = "\uE70D", FontSize = 11 },
+            };
+            ToolTipService.SetToolTip(moveDownButton, "Move slot down");
+            moveDownButton.Click += (_, _) =>
+            {
+                if (_rackState.MoveSlotDown(slotId))
+                {
+                    SyncRackPresetPickerSilently();
+                    RebuildRackSlotsUi();
+                    RaiseAudioRackChanged();
+                }
+            };
+            actions.Children.Add(moveDownButton);
+
+            var removeButton = new Button
+            {
+                Padding = new Thickness(6, 4, 6, 4),
+                CornerRadius = new CornerRadius(6),
+                Content = new FontIcon { Glyph = "\uE74D", FontSize = 11, Foreground = redBrush },
+            };
+            ToolTipService.SetToolTip(removeButton, "Remove plugin from rack");
+            removeButton.Click += (_, _) =>
+            {
+                if (_rackState.RemoveSlot(slotId))
+                {
+                    SyncRackPresetPickerSilently();
+                    RebuildRackSlotsUi();
+                    RaiseAudioRackChanged();
+                }
+            };
+            actions.Children.Add(removeButton);
+
+            Grid.SetColumn(actions, 2);
+            rowGrid.Children.Add(actions);
+
+            RackSlotsPanel.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(12, 9, 12, 9),
+                Background = subCardBg,
+                BorderBrush = cardBorder,
+                BorderThickness = new Thickness(1),
+                Opacity = slot.Bypassed ? 0.72 : 1.0,
+                Child = rowGrid,
+            });
+        }
     }
 
     private void RaiseVadThresholdsChanged()
@@ -2048,20 +2568,24 @@ public sealed partial class PreferencesView : UserControl
 
     private void UpdateTabSelectionVisuals()
     {
-        GeneralPanel.Visibility = _selectedTab == PreferencesTab.General ? Visibility.Visible : Visibility.Collapsed;
         ProfilePanel.Visibility = _selectedTab == PreferencesTab.Profile ? Visibility.Visible : Visibility.Collapsed;
-        InputPanel.Visibility = _selectedTab == PreferencesTab.Input ? Visibility.Visible : Visibility.Collapsed;
-        OutputPanel.Visibility = _selectedTab == PreferencesTab.Output ? Visibility.Visible : Visibility.Collapsed;
+        AudioPanel.Visibility = _selectedTab == PreferencesTab.Audio ? Visibility.Visible : Visibility.Collapsed;
+        RackPanel.Visibility = _selectedTab == PreferencesTab.Rack ? Visibility.Visible : Visibility.Collapsed;
+        AccountPanel.Visibility = _selectedTab == PreferencesTab.Account ? Visibility.Visible : Visibility.Collapsed;
+        AppearancePanel.Visibility = _selectedTab == PreferencesTab.Appearance ? Visibility.Visible : Visibility.Collapsed;
         NotificationsPanel.Visibility = _selectedTab == PreferencesTab.Notifications ? Visibility.Visible : Visibility.Collapsed;
         LoggingPanel.Visibility = _selectedTab == PreferencesTab.Logging ? Visibility.Visible : Visibility.Collapsed;
+        AdvancedPanel.Visibility = _selectedTab == PreferencesTab.Advanced ? Visibility.Visible : Visibility.Collapsed;
         AboutPanel.Visibility = _selectedTab == PreferencesTab.About ? Visibility.Visible : Visibility.Collapsed;
 
-        ApplyTabStyle(GeneralTabButton, GeneralTabIcon, GeneralTabLabel, _selectedTab == PreferencesTab.General);
         ApplyTabStyle(ProfileTabButton, ProfileTabIcon, ProfileTabLabel, _selectedTab == PreferencesTab.Profile);
-        ApplyTabStyle(InputTabButton, InputTabIcon, InputTabLabel, _selectedTab == PreferencesTab.Input);
-        ApplyTabStyle(OutputTabButton, OutputTabIcon, OutputTabLabel, _selectedTab == PreferencesTab.Output);
+        ApplyTabStyle(AudioTabButton, AudioTabIcon, AudioTabLabel, _selectedTab == PreferencesTab.Audio);
+        ApplyTabStyle(RackTabButton, RackTabIcon, RackTabLabel, _selectedTab == PreferencesTab.Rack);
+        ApplyTabStyle(AccountTabButton, AccountTabIcon, AccountTabLabel, _selectedTab == PreferencesTab.Account);
+        ApplyTabStyle(AppearanceTabButton, AppearanceTabIcon, AppearanceTabLabel, _selectedTab == PreferencesTab.Appearance);
         ApplyTabStyle(NotificationsTabButton, NotificationsTabIcon, NotificationsTabLabel, _selectedTab == PreferencesTab.Notifications);
         ApplyTabStyle(LoggingTabButton, LoggingTabIcon, LoggingTabLabel, _selectedTab == PreferencesTab.Logging);
+        ApplyTabStyle(AdvancedTabButton, AdvancedTabIcon, AdvancedTabLabel, _selectedTab == PreferencesTab.Advanced);
         ApplyTabStyle(AboutTabButton, AboutTabIcon, AboutTabLabel, _selectedTab == PreferencesTab.About);
 
         if (_selectedTab == PreferencesTab.Profile && _profileCanEdit && _loadedProfile is null)
@@ -2277,6 +2801,11 @@ public sealed partial class PreferencesView : UserControl
     }
 
     private sealed record BitratePickerItem(uint BitrateBps, string DisplayName)
+    {
+        public override string ToString() => DisplayName;
+    }
+
+    private sealed record RackPresetPickerItem(string PresetId, string DisplayName)
     {
         public override string ToString() => DisplayName;
     }

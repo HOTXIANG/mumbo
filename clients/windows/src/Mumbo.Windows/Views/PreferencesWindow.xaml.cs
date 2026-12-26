@@ -9,10 +9,10 @@ namespace Mumbo.Windows.Views;
 /// </summary>
 public sealed partial class PreferencesWindow : Window
 {
-    private const int DefaultWidth = 760;
-    private const int DefaultHeight = 560;
+    private const int DefaultWidth = 820;
+    private const int DefaultHeight = 600;
 
-    public PreferencesWindow(PreferencesTab initialTab = PreferencesTab.General)
+    public PreferencesWindow(PreferencesTab initialTab = PreferencesTab.Profile)
     {
         InitializeComponent();
 
@@ -53,12 +53,14 @@ public sealed partial class PreferencesWindow : Window
     {
         string tabName = tab switch
         {
-            PreferencesTab.General => "General",
             PreferencesTab.Profile => "Profile",
-            PreferencesTab.Input => "Input",
-            PreferencesTab.Output => "Output",
+            PreferencesTab.Audio => "Audio",
+            PreferencesTab.Rack => "Audio Rack",
+            PreferencesTab.Account => "Account",
+            PreferencesTab.Appearance => "Appearance",
             PreferencesTab.Notifications => "Notifications",
             PreferencesTab.Logging => "Logging",
+            PreferencesTab.Advanced => "Advanced",
             PreferencesTab.About => "About",
             _ => "Preferences",
         };
