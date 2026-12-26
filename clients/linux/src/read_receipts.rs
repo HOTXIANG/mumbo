@@ -316,6 +316,28 @@ pub fn normalize_optional_string(raw: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Normalizes an HTTP or cursor ETag by stripping whitespace, an optional weak
+/// indicator (`W/` / `w/`), and surrounding double quotes (`"..."`).
+/// Returns `None` when empty after stripping.
+pub fn normalize_etag(raw: Option<&str>) -> Option<String> {
+    let mut s = raw?.trim();
+    if let Some(rest) = s.strip_prefix("W/").or_else(|| s.strip_prefix("w/")) {
+        s = rest.trim();
+    }
+    if let Some(unquoted) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        s = unquoted.trim();
+    }
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// Returns `true` when both ETags normalize to the same non-empty value.
+pub fn etags_match(a: Option<&str>, b: Option<&str>) -> bool {
+    match (normalize_etag(a), normalize_etag(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
 /// Resolves a reader's display name using the exact 5-step Apple `#562` fallback chain:
 /// 1. Local social alias/note
 /// 2. `cursor.display_name`
@@ -630,7 +652,7 @@ impl AvatarCache {
         inner.entries.insert(
             key,
             CachedAvatarEntry {
-                etag: normalize_optional_string(etag.as_deref()),
+                etag: normalize_etag(etag.as_deref()),
                 bytes: Some(bytes),
                 mime_type: Some(mime_type),
                 not_found: false,
@@ -652,7 +674,7 @@ impl AvatarCache {
         inner.entries.insert(
             key,
             CachedAvatarEntry {
-                etag: normalize_optional_string(etag.as_deref()),
+                etag: normalize_etag(etag.as_deref()),
                 bytes: None,
                 mime_type: None,
                 not_found: true,
@@ -999,9 +1021,25 @@ mod tests {
             k1.clone(),
             vec![1, 2, 3],
             "image/png".to_string(),
-            Some("etag-1".to_string()),
+            Some("\"etag-1\"".to_string()),
         );
         assert_eq!(cache.get(&k1).unwrap().etag.as_deref(), Some("etag-1"));
+        assert!(etags_match(
+            cache.get(&k1).unwrap().etag.as_deref(),
+            Some("\"etag-1\"")
+        ));
+        assert!(etags_match(
+            cache.get(&k1).unwrap().etag.as_deref(),
+            Some("W/\"etag-1\"")
+        ));
+        assert!(etags_match(
+            cache.get(&k1).unwrap().etag.as_deref(),
+            Some("etag-1")
+        ));
+        assert!(!etags_match(
+            cache.get(&k1).unwrap().etag.as_deref(),
+            Some("etag-2")
+        ));
         assert!(cache.get(&k2).is_none());
 
         cache.insert_not_found(k2.clone(), None);
@@ -1019,6 +1057,28 @@ mod tests {
 
         cache.clear_for_disconnect();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn normalize_etag_handles_quoted_weak_and_unquoted_forms() {
+        assert_eq!(normalize_etag(Some("abc123")).as_deref(), Some("abc123"));
+        assert_eq!(
+            normalize_etag(Some("\"abc123\"")).as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            normalize_etag(Some("W/\"abc123\"")).as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            normalize_etag(Some("w/ \"abc123\" ")).as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(normalize_etag(Some("\"\"")), None);
+        assert_eq!(normalize_etag(Some("   ")), None);
+        assert_eq!(normalize_etag(None), None);
+        assert!(!etags_match(None, None));
+        assert!(!etags_match(Some("abc"), None));
     }
 
     #[test]

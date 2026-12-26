@@ -99,7 +99,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
     public let name: String
     public let version: String
     public let protocolVersion: String
-    public let livekitURL: String
+    public let livekitURL: String?
     public let rootChannelID: String
     public let channelCount: Int
     public let mcpEndpoint: String?
@@ -125,7 +125,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         name: String,
         version: String,
         protocolVersion: String,
-        livekitURL: String,
+        livekitURL: String? = nil,
         rootChannelID: String,
         channelCount: Int,
         mcpEndpoint: String? = nil,
@@ -141,6 +141,19 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         self.channelCount = channelCount
         self.mcpEndpoint = mcpEndpoint
         self.serverLoopbackEnabled = serverLoopbackEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.serverID = try container.decodeIfPresent(String.self, forKey: .serverID)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.version = try container.decode(String.self, forKey: .version)
+        self.protocolVersion = try container.decode(String.self, forKey: .protocolVersion)
+        self.livekitURL = try container.decodeIfPresent(String.self, forKey: .livekitURL)
+        self.rootChannelID = try container.decode(String.self, forKey: .rootChannelID)
+        self.channelCount = try container.decode(Int.self, forKey: .channelCount)
+        self.mcpEndpoint = try container.decodeIfPresent(String.self, forKey: .mcpEndpoint)
+        self.serverLoopbackEnabled = try container.decodeIfPresent(Bool.self, forKey: .serverLoopbackEnabled)
     }
 }
 

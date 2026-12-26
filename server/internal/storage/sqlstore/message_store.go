@@ -1145,6 +1145,117 @@ func (s *MessageStore) GetDirectReadCursor(identity, peerIdentity string) (messa
 	}, nil
 }
 
+// ListDirectConversations returns the caller's direct-message conversation
+// summaries sorted by last_message_at DESC, peer_identity ASC.
+func (s *MessageStore) ListDirectConversations(identity string, limit int) ([]message.DirectConversation, error) {
+	id, err := validateMsgIdentity("identity", identity, true)
+	if err != nil {
+		return nil, err
+	}
+	normLimit, err := normalizeMsgListLimit(limit)
+	if err != nil {
+		return nil, err
+	}
+
+	ctx := context.Background()
+	cursorSeqByPeer := make(map[string]uint64)
+	curRows, err := s.db.QueryContext(ctx, s.dialect.Rebind(`
+		SELECT c.peer_identity, COALESCE(m.seq, 0)
+		FROM dm_read_cursors c
+		LEFT JOIN messages m
+		  ON m.id = c.last_read_message_id
+		 AND m.scope = 'direct'
+		 AND ((m.sender_identity = c.identity AND m.recipient_identity = c.peer_identity)
+		   OR (m.sender_identity = c.peer_identity AND m.recipient_identity = c.identity))
+		WHERE c.identity = ?
+	`), id)
+	if err != nil {
+		return nil, fmt.Errorf("query direct read cursors: %w", err)
+	}
+	for curRows.Next() {
+		var (
+			peer string
+			seq  uint64
+		)
+		if err := curRows.Scan(&peer, &seq); err != nil {
+			_ = curRows.Close()
+			return nil, fmt.Errorf("scan direct read cursor: %w", err)
+		}
+		cursorSeqByPeer[peer] = seq
+	}
+	if err := curRows.Close(); err != nil {
+		return nil, err
+	}
+	if err := curRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate direct read cursors: %w", err)
+	}
+
+	msgRows, err := s.db.QueryContext(ctx, s.dialect.Rebind(`
+		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
+		FROM messages
+		WHERE scope = 'direct'
+		  AND (sender_identity = ? OR recipient_identity = ?)
+		ORDER BY seq DESC
+	`), id, id)
+	if err != nil {
+		return nil, fmt.Errorf("list direct conversations: %w", err)
+	}
+
+	latestByPeer := make(map[string]message.Message)
+	unreadByPeer := make(map[string]int)
+	for msgRows.Next() {
+		m, err := scanMessage(msgRows)
+		if err != nil {
+			_ = msgRows.Close()
+			return nil, err
+		}
+		var peer string
+		if m.SenderIdentity == id {
+			peer = m.RecipientIdentity
+		} else {
+			peer = m.SenderIdentity
+		}
+		if _, exists := latestByPeer[peer]; !exists {
+			latestByPeer[peer] = m
+		}
+		if m.SenderIdentity == peer && m.RecipientIdentity == id && m.Seq > cursorSeqByPeer[peer] {
+			unreadByPeer[peer]++
+		}
+	}
+	if err := msgRows.Close(); err != nil {
+		return nil, err
+	}
+	if err := msgRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate direct conversations: %w", err)
+	}
+
+	out := make([]message.DirectConversation, 0, len(latestByPeer))
+	for peer, lastMsg := range latestByPeer {
+		out = append(out, message.DirectConversation{
+			PeerIdentity:              peer,
+			LastMessageID:             lastMsg.ID,
+			LastMessageSeq:            lastMsg.Seq,
+			LastMessagePreview:        message.FormatDirectMessagePreview(lastMsg),
+			LastMessageSenderIdentity: lastMsg.SenderIdentity,
+			LastMessageAt:             lastMsg.CreatedAt,
+			UnreadCount:               unreadByPeer[peer],
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		ti, tj := out[i].LastMessageAt.UTC(), out[j].LastMessageAt.UTC()
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return out[i].PeerIdentity < out[j].PeerIdentity
+	})
+	if len(out) > normLimit {
+		out = out[:normLimit]
+	}
+	return out, nil
+}
+
 type queryRower interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }

@@ -557,6 +557,63 @@ func runStoreContractSuite(t *testing.T, s storeSuite) {
 		if dmMention.MentionAll || len(dmMention.MentionIdentities) != 1 || dmMention.MentionIdentities[0] != "bob" {
 			t.Fatalf("unexpected DM mention_identities: %+v", dmMention)
 		}
+
+		// ListDirectConversations: empty slice (not nil), ordering (last_message_at DESC, peer_identity ASC),
+		// limit enforcement, attachment-only "[Image]" preview, UTF-8-safe truncation, and unread counts.
+		emptyConvs, err := s.messages.ListDirectConversations("nobody", 0)
+		if err != nil || emptyConvs == nil || len(emptyConvs) != 0 {
+			t.Fatalf("expected non-nil empty slice for nobody inbox, got %#v err=%v", emptyConvs, err)
+		}
+		if _, err := s.messages.ListDirectConversations("alice", -1); !errors.Is(err, message.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for limit=-1, got %v", err)
+		}
+		if _, err := s.messages.ListDirectConversations("alice", 101); !errors.Is(err, message.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for limit=101, got %v", err)
+		}
+
+		s.advanceClock(time.Second)
+		if _, _, err := s.messages.Create(message.CreateInput{
+			ClientMsgID:       "99999999-9999-4999-8999-999999999991",
+			Scope:             message.ScopeDirect,
+			SenderIdentity:    "carol",
+			RecipientIdentity: "alice",
+			AttachmentIDs:     []string{"att-1"},
+		}); err != nil {
+			t.Fatalf("Create attachment-only DM failed: %v", err)
+		}
+		// Same timestamp tie-break: "alpha" < "carol".
+		if _, _, err := s.messages.Create(message.CreateInput{
+			ClientMsgID:       "99999999-9999-4999-8999-999999999992",
+			Scope:             message.ScopeDirect,
+			SenderIdentity:    "alpha",
+			RecipientIdentity: "alice",
+			Body:              "  " + strings.Repeat("你", 140) + "\n  extra ",
+		}); err != nil {
+			t.Fatalf("Create long UTF-8 DM failed: %v", err)
+		}
+		convs, err := s.messages.ListDirectConversations("alice", 0)
+		if err != nil {
+			t.Fatalf("ListDirectConversations alice failed: %v", err)
+		}
+		if len(convs) != 3 {
+			t.Fatalf("expected 3 conversations for alice, got %d: %+v", len(convs), convs)
+		}
+		if convs[0].PeerIdentity != "alpha" || len([]rune(convs[0].LastMessagePreview)) != message.MaxDirectPreviewRunes || convs[0].UnreadCount != 1 {
+			t.Fatalf("unexpected convs[0]: %+v", convs[0])
+		}
+		if convs[1].PeerIdentity != "carol" || convs[1].LastMessagePreview != "[Image]" || convs[1].UnreadCount != 1 {
+			t.Fatalf("unexpected convs[1]: %+v", convs[1])
+		}
+		if convs[2].PeerIdentity != "bob" || convs[2].LastMessageID != dmMention.ID || convs[2].UnreadCount != 0 {
+			t.Fatalf("unexpected convs[2]: %+v", convs[2])
+		}
+		if _, _, err := s.messages.SetDirectReadCursor("alice", "carol", convs[1].LastMessageID); err != nil {
+			t.Fatalf("SetDirectReadCursor carol failed: %v", err)
+		}
+		convsAfterRead, err := s.messages.ListDirectConversations("alice", 2)
+		if err != nil || len(convsAfterRead) != 2 || convsAfterRead[1].PeerIdentity != "carol" || convsAfterRead[1].UnreadCount != 0 {
+			t.Fatalf("ListDirectConversations after read failed: %+v err=%v", convsAfterRead, err)
+		}
 	})
 }
 

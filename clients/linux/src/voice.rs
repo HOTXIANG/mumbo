@@ -604,6 +604,32 @@ pub trait VoiceTransport: Send {
         Ok(())
     }
 
+    /// Prepares non-capturing audio preferences/quality state ahead of channel
+    /// media connect (never opens microphone or capture hardware while idle).
+    /// Returns elapsed duration in milliseconds.
+    fn prepare_audio_for_join(
+        &mut self,
+        target_bitrate_bps: Option<u64>,
+        hi_res_audio: bool,
+        auto_gain_control: bool,
+    ) -> Result<u64, VoiceError> {
+        let start = std::time::Instant::now();
+        self.set_audio_quality(target_bitrate_bps, hi_res_audio, auto_gain_control)?;
+        Ok(start.elapsed().as_millis() as u64)
+    }
+
+    /// Returns elapsed duration in ms of the most recent non-capturing audio
+    /// prep step (if recorded by the transport).
+    fn last_prep_ms(&self) -> Option<u64> {
+        None
+    }
+
+    /// Returns elapsed duration in ms of the most recent media connect or warm
+    /// channel switch (if recorded by the transport).
+    fn last_media_connect_ms(&self) -> Option<u64> {
+        None
+    }
+
     /// Updates transmit mode and post-VAD gate state used by
     /// [`mumbo_voice::resolve_local_speaking`].
     fn set_local_speaking_context(
@@ -688,6 +714,10 @@ pub struct MockVoiceTransport {
     allow_screen_share: bool,
     warm_switch_count: u64,
     disconnect_count: u64,
+    last_prep_ms: Option<u64>,
+    last_media_connect_ms: Option<u64>,
+    prep_call_count: u64,
+    audio_quality_call_count: u64,
 }
 
 impl Default for MockVoiceTransport {
@@ -717,6 +747,10 @@ impl Default for MockVoiceTransport {
             allow_screen_share: false,
             warm_switch_count: 0,
             disconnect_count: 0,
+            last_prep_ms: None,
+            last_media_connect_ms: None,
+            prep_call_count: 0,
+            audio_quality_call_count: 0,
         }
     }
 }
@@ -725,6 +759,16 @@ impl MockVoiceTransport {
     /// Creates a disconnected mock voice transport.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the number of `prepare_audio_for_join` calls observed by this mock.
+    pub fn prep_call_count(&self) -> u64 {
+        self.prep_call_count
+    }
+
+    /// Returns the number of `set_audio_quality` calls observed by this mock.
+    pub fn audio_quality_call_count(&self) -> u64 {
+        self.audio_quality_call_count
     }
 
     /// Seeds a remote video track into the offline mock video stage controller.
@@ -901,6 +945,7 @@ impl VoiceTransport for MockVoiceTransport {
     }
 
     fn connect(&mut self, token: &JoinTokenResponse) -> Result<(), VoiceError> {
+        let start = std::time::Instant::now();
         validate_join_token(token)?;
 
         self.mic_preview.force_stop();
@@ -933,6 +978,7 @@ impl VoiceTransport for MockVoiceTransport {
             is_deafened: self.is_deafened,
             is_local: true,
         });
+        self.last_media_connect_ms = Some(start.elapsed().as_millis() as u64);
         Ok(())
     }
 
@@ -1159,10 +1205,33 @@ impl VoiceTransport for MockVoiceTransport {
         hi_res_audio: bool,
         auto_gain_control: bool,
     ) -> Result<(), VoiceError> {
+        self.audio_quality_call_count = self.audio_quality_call_count.saturating_add(1);
         self.target_bitrate_bps = target_bitrate_bps.map(mumbo_voice::clamp_bitrate_bps);
         self.hi_res_audio = hi_res_audio;
         self.auto_gain_control = auto_gain_control;
         Ok(())
+    }
+
+    fn prepare_audio_for_join(
+        &mut self,
+        target_bitrate_bps: Option<u64>,
+        hi_res_audio: bool,
+        auto_gain_control: bool,
+    ) -> Result<u64, VoiceError> {
+        let start = std::time::Instant::now();
+        self.prep_call_count = self.prep_call_count.saturating_add(1);
+        self.set_audio_quality(target_bitrate_bps, hi_res_audio, auto_gain_control)?;
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        self.last_prep_ms = Some(elapsed_ms);
+        Ok(elapsed_ms)
+    }
+
+    fn last_prep_ms(&self) -> Option<u64> {
+        self.last_prep_ms
+    }
+
+    fn last_media_connect_ms(&self) -> Option<u64> {
+        self.last_media_connect_ms
     }
 
     fn live_tracks_snapshot(&self) -> LiveTracksSnapshot {
@@ -1305,6 +1374,8 @@ pub struct DesktopVoiceAdapter {
     target_bitrate_bps: Option<u64>,
     hi_res_audio: bool,
     auto_gain_control: bool,
+    last_prep_ms: Option<u64>,
+    last_media_connect_ms: Option<u64>,
     participants: Vec<ParticipantState>,
 }
 
@@ -1351,6 +1422,8 @@ impl DesktopVoiceAdapter {
             target_bitrate_bps: Some(mumbo_voice::DEFAULT_VOICE_BITRATE_BPS),
             hi_res_audio: false,
             auto_gain_control: true,
+            last_prep_ms: None,
+            last_media_connect_ms: None,
             participants: Vec::new(),
         }
     }
@@ -1374,6 +1447,8 @@ impl DesktopVoiceAdapter {
             target_bitrate_bps: Some(mumbo_voice::DEFAULT_VOICE_BITRATE_BPS),
             hi_res_audio: false,
             auto_gain_control: true,
+            last_prep_ms: None,
+            last_media_connect_ms: None,
             participants: Vec::new(),
         }
     }
@@ -1545,9 +1620,11 @@ impl VoiceTransport for DesktopVoiceAdapter {
         }
 
         let (params, options) = self.build_join_params_and_options(token);
+        let connect_start = std::time::Instant::now();
         self.inner
             .connect(params, options)
             .map_err(map_livekit_voice_error)?;
+        self.last_media_connect_ms = Some(connect_start.elapsed().as_millis() as u64);
         self.sync_from_inner();
         Ok(())
     }
@@ -1601,10 +1678,12 @@ impl VoiceTransport for DesktopVoiceAdapter {
             return Ok(false);
         }
         let (params, options) = self.build_join_params_and_options(token);
+        let switch_start = std::time::Instant::now();
         let result = self
             .inner
             .switch_channel_warm(generation, params, options)
             .map_err(map_livekit_voice_error);
+        self.last_media_connect_ms = Some(switch_start.elapsed().as_millis() as u64);
         self.sync_from_inner();
         result
     }
@@ -1831,6 +1910,27 @@ impl VoiceTransport for DesktopVoiceAdapter {
         self.inner
             .set_audio_quality(clamped, hi_res_audio, auto_gain_control)
             .map_err(|err| VoiceError::Transport(err.to_string()))
+    }
+
+    fn prepare_audio_for_join(
+        &mut self,
+        target_bitrate_bps: Option<u64>,
+        hi_res_audio: bool,
+        auto_gain_control: bool,
+    ) -> Result<u64, VoiceError> {
+        let start = std::time::Instant::now();
+        self.set_audio_quality(target_bitrate_bps, hi_res_audio, auto_gain_control)?;
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        self.last_prep_ms = Some(elapsed_ms);
+        Ok(elapsed_ms)
+    }
+
+    fn last_prep_ms(&self) -> Option<u64> {
+        self.last_prep_ms
+    }
+
+    fn last_media_connect_ms(&self) -> Option<u64> {
+        self.last_media_connect_ms
     }
 
     fn live_tracks_snapshot(&self) -> LiveTracksSnapshot {

@@ -589,6 +589,112 @@ public static class ReadReceiptCaptionFormatter
             : FormatChannelCaption(channelReaderCount);
 }
 
+/// <summary>
+/// Design tokens for who-read watermark avatar stacks, inline reader summaries,
+/// DM receipts, and the Reader Inspector flyout (<c>docs/ui-reference/read-receipts-who-read/</c>).
+/// Parity with Apple <c>MumboReadReceiptUIStyle</c>.
+/// </summary>
+public static class ReadReceiptUiTokens
+{
+    public const double MiniAvatarSize = 16.0;
+    public const double MiniAvatarOverlap = -4.0;
+    public const double MiniAvatarRingWidth = 1.5;
+    public const int MaxVisibleMiniAvatars = 5;
+    public const double OverflowCapsuleHeight = 16.0;
+    public const double OverflowCapsuleMinWidth = 20.0;
+    public const double OverflowCapsuleHorizontalPadding = 4.0;
+    public const double OverflowCapsuleFontSize = 9.0;
+    public const double InspectorAvatarSize = 28.0;
+    public const double PopoverWidth = 280.0;
+    public const double PopoverMaxHeight = 340.0;
+    public const double InspectorHorizontalPadding = 14.0;
+    public const double InspectorVerticalPadding = 12.0;
+    public const double InspectorRowSpacing = 8.0;
+    public const double InspectorSectionSpacing = 12.0;
+}
+
+/// <summary>Sliced mini-avatar stack result bounding visible avatars to <see cref="ReadReceiptUiTokens.MaxVisibleMiniAvatars"/>.</summary>
+public readonly record struct ReaderAvatarStackSlice(
+    IReadOnlyList<MessageReader> Visible,
+    int OverflowCount);
+
+/// <summary>Pure stack-slice helper matching Apple <c>MumboReaderAvatarStackMetrics</c>.</summary>
+public static class ReaderAvatarStackMetrics
+{
+    public static ReaderAvatarStackSlice Slice(
+        IReadOnlyList<MessageReader>? readers,
+        int maxVisible = ReadReceiptUiTokens.MaxVisibleMiniAvatars)
+    {
+        if (readers is null || readers.Count == 0)
+        {
+            return new ReaderAvatarStackSlice([], 0);
+        }
+
+        int cap = Math.Max(1, maxVisible);
+        if (readers.Count <= cap)
+        {
+            return new ReaderAvatarStackSlice(readers, 0);
+        }
+
+        var visible = new MessageReader[cap];
+        for (int i = 0; i < cap; i++)
+        {
+            visible[i] = readers[i];
+        }
+
+        return new ReaderAvatarStackSlice(visible, readers.Count - cap);
+    }
+}
+
+/// <summary>
+/// Deterministic 6-color WCAG AA (<c>&gt;= 4.5:1</c> with white text in Light and Dark)
+/// initial-letter fallback palette matching Apple <c>MumboAvatarView.initialFallbackColor</c>.
+/// Rendered strictly at 100% opacity.
+/// </summary>
+public static class AvatarFallbackStyle
+{
+    public static IReadOnlyList<(byte R, byte G, byte B)> Palette { get; } =
+    [
+        (0x1E, 0x62, 0xD0), // #1E62D0
+        (0x2E, 0x7D, 0x32), // #2E7D32
+        (0x6A, 0x1B, 0x9A), // #6A1B9A
+        (0xB7, 0x47, 0x2A), // #B7472A
+        (0x00, 0x69, 0x5C), // #00695C
+        (0x45, 0x5A, 0x64), // #455A64
+    ];
+
+    public static (byte R, byte G, byte B) GetColorForSeed(string? seed)
+    {
+        string value = seed ?? string.Empty;
+        byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(value);
+        ulong hash = 1469598103934665603UL;
+        foreach (byte b in utf8)
+        {
+            hash ^= b;
+            hash *= 1099511628211UL;
+        }
+
+        return Palette[(int)(hash % (ulong)Palette.Count)];
+    }
+
+    public static string GetInitialCharacter(string? displayName, string? fallbackIdentity = null)
+    {
+        string? name = ReadReceiptPolicy.NonEmptyTrimmed(displayName);
+        if (name is not null)
+        {
+            return char.ToUpperInvariant(name[0]).ToString();
+        }
+
+        string? fallback = ReadReceiptPolicy.NonEmptyTrimmed(fallbackIdentity);
+        if (fallback is not null)
+        {
+            return char.ToUpperInvariant(fallback[0]).ToString();
+        }
+
+        return "?";
+    }
+}
+
 /// <summary>Pure layout helpers for the iMessage v2 composer bar (<c>docs/ui-reference/imessage-chat-v2/</c>).</summary>
 public static class ComposerLayoutHelper
 {

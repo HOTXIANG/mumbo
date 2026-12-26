@@ -79,24 +79,26 @@ use crate::live_stage_view::{
 };
 use crate::photo_stack::{build_media_group, widget_bounds_in_window, PhotoStackOptions};
 use crate::read_receipts::{
-    format_dm_receipt_label, format_read_timestamp_utc_hhmm, format_reader_summary_localized,
-    initial_character, initial_fallback_css_class, inspector_empty_label, inspector_hint_label,
-    inspector_read_header, inspector_unread_header, menu_read_by_label, slice_avatar_stack,
-    AvatarCache, AvatarCacheKey, ReaderInspectorModel, ReaderLocale, INSPECTOR_AVATAR_SIZE,
-    INSPECTOR_H_PADDING, INSPECTOR_ROW_SPACING, INSPECTOR_SECTION_SPACING, INSPECTOR_V_PADDING,
+    etags_match, format_dm_receipt_label, format_read_timestamp_utc_hhmm,
+    format_reader_summary_localized, initial_character, initial_fallback_css_class,
+    inspector_empty_label, inspector_hint_label, inspector_read_header, inspector_unread_header,
+    menu_read_by_label, normalize_etag, slice_avatar_stack, AvatarCache, AvatarCacheKey,
+    ReaderInspectorModel, ReaderLocale, INSPECTOR_AVATAR_SIZE, INSPECTOR_H_PADDING,
+    INSPECTOR_ROW_SPACING, INSPECTOR_SECTION_SPACING, INSPECTOR_V_PADDING,
     MAX_VISIBLE_MINI_AVATARS, MINI_AVATAR_SIZE, MINI_AVATAR_STEP, OVERFLOW_CAPSULE_HEIGHT,
     OVERFLOW_CAPSULE_MIN_WIDTH, POPOVER_MAX_HEIGHT, POPOVER_WIDTH,
 };
 use crate::state::{
     derive_tray_menu_state, describe_move_error, device_picker_selection,
-    execute_participant_move_with_fallback, format_bitrate_tier_label, format_dbfs_percent_label,
-    format_user_count, format_volume_percent, move_error_needs_password_prompt,
-    participant_move_scope_matches, ping_quality_class, resolve_participant_move_action,
-    selectable_bitrate_tiers_bps, should_show_message_header, system_default_display_label,
-    AppearanceMode, ChannelMessage, DraggedParticipant, MoveScopeGuard, MumboSessionState,
-    ParticipantMoveAction, PreferencesTab, ServerBookmark, SessionError, SessionSnapshot,
-    SidebarSearchState, ToastMessage, ToastSeverity, TrayVoiceStatus, VadDetectionMode,
-    MAX_VAD_HOLD_MS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX, SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
+    execute_participant_move_with_fallback, fetch_connect_bundle, format_bitrate_tier_label,
+    format_dbfs_percent_label, format_user_count, format_volume_percent,
+    move_error_needs_password_prompt, participant_move_scope_matches, ping_quality_class,
+    resolve_participant_move_action, selectable_bitrate_tiers_bps, should_show_message_header,
+    system_default_display_label, AppearanceMode, ChannelMessage, DraggedParticipant,
+    MoveScopeGuard, MumboSessionState, ParticipantMoveAction, PreferencesTab, ServerBookmark,
+    SessionError, SessionSnapshot, SidebarSearchState, ToastMessage, ToastSeverity,
+    TrayVoiceStatus, VadDetectionMode, MAX_VAD_HOLD_MS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
+    SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
 };
 use crate::voice::{
     default_voice_transport, sanitize_switch_error, ChannelSwitchPhase, LoopbackMode,
@@ -2928,31 +2930,59 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
         } else {
             bookmark.display_name.clone()
         };
-        let token_res = client.request_join_token(
-            &channel_id,
-            &JoinTokenRequest {
-                identity: bookmark.identity,
-                display_name,
-                metadata: String::new(),
-                password: None,
-                passphrase: None,
-            },
-        );
-        let update = match session.lock() {
+        let (token_res, token_mint_ms, _prep_res) = std::thread::scope(|scope| {
+            let session_ref = &session;
+            let prep_handle = scope.spawn(move || {
+                if let Ok(mut g) = session_ref.lock() {
+                    if g.connection_epoch() == epoch && g.is_switch_generation_current(gen) {
+                        return Some(g.prepare_audio_for_join());
+                    }
+                }
+                None
+            });
+            let tok_start = Instant::now();
+            let tok = client.request_join_token_with_timing(
+                &channel_id,
+                &JoinTokenRequest {
+                    identity: bookmark.identity,
+                    display_name,
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                },
+            );
+            let tok_ms = tok_start.elapsed().as_millis() as u64;
+            let prep = prep_handle.join().ok().flatten();
+            (tok, tok_ms, prep)
+        });
+        let (ready_update, should_enable_tx) = match session.lock() {
             Ok(mut guard) => {
                 if guard.connection_epoch() != epoch || !guard.is_switch_generation_current(gen) {
                     return;
                 }
-                let toast = match token_res {
-                    Ok(token) => {
+                match token_res {
+                    Ok((token, server_timing)) => {
+                        guard.record_server_timing(server_timing, token_mint_ms);
                         match guard.apply_join_token_for_generation(gen, &channel_id, &token) {
-                            Ok(true) => guard.take_latest_toast(),
+                            Ok(true) => (
+                                UiUpdate {
+                                    snapshot: guard.snapshot(),
+                                    toast: guard.take_latest_toast(),
+                                },
+                                true,
+                            ),
                             Ok(false) => return,
-                            Err(err) => Some(ToastMessage {
-                                title: "Switch failed".to_string(),
-                                message: sanitize_switch_error(&err.to_string()),
-                                severity: ToastSeverity::Error,
-                            }),
+                            Err(err) => (
+                                UiUpdate {
+                                    snapshot: guard.snapshot(),
+                                    toast: Some(ToastMessage {
+                                        title: "Switch failed".to_string(),
+                                        message: sanitize_switch_error(&err.to_string()),
+                                        severity: ToastSeverity::Error,
+                                    }),
+                                },
+                                false,
+                            ),
                         }
                     }
                     Err(err) => {
@@ -2960,21 +2990,50 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
                         if !guard.fail_channel_switch(gen, &redacted) {
                             return;
                         }
-                        Some(ToastMessage {
-                            title: "Switch failed".to_string(),
-                            message: redacted,
-                            severity: ToastSeverity::Error,
-                        })
+                        (
+                            UiUpdate {
+                                snapshot: guard.snapshot(),
+                                toast: Some(ToastMessage {
+                                    title: "Switch failed".to_string(),
+                                    message: redacted,
+                                    severity: ToastSeverity::Error,
+                                }),
+                            },
+                            false,
+                        )
                     }
-                };
-                UiUpdate {
-                    snapshot: guard.snapshot(),
-                    toast,
                 }
             }
             Err(_) => return,
         };
-        let _ = tx.send(update);
+        let _ = tx.send(ready_update);
+        if should_enable_tx {
+            let followup = match session.lock() {
+                Ok(mut guard) => {
+                    match guard.enable_post_connect_transmit_for_generation(epoch, gen) {
+                        Ok(true) => Some(UiUpdate {
+                            snapshot: guard.snapshot(),
+                            toast: None,
+                        }),
+                        Ok(false) => None,
+                        Err(err) => Some(UiUpdate {
+                            snapshot: guard.snapshot(),
+                            toast: guard.take_latest_toast().or_else(|| {
+                                Some(ToastMessage {
+                                    title: "Microphone failed".to_string(),
+                                    message: sanitize_switch_error(&err.to_string()),
+                                    severity: ToastSeverity::Warning,
+                                })
+                            }),
+                        }),
+                    }
+                }
+                Err(_) => None,
+            };
+            if let Some(update) = followup {
+                let _ = tx.send(update);
+            }
+        }
     });
 }
 
@@ -3690,12 +3749,7 @@ fn initiate_connect(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
         let mut connected_sse: Option<(MumboApiClient, u64, u64, Option<String>)> = None;
         let result = (|| -> Result<(), SessionError> {
             let client = MumboApiClient::new(&bookmark.base_url)?;
-            let start = Instant::now();
-            let _ = client.health()?;
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-            let (info, server_caps) = client.server_info_with_capabilities()?;
-            let meta = client.list_channels_with_metadata(None)?;
-            let presence = client.list_presence().unwrap_or_default();
+            let bundle = fetch_connect_bundle(&client, &bookmark, None)?;
 
             let mut guard = match session.lock() {
                 Ok(g) => g,
@@ -3704,15 +3758,16 @@ fn initiate_connect(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
             guard.apply_connected(
                 client.clone(),
                 bookmark,
-                info,
-                meta.channels,
-                presence,
-                elapsed_ms,
+                bundle.info,
+                bundle.channels_meta.channels,
+                bundle.presence,
+                bundle.health_rtt_ms,
             )?;
-            guard.set_server_capabilities(server_caps);
-            guard.set_channel_capabilities(meta.capabilities);
-            guard.set_channel_move_permissions(meta.move_permissions);
-            guard.apply_channel_read_summaries(&meta.read_summaries);
+            guard.record_connect_timing_ms(bundle.total_connect_ms);
+            guard.set_server_capabilities(bundle.server_caps);
+            guard.set_channel_capabilities(bundle.channels_meta.capabilities);
+            guard.set_channel_move_permissions(bundle.channels_meta.move_permissions);
+            guard.apply_channel_read_summaries(&bundle.channels_meta.read_summaries);
             connected_sse = Some((
                 client,
                 guard.connection_epoch(),
@@ -6668,6 +6723,14 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                     .as_deref()
                     .is_some_and(|sid| watermarks.contains_key(sid))
         });
+        let latest_read_dm_outgoing_idx = snapshot.messages.iter().rposition(|m| {
+            !m.is_system
+                && m.is_direct
+                && m.is_local
+                && m.direct_peer
+                    .as_deref()
+                    .is_some_and(|peer| snapshot.is_direct_message_read_by_peer(peer, m))
+        });
         let locale = ctx.reader_locale;
         let mut prev: Option<&ChannelMessage> = None;
         let mut prev_non_system: Option<&ChannelMessage> = None;
@@ -6919,11 +6982,8 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
 
             let target_opt = inspected_target_for_message(msg);
             if msg.is_direct {
-                let is_dm_read = msg
-                    .direct_peer
-                    .as_deref()
-                    .is_some_and(|peer| snapshot.is_direct_message_read_by_peer(peer, msg));
-                if is_dm_read {
+                let show_dm_read = msg.is_local && latest_read_dm_outgoing_idx == Some(idx);
+                if show_dm_read {
                     if let (Some(peer), Some(target)) =
                         (msg.direct_peer.as_deref(), target_opt.clone())
                     {
@@ -6961,16 +7021,8 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                             btn.set_tooltip_text(Some(inspector_hint_label(locale)));
                             let a11y_label = format!("{display_name}, {dm_label}");
                             btn.update_property(&[gtk::accessible::Property::Label(&a11y_label)]);
-                            btn.set_halign(if msg.is_local {
-                                gtk::Align::End
-                            } else {
-                                gtk::Align::Start
-                            });
-                            if msg.is_local {
-                                btn.set_margin_end(TAIL_WIDTH);
-                            } else {
-                                btn.set_margin_start(TAIL_WIDTH);
-                            }
+                            btn.set_halign(gtk::Align::End);
+                            btn.set_margin_end(TAIL_WIDTH);
                             wire_reader_receipt_button(ctx, &btn, target);
                             group.append(&btn);
                         }
@@ -8443,11 +8495,12 @@ fn build_reader_avatar_widget(
 
     let local_id = snapshot.local_identity.as_deref().unwrap_or("");
     let cache_key = AvatarCacheKey::new(&snapshot.server_key, local_id, user_id);
-    let known_etag = avatar_etag.map(str::trim).filter(|s| !s.is_empty());
+    let known_etag = normalize_etag(avatar_etag);
+    let cached_entry = ctx.avatar_cache.get(&cache_key);
 
-    if let Some(entry) = ctx.avatar_cache.get(&cache_key) {
-        let etag_matches = match (known_etag, entry.etag.as_deref()) {
-            (Some(want), Some(have)) => want == have,
+    if let Some(entry) = cached_entry.as_ref() {
+        let etag_matches = match (known_etag.as_deref(), entry.etag.as_deref()) {
+            (Some(want), Some(have)) => etags_match(Some(want), Some(have)),
             (None, _) => true,
             (Some(_), None) => false,
         };
@@ -8472,12 +8525,26 @@ fn build_reader_avatar_widget(
         }
     }
 
+    // Only send `If-None-Match` when cached bytes actually exist locally; sending
+    // the remote `ReadCursor.avatar_etag` on a cold cache causes a 304 empty body.
+    let cached_bytes_for_304 = cached_entry.and_then(|e| {
+        if let (Some(bytes), Some(mime)) = (e.bytes, e.mime_type) {
+            Some((bytes, mime, e.etag))
+        } else {
+            None
+        }
+    });
+    let if_none_match_header = cached_bytes_for_304
+        .as_ref()
+        .and_then(|(_, _, etag)| etag.as_deref())
+        .map(|e| format!("\"{e}\""));
+
     let inflight_key = format!(
         "{}|{}|{}|{}",
         snapshot.server_key,
         local_id,
         user_id.trim(),
-        known_etag.unwrap_or("")
+        known_etag.as_deref().unwrap_or("")
     );
     if !ctx
         .avatar_in_flight
@@ -8491,7 +8558,7 @@ fn build_reader_avatar_widget(
     let cache = Arc::clone(&ctx.avatar_cache);
     let inflight = Rc::clone(&ctx.avatar_in_flight);
     let uid = user_id.trim().to_string();
-    let wanted_etag = known_etag.map(str::to_string);
+    let wanted_etag = known_etag;
     let container_weak = container.downgrade();
     let fallback_weak = fallback_lbl.downgrade();
     let color_class_static = color_class;
@@ -8523,7 +8590,7 @@ fn build_reader_avatar_widget(
 
     let (avatar_tx, avatar_rx) = mpsc::channel::<Option<(Vec<u8>, String)>>();
     std::thread::spawn(move || {
-        let res = client.fetch_user_avatar(&token, &uid, wanted_etag.as_deref());
+        let res = client.fetch_user_avatar(&token, &uid, if_none_match_header.as_deref());
         let still_current = session
             .lock()
             .map(|g| {
@@ -8544,7 +8611,7 @@ fn build_reader_avatar_widget(
                 mime_type,
                 etag,
             }) => {
-                let effective_etag = etag.or(wanted_etag);
+                let effective_etag = normalize_etag(etag.as_deref()).or(wanted_etag);
                 cache.insert_data(cache_key, bytes.clone(), mime_type.clone(), effective_etag);
                 let _ = avatar_tx.send(Some((bytes, mime_type)));
             }
@@ -8552,7 +8619,14 @@ fn build_reader_avatar_widget(
                 cache.insert_not_found(cache_key, wanted_etag);
                 let _ = avatar_tx.send(None);
             }
-            Ok(AvatarDownloadResult::NotModified) | Err(_) => {
+            Ok(AvatarDownloadResult::NotModified) => {
+                if let Some((bytes, mime_type, _)) = cached_bytes_for_304 {
+                    let _ = avatar_tx.send(Some((bytes, mime_type)));
+                } else {
+                    let _ = avatar_tx.send(None);
+                }
+            }
+            Err(_) => {
                 let _ = avatar_tx.send(None);
             }
         }

@@ -12,8 +12,8 @@ use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::vad::VadConfig;
 use mumbo_core::{
     build_channel_tree, flatten_channel_tree, watermark_readers_by_message, Channel, ChannelNode,
-    ChatMessage, CreateChannelRequest, FlatChannelEntry, JoinTokenRequest, MessageFormat,
-    MessageScope, PresenceParticipant, ServerInfo,
+    ChatMessage, CreateChannelRequest, FlatChannelEntry, JoinTokenRequest, JoinTokenResponse,
+    MessageFormat, MessageScope, PresenceParticipant, ServerInfo,
 };
 use mumbo_voice::{
     clamp_bitrate_bps, formatted_dbfs, AudioDeviceInfo, AudioDeviceList,
@@ -22,14 +22,16 @@ use mumbo_voice::{
 };
 
 use crate::api::{
-    channel_password_error, is_move_permission_denied, ApiError, ChannelLiveResponse,
-    ChannelPasswordError, ChannelReadCursorsResponse, ChannelReadSummary,
-    CreateLoopbackSessionRequest, CreateWhipIngressResponse, DecodedSseEvent,
+    channel_password_error, is_move_permission_denied, spawn_livekit_prewarm, ApiError,
+    ChannelLiveResponse, ChannelPasswordError, ChannelReadCursorsResponse, ChannelReadSummary,
+    ChannelsWithMetadata, CreateLoopbackSessionRequest, CreateWhipIngressResponse, DecodedSseEvent,
     DirectMessageListResponse, DirectReadCursor, DirectReadCursorResponse, HttpTransport,
     LiveStream, LiveStreamPreset, MoveChannelParticipantRequest, MoveChannelParticipantResponse,
     MumboApiClient, PeerReadReceipt, ReadCursor, ReadCursorScope,
 };
-pub use crate::api::{ChannelCapabilities, EffectivePermissions, ServerCapabilities};
+pub use crate::api::{
+    ChannelCapabilities, EffectivePermissions, ServerCapabilities, TokenServerTiming,
+};
 use crate::attachments::{
     is_valid_attachment_id, AttachmentResponse, CompressedImage, MessageDto, MessageListResponse,
     PendingAttachmentItem, PendingAttachmentStatus, MAX_ATTACHMENTS_PER_MESSAGE,
@@ -997,6 +999,174 @@ pub fn map_live_api_error(err: &ApiError) -> String {
     }
 }
 
+/// Privacy-safe per-phase join latency diagnostics (numeric milliseconds only).
+/// Never stores JWTs, identities, passwords, headers, or URL strings.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct JoinTimingDiagnostics {
+    pub server_connect_ms: Option<u64>,
+    pub token_mint_ms: Option<u64>,
+    pub server_acl_ms: Option<f64>,
+    pub server_conflict_ms: Option<f64>,
+    pub server_mint_ms: Option<f64>,
+    pub audio_prep_ms: Option<u64>,
+    pub media_connect_ms: Option<u64>,
+    pub mic_publish_ms: Option<u64>,
+    pub time_to_enter_ms: Option<u64>,
+    pub total_ready_ms: Option<u64>,
+}
+
+impl std::fmt::Display for JoinTimingDiagnostics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::with_capacity(10);
+        if let Some(v) = self.server_connect_ms {
+            parts.push(format!("connect={v}ms"));
+        }
+        if let Some(v) = self.token_mint_ms {
+            parts.push(format!("token={v}ms"));
+        }
+        if let Some(v) = self.server_acl_ms {
+            parts.push(format!("acl={v:.1}ms"));
+        }
+        if let Some(v) = self.server_conflict_ms {
+            parts.push(format!("conflict={v:.1}ms"));
+        }
+        if let Some(v) = self.server_mint_ms {
+            parts.push(format!("mint={v:.1}ms"));
+        }
+        if let Some(v) = self.audio_prep_ms {
+            parts.push(format!("prep={v}ms"));
+        }
+        if let Some(v) = self.media_connect_ms {
+            parts.push(format!("media={v}ms"));
+        }
+        if let Some(v) = self.mic_publish_ms {
+            parts.push(format!("mic={v}ms"));
+        }
+        if let Some(v) = self.time_to_enter_ms {
+            parts.push(format!("enter={v}ms"));
+        }
+        if let Some(v) = self.total_ready_ms {
+            parts.push(format!("ready={v}ms"));
+        }
+        if parts.is_empty() {
+            f.write_str("none")
+        } else {
+            f.write_str(&parts.join(" "))
+        }
+    }
+}
+
+/// Speculative join token result returned alongside [`ConnectBundle`].
+pub struct SpeculativeTokenFetch {
+    pub channel_id: String,
+    pub result: Result<(JoinTokenResponse, TokenServerTiming, u64), ApiError>,
+}
+
+/// Result of concurrently fetching control-plane connect state and launching
+/// best-effort LiveKit SFU DNS/TCP pre-warm.
+pub struct ConnectBundle {
+    pub info: ServerInfo,
+    pub server_caps: ServerCapabilities,
+    pub channels_meta: ChannelsWithMetadata,
+    pub presence: Vec<PresenceParticipant>,
+    pub health_rtt_ms: u64,
+    pub total_connect_ms: u64,
+    pub speculative_token: Option<SpeculativeTokenFetch>,
+}
+
+/// Fetches server health, server info, channel tree + metadata, presence, and
+/// an optional speculative auto-join token concurrently using `std::thread::scope`.
+///
+/// Kicks off non-blocking, bounded DNS/TCP pre-warm once `info.livekit_url` is
+/// received without blocking connect or leaking credentials.
+pub fn fetch_connect_bundle(
+    client: &MumboApiClient,
+    bookmark: &ServerBookmark,
+    auto_join_channel_id: Option<&str>,
+) -> Result<ConnectBundle, SessionError> {
+    let connect_start = Instant::now();
+    let auto_join_target = auto_join_channel_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let display_name = if bookmark.display_name.trim().is_empty() {
+        bookmark.identity.clone()
+    } else {
+        bookmark.display_name.clone()
+    };
+
+    let (health_res, info_res, channels_res, presence, speculative_token) =
+        std::thread::scope(|scope| {
+            let health_handle = scope.spawn(|| {
+                let start = Instant::now();
+                let res = client.health();
+                let rtt = start.elapsed().as_millis() as u64;
+                (res, rtt)
+            });
+            let info_handle = scope.spawn(|| {
+                let res = client.server_info_with_capabilities();
+                if let Ok((ref info, _)) = res {
+                    let _ = spawn_livekit_prewarm(info.livekit_url.clone());
+                }
+                res
+            });
+            let channels_handle = scope.spawn(|| client.list_channels_with_metadata(None));
+            let presence_handle = scope.spawn(|| client.list_presence().unwrap_or_default());
+            let token_handle = auto_join_target.as_deref().map(|target_id| {
+                let identity = bookmark.identity.clone();
+                let display = display_name.clone();
+                scope.spawn(move || {
+                    let start = Instant::now();
+                    let res = client
+                        .request_join_token_with_timing(
+                            target_id,
+                            &JoinTokenRequest {
+                                identity,
+                                display_name: display,
+                                metadata: String::new(),
+                                password: None,
+                                passphrase: None,
+                            },
+                        )
+                        .map(|(tok, timing)| (tok, timing, start.elapsed().as_millis() as u64));
+                    SpeculativeTokenFetch {
+                        channel_id: target_id.to_string(),
+                        result: res,
+                    }
+                })
+            });
+
+            let health_out = health_handle
+                .join()
+                .unwrap_or_else(|_| (Err(ApiError::Transport("health task panicked".into())), 0));
+            let info_out = info_handle
+                .join()
+                .unwrap_or_else(|_| Err(ApiError::Transport("server info task panicked".into())));
+            let channels_out = channels_handle
+                .join()
+                .unwrap_or_else(|_| Err(ApiError::Transport("channels task panicked".into())));
+            let presence_out = presence_handle.join().unwrap_or_default();
+            let token_out = token_handle.and_then(|h| h.join().ok());
+            (health_out, info_out, channels_out, presence_out, token_out)
+        });
+
+    let (health_status, health_rtt_ms) = health_res;
+    let _ = health_status?;
+    let (info, server_caps) = info_res?;
+    let channels_meta = channels_res?;
+    let total_connect_ms = connect_start.elapsed().as_millis() as u64;
+
+    Ok(ConnectBundle {
+        info,
+        server_caps,
+        channels_meta,
+        presence,
+        health_rtt_ms,
+        total_connect_ms,
+        speculative_token,
+    })
+}
+
 /// Snapshot of state consumed by GTK4 views and tests.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
@@ -1047,6 +1217,7 @@ pub struct SessionSnapshot {
     pub switch_status: ChannelSwitchStatus,
     pub switch_target_channel_name: Option<String>,
     pub is_refreshing: bool,
+    pub last_join_timing: JoinTimingDiagnostics,
     pub live_streams_by_channel: HashMap<String, Vec<LiveStream>>,
     pub live_config_by_channel: HashMap<String, ChannelLiveConfig>,
     pub watched_stream_id: Option<String>,
@@ -1630,6 +1801,8 @@ pub struct MumboSessionState {
     switch_status: ChannelSwitchStatus,
     switch_target_channel_name: Option<String>,
     is_refreshing: bool,
+    last_join_timing: JoinTimingDiagnostics,
+    switch_started_at: Option<Instant>,
     pending_attachments: Vec<PendingAttachmentItem>,
     attachment_metadata: HashMap<String, AttachmentResponse>,
     ptt_controller: PttHotkeyController,
@@ -1719,6 +1892,8 @@ impl MumboSessionState {
             switch_status: ChannelSwitchStatus::default(),
             switch_target_channel_name: None,
             is_refreshing: false,
+            last_join_timing: JoinTimingDiagnostics::default(),
+            switch_started_at: None,
             pending_attachments: Vec::new(),
             attachment_metadata: HashMap::new(),
             ptt_controller: PttHotkeyController::default(),
@@ -3191,19 +3366,159 @@ impl MumboSessionState {
 
     /// Connects to a Mumbo control-plane server and loads its channel tree.
     pub fn connect(&mut self, bookmark: ServerBookmark) -> Result<(), SessionError> {
-        let client = self.build_client(&bookmark.base_url)?;
-        let start = Instant::now();
-        let _ = client.health()?;
-        let elapsed_ms = start.elapsed().as_millis() as u64;
-
-        let (info, server_caps) = client.server_info_with_capabilities()?;
-        let (channels, capabilities) = client.list_channels_with_capabilities()?;
-        let presence = client.list_presence().unwrap_or_default();
-
-        self.apply_connected(client, bookmark, info, channels, presence, elapsed_ms)?;
-        self.set_server_capabilities(server_caps);
-        self.set_channel_capabilities(capabilities);
+        let _ = self.connect_with_auto_join(bookmark, None)?;
         Ok(())
+    }
+
+    /// Connects to a Mumbo control-plane server concurrently via
+    /// [`fetch_connect_bundle`] and optionally pipelines a speculative join
+    /// token request for an explicit saved/root `auto_join_channel_id`.
+    ///
+    /// Returns `Ok(true)` when auto-join succeeded and committed voice media,
+    /// or `Ok(false)` when idle browsing or when the speculative target fell
+    /// back safely (deleted, password-gated, or denied). Idle connect never
+    /// requests a token or touches microphone hardware.
+    pub fn connect_with_auto_join(
+        &mut self,
+        bookmark: ServerBookmark,
+        auto_join_channel_id: Option<&str>,
+    ) -> Result<bool, SessionError> {
+        let client = self.build_client(&bookmark.base_url)?;
+        let bundle = fetch_connect_bundle(&client, &bookmark, auto_join_channel_id)?;
+        let channel_exists = auto_join_channel_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|target| bundle.channels_meta.channels.iter().any(|c| c.id == target));
+
+        self.apply_connected(
+            client,
+            bookmark,
+            bundle.info,
+            bundle.channels_meta.channels,
+            bundle.presence,
+            bundle.health_rtt_ms,
+        )?;
+        self.record_connect_timing_ms(bundle.total_connect_ms);
+        self.set_server_capabilities(bundle.server_caps);
+        self.set_channel_capabilities(bundle.channels_meta.capabilities);
+        self.set_channel_move_permissions(bundle.channels_meta.move_permissions);
+        self.apply_channel_read_summaries(&bundle.channels_meta.read_summaries);
+
+        let Some(SpeculativeTokenFetch {
+            channel_id: target_id,
+            result: token_res,
+        }) = bundle.speculative_token
+        else {
+            return Ok(false);
+        };
+        if !channel_exists {
+            return Ok(false);
+        }
+        let Ok((token, server_timing, token_mint_ms)) = token_res else {
+            // Graceful fallback to connected browsing state when the target is
+            // deleted, password-gated, or unauthorized.
+            return Ok(false);
+        };
+        let gen = self.begin_channel_switch(&target_id);
+        let _ = self.prepare_audio_for_join();
+        self.record_server_timing(server_timing, token_mint_ms);
+        match self.apply_join_token_for_generation(gen, &target_id, &token) {
+            Ok(true) => {
+                let ch_name = self.display_name_for_channel(&target_id);
+                self.append_system_message(&target_id, format!("Joined voice ({ch_name})"));
+                Ok(true)
+            }
+            Ok(false) | Err(_) => Ok(false),
+        }
+    }
+
+    /// Returns the latest privacy-safe per-phase join latency diagnostics.
+    pub fn last_join_timing(&self) -> JoinTimingDiagnostics {
+        self.last_join_timing
+    }
+
+    /// Records the wall-clock control-plane connect duration (ms only).
+    pub fn record_connect_timing_ms(&mut self, server_connect_ms: u64) {
+        self.last_join_timing.server_connect_ms = Some(server_connect_ms);
+    }
+
+    /// Records parsed numeric `Server-Timing` durations and client token RTT.
+    pub fn record_server_timing(&mut self, timing: TokenServerTiming, token_mint_ms: u64) {
+        self.last_join_timing.token_mint_ms = Some(token_mint_ms);
+        self.last_join_timing.server_acl_ms = timing.acl_ms;
+        self.last_join_timing.server_conflict_ms = timing.conflict_ms;
+        self.last_join_timing.server_mint_ms = timing.mint_ms;
+    }
+
+    /// Records non-capturing audio preparation elapsed duration (ms only).
+    pub fn record_audio_prep_ms(&mut self, elapsed_ms: u64) {
+        self.last_join_timing.audio_prep_ms = Some(elapsed_ms);
+    }
+
+    /// Prepares non-capturing audio preferences/quality state ahead of or
+    /// overlapping token minting. Never starts microphone capture or preview.
+    pub fn prepare_audio_for_join(&mut self) -> Result<u64, SessionError> {
+        let elapsed_ms = self.voice.prepare_audio_for_join(
+            Some(self.audio_settings.audio_bitrate_bps),
+            self.audio_settings.hi_res_audio,
+            self.audio_settings.auto_gain_control,
+        )?;
+        let recorded = self.voice.last_prep_ms().unwrap_or(elapsed_ms);
+        self.last_join_timing.audio_prep_ms = Some(recorded);
+        Ok(recorded)
+    }
+
+    /// Enables post-connect microphone transmission asynchronously under
+    /// `(connection_epoch, switch_generation)` guard after `Ready` is reported.
+    ///
+    /// Returns `Ok(false)` safely when superseded, disconnected, muted,
+    /// deafened, or in Push-to-Talk mode. Surfaces redacted warnings on failure.
+    pub fn enable_post_connect_transmit_for_generation(
+        &mut self,
+        epoch: u64,
+        generation: u64,
+    ) -> Result<bool, SessionError> {
+        if self.connection_epoch != epoch
+            || generation == 0
+            || generation != self.switch_generation
+            || self.switch_status.phase != ChannelSwitchPhase::Ready
+            || !matches!(
+                self.voice.connection_state(),
+                VoiceConnectionState::Connected { .. }
+            )
+        {
+            return Ok(false);
+        }
+        if self.voice.is_muted()
+            || self.voice.is_deafened()
+            || self.transmit_mode != TransmitMode::VoiceActivity
+        {
+            return Ok(false);
+        }
+        let start = Instant::now();
+        let res = self.voice.set_transmitting(true);
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        self.last_join_timing.mic_publish_ms = Some(elapsed_ms);
+        match res {
+            Ok(()) => {
+                self.sync_local_speaking_context();
+                Ok(true)
+            }
+            Err(err) => {
+                let redacted = sanitize_switch_error(&err.to_string());
+                self.push_toast(
+                    "Microphone failed",
+                    redacted.clone(),
+                    ToastSeverity::Warning,
+                );
+                Err(SessionError::Voice(match err {
+                    VoiceError::InvalidToken(_) => VoiceError::InvalidToken(redacted),
+                    VoiceError::NotConnected => VoiceError::NotConnected,
+                    VoiceError::LimitExceeded(_) => VoiceError::LimitExceeded(redacted),
+                    VoiceError::Transport(_) => VoiceError::Transport(redacted),
+                }))
+            }
+        }
     }
 
     pub fn set_server_capabilities(&mut self, caps: ServerCapabilities) {
@@ -3365,6 +3680,11 @@ impl MumboSessionState {
         self.server_info = Some(info);
         self.presence = presence;
         self.latency_ms = Some(elapsed_ms);
+        self.last_join_timing = JoinTimingDiagnostics {
+            server_connect_ms: Some(elapsed_ms),
+            ..JoinTimingDiagnostics::default()
+        };
+        self.switch_started_at = None;
         self.is_connected = true;
         self.messages_by_channel.clear();
         self.pending_attachments.clear();
@@ -3453,6 +3773,11 @@ impl MumboSessionState {
         self.switch_generation = gen;
         self.active_switch_transport_gen = transport_gen;
         self.switch_target_channel_name = target_name;
+        self.switch_started_at = Some(Instant::now());
+        self.last_join_timing = JoinTimingDiagnostics {
+            server_connect_ms: self.last_join_timing.server_connect_ms,
+            ..JoinTimingDiagnostics::default()
+        };
         self.switch_status = ChannelSwitchStatus {
             phase: ChannelSwitchPhase::RequestingToken,
             switch_generation: gen,
@@ -4135,7 +4460,9 @@ impl MumboSessionState {
         }
         self.stop_loopback()?;
         self.force_stop_local_mic_preview();
-        self.sync_audio_quality_to_transport()?;
+        if self.last_join_timing.audio_prep_ms.is_none() {
+            let _ = self.prepare_audio_for_join()?;
+        }
 
         let same_server = self.voice.active_channel_id().is_some()
             && matches!(
@@ -4153,9 +4480,11 @@ impl MumboSessionState {
         self.switch_status.updated_at_ms = current_unix_ms();
 
         let prev_channel = self.voice.active_channel_id().map(str::to_string);
+        let media_start = Instant::now();
         let switch_res = self
             .voice
             .switch_channel_warm(self.active_switch_transport_gen, token);
+        let media_elapsed_ms = media_start.elapsed().as_millis() as u64;
         match switch_res {
             Ok(false) => Ok(false),
             Ok(true) => {
@@ -4172,6 +4501,15 @@ impl MumboSessionState {
                 self.selected_channel_id = Some(channel_id.to_string());
                 let transport_status = self.voice.channel_switch_status();
                 let display_name = self.display_name_for_channel(channel_id);
+                self.last_join_timing.media_connect_ms = self
+                    .voice
+                    .last_media_connect_ms()
+                    .or(Some(media_elapsed_ms));
+                let ready_ms = self
+                    .switch_started_at
+                    .map(|t| t.elapsed().as_millis() as u64);
+                self.last_join_timing.time_to_enter_ms = ready_ms;
+                self.last_join_timing.total_ready_ms = ready_ms;
                 self.active_switch_transport_gen = 0;
                 self.switch_status = ChannelSwitchStatus {
                     phase: ChannelSwitchPhase::Ready,
@@ -4249,6 +4587,8 @@ impl MumboSessionState {
         self.loopback_error = None;
         self.presence.clear();
         self.latency_ms = None;
+        self.last_join_timing = JoinTimingDiagnostics::default();
+        self.switch_started_at = None;
         self.is_connected = false;
         self.selected_channel_id = None;
         self.channel_capabilities.clear();
@@ -4344,7 +4684,9 @@ impl MumboSessionState {
             bookmark.display_name.clone()
         };
         let gen = self.begin_channel_switch(channel_id);
-        let token = match client.request_join_token(
+        let _ = self.prepare_audio_for_join();
+        let token_start = Instant::now();
+        let (token, server_timing) = match client.request_join_token_with_timing(
             channel_id,
             &JoinTokenRequest {
                 identity: bookmark.identity,
@@ -4354,13 +4696,15 @@ impl MumboSessionState {
                 passphrase: None,
             },
         ) {
-            Ok(tok) => tok,
+            Ok(res) => res,
             Err(err) => {
                 let redacted = sanitize_switch_error(&err.to_string());
                 self.fail_channel_switch(gen, &redacted);
                 return Err(SessionError::Api(err));
             }
         };
+        let token_mint_ms = token_start.elapsed().as_millis() as u64;
+        self.record_server_timing(server_timing, token_mint_ms);
         let committed = self.apply_join_token_for_generation(gen, channel_id, &token)?;
         if committed {
             let ch_name = self.display_name_for_channel(channel_id);
@@ -4505,6 +4849,7 @@ impl MumboSessionState {
             switch_status: self.switch_status.clone(),
             switch_target_channel_name: self.switch_target_channel_name.clone(),
             is_refreshing: self.is_refreshing,
+            last_join_timing: self.last_join_timing,
             live_streams_by_channel: self.live_streams_by_channel.clone(),
             live_config_by_channel: self.live_config_by_channel.clone(),
             watched_stream_id: self.watched_stream_id.clone(),
@@ -4642,12 +4987,35 @@ mod tests {
     }
 
     impl HttpTransport for QueueTransport {
-        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, ApiError> {
             let mut q = self.responses.lock().unwrap();
             if q.is_empty() {
                 return Err(ApiError::Transport("unexpected HTTP request".to_string()));
             }
-            Ok(q.remove(0))
+            // Match concurrent connect-phase endpoints by payload shape so
+            // `std::thread::scope` scheduling order cannot swap responses.
+            let matched = if request.method != "GET" {
+                None
+            } else if request.url.ends_with("/healthz") {
+                q.iter().position(|r| {
+                    std::str::from_utf8(&r.body).is_ok_and(|s| s.contains(r#""status""#))
+                })
+            } else if request.url.ends_with("/api/v1/server") {
+                q.iter().position(|r| {
+                    std::str::from_utf8(&r.body).is_ok_and(|s| s.contains(r#""root_channel_id""#))
+                })
+            } else if request.url.ends_with("/api/v1/channels") {
+                q.iter().position(|r| {
+                    std::str::from_utf8(&r.body).is_ok_and(|s| s.contains(r#""channels""#))
+                })
+            } else if request.url.ends_with("/api/v1/presence") {
+                q.iter().position(|r| {
+                    std::str::from_utf8(&r.body).is_ok_and(|s| s.contains(r#""participants""#))
+                })
+            } else {
+                None
+            };
+            Ok(q.remove(matched.unwrap_or(0)))
         }
     }
 
@@ -7345,5 +7713,345 @@ mod v3_chrome_tests {
                     body: Vec::new(),
                 }))
         }
+    }
+}
+
+#[cfg(test)]
+mod join_latency_tests {
+    use super::*;
+    use crate::api::{HttpRequest, HttpResponse};
+    use crate::voice::MockVoiceTransport;
+    use std::sync::Mutex;
+
+    fn json_resp(status: u16, body: &str) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn connect_fetches_health_server_channels_and_presence_concurrently() {
+        use std::sync::Barrier;
+
+        struct BarrierTransport {
+            barrier: Barrier,
+        }
+
+        impl HttpTransport for BarrierTransport {
+            fn send(&self, request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+                // Deadlocks/times out if connect executes these sequentially.
+                let _ = self.barrier.wait();
+                if request.url.ends_with("/healthz") {
+                    Ok(json_resp(200, r#"{"status":"ok"}"#))
+                } else if request.url.ends_with("/api/v1/server") {
+                    Ok(json_resp(
+                        200,
+                        r#"{"name":"Parallel","version":"0.1.0","protocol_version":"1","livekit_url":"","root_channel_id":"root","channel_count":1}"#,
+                    ))
+                } else if request.url.ends_with("/api/v1/channels") {
+                    Ok(json_resp(
+                        200,
+                        r#"{"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-24T00:00:00Z"}]}"#,
+                    ))
+                } else if request.url.ends_with("/api/v1/presence") {
+                    Ok(json_resp(200, r#"{"participants":[]}"#))
+                } else {
+                    Err(ApiError::Transport(
+                        "unexpected URL in parallel connect test".into(),
+                    ))
+                }
+            }
+        }
+
+        let transport = Arc::new(BarrierTransport {
+            barrier: Barrier::new(4),
+        });
+        let mut session = MumboSessionState::with_http_transport(
+            Box::new(MockVoiceTransport::new()),
+            Some(transport),
+        );
+        session
+            .connect(ServerBookmark::default_local())
+            .expect("concurrent connect succeeds");
+        assert!(session.is_connected());
+        assert!(session.active_channel_id().is_none());
+        assert!(!session.snapshot().local_mic_preview_active);
+        assert!(!session.snapshot().is_transmitting);
+        assert!(session.last_join_timing().server_connect_ms.is_some());
+    }
+
+    #[test]
+    fn speculative_auto_join_commits_when_allowed_and_falls_back_when_denied() {
+        let make_transport = |token_resp: HttpResponse| {
+            struct SpeculativeTransport {
+                token_resp: Mutex<Option<HttpResponse>>,
+                token_requests: Mutex<usize>,
+            }
+            impl HttpTransport for SpeculativeTransport {
+                fn send(&self, request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+                    if request.url.ends_with("/healthz") {
+                        Ok(json_resp(200, r#"{"status":"ok"}"#))
+                    } else if request.url.ends_with("/api/v1/server") {
+                        Ok(json_resp(
+                            200,
+                            r#"{"name":"Spec","version":"0.1.0","protocol_version":"1","livekit_url":"","root_channel_id":"root","channel_count":2}"#,
+                        ))
+                    } else if request.url.ends_with("/api/v1/channels") {
+                        Ok(json_resp(
+                            200,
+                            r#"{"channels":[
+                                {"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-24T00:00:00Z"},
+                                {"id":"vip","parent_id":"root","name":"VIP","description":"","position":1,"max_users":0,"room_name":"mumbo-vip","created_at":"2026-12-24T00:00:00Z"}
+                            ]}"#,
+                        ))
+                    } else if request.url.ends_with("/api/v1/presence") {
+                        Ok(json_resp(200, r#"{"participants":[]}"#))
+                    } else if request.url.ends_with("/token") {
+                        *self.token_requests.lock().unwrap() += 1;
+                        Ok(self.token_resp.lock().unwrap().take().expect("token resp"))
+                    } else {
+                        Err(ApiError::Transport("unexpected endpoint".into()))
+                    }
+                }
+            }
+            Arc::new(SpeculativeTransport {
+                token_resp: Mutex::new(Some(token_resp)),
+                token_requests: Mutex::new(0),
+            })
+        };
+
+        // 1. Success path records Server-Timing and enters Ready without touching mic preview.
+        let ok_http = make_transport(HttpResponse {
+            status: 200,
+            headers: vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                (
+                    "Server-Timing".to_string(),
+                    "acl;dur=1.5, conflict;dur=0.2, mint;dur=3.4".to_string(),
+                ),
+            ],
+            body: br#"{"url":"ws://127.0.0.1:7880?secret_query=1","token":"jwt-secret-val","channel_id":"root","room_name":"mumbo-root","identity":"alice-secret","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}"#.to_vec(),
+        });
+        let mut session = MumboSessionState::with_http_transport(
+            Box::new(MockVoiceTransport::new()),
+            Some(ok_http.clone()),
+        );
+        let joined = session
+            .connect_with_auto_join(ServerBookmark::default_local(), Some("root"))
+            .expect("speculative connect ok");
+        assert!(joined);
+        assert_eq!(*ok_http.token_requests.lock().unwrap(), 1);
+        assert_eq!(session.active_channel_id(), Some("root"));
+        assert!(!session.snapshot().local_mic_preview_active);
+        let diag = session.last_join_timing();
+        assert_eq!(diag.server_acl_ms, Some(1.5));
+        assert_eq!(diag.server_conflict_ms, Some(0.2));
+        assert_eq!(diag.server_mint_ms, Some(3.4));
+        assert!(diag.audio_prep_ms.is_some());
+        assert!(diag.media_connect_ms.is_some());
+        assert!(diag.time_to_enter_ms.is_some());
+        assert!(diag.total_ready_ms.is_some());
+        let rendered = format!("{diag} | {diag:?}");
+        for forbidden in ["jwt-secret-val", "alice-secret", "secret_query"] {
+            assert!(!rendered.contains(forbidden), "leaked {forbidden}");
+        }
+
+        // 2. Password-gated / unauthorized / deleted fallbacks stay connected in browsing state.
+        for (status, body) in [
+            (
+                403,
+                r#"{"error":{"code":"channel_password_required","message":"password required"}}"#,
+            ),
+            (
+                403,
+                r#"{"error":{"code":"permission_denied","message":"denied"}}"#,
+            ),
+            (404, r#"{"error":{"code":"not_found","message":"deleted"}}"#),
+        ] {
+            let deny_http = make_transport(json_resp(status, body));
+            let mut s = MumboSessionState::with_http_transport(
+                Box::new(MockVoiceTransport::new()),
+                Some(deny_http),
+            );
+            let joined = s
+                .connect_with_auto_join(ServerBookmark::default_local(), Some("vip"))
+                .expect("fallback stays connected");
+            assert!(!joined);
+            assert!(s.is_connected());
+            assert!(s.active_channel_id().is_none());
+            assert!(!s.snapshot().local_mic_preview_active);
+            assert!(!s.snapshot().is_transmitting);
+        }
+
+        // 3. Deleted channel missing from channel list discards even a 200 speculative token.
+        let missing_http = make_transport(json_resp(
+            200,
+            r#"{"url":"ws://127.0.0.1:7880","token":"jwt-stale","channel_id":"ghost","room_name":"mumbo-ghost","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}"#,
+        ));
+        let mut s = MumboSessionState::with_http_transport(
+            Box::new(MockVoiceTransport::new()),
+            Some(missing_http),
+        );
+        let joined = s
+            .connect_with_auto_join(ServerBookmark::default_local(), Some("ghost"))
+            .expect("missing channel falls back");
+        assert!(!joined);
+        assert!(s.is_connected());
+        assert!(s.active_channel_id().is_none());
+        assert!(s.active_join_token().is_none());
+    }
+
+    #[test]
+    fn post_connect_transmit_respects_epoch_generation_and_mode_guards() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let token = mumbo_core::JoinTokenResponse {
+            url: "ws://127.0.0.1:7880".to_string(),
+            token: "jwt-post-tx".to_string(),
+            channel_id: "ch-1".to_string(),
+            room_name: "mumbo-ch-1".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            allow_screen_share: true,
+            allow_video: true,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            expires_at: "2026-12-25T00:00:00Z".to_string(),
+        };
+
+        let gen = session.begin_channel_switch("ch-1");
+        let epoch = session.connection_epoch();
+        let prep_ms = session
+            .prepare_audio_for_join()
+            .expect("non-capturing prep");
+        assert!(!session.snapshot().local_mic_preview_active);
+        assert_eq!(session.last_join_timing().audio_prep_ms, Some(prep_ms));
+
+        assert!(session
+            .apply_join_token_for_generation(gen, "ch-1", &token)
+            .expect("apply token"));
+        assert_eq!(
+            session.snapshot().switch_status.phase,
+            ChannelSwitchPhase::Ready
+        );
+        assert!(!session.snapshot().is_transmitting);
+
+        // Stale epoch or stale generation is ignored.
+        assert!(!session
+            .enable_post_connect_transmit_for_generation(epoch.wrapping_add(1), gen)
+            .expect("stale epoch ignored"));
+        assert!(!session
+            .enable_post_connect_transmit_for_generation(epoch, gen.saturating_add(1))
+            .expect("stale gen ignored"));
+        assert!(!session.snapshot().is_transmitting);
+
+        // Push-to-Talk mode never auto-transmits.
+        session.set_transmit_mode(TransmitMode::PushToTalk);
+        assert!(!session
+            .enable_post_connect_transmit_for_generation(epoch, gen)
+            .expect("ptt skips auto transmit"));
+        assert!(!session.snapshot().is_transmitting);
+
+        // VoiceActivity with matching (epoch, gen) enables transmit and records timing.
+        session.set_transmit_mode(TransmitMode::VoiceActivity);
+        assert!(session
+            .enable_post_connect_transmit_for_generation(epoch, gen)
+            .expect("voice activity enables transmit"));
+        assert!(session.snapshot().is_transmitting);
+        assert!(session.last_join_timing().mic_publish_ms.is_some());
+    }
+
+    #[test]
+    fn post_connect_transmit_surfaces_redacted_error_toast() {
+        struct FailingTransmitVoice {
+            inner: MockVoiceTransport,
+        }
+        impl VoiceTransport for FailingTransmitVoice {
+            fn connection_state(&self) -> &VoiceConnectionState {
+                self.inner.connection_state()
+            }
+            fn active_channel_id(&self) -> Option<&str> {
+                self.inner.active_channel_id()
+            }
+            fn active_room_name(&self) -> Option<&str> {
+                self.inner.active_room_name()
+            }
+            fn is_muted(&self) -> bool {
+                self.inner.is_muted()
+            }
+            fn is_deafened(&self) -> bool {
+                self.inner.is_deafened()
+            }
+            fn is_transmitting(&self) -> bool {
+                self.inner.is_transmitting()
+            }
+            fn participants(&self) -> &[ParticipantState] {
+                self.inner.participants()
+            }
+            fn connect(&mut self, token: &mumbo_core::JoinTokenResponse) -> Result<(), VoiceError> {
+                self.inner.connect(token)
+            }
+            fn disconnect(&mut self) -> Result<(), VoiceError> {
+                self.inner.disconnect()
+            }
+            fn set_muted(&mut self, muted: bool) -> Result<(), VoiceError> {
+                self.inner.set_muted(muted)
+            }
+            fn set_deafened(&mut self, deafened: bool) -> Result<(), VoiceError> {
+                self.inner.set_deafened(deafened)
+            }
+            fn set_transmitting(&mut self, transmitting: bool) -> Result<(), VoiceError> {
+                if transmitting {
+                    return Err(VoiceError::Transport(
+                        "mic denied for wss://host/rtc?access_token=supersecretjwt".to_string(),
+                    ));
+                }
+                self.inner.set_transmitting(false)
+            }
+            fn begin_channel_switch(&mut self, id: &str, room: &str, url: &str) -> u64 {
+                self.inner.begin_channel_switch(id, room, url)
+            }
+            fn switch_channel_warm(
+                &mut self,
+                gen: u64,
+                token: &mumbo_core::JoinTokenResponse,
+            ) -> Result<bool, VoiceError> {
+                self.inner.switch_channel_warm(gen, token)
+            }
+            fn channel_switch_status(&self) -> ChannelSwitchStatus {
+                self.inner.channel_switch_status()
+            }
+        }
+
+        let mut session = MumboSessionState::new(Box::new(FailingTransmitVoice {
+            inner: MockVoiceTransport::new(),
+        }));
+        let token = mumbo_core::JoinTokenResponse {
+            url: "ws://127.0.0.1:7880".to_string(),
+            token: "jwt-fail-tx".to_string(),
+            channel_id: "ch-1".to_string(),
+            room_name: "mumbo-ch-1".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            allow_screen_share: true,
+            allow_video: true,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            expires_at: "2026-12-25T00:00:00Z".to_string(),
+        };
+        let gen = session.begin_channel_switch("ch-1");
+        let epoch = session.connection_epoch();
+        assert!(session
+            .apply_join_token_for_generation(gen, "ch-1", &token)
+            .expect("ready before mic publish"));
+        let err = session
+            .enable_post_connect_transmit_for_generation(epoch, gen)
+            .expect_err("mic failure surfaced");
+        assert!(!err.to_string().contains("supersecretjwt"));
+        let toast = session.take_latest_toast().expect("warning toast");
+        assert_eq!(toast.severity, ToastSeverity::Warning);
+        assert!(!toast.message.contains("supersecretjwt"));
+        assert!(session.last_join_timing().mic_publish_ms.is_some());
     }
 }

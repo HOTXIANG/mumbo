@@ -39,8 +39,13 @@ final class OpenAPIFixturesTests: XCTestCase {
         let roundTripped = try decoder.decode(MumboServerInfo.self, from: encoder.encode(decoded))
         XCTAssertEqual(roundTripped, decoded)
 
-        let missing = try dataWithoutKey("livekit_url", from: data)
-        XCTAssertThrowsError(try decoder.decode(MumboServerInfo.self, from: missing))
+        let missingOptional = try dataWithoutKey("livekit_url", from: data)
+        let decodedWithoutURL = try decoder.decode(MumboServerInfo.self, from: missingOptional)
+        XCTAssertNil(decodedWithoutURL.livekitURL)
+        XCTAssertEqual(decodedWithoutURL.name, "Mumbo")
+
+        let missingRequired = try dataWithoutKey("root_channel_id", from: data)
+        XCTAssertThrowsError(try decoder.decode(MumboServerInfo.self, from: missingRequired))
     }
 
     func testChannelFixtureRoundTripAndMissingRequiredKey() throws {

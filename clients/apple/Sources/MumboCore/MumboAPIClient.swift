@@ -1,5 +1,69 @@
 import Foundation
 
+/// Privacy-safe numeric durations parsed from the optional `Server-Timing` HTTP response header.
+/// Strictly retains only non-negative finite millisecond values for `acl`, `conflict`, and `mint`.
+public struct MumboTokenServerTiming: Codable, Equatable, Sendable {
+    public let aclMs: Double?
+    public let conflictMs: Double?
+    public let mintMs: Double?
+
+    public init(
+        aclMs: Double? = nil,
+        conflictMs: Double? = nil,
+        mintMs: Double? = nil
+    ) {
+        self.aclMs = Self.sanitize(aclMs)
+        self.conflictMs = Self.sanitize(conflictMs)
+        self.mintMs = Self.sanitize(mintMs)
+    }
+
+    public static func parse(headerValue: String?) -> MumboTokenServerTiming? {
+        guard let headerValue, !headerValue.isEmpty else { return nil }
+        var aclMs: Double?
+        var conflictMs: Double?
+        var mintMs: Double?
+
+        for entry in headerValue.split(separator: ",") {
+            let parts = entry.split(separator: ";").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard let metricName = parts.first?.lowercased(),
+                  metricName == "acl" || metricName == "conflict" || metricName == "mint" else {
+                continue
+            }
+            for param in parts.dropFirst() {
+                let kv = param.split(separator: "=", maxSplits: 1)
+                guard kv.count == 2,
+                      kv[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "dur" else {
+                    continue
+                }
+                let rawValue = kv[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let parsed = Double(rawValue), let sanitized = sanitize(parsed) else {
+                    continue
+                }
+                switch metricName {
+                case "acl":
+                    aclMs = sanitized
+                case "conflict":
+                    conflictMs = sanitized
+                case "mint":
+                    mintMs = sanitized
+                default:
+                    break
+                }
+            }
+        }
+
+        if aclMs == nil && conflictMs == nil && mintMs == nil {
+            return nil
+        }
+        return MumboTokenServerTiming(aclMs: aclMs, conflictMs: conflictMs, mintMs: mintMs)
+    }
+
+    private static func sanitize(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 0.0 else { return nil }
+        return value
+    }
+}
+
 public enum MumboAPIError: Error, Equatable, LocalizedError, Sendable {
     case invalidURL(String)
     case invalidResponse
@@ -300,15 +364,35 @@ public struct MumboAPIClient: Sendable {
         request: JoinTokenRequest,
         bearerToken: String? = nil
     ) async throws -> JoinTokenResponse {
+        let result = try await requestJoinTokenWithTiming(
+            channelID: channelID,
+            request: request,
+            bearerToken: bearerToken
+        )
+        return result.response
+    }
+
+    public func requestJoinTokenWithTiming(
+        channelID: String,
+        request: JoinTokenRequest,
+        bearerToken: String? = nil
+    ) async throws -> (response: JoinTokenResponse, serverTiming: MumboTokenServerTiming?, elapsedMs: Double) {
         let encodedID = channelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelID
         let bodyData = try encoder.encode(request)
-        let data = try await perform(
+        let startNs = mumboMonotonicNowNs()
+        let (data, http) = try await performWithResponse(
             method: "POST",
             path: "api/v1/channels/\(encodedID)/token",
             bodyData: bodyData,
             bearerToken: bearerToken
         )
-        return try decode(JoinTokenResponse.self, from: data)
+        let nowNs = mumboMonotonicNowNs()
+        let elapsedMs = nowNs >= startNs ? Double(nowNs - startNs) / 1_000_000.0 : 0.0
+        let serverTiming = MumboTokenServerTiming.parse(
+            headerValue: http.value(forHTTPHeaderField: "Server-Timing")
+        )
+        let response = try decode(JoinTokenResponse.self, from: data)
+        return (response: response, serverTiming: serverTiming, elapsedMs: elapsedMs)
     }
 
     /// Requests a refreshed LiveKit join token via `POST /api/v1/channels/{id}/token/refresh`,
@@ -1389,6 +1473,27 @@ public struct MumboAPIClient: Sendable {
         ifMatch: String? = nil,
         csrfToken: String? = nil
     ) async throws -> Data {
+        let (data, _) = try await performWithResponse(
+            method: method,
+            path: path,
+            bodyData: bodyData,
+            cachePolicy: cachePolicy,
+            bearerToken: bearerToken,
+            ifMatch: ifMatch,
+            csrfToken: csrfToken
+        )
+        return data
+    }
+
+    private func performWithResponse(
+        method: String,
+        path: String,
+        bodyData: Data? = nil,
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
+        bearerToken: String? = nil,
+        ifMatch: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: try makeURL(path: path))
         request.httpMethod = method
         request.cachePolicy = cachePolicy
@@ -1438,7 +1543,7 @@ public struct MumboAPIClient: Sendable {
             )
         }
 
-        return data
+        return (data, http)
     }
 
     private func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {

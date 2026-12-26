@@ -356,6 +356,46 @@ class MumboApiClientTest {
     }
 
     @Test
+    fun `read cursor DTOs decode optional profile metadata and stay backward compatible`() {
+        val json = MumboApiClient.defaultJson()
+
+        val legacyCursor = json.decodeFromString(
+            ReadCursorDto.serializer(),
+            """{"identity":"alex","channel_id":"lobby","last_read_message_id":"msg_1","last_read_seq":1,"unread_count":0,"updated_at":""}""",
+        )
+        assertEquals(null, legacyCursor.displayName)
+        assertEquals(null, legacyCursor.hasAvatar)
+        assertEquals(null, legacyCursor.avatarEtag)
+
+        val enrichedCursor = json.decodeFromString(
+            ReadCursorDto.serializer(),
+            """{"identity":"alex","channel_id":"lobby","last_read_message_id":"msg_2","last_read_seq":2,"unread_count":0,"updated_at":"","display_name":"Alex Chen","has_avatar":true,"avatar_etag":"abc123"}""",
+        )
+        assertEquals("Alex Chen", enrichedCursor.displayName)
+        assertEquals(true, enrichedCursor.hasAvatar)
+        assertEquals("abc123", enrichedCursor.avatarEtag)
+
+        val enrichedPeer = json.decodeFromString(
+            PeerReadReceipt.serializer(),
+            """{"identity":"alex","last_read_message_id":"dm_2","last_read_seq":2,"display_name":"Alex Chen","has_avatar":true,"avatar_etag":"def456"}""",
+        )
+        assertEquals("Alex Chen", enrichedPeer.displayName)
+        assertEquals(true, enrichedPeer.hasAvatar)
+        assertEquals("def456", enrichedPeer.avatarEtag)
+        assertEquals("PeerReadReceipt(<redacted>)", enrichedPeer.toString())
+
+        val enrichedDmEvent = json.decodeFromString(
+            ReadCursorUpdatedPayload.serializer(),
+            """{"scope":"direct","identity":"alex","peer_identity":"maya","last_read_message_id":"dm_2","last_read_seq":2,"updated_at":"","display_name":"Alex Chen","has_avatar":false,"avatar_etag":"should-be-ignored"}""",
+        )
+        assertEquals("Alex Chen", enrichedDmEvent.displayName)
+        assertEquals(false, enrichedDmEvent.hasAvatar)
+        assertEquals("ReadCursorUpdatedPayload(scope=direct, <redacted>)", enrichedDmEvent.toString())
+        assertFalse(PeerReadReceipt.serializer().descriptor.elementNames.contains("unread_count"))
+        assertFalse(ReadCursorUpdatedPayload.serializer().descriptor.elementNames.contains("unread_count"))
+    }
+
+    @Test
     fun `EffectivePermissions move defaults to false when omitted`() = runTest {
         server.enqueue(
             MockResponse().setResponseCode(200).setBody(
@@ -561,5 +601,137 @@ class MumboApiClientTest {
         val body = req.body.readUtf8()
         assertTrue(body.contains(""""target_channel_id":"ops""""))
         assertTrue(body.contains(""""reason":"mod action""""))
+    }
+
+    @Test
+    fun `getServerInfo handles missing and empty livekit_url for legacy servers`() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "name": "Legacy",
+                  "version": "0.0.1",
+                  "protocol_version": "1",
+                  "root_channel_id": "root",
+                  "channel_count": 1
+                }
+                """.trimIndent(),
+            ),
+        )
+        val missing = client.getServerInfo()
+        assertEquals("", missing.livekitUrl)
+
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "name": "Empty",
+                  "version": "0.0.1",
+                  "protocol_version": "1",
+                  "livekit_url": "",
+                  "root_channel_id": "root",
+                  "channel_count": 1
+                }
+                """.trimIndent(),
+            ),
+        )
+        val empty = client.getServerInfo()
+        assertEquals("", empty.livekitUrl)
+
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "name": "NullUrl",
+                  "version": "0.0.1",
+                  "protocol_version": "1",
+                  "livekit_url": null,
+                  "root_channel_id": "root",
+                  "channel_count": 1
+                }
+                """.trimIndent(),
+            ),
+        )
+        val nullUrl = client.getServerInfo()
+        assertEquals("", nullUrl.livekitUrl)
+    }
+
+    @Test
+    fun `createChannelTokenWithTiming parses Server-Timing and redacts token in toString`() = runTest {
+        val secretJwt = "eyJhbGciOiJIUzI1NiJ9.timingsecret.sig999"
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Server-Timing", "acl;dur=0.2, conflict;dur=0.4, mint;dur=1.1, secret;desc=\"$secretJwt\"")
+                .setBody(
+                    """
+                    {
+                      "url": "wss://sfu.example.com/rtc",
+                      "token": "$secretJwt",
+                      "channel_id": "general",
+                      "room_name": "mumbo-general",
+                      "identity": "alice",
+                      "display_name": "Alice",
+                      "expires_at": "2026-12-26T13:00:00Z"
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        val result = client.createChannelTokenWithTiming(
+            channelId = "general",
+            request = CreateTokenRequest(identity = "alice", displayName = "Alice"),
+        )
+        assertEquals(secretJwt, result.token.token)
+        assertEquals(0.2, result.serverTiming?.aclMs ?: -1.0, 0.0001)
+        assertEquals(0.4, result.serverTiming?.conflictMs ?: -1.0, 0.0001)
+        assertEquals(1.1, result.serverTiming?.mintMs ?: -1.0, 0.0001)
+        assertTrue((result.tokenMintMs ?: -1.0) >= 0.0)
+        assertFalse(result.toString().contains(secretJwt))
+        assertFalse(result.serverTiming.toString().contains(secretJwt))
+        assertTrue(result.toString().contains("<redacted>"))
+    }
+
+    @Test
+    fun `TokenServerTiming ignores invalid negative NaN and unknown metrics`() {
+        assertNull(TokenServerTiming.parse(null))
+        assertNull(TokenServerTiming.parse("   "))
+        assertNull(TokenServerTiming.parse("acl;dur=-1.0, conflict;dur=NaN, mint;dur=Infinity, other;dur=9.9"))
+        assertNull(TokenServerTiming.parse("acl;desc=\"tok=secret\", mint;dur=abc"))
+
+        val partial = TokenServerTiming.parse("acl;dur=0.5, unknown;dur=12.0, mint;dur=\"2.25\"")
+        assertEquals(0.5, partial?.aclMs ?: -1.0, 0.0001)
+        assertNull(partial?.conflictMs)
+        assertEquals(2.25, partial?.mintMs ?: -1.0, 0.0001)
+    }
+
+    @Test
+    fun `prewarmSfuTarget validation rejects userinfo bad schemes and strips query strings`() {
+        val wss = MumboApiClient.parseSfuPrewarmTarget("WSS://SFU.Example.com/rtc?access_token=secret#frag")
+        assertEquals(MumboApiClient.Companion.SfuPrewarmTarget("wss", "sfu.example.com", 443, true), wss)
+
+        val ws = MumboApiClient.parseSfuPrewarmTarget("ws://127.0.0.1:7880/rtc")
+        assertEquals(MumboApiClient.Companion.SfuPrewarmTarget("ws", "127.0.0.1", 7880, false), ws)
+
+        assertNull(MumboApiClient.parseSfuPrewarmTarget(""))
+        assertNull(MumboApiClient.parseSfuPrewarmTarget("wss://user:pass@sfu.example.com/rtc"))
+        assertNull(MumboApiClient.parseSfuPrewarmTarget("wss://@sfu.example.com/rtc"))
+        assertNull(MumboApiClient.parseSfuPrewarmTarget("ftp://sfu.example.com"))
+        assertNull(MumboApiClient.parseSfuPrewarmTarget("wss://sfu.example.com:0/rtc"))
+        assertNull(MumboApiClient.parseSfuPrewarmTarget("wss://sfu.example.com:70000/rtc"))
+        assertNull(MumboApiClient.parseSfuPrewarmTarget("wss://sfu.example.com\\evil"))
+        assertNull(MumboApiClient.parseSfuPrewarmTarget("ws://sfu.example.com/a b"))
+    }
+
+    @Test
+    fun `prewarmSfuEndpoint connects without sending HTTP data and fails non-fatally`() = runTest {
+        assertFalse(MumboApiClient.prewarmSfuEndpoint("wss://user:pass@localhost:7880"))
+        assertFalse(MumboApiClient.prewarmSfuEndpoint("ftp://localhost:7880"))
+
+        val beforeCount = server.requestCount
+        val localWsUrl = "ws://${server.hostName}:${server.port}/rtc?token=should-never-be-sent"
+        val warmed = MumboApiClient.prewarmSfuEndpoint(localWsUrl, timeoutMs = 1000)
+        assertTrue(warmed)
+        assertEquals(beforeCount, server.requestCount)
     }
 }

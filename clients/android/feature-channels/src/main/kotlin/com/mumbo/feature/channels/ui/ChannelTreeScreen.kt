@@ -217,6 +217,7 @@ fun ChannelTreeScreen(
     onMoveParticipant: (sourceChannelId: String, targetChannelId: String, identity: String) -> Unit = { _, _, _ -> },
     onSubmitMovePassword: (String) -> Unit = {},
     onDismissMovePasswordPrompt: () -> Unit = {},
+    onReportLatestRead: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -229,7 +230,25 @@ fun ChannelTreeScreen(
     var showStatsSheet by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
     var selectedUserForAudio by remember { mutableStateOf<VoiceParticipant?>(null) }
+    var inspectedMessageId by remember { mutableStateOf<String?>(null) }
     var isSplitLayout by remember { mutableStateOf(false) }
+
+    val activeChatChannelId = state.currentChatChannelId
+    val watermarkReadersByMsg = remember(
+        activeChatChannelId,
+        state.chatMessagesByChannel,
+        state.channelReadCursorsByChannel,
+        state.presenceParticipants,
+        state.voiceParticipants,
+        state.activeBookmark?.identity,
+    ) {
+        activeChatChannelId?.let { state.watermarkReadersByMessage(it) }.orEmpty()
+    }
+
+    // Dismiss any open Reader Inspector when switching rooms so no stale sheet persists.
+    LaunchedEffect(activeChatChannelId) {
+        inspectedMessageId = null
+    }
 
     // Ensure PTT mic is released immediately whenever leaving PTT mode or channel.
     LaunchedEffect(state.activeChannelId, state.transmitMode) {
@@ -437,10 +456,23 @@ fun ChannelTreeScreen(
                             isScreenSharing = state.isScreenSharing,
                             activeStreamCount = state.currentChannelLiveStreams.size,
                             readCountLookup = { msg ->
-                                state.currentChatChannelId?.let { chId ->
+                                activeChatChannelId?.let { chId ->
                                     state.readCountForChannelMessage(chId, msg)
                                 } ?: 0
                             },
+                            watermarkReadersLookup = { msg ->
+                                watermarkReadersByMsg[msg.id].orEmpty()
+                            },
+                            outgoingReadersLookup = { msg ->
+                                activeChatChannelId?.let { chId ->
+                                    state.readersForChannelMessage(chId, msg)
+                                }.orEmpty()
+                            },
+                            onInspectReaders = { msg ->
+                                inspectedMessageId = msg.id
+                            },
+                            isJoined = state.activeChannelId != null,
+                            onReportLatestRead = onReportLatestRead,
                             onPrefetchOriginal = onPrefetchOriginal,
                             originalStatesById = originalStatesById,
                             onEnqueueEagerOriginals = onEnqueueEagerOriginals,
@@ -527,10 +559,23 @@ fun ChannelTreeScreen(
                                     isScreenSharing = state.isScreenSharing,
                                     activeStreamCount = state.currentChannelLiveStreams.size,
                                     readCountLookup = { msg ->
-                                        state.currentChatChannelId?.let { chId ->
+                                        activeChatChannelId?.let { chId ->
                                             state.readCountForChannelMessage(chId, msg)
                                         } ?: 0
                                     },
+                                    watermarkReadersLookup = { msg ->
+                                        watermarkReadersByMsg[msg.id].orEmpty()
+                                    },
+                                    outgoingReadersLookup = { msg ->
+                                        activeChatChannelId?.let { chId ->
+                                            state.readersForChannelMessage(chId, msg)
+                                        }.orEmpty()
+                                    },
+                                    onInspectReaders = { msg ->
+                                        inspectedMessageId = msg.id
+                                    },
+                                    isJoined = state.activeChannelId != null,
+                                    onReportLatestRead = onReportLatestRead,
                                     onPrefetchOriginal = onPrefetchOriginal,
                                     originalStatesById = originalStatesById,
                                     onEnqueueEagerOriginals = onEnqueueEagerOriginals,
@@ -648,6 +693,25 @@ fun ChannelTreeScreen(
             onSubmit = onSubmitMovePassword,
             onDismiss = onDismissMovePasswordPrompt,
         )
+    }
+
+    val openInspectedMessageId = inspectedMessageId
+    if (openInspectedMessageId != null && activeChatChannelId != null) {
+        val inspectedMessage = state.currentChatMessages.firstOrNull { it.id == openInspectedMessageId }
+        if (inspectedMessage != null) {
+            val inspectorModel = state.readerInspectorModel(
+                channelId = activeChatChannelId,
+                message = inspectedMessage,
+            )
+            ReaderInspectorBottomSheet(
+                model = inspectorModel,
+                onDismiss = { inspectedMessageId = null },
+            )
+        } else {
+            LaunchedEffect(openInspectedMessageId) {
+                inspectedMessageId = null
+            }
+        }
     }
 
     if (state.showGoLiveSheet) {

@@ -104,6 +104,10 @@ type directMessageListResponse struct {
 	PeerCursor *message.PeerReadReceipt  `json:"peer_cursor,omitempty"`
 }
 
+type directConversationListResponse struct {
+	Conversations []message.DirectConversation `json:"conversations"`
+}
+
 func (s *Server) presenceDisplayNameMap() map[string]string {
 	if s.presence == nil {
 		return nil
@@ -194,6 +198,31 @@ func (s *Server) enrichReadCursors(ctx context.Context, cursors []message.ReadCu
 		}
 		applyReaderProfileToCursor(&cur, rp)
 		out[i] = cur
+	}
+	return out
+}
+
+func (s *Server) enrichDirectConversations(ctx context.Context, convs []message.DirectConversation) []message.DirectConversation {
+	if len(convs) == 0 {
+		return convs
+	}
+	presenceNames := s.presenceDisplayNameMap()
+	cache := make(map[string]ReaderProfile, len(convs))
+	out := make([]message.DirectConversation, len(convs))
+	for i, conv := range convs {
+		rp, ok := cache[conv.PeerIdentity]
+		if !ok {
+			rp = s.resolveReaderProfile(ctx, conv.PeerIdentity, presenceNames)
+			cache[conv.PeerIdentity] = rp
+		}
+		conv.PeerDisplayName = rp.DisplayName
+		conv.PeerHasAvatar = rp.HasAvatar
+		if rp.HasAvatar {
+			conv.PeerAvatarETag = rp.AvatarETag
+		} else {
+			conv.PeerAvatarETag = ""
+		}
+		out[i] = conv
 	}
 	return out
 }
@@ -633,6 +662,38 @@ func (s *Server) handleCreateTreeBroadcastMessage(w http.ResponseWriter, r *http
 	})
 }
 
+func (s *Server) handleListDirectConversations(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+	if !verifyDirectMessageAccess(w, r, authIdentity, "", "") {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeDirect), "direct", authIdentity) {
+		return
+	}
+
+	opts, err := parseMessageListOptions(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be an integer between 1 and 100")
+		return
+	}
+
+	convs, err := s.messages.ListDirectConversations(authIdentity, opts.Limit)
+	if err != nil {
+		s.writeMessageError(w, err, "list direct conversations")
+		return
+	}
+	if convs == nil {
+		convs = []message.DirectConversation{}
+	} else {
+		convs = s.enrichDirectConversations(r.Context(), convs)
+	}
+	writeJSON(w, http.StatusOK, directConversationListResponse{Conversations: convs})
+}
+
 func (s *Server) handleListDirectMessages(w http.ResponseWriter, r *http.Request) {
 	peerIdentity := strings.TrimSpace(r.PathValue("identity"))
 	if peerIdentity == "" {
@@ -738,8 +799,10 @@ func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Reques
 				s.logger.Warn("failed to bind direct message attachments", "message_id", msg.ID, "error", err)
 			}
 		}
-		// Best-effort sender DM cursor auto-advance and strictly private SSE fan-out;
-		// never log DM message IDs, peer identities, or errors to eventLog, auditStore, or slog.
+		// Strictly private SSE fan-out (ephemeral direct_message_created + best-effort
+		// sender DM cursor auto-advance); never log DM message IDs, previews, peer
+		// identities, or errors to eventLog, auditStore, or slog.
+		s.publicEvents.PublishDirectMessageCreated(msg)
 		if selfCur, advanced, curErr := s.messages.SetDirectReadCursor(authIdentity, peerIdentity, msg.ID); curErr == nil && advanced {
 			rp := s.resolveReaderProfile(r.Context(), authIdentity, nil)
 			s.publicEvents.PublishDirectReadCursorUpdatedWithProfile(authIdentity, peerIdentity, selfCur, rp)

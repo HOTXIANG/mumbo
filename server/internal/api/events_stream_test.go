@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
@@ -1154,5 +1155,203 @@ func TestEventsSSE_MessageCreatedMentionsAndSliceImmutability(t *testing.T) {
 	treeEv := <-sub.events
 	if treeEv.Message == nil || !treeEv.Message.MentionAll || len(treeEv.Message.MentionIdentities) != 1 || treeEv.Message.MentionIdentities[0] != "dave" {
 		t.Fatalf("unexpected tree SSE message mentions: %+v", treeEv.Message)
+	}
+}
+
+func TestEventsSSE_PrivateDirectMessageCreatedAndFailClosed(t *testing.T) {
+	if isAllowedPublicEventType(PublicEventDirectMessageCreated) {
+		t.Fatal("isAllowedPublicEventType must exclude direct_message_created")
+	}
+
+	cfg := config.Config{
+		ListenAddr:             ":0",
+		LiveKitURL:             "ws://localhost:7880",
+		LiveKitAPIKey:          testAPIKey,
+		LiveKitAPISecret:       testAPISecret,
+		ServerName:             "Mumbo SSE Private DM Test",
+		ServerVersion:          "0.1.0",
+		ProtocolVersion:        "1",
+		TokenTTL:               time.Hour,
+		MessageRateLimitPerMin: 60,
+	}
+	store := channel.NewStore()
+	ch, err := store.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "Lobby"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgStore := message.NewMemoryStore()
+	hub := NewPublicEventHub(64)
+	evLog := events.NewLog(128)
+	auditStore := audit.NewMemoryStore()
+	var logBuf lockedBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewHandlerWithOptions(cfg, store, minter, minter, logger,
+		WithMessageStore(msgStore),
+		WithPublicEventHub(hub),
+		WithEventLog(evLog),
+		WithAuditStore(auditStore),
+		WithSSEHeartbeat(50*time.Millisecond),
+	)
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	aliceAuth := mintBearerForTest(t, minter, "alice", ch.RoomName())
+	bobAuth := mintBearerForTest(t, minter, "bob", ch.RoomName())
+	charlieAuth := mintBearerForTest(t, minter, "charlie", ch.RoomName())
+
+	// Fail-closed: PublicEventHub.Publish rejects direct_message_created and ScopeDirect messages.
+	beforeNextID := hub.nextID
+	beforeItems := len(hub.items)
+	if rejected := hub.Publish(PublicEvent{
+		Type:     PublicEventDirectMessageCreated,
+		Identity: "alice",
+		Message: &message.Message{
+			ID:                "dm-rejected",
+			Scope:             message.ScopeDirect,
+			SenderIdentity:    "alice",
+			RecipientIdentity: "bob",
+			Body:              "should-never-enter-ring",
+		},
+	}); rejected.ID != 0 {
+		t.Fatalf("Publish accepted direct_message_created: %+v", rejected)
+	}
+	if rejected := hub.Publish(PublicEvent{
+		Type:     PublicEventMessageCreated,
+		Identity: "alice",
+		Message: &message.Message{
+			ID:                "dm-rejected-scope",
+			Scope:             message.ScopeDirect,
+			SenderIdentity:    "alice",
+			RecipientIdentity: "bob",
+			Body:              "should-never-enter-ring",
+		},
+	}); rejected.ID != 0 {
+		t.Fatalf("Publish accepted ScopeDirect under message_created: %+v", rejected)
+	}
+	if hub.nextID != beforeNextID || len(hub.items) != beforeItems {
+		t.Fatalf("rejected DM publish mutated ring buffer: nextID %d->%d items %d->%d", beforeNextID, hub.nextID, beforeItems, len(hub.items))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	unauthFrames, unauthComments, unauthDone, unauthResp := startSSEReaderWithAuth(ctx, t, ts.URL+"/api/v1/events?types=direct_message_created", "", "")
+	defer func() { _ = unauthResp.Body.Close() }()
+	aliceFrames, aliceComments, aliceDone, aliceResp := startSSEReaderWithAuth(ctx, t, ts.URL+"/api/v1/events?types=direct_message_created", "", aliceAuth)
+	defer func() { _ = aliceResp.Body.Close() }()
+	bobFrames, bobComments, bobDone, bobResp := startSSEReaderWithAuth(ctx, t, ts.URL+"/api/v1/events?types=direct_message_created", "", bobAuth)
+	defer func() { _ = bobResp.Body.Close() }()
+	charlieFrames, charlieComments, charlieDone, charlieResp := startSSEReaderWithAuth(ctx, t, ts.URL+"/api/v1/events?types=direct_message_created", "", charlieAuth)
+	defer func() { _ = charlieResp.Body.Close() }()
+
+	waitForSSEComment(t, unauthComments, ": connected")
+	waitForSSEComment(t, aliceComments, ": connected")
+	waitForSSEComment(t, bobComments, ": connected")
+	waitForSSEComment(t, charlieComments, ": connected")
+
+	secretText := "ephemeral-private-dm-sse-secret-999"
+	clientMsgID := "11111111-1111-4111-8111-111111111999"
+	postBody := `{"client_msg_id":"` + clientMsgID + `","body":"` + secretText + `","mention_identities":["bob"]}`
+	postReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/direct-messages/bob", strings.NewReader(postBody))
+	postReq.Header.Set("Authorization", aliceAuth)
+	resp, err := http.DefaultClient.Do(postReq)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST DM failed: resp=%v err=%v", resp, err)
+	}
+	var mutResp messageMutationResponse
+	_ = json.NewDecoder(resp.Body).Decode(&mutResp)
+	_ = resp.Body.Close()
+
+	aliceFrame := waitForSSEFrame(t, aliceFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventDirectMessageCreated
+	}, "alice direct_message_created")
+	bobFrame := waitForSSEFrame(t, bobFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventDirectMessageCreated
+	}, "bob direct_message_created")
+
+	for name, f := range map[string]parsedSSEFrame{"alice": aliceFrame, "bob": bobFrame} {
+		if f.id != "" {
+			t.Fatalf("%s direct_message_created must omit SSE id: line, got %q", name, f.id)
+		}
+		var ev PublicEvent
+		if err := json.Unmarshal([]byte(f.data), &ev); err != nil {
+			t.Fatalf("%s unmarshal direct_message_created: %v", name, err)
+		}
+		if ev.ID != 0 || ev.Type != PublicEventDirectMessageCreated || ev.Identity != "alice" ||
+			ev.Message == nil || ev.Message.ID != mutResp.Message.ID || ev.Message.Body != secretText ||
+			ev.Message.RecipientIdentity != "bob" {
+			t.Fatalf("%s unexpected direct_message_created payload: %+v", name, ev)
+		}
+	}
+
+	// Deduplicated replay (HTTP 200) must NOT re-emit direct_message_created.
+	dupReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/direct-messages/bob", strings.NewReader(postBody))
+	dupReq.Header.Set("Authorization", aliceAuth)
+	dupResp, err := http.DefaultClient.Do(dupReq)
+	if err != nil || dupResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST DM dedup failed: resp=%v err=%v", dupResp, err)
+	}
+	_ = dupResp.Body.Close()
+
+	drainForbidden := func(name string, ch <-chan parsedSSEFrame) {
+		timer := time.NewTimer(150 * time.Millisecond)
+		defer timer.Stop()
+		for {
+			select {
+			case f := <-ch:
+				t.Fatalf("%s unexpectedly received direct_message_created frame: %+v", name, f)
+			case <-timer.C:
+				return
+			}
+		}
+	}
+	drainForbidden("unauth", unauthFrames)
+	drainForbidden("charlie", charlieFrames)
+	drainForbidden("alice (dedup replay)", aliceFrames)
+	drainForbidden("bob (dedup replay)", bobFrames)
+
+	// Confirm ring buffer & nextID untouched and Last-Event-ID replay yields nothing.
+	if hub.nextID != beforeNextID || len(hub.items) != beforeItems {
+		t.Fatalf("direct_message_created mutated hub state: nextID %d->%d items %d->%d", beforeNextID, hub.nextID, beforeItems, len(hub.items))
+	}
+	replayed, _, rSub := hub.subscribeWithReplay(0, 16, []string{PublicEventDirectMessageCreated})
+	rSub.close()
+	if len(replayed) != 0 {
+		t.Fatalf("Last-Event-ID replay leaked direct_message_created: %+v", replayed)
+	}
+
+	cancel()
+	_ = unauthResp.Body.Close()
+	_ = aliceResp.Body.Close()
+	_ = bobResp.Body.Close()
+	_ = charlieResp.Body.Close()
+	<-unauthDone
+	<-aliceDone
+	<-bobDone
+	<-charlieDone
+
+	// Confirm zero DM leakage in eventLog, auditStore, and slog.
+	if strings.Contains(logBuf.String(), secretText) || strings.Contains(logBuf.String(), mutResp.Message.ID) {
+		t.Fatalf("slog leaked private DM event: %s", logBuf.String())
+	}
+	for _, entry := range evLog.List("", 200) {
+		raw, _ := json.Marshal(entry)
+		if strings.Contains(string(raw), secretText) || strings.Contains(string(raw), mutResp.Message.ID) || strings.Contains(string(raw), PublicEventDirectMessageCreated) {
+			t.Fatalf("eventLog leaked private DM event: %s", raw)
+		}
+	}
+	auditPage, err := auditStore.Query(context.Background(), audit.Query{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range auditPage.Entries {
+		raw, _ := json.Marshal(entry)
+		if strings.Contains(string(raw), secretText) || strings.Contains(string(raw), mutResp.Message.ID) || strings.Contains(string(raw), PublicEventDirectMessageCreated) {
+			t.Fatalf("auditStore leaked private DM event: %s", raw)
+		}
 	}
 }

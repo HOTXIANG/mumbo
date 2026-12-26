@@ -149,6 +149,15 @@ public final class MumboSessionController {
             existingAudioHealthWarning?(message)
             self?.recordDiagnosticsLog(level: .warning, category: .audio, message: message)
         }
+        let existingJoinTiming = transport.onJoinTimingSnapshot
+        transport.onJoinTimingSnapshot = { [weak self] snapshot in
+            existingJoinTiming?(snapshot)
+            self?.recordDiagnosticsLog(
+                level: .info,
+                category: .audio,
+                message: snapshot.redactedSummary()
+            )
+        }
         recordEvent(type: "session_initialized", summary: "MumboSessionController ready")
     }
 
@@ -1446,6 +1455,8 @@ public final class MumboSessionController {
             ])
         }
 
+        let joinTimingJSON: JSONValue = transport.lastJoinTimingSnapshot?.jsonValue() ?? .null
+
         if let snapshot = currentAudioHealth {
             return .object([
                 "available": .bool(true),
@@ -1455,6 +1466,7 @@ public final class MumboSessionController {
                     "input": encodeLatency(snapshot.inputLatency),
                     "output": encodeLatency(snapshot.outputLatency)
                 ]),
+                "join_timing": joinTimingJSON,
                 "updated_at": .string(snapshot.updatedAt)
             ])
         }
@@ -1467,6 +1479,7 @@ public final class MumboSessionController {
                 "input": encodeLatency(.empty),
                 "output": encodeLatency(.empty)
             ]),
+            "join_timing": joinTimingJSON,
             "updated_at": .string(MediaQoSSnapshot.iso8601Now())
         ])
     }

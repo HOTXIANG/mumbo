@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Mumbo.Windows.Views.MessageReaderInspectorFlyout"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Width="280"
+    MaxHeight="340">
+
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="InspectorBgBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="InspectorPrimaryTextBrush" Color="#FF1C1C1E" />
+                    <SolidColorBrush x:Key="InspectorSecondaryTextBrush" Color="#993C3C43" />
+                    <SolidColorBrush x:Key="InspectorDividerBrush" Color="#1F000000" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="InspectorBgBrush" Color="#FF232326" />
+                    <SolidColorBrush x:Key="InspectorPrimaryTextBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="InspectorSecondaryTextBrush" Color="#FFA1A1AA" />
+                    <SolidColorBrush x:Key="InspectorDividerBrush" Color="#24FFFFFF" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Default">
+                    <SolidColorBrush x:Key="InspectorBgBrush" Color="#FF232326" />
+                    <SolidColorBrush x:Key="InspectorPrimaryTextBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="InspectorSecondaryTextBrush" Color="#FFA1A1AA" />
+                    <SolidColorBrush x:Key="InspectorDividerBrush" Color="#24FFFFFF" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <Border Background="{ThemeResource InspectorBgBrush}"
+            CornerRadius="10"
+            MaxHeight="340"
+            Width="280">
+        <ScrollViewer VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled"
+                      MaxHeight="340">
+            <StackPanel Padding="14,12,14,12"
+                        Spacing="12">
+                <!-- Read by (N) section -->
+                <StackPanel Spacing="8">
+                    <TextBlock x:Name="ReadByHeaderText"
+                               Text="Read by (0)"
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               Foreground="{ThemeResource InspectorSecondaryTextBrush}"
+                               AutomationProperties.HeadingLevel="Level2" />
+
+                    <StackPanel x:Name="EmptyStatePanel"
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                Padding="0,8,0,8"
+                                Visibility="Collapsed">
+                        <FontIcon Glyph="&#xE8BD;"
+                                  FontSize="14"
+                                  Foreground="{ThemeResource InspectorSecondaryTextBrush}"
+                                  VerticalAlignment="Center"
+                                  AutomationProperties.AccessibilityView="Raw" />
+                        <TextBlock x:Name="EmptyStateText"
+                                   Text="No readers yet"
+                                   FontSize="13"
+                                   Foreground="{ThemeResource InspectorSecondaryTextBrush}"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+
+                    <StackPanel x:Name="ReadersListPanel"
+                                Spacing="8" />
+                </StackPanel>
+
+                <!-- Optional Not yet read in channel (M) section (hidden for DMs) -->
+                <StackPanel x:Name="UnreadSectionPanel"
+                            Spacing="12"
+                            Visibility="Collapsed">
+                    <Border Height="1"
+                            Background="{ThemeResource InspectorDividerBrush}" />
+
+                    <StackPanel Spacing="8">
+                        <TextBlock x:Name="UnreadHeaderText"
+                                   Text="Not yet read in channel (0)"
+                                   FontSize="11"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource InspectorSecondaryTextBrush}"
+                                   AutomationProperties.HeadingLevel="Level2" />
+
+                        <StackPanel x:Name="UnreadListPanel"
+                                    Spacing="8" />
+                    </StackPanel>
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+    </Border>
+</UserControl>
