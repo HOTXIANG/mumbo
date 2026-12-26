@@ -10,6 +10,7 @@ pub mod api;
 pub mod attachments;
 pub mod chat_presentation;
 pub mod hotkey;
+pub mod liquid_glass;
 pub mod mcp_bridge;
 pub mod read_receipts;
 pub mod state;

@@ -93,6 +93,12 @@ use crate::image_gallery::{
     compress_image_async, decode_texture_async, present_gallery, spawn_to_main, GalleryOptions,
     SharedTextureCache,
 };
+use crate::liquid_glass::{
+    sync_liquid_glass_classes, GlassScrollEdgeAxis, MumboGlassSurface, MumboScrollEdgeWidget,
+    SurfaceRole, AUDIO_PILL_CORNER_RADIUS, COMPOSER_CAPSULE_CORNER_RADIUS,
+    CONNECT_CARD_CORNER_RADIUS, LIQUID_GLASS_CSS, POPOVER_CORNER_RADIUS, TIER1_BLUR_RADIUS_PX,
+    TIER2_BLUR_RADIUS_PX,
+};
 use crate::live_stage_view::{
     format_whip_error, GoLiveCallbacks, GoLiveDialog, LiveStageAction, LiveStageWidgets,
     LIVE_STAGE_CSS,
@@ -2072,6 +2078,7 @@ struct UiContext {
     move_password_rx: RefCell<mpsc::Receiver<MovePasswordPrompt>>,
     #[cfg(debug_assertions)]
     _mcp_bridge: RefCell<Option<mumbo_core::mcp_http::McpHttpBridgeHandle>>,
+    static_glass_surfaces: RefCell<Vec<MumboGlassSurface>>,
 }
 
 #[derive(Clone, Copy)]
@@ -2080,9 +2087,10 @@ enum ScrollEdgeOrientation {
     Horizontal,
 }
 
-/// Wraps a `gtk::ScrolledWindow` in a `gtk::Overlay` with soft Cairo scroll-edge
-/// fade masks (`#549` parity) ramping smoothly to strictly `0.0` at exact edges
-/// and hidden when empty / non-scrollable.
+/// Wraps a `gtk::ScrolledWindow` in a `gtk::Overlay` with soft GSK scroll-edge
+/// fade masks (`#549` parity, bounded `gsk::BlurNode` via [`MumboScrollEdgeWidget`]
+/// when hardware-accelerated and animations are enabled) ramping smoothly to
+/// strictly `0.0` at exact edges and hidden when empty / non-scrollable.
 fn wrap_with_scroll_edge_fade(
     scroller: &gtk::ScrolledWindow,
     orientation: ScrollEdgeOrientation,
@@ -2101,99 +2109,42 @@ fn wrap_with_scroll_edge_fade(
     };
 
     let make_edge = |is_start: bool| {
-        let area = gtk::DrawingArea::new();
-        area.set_can_target(false);
-        area.set_focusable(false);
-        match orientation {
-            ScrollEdgeOrientation::Vertical => {
-                area.set_content_height(band as i32);
-                area.set_hexpand(true);
-                area.set_valign(if is_start {
-                    gtk::Align::Start
-                } else {
-                    gtk::Align::End
-                });
-            }
-            ScrollEdgeOrientation::Horizontal => {
-                area.set_content_width(band as i32);
-                area.set_vexpand(true);
-                area.set_halign(if is_start {
-                    gtk::Align::Start
-                } else {
-                    gtk::Align::End
-                });
-            }
-        }
         let sc_weak = scroller.downgrade();
         let content_fn = Rc::clone(&has_content);
-        area.set_draw_func(move |_a, cr, w, h| {
-            if !content_fn() {
-                return;
-            }
-            let Some(sc) = sc_weak.upgrade() else {
-                return;
-            };
-            let adj = match orientation {
-                ScrollEdgeOrientation::Vertical => sc.vadjustment(),
-                ScrollEdgeOrientation::Horizontal => sc.hadjustment(),
-            };
-            let opacities = compute_scroll_edge_fade(
-                adj.value(),
-                adj.lower(),
-                adj.upper(),
-                adj.page_size(),
-                band,
-                true,
-            );
-            let strength = if is_start {
-                opacities.start
-            } else {
-                opacities.end
-            };
-            if strength <= 0.0 {
-                return;
-            }
-            let is_dark = sc
-                .root()
-                .map(|r| r.upcast::<gtk::Widget>())
-                .map(|w| {
-                    if w.has_css_class("mumbo-dark") {
-                        true
-                    } else if w.has_css_class("mumbo-light") {
-                        false
-                    } else {
-                        adw::StyleManager::default().is_dark()
-                    }
-                })
-                .unwrap_or_else(|| adw::StyleManager::default().is_dark());
-            let (r, g, b) = if is_dark {
-                (0.086, 0.086, 0.094)
-            } else {
-                (0.961, 0.961, 0.969)
-            };
-            let wf = f64::from(w);
-            let hf = f64::from(h);
-            let grad = match (orientation, is_start) {
-                (ScrollEdgeOrientation::Vertical, true) => {
-                    cairo::LinearGradient::new(0.0, 0.0, 0.0, hf)
+        let axis = match orientation {
+            ScrollEdgeOrientation::Vertical => GlassScrollEdgeAxis::Vertical,
+            ScrollEdgeOrientation::Horizontal => GlassScrollEdgeAxis::Horizontal,
+        };
+        MumboScrollEdgeWidget::new(
+            axis,
+            is_start,
+            band as i32,
+            Rc::new(move || {
+                if !content_fn() {
+                    return 0.0;
                 }
-                (ScrollEdgeOrientation::Vertical, false) => {
-                    cairo::LinearGradient::new(0.0, hf, 0.0, 0.0)
+                let Some(sc) = sc_weak.upgrade() else {
+                    return 0.0;
+                };
+                let adj = match orientation {
+                    ScrollEdgeOrientation::Vertical => sc.vadjustment(),
+                    ScrollEdgeOrientation::Horizontal => sc.hadjustment(),
+                };
+                let opacities = compute_scroll_edge_fade(
+                    adj.value(),
+                    adj.lower(),
+                    adj.upper(),
+                    adj.page_size(),
+                    band,
+                    true,
+                );
+                if is_start {
+                    opacities.start
+                } else {
+                    opacities.end
                 }
-                (ScrollEdgeOrientation::Horizontal, true) => {
-                    cairo::LinearGradient::new(0.0, 0.0, wf, 0.0)
-                }
-                (ScrollEdgeOrientation::Horizontal, false) => {
-                    cairo::LinearGradient::new(wf, 0.0, 0.0, 0.0)
-                }
-            };
-            grad.add_color_stop_rgba(0.0, r, g, b, 0.88 * strength);
-            grad.add_color_stop_rgba(1.0, r, g, b, 0.0);
-            let _ = cr.set_source(&grad);
-            cr.rectangle(0.0, 0.0, wf, hf);
-            let _ = cr.fill();
-        });
-        area
+            }),
+        )
     };
 
     let start_edge = make_edge(true);
@@ -2310,6 +2261,11 @@ pub fn build_main_window(app: &adw::Application) {
     connect_card.append(&server_url_entry);
     connect_card.append(&identity_entry);
     connect_card.append(&connect_btn_row);
+    let connect_card_glass = MumboGlassSurface::new(
+        &connect_card,
+        CONNECT_CARD_CORNER_RADIUS,
+        TIER1_BLUR_RADIUS_PX,
+    );
 
     let recent_heading = gtk::Label::new(Some("Recent Connections"));
     recent_heading.add_css_class("heading");
@@ -2327,7 +2283,7 @@ pub fn build_main_window(app: &adw::Application) {
     welcome_sidebar.append(&welcome_sub);
     welcome_sidebar.append(&fav_heading);
     welcome_sidebar.append(&favourites_box);
-    welcome_sidebar.append(&connect_card);
+    welcome_sidebar.append(&connect_card_glass);
     welcome_sidebar.append(&recent_heading);
     welcome_sidebar.append(&recent_box);
 
@@ -2498,6 +2454,7 @@ pub fn build_main_window(app: &adw::Application) {
     disconnect_button.set_sensitive(false);
 
     let more_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    more_menu_box.add_css_class("mumbo-liquid-glass-popover");
     more_menu_box.set_margin_start(6);
     more_menu_box.set_margin_end(6);
     more_menu_box.set_margin_top(6);
@@ -2511,8 +2468,10 @@ pub fn build_main_window(app: &adw::Application) {
     more_menu_box.append(&refresh_button);
     more_menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     more_menu_box.append(&disconnect_button);
+    let more_popover_glass =
+        MumboGlassSurface::new(&more_menu_box, POPOVER_CORNER_RADIUS, TIER2_BLUR_RADIUS_PX);
     let more_popover = gtk::Popover::new();
-    more_popover.set_child(Some(&more_menu_box));
+    more_popover.set_child(Some(&more_popover_glass));
     let more_button = gtk::MenuButton::new();
     more_button.set_icon_name("view-more-symbolic");
     more_button.set_tooltip_text(Some("More Actions"));
@@ -2576,7 +2535,9 @@ pub fn build_main_window(app: &adw::Application) {
     audio_pill.append(&mute_button);
     audio_pill.append(&leave_button);
     audio_pill.set_visible(true);
-    content_header.pack_end(&audio_pill);
+    let audio_pill_glass =
+        MumboGlassSurface::new(&audio_pill, AUDIO_PILL_CORNER_RADIUS, TIER1_BLUR_RADIUS_PX);
+    content_header.pack_end(&audio_pill_glass);
 
     // Content: Empty welcome card matching macos-welcome-dark/light.png.
     let empty_page = adw::StatusPage::builder()
@@ -2839,12 +2800,17 @@ pub fn build_main_window(app: &adw::Application) {
 
     let composer_capsule = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     composer_capsule.add_css_class("mumbo-composer-capsule");
-    composer_capsule.set_margin_start(14);
-    composer_capsule.set_margin_end(14);
-    composer_capsule.set_margin_top(10);
-    composer_capsule.set_margin_bottom(10);
     composer_capsule.append(&composer_plus_overlay);
     composer_capsule.append(&composer_field);
+    let composer_capsule_glass = MumboGlassSurface::new(
+        &composer_capsule,
+        COMPOSER_CAPSULE_CORNER_RADIUS,
+        TIER1_BLUR_RADIUS_PX,
+    );
+    composer_capsule_glass.set_margin_start(14);
+    composer_capsule_glass.set_margin_end(14);
+    composer_capsule_glass.set_margin_top(10);
+    composer_capsule_glass.set_margin_bottom(10);
 
     let mention_list_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
     let mention_scroll = gtk::ScrolledWindow::new();
@@ -2853,6 +2819,8 @@ pub fn build_main_window(app: &adw::Application) {
     mention_scroll.set_propagate_natural_height(true);
     mention_scroll.set_child(Some(&mention_list_box));
 
+    let mention_glass =
+        MumboGlassSurface::new_inner(&mention_scroll, POPOVER_CORNER_RADIUS, TIER2_BLUR_RADIUS_PX);
     let mention_popover_card = gtk::Box::new(gtk::Orientation::Vertical, 0);
     mention_popover_card.add_css_class("mumbo-mention-popover");
     mention_popover_card.set_margin_start(14);
@@ -2860,7 +2828,7 @@ pub fn build_main_window(app: &adw::Application) {
     mention_popover_card.set_margin_bottom(MENTION_POPOVER_BOTTOM_SPACING);
     mention_popover_card
         .update_property(&[gtk::accessible::Property::Label("Mention suggestions")]);
-    mention_popover_card.append(&mention_scroll);
+    mention_popover_card.append(&mention_glass);
     mention_popover_card.set_visible(false);
 
     // Dedicated 1:1 DM thread header & privacy footer — Apple #572 benchmark.
@@ -2912,7 +2880,7 @@ pub fn build_main_window(app: &adw::Application) {
     composer_dock.add_css_class("mumbo-composer-dock");
     composer_dock.append(&mention_popover_card);
     composer_dock.append(&pending_attachments_fade);
-    composer_dock.append(&composer_capsule);
+    composer_dock.append(&composer_capsule_glass);
 
     let voice_banner_icon = gtk::Image::from_icon_name("audio-input-microphone-symbolic");
     let voice_banner_label = gtk::Label::new(Some(
@@ -3122,6 +3090,13 @@ pub fn build_main_window(app: &adw::Application) {
         move_password_rx: RefCell::new(move_password_rx),
         #[cfg(debug_assertions)]
         _mcp_bridge: RefCell::new(mcp_bridge),
+        static_glass_surfaces: RefCell::new(vec![
+            connect_card_glass,
+            more_popover_glass,
+            audio_pill_glass,
+            composer_capsule_glass,
+            mention_glass,
+        ]),
     });
 
     // Mount Apple-benchmark LiveStage above chat messages (zero new titlebar buttons).
@@ -3183,6 +3158,12 @@ pub fn build_main_window(app: &adw::Application) {
         {
             sync_appearance_class(&mw_win, mode);
         }
+    });
+
+    // React to libadwaita high-contrast preference changes.
+    let ctx_hc = Rc::clone(&ctx);
+    style_mgr.connect_high_contrast_notify(move |_| {
+        sync_static_glass_surfaces(&ctx_hc, animations_enabled());
     });
 
     // React to GTK reduced-motion preference (`gtk-enable-animations`).
@@ -3695,7 +3676,9 @@ fn wire_ptt_window_events(window: &adw::ApplicationWindow, ctx: &Rc<UiContext>) 
 
 fn install_css_provider() {
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(&format!("{NEOMUMBLE_CSS}\n{LIVE_STAGE_CSS}"));
+    provider.load_from_string(&format!(
+        "{NEOMUMBLE_CSS}\n{LIVE_STAGE_CSS}\n{LIQUID_GLASS_CSS}"
+    ));
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,
@@ -3703,6 +3686,18 @@ fn install_css_provider() {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
     }
+}
+
+fn sync_static_glass_surfaces(ctx: &Rc<UiContext>, animations_on: bool) {
+    let surfaces = ctx.static_glass_surfaces.borrow().clone();
+    for surface in surfaces {
+        surface.sync_animations(animations_on);
+    }
+    sync_liquid_glass_classes(
+        &ctx.widgets.mention_popover_card,
+        animations_on,
+        SurfaceRole::StaticChrome,
+    );
 }
 
 fn animations_enabled() -> bool {
@@ -4858,6 +4853,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
         .default_width(680)
         .default_height(640)
         .build();
+    prefs.add_css_class("mumbo-glass-dialog");
     prefs.set_destroy_with_parent(true);
 
     // General page (Appearance + Close to Tray).
@@ -6398,6 +6394,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     let anim_on = animations_enabled();
     sync_appearance_class(&ctx.widgets.window, snapshot.audio_settings.appearance);
     sync_reduced_motion_class(&ctx.widgets.window, anim_on);
+    sync_static_glass_surfaces(ctx, anim_on);
     if !snapshot.is_connected {
         cancel_typing_timers(ctx);
         ctx.typing_emitter.borrow_mut().on_disconnect();
@@ -8373,7 +8370,10 @@ fn build_user_audio_popover(
         pop_r.popdown();
     });
 
-    pop.set_child(Some(&body));
+    body.add_css_class("mumbo-liquid-glass-popover");
+    let audio_popover_glass =
+        MumboGlassSurface::new(&body, POPOVER_CORNER_RADIUS, TIER2_BLUR_RADIUS_PX);
+    pop.set_child(Some(&audio_popover_glass));
     pop
 }
 
@@ -11505,6 +11505,12 @@ fn open_reader_inspector_popover(
                 .is_some_and(|b| b.first_child().is_some())
         }),
     );
+    reader_scroll_fade.add_css_class("mumbo-liquid-glass-popover");
+    let reader_glass = MumboGlassSurface::new(
+        &reader_scroll_fade,
+        POPOVER_CORNER_RADIUS,
+        TIER2_BLUR_RADIUS_PX,
+    );
 
     // Anchor to `messages_scroll` (not the transient message/badge widget) so
     // incoming SSE `read_cursor_updated` rebuilds never close an open inspector.
@@ -11513,7 +11519,7 @@ fn open_reader_inspector_popover(
     if let Some((x, y, w, h)) = widget_bounds_in_window(anchor, &ctx.widgets.messages_scroll) {
         popover.set_pointing_to(Some(&gdk::Rectangle::new(x, y, w, h)));
     }
-    popover.set_child(Some(&reader_scroll_fade));
+    popover.set_child(Some(&reader_glass));
     popover.set_has_arrow(true);
 
     let inspected_slot = Rc::clone(&ctx.inspected_message);
@@ -12955,7 +12961,10 @@ fn rebuild_dm_picker_popover(ctx: &Rc<UiContext>, pop: &gtk::Popover) {
     search.connect_search_changed(move |entry| {
         populate(&entry.text());
     });
-    pop.set_child(Some(&body));
+    body.add_css_class("mumbo-liquid-glass-popover");
+    let dm_picker_glass =
+        MumboGlassSurface::new(&body, POPOVER_CORNER_RADIUS, TIER2_BLUR_RADIUS_PX);
+    pop.set_child(Some(&dm_picker_glass));
 }
 
 fn open_direct_message_view(ctx: &Rc<UiContext>, peer_identity: &str, display_name: Option<&str>) {
@@ -13094,7 +13103,8 @@ fn present_user_profile_popover(
         body.append(&actions);
     }
 
-    pop.set_child(Some(&body));
+    let profile_glass = MumboGlassSurface::new(&body, POPOVER_CORNER_RADIUS, TIER2_BLUR_RADIUS_PX);
+    pop.set_child(Some(&profile_glass));
     let slot = Rc::clone(&ctx.profile_popover);
     pop.connect_closed(move |p| {
         let is_same = slot.borrow().as_ref() == Some(p);
