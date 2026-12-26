@@ -10,8 +10,8 @@ import AppKit
 final class LiveStageAndGoLiveViewTests: XCTestCase {
     @MainActor
     func testMacTitlebarRemainsStrictlySimplified472Invariance() {
-        XCTAssertEqual(MumboMacToolbarLayout.primaryItems, [.mute, .deafen, .leave])
-        XCTAssertEqual(MumboMacToolbarLayout.compactPrimaryItems, [.mute, .deafen, .leave, .more])
+        XCTAssertEqual(MumboMacToolbarLayout.primaryItems, [.deafen, .mute, .leave])
+        XCTAssertEqual(MumboMacToolbarLayout.compactPrimaryItems, [.deafen, .mute, .leave, .more])
         XCTAssertTrue(MumboMacToolbarLayout.moreMenuItems.contains(.goLive))
     }
 

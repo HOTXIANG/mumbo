@@ -47,6 +47,12 @@ public extension Color {
     static var systemGray4: Color { Color(nsColor: .systemGray).opacity(0.35) }
     static var systemGray5: Color { Color(nsColor: .systemGray).opacity(0.2) }
     static var secondarySystemBackground: Color { Color(nsColor: .controlBackgroundColor) }
+
+    static func mumboSelfAccent(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color.cyan
+            : Color(red: 0.0, green: 0.44, blue: 0.72)
+    }
 }
 #endif
 
@@ -336,7 +342,10 @@ public struct GlassEffectModifier: ViewModifier {
         #if compiler(>=6.2)
         if #available(iOS 26.0, macOS 26.0, *) {
             content
-                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: cornerRadius))
+                .glassEffect(
+                    .regular.interactive(),
+                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                )
                 .shadow(
                     color: colorScheme == .light ? .black.opacity(0.10) : .clear,
                     radius: colorScheme == .light ? 8 : 0,
@@ -434,31 +443,17 @@ public struct TintedGlassRowModifier: ViewModifier {
 
         #if compiler(>=6.2)
         if #available(iOS 26.0, macOS 26.0, *) {
-            if ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26 {
-                content
-                    .glassEffect(
-                        .clear.interactive().tint(isHighlighted ? highlightTint : .clear),
-                        in: .rect(cornerRadius: cornerRadius)
-                    )
-                    .shadow(
-                        color: colorScheme == .light ? .black.opacity(isHighlighted ? 0.08 : 0.06) : .clear,
-                        radius: colorScheme == .light ? 4 : 0,
-                        x: 0,
-                        y: colorScheme == .light ? 1 : 0
-                    )
-            } else {
-                content
-                    .glassEffect(
-                        .regular.tint(isHighlighted ? highlightTint : .clear).interactive(),
-                        in: .rect(cornerRadius: cornerRadius)
-                    )
-                    .shadow(
-                        color: colorScheme == .light ? .black.opacity(isHighlighted ? 0.08 : 0.06) : .clear,
-                        radius: colorScheme == .light ? 4 : 0,
-                        x: 0,
-                        y: colorScheme == .light ? 1 : 0
-                    )
-            }
+            content
+                .glassEffect(
+                    .regular.tint(isHighlighted ? highlightTint : .clear).interactive(),
+                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                )
+                .shadow(
+                    color: colorScheme == .light ? .black.opacity(isHighlighted ? 0.08 : 0.06) : .clear,
+                    radius: colorScheme == .light ? 4 : 0,
+                    x: 0,
+                    y: colorScheme == .light ? 1 : 0
+                )
         } else {
             fallbackBody(content)
         }
@@ -522,8 +517,8 @@ public struct ClearGlassModifier: ViewModifier {
         if #available(iOS 26.0, macOS 26.0, *) {
             content
                 .glassEffect(
-                    .clear.interactive().tint(subtleTint),
-                    in: .rect(cornerRadius: cornerRadius)
+                    .regular.tint(subtleTint).interactive(),
+                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 )
                 .shadow(
                     color: colorScheme == .light ? .black.opacity(lightShadowOpacity) : .clear,

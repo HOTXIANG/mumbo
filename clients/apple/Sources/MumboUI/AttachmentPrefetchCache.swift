@@ -1670,3 +1670,34 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         return evictedIDs
     }
 }
+
+// MARK: - Lightweight In-Memory Dimension Cache (Scroll-Jump Prevention)
+
+/// Preserves resolved pixel dimensions across SwiftUI `LazyVStack` cell despawns so
+/// re-entering image cards reserve their exact aspect-ratio height on frame 0 without
+/// vertical scroll jumping or scrollbar length oscillation.
+@MainActor
+public final class MumboAttachmentDimensionCache {
+    public static let shared = MumboAttachmentDimensionCache()
+
+    private var dimensions: [String: CGSize] = [:]
+
+    public init() {}
+
+    public func record(_ size: CGSize, for attachmentID: String) {
+        guard !attachmentID.isEmpty,
+              size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0 else {
+            return
+        }
+        dimensions[attachmentID] = size
+    }
+
+    public func size(for attachmentID: String) -> CGSize? {
+        dimensions[attachmentID]
+    }
+
+    public func clearAll() {
+        dimensions.removeAll()
+    }
+}

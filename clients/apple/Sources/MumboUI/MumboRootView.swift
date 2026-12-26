@@ -85,7 +85,11 @@ public struct MumboRootView: View {
                     onSelectChannel(channel)
                 }
             )
+            #if os(macOS)
+            .navigationTitle("")
+            #else
             .navigationTitle(serverInfo?.name ?? "Mumbo")
+            #endif
             .toolbar {
                 ToolbarItemGroup(placement: .automatic) {
                     Button(action: onToggleMute) {
@@ -165,14 +169,14 @@ public enum MumboWorkspacePage: String, CaseIterable, Equatable, Hashable, Senda
 ///   `More` (`ellipsis.circle`) overflow menu carrying all secondary actions.
 public enum MumboMacToolbarLayout {
     public enum PrimaryItem: String, CaseIterable, Equatable, Sendable {
-        case mute
         case deafen
+        case mute
         case leave
     }
 
     public enum CompactPrimaryItem: String, CaseIterable, Equatable, Sendable {
-        case mute
         case deafen
+        case mute
         case leave
         case more
     }
@@ -187,6 +191,19 @@ public enum MumboMacToolbarLayout {
         case createChannel
         case refresh
         case disconnectFromServer
+    }
+
+    public static let pillHeight: CGFloat = 36
+    public static let pillRadius: CGFloat = pillHeight / 2
+    public static let buttonSlotWidth: CGFloat = pillRadius * 2
+    public static let buttonCenterSpacing: CGFloat = pillRadius * 2
+
+    public static func pillWidth(itemCount: Int) -> CGFloat {
+        CGFloat(max(0, itemCount)) * buttonSlotWidth
+    }
+
+    public static func buttonCenterX(at index: Int) -> CGFloat {
+        pillRadius + (CGFloat(index) * buttonCenterSpacing)
     }
 
     public static let primaryItems: [PrimaryItem] = PrimaryItem.allCases
@@ -209,6 +226,7 @@ public enum MumboMacToolbarLayout {
 /// Pure, offline-testable visibility state machine for the sidebar pull-to-reveal capsule search bar.
 public struct SidebarSearchState: Equatable, Sendable {
     public static let pullRevealThreshold: CGFloat = 28.0
+    public static let pullDismissThreshold: CGFloat = 18.0
 
     public private(set) var isRevealed: Bool
     public private(set) var isFocused: Bool
@@ -227,6 +245,9 @@ public struct SidebarSearchState: Equatable, Sendable {
     public mutating func handlePullOffset(_ offset: CGFloat) {
         if offset >= Self.pullRevealThreshold {
             isRevealed = true
+        } else if offset <= -Self.pullDismissThreshold && query.isEmpty {
+            isRevealed = false
+            isFocused = false
         }
     }
 
@@ -274,6 +295,7 @@ public struct MumboWorkspaceView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     #endif
 
     @State private var selectedChannelID: String?
@@ -297,7 +319,11 @@ public struct MumboWorkspaceView: View {
     @State private var directMessageTarget: MessagesView.DirectMessageTarget?
     @State private var movePickerParticipant: MumboParticipant?
     @State private var searchState = SidebarSearchState()
+    @StateObject private var searchPullCooldown = SidebarSearchPullCooldown()
     @FocusState private var isSearchFocused: Bool
+    #if os(macOS)
+    @StateObject private var welcomeHubState = WelcomeHubState()
+    #endif
     private let onWindowReopened: (() -> Void)?
     private let videoViewProvider: any LiveVideoViewProviding
 
@@ -337,6 +363,9 @@ public struct MumboWorkspaceView: View {
 
     public var body: some View {
         ZStack(alignment: .top) {
+            #if os(macOS)
+            macPersistentSplitView
+            #else
             if store.isConnectedToServer {
                 connectedSplitView
             } else if activePage == .audioMixer {
@@ -344,6 +373,7 @@ public struct MumboWorkspaceView: View {
             } else {
                 WelcomeView(store: store, preferences: preferences)
             }
+            #endif
 
             if store.isConnectedToServer && isPTTActive && preferences.showPTTButton {
                 PTTButton(isEnabled: true) { transmitting in
@@ -399,11 +429,19 @@ public struct MumboWorkspaceView: View {
             if let tab = notification.object as? MumboPreferencesTab {
                 preferencesTab = tab
             }
+            #if os(macOS)
+            openSettings()
+            #else
             showingPreferences = true
+            #endif
         }
         .onReceive(NotificationCenter.default.publisher(for: .mumboOpenAudioSettings)) { _ in
             preferencesTab = .audio
+            #if os(macOS)
+            openSettings()
+            #else
             showingPreferences = true
+            #endif
         }
         .onReceive(NotificationCenter.default.publisher(for: .mumboOpenAudioMixer)) { _ in
             #if os(macOS)
@@ -458,6 +496,7 @@ public struct MumboWorkspaceView: View {
         .sheet(isPresented: $showingConnectionStats) {
             UserStatsView(store: store)
         }
+        #if !os(macOS)
         .sheet(isPresented: $showingPreferences) {
             PreferencesView(
                 store: store,
@@ -466,15 +505,12 @@ public struct MumboWorkspaceView: View {
                 initialTab: preferencesTab,
                 selectedTab: $preferencesTab,
                 onOpenAudioMixer: {
-                    #if os(macOS)
-                    openWindow(id: MumboWindowID.audioMixer)
-                    #else
                     showingPreferences = false
                     activePage = .audioMixer
-                    #endif
                 }
             )
         }
+        #endif
         .sheet(isPresented: $showingStreamsPanel) {
             if let channel = selectedChannel {
                 StreamPanelView(store: store, channel: channel)
@@ -695,10 +731,64 @@ public struct MumboWorkspaceView: View {
         }
     }
 
-    private var connectedSplitView: some View {
+    #if os(macOS)
+    /// Single persistent `NavigationSplitView` across connected and disconnected states so
+    /// logging out never destroys/recreates AppKit's `NSSplitViewController` or `NSToolbar`.
+    private var macPersistentSplitView: some View {
+        NavigationSplitView {
+            Group {
+                if store.isConnectedToServer {
+                    connectedSidebarContent
+                } else {
+                    WelcomeSidebarContent(store: store, preferences: preferences, state: welcomeHubState)
+                }
+            }
+            .navigationTitle("")
+            .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 360)
+        } detail: {
+            Group {
+                if store.isConnectedToServer {
+                    detailView
+                } else {
+                    WelcomeDetailContent(store: store, preferences: preferences, state: welcomeHubState)
+                }
+            }
+            .navigationTitle("")
+            .toolbar {
+                if store.isConnectedToServer {
+                    macDetailTitleToolbarItem
+                    macFlexibleToolbarSpacer
+                    mainToolbarContent
+                } else {
+                    WelcomeDetailToolbarContent(state: welcomeHubState, store: store)
+                }
+            }
+            .modifier(MacWindowToolbarBackgroundModifier())
+        }
+        .modifier(WelcomeModalsModifier(store: store, preferences: preferences, state: welcomeHubState))
+    }
+
+    @ToolbarContentBuilder
+    private var macFlexibleToolbarSpacer: some ToolbarContent {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            ToolbarSpacer(.flexible)
+        } else {
+            ToolbarItem(placement: .automatic) {
+                Spacer()
+            }
+        }
+        #else
+        ToolbarItem(placement: .automatic) {
+            Spacer()
+        }
+        #endif
+    }
+    #endif
+
+    private var connectedSidebarContent: some View {
         let sections = store.filteredOrderedChannelSections
-        return NavigationSplitView {
-            VStack(spacing: 0) {
+        return VStack(spacing: 0) {
                 if searchState.shouldShowBar {
                     searchBar
                         .transition(
@@ -807,11 +897,18 @@ public struct MumboWorkspaceView: View {
                         }
                     },
                     onPullOffsetChanged: { offset in
-                        guard !searchState.isRevealed else { return }
-                        if offset >= SidebarSearchState.pullRevealThreshold {
-                            withAnimation(searchRevealAnimation) {
-                                searchState.handlePullOffset(offset)
-                            }
+                        let wasShown = searchState.shouldShowBar
+                        var candidate = searchState
+                        candidate.handlePullOffset(offset)
+                        guard candidate.shouldShowBar != wasShown else { return }
+                        let now = ProcessInfo.processInfo.systemUptime
+                        guard now - searchPullCooldown.lastTransitionUptime >= 0.28 else { return }
+                        searchPullCooldown.lastTransitionUptime = now
+                        withAnimation(searchRevealAnimation) {
+                            searchState = candidate
+                        }
+                        if !candidate.shouldShowBar {
+                            isSearchFocused = false
                         }
                     },
                     onToggleServerMute: { participant in
@@ -932,28 +1029,55 @@ public struct MumboWorkspaceView: View {
             .background {
                 blankAreaDismissTarget
             }
-            .navigationTitle(store.serverInfo?.name ?? "Mumbo")
-            .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 400)
-            #if !os(macOS)
-            .toolbar {
-                mainToolbarContent
-            }
-            #endif
-        } detail: {
-            #if os(macOS)
-            detailView
+    }
+
+    #if !os(macOS)
+    private var connectedSplitView: some View {
+        NavigationSplitView {
+            connectedSidebarContent
+                .navigationTitle(store.serverInfo?.name ?? "Mumbo")
+                .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 400)
                 .toolbar {
                     mainToolbarContent
                 }
-            #else
+        } detail: {
             if activePage == .audioMixer {
                 audioMixerPage
             } else {
                 detailView
             }
-            #endif
         }
     }
+    #endif
+
+    #if os(macOS)
+    @ToolbarContentBuilder
+    private var macDetailTitleToolbarItem: some ToolbarContent {
+        if let channel = selectedChannel {
+            let titleContent = HStack(spacing: 4) {
+                Image(systemName: "number")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(channel.name)
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 4)
+
+            if #available(macOS 26.0, *) {
+                ToolbarItem(placement: .navigation) {
+                    titleContent
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .navigation) {
+                    titleContent
+                }
+            }
+        }
+    }
+    #endif
 
     private func openAudioMixer() {
         #if os(macOS)
@@ -965,9 +1089,10 @@ public struct MumboWorkspaceView: View {
 
     @ToolbarContentBuilder
     private var mainToolbarContent: some ToolbarContent {
-        ToolbarItemGroup(placement: .primaryAction) {
-            macAudioToolbarButton(control: .mute)
+        #if os(macOS)
+        let controlsRow = HStack(spacing: 0) {
             macAudioToolbarButton(control: .deafen)
+            macAudioToolbarButton(control: .mute)
 
             if store.isVoiceActive {
                 Button(role: .destructive) {
@@ -975,17 +1100,54 @@ public struct MumboWorkspaceView: View {
                     Task { await store.leaveChannel() }
                 } label: {
                     Image(systemName: "phone.down.fill")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.red)
-                        .frame(width: 28, height: 24)
+                }
+                .buttonStyle(MacToolbarCompactIconButtonStyle())
+                .help("Leave Voice Channel")
+                .accessibilityLabel("Leave Voice Channel")
+            }
+        }
+        .frame(height: MumboMacToolbarLayout.pillHeight)
+
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            ToolbarItem(placement: .primaryAction) {
+                controlsRow
+                    .glassEffect(.regular.interactive(), in: Capsule())
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .primaryAction) {
+                controlsRow
+            }
+        }
+        #else
+        ToolbarItem(placement: .primaryAction) {
+            controlsRow
+        }
+        #endif
+        #else
+        ToolbarItemGroup(placement: .primaryAction) {
+            macAudioToolbarButton(control: .deafen)
+            macAudioToolbarButton(control: .mute)
+
+            if store.isVoiceActive {
+                Button(role: .destructive) {
+                    InteractionFeedback.action()
+                    Task { await store.leaveChannel() }
+                } label: {
+                    Image(systemName: "phone.down.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .frame(width: 24, height: 24)
+                        .padding(.horizontal, 4)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
                 .help("Leave Voice Channel")
                 .accessibilityLabel("Leave Voice Channel")
             }
 
-            #if !os(macOS)
             Menu {
                 if store.isVoiceActive {
                     Button {
@@ -1087,8 +1249,8 @@ public struct MumboWorkspaceView: View {
             }
             .help("More Actions")
             .accessibilityLabel("More")
-            #endif
         }
+        #endif
     }
 
     private var audioMixerPage: some View {
@@ -1156,7 +1318,7 @@ public struct MumboWorkspaceView: View {
                 switch control {
                 case .deafen:
                     Image(systemName: (store.isDeafened || store.isServerDeafened) ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 16))
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(
                             store.isServerDeafened
                                 ? Color.blue
@@ -1164,7 +1326,7 @@ public struct MumboWorkspaceView: View {
                         )
                 case .mute:
                     Image(systemName: (store.isMuted || store.isServerMuted || store.isServerDeafened) ? "mic.slash.fill" : "mic.fill")
-                        .font(.system(size: 16))
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(
                             (store.isServerMuted || store.isServerDeafened)
                                 ? Color.blue
@@ -1175,10 +1337,10 @@ public struct MumboWorkspaceView: View {
                 }
             }
             .contentTransition(.symbolEffect(.replace))
-            .frame(width: 30, height: 24)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.borderless)
+        #if os(macOS)
+        .buttonStyle(MacToolbarCompactIconButtonStyle())
+        #endif
         .disabled(isLocked)
         .accessibilityLabel(title)
         .help(tooltip)
@@ -1486,12 +1648,32 @@ public struct MumboWorkspaceView: View {
                     sessionScopeGeneration: store.sessionScopeGeneration,
                     avatarVersionsByID: store.avatarVersionsByID,
                     prefetchCache: AttachmentPrefetchCache.shared,
+                    participants: store.participantsByChannel.values.flatMap { $0 },
+                    userProfilesByID: store.userProfilesByID,
                     canShareScreen: canShareScreen,
                     canUseCamera: canUseCamera,
                     isScreenShareEnabled: store.isScreenShareEnabled,
                     isCameraEnabled: store.isCameraEnabled,
                     isLiveActive: isLiveActive,
                     streamCount: streamCount,
+                    onLoadUserProfile: { userID in
+                        try await store.fetchUserProfile(userID: userID)
+                    },
+                    onStartDirectMessageFromProfile: { participant in
+                        directMessageTarget = MessagesView.DirectMessageTarget(
+                            identity: participant.id,
+                            displayName: participant.displayName
+                        )
+                        store.setFocusedDirectPeer(participant.id)
+                        Task { await store.loadDirectMessages(peerIdentity: participant.id) }
+                    },
+                    onResetUserBio: { userID, reason, adminToken in
+                        try await store.resetUserBioAsModerator(
+                            userID: userID,
+                            reason: reason,
+                            adminBearerToken: adminToken
+                        )
+                    },
                     onOpenGoLive: {
                         store.isGoLiveSheetPresented = true
                     },
@@ -1587,6 +1769,7 @@ public struct MumboWorkspaceView: View {
             }
         }
         .background(Color.secondarySystemBackground)
+        .mumboScrollEdgeEffect(edges: .top, style: .soft, hasContent: true)
     }
 
     private func copyChannelLink(for channel: MumboChannel) {
@@ -1769,6 +1952,25 @@ private struct WorkspaceSearchLifecycleModifier: ViewModifier {
     }
 }
 
+@MainActor
+private final class SidebarSearchPullCooldown: ObservableObject {
+    var lastTransitionUptime: TimeInterval = 0
+}
+
+private struct MacWindowToolbarBackgroundModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        if #available(macOS 15.0, *) {
+            content.toolbarBackgroundVisibility(.automatic, for: .windowToolbar)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
 private struct SidebarSearchCapsuleModifier: ViewModifier {
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
@@ -1785,6 +1987,39 @@ private struct SidebarSearchCapsuleModifier: ViewModifier {
         #endif
     }
 }
+
+#if os(macOS)
+private struct MacToolbarCompactIconButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HoverBody(configuration: configuration)
+    }
+
+    private struct HoverBody: View {
+        let configuration: Configuration
+        @State private var isHovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            configuration.label
+                .frame(width: MumboMacToolbarLayout.buttonSlotWidth, height: MumboMacToolbarLayout.pillHeight)
+                .background(
+                    Circle()
+                        .fill(
+                            configuration.isPressed
+                                ? Color.primary.opacity(0.14)
+                                : (isHovered && isEnabled ? Color.primary.opacity(0.08) : Color.clear)
+                        )
+                        .padding(3)
+                )
+                .opacity(isEnabled ? 1.0 : 0.45)
+                .contentShape(Circle())
+                .onHover { hovering in
+                    isHovered = hovering
+                }
+        }
+    }
+}
+#endif
 
 /// Searchable hierarchical destination picker sheet for moving a participant to another channel.
 public struct MoveParticipantChannelPickerSheet: View {

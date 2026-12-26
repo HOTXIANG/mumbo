@@ -21,6 +21,7 @@ struct MumboApp: App {
     @StateObject private var rackManager = AudioPluginRackManager.shared
 
     @State private var didBootstrapRack = false
+    @State private var settingsTab: MumboPreferencesTab = .profile
     @State private var pendingRecoveryContext: MumboAudioPluginStartupRecoveryContext?
     #if DEBUG
     @State private var debugMCPBridge: MumboClientMCPHTTPBridge?
@@ -70,6 +71,14 @@ struct MumboApp: App {
                     Task { @MainActor in
                         await store.handleApplicationWillTerminate()
                     }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .mumboOpenPreferences)) { notification in
+                    if let tab = notification.object as? MumboPreferencesTab {
+                        settingsTab = tab
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .mumboOpenAudioSettings)) { _ in
+                    settingsTab = .audio
                 }
                 #else
                 .onAppear {
@@ -133,8 +142,14 @@ struct MumboApp: App {
         .windowResizability(.contentMinSize)
 
         Settings {
-            PreferencesView(store: store, preferences: preferences, rackManager: rackManager)
-                .preferredColorScheme(preferences.colorSchemeOption.preferredColorScheme)
+            PreferencesView(
+                store: store,
+                preferences: preferences,
+                rackManager: rackManager,
+                initialTab: settingsTab,
+                selectedTab: $settingsTab
+            )
+            .preferredColorScheme(preferences.colorSchemeOption.preferredColorScheme)
         }
         #endif
     }

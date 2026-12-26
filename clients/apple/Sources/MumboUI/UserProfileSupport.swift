@@ -565,6 +565,7 @@ public struct UserProfileInspectorPopover: View {
     public let onOpenAudioSettings: (() -> Void)?
     public let onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)?
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var profile: MumboUserProfile?
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
@@ -670,7 +671,7 @@ public struct UserProfileInspectorPopover: View {
 
                 HStack(spacing: 6) {
                     if participant.isSelf {
-                        badgePill("You", color: .cyan)
+                        badgePill("You", color: .mumboSelfAccent(for: colorScheme))
                     }
                     if participant.isPrioritySpeaker {
                         badgePill("Priority", color: .yellow)

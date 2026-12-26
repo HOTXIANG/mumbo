@@ -1126,6 +1126,32 @@ final class QuickLookPreloadAndRetinaTests: XCTestCase {
 
         controller.dismiss()
     }
+
+    @MainActor
+    func testPreferredPanelContentSizeUses100PercentScaleAndClampsWithinScreenBounds() {
+        let screen = CGSize(width: 1440, height: 900)
+
+        let medium = MacQuickLookPanelController.preferredPanelContentSize(
+            pixelSize: CGSize(width: 1200, height: 900),
+            backingScale: 2.0,
+            visibleScreenSize: screen
+        )
+        XCTAssertEqual(medium, CGSize(width: 600, height: 450))
+
+        let oversized = MacQuickLookPanelController.preferredPanelContentSize(
+            pixelSize: CGSize(width: 4000, height: 3000),
+            backingScale: 2.0,
+            visibleScreenSize: screen
+        )
+        XCTAssertEqual(oversized, CGSize(width: 936, height: 702))
+
+        let tiny = MacQuickLookPanelController.preferredPanelContentSize(
+            pixelSize: CGSize(width: 160, height: 120),
+            backingScale: 2.0,
+            visibleScreenSize: screen
+        )
+        XCTAssertEqual(tiny, CGSize(width: 360, height: 280))
+    }
     #endif
 }
 
