@@ -3290,6 +3290,253 @@ where
     }
 }
 
+/// Default cap on decoded texture entries retained in the shared in-memory LRU cache.
+pub const DEFAULT_TEXTURE_CACHE_MAX_ENTRIES: usize = 128;
+
+/// Default estimated decoded RGBA byte budget (64 MiB) for the shared texture LRU cache.
+pub const DEFAULT_TEXTURE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Estimates the uncompressed RGBA byte footprint of a decoded image texture.
+pub fn estimate_decoded_rgba_bytes(width: u32, height: u32) -> usize {
+    (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4)
+}
+
+/// Domain category for entries stored in [`BoundedLruCache`] keyed by [`DecodedTextureCacheKey`].
+///
+/// Channel-scoped media (`AttachmentThumb`, `AttachmentFull`, `PendingPreview`) MUST evict
+/// on disconnect, server switch, and channel/DM switch so decrypted content never leaks.
+/// `Avatar` entries persist across channel switches within the same authenticated session
+/// and MUST evict on disconnect and server switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextureCacheKind {
+    AttachmentThumb,
+    AttachmentFull,
+    Avatar,
+    PendingPreview,
+}
+
+impl TextureCacheKind {
+    /// Returns `true` when entries of this kind must be cleared on channel/DM switches.
+    pub const fn is_channel_scoped(self) -> bool {
+        !matches!(self, Self::Avatar)
+    }
+}
+
+/// Session- and domain-scoped lookup key for decoded in-memory textures.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DecodedTextureCacheKey {
+    pub kind: TextureCacheKind,
+    pub server_url: String,
+    pub identity: String,
+    pub item_id: String,
+    pub variant_or_etag: String,
+}
+
+impl DecodedTextureCacheKey {
+    pub fn new(
+        kind: TextureCacheKind,
+        server_url: &str,
+        identity: &str,
+        item_id: &str,
+        variant_or_etag: &str,
+    ) -> Self {
+        Self {
+            kind,
+            server_url: server_url.to_string(),
+            identity: identity.to_string(),
+            item_id: item_id.to_string(),
+            variant_or_etag: variant_or_etag.to_string(),
+        }
+    }
+}
+
+/// Snapshot of occupancy and invalidation counters for a [`BoundedLruCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureCacheStats {
+    pub entries: usize,
+    pub total_bytes: usize,
+    pub max_entries: usize,
+    pub max_bytes: usize,
+    pub session_generation: u64,
+    pub channel_generation: u64,
+}
+
+struct LruCacheEntry<V> {
+    value: V,
+    estimated_bytes: usize,
+    last_access_seq: u64,
+}
+
+/// Bounded in-memory LRU cache with both entry-count and estimated byte-budget caps
+/// plus separate `session_generation` and `channel_generation` invalidation epochs.
+///
+/// Headless and generic over `V` so eviction and privacy-invalidation invariants are
+/// unit-testable without GTK4.
+pub struct BoundedLruCache<V> {
+    entries: HashMap<DecodedTextureCacheKey, LruCacheEntry<V>>,
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    access_seq: u64,
+    session_generation: u64,
+    channel_generation: u64,
+}
+
+impl<V> BoundedLruCache<V> {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
+            access_seq: 0,
+            session_generation: 1,
+            channel_generation: 1,
+        }
+    }
+
+    pub fn session_generation(&self) -> u64 {
+        self.session_generation
+    }
+
+    pub fn channel_generation(&self) -> u64 {
+        self.channel_generation
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn stats(&self) -> TextureCacheStats {
+        TextureCacheStats {
+            entries: self.entries.len(),
+            total_bytes: self.total_bytes,
+            max_entries: self.max_entries,
+            max_bytes: self.max_bytes,
+            session_generation: self.session_generation,
+            channel_generation: self.channel_generation,
+        }
+    }
+
+    /// Looks up `key`, promoting it to most-recently-used on hit.
+    pub fn get(&mut self, key: &DecodedTextureCacheKey) -> Option<&V> {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_access_seq = seq;
+        Some(&entry.value)
+    }
+
+    /// Inserts `value` only if the session/channel generation snapshot captured before
+    /// background decoding is still current. Returns `true` when stored.
+    pub fn insert_if_current(
+        &mut self,
+        key: DecodedTextureCacheKey,
+        value: V,
+        estimated_bytes: usize,
+        expected_session_gen: u64,
+        expected_channel_gen: u64,
+    ) -> bool {
+        if expected_session_gen != self.session_generation {
+            return false;
+        }
+        if key.kind.is_channel_scoped() && expected_channel_gen != self.channel_generation {
+            return false;
+        }
+        self.insert_inner(key, value, estimated_bytes)
+    }
+
+    fn insert_inner(
+        &mut self,
+        key: DecodedTextureCacheKey,
+        value: V,
+        estimated_bytes: usize,
+    ) -> bool {
+        let clamped_bytes = estimated_bytes.max(1);
+        if clamped_bytes > self.max_bytes {
+            return false;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.estimated_bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(clamped_bytes) > self.max_bytes)
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_access_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.estimated_bytes);
+            }
+        }
+        self.access_seq = self.access_seq.wrapping_add(1);
+        let seq = self.access_seq;
+        self.total_bytes = self.total_bytes.saturating_add(clamped_bytes);
+        self.entries.insert(
+            key,
+            LruCacheEntry {
+                value,
+                estimated_bytes: clamped_bytes,
+                last_access_seq: seq,
+            },
+        );
+        true
+    }
+
+    /// Evicts all channel/DM-scoped media entries while keeping authenticated session avatars.
+    /// Bumps `channel_generation` so in-flight channel media decodes are rejected.
+    pub fn clear_for_channel_switch(&mut self) {
+        self.channel_generation = self.channel_generation.wrapping_add(1);
+        let mut kept_bytes = 0usize;
+        self.entries.retain(|k, entry| {
+            let keep = !k.kind.is_channel_scoped();
+            if keep {
+                kept_bytes = kept_bytes.saturating_add(entry.estimated_bytes);
+            }
+            keep
+        });
+        self.total_bytes = kept_bytes;
+    }
+
+    /// Evicts every cached entry (including avatars) and bumps both generations.
+    pub fn clear_for_server_switch(&mut self) {
+        self.session_generation = self.session_generation.wrapping_add(1);
+        self.channel_generation = self.channel_generation.wrapping_add(1);
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    /// Evicts every cached entry (including avatars) and bumps both generations.
+    pub fn clear_for_disconnect(&mut self) {
+        self.clear_for_server_switch();
+    }
+}
+
+impl<V> Default for BoundedLruCache<V> {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_TEXTURE_CACHE_MAX_ENTRIES,
+            DEFAULT_TEXTURE_CACHE_MAX_BYTES,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4577,5 +4824,122 @@ mod tests {
         cache.unsubscribe_original_state(obs_id);
         cache.clear_for_disconnect();
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn bounded_lru_cache_evicts_least_recently_used_by_entry_and_byte_budget() {
+        let mut cache = BoundedLruCache::new(3, 100);
+        let sg = cache.session_generation();
+        let cg = cache.channel_generation();
+        let key = |id: &str| {
+            DecodedTextureCacheKey::new(TextureCacheKind::AttachmentThumb, "srv", "me", id, "thumb")
+        };
+
+        assert!(cache.insert_if_current(key("a"), 1u8, 40, sg, cg));
+        assert!(cache.insert_if_current(key("b"), 2u8, 40, sg, cg));
+        // Touch "a" so "b" becomes least recently used.
+        assert_eq!(cache.get(&key("a")), Some(&1u8));
+        // Inserting "c" (40 bytes) exceeds 100-byte budget -> evicts "b".
+        assert!(cache.insert_if_current(key("c"), 3u8, 40, sg, cg));
+        assert_eq!(cache.get(&key("b")), None);
+        assert_eq!(cache.get(&key("a")), Some(&1u8));
+        assert_eq!(cache.get(&key("c")), Some(&3u8));
+        assert_eq!(cache.total_bytes(), 80);
+
+        // Oversized single entry is rejected without evicting existing entries.
+        assert!(!cache.insert_if_current(key("huge"), 99u8, 101, sg, cg));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 80);
+
+        // Entry-count cap eviction (max_entries = 3).
+        assert!(cache.insert_if_current(key("d"), 4u8, 10, sg, cg));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.total_bytes(), 90);
+        // "a" was accessed before "c", so inserting "e" evicts "a".
+        assert!(cache.insert_if_current(key("e"), 5u8, 10, sg, cg));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(&key("a")), None);
+        assert_eq!(cache.get(&key("c")), Some(&3u8));
+        assert_eq!(cache.get(&key("d")), Some(&4u8));
+        assert_eq!(cache.get(&key("e")), Some(&5u8));
+    }
+
+    #[test]
+    fn bounded_lru_cache_invalidates_generations_on_channel_server_and_disconnect() {
+        let mut cache = BoundedLruCache::new(16, 1024);
+        let sg0 = cache.session_generation();
+        let cg0 = cache.channel_generation();
+        let thumb = DecodedTextureCacheKey::new(
+            TextureCacheKind::AttachmentThumb,
+            "https://srv1",
+            "alice",
+            "att_1",
+            "thumb",
+        );
+        let full = DecodedTextureCacheKey::new(
+            TextureCacheKind::AttachmentFull,
+            "https://srv1",
+            "alice",
+            "att_1",
+            "orig",
+        );
+        let pending = DecodedTextureCacheKey::new(
+            TextureCacheKind::PendingPreview,
+            "https://srv1",
+            "alice",
+            "p1",
+            "123",
+        );
+        let avatar = DecodedTextureCacheKey::new(
+            TextureCacheKind::Avatar,
+            "https://srv1",
+            "alice",
+            "bob",
+            "etag1",
+        );
+
+        assert!(cache.insert_if_current(thumb.clone(), "t", 10, sg0, cg0));
+        assert!(cache.insert_if_current(full.clone(), "f", 20, sg0, cg0));
+        assert!(cache.insert_if_current(pending.clone(), "p", 5, sg0, cg0));
+        assert!(cache.insert_if_current(avatar.clone(), "av", 15, sg0, cg0));
+
+        // Channel switch evicts decrypted media & pending previews, keeps session avatars.
+        cache.clear_for_channel_switch();
+        assert_eq!(cache.get(&thumb), None);
+        assert_eq!(cache.get(&full), None);
+        assert_eq!(cache.get(&pending), None);
+        assert_eq!(cache.get(&avatar), Some(&"av"));
+        assert_eq!(cache.total_bytes(), 15);
+        // Stale channel-scoped decode from pre-switch generation is rejected.
+        assert!(!cache.insert_if_current(thumb.clone(), "stale", 10, sg0, cg0));
+        // Avatar decode from same session generation is still accepted.
+        let avatar2 = DecodedTextureCacheKey::new(
+            TextureCacheKind::Avatar,
+            "https://srv1",
+            "alice",
+            "carol",
+            "etag2",
+        );
+        assert!(cache.insert_if_current(avatar2.clone(), "av2", 12, sg0, cg0));
+
+        // Server switch wipes everything including avatars and bumps session generation.
+        cache.clear_for_server_switch();
+        assert!(cache.is_empty());
+        assert_eq!(cache.total_bytes(), 0);
+        assert!(!cache.insert_if_current(avatar.clone(), "stale_av", 15, sg0, cg0));
+
+        let sg1 = cache.session_generation();
+        let cg1 = cache.channel_generation();
+        assert!(cache.insert_if_current(avatar.clone(), "fresh", 15, sg1, cg1));
+        cache.clear_for_disconnect();
+        assert!(cache.is_empty());
+        assert_eq!(cache.total_bytes(), 0);
+        assert!(!cache.insert_if_current(avatar, "after_disc", 15, sg1, cg1));
+    }
+
+    #[test]
+    fn estimate_decoded_rgba_bytes_saturates() {
+        assert_eq!(estimate_decoded_rgba_bytes(10, 20), 800);
+        assert_eq!(estimate_decoded_rgba_bytes(u32::MAX, u32::MAX), usize::MAX);
     }
 }

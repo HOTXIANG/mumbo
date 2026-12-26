@@ -5962,6 +5962,296 @@ pub(crate) fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Lightweight audio-meter payload delivered on meter-only 50 ms ticks
+/// without cloning messages, channels, presence, or read cursors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioMeterSnapshot {
+    pub in_voice: bool,
+    pub is_muted: bool,
+    pub is_deafened: bool,
+    pub local_mic_preview_active: bool,
+    pub local_mic_preview_level: f32,
+    pub local_input_monitor_level: f32,
+    pub local_input_monitor_dbfs: f32,
+    pub local_audio_level: f32,
+    pub mic_preview_error: Option<String>,
+    pub loopback_mode: crate::voice::LoopbackMode,
+    pub loopback_rtt_ms: Option<u32>,
+}
+
+impl AudioMeterSnapshot {
+    pub fn from_snapshot(s: &SessionSnapshot) -> Self {
+        Self {
+            in_voice: matches!(s.voice_state, VoiceConnectionState::Connected { .. }),
+            is_muted: s.is_muted,
+            is_deafened: s.is_deafened,
+            local_mic_preview_active: s.local_mic_preview_active,
+            local_mic_preview_level: s.local_mic_preview_level,
+            local_input_monitor_level: s.local_input_monitor_level,
+            local_input_monitor_dbfs: s.local_input_monitor_dbfs,
+            local_audio_level: s.local_audio_level,
+            mic_preview_error: s.mic_preview_error.clone(),
+            loopback_mode: s.loopback.mode,
+            loopback_rtt_ms: s.loopback.telemetry.as_ref().and_then(|t| t.rtt_ms),
+        }
+    }
+
+    pub fn level_changed(&self, other: &Self) -> bool {
+        (self.local_mic_preview_level - other.local_mic_preview_level).abs() > 0.002
+            || (self.local_input_monitor_level - other.local_input_monitor_level).abs() > 0.002
+            || (self.local_input_monitor_dbfs - other.local_input_monitor_dbfs).abs() > 0.1
+            || (self.local_audio_level - other.local_audio_level).abs() > 0.002
+            || self.loopback_rtt_ms != other.loopback_rtt_ms
+    }
+}
+
+/// Minimal speaking/mute/deafen projection of a voice participant for leaf-only updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParticipantSpeakingState {
+    pub identity: String,
+    pub is_local: bool,
+    pub is_speaking: bool,
+    pub is_muted: bool,
+    pub is_deafened: bool,
+}
+
+/// Compact voice-polling fingerprint compared on every 50 ms UI tick to avoid
+/// cloning full `SessionSnapshot` timelines when only meters/speaking changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoicePollTelemetry {
+    pub meter: AudioMeterSnapshot,
+    pub voice_state: VoiceConnectionState,
+    pub active_channel_id: Option<String>,
+    pub is_transmitting: bool,
+    pub local_speaking: bool,
+    pub participants: Vec<ParticipantSpeakingState>,
+    pub participant_membership: Vec<(String, String, bool)>,
+    pub ptt_backend: PttBackend,
+    pub loopback_uplink_paused: bool,
+    pub switch_status: ChannelSwitchStatus,
+    pub is_refreshing: bool,
+    pub live_streams_by_channel: HashMap<String, Vec<LiveStream>>,
+    pub live_config_by_channel: HashMap<String, ChannelLiveConfig>,
+    pub watched_stream_id: Option<String>,
+    pub subscribed_stream_ids: Vec<String>,
+    pub has_ephemeral_whip_session: bool,
+    pub live_tracks: LiveTracksSnapshot,
+    pub live_error: Option<String>,
+}
+
+/// Classification of what changed between two 50 ms voice poll ticks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VoicePollDelta {
+    Unchanged,
+    MeterOnly(AudioMeterSnapshot),
+    SpeakingOnly {
+        meter: AudioMeterSnapshot,
+        active_channel_id: Option<String>,
+        local_speaking: bool,
+        participants: Vec<ParticipantSpeakingState>,
+    },
+    SnapshotRequired,
+}
+
+impl VoicePollTelemetry {
+    pub fn from_snapshot(s: &SessionSnapshot) -> Self {
+        let mut participants: Vec<ParticipantSpeakingState> = s
+            .local_participants
+            .iter()
+            .map(|p| ParticipantSpeakingState {
+                identity: p.identity.clone(),
+                is_local: p.is_local,
+                is_speaking: if p.is_local {
+                    s.local_speaking
+                } else {
+                    p.is_speaking
+                },
+                is_muted: p.is_muted,
+                is_deafened: p.is_deafened,
+            })
+            .collect();
+        participants.sort_by(|a, b| {
+            a.identity
+                .cmp(&b.identity)
+                .then(a.is_local.cmp(&b.is_local))
+        });
+        let mut participant_membership: Vec<(String, String, bool)> = s
+            .local_participants
+            .iter()
+            .map(|p| (p.identity.clone(), p.display_name.clone(), p.is_local))
+            .collect();
+        participant_membership.sort();
+        Self {
+            meter: AudioMeterSnapshot::from_snapshot(s),
+            voice_state: s.voice_state.clone(),
+            active_channel_id: s.active_channel_id.clone(),
+            is_transmitting: s.is_transmitting,
+            local_speaking: s.local_speaking,
+            participants,
+            participant_membership,
+            ptt_backend: s.ptt_backend,
+            loopback_uplink_paused: s.loopback.uplink_paused,
+            switch_status: s.switch_status.clone(),
+            is_refreshing: s.is_refreshing,
+            live_streams_by_channel: s.live_streams_by_channel.clone(),
+            live_config_by_channel: s.live_config_by_channel.clone(),
+            watched_stream_id: s.watched_stream_id.clone(),
+            subscribed_stream_ids: s.subscribed_stream_ids.clone(),
+            has_ephemeral_whip_session: s.has_ephemeral_whip_session,
+            live_tracks: s.live_tracks.clone(),
+            live_error: s.live_error.clone(),
+        }
+    }
+
+    pub fn diff(&self, next: &Self) -> VoicePollDelta {
+        let structural_changed = self.voice_state != next.voice_state
+            || self.active_channel_id != next.active_channel_id
+            || self.is_transmitting != next.is_transmitting
+            || self.participant_membership != next.participant_membership
+            || self.ptt_backend != next.ptt_backend
+            || self.meter.local_mic_preview_active != next.meter.local_mic_preview_active
+            || self.meter.mic_preview_error != next.meter.mic_preview_error
+            || self.meter.loopback_mode != next.meter.loopback_mode
+            || self.loopback_uplink_paused != next.loopback_uplink_paused
+            || self.switch_status != next.switch_status
+            || self.is_refreshing != next.is_refreshing
+            || self.live_streams_by_channel != next.live_streams_by_channel
+            || self.live_config_by_channel != next.live_config_by_channel
+            || self.watched_stream_id != next.watched_stream_id
+            || self.subscribed_stream_ids != next.subscribed_stream_ids
+            || self.has_ephemeral_whip_session != next.has_ephemeral_whip_session
+            || self.live_tracks != next.live_tracks
+            || self.live_error != next.live_error
+            || self.meter.is_muted != next.meter.is_muted
+            || self.meter.is_deafened != next.meter.is_deafened;
+        if structural_changed {
+            return VoicePollDelta::SnapshotRequired;
+        }
+        let speaking_changed =
+            self.local_speaking != next.local_speaking || self.participants != next.participants;
+        if speaking_changed {
+            return VoicePollDelta::SpeakingOnly {
+                meter: next.meter.clone(),
+                active_channel_id: next.active_channel_id.clone(),
+                local_speaking: next.local_speaking,
+                participants: next.participants.clone(),
+            };
+        }
+        if self.meter.level_changed(&next.meter) {
+            return VoicePollDelta::MeterOnly(next.meter.clone());
+        }
+        VoicePollDelta::Unchanged
+    }
+}
+
+impl MumboSessionState {
+    /// Captures lightweight voice telemetry without cloning messages, channels,
+    /// presence lists, or read cursors.
+    pub fn voice_poll_telemetry(&self) -> VoicePollTelemetry {
+        let loopback = self.voice.loopback_state();
+        let ptt_active = self.is_ptt_active();
+        let voice_connected = self.is_connected
+            && matches!(
+                self.voice.connection_state(),
+                VoiceConnectionState::Connected { .. }
+            );
+        let transport_local_speaking = self
+            .voice
+            .participants()
+            .iter()
+            .find(|p| p.is_local)
+            .is_some_and(|p| p.is_speaking);
+        let local_gate_open = self
+            .local_gate_open_override
+            .unwrap_or(transport_local_speaking);
+        let local_speaking = resolve_local_speaking(LocalSpeakingInputs {
+            connected: voice_connected,
+            is_muted: self.voice.is_muted(),
+            is_deafened: self.voice.is_deafened(),
+            transmitting: self.voice.is_transmitting(),
+            loopback_active: loopback.mode.is_active() || loopback.uplink_paused,
+            transmit_mode: self.transmit_mode.to_voice_mode(),
+            ptt_active,
+            processor_active: self.local_processor_active,
+            gate_open: local_gate_open && transport_local_speaking,
+        });
+        let mut participants: Vec<ParticipantSpeakingState> = self
+            .voice
+            .participants()
+            .iter()
+            .map(|p| ParticipantSpeakingState {
+                identity: p.identity.clone(),
+                is_local: p.is_local,
+                is_speaking: if p.is_local {
+                    local_speaking
+                } else {
+                    p.is_speaking
+                },
+                is_muted: p.is_muted,
+                is_deafened: p.is_deafened,
+            })
+            .collect();
+        participants.sort_by(|a, b| {
+            a.identity
+                .cmp(&b.identity)
+                .then(a.is_local.cmp(&b.is_local))
+        });
+        let mut participant_membership: Vec<(String, String, bool)> = self
+            .voice
+            .participants()
+            .iter()
+            .map(|p| (p.identity.clone(), p.display_name.clone(), p.is_local))
+            .collect();
+        participant_membership.sort();
+        VoicePollTelemetry {
+            meter: AudioMeterSnapshot {
+                in_voice: matches!(
+                    self.voice.connection_state(),
+                    VoiceConnectionState::Connected { .. }
+                ),
+                is_muted: self.voice.is_muted(),
+                is_deafened: self.voice.is_deafened(),
+                local_mic_preview_active: self.voice.is_local_mic_preview_active(),
+                local_mic_preview_level: self.voice.local_mic_preview_level(),
+                local_input_monitor_level: self.voice.local_input_monitor_level(),
+                local_input_monitor_dbfs: self.voice.local_input_monitor_dbfs(),
+                local_audio_level: self.voice.local_audio_level(),
+                mic_preview_error: self.mic_preview_error.clone(),
+                loopback_mode: loopback.mode,
+                loopback_rtt_ms: loopback.telemetry.as_ref().and_then(|t| t.rtt_ms),
+            },
+            voice_state: self.voice.connection_state().clone(),
+            active_channel_id: self.voice.active_channel_id().map(str::to_string),
+            is_transmitting: self.voice.is_transmitting(),
+            local_speaking,
+            participants,
+            participant_membership,
+            ptt_backend: self.ptt_backend(),
+            loopback_uplink_paused: loopback.uplink_paused,
+            switch_status: self.switch_status.clone(),
+            is_refreshing: self.is_refreshing,
+            live_streams_by_channel: self.live_streams_by_channel.clone(),
+            live_config_by_channel: self.live_config_by_channel.clone(),
+            watched_stream_id: self.watched_stream_id.clone(),
+            subscribed_stream_ids: self.subscribed_stream_ids.clone(),
+            has_ephemeral_whip_session: self.ephemeral_whip_session.is_some(),
+            live_tracks: self.voice.live_tracks_snapshot(),
+            live_error: self.live_error.clone(),
+        }
+    }
+
+    /// Computes the minimal [`VoicePollDelta`] relative to `prev` without building
+    /// a full [`SessionSnapshot`].
+    pub fn poll_voice_delta(
+        &self,
+        prev: &VoicePollTelemetry,
+    ) -> (VoicePollDelta, VoicePollTelemetry) {
+        let next = self.voice_poll_telemetry();
+        let delta = prev.diff(&next);
+        (delta, next)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9847,5 +10137,36 @@ mod join_latency_tests {
         assert!(session
             .active_typing_for_direct_at("secret_peer", base_ms)
             .is_empty());
+    }
+
+    #[test]
+    fn voice_poll_telemetry_separates_meter_speaking_and_structural_deltas() {
+        let session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let base = session.voice_poll_telemetry();
+        let (d0, _) = session.poll_voice_delta(&base);
+        assert_eq!(d0, VoicePollDelta::Unchanged);
+
+        let mut meter_next = base.clone();
+        meter_next.meter.local_input_monitor_level = 0.25;
+        assert!(matches!(
+            base.diff(&meter_next),
+            VoicePollDelta::MeterOnly(_)
+        ));
+
+        let mut speak_next = meter_next.clone();
+        speak_next.local_speaking = true;
+        assert!(matches!(
+            base.diff(&speak_next),
+            VoicePollDelta::SpeakingOnly {
+                local_speaking: true,
+                ..
+            }
+        ));
+
+        let mut member_next = base.clone();
+        member_next
+            .participant_membership
+            .push(("bob".to_string(), "Bob".to_string(), false));
+        assert_eq!(base.diff(&member_next), VoicePollDelta::SnapshotRequired);
     }
 }

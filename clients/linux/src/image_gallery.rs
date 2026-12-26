@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use gtk4 as gtk;
@@ -21,14 +21,15 @@ use gtk4::{cairo, gdk, gdk_pixbuf, glib};
 
 use crate::api::{is_attachment_expired_error, MumboApiClient};
 use crate::attachments::{
-    attachment_badge_visibility, compute_scaled_dimensions, fetch_attachment_with_cache,
-    format_byte_size, is_animated_gif, is_attachment_expired_message,
+    attachment_badge_visibility, compute_scaled_dimensions, estimate_decoded_rgba_bytes,
+    fetch_attachment_with_cache, format_byte_size, is_animated_gif, is_attachment_expired_message,
     is_live_photo_playback_allowed, is_valid_attachment_id, normalize_image_mime_type,
     resolve_image_dimensions_from_bytes, sanitize_filename_with_ext,
     sanitize_original_download_error, sniff_image_mime, AttachmentCache, AttachmentDownloadResult,
-    AttachmentResponse, AttachmentVariant, CompressedImage, LivePhotoAudioPolicy,
-    OriginalDownloadState, ATTACHMENT_EXPIRED_SENTINEL, DEFAULT_JPEG_QUALITY, MAX_IMAGE_DIMENSION,
-    MAX_UPLOAD_BYTES, MIN_JPEG_QUALITY,
+    AttachmentResponse, AttachmentVariant, BoundedLruCache, CompressedImage,
+    DecodedTextureCacheKey, LivePhotoAudioPolicy, OriginalDownloadState,
+    ATTACHMENT_EXPIRED_SENTINEL, DEFAULT_JPEG_QUALITY, MAX_IMAGE_DIMENSION, MAX_UPLOAD_BYTES,
+    MIN_JPEG_QUALITY,
 };
 use crate::chat_presentation::{
     compute_proportional_quick_look_size, compute_scroll_edge_fade, decide_quick_look_key_action,
@@ -44,6 +45,142 @@ use crate::photo_stack::{
 };
 
 static GALLERY_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+static MAIN_CALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+type BoxedMainCallback = Box<dyn FnOnce(Box<dyn std::any::Any>)>;
+
+thread_local! {
+    static MAIN_CALLBACKS: RefCell<HashMap<u64, BoxedMainCallback>> = RefCell::new(HashMap::new());
+}
+
+/// Runs `work` on a worker thread and invokes `on_done` on the GTK main loop
+/// via one-shot `glib::idle_add_once` with zero timer polling.
+pub(crate) fn spawn_to_main<T, W, F>(work: W, on_done: F)
+where
+    T: Send + 'static,
+    W: FnOnce() -> T + Send + 'static,
+    F: FnOnce(T) + 'static,
+{
+    let id = MAIN_CALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let boxed: BoxedMainCallback = Box::new(move |val| {
+        if let Ok(typed) = val.downcast::<T>() {
+            on_done(*typed);
+        }
+    });
+    MAIN_CALLBACKS.with(|map| {
+        map.borrow_mut().insert(id, boxed);
+    });
+    std::thread::spawn(move || {
+        let res = work();
+        glib::idle_add_once(move || {
+            let cb = MAIN_CALLBACKS.with(|map| map.borrow_mut().remove(&id));
+            if let Some(cb) = cb {
+                cb(Box::new(res));
+            }
+        });
+    });
+}
+
+/// Shared bounded `gdk::Texture` LRU cache with entry-count and estimated byte caps
+/// plus session/channel generation invalidation to prevent cross-session leakage.
+#[derive(Clone, Default)]
+pub struct SharedTextureCache {
+    inner: Arc<Mutex<BoundedLruCache<gdk::Texture>>>,
+}
+
+impl SharedTextureCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn generations(&self) -> (u64, u64) {
+        match self.inner.lock() {
+            Ok(guard) => (guard.session_generation(), guard.channel_generation()),
+            Err(_) => (0, 0),
+        }
+    }
+
+    pub fn get(&self, key: &DecodedTextureCacheKey) -> Option<gdk::Texture> {
+        self.inner.lock().ok()?.get(key).cloned()
+    }
+
+    pub fn insert_if_current(
+        &self,
+        key: DecodedTextureCacheKey,
+        texture: gdk::Texture,
+        expected_session_gen: u64,
+        expected_channel_gen: u64,
+    ) -> bool {
+        let estimated_bytes = estimate_decoded_rgba_bytes(
+            texture.width().max(1) as u32,
+            texture.height().max(1) as u32,
+        );
+        self.inner
+            .lock()
+            .map(|mut guard| {
+                guard.insert_if_current(
+                    key,
+                    texture,
+                    estimated_bytes,
+                    expected_session_gen,
+                    expected_channel_gen,
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn clear_for_channel_switch(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.clear_for_channel_switch();
+        }
+    }
+
+    pub fn clear_for_server_switch(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.clear_for_server_switch();
+        }
+    }
+
+    pub fn clear_for_disconnect(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.clear_for_disconnect();
+        }
+    }
+}
+
+/// Checks `cache` synchronously on hit; on miss decodes `bytes` off the GTK main thread,
+/// inserts the resulting `gdk::Texture` if the session/channel generation is still current,
+/// and delivers it via one-shot `glib::idle_add_once`.
+pub fn decode_texture_async<F>(
+    bytes: Vec<u8>,
+    mime_type: Option<String>,
+    cache: SharedTextureCache,
+    key: DecodedTextureCacheKey,
+    on_done: F,
+) where
+    F: FnOnce(Option<gdk::Texture>) + 'static,
+{
+    if let Some(hit) = cache.get(&key) {
+        on_done(Some(hit));
+        return;
+    }
+    let (expected_session_gen, expected_channel_gen) = cache.generations();
+    spawn_to_main(
+        move || {
+            let tex = texture_from_bytes(&bytes, mime_type.as_deref());
+            if let Some(ref decoded) = tex {
+                let _ = cache.insert_if_current(
+                    key,
+                    decoded.clone(),
+                    expected_session_gen,
+                    expected_channel_gen,
+                );
+            }
+            tex
+        },
+        on_done,
+    );
+}
 
 const MIN_ZOOM: f64 = 1.0;
 const MAX_ZOOM: f64 = 4.0;
@@ -343,9 +480,8 @@ pub fn fetch_attachment_async<F>(
         return;
     }
 
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let res = (|| -> Result<(Vec<u8>, String), String> {
+    spawn_to_main(
+        move || {
             let client = api_client
                 .as_ref()
                 .ok_or_else(|| "Not connected to a server.".to_string())?;
@@ -371,21 +507,9 @@ pub fn fetch_attachment_async<F>(
                         })
                 },
             )
-        })();
-        let _ = tx.send(res);
-    });
-
-    let mut callback = Some(on_done);
-    glib::timeout_add_local(Duration::from_millis(16), move || match rx.try_recv() {
-        Ok(res) => {
-            if let Some(cb) = callback.take() {
-                cb(res);
-            }
-            glib::ControlFlow::Break
-        }
-        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-        Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
-    });
+        },
+        on_done,
+    );
 }
 
 /// Fetches a Live Photo companion video (`variant=live_video`) off the main thread

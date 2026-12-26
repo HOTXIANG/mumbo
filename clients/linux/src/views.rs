@@ -56,9 +56,9 @@ use crate::api::{
 };
 use crate::attachments::{
     compute_aspect_fit_dimensions, generate_client_msg_id, is_valid_attachment_id, AttachmentCache,
-    CreateMessageRequest, MessageFormat, PendingAttachmentItem, PendingAttachmentStatus,
-    ALLOWED_IMAGE_MIME_TYPES, IMAGE_MIN_TAP_SIZE, MAX_ATTACHMENTS_PER_MESSAGE, MAX_UPLOAD_BYTES,
-    PENDING_TILE_MAX_HEIGHT, PENDING_TILE_MAX_WIDTH,
+    CreateMessageRequest, DecodedTextureCacheKey, MessageFormat, PendingAttachmentItem,
+    PendingAttachmentStatus, TextureCacheKind, ALLOWED_IMAGE_MIME_TYPES, IMAGE_MIN_TAP_SIZE,
+    MAX_ATTACHMENTS_PER_MESSAGE, MAX_UPLOAD_BYTES, PENDING_TILE_MAX_HEIGHT, PENDING_TILE_MAX_WIDTH,
 };
 use crate::chat_presentation::{
     chat_mention_pref_label, classify_message_positions, compute_scroll_edge_fade,
@@ -70,29 +70,36 @@ use crate::chat_presentation::{
     format_time_separator_label, format_typing_summary_localized, format_unread_badge,
     is_message_mentioning_user, max_bubble_width_for_hover, mention_all_subtitle,
     mention_badge_a11y_label, next_typing_expiry_delay_ms, partition_image_filenames,
-    paste_rejection_message, resolve_delivery_caption_with_receipts, should_show_scroll_to_bottom,
-    should_show_send_button, should_show_time_separator, tokenize_message_mentions,
-    typing_dot_offset, typing_dot_opacity, BubblePosition, ComposerKeyAction,
-    MentionAutocompleteState, MentionToken, MentionUserInfo, PasteDecision, TimelineSwipeLatch,
-    TypingComposerEmitter, TypingEmitCommand, TypingTarget, DM_BADGE_HEIGHT, DM_BADGE_MIN_WIDTH,
-    DM_EMPTY_AVATAR_SIZE, DM_HEADER_AVATAR_SIZE, DM_HEADER_HEIGHT, DM_ONLINE_DOT_SIZE,
-    DM_PICKER_AVATAR_SIZE, DM_PICKER_MAX_HEIGHT, DM_PICKER_ROW_HEIGHT, DM_PICKER_WIDTH,
-    DM_ROW_AVATAR_SIZE, DM_SECTION_HEADER_HEIGHT, HOVER_TIMESTAMP_DWELL_MS, MENTION_BADGE_HEIGHT,
-    MENTION_BADGE_MIN_WIDTH, MENTION_POPOVER_AVATAR_SIZE, MENTION_POPOVER_BOTTOM_SPACING,
-    MENTION_POPOVER_MAX_HEIGHT, PROFILE_POPOVER_WIDTH, SCROLL_EDGE_FADE_BAND_PX,
-    SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX, SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT, TAIL_WIDTH,
-    TYPING_DOT_DIAMETER, TYPING_DOT_SPACING, TYPING_MAX_VISIBLE_MINI_AVATARS,
-    TYPING_MAX_VISIBLE_NAMES, TYPING_MINI_AVATAR_SIZE, TYPING_MINI_AVATAR_STEP,
+    paste_rejection_message, plan_channel_tree_patch, plan_timeline_diff,
+    resolve_delivery_caption_with_receipts, should_show_scroll_to_bottom, should_show_send_button,
+    should_show_time_separator, stable_text_hash, tokenize_message_mentions, typing_dot_offset,
+    typing_dot_opacity, BubblePosition, ChannelRowLeafKey, ChannelRowStructuralKey,
+    ChannelTreePatchOp, ChannelTreeSnapshotKey, ComposerKeyAction, MentionAutocompleteState,
+    MentionToken, MentionUserInfo, ParticipantRowLeafKey, ParticipantRowStructuralKey,
+    PasteDecision, TimelineDiffOp, TimelineRenderKey, TimelineRowStructuralKey, TimelineSwipeLatch,
+    TypingComposerEmitter, TypingEmitCommand, TypingTarget, UiCoalescer, UiDirtyFlags,
+    DM_BADGE_HEIGHT, DM_BADGE_MIN_WIDTH, DM_EMPTY_AVATAR_SIZE, DM_HEADER_AVATAR_SIZE,
+    DM_HEADER_HEIGHT, DM_ONLINE_DOT_SIZE, DM_PICKER_AVATAR_SIZE, DM_PICKER_MAX_HEIGHT,
+    DM_PICKER_ROW_HEIGHT, DM_PICKER_WIDTH, DM_ROW_AVATAR_SIZE, DM_SECTION_HEADER_HEIGHT,
+    HOVER_TIMESTAMP_DWELL_MS, MENTION_BADGE_HEIGHT, MENTION_BADGE_MIN_WIDTH,
+    MENTION_POPOVER_AVATAR_SIZE, MENTION_POPOVER_BOTTOM_SPACING, MENTION_POPOVER_MAX_HEIGHT,
+    PROFILE_POPOVER_WIDTH, SCROLL_EDGE_FADE_BAND_PX, SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX,
+    SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT, TAIL_WIDTH, TYPING_DOT_DIAMETER, TYPING_DOT_SPACING,
+    TYPING_MAX_VISIBLE_MINI_AVATARS, TYPING_MAX_VISIBLE_NAMES, TYPING_MINI_AVATAR_SIZE,
+    TYPING_MINI_AVATAR_STEP,
 };
 use crate::hotkey::{PttReleaseReason, PttSource};
 use crate::image_gallery::{
-    compress_image_async, present_gallery, texture_from_bytes, GalleryOptions,
+    compress_image_async, decode_texture_async, present_gallery, spawn_to_main, GalleryOptions,
+    SharedTextureCache,
 };
 use crate::live_stage_view::{
     format_whip_error, GoLiveCallbacks, GoLiveDialog, LiveStageAction, LiveStageWidgets,
     LIVE_STAGE_CSS,
 };
-use crate::photo_stack::{build_media_group, widget_bounds_in_window, PhotoStackOptions};
+use crate::photo_stack::{
+    build_media_group, clear_corner_tail_cache, widget_bounds_in_window, PhotoStackOptions,
+};
 use crate::read_receipts::{
     etags_match, format_dm_receipt_label, format_read_timestamp_utc_hhmm,
     format_reader_summary_localized, initial_character, initial_fallback_css_class,
@@ -109,10 +116,11 @@ use crate::state::{
     format_dbfs_percent_label, format_user_count, format_volume_percent,
     move_error_needs_password_prompt, now_epoch_ms, participant_move_scope_matches,
     ping_quality_class, resolve_participant_move_action, selectable_bitrate_tiers_bps,
-    should_show_message_header, system_default_display_label, AppearanceMode, ChannelMessage,
-    DraggedParticipant, MoveScopeGuard, MumboSessionState, ParticipantMoveAction, PreferencesTab,
-    ServerBookmark, SessionError, SessionSnapshot, SidebarSearchState, ToastMessage, ToastSeverity,
-    TrayVoiceStatus, VadDetectionMode, MAX_VAD_HOLD_MS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
+    should_show_message_header, system_default_display_label, AppearanceMode, AudioMeterSnapshot,
+    ChannelMessage, DraggedParticipant, MoveScopeGuard, MumboSessionState, ParticipantMoveAction,
+    ParticipantSpeakingState, PreferencesTab, ServerBookmark, SessionError, SessionSnapshot,
+    SidebarSearchState, ToastMessage, ToastSeverity, TrayVoiceStatus, VadDetectionMode,
+    VoicePollDelta, VoicePollTelemetry, MAX_VAD_HOLD_MS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
     SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
 };
 use crate::voice::{
@@ -173,8 +181,7 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-light .mumbo-fav-row {
     background-color: rgba(255, 255, 255, 0.78);
-    border: 1px solid rgba(0, 0, 0, 0.08);
-    box-shadow: 0 2px 7px rgba(0, 0, 0, 0.08);
+    border: 1px solid rgba(0, 0, 0, 0.10);
 }
 .mumbo-fav-title {
     font-size: 14px;
@@ -197,8 +204,7 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-light .mumbo-channel-row {
     background-color: rgba(255, 255, 255, 0.72);
-    border: 1px solid rgba(0, 0, 0, 0.06);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    border: 1px solid rgba(0, 0, 0, 0.08);
 }
 .mumbo-channel-active {
     color: #34c759;
@@ -233,15 +239,15 @@ const NEOMUMBLE_CSS: &str = r#"
     border-radius: 999px;
     padding: 0;
     border: 1.75px solid #34c759;
-    box-shadow: 0 0 8px rgba(52, 199, 89, 0.68);
-    transition: border-color 100ms ease-out, box-shadow 100ms ease-out;
+    box-shadow: 0 0 4px rgba(52, 199, 89, 0.45);
+    transition: border-color 100ms ease-out;
 }
 .mumbo-dark .mumbo-avatar-circle-speaking {
     border-radius: 999px;
     padding: 0;
     border: 1.75px solid #30d158;
-    box-shadow: 0 0 8px rgba(48, 209, 88, 0.68);
-    transition: border-color 100ms ease-out, box-shadow 100ms ease-out;
+    box-shadow: 0 0 4px rgba(48, 209, 88, 0.45);
+    transition: border-color 100ms ease-out;
 }
 /* Avatar-less bare silhouette icon (strictly zero background circle or ring) */
 .mumbo-avatar-bare-idle {
@@ -257,8 +263,7 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0;
     box-shadow: none;
     color: #34c759;
-    filter: drop-shadow(0 0 5px rgba(52, 199, 89, 0.72));
-    transition: color 100ms ease-out, filter 100ms ease-out;
+    transition: color 100ms ease-out;
 }
 .mumbo-dark .mumbo-avatar-bare-speaking {
     background: none;
@@ -266,8 +271,7 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0;
     box-shadow: none;
     color: #30d158;
-    filter: drop-shadow(0 0 5px rgba(48, 209, 88, 0.72));
-    transition: color 100ms ease-out, filter 100ms ease-out;
+    transition: color 100ms ease-out;
 }
 .mumbo-channel-drop-target {
     background-color: rgba(10, 132, 255, 0.14);
@@ -433,8 +437,7 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-light .mumbo-sender-pill {
     background-color: rgba(255, 255, 255, 0.78);
-    border: 1px solid rgba(0, 0, 0, 0.08);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    border: 1px solid rgba(0, 0, 0, 0.09);
     color: rgba(28, 28, 30, 0.86);
 }
 .mumbo-sender-avatar {
@@ -475,8 +478,7 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-light .mumbo-system-pill {
     background-color: rgba(255, 255, 255, 0.78);
-    border: 1px solid rgba(0, 0, 0, 0.08);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    border: 1px solid rgba(0, 0, 0, 0.09);
     color: rgba(28, 28, 30, 0.78);
 }
 .mumbo-msg-outgoing {
@@ -485,8 +487,7 @@ const NEOMUMBLE_CSS: &str = r#"
     background-color: #0d82ff;
     background-image: linear-gradient(180deg, #148aff 0%, #0570f5 100%);
     color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    box-shadow: 0 2px 6px rgba(5, 112, 245, 0.24);
+    border: 1px solid rgba(255, 255, 255, 0.24);
 }
 .mumbo-msg-outgoing link {
     color: #ffffff;
@@ -503,8 +504,7 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-light .mumbo-msg-incoming {
     background-color: rgba(255, 255, 255, 0.84);
-    border: 1px solid rgba(0, 0, 0, 0.08);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    border: 1px solid rgba(0, 0, 0, 0.09);
     color: #1c1c1e;
 }
 .mumbo-msg-friend {
@@ -519,7 +519,6 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-light .mumbo-msg-friend {
     background-color: rgba(255, 45, 85, 0.12);
     border: 1px solid rgba(255, 45, 85, 0.36);
-    box-shadow: 0 1px 4px rgba(255, 45, 85, 0.08);
     color: #1c1c1e;
 }
 .mumbo-msg-dm {
@@ -534,7 +533,6 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-light .mumbo-msg-dm {
     background-color: rgba(175, 82, 222, 0.12);
     border: 1px solid rgba(175, 82, 222, 0.42);
-    box-shadow: 0 1px 4px rgba(175, 82, 222, 0.08);
     color: #1c1c1e;
 }
 .mumbo-msg-failed {
@@ -782,8 +780,7 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-light .mumbo-typing-capsule {
     background-color: rgba(255, 255, 255, 0.84);
-    border: 1px solid rgba(0, 0, 0, 0.08);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    border: 1px solid rgba(0, 0, 0, 0.09);
 }
 .mumbo-typing-caption {
     font-size: 11px;
@@ -1970,6 +1967,42 @@ struct ReadCursorThrottle {
     backoff: HashMap<ReadCursorTarget, (u32, Instant)>,
 }
 
+struct ChannelRowHandles {
+    unread_lbl: gtk::Label,
+    mention_lbl: gtk::Label,
+    live_pill: gtk::Box,
+    live_lbl: gtk::Label,
+    count_lbl: gtk::Label,
+    switch_indicator: Option<gtk::Widget>,
+    max_users: i32,
+}
+
+struct ParticipantRowHandles {
+    has_avatar: bool,
+    avatar_widget: gtk::Widget,
+    state_icon: gtk::Image,
+    volume_pill: gtk::Label,
+}
+
+struct ChannelTreeWidgetCache {
+    key: ChannelTreeSnapshotKey,
+    channels: HashMap<String, ChannelRowHandles>,
+    participants: HashMap<(String, String), ParticipantRowHandles>,
+}
+
+struct TimelineRowHandles {
+    group: Option<gtk::Box>,
+    bubble_row: Option<gtk::Widget>,
+    media_group: Option<gtk::Widget>,
+    footer: Option<gtk::Widget>,
+}
+
+#[derive(Default)]
+struct TimelineWidgetCache {
+    keys: Vec<TimelineRenderKey>,
+    rows: Vec<TimelineRowHandles>,
+}
+
 struct UiContext {
     session: Arc<Mutex<MumboSessionState>>,
     tx: mpsc::Sender<UiUpdate>,
@@ -2011,6 +2044,12 @@ struct UiContext {
     last_message_count: Cell<usize>,
     last_rendered_channel_id: RefCell<Option<String>>,
     attachment_cache: Arc<AttachmentCache>,
+    texture_cache: SharedTextureCache,
+    voice_poll_telemetry: RefCell<Option<VoicePollTelemetry>>,
+    ui_coalescer: RefCell<UiCoalescer>,
+    pending_snapshot: RefCell<Option<SessionSnapshot>>,
+    channel_tree_cache: RefCell<Option<ChannelTreeWidgetCache>>,
+    timeline_cache: RefCell<TimelineWidgetCache>,
     last_cache_epoch: Cell<u64>,
     last_cache_scope: RefCell<(String, String)>,
     last_cache_channel_id: RefCell<Option<String>>,
@@ -3053,6 +3092,14 @@ pub fn build_main_window(app: &adw::Application) {
         last_message_count: Cell::new(0),
         last_rendered_channel_id: RefCell::new(None),
         attachment_cache: Arc::new(AttachmentCache::default()),
+        texture_cache: SharedTextureCache::new(),
+        voice_poll_telemetry: RefCell::new(Some(VoicePollTelemetry::from_snapshot(
+            &initial_snapshot,
+        ))),
+        ui_coalescer: RefCell::new(UiCoalescer::new()),
+        pending_snapshot: RefCell::new(None),
+        channel_tree_cache: RefCell::new(None),
+        timeline_cache: RefCell::new(TimelineWidgetCache::default()),
         last_cache_epoch: Cell::new(0),
         last_cache_scope: RefCell::new((String::new(), String::new())),
         last_cache_channel_id: RefCell::new(None),
@@ -3203,6 +3250,8 @@ pub fn build_main_window(app: &adw::Application) {
         cancel_typing_timers(&ctx_close);
         ctx_close.typing_emitter.borrow_mut().on_disconnect();
         ctx_close.attachment_cache.clear_for_disconnect();
+        ctx_close.texture_cache.clear_for_disconnect();
+        clear_corner_tail_cache();
         let maybe_mixer = ctx_close.mixer_widgets.borrow_mut().take();
         if let Some(mw) = maybe_mixer {
             mw.window.close();
@@ -3299,45 +3348,45 @@ pub fn build_main_window(app: &adw::Application) {
                 );
             }
         }
-        let maybe_voice_snapshot = if let Ok(mut guard) = ctx_poll.session.try_lock() {
+        let poll_action = if let Ok(mut guard) = ctx_poll.session.try_lock() {
             let _ = guard.check_ptt_failsafe();
             let preview_active = guard.is_local_mic_preview_active();
             if guard.is_connected() || preview_active {
                 if guard.is_connected() {
                     guard.sync_voice_state();
                 }
-                let next = guard.snapshot();
-                let prev = ctx_poll.latest_snapshot.borrow();
-                let level_changed = (next.local_mic_preview_level - prev.local_mic_preview_level)
-                    .abs()
-                    > 0.002
-                    || (next.local_input_monitor_level - prev.local_input_monitor_level).abs()
-                        > 0.002
-                    || (next.local_input_monitor_dbfs - prev.local_input_monitor_dbfs).abs() > 0.1
-                    || (next.local_audio_level - prev.local_audio_level).abs() > 0.002;
-                if next.voice_state != prev.voice_state
-                    || next.active_channel_id != prev.active_channel_id
-                    || next.local_participants != prev.local_participants
-                    || next.is_transmitting != prev.is_transmitting
-                    || next.local_speaking != prev.local_speaking
-                    || next.ptt_backend != prev.ptt_backend
-                    || next.local_mic_preview_active != prev.local_mic_preview_active
-                    || next.mic_preview_error != prev.mic_preview_error
-                    || next.loopback != prev.loopback
-                    || next.switch_status != prev.switch_status
-                    || next.is_refreshing != prev.is_refreshing
-                    || next.live_streams_by_channel != prev.live_streams_by_channel
-                    || next.live_config_by_channel != prev.live_config_by_channel
-                    || next.watched_stream_id != prev.watched_stream_id
-                    || next.subscribed_stream_ids != prev.subscribed_stream_ids
-                    || next.has_ephemeral_whip_session != prev.has_ephemeral_whip_session
-                    || next.live_tracks != prev.live_tracks
-                    || next.live_error != prev.live_error
-                    || level_changed
-                {
-                    Some(next)
+                let prev_opt = ctx_poll.voice_poll_telemetry.borrow().clone();
+                if let Some(prev) = prev_opt {
+                    let (delta, next_tel) = guard.poll_voice_delta(&prev);
+                    match delta {
+                        VoicePollDelta::Unchanged => None,
+                        VoicePollDelta::MeterOnly(meter) => {
+                            *ctx_poll.voice_poll_telemetry.borrow_mut() = Some(next_tel);
+                            Some(Ok(VoicePollDelta::MeterOnly(meter)))
+                        }
+                        VoicePollDelta::SpeakingOnly {
+                            meter,
+                            active_channel_id,
+                            local_speaking,
+                            participants,
+                        } => {
+                            *ctx_poll.voice_poll_telemetry.borrow_mut() = Some(next_tel);
+                            Some(Ok(VoicePollDelta::SpeakingOnly {
+                                meter,
+                                active_channel_id,
+                                local_speaking,
+                                participants,
+                            }))
+                        }
+                        VoicePollDelta::SnapshotRequired => {
+                            *ctx_poll.voice_poll_telemetry.borrow_mut() = Some(next_tel);
+                            Some(Err(guard.snapshot()))
+                        }
+                    }
                 } else {
-                    None
+                    let next_tel = guard.voice_poll_telemetry();
+                    *ctx_poll.voice_poll_telemetry.borrow_mut() = Some(next_tel);
+                    Some(Err(guard.snapshot()))
                 }
             } else {
                 None
@@ -3345,8 +3394,28 @@ pub fn build_main_window(app: &adw::Application) {
         } else {
             None
         };
-        if let Some(snapshot) = maybe_voice_snapshot {
-            apply_snapshot(&ctx_poll, snapshot);
+        match poll_action {
+            Some(Ok(VoicePollDelta::MeterOnly(meter))) => {
+                sync_audio_meters_leaf(&ctx_poll, &meter);
+            }
+            Some(Ok(VoicePollDelta::SpeakingOnly {
+                meter,
+                active_channel_id,
+                local_speaking,
+                participants,
+            })) => {
+                sync_audio_meters_leaf(&ctx_poll, &meter);
+                patch_channel_tree_speaking_leaf(
+                    &ctx_poll,
+                    active_channel_id.as_deref(),
+                    local_speaking,
+                    &participants,
+                );
+            }
+            Some(Err(snapshot)) => {
+                schedule_coalesced_snapshot(&ctx_poll, snapshot);
+            }
+            Some(Ok(VoicePollDelta::Unchanged | VoicePollDelta::SnapshotRequired)) | None => {}
         }
         if let Some(stage) = ctx_poll.live_stage.borrow().clone() {
             stage.poll_and_render_frame(&ctx_poll.session);
@@ -3665,6 +3734,10 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
     };
     let (gen, epoch, snapshot) = optimistic;
     ctx.attachment_cache.clear_for_channel_switch();
+    ctx.texture_cache.clear_for_channel_switch();
+    clear_corner_tail_cache();
+    ctx.timeline_cache.borrow_mut().keys.clear();
+    ctx.timeline_cache.borrow_mut().rows.clear();
     *ctx.last_cache_channel_id.borrow_mut() = snapshot.selected_channel_id.clone();
     ctx.last_rendered_msg_sig.borrow_mut().clear();
     // 0ms optimistic UI feedback before HTTP join token fetch begins.
@@ -4048,6 +4121,8 @@ fn wire_signals(
         cancel_typing_timers(&ctx_c);
         ctx_c.typing_emitter.borrow_mut().on_disconnect();
         ctx_c.attachment_cache.clear_for_disconnect();
+        ctx_c.texture_cache.clear_for_disconnect();
+        clear_corner_tail_cache();
         spawn_session_task(&ctx_c, |state| state.disconnect());
     });
 
@@ -6143,7 +6218,182 @@ fn apply_update(ctx: &Rc<UiContext>, update: UiUpdate) {
     }
 }
 
+fn schedule_coalesced_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
+    *ctx.pending_snapshot.borrow_mut() = Some(snapshot);
+    let should_schedule = ctx.ui_coalescer.borrow_mut().mark(UiDirtyFlags::FULL);
+    if should_schedule {
+        let ctx_flush = Rc::clone(ctx);
+        glib::idle_add_local_once(move || {
+            let _ = ctx_flush.ui_coalescer.borrow_mut().take_pending();
+            if let Some(snap) = ctx_flush.pending_snapshot.borrow_mut().take() {
+                apply_snapshot(&ctx_flush, snap);
+            }
+        });
+    }
+}
+
+/// Leaf-only audio meter update invoked on meter-only and speaking-only 50 ms ticks.
+/// Never calls `rebuild_channel_tree`, `rebuild_messages`, or `pw.voice_ai_section.refresh()`.
+fn sync_audio_meters_leaf(ctx: &Rc<UiContext>, meter: &AudioMeterSnapshot) {
+    let preview_level = if meter.in_voice {
+        f64::from(meter.local_input_monitor_level.clamp(0.0, 1.0))
+    } else if meter.local_mic_preview_active {
+        f64::from(meter.local_mic_preview_level.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    if let Some(pw) = ctx.prefs_widgets.borrow().clone() {
+        pw.vad_level_state.set(preview_level);
+        pw.vad_meter.queue_draw();
+        let meter_sub = if meter.in_voice && (meter.is_muted || meter.is_deafened) {
+            format!(
+                "Live local monitor · Muted ({:.1} dBFS · zero SFU uplink)",
+                meter.local_input_monitor_dbfs
+            )
+        } else if meter.in_voice {
+            format!(
+                "Live local monitor ({:.1} dBFS)",
+                meter.local_input_monitor_dbfs
+            )
+        } else if meter.local_mic_preview_active {
+            format!(
+                "Live local monitor · Zero network uplink ({})",
+                format_dbfs_percent_label(preview_level as f32, true)
+            )
+        } else {
+            format!(
+                "Idle (0% mic capture · {})",
+                format_dbfs_percent_label(0.0, true)
+            )
+        };
+        pw.meter_row.set_subtitle(&meter_sub);
+    }
+    if let Some(mw) = ctx.mixer_widgets.borrow().clone() {
+        let monitor_active = meter.local_mic_preview_active || meter.in_voice;
+        let status_text = if meter.in_voice && (meter.is_muted || meter.is_deafened) {
+            format!(
+                "Local Monitor · Muted ({:.1} dBFS · zero SFU uplink)",
+                meter.local_input_monitor_dbfs
+            )
+        } else if meter.in_voice {
+            format!(
+                "Live Input Monitor ({:.1} dBFS)",
+                meter.local_input_monitor_dbfs
+            )
+        } else if meter.local_mic_preview_active {
+            "Local Monitor · Zero network uplink".to_string()
+        } else {
+            "Idle · Zero network uplink".to_string()
+        };
+        mw.title.set_subtitle(&status_text);
+        mw.status_label.set_text(&status_text);
+        if monitor_active {
+            mw.status_dot.remove_css_class("mumbo-status-dot-idle");
+            mw.status_dot.add_css_class("mumbo-status-dot-active");
+        } else {
+            mw.status_dot.remove_css_class("mumbo-status-dot-active");
+            mw.status_dot.add_css_class("mumbo-status-dot-idle");
+        }
+        let raw_input_level = preview_level;
+        for tw in &mw.track_widgets {
+            let gain = tw.gain_scale.value();
+            let muted = tw.mute_button.is_active();
+            let meter_val = if !monitor_active || muted {
+                0.0
+            } else {
+                (raw_input_level * gain).clamp(0.0, 1.0)
+            };
+            tw.level_bar.set_value(meter_val);
+            tw.level_label
+                .set_text(&formatted_dbfs(meter_val as f32, true));
+        }
+    }
+    if meter.loopback_mode == LoopbackMode::Server {
+        let rtt_text = meter
+            .loopback_rtt_ms
+            .map(|ms| format!("{ms} ms RTT"))
+            .unwrap_or_else(|| "— ms RTT".to_string());
+        ctx.widgets.loopback_banner_rtt.set_text(&rtt_text);
+    }
+}
+
+fn apply_speaking_avatar_classes(widget: &gtk::Widget, has_avatar: bool, is_speaking: bool) {
+    if has_avatar {
+        if is_speaking {
+            widget.remove_css_class("mumbo-avatar-circle-idle");
+            widget.add_css_class("mumbo-avatar-circle-speaking");
+        } else {
+            widget.remove_css_class("mumbo-avatar-circle-speaking");
+            widget.add_css_class("mumbo-avatar-circle-idle");
+        }
+    } else if is_speaking {
+        widget.remove_css_class("mumbo-avatar-bare-idle");
+        widget.add_css_class("mumbo-avatar-bare-speaking");
+    } else {
+        widget.remove_css_class("mumbo-avatar-bare-speaking");
+        widget.add_css_class("mumbo-avatar-bare-idle");
+    }
+}
+
+/// Patches strictly speaking avatar rings and mute/deafen icons on retained
+/// participant row leaf widgets without invoking `rebuild_channel_tree`.
+fn patch_channel_tree_speaking_leaf(
+    ctx: &Rc<UiContext>,
+    active_channel_id: Option<&str>,
+    local_speaking: bool,
+    participants: &[ParticipantSpeakingState],
+) {
+    let Some(ch_id) = active_channel_id else {
+        return;
+    };
+    let mut cache_opt = ctx.channel_tree_cache.borrow_mut();
+    let Some(cache) = cache_opt.as_mut() else {
+        return;
+    };
+    for p in participants {
+        let speaking = if p.is_local {
+            local_speaking
+        } else {
+            p.is_speaking
+        };
+        let key = (ch_id.to_string(), p.identity.clone());
+        let mut user_muted = false;
+        // Keep cached leaf state in sync so the next full snapshot sees no stale diff.
+        for (ch_s, _, part_list) in &mut cache.key.channels {
+            if ch_s.channel_id == ch_id {
+                for (ps, pl) in part_list {
+                    if ps.identity == p.identity {
+                        pl.is_speaking = speaking;
+                        pl.is_muted = p.is_muted;
+                        pl.is_deafened = p.is_deafened;
+                        user_muted = pl.user_muted;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        if let Some(handles) = cache.participants.get(&key) {
+            apply_speaking_avatar_classes(&handles.avatar_widget, handles.has_avatar, speaking);
+            if p.is_deafened {
+                handles
+                    .state_icon
+                    .set_icon_name(Some("audio-volume-muted-symbolic"));
+                handles.state_icon.set_visible(true);
+            } else if p.is_muted || user_muted {
+                handles
+                    .state_icon
+                    .set_icon_name(Some("microphone-disabled-symbolic"));
+                handles.state_icon.set_visible(true);
+            } else {
+                handles.state_icon.set_visible(false);
+            }
+        }
+    }
+}
+
 fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
+    *ctx.voice_poll_telemetry.borrow_mut() = Some(VoicePollTelemetry::from_snapshot(&snapshot));
     *ctx.latest_snapshot.borrow_mut() = snapshot.clone();
     let anim_on = animations_enabled();
     sync_appearance_class(&ctx.widgets.window, snapshot.audio_settings.appearance);
@@ -6322,6 +6572,12 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.last_sse_epoch.set(0);
         ctx.last_sse_scope_gen.set(0);
         ctx.attachment_cache.clear_for_disconnect();
+        ctx.texture_cache.clear_for_disconnect();
+        clear_corner_tail_cache();
+        ctx.channel_tree_cache.borrow_mut().take();
+        ctx.timeline_cache.borrow_mut().keys.clear();
+        ctx.timeline_cache.borrow_mut().rows.clear();
+        ctx.voice_poll_telemetry.borrow_mut().take();
         ctx.last_cache_channel_id.borrow_mut().take();
         if let Some(stage) = ctx.live_stage.borrow().as_ref() {
             stage.apply_snapshot(&snapshot);
@@ -6491,6 +6747,11 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.avatar_in_flight.borrow_mut().clear();
         ctx.photo_stack_interaction_lock.set(false);
         ctx.attachment_cache.clear_for_server_switch();
+        ctx.texture_cache.clear_for_server_switch();
+        clear_corner_tail_cache();
+        ctx.channel_tree_cache.borrow_mut().take();
+        ctx.timeline_cache.borrow_mut().keys.clear();
+        ctx.timeline_cache.borrow_mut().rows.clear();
         ctx.last_cache_epoch.set(epoch);
         *ctx.last_cache_scope.borrow_mut() = scope;
         *ctx.last_cache_channel_id.borrow_mut() = snapshot.selected_channel_id.clone();
@@ -6499,6 +6760,10 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         close_reader_inspector_popover(ctx);
         ctx.photo_stack_interaction_lock.set(false);
         ctx.attachment_cache.clear_for_channel_switch();
+        ctx.texture_cache.clear_for_channel_switch();
+        clear_corner_tail_cache();
+        ctx.timeline_cache.borrow_mut().keys.clear();
+        ctx.timeline_cache.borrow_mut().rows.clear();
         *ctx.last_cache_channel_id.borrow_mut() = snapshot.selected_channel_id.clone();
         ctx.last_rendered_msg_sig.borrow_mut().clear();
     }
@@ -6801,10 +7066,282 @@ fn sync_switch_transition_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapsho
     }
 }
 
+fn build_channel_tree_snapshot_key(
+    snapshot: &SessionSnapshot,
+    anim_on: bool,
+) -> ChannelTreeSnapshotKey {
+    let local_by_id: HashMap<&str, &crate::voice::ParticipantState> = snapshot
+        .local_participants
+        .iter()
+        .map(|p| (p.identity.as_str(), p))
+        .collect();
+    let mut channels = Vec::with_capacity(snapshot.flat_channels.len());
+    for entry in &snapshot.flat_channels {
+        let ch = &entry.channel;
+        let is_active = snapshot.active_channel_id.as_deref() == Some(ch.id.as_str());
+        let is_selected = snapshot.selected_channel_id.as_deref() == Some(ch.id.as_str());
+        let is_switching = snapshot.switch_status.phase.is_in_flight()
+            && snapshot.switch_status.target_channel_id.as_deref() == Some(ch.id.as_str());
+        let is_root = snapshot
+            .server_info
+            .as_ref()
+            .is_some_and(|s| s.root_channel_id == ch.id);
+        let badges_sig = snapshot
+            .channel_badges(&ch.id)
+            .iter()
+            .map(|b| format!("{}:{}", b.label, b.css_class))
+            .collect::<Vec<_>>()
+            .join(",");
+        let first_stream_sid = snapshot
+            .channel_live_streams(&ch.id)
+            .iter()
+            .find(|s| s.status.is_active())
+            .map(|s| s.track_sid.clone().unwrap_or_else(|| s.stream_id.clone()));
+        let switch_progress_pct = if is_switching {
+            (snapshot.switch_status.progress.clamp(0.0, 1.0) * 100.0).round() as u32
+        } else {
+            0
+        };
+        let structural = ChannelRowStructuralKey {
+            channel_id: ch.id.clone(),
+            name: ch.name.clone(),
+            depth: entry.depth,
+            max_users: u32::try_from(ch.max_users).ok(),
+            is_root,
+            is_active,
+            is_selected,
+            is_switching,
+            badges_sig,
+            first_stream_sid,
+            anim_on,
+        };
+        let leaf = ChannelRowLeafKey {
+            unread_count: snapshot.channel_unread_count(&ch.id),
+            mention_count: snapshot.channel_mention_count(&ch.id),
+            live_count: snapshot.channel_live_count(&ch.id),
+            participant_count: snapshot.channel_participant_count(&ch.id),
+            switch_progress_pct,
+        };
+        let mut rendered_ids = HashSet::<String>::new();
+        let mut participants = Vec::new();
+        for p in snapshot.presence.iter().filter(|p| p.channel_id == ch.id) {
+            rendered_ids.insert(p.identity.clone());
+            let local_p = if is_active {
+                local_by_id.get(p.identity.as_str()).copied()
+            } else {
+                None
+            };
+            let is_speaking = local_p.is_some_and(|lp| {
+                if lp.is_local {
+                    snapshot.local_speaking
+                } else {
+                    lp.is_speaking
+                }
+            });
+            let is_muted = p.is_muted || p.server_muted || local_p.is_some_and(|lp| lp.is_muted);
+            let is_deafened = p.server_deafened || local_p.is_some_and(|lp| lp.is_deafened);
+            let user_audio = snapshot.user_audio_setting(&p.identity);
+            participants.push((
+                ParticipantRowStructuralKey {
+                    channel_id: ch.id.clone(),
+                    identity: p.identity.clone(),
+                    display_name: p.display_name.clone(),
+                    has_avatar: snapshot.participant_avatar_url(&p.identity).is_some(),
+                    can_move_anywhere: snapshot.can_move_any_participant(&p.identity, &ch.id),
+                    is_self: snapshot.local_identity.as_deref() == Some(p.identity.as_str()),
+                },
+                ParticipantRowLeafKey {
+                    is_speaking,
+                    is_muted,
+                    is_deafened,
+                    user_volume_pct: (user_audio.volume * 100.0).round() as u32,
+                    user_muted: user_audio.muted,
+                },
+            ));
+        }
+        if is_active {
+            for lp in &snapshot.local_participants {
+                if rendered_ids.contains(&lp.identity) {
+                    continue;
+                }
+                let is_speaking = if lp.is_local {
+                    snapshot.local_speaking
+                } else {
+                    lp.is_speaking
+                };
+                let user_audio = snapshot.user_audio_setting(&lp.identity);
+                participants.push((
+                    ParticipantRowStructuralKey {
+                        channel_id: ch.id.clone(),
+                        identity: lp.identity.clone(),
+                        display_name: lp.display_name.clone(),
+                        has_avatar: snapshot.participant_avatar_url(&lp.identity).is_some(),
+                        can_move_anywhere: snapshot.can_move_any_participant(&lp.identity, &ch.id),
+                        is_self: snapshot.local_identity.as_deref() == Some(lp.identity.as_str()),
+                    },
+                    ParticipantRowLeafKey {
+                        is_speaking,
+                        is_muted: lp.is_muted,
+                        is_deafened: lp.is_deafened,
+                        user_volume_pct: (user_audio.volume * 100.0).round() as u32,
+                        user_muted: user_audio.muted,
+                    },
+                ));
+            }
+        }
+        channels.push((structural, leaf, participants));
+    }
+    ChannelTreeSnapshotKey { channels }
+}
+
+fn apply_channel_leaf_handles(
+    handles: &ChannelRowHandles,
+    leaf: &ChannelRowLeafKey,
+    locale: ReaderLocale,
+) {
+    if let Some(ref sw) = handles.switch_indicator {
+        sw.update_property(&[
+            gtk::accessible::Property::Label("Switching channel"),
+            gtk::accessible::Property::Description(&format!(
+                "{} percent",
+                leaf.switch_progress_pct
+            )),
+        ]);
+    }
+    if leaf.live_count > 0 {
+        let live_text = if leaf.live_count > 1 {
+            format!("LIVE {}", leaf.live_count)
+        } else {
+            "LIVE".to_string()
+        };
+        handles.live_lbl.set_text(&live_text);
+        handles
+            .live_pill
+            .update_property(&[gtk::accessible::Property::Label(&if leaf.live_count > 1 {
+                format!("{} live streams active", leaf.live_count)
+            } else {
+                "1 live stream active".to_string()
+            })]);
+        handles.live_pill.set_visible(true);
+    } else {
+        handles.live_pill.set_visible(false);
+    }
+    if leaf.mention_count > 0 {
+        handles
+            .mention_lbl
+            .update_property(
+                &[gtk::accessible::Property::Label(&mention_badge_a11y_label(
+                    leaf.mention_count,
+                    locale,
+                ))],
+            );
+        handles.mention_lbl.set_visible(true);
+    } else {
+        handles.mention_lbl.set_visible(false);
+    }
+    if let Some(badge_text) = format_unread_badge(leaf.unread_count) {
+        handles.unread_lbl.set_text(&badge_text);
+        handles
+            .unread_lbl
+            .update_property(&[gtk::accessible::Property::Label(&format!(
+                "{} unread messages",
+                leaf.unread_count
+            ))]);
+        handles.unread_lbl.set_visible(true);
+    } else {
+        handles.unread_lbl.set_visible(false);
+    }
+    let (count_text, is_full) = format_user_count(leaf.participant_count, handles.max_users);
+    handles.count_lbl.set_text(&count_text);
+    handles.count_lbl.remove_css_class("mumbo-count-full");
+    handles.count_lbl.remove_css_class("mumbo-count-pill");
+    handles.count_lbl.add_css_class(if is_full {
+        "mumbo-count-full"
+    } else {
+        "mumbo-count-pill"
+    });
+}
+
+fn apply_participant_leaf_handles(handles: &ParticipantRowHandles, leaf: &ParticipantRowLeafKey) {
+    apply_speaking_avatar_classes(&handles.avatar_widget, handles.has_avatar, leaf.is_speaking);
+    if leaf.user_volume_pct != 100 {
+        handles.volume_pill.set_text(&format_volume_percent(
+            f64::from(leaf.user_volume_pct) / 100.0,
+        ));
+        handles.volume_pill.set_visible(true);
+    } else {
+        handles.volume_pill.set_visible(false);
+    }
+    if leaf.user_muted || leaf.is_deafened || leaf.is_muted {
+        let icon_name = if leaf.is_deafened {
+            "audio-volume-muted-symbolic"
+        } else {
+            "microphone-disabled-symbolic"
+        };
+        handles.state_icon.set_icon_name(Some(icon_name));
+        handles.state_icon.set_visible(true);
+    } else {
+        handles.state_icon.set_visible(false);
+    }
+}
+
 fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on: bool) {
+    let next_key = build_channel_tree_snapshot_key(snapshot, anim_on);
+    let patch_op = {
+        let cache_ref = ctx.channel_tree_cache.borrow();
+        match cache_ref.as_ref() {
+            Some(cache) => plan_channel_tree_patch(&cache.key, &next_key),
+            None => ChannelTreePatchOp::StructuralRebuild,
+        }
+    };
+    match patch_op {
+        ChannelTreePatchOp::NoOp => return,
+        ChannelTreePatchOp::PatchLeaves {
+            channel_ids,
+            participants,
+        } => {
+            if let Some(cache) = ctx.channel_tree_cache.borrow_mut().as_mut() {
+                for ch_id in &channel_ids {
+                    if let (Some(handles), Some((_, leaf, _))) = (
+                        cache.channels.get(ch_id),
+                        next_key
+                            .channels
+                            .iter()
+                            .find(|(cs, _, _)| &cs.channel_id == ch_id),
+                    ) {
+                        apply_channel_leaf_handles(handles, leaf, ctx.reader_locale);
+                    }
+                }
+                for (ch_id, identity) in &participants {
+                    if let Some(handles) =
+                        cache.participants.get(&(ch_id.clone(), identity.clone()))
+                    {
+                        if let Some((_, _, p_list)) = next_key
+                            .channels
+                            .iter()
+                            .find(|(cs, _, _)| &cs.channel_id == ch_id)
+                        {
+                            if let Some((_, p_leaf)) =
+                                p_list.iter().find(|(ps, _)| &ps.identity == identity)
+                            {
+                                apply_participant_leaf_handles(handles, p_leaf);
+                            }
+                        }
+                    }
+                }
+                cache.key = next_key;
+            }
+            return;
+        }
+        ChannelTreePatchOp::StructuralRebuild => {}
+    }
+
     while let Some(child) = ctx.widgets.channel_tree_box.first_child() {
         ctx.widgets.channel_tree_box.remove(&child);
     }
+
+    let mut channel_handles: HashMap<String, ChannelRowHandles> = HashMap::new();
+    let mut participant_handles: HashMap<(String, String), ParticipantRowHandles> = HashMap::new();
 
     // Index local voice participants by identity for speaking/deafen overlays.
     let local_by_id: HashMap<&str, &crate::voice::ParticipantState> = snapshot
@@ -6855,7 +7392,7 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
         }
         row_box.append(&name_lbl);
 
-        if is_switching {
+        let switch_indicator: Option<gtk::Widget> = if is_switching {
             let pct = (snapshot.switch_status.progress.clamp(0.0, 1.0) * 100.0).round() as u32;
             if anim_on {
                 let spinner = gtk::Spinner::new();
@@ -6867,6 +7404,7 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                 ]);
                 spinner.start();
                 row_box.append(&spinner);
+                Some(spinner.upcast())
             } else {
                 let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
                 dot.add_css_class("mumbo-switch-dot");
@@ -6877,8 +7415,11 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                     gtk::accessible::Property::Description(&format!("{pct} percent")),
                 ]);
                 row_box.append(&dot);
+                Some(dot.upcast())
             }
-        }
+        } else {
+            None
+        };
 
         for badge in snapshot.channel_badges(&ch.id) {
             let short = if badge.label.starts_with("E2EE") {
@@ -6899,62 +7440,53 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
             row_box.append(&b_lbl);
         }
 
-        let live_count = snapshot.channel_live_count(&ch.id);
-        if live_count > 0 {
-            let live_pill = gtk::Box::new(gtk::Orientation::Horizontal, 3);
-            live_pill.add_css_class("mumbo-live-badge");
-            live_pill.set_valign(gtk::Align::Center);
-            let live_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            live_dot.add_css_class("mumbo-live-dot");
-            live_dot.set_valign(gtk::Align::Center);
-            let live_text = if live_count > 1 {
-                format!("LIVE {live_count}")
-            } else {
-                "LIVE".to_string()
-            };
-            let live_lbl = gtk::Label::new(Some(&live_text));
-            live_pill.append(&live_dot);
-            live_pill.append(&live_lbl);
-            live_pill.update_property(&[gtk::accessible::Property::Label(&if live_count > 1 {
-                format!("{live_count} live streams active")
-            } else {
-                "1 live stream active".to_string()
-            })]);
-            row_box.append(&live_pill);
-        }
+        let live_pill = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        live_pill.add_css_class("mumbo-live-badge");
+        live_pill.set_valign(gtk::Align::Center);
+        let live_dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        live_dot.add_css_class("mumbo-live-dot");
+        live_dot.set_valign(gtk::Align::Center);
+        let live_lbl = gtk::Label::new(Some("LIVE"));
+        live_pill.append(&live_dot);
+        live_pill.append(&live_lbl);
+        row_box.append(&live_pill);
 
-        let mention_count = snapshot.channel_mention_count(&ch.id);
-        if mention_count > 0 {
-            let mention_lbl = gtk::Label::new(Some("@"));
-            mention_lbl.add_css_class("mumbo-mention-badge");
-            mention_lbl.set_size_request(MENTION_BADGE_MIN_WIDTH, MENTION_BADGE_HEIGHT);
-            mention_lbl.set_valign(gtk::Align::Center);
-            mention_lbl.update_property(&[gtk::accessible::Property::Label(
-                &mention_badge_a11y_label(mention_count, ctx.reader_locale),
-            )]);
-            row_box.append(&mention_lbl);
-        }
+        let mention_lbl = gtk::Label::new(Some("@"));
+        mention_lbl.add_css_class("mumbo-mention-badge");
+        mention_lbl.set_size_request(MENTION_BADGE_MIN_WIDTH, MENTION_BADGE_HEIGHT);
+        mention_lbl.set_valign(gtk::Align::Center);
+        row_box.append(&mention_lbl);
 
-        let unread = snapshot.channel_unread_count(&ch.id);
-        if let Some(badge_text) = format_unread_badge(unread) {
-            let unread_lbl = gtk::Label::new(Some(&badge_text));
-            unread_lbl.add_css_class("mumbo-unread-badge");
-            unread_lbl.update_property(&[gtk::accessible::Property::Label(&format!(
-                "{unread} unread messages"
-            ))]);
-            row_box.append(&unread_lbl);
-        }
+        let unread_lbl = gtk::Label::new(None);
+        unread_lbl.add_css_class("mumbo-unread-badge");
+        row_box.append(&unread_lbl);
 
-        let count = snapshot.channel_participant_count(&ch.id);
-        let (count_text, is_full) = format_user_count(count, ch.max_users);
-        let count_lbl = gtk::Label::new(Some(&count_text));
+        let count_lbl = gtk::Label::new(None);
         count_lbl.add_css_class("mumbo-pill");
-        count_lbl.add_css_class(if is_full {
-            "mumbo-count-full"
-        } else {
-            "mumbo-count-pill"
-        });
         row_box.append(&count_lbl);
+
+        let ch_handles = ChannelRowHandles {
+            unread_lbl,
+            mention_lbl,
+            live_pill,
+            live_lbl,
+            count_lbl,
+            switch_indicator,
+            max_users: ch.max_users,
+        };
+        let init_leaf = ChannelRowLeafKey {
+            unread_count: snapshot.channel_unread_count(&ch.id),
+            mention_count: snapshot.channel_mention_count(&ch.id),
+            live_count: snapshot.channel_live_count(&ch.id),
+            participant_count: snapshot.channel_participant_count(&ch.id),
+            switch_progress_pct: if is_switching {
+                (snapshot.switch_status.progress.clamp(0.0, 1.0) * 100.0).round() as u32
+            } else {
+                0
+            },
+        };
+        apply_channel_leaf_handles(&ch_handles, &init_leaf, ctx.reader_locale);
+        channel_handles.insert(ch.id.clone(), ch_handles);
 
         row_btn.set_child(Some(&row_box));
         let ctx_sel = Rc::clone(ctx);
@@ -7197,7 +7729,7 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
             });
             let is_muted = p.is_muted || p.server_muted || local_p.is_some_and(|lp| lp.is_muted);
             let is_deafened = p.server_deafened || local_p.is_some_and(|lp| lp.is_deafened);
-            let row = build_participant_row(
+            let (row, handles) = build_participant_row(
                 ctx,
                 snapshot,
                 &ch.id,
@@ -7208,6 +7740,7 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                 is_deafened,
                 indent + 16,
             );
+            participant_handles.insert((ch.id.clone(), p.identity.clone()), handles);
             ctx.widgets.channel_tree_box.append(&row);
         }
 
@@ -7216,7 +7749,7 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                 if rendered_ids.contains(&lp.identity) {
                     continue;
                 }
-                let row = build_participant_row(
+                let (row, handles) = build_participant_row(
                     ctx,
                     snapshot,
                     &ch.id,
@@ -7231,10 +7764,17 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                     lp.is_deafened,
                     indent + 16,
                 );
+                participant_handles.insert((ch.id.clone(), lp.identity.clone()), handles);
                 ctx.widgets.channel_tree_box.append(&row);
             }
         }
     }
+
+    *ctx.channel_tree_cache.borrow_mut() = Some(ChannelTreeWidgetCache {
+        key: next_key,
+        channels: channel_handles,
+        participants: participant_handles,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7248,36 +7788,29 @@ fn build_participant_row(
     is_muted: bool,
     is_deafened: bool,
     indent: i32,
-) -> gtk::Box {
+) -> (gtk::Box, ParticipantRowHandles) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row.add_css_class("mumbo-user-row");
     row.set_margin_start(6 + indent);
 
     // Avatar-only speaking glow: bare silhouette icon when no avatar image URL exists
     // (zero circle behind it); circular edge ring + soft glow when an avatar image exists.
-    if snapshot.participant_avatar_url(identity).is_some() {
+    let has_avatar = snapshot.participant_avatar_url(identity).is_some();
+    let avatar_widget: gtk::Widget = if has_avatar {
         let avatar_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         avatar_wrap.set_valign(gtk::Align::Center);
-        avatar_wrap.add_css_class(if is_speaking {
-            "mumbo-avatar-circle-speaking"
-        } else {
-            "mumbo-avatar-circle-idle"
-        });
         let avatar = gtk::Image::from_icon_name("avatar-default-symbolic");
         avatar.set_pixel_size(16);
         avatar_wrap.append(&avatar);
         row.append(&avatar_wrap);
+        avatar_wrap.upcast()
     } else {
         let avatar = gtk::Image::from_icon_name("avatar-default-symbolic");
         avatar.set_pixel_size(14);
         avatar.set_valign(gtk::Align::Center);
-        avatar.add_css_class(if is_speaking {
-            "mumbo-avatar-bare-speaking"
-        } else {
-            "mumbo-avatar-bare-idle"
-        });
         row.append(&avatar);
-    }
+        avatar.upcast()
+    };
 
     let name_lbl = gtk::Label::new(Some(display_name));
     name_lbl.set_xalign(0.0);
@@ -7286,23 +7819,31 @@ fn build_participant_row(
     row.append(&name_lbl);
 
     let user_audio = snapshot.user_audio_setting(identity);
-    if (user_audio.volume - 1.0).abs() > 0.005 {
-        let vol_pill = gtk::Label::new(Some(&format_volume_percent(user_audio.volume)));
-        vol_pill.add_css_class("mumbo-pill");
-        vol_pill.add_css_class("mumbo-volume-pill");
-        row.append(&vol_pill);
-    }
+    let volume_pill = gtk::Label::new(None);
+    volume_pill.add_css_class("mumbo-pill");
+    volume_pill.add_css_class("mumbo-volume-pill");
+    row.append(&volume_pill);
 
-    if user_audio.muted || is_deafened || is_muted {
-        let icon_name = if is_deafened {
-            "audio-volume-muted-symbolic"
-        } else {
-            "microphone-disabled-symbolic"
-        };
-        let state_icon = gtk::Image::from_icon_name(icon_name);
-        state_icon.set_pixel_size(13);
-        row.append(&state_icon);
-    }
+    let state_icon = gtk::Image::from_icon_name("microphone-disabled-symbolic");
+    state_icon.set_pixel_size(13);
+    row.append(&state_icon);
+
+    let handles = ParticipantRowHandles {
+        has_avatar,
+        avatar_widget,
+        state_icon,
+        volume_pill,
+    };
+    apply_participant_leaf_handles(
+        &handles,
+        &ParticipantRowLeafKey {
+            is_speaking,
+            is_muted,
+            is_deafened,
+            user_volume_pct: (user_audio.volume * 100.0).round() as u32,
+            user_muted: user_audio.muted,
+        },
+    );
 
     // Unified participant right-click context menu ("Direct Message" + "Move to Channel…").
     let is_self = snapshot.local_identity.as_deref() == Some(identity);
@@ -7396,7 +7937,7 @@ fn build_participant_row(
     popover_btn.set_popover(Some(&popover));
     row.append(&popover_btn);
 
-    row
+    (row, handles)
 }
 
 fn sync_sidebar_search_visibility(ctx: &Rc<UiContext>) {
@@ -7836,6 +8377,658 @@ fn build_user_audio_popover(
     pop
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_timeline_render_keys(
+    snapshot: &SessionSnapshot,
+    timeline: &[ChannelMessage],
+    positions: &[BubblePosition],
+    is_dm_view: bool,
+    watermarks: &HashMap<String, Vec<ReadCursor>>,
+    latest_read_outgoing_idx: Option<usize>,
+    latest_read_dm_outgoing_idx: Option<usize>,
+    locale: ReaderLocale,
+) -> Vec<TimelineRenderKey> {
+    let mut keys = Vec::with_capacity(timeline.len());
+    let mut prev: Option<&ChannelMessage> = None;
+    let mut prev_non_system: Option<&ChannelMessage> = None;
+    for (idx, msg) in timeline.iter().enumerate() {
+        let valid_ids: Vec<String> = msg
+            .attachment_ids
+            .iter()
+            .filter(|id| is_valid_attachment_id(id))
+            .cloned()
+            .collect();
+        let position = positions
+            .get(idx)
+            .copied()
+            .unwrap_or(BubblePosition::Single);
+        let show_time_separator =
+            !msg.is_system && should_show_time_separator(prev_non_system, msg);
+        let show_header = !msg.is_system
+            && should_show_message_header(prev, msg)
+            && (!msg.is_local || msg.is_direct);
+        let shows_tail = if msg.is_system {
+            false
+        } else if !msg.body.is_empty() {
+            position.effective_shows_tail(!valid_ids.is_empty())
+        } else {
+            valid_ids.len() == 1 && position.shows_tail()
+        };
+        let (
+            delivery_caption,
+            watermark_sig,
+            show_inline_watermark_summary,
+            is_dm_read,
+            dm_receipt_sig,
+        ) = if msg.is_system {
+            (None, String::new(), false, false, String::new())
+        } else if msg.is_direct {
+            let show_dm_read = msg.is_local && latest_read_dm_outgoing_idx == Some(idx);
+            if show_dm_read {
+                let sig = msg
+                    .direct_peer
+                    .as_deref()
+                    .and_then(|peer| snapshot.direct_peer_receipts.get(peer))
+                    .map(|r| {
+                        format!(
+                            "{}|{}|{}|{:?}|{:?}",
+                            r.identity,
+                            r.display_name.as_deref().unwrap_or(""),
+                            r.updated_at.as_deref().unwrap_or(""),
+                            r.has_avatar,
+                            r.avatar_etag
+                        )
+                    })
+                    .unwrap_or_default();
+                (None, String::new(), false, true, sig)
+            } else if msg.is_local {
+                let reader_count = snapshot.channel_read_cursor_summary(&msg.channel_id, msg);
+                let cap =
+                    resolve_delivery_caption_with_receipts(timeline, idx, false, reader_count)
+                        .label();
+                (cap, String::new(), false, false, String::new())
+            } else {
+                (None, String::new(), false, false, String::new())
+            }
+        } else {
+            let wm_readers: &[ReadCursor] = if is_dm_view {
+                &[]
+            } else {
+                msg.server_id
+                    .as_deref()
+                    .and_then(|sid| watermarks.get(sid))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            };
+            if !wm_readers.is_empty() {
+                let refs: Vec<&ReadCursor> = wm_readers.iter().collect();
+                let summary = format_reader_summary_localized(&refs, 2, locale).unwrap_or_default();
+                let ids = wm_readers
+                    .iter()
+                    .map(|r| format!("{}:{:?}:{:?}", r.identity, r.has_avatar, r.avatar_etag))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (
+                    None,
+                    format!("{ids}|{summary}"),
+                    latest_read_outgoing_idx == Some(idx),
+                    false,
+                    String::new(),
+                )
+            } else {
+                let reader_count = snapshot.channel_read_cursor_summary(&msg.channel_id, msg);
+                let cap =
+                    resolve_delivery_caption_with_receipts(timeline, idx, false, reader_count)
+                        .label();
+                (cap, String::new(), false, false, String::new())
+            }
+        };
+        keys.push(TimelineRenderKey {
+            structural: TimelineRowStructuralKey {
+                id: msg.id,
+                server_id: msg.server_id.clone(),
+                is_system: msg.is_system,
+                is_local: msg.is_local,
+                is_direct: msg.is_direct,
+                sender_identity: msg.sender_identity.clone(),
+                sender_display_name_hash: stable_text_hash(&msg.sender_display_name),
+                body_hash: stable_text_hash(&msg.body),
+                attachment_ids: valid_ids,
+                timestamp_label: msg.timestamp_label.clone(),
+                show_header,
+                show_time_separator,
+            },
+            position,
+            shows_tail,
+            delivery_caption,
+            watermark_sig,
+            show_inline_watermark_summary,
+            is_dm_read,
+            dm_receipt_sig,
+        });
+        prev = Some(msg);
+        if !msg.is_system {
+            prev_non_system = Some(msg);
+        }
+    }
+    keys
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_message_media_group(
+    ctx: &Rc<UiContext>,
+    snapshot: &SessionSnapshot,
+    msg: &ChannelMessage,
+    valid_ids: Vec<String>,
+    position: BubblePosition,
+    is_rtl: bool,
+    reduced_motion: bool,
+    is_new_msg: bool,
+    locale: ReaderLocale,
+) -> gtk::Widget {
+    let is_zh_hans = matches!(locale, ReaderLocale::ZhHans);
+    let is_voice_active = snapshot.is_voice_connected();
+    let is_deafened = snapshot.is_deafened;
+    let is_e2ee = snapshot.active_direct_target.is_none()
+        && snapshot
+            .selected_channel_id
+            .as_deref()
+            .is_some_and(|ch| snapshot.channel_is_e2ee(ch));
+    let retention_seconds = snapshot.attachment_retention_seconds();
+    let (server_url, identity, api_client, bearer_token, metadata) = match ctx.session.lock() {
+        Ok(guard) => {
+            let (url, id) = guard
+                .active_bookmark()
+                .map(|b| (b.base_url.clone(), b.identity.clone()))
+                .unwrap_or_default();
+            (
+                url,
+                id,
+                guard.api_client(),
+                guard.active_join_token().map(str::to_string),
+                guard.attachment_metadata_map(),
+            )
+        }
+        Err(_) => (String::new(), String::new(), None, None, HashMap::new()),
+    };
+    let ctx_open = Rc::clone(ctx);
+    let on_open: crate::photo_stack::OpenGalleryFn = Rc::new(
+        move |gallery_ids, initial_index, origin_rect, return_focus_widget| {
+            let (
+                url,
+                id,
+                client,
+                token,
+                meta,
+                open_voice_active,
+                open_deafened,
+                open_e2ee,
+                open_retention,
+            ) = match ctx_open.session.lock() {
+                Ok(guard) => {
+                    let (u, i) = guard
+                        .active_bookmark()
+                        .map(|b| (b.base_url.clone(), b.identity.clone()))
+                        .unwrap_or_default();
+                    let snap = guard.snapshot();
+                    let ch_e2ee = snap.active_direct_target.is_none()
+                        && snap
+                            .selected_channel_id
+                            .as_deref()
+                            .is_some_and(|ch| snap.channel_is_e2ee(ch));
+                    (
+                        u,
+                        i,
+                        guard.api_client(),
+                        guard.active_join_token().map(str::to_string),
+                        guard.attachment_metadata_map(),
+                        guard.is_voice_connected(),
+                        guard.is_deafened(),
+                        ch_e2ee,
+                        guard.attachment_retention_seconds(),
+                    )
+                }
+                Err(_) => return,
+            };
+            present_gallery(
+                &ctx_open.widgets.window,
+                GalleryOptions {
+                    server_url: url,
+                    identity: id,
+                    attachment_ids: gallery_ids,
+                    initial_index,
+                    metadata: meta,
+                    cache: Arc::clone(&ctx_open.attachment_cache),
+                    api_client: client,
+                    bearer_token: token,
+                    origin_rect,
+                    reduced_motion: !animations_enabled(),
+                    is_voice_active: open_voice_active,
+                    is_deafened: open_deafened,
+                    is_e2ee: open_e2ee,
+                    is_zh_hans,
+                    attachment_retention_seconds: open_retention,
+                    return_focus_widget,
+                },
+                || {},
+            );
+        },
+    );
+    let show_single_image_tail =
+        valid_ids.len() == 1 && msg.body.is_empty() && position.shows_tail();
+    let is_multi_stack = valid_ids.len() >= 2;
+    let lock_slot = Rc::clone(&ctx.photo_stack_interaction_lock);
+    let media_group = build_media_group(
+        &ctx.widgets.window,
+        PhotoStackOptions {
+            server_url,
+            identity,
+            attachment_ids: valid_ids,
+            metadata,
+            cache: Arc::clone(&ctx.attachment_cache),
+            texture_cache: ctx.texture_cache.clone(),
+            api_client,
+            bearer_token,
+            is_outgoing: msg.is_local,
+            show_single_image_tail,
+            is_rtl,
+            reduced_motion,
+            is_voice_active,
+            is_deafened,
+            is_e2ee,
+            is_zh_hans,
+            attachment_retention_seconds: retention_seconds,
+            on_drag_active: Some(Rc::new(move |active| {
+                lock_slot.set(active);
+            })),
+        },
+        on_open,
+    );
+    if is_multi_stack {
+        ctx.active_photo_stack_widgets
+            .borrow_mut()
+            .push(media_group.clone().upcast::<gtk::Widget>().downgrade());
+    }
+    if !show_single_image_tail {
+        if msg.is_local {
+            media_group.set_margin_end(TAIL_WIDTH);
+        } else {
+            media_group.set_margin_start(TAIL_WIDTH);
+        }
+    }
+    if msg.body.is_empty() && !msg.is_system {
+        if let Some(target) = inspected_target_for_message(msg) {
+            attach_media_read_by_context_menu(ctx, &media_group, target, locale);
+        }
+    }
+    if is_new_msg && msg.body.is_empty() {
+        media_group.add_css_class(if msg.is_local {
+            "mumbo-msg-enter-outgoing"
+        } else {
+            "mumbo-msg-enter-incoming"
+        });
+    }
+    media_group.upcast()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_message_footer(
+    ctx: &Rc<UiContext>,
+    snapshot: &SessionSnapshot,
+    timeline: &[ChannelMessage],
+    idx: usize,
+    msg: &ChannelMessage,
+    watermarks: &HashMap<String, Vec<ReadCursor>>,
+    latest_read_outgoing_idx: Option<usize>,
+    latest_read_dm_outgoing_idx: Option<usize>,
+    locale: ReaderLocale,
+) -> Option<gtk::Widget> {
+    let target_opt = inspected_target_for_message(msg);
+    if msg.is_direct {
+        let show_dm_read = msg.is_local && latest_read_dm_outgoing_idx == Some(idx);
+        if show_dm_read {
+            if let (Some(peer), Some(target)) = (msg.direct_peer.as_deref(), target_opt) {
+                if let Some(receipt) = snapshot.direct_peer_receipts.get(peer) {
+                    let display_name = snapshot.resolved_reader_display_name(
+                        &msg.channel_id,
+                        &receipt.identity,
+                        receipt.display_name.as_deref(),
+                    );
+                    let time_hhmm = format_read_timestamp_local_hhmm(receipt.updated_at.as_deref());
+                    let dm_label = format_dm_receipt_label(time_hhmm.as_deref(), locale);
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+                    row.set_valign(gtk::Align::Center);
+                    let avatar = build_reader_avatar_widget(
+                        ctx,
+                        snapshot,
+                        &receipt.identity,
+                        &display_name,
+                        receipt.has_avatar,
+                        receipt.avatar_etag.as_deref(),
+                        MINI_AVATAR_SIZE,
+                        true,
+                    );
+                    let lbl = gtk::Label::new(Some(&dm_label));
+                    lbl.add_css_class("mumbo-reader-summary-label");
+                    lbl.set_valign(gtk::Align::Center);
+                    row.append(&avatar);
+                    row.append(&lbl);
+
+                    let btn = gtk::Button::new();
+                    btn.add_css_class("flat");
+                    btn.add_css_class("mumbo-reader-receipt-btn");
+                    btn.set_child(Some(&row));
+                    btn.set_tooltip_text(Some(inspector_hint_label(locale)));
+                    let a11y_label = format!("{display_name}, {dm_label}");
+                    btn.update_property(&[gtk::accessible::Property::Label(&a11y_label)]);
+                    btn.set_halign(gtk::Align::End);
+                    btn.set_margin_end(TAIL_WIDTH);
+                    wire_reader_receipt_button(ctx, &btn, target);
+                    return Some(btn.upcast());
+                }
+            }
+        } else if msg.is_local {
+            let reader_count = snapshot.channel_read_cursor_summary(&msg.channel_id, msg);
+            if let Some(caption_text) =
+                resolve_delivery_caption_with_receipts(timeline, idx, false, reader_count).label()
+            {
+                let caption = gtk::Label::new(Some(&caption_text));
+                caption.add_css_class("mumbo-delivery-caption");
+                caption.set_halign(gtk::Align::End);
+                caption.set_margin_end(TAIL_WIDTH);
+                return Some(caption.upcast());
+            }
+        }
+        None
+    } else {
+        let wm_readers: &[ReadCursor] = msg
+            .server_id
+            .as_deref()
+            .and_then(|sid| watermarks.get(sid))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if !wm_readers.is_empty() {
+            if let Some(target) = target_opt {
+                let refs: Vec<&ReadCursor> = wm_readers.iter().collect();
+                let summary_text = format_reader_summary_localized(&refs, 2, locale);
+                let stack = build_reader_avatar_stack(ctx, snapshot, wm_readers, locale);
+                let show_inline = latest_read_outgoing_idx == Some(idx);
+
+                let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                content.set_valign(gtk::Align::Center);
+                content.append(&stack);
+                if show_inline {
+                    if let Some(ref text) = summary_text {
+                        let lbl = gtk::Label::new(Some(text));
+                        lbl.add_css_class("mumbo-reader-summary-label");
+                        lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                        lbl.set_single_line_mode(true);
+                        lbl.set_valign(gtk::Align::Center);
+                        content.append(&lbl);
+                    }
+                }
+
+                let btn = gtk::Button::new();
+                btn.add_css_class("flat");
+                btn.add_css_class("mumbo-reader-receipt-btn");
+                btn.set_child(Some(&content));
+                btn.set_tooltip_text(Some(inspector_hint_label(locale)));
+                if let Some(ref text) = summary_text {
+                    btn.update_property(&[gtk::accessible::Property::Label(text)]);
+                }
+                btn.set_halign(if msg.is_local {
+                    gtk::Align::End
+                } else {
+                    gtk::Align::Start
+                });
+                if msg.is_local {
+                    btn.set_margin_end(TAIL_WIDTH);
+                } else {
+                    btn.set_margin_start(TAIL_WIDTH);
+                }
+                wire_reader_receipt_button(ctx, &btn, target);
+                return Some(btn.upcast());
+            }
+            None
+        } else {
+            let reader_count = snapshot.channel_read_cursor_summary(&msg.channel_id, msg);
+            if let Some(caption_text) =
+                resolve_delivery_caption_with_receipts(timeline, idx, false, reader_count).label()
+            {
+                let caption = gtk::Label::new(Some(&caption_text));
+                caption.add_css_class("mumbo-delivery-caption");
+                caption.set_halign(gtk::Align::End);
+                caption.set_margin_end(TAIL_WIDTH);
+                return Some(caption.upcast());
+            }
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_timeline_row(
+    ctx: &Rc<UiContext>,
+    snapshot: &SessionSnapshot,
+    timeline: &[ChannelMessage],
+    idx: usize,
+    msg: &ChannelMessage,
+    key: &TimelineRenderKey,
+    watermarks: &HashMap<String, Vec<ReadCursor>>,
+    latest_read_outgoing_idx: Option<usize>,
+    latest_read_dm_outgoing_idx: Option<usize>,
+    is_dark: bool,
+    is_rtl: bool,
+    reduced_motion: bool,
+    is_new_msg: bool,
+    locale: ReaderLocale,
+) -> TimelineRowHandles {
+    if msg.is_system {
+        let pill = gtk::Label::new(Some(&msg.body));
+        pill.add_css_class("mumbo-system-pill");
+        pill.set_halign(gtk::Align::Center);
+        pill.set_wrap(true);
+        ctx.widgets.messages_box.append(&pill);
+        return TimelineRowHandles {
+            group: None,
+            bubble_row: None,
+            media_group: None,
+            footer: None,
+        };
+    }
+
+    if key.structural.show_time_separator {
+        let sep_text = format_time_separator_label(&msg.timestamp_label);
+        if !sep_text.is_empty() {
+            let sep = gtk::Label::new(Some(&sep_text));
+            sep.add_css_class("mumbo-time-separator");
+            sep.set_halign(gtk::Align::Center);
+            ctx.widgets.messages_box.append(&sep);
+        }
+    }
+
+    let group = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    group.set_halign(if msg.is_local {
+        gtk::Align::End
+    } else {
+        gtk::Align::Start
+    });
+    if msg.is_local {
+        group.set_margin_start(48);
+    } else {
+        group.set_margin_end(48);
+    }
+
+    if key.structural.show_header {
+        if msg.is_direct {
+            let header_text = if msg.is_local {
+                let peer = msg.direct_peer.as_deref().unwrap_or("User");
+                format!("PM to {peer} · {}", msg.timestamp_label)
+            } else {
+                format!(
+                    "PM from {} · {}",
+                    msg.sender_display_name, msg.timestamp_label
+                )
+            };
+            let header = gtk::Label::new(Some(&header_text));
+            header.add_css_class("mumbo-sender-pill");
+            header.add_css_class("mumbo-sender-pill-pm");
+            header.set_halign(if msg.is_local {
+                gtk::Align::End
+            } else {
+                gtk::Align::Start
+            });
+            if msg.is_local {
+                header.set_margin_end(TAIL_WIDTH);
+            } else {
+                header.set_margin_start(TAIL_WIDTH);
+            }
+            group.append(&header);
+        } else {
+            let metrics = default_sender_pill_metrics();
+            let avatar_px = metrics.avatar_diameter.round() as i32;
+            let pill = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+
+            let initial = msg
+                .sender_display_name
+                .trim()
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".to_string());
+            let avatar_badge = gtk::Label::new(Some(&initial));
+            avatar_badge.set_size_request(avatar_px, avatar_px);
+            avatar_badge.set_valign(gtk::Align::Center);
+            avatar_badge.set_halign(gtk::Align::Center);
+            avatar_badge.add_css_class("mumbo-sender-avatar");
+            if msg.is_local {
+                avatar_badge.add_css_class("mumbo-sender-avatar-local");
+            }
+
+            let name_lbl = gtk::Label::new(Some(&msg.sender_display_name));
+            name_lbl.set_valign(gtk::Align::Center);
+            if msg.is_local {
+                name_lbl.add_css_class("mumbo-sender-name-local");
+            }
+            let time_lbl = gtk::Label::new(Some(&msg.timestamp_label));
+            time_lbl.set_valign(gtk::Align::Center);
+            time_lbl.add_css_class("mumbo-sender-time");
+
+            if msg.is_local {
+                pill.append(&time_lbl);
+                pill.append(&name_lbl);
+                pill.append(&avatar_badge);
+            } else {
+                pill.append(&avatar_badge);
+                pill.append(&name_lbl);
+                pill.append(&time_lbl);
+            }
+
+            let pill_btn = gtk::Button::new();
+            pill_btn.add_css_class("flat");
+            pill_btn.add_css_class("mumbo-sender-pill");
+            pill_btn.add_css_class("mumbo-sender-pill-btn");
+            if msg.is_local {
+                pill_btn.add_css_class("mumbo-sender-pill-local");
+            }
+            pill_btn.set_halign(if msg.is_local {
+                gtk::Align::End
+            } else {
+                gtk::Align::Start
+            });
+            if msg.is_local {
+                pill_btn.set_margin_end(TAIL_WIDTH);
+            } else {
+                pill_btn.set_margin_start(TAIL_WIDTH);
+            }
+            pill_btn.set_tooltip_text(Some("View user profile"));
+            pill_btn.set_child(Some(&pill));
+            let ctx_prof = Rc::clone(ctx);
+            let sender_id = msg.sender_identity.clone();
+            let sender_name = msg.sender_display_name.clone();
+            pill_btn.connect_clicked(move |btn| {
+                present_user_profile_popover(&ctx_prof, btn, &sender_id, &sender_name);
+            });
+            if !msg.is_local
+                && snapshot.local_identity.as_deref() != Some(msg.sender_identity.as_str())
+            {
+                attach_sender_dm_context_menu(
+                    ctx,
+                    &pill_btn,
+                    &msg.sender_identity,
+                    &msg.sender_display_name,
+                );
+            }
+            group.append(&pill_btn);
+        }
+    }
+
+    let valid_ids = key.structural.attachment_ids.clone();
+    let bubble_row: Option<gtk::Widget> = if !msg.body.is_empty() {
+        let row = build_message_bubble_row(
+            ctx,
+            snapshot,
+            msg,
+            key.position,
+            key.shows_tail,
+            is_dark,
+            is_rtl,
+        );
+        if is_new_msg {
+            row.add_css_class(if msg.is_local {
+                "mumbo-msg-enter-outgoing"
+            } else {
+                "mumbo-msg-enter-incoming"
+            });
+        }
+        group.append(&row);
+        Some(row.upcast())
+    } else {
+        None
+    };
+
+    let media_group: Option<gtk::Widget> = if !valid_ids.is_empty() {
+        let mg = build_message_media_group(
+            ctx,
+            snapshot,
+            msg,
+            valid_ids,
+            key.position,
+            is_rtl,
+            reduced_motion,
+            is_new_msg,
+            locale,
+        );
+        group.append(&mg);
+        Some(mg)
+    } else {
+        None
+    };
+
+    let footer = build_message_footer(
+        ctx,
+        snapshot,
+        timeline,
+        idx,
+        msg,
+        watermarks,
+        latest_read_outgoing_idx,
+        latest_read_dm_outgoing_idx,
+        locale,
+    );
+    if let Some(ref f) = footer {
+        group.append(f);
+    }
+
+    ctx.widgets.messages_box.append(&group);
+    TimelineRowHandles {
+        group: Some(group),
+        bubble_row,
+        media_group,
+        footer,
+    }
+}
+
 fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     let has_join_token = ctx
         .session
@@ -7848,12 +9041,6 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     }
     *ctx.last_rendered_msg_sig.borrow_mut() = msg_sig;
 
-    while let Some(child) = ctx.widgets.messages_box.first_child() {
-        ctx.widgets.messages_box.remove(&child);
-    }
-    ctx.active_photo_stack_widgets.borrow_mut().clear();
-
-    // Check `seen_message_ids` before clearing so only newly arriving messages animate.
     let dm_peer_now = snapshot
         .active_direct_target
         .as_ref()
@@ -7863,7 +9050,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     let should_animate_new = !channel_changed && animations_enabled();
     if channel_changed {
         ctx.seen_message_ids.borrow_mut().clear();
-        *ctx.last_rendered_dm_peer.borrow_mut() = dm_peer_now.clone();
+        *ctx.last_rendered_dm_peer.borrow_mut() = dm_peer_now;
     }
     let prev_seen: HashSet<u64> = ctx.seen_message_ids.borrow().clone();
     let is_dark = ctx.widgets.window.has_css_class("mumbo-dark");
@@ -7873,8 +9060,9 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         .state_flags()
         .contains(gtk::StateFlags::DIR_RTL);
     let reduced_motion = !animations_enabled();
-
     let is_dm_view = snapshot.active_direct_target.is_some();
+    let locale = ctx.reader_locale;
+
     let timeline: Vec<ChannelMessage> = snapshot
         .current_timeline_messages()
         .iter()
@@ -7882,7 +9070,16 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         .cloned()
         .collect();
 
+    let mut need_eager_download = false;
     if timeline.is_empty() {
+        while let Some(child) = ctx.widgets.messages_box.first_child() {
+            ctx.widgets.messages_box.remove(&child);
+        }
+        ctx.active_photo_stack_widgets.borrow_mut().clear();
+        ctx.timeline_cache.borrow_mut().keys.clear();
+        ctx.timeline_cache.borrow_mut().rows.clear();
+        ctx.seen_message_ids.borrow_mut().clear();
+
         if let Some(ref dm_target) = snapshot.active_direct_target {
             let empty_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
             empty_box.set_halign(gtk::Align::Center);
@@ -7905,12 +9102,12 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
             avatar.set_halign(gtk::Align::Center);
             let title = gtk::Label::new(Some(&dm_empty_thread_title(
                 &dm_target.display_name,
-                ctx.reader_locale,
+                locale,
             )));
             title.add_css_class("title-4");
             let sub = gtk::Label::new(Some(&dm_privacy_footer_label(
                 &dm_target.display_name,
-                ctx.reader_locale,
+                locale,
             )));
             sub.add_css_class("dim-label");
             sub.add_css_class("caption");
@@ -7954,501 +9151,245 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                     .as_deref()
                     .is_some_and(|peer| snapshot.is_direct_message_read_by_peer(peer, m))
         });
-        let locale = ctx.reader_locale;
-        let mut prev: Option<&ChannelMessage> = None;
-        let mut prev_non_system: Option<&ChannelMessage> = None;
-        let mut next_seen = HashSet::with_capacity(timeline.len());
+        let next_keys = build_timeline_render_keys(
+            snapshot,
+            &timeline,
+            &positions,
+            is_dm_view,
+            &watermarks,
+            latest_read_outgoing_idx,
+            latest_read_dm_outgoing_idx,
+            locale,
+        );
+        let diff_op = if channel_changed {
+            TimelineDiffOp::Reset
+        } else {
+            let cache = ctx.timeline_cache.borrow();
+            plan_timeline_diff(&cache.keys, &next_keys)
+        };
 
-        for (idx, msg) in timeline.iter().enumerate() {
-            next_seen.insert(msg.id);
-            let is_new_msg = should_animate_new && !prev_seen.contains(&msg.id);
+        match diff_op {
+            TimelineDiffOp::NoOp => {}
+            TimelineDiffOp::Incremental {
+                updated_tail_indices,
+                updated_receipt_indices,
+                appended_start,
+            } => {
+                ctx.active_photo_stack_widgets
+                    .borrow_mut()
+                    .retain(|w| w.upgrade().is_some());
 
-            if msg.is_system {
-                let pill = gtk::Label::new(Some(&msg.body));
-                pill.add_css_class("mumbo-system-pill");
-                pill.set_halign(gtk::Align::Center);
-                pill.set_wrap(true);
-                ctx.widgets.messages_box.append(&pill);
-                prev = Some(msg);
-                continue;
-            }
-
-            // Centered time separator positioned above sender header pill.
-            if should_show_time_separator(prev_non_system, msg) {
-                let sep_text = format_time_separator_label(&msg.timestamp_label);
-                if !sep_text.is_empty() {
-                    let sep = gtk::Label::new(Some(&sep_text));
-                    sep.add_css_class("mumbo-time-separator");
-                    sep.set_halign(gtk::Align::Center);
-                    ctx.widgets.messages_box.append(&sep);
-                }
-            }
-
-            let position = positions
-                .get(idx)
-                .copied()
-                .unwrap_or(BubblePosition::Single);
-            let show_header =
-                should_show_message_header(prev, msg) && (!msg.is_local || msg.is_direct);
-            let group = gtk::Box::new(gtk::Orientation::Vertical, 3);
-            group.set_halign(if msg.is_local {
-                gtk::Align::End
-            } else {
-                gtk::Align::Start
-            });
-            if msg.is_local {
-                group.set_margin_start(48);
-            } else {
-                group.set_margin_end(48);
-            }
-
-            if show_header {
-                if msg.is_direct {
-                    let header_text = if msg.is_local {
-                        let peer = msg.direct_peer.as_deref().unwrap_or("User");
-                        format!("PM to {peer} · {}", msg.timestamp_label)
-                    } else {
-                        format!(
-                            "PM from {} · {}",
-                            msg.sender_display_name, msg.timestamp_label
-                        )
+                // Patch tail-neighbor bubble corners (preserving multi-image Photo Stacks alive).
+                for idx in updated_tail_indices {
+                    let (Some(msg), Some(key)) = (timeline.get(idx), next_keys.get(idx)) else {
+                        continue;
                     };
-                    let header = gtk::Label::new(Some(&header_text));
-                    header.add_css_class("mumbo-sender-pill");
-                    header.add_css_class("mumbo-sender-pill-pm");
-                    header.set_halign(if msg.is_local {
-                        gtk::Align::End
-                    } else {
-                        gtk::Align::Start
-                    });
-                    if msg.is_local {
-                        header.set_margin_end(TAIL_WIDTH);
-                    } else {
-                        header.set_margin_start(TAIL_WIDTH);
-                    }
-                    group.append(&header);
-                } else {
-                    // Clickable concentric sender pill opening user profile inspector.
-                    let metrics = default_sender_pill_metrics();
-                    let avatar_px = metrics.avatar_diameter.round() as i32;
-                    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-
-                    let initial = msg
-                        .sender_display_name
-                        .trim()
-                        .chars()
-                        .next()
-                        .map(|c| c.to_uppercase().to_string())
-                        .unwrap_or_else(|| "?".to_string());
-                    let avatar_badge = gtk::Label::new(Some(&initial));
-                    avatar_badge.set_size_request(avatar_px, avatar_px);
-                    avatar_badge.set_valign(gtk::Align::Center);
-                    avatar_badge.set_halign(gtk::Align::Center);
-                    avatar_badge.add_css_class("mumbo-sender-avatar");
-                    if msg.is_local {
-                        avatar_badge.add_css_class("mumbo-sender-avatar-local");
-                    }
-
-                    let name_lbl = gtk::Label::new(Some(&msg.sender_display_name));
-                    name_lbl.set_valign(gtk::Align::Center);
-                    if msg.is_local {
-                        name_lbl.add_css_class("mumbo-sender-name-local");
-                    }
-                    let time_lbl = gtk::Label::new(Some(&msg.timestamp_label));
-                    time_lbl.set_valign(gtk::Align::Center);
-                    time_lbl.add_css_class("mumbo-sender-time");
-
-                    if msg.is_local {
-                        pill.append(&time_lbl);
-                        pill.append(&name_lbl);
-                        pill.append(&avatar_badge);
-                    } else {
-                        pill.append(&avatar_badge);
-                        pill.append(&name_lbl);
-                        pill.append(&time_lbl);
-                    }
-
-                    let pill_btn = gtk::Button::new();
-                    pill_btn.add_css_class("flat");
-                    pill_btn.add_css_class("mumbo-sender-pill");
-                    pill_btn.add_css_class("mumbo-sender-pill-btn");
-                    if msg.is_local {
-                        pill_btn.add_css_class("mumbo-sender-pill-local");
-                    }
-                    pill_btn.set_halign(if msg.is_local {
-                        gtk::Align::End
-                    } else {
-                        gtk::Align::Start
-                    });
-                    if msg.is_local {
-                        pill_btn.set_margin_end(TAIL_WIDTH);
-                    } else {
-                        pill_btn.set_margin_start(TAIL_WIDTH);
-                    }
-                    pill_btn.set_tooltip_text(Some("View user profile"));
-                    pill_btn.set_child(Some(&pill));
-                    let ctx_prof = Rc::clone(ctx);
-                    let sender_id = msg.sender_identity.clone();
-                    let sender_name = msg.sender_display_name.clone();
-                    pill_btn.connect_clicked(move |btn| {
-                        present_user_profile_popover(&ctx_prof, btn, &sender_id, &sender_name);
-                    });
-                    if !msg.is_local
-                        && snapshot.local_identity.as_deref() != Some(msg.sender_identity.as_str())
-                    {
-                        attach_sender_dm_context_menu(
-                            ctx,
-                            &pill_btn,
-                            &msg.sender_identity,
-                            &msg.sender_display_name,
-                        );
-                    }
-                    group.append(&pill_btn);
-                }
-            }
-
-            let valid_ids: Vec<String> = msg
-                .attachment_ids
-                .iter()
-                .filter(|id| is_valid_attachment_id(id))
-                .cloned()
-                .collect();
-
-            if !msg.body.is_empty() {
-                let shows_tail = position.effective_shows_tail(!valid_ids.is_empty());
-                let bubble_row = build_message_bubble_row(
-                    ctx, snapshot, msg, position, shows_tail, is_dark, is_rtl,
-                );
-                if is_new_msg {
-                    bubble_row.add_css_class(if msg.is_local {
-                        "mumbo-msg-enter-outgoing"
-                    } else {
-                        "mumbo-msg-enter-incoming"
-                    });
-                }
-                group.append(&bubble_row);
-            }
-
-            if !valid_ids.is_empty() {
-                let is_zh_hans = matches!(locale, ReaderLocale::ZhHans);
-                let is_voice_active = snapshot.is_voice_connected();
-                let is_deafened = snapshot.is_deafened;
-                let is_e2ee = snapshot.active_direct_target.is_none()
-                    && snapshot
-                        .selected_channel_id
-                        .as_deref()
-                        .is_some_and(|ch| snapshot.channel_is_e2ee(ch));
-                let retention_seconds = snapshot.attachment_retention_seconds();
-                let (server_url, identity, api_client, bearer_token, metadata) =
-                    match ctx.session.lock() {
-                        Ok(guard) => {
-                            let (url, id) = guard
-                                .active_bookmark()
-                                .map(|b| (b.base_url.clone(), b.identity.clone()))
-                                .unwrap_or_default();
-                            (
-                                url,
-                                id,
-                                guard.api_client(),
-                                guard.active_join_token().map(str::to_string),
-                                guard.attachment_metadata_map(),
-                            )
-                        }
-                        Err(_) => (String::new(), String::new(), None, None, HashMap::new()),
-                    };
-                let ctx_open = Rc::clone(ctx);
-                let on_open: crate::photo_stack::OpenGalleryFn = Rc::new(
-                    move |gallery_ids, initial_index, origin_rect, return_focus_widget| {
-                        let (
-                            url,
-                            id,
-                            client,
-                            token,
-                            meta,
-                            open_voice_active,
-                            open_deafened,
-                            open_e2ee,
-                            open_retention,
-                        ) = match ctx_open.session.lock() {
-                            Ok(guard) => {
-                                let (u, i) = guard
-                                    .active_bookmark()
-                                    .map(|b| (b.base_url.clone(), b.identity.clone()))
-                                    .unwrap_or_default();
-                                let snap = guard.snapshot();
-                                let ch_e2ee = snap.active_direct_target.is_none()
-                                    && snap
-                                        .selected_channel_id
-                                        .as_deref()
-                                        .is_some_and(|ch| snap.channel_is_e2ee(ch));
-                                (
-                                    u,
-                                    i,
-                                    guard.api_client(),
-                                    guard.active_join_token().map(str::to_string),
-                                    guard.attachment_metadata_map(),
-                                    guard.is_voice_connected(),
-                                    guard.is_deafened(),
-                                    ch_e2ee,
-                                    guard.attachment_retention_seconds(),
-                                )
+                    let (group_opt, old_bubble_opt, old_media_opt) = {
+                        let cache = ctx.timeline_cache.borrow();
+                        match cache.rows.get(idx) {
+                            Some(r) => {
+                                (r.group.clone(), r.bubble_row.clone(), r.media_group.clone())
                             }
-                            Err(_) => return,
-                        };
-                        present_gallery(
-                            &ctx_open.widgets.window,
-                            GalleryOptions {
-                                server_url: url,
-                                identity: id,
-                                attachment_ids: gallery_ids,
-                                initial_index,
-                                metadata: meta,
-                                cache: Arc::clone(&ctx_open.attachment_cache),
-                                api_client: client,
-                                bearer_token: token,
-                                origin_rect,
-                                reduced_motion: !animations_enabled(),
-                                is_voice_active: open_voice_active,
-                                is_deafened: open_deafened,
-                                is_e2ee: open_e2ee,
-                                is_zh_hans,
-                                attachment_retention_seconds: open_retention,
-                                return_focus_widget,
-                            },
-                            || {},
+                            None => (None, None, None),
+                        }
+                    };
+                    let Some(group) = group_opt else {
+                        continue;
+                    };
+                    if !msg.body.is_empty() {
+                        let new_bubble = build_message_bubble_row(
+                            ctx,
+                            snapshot,
+                            msg,
+                            key.position,
+                            key.shows_tail,
+                            is_dark,
+                            is_rtl,
                         );
-                    },
-                );
-                let show_single_image_tail =
-                    valid_ids.len() == 1 && msg.body.is_empty() && position.shows_tail();
-                let is_multi_stack = valid_ids.len() >= 2;
-                let lock_slot = Rc::clone(&ctx.photo_stack_interaction_lock);
-                let media_group = build_media_group(
-                    &ctx.widgets.window,
-                    PhotoStackOptions {
-                        server_url,
-                        identity,
-                        attachment_ids: valid_ids,
-                        metadata,
-                        cache: Arc::clone(&ctx.attachment_cache),
-                        api_client,
-                        bearer_token,
-                        is_outgoing: msg.is_local,
-                        show_single_image_tail,
+                        if let Some(old_bubble) = old_bubble_opt {
+                            let prev_sib = old_bubble.prev_sibling();
+                            group.insert_child_after(&new_bubble, prev_sib.as_ref());
+                            group.remove(&old_bubble);
+                        } else {
+                            group.prepend(&new_bubble);
+                        }
+                        if let Some(r) = ctx.timeline_cache.borrow_mut().rows.get_mut(idx) {
+                            r.bubble_row = Some(new_bubble.upcast());
+                        }
+                    } else if key.structural.attachment_ids.len() == 1 {
+                        // Single-image card with no text body: only update this single card's tail.
+                        let new_media = build_message_media_group(
+                            ctx,
+                            snapshot,
+                            msg,
+                            key.structural.attachment_ids.clone(),
+                            key.position,
+                            is_rtl,
+                            reduced_motion,
+                            false,
+                            locale,
+                        );
+                        if let Some(old_media) = old_media_opt {
+                            let prev_sib = old_media.prev_sibling();
+                            group.insert_child_after(&new_media, prev_sib.as_ref());
+                            group.remove(&old_media);
+                        } else {
+                            group.append(&new_media);
+                        }
+                        if let Some(r) = ctx.timeline_cache.borrow_mut().rows.get_mut(idx) {
+                            r.media_group = Some(new_media);
+                        }
+                    }
+                }
+
+                // Patch receipt/watermark/delivery footers strictly in place.
+                for idx in updated_receipt_indices {
+                    let Some(msg) = timeline.get(idx) else {
+                        continue;
+                    };
+                    let (group_opt, old_footer_opt) = {
+                        let cache = ctx.timeline_cache.borrow();
+                        match cache.rows.get(idx) {
+                            Some(r) => (r.group.clone(), r.footer.clone()),
+                            None => (None, None),
+                        }
+                    };
+                    let Some(group) = group_opt else {
+                        continue;
+                    };
+                    if let Some(old_footer) = old_footer_opt {
+                        group.remove(&old_footer);
+                    }
+                    let new_footer = build_message_footer(
+                        ctx,
+                        snapshot,
+                        &timeline,
+                        idx,
+                        msg,
+                        &watermarks,
+                        latest_read_outgoing_idx,
+                        latest_read_dm_outgoing_idx,
+                        locale,
+                    );
+                    if let Some(ref nf) = new_footer {
+                        group.append(nf);
+                    }
+                    if let Some(r) = ctx.timeline_cache.borrow_mut().rows.get_mut(idx) {
+                        r.footer = new_footer;
+                    }
+                }
+
+                // Append newly arrived message groups without removing existing rows.
+                if appended_start < timeline.len() {
+                    need_eager_download = true;
+                    let mut new_rows = Vec::with_capacity(timeline.len() - appended_start);
+                    for (idx, (msg, key)) in timeline
+                        .iter()
+                        .zip(next_keys.iter())
+                        .enumerate()
+                        .skip(appended_start)
+                    {
+                        let is_new_msg = should_animate_new && !prev_seen.contains(&msg.id);
+                        new_rows.push(build_timeline_row(
+                            ctx,
+                            snapshot,
+                            &timeline,
+                            idx,
+                            msg,
+                            key,
+                            &watermarks,
+                            latest_read_outgoing_idx,
+                            latest_read_dm_outgoing_idx,
+                            is_dark,
+                            is_rtl,
+                            reduced_motion,
+                            is_new_msg,
+                            locale,
+                        ));
+                    }
+                    ctx.timeline_cache.borrow_mut().rows.extend(new_rows);
+                }
+                ctx.timeline_cache.borrow_mut().keys = next_keys;
+            }
+            TimelineDiffOp::Reset => {
+                while let Some(child) = ctx.widgets.messages_box.first_child() {
+                    ctx.widgets.messages_box.remove(&child);
+                }
+                ctx.active_photo_stack_widgets.borrow_mut().clear();
+                ctx.timeline_cache.borrow_mut().keys.clear();
+                ctx.timeline_cache.borrow_mut().rows.clear();
+                need_eager_download = true;
+
+                let mut rows = Vec::with_capacity(timeline.len());
+                for (idx, (msg, key)) in timeline.iter().zip(next_keys.iter()).enumerate() {
+                    let is_new_msg = should_animate_new && !prev_seen.contains(&msg.id);
+                    rows.push(build_timeline_row(
+                        ctx,
+                        snapshot,
+                        &timeline,
+                        idx,
+                        msg,
+                        key,
+                        &watermarks,
+                        latest_read_outgoing_idx,
+                        latest_read_dm_outgoing_idx,
+                        is_dark,
                         is_rtl,
                         reduced_motion,
-                        is_voice_active,
-                        is_deafened,
-                        is_e2ee,
-                        is_zh_hans,
-                        attachment_retention_seconds: retention_seconds,
-                        on_drag_active: Some(Rc::new(move |active| {
-                            lock_slot.set(active);
-                        })),
-                    },
-                    on_open,
-                );
-                if is_multi_stack {
-                    ctx.active_photo_stack_widgets
-                        .borrow_mut()
-                        .push(media_group.clone().upcast::<gtk::Widget>().downgrade());
+                        is_new_msg,
+                        locale,
+                    ));
                 }
-                // Keep sender-edge spine aligned with text bubbles (reserve tailWidth
-                // unless `build_single_image_card` already reserved it for its gradient tail).
-                if !show_single_image_tail {
-                    if msg.is_local {
-                        media_group.set_margin_end(TAIL_WIDTH);
-                    } else {
-                        media_group.set_margin_start(TAIL_WIDTH);
-                    }
-                }
-                if msg.body.is_empty() && !msg.is_system {
-                    if let Some(target) = inspected_target_for_message(msg) {
-                        attach_media_read_by_context_menu(ctx, &media_group, target, locale);
-                    }
-                }
-                if is_new_msg && msg.body.is_empty() {
-                    media_group.add_css_class(if msg.is_local {
-                        "mumbo-msg-enter-outgoing"
-                    } else {
-                        "mumbo-msg-enter-incoming"
-                    });
-                }
-                group.append(&media_group);
+                let mut cache = ctx.timeline_cache.borrow_mut();
+                cache.keys = next_keys;
+                cache.rows = rows;
             }
-
-            let target_opt = inspected_target_for_message(msg);
-            if msg.is_direct {
-                let show_dm_read = msg.is_local && latest_read_dm_outgoing_idx == Some(idx);
-                if show_dm_read {
-                    if let (Some(peer), Some(target)) =
-                        (msg.direct_peer.as_deref(), target_opt.clone())
-                    {
-                        if let Some(receipt) = snapshot.direct_peer_receipts.get(peer) {
-                            let display_name = snapshot.resolved_reader_display_name(
-                                &msg.channel_id,
-                                &receipt.identity,
-                                receipt.display_name.as_deref(),
-                            );
-                            let time_hhmm =
-                                format_read_timestamp_local_hhmm(receipt.updated_at.as_deref());
-                            let dm_label = format_dm_receipt_label(time_hhmm.as_deref(), locale);
-                            let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-                            row.set_valign(gtk::Align::Center);
-                            let avatar = build_reader_avatar_widget(
-                                ctx,
-                                snapshot,
-                                &receipt.identity,
-                                &display_name,
-                                receipt.has_avatar,
-                                receipt.avatar_etag.as_deref(),
-                                MINI_AVATAR_SIZE,
-                                true,
-                            );
-                            let lbl = gtk::Label::new(Some(&dm_label));
-                            lbl.add_css_class("mumbo-reader-summary-label");
-                            lbl.set_valign(gtk::Align::Center);
-                            row.append(&avatar);
-                            row.append(&lbl);
-
-                            let btn = gtk::Button::new();
-                            btn.add_css_class("flat");
-                            btn.add_css_class("mumbo-reader-receipt-btn");
-                            btn.set_child(Some(&row));
-                            btn.set_tooltip_text(Some(inspector_hint_label(locale)));
-                            let a11y_label = format!("{display_name}, {dm_label}");
-                            btn.update_property(&[gtk::accessible::Property::Label(&a11y_label)]);
-                            btn.set_halign(gtk::Align::End);
-                            btn.set_margin_end(TAIL_WIDTH);
-                            wire_reader_receipt_button(ctx, &btn, target);
-                            group.append(&btn);
-                        }
-                    }
-                } else if msg.is_local {
-                    let reader_count = snapshot.channel_read_cursor_summary(&msg.channel_id, msg);
-                    if let Some(caption_text) =
-                        resolve_delivery_caption_with_receipts(&timeline, idx, false, reader_count)
-                            .label()
-                    {
-                        let caption = gtk::Label::new(Some(&caption_text));
-                        caption.add_css_class("mumbo-delivery-caption");
-                        caption.set_halign(gtk::Align::End);
-                        caption.set_margin_end(TAIL_WIDTH);
-                        group.append(&caption);
-                    }
-                }
-            } else {
-                let wm_readers: &[ReadCursor] = msg
-                    .server_id
-                    .as_deref()
-                    .and_then(|sid| watermarks.get(sid))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if !wm_readers.is_empty() {
-                    if let Some(target) = target_opt.clone() {
-                        let refs: Vec<&ReadCursor> = wm_readers.iter().collect();
-                        let summary_text = format_reader_summary_localized(&refs, 2, locale);
-                        let stack = build_reader_avatar_stack(ctx, snapshot, wm_readers, locale);
-                        let show_inline = latest_read_outgoing_idx == Some(idx);
-
-                        let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-                        content.set_valign(gtk::Align::Center);
-                        content.append(&stack);
-                        if show_inline {
-                            if let Some(ref text) = summary_text {
-                                let lbl = gtk::Label::new(Some(text));
-                                lbl.add_css_class("mumbo-reader-summary-label");
-                                lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                                lbl.set_single_line_mode(true);
-                                lbl.set_valign(gtk::Align::Center);
-                                content.append(&lbl);
-                            }
-                        }
-
-                        let btn = gtk::Button::new();
-                        btn.add_css_class("flat");
-                        btn.add_css_class("mumbo-reader-receipt-btn");
-                        btn.set_child(Some(&content));
-                        btn.set_tooltip_text(Some(inspector_hint_label(locale)));
-                        if let Some(ref text) = summary_text {
-                            btn.update_property(&[gtk::accessible::Property::Label(text)]);
-                        }
-                        btn.set_halign(if msg.is_local {
-                            gtk::Align::End
-                        } else {
-                            gtk::Align::Start
-                        });
-                        if msg.is_local {
-                            btn.set_margin_end(TAIL_WIDTH);
-                        } else {
-                            btn.set_margin_start(TAIL_WIDTH);
-                        }
-                        wire_reader_receipt_button(ctx, &btn, target);
-                        group.append(&btn);
-                    }
-                } else {
-                    let reader_count = snapshot.channel_read_cursor_summary(&msg.channel_id, msg);
-                    if let Some(caption_text) =
-                        resolve_delivery_caption_with_receipts(&timeline, idx, false, reader_count)
-                            .label()
-                    {
-                        let caption = gtk::Label::new(Some(&caption_text));
-                        caption.add_css_class("mumbo-delivery-caption");
-                        caption.set_halign(gtk::Align::End);
-                        caption.set_margin_end(TAIL_WIDTH);
-                        group.append(&caption);
-                    }
-                }
-            }
-
-            ctx.widgets.messages_box.append(&group);
-            prev = Some(msg);
-            prev_non_system = Some(msg);
         }
 
+        let next_seen: HashSet<u64> = timeline.iter().map(|m| m.id).collect();
         *ctx.seen_message_ids.borrow_mut() = next_seen;
 
-        // Auto-enqueue bounded, deduplicated eager `.original` downloads (newest-first)
-        // on message receipt / timeline load. Do NOT enqueue before join token is ready.
-        let mut eager_ids: Vec<String> = Vec::new();
-        let mut eager_seen: HashSet<String> = HashSet::new();
-        for msg in timeline.iter().rev() {
-            for att_id in &msg.attachment_ids {
-                if is_valid_attachment_id(att_id) && eager_seen.insert(att_id.clone()) {
-                    eager_ids.push(att_id.clone());
+        if need_eager_download {
+            let mut eager_ids: Vec<String> = Vec::new();
+            let mut eager_seen: HashSet<String> = HashSet::new();
+            for msg in timeline.iter().rev() {
+                for att_id in &msg.attachment_ids {
+                    if is_valid_attachment_id(att_id) && eager_seen.insert(att_id.clone()) {
+                        eager_ids.push(att_id.clone());
+                    }
                 }
             }
-        }
-        let is_e2ee_channel = snapshot.active_direct_target.is_none()
-            && snapshot
-                .selected_channel_id
-                .as_deref()
-                .is_some_and(|ch| snapshot.channel_is_e2ee(ch));
-        if !eager_ids.is_empty() && !is_e2ee_channel {
-            let (server_url, identity, api_client, bearer_token) = match ctx.session.lock() {
-                Ok(guard) => {
-                    let (url, id) = guard
-                        .active_bookmark()
-                        .map(|b| (b.base_url.clone(), b.identity.clone()))
-                        .unwrap_or_default();
-                    (
-                        url,
-                        id,
-                        guard.api_client(),
-                        guard.active_join_token().map(str::to_string),
-                    )
+            let is_e2ee_channel = snapshot.active_direct_target.is_none()
+                && snapshot
+                    .selected_channel_id
+                    .as_deref()
+                    .is_some_and(|ch| snapshot.channel_is_e2ee(ch));
+            if !eager_ids.is_empty() && !is_e2ee_channel {
+                let (server_url, identity, api_client, bearer_token) = match ctx.session.lock() {
+                    Ok(guard) => {
+                        let (url, id) = guard
+                            .active_bookmark()
+                            .map(|b| (b.base_url.clone(), b.identity.clone()))
+                            .unwrap_or_default();
+                        (
+                            url,
+                            id,
+                            guard.api_client(),
+                            guard.active_join_token().map(str::to_string),
+                        )
+                    }
+                    Err(_) => (String::new(), String::new(), None, None),
+                };
+                if api_client.is_some() && bearer_token.is_some() {
+                    let downloader =
+                        crate::photo_stack::make_original_downloader(api_client, bearer_token);
+                    ctx.attachment_cache.enqueue_eager_original_downloads(
+                        &server_url,
+                        &identity,
+                        &eager_ids,
+                        downloader,
+                    );
                 }
-                Err(_) => (String::new(), String::new(), None, None),
-            };
-            if api_client.is_some() && bearer_token.is_some() {
-                let downloader =
-                    crate::photo_stack::make_original_downloader(api_client, bearer_token);
-                ctx.attachment_cache.enqueue_eager_original_downloads(
-                    &server_url,
-                    &identity,
-                    &eager_ids,
-                    downloader,
-                );
             }
         }
     }
@@ -8476,7 +9417,6 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     if should_scroll {
         let adj = ctx.widgets.messages_scroll.vadjustment();
         if is_channel_open {
-            // Anchor cleanly to bottom without visible post-render scroll jump.
             let target = (adj.upper() - adj.page_size()).max(0.0);
             adj.set_value(target);
             let adj_next = adj.clone();
@@ -9186,15 +10126,29 @@ fn rebuild_pending_attachments(ctx: &Rc<UiContext>) {
 
     ctx.widgets.pending_attachments_scroll.set_visible(true);
     ctx.widgets.pending_attachments_fade.set_visible(true);
+    let (srv_url, local_id) = {
+        let snap = ctx.latest_snapshot.borrow();
+        (
+            snap.server_key.clone(),
+            snap.local_identity.clone().unwrap_or_default(),
+        )
+    };
     for item in &items {
-        let decoded_tex = if !item.compressed_bytes.is_empty() {
-            texture_from_bytes(&item.compressed_bytes, Some(&item.mime_type))
+        let tex_key = DecodedTextureCacheKey::new(
+            TextureCacheKind::PendingPreview,
+            &srv_url,
+            &local_id,
+            &item.local_id,
+            &item.compressed_bytes.len().to_string(),
+        );
+        let cached_tex = if !item.compressed_bytes.is_empty() {
+            ctx.texture_cache.get(&tex_key)
         } else {
             None
         };
         let (src_w, src_h) = if item.width > 0 && item.height > 0 {
             (item.width, item.height)
-        } else if let Some(ref tex) = decoded_tex {
+        } else if let Some(ref tex) = cached_tex {
             (tex.width().max(0) as u32, tex.height().max(0) as u32)
         } else {
             (0, 0)
@@ -9220,8 +10174,40 @@ fn rebuild_pending_attachments(ctx: &Rc<UiContext>) {
         thumb.set_content_fit(gtk::ContentFit::Contain);
         thumb.set_can_shrink(true);
         thumb.set_size_request(tile_w as i32, tile_h as i32);
-        if let Some(ref tex) = decoded_tex {
+        if let Some(ref tex) = cached_tex {
             thumb.set_paintable(Some(tex));
+        } else if !item.compressed_bytes.is_empty() {
+            let thumb_weak = thumb.downgrade();
+            let overlay_weak = overlay.downgrade();
+            let known_dims = item.width > 0 && item.height > 0;
+            decode_texture_async(
+                item.compressed_bytes.clone(),
+                Some(item.mime_type.clone()),
+                ctx.texture_cache.clone(),
+                tex_key,
+                move |maybe_tex| {
+                    let (Some(pic), Some(tex)) = (thumb_weak.upgrade(), maybe_tex) else {
+                        return;
+                    };
+                    if !known_dims {
+                        if let Some((w, h)) = compute_aspect_fit_dimensions(
+                            tex.width().max(0) as u32,
+                            tex.height().max(0) as u32,
+                            PENDING_TILE_MAX_WIDTH,
+                            PENDING_TILE_MAX_HEIGHT,
+                        ) {
+                            pic.set_size_request(w as i32, h as i32);
+                            if let Some(ov) = overlay_weak.upgrade() {
+                                ov.set_size_request(
+                                    w.max(IMAGE_MIN_TAP_SIZE) as i32,
+                                    h.max(IMAGE_MIN_TAP_SIZE) as i32,
+                                );
+                            }
+                        }
+                    }
+                    pic.set_paintable(Some(&tex));
+                },
+            );
         }
         overlay.set_child(Some(&thumb));
 
@@ -10154,7 +11140,14 @@ fn build_reader_avatar_widget(
         if etag_matches {
             if let (Some(bytes), Some(mime)) = (entry.bytes.as_deref(), entry.mime_type.as_deref())
             {
-                if let Some(tex) = texture_from_bytes(bytes, Some(mime)) {
+                let tex_key = DecodedTextureCacheKey::new(
+                    TextureCacheKind::Avatar,
+                    &snapshot.server_key,
+                    local_id,
+                    user_id.trim(),
+                    entry.etag.as_deref().unwrap_or(""),
+                );
+                if let Some(tex) = ctx.texture_cache.get(&tex_key) {
                     let pic = gtk::Picture::for_paintable(&tex);
                     pic.set_content_fit(gtk::ContentFit::Cover);
                     pic.set_can_shrink(true);
@@ -10165,6 +11158,30 @@ fn build_reader_avatar_widget(
                     container.append(&pic);
                     return container;
                 }
+                let cont_weak = container.downgrade();
+                let fb_weak = fallback_lbl.downgrade();
+                decode_texture_async(
+                    bytes.to_vec(),
+                    Some(mime.to_string()),
+                    ctx.texture_cache.clone(),
+                    tex_key,
+                    move |maybe_tex| {
+                        let (Some(cont), Some(fb), Some(tex)) =
+                            (cont_weak.upgrade(), fb_weak.upgrade(), maybe_tex)
+                        else {
+                            return;
+                        };
+                        let pic = gtk::Picture::for_paintable(&tex);
+                        pic.set_content_fit(gtk::ContentFit::Cover);
+                        pic.set_can_shrink(true);
+                        pic.set_hexpand(true);
+                        pic.set_vexpand(true);
+                        cont.remove_css_class(color_class);
+                        cont.remove(&fb);
+                        cont.append(&pic);
+                    },
+                );
+                return container;
             }
             if entry.not_found {
                 return container;
@@ -10235,76 +11252,76 @@ fn build_reader_avatar_widget(
         }
     };
 
-    let (avatar_tx, avatar_rx) = mpsc::channel::<Option<(Vec<u8>, String)>>();
-    std::thread::spawn(move || {
-        let res = client.fetch_user_avatar(&token, &uid, if_none_match_header.as_deref());
-        let still_current = session
-            .lock()
-            .map(|g| {
-                g.connection_epoch() == epoch
-                    && g.session_scope_generation() == scope_gen
-                    && g.server_key() == server_key
-                    && g.local_identity().map(str::to_string) == identity
-                    && g.active_join_token().map(str::to_string) == Some(token.clone())
-            })
-            .unwrap_or(false);
-        if !still_current {
-            let _ = avatar_tx.send(None);
-            return;
-        }
-        match res {
-            Ok(AvatarDownloadResult::Data {
-                bytes,
-                mime_type,
-                etag,
-            }) => {
-                let effective_etag = normalize_etag(etag.as_deref()).or(wanted_etag);
-                cache.insert_data(cache_key, bytes.clone(), mime_type.clone(), effective_etag);
-                let _ = avatar_tx.send(Some((bytes, mime_type)));
+    let tex_cache = ctx.texture_cache.clone();
+    let (expected_session_gen, expected_channel_gen) = tex_cache.generations();
+    let server_key_tex = snapshot.server_key.clone();
+    let local_id_tex = local_id.to_string();
+    spawn_to_main(
+        move || {
+            let res = client.fetch_user_avatar(&token, &uid, if_none_match_header.as_deref());
+            let still_current = session
+                .lock()
+                .map(|g| {
+                    g.connection_epoch() == epoch
+                        && g.session_scope_generation() == scope_gen
+                        && g.server_key() == server_key
+                        && g.local_identity().map(str::to_string) == identity
+                        && g.active_join_token().map(str::to_string) == Some(token.clone())
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return None;
             }
-            Ok(AvatarDownloadResult::NotFound) => {
-                cache.insert_not_found(cache_key, wanted_etag);
-                let _ = avatar_tx.send(None);
-            }
-            Ok(AvatarDownloadResult::NotModified) => {
-                if let Some((bytes, mime_type, _)) = cached_bytes_for_304 {
-                    let _ = avatar_tx.send(Some((bytes, mime_type)));
-                } else {
-                    let _ = avatar_tx.send(None);
+            let (bytes, mime, effective_etag) = match res {
+                Ok(AvatarDownloadResult::Data {
+                    bytes,
+                    mime_type,
+                    etag,
+                }) => {
+                    let eff = normalize_etag(etag.as_deref()).or(wanted_etag);
+                    cache.insert_data(cache_key, bytes.clone(), mime_type.clone(), eff.clone());
+                    (bytes, mime_type, eff)
                 }
-            }
-            Err(_) => {
-                let _ = avatar_tx.send(None);
-            }
-        }
-    });
-
-    glib::timeout_add_local(Duration::from_millis(40), move || {
-        match avatar_rx.try_recv() {
-            Ok(Some((bytes, mime))) => {
-                inflight.borrow_mut().remove(&inflight_key);
-                if let (Some(cont), Some(fb)) = (container_weak.upgrade(), fallback_weak.upgrade())
-                {
-                    if let Some(tex) = texture_from_bytes(&bytes, Some(&mime)) {
-                        let pic = gtk::Picture::for_paintable(&tex);
-                        pic.set_content_fit(gtk::ContentFit::Cover);
-                        pic.set_can_shrink(true);
-                        pic.set_hexpand(true);
-                        pic.set_vexpand(true);
-                        cont.remove_css_class(color_class_static);
-                        cont.remove(&fb);
-                        cont.append(&pic);
-                    }
+                Ok(AvatarDownloadResult::NotFound) => {
+                    cache.insert_not_found(cache_key, wanted_etag);
+                    return None;
                 }
-                glib::ControlFlow::Break
-            }
-            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
-                inflight.borrow_mut().remove(&inflight_key);
-                glib::ControlFlow::Break
-            }
-            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-        }
-    });
+                Ok(AvatarDownloadResult::NotModified) => cached_bytes_for_304?,
+                Err(_) => return None,
+            };
+            let tex = crate::image_gallery::texture_from_bytes(&bytes, Some(&mime))?;
+            let tex_key = DecodedTextureCacheKey::new(
+                TextureCacheKind::Avatar,
+                &server_key_tex,
+                &local_id_tex,
+                &uid,
+                effective_etag.as_deref().unwrap_or(""),
+            );
+            let _ = tex_cache.insert_if_current(
+                tex_key,
+                tex.clone(),
+                expected_session_gen,
+                expected_channel_gen,
+            );
+            Some(tex)
+        },
+        move |maybe_tex| {
+            inflight.borrow_mut().remove(&inflight_key);
+            let (Some(cont), Some(fb), Some(tex)) =
+                (container_weak.upgrade(), fallback_weak.upgrade(), maybe_tex)
+            else {
+                return;
+            };
+            let pic = gtk::Picture::for_paintable(&tex);
+            pic.set_content_fit(gtk::ContentFit::Cover);
+            pic.set_can_shrink(true);
+            pic.set_hexpand(true);
+            pic.set_vexpand(true);
+            cont.remove_css_class(color_class_static);
+            cont.remove(&fb);
+            cont.append(&pic);
+        },
+    );
 
     container
 }
@@ -11954,6 +12971,12 @@ fn open_direct_message_view(ctx: &Rc<UiContext>, peer_identity: &str, display_na
     } else {
         return;
     };
+    ctx.attachment_cache.clear_for_channel_switch();
+    ctx.texture_cache.clear_for_channel_switch();
+    clear_corner_tail_cache();
+    ctx.timeline_cache.borrow_mut().keys.clear();
+    ctx.timeline_cache.borrow_mut().rows.clear();
+    ctx.last_rendered_msg_sig.borrow_mut().clear();
     apply_snapshot(ctx, snap);
 }
 
@@ -11968,6 +12991,12 @@ fn close_direct_message_view(ctx: &Rc<UiContext>) {
     } else {
         return;
     };
+    ctx.attachment_cache.clear_for_channel_switch();
+    ctx.texture_cache.clear_for_channel_switch();
+    clear_corner_tail_cache();
+    ctx.timeline_cache.borrow_mut().keys.clear();
+    ctx.timeline_cache.borrow_mut().rows.clear();
+    ctx.last_rendered_msg_sig.borrow_mut().clear();
     apply_snapshot(ctx, snap);
 }
 

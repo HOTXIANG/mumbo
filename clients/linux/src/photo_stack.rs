@@ -15,8 +15,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use gtk4 as gtk;
 use gtk4::gio::prelude::ActionMapExt;
@@ -28,8 +29,9 @@ use crate::attachments::{
     attachment_badge_visibility, compute_aspect_fit_dimensions, expired_media_copy,
     is_attachment_expired_message, is_live_photo_playback_allowed,
     sanitize_original_download_error, AttachmentCache, AttachmentResponse, AttachmentVariant,
-    LivePhotoAudioPolicy, OriginalDownloadState, OriginalDownloadStateChange, OriginalDownloaderFn,
-    QuickLookOpenGate, ATTACHMENT_EXPIRED_SENTINEL, IMAGE_MIN_TAP_SIZE, INLINE_IMAGE_MAX_HEIGHT,
+    DecodedTextureCacheKey, LivePhotoAudioPolicy, OriginalDownloadState,
+    OriginalDownloadStateChange, OriginalDownloaderFn, QuickLookOpenGate, TextureCacheKind,
+    ATTACHMENT_EXPIRED_SENTINEL, IMAGE_MIN_TAP_SIZE, INLINE_IMAGE_MAX_HEIGHT,
     INLINE_IMAGE_MAX_WIDTH,
 };
 use crate::chat_presentation::{
@@ -40,7 +42,120 @@ use crate::chat_presentation::{
     PHOTO_STACK_GRID_TILE_WIDTH, PHOTO_STACK_H_MARGIN, PHOTO_STACK_MAX_VISIBLE_LAYERS,
     PHOTO_STACK_SWIPE_THRESHOLD_PX, PHOTO_STACK_V_MARGIN, TAIL_HEIGHT, TAIL_WIDTH,
 };
-use crate::image_gallery::{fetch_attachment_async, fetch_live_video_async, texture_from_bytes};
+use crate::image_gallery::{
+    decode_texture_async, fetch_attachment_async, fetch_live_video_async, texture_from_bytes,
+    SharedTextureCache,
+};
+
+static OBSERVER_SINK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+type ObserverBatchFn = Box<dyn FnMut(Vec<OriginalDownloadStateChange>) -> bool>;
+
+thread_local! {
+    static OBSERVER_SINKS: RefCell<HashMap<u64, ObserverBatchFn>> = RefCell::new(HashMap::new());
+}
+
+/// Clears cached corner-tail gradient samples on disconnect, server switch, or channel switch.
+pub fn clear_corner_tail_cache() {
+    CORNER_TAIL_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// Registers an event-driven observer on `cache` that coalesces background state
+/// updates onto the GTK main loop via `glib::idle_add_once` (zero polling timers).
+/// Automatically unsubscribes when `on_batch` returns `false` or when the returned
+/// `(sink_id, observer_id, unsubscribed)` handle is detached by `attach_observer_auto_cleanup`.
+fn subscribe_original_state_on_main<F, G>(
+    cache: Arc<AttachmentCache>,
+    filter: F,
+    on_batch: G,
+) -> (u64, u64, Arc<AtomicBool>)
+where
+    F: Fn(&OriginalDownloadStateChange) -> bool + Send + Sync + 'static,
+    G: FnMut(Vec<OriginalDownloadStateChange>) -> bool + 'static,
+{
+    let sink_id = OBSERVER_SINK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let queue: Arc<Mutex<Vec<OriginalDownloadStateChange>>> = Arc::new(Mutex::new(Vec::new()));
+    let scheduled = Arc::new(AtomicBool::new(false));
+    let unsubscribed = Arc::new(AtomicBool::new(false));
+
+    OBSERVER_SINKS.with(|map| {
+        map.borrow_mut().insert(sink_id, Box::new(on_batch));
+    });
+
+    let queue_cb = Arc::clone(&queue);
+    let sched_cb = Arc::clone(&scheduled);
+    let unsub_cb = Arc::clone(&unsubscribed);
+    let cache_cb = Arc::clone(&cache);
+    let observer_id_slot = Arc::new(AtomicU64::new(0));
+    let observer_id_cb = Arc::clone(&observer_id_slot);
+
+    let observer_id = cache.subscribe_original_state(Arc::new(move |change| {
+        if unsub_cb.load(Ordering::Acquire) || !filter(change) {
+            return;
+        }
+        if let Ok(mut q) = queue_cb.lock() {
+            q.push(change.clone());
+        }
+        if !sched_cb.swap(true, Ordering::AcqRel) {
+            let q_drain = Arc::clone(&queue_cb);
+            let s_drain = Arc::clone(&sched_cb);
+            let u_drain = Arc::clone(&unsub_cb);
+            let c_drain = Arc::clone(&cache_cb);
+            let oid_drain = Arc::clone(&observer_id_cb);
+            glib::idle_add_once(move || {
+                s_drain.store(false, Ordering::Release);
+                if u_drain.load(Ordering::Acquire) {
+                    OBSERVER_SINKS.with(|map| {
+                        map.borrow_mut().remove(&sink_id);
+                    });
+                    return;
+                }
+                let batch = match q_drain.lock() {
+                    Ok(mut q) => std::mem::take(&mut *q),
+                    Err(_) => Vec::new(),
+                };
+                if batch.is_empty() {
+                    return;
+                }
+                let handler_opt = OBSERVER_SINKS.with(|map| map.borrow_mut().remove(&sink_id));
+                let Some(mut handler) = handler_opt else {
+                    return;
+                };
+                let keep = handler(batch);
+                if keep && !u_drain.load(Ordering::Acquire) {
+                    OBSERVER_SINKS.with(|map| {
+                        map.borrow_mut().insert(sink_id, handler);
+                    });
+                } else {
+                    u_drain.store(true, Ordering::Release);
+                    let oid = oid_drain.load(Ordering::Acquire);
+                    if oid != 0 {
+                        c_drain.unsubscribe_original_state(oid);
+                    }
+                }
+            });
+        }
+    }));
+    observer_id_slot.store(observer_id, Ordering::Release);
+    (sink_id, observer_id, unsubscribed)
+}
+
+fn attach_observer_auto_cleanup<W: IsA<gtk::Widget>>(
+    widget: &W,
+    cache: Arc<AttachmentCache>,
+    sink_id: u64,
+    observer_id: u64,
+    unsubscribed: Arc<AtomicBool>,
+) {
+    let _ = widget.add_weak_ref_notify_local(move || {
+        if !unsubscribed.swap(true, Ordering::AcqRel) {
+            OBSERVER_SINKS.with(|map| {
+                map.borrow_mut().remove(&sink_id);
+            });
+            cache.unsubscribe_original_state(observer_id);
+        }
+    });
+}
 
 const CORNER_TAIL_CACHE_MAX_ENTRIES: usize = 256;
 
@@ -718,6 +833,7 @@ pub struct PhotoStackOptions {
     pub attachment_ids: Vec<String>,
     pub metadata: HashMap<String, AttachmentResponse>,
     pub cache: Arc<AttachmentCache>,
+    pub texture_cache: SharedTextureCache,
     pub api_client: Option<MumboApiClient>,
     pub bearer_token: Option<String>,
     pub is_outgoing: bool,
@@ -949,6 +1065,9 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     let att_id_thumb = att_id.clone();
     let corner_grad_thumb = Rc::clone(&corner_gradient);
     let tail_weak_thumb = tail_area_weak.clone();
+    let tex_cache_thumb = opts.texture_cache.clone();
+    let srv_thumb = opts.server_url.clone();
+    let id_thumb = opts.identity.clone();
     if !init_expired && !opts.is_e2ee {
         fetch_attachment_async(
             opts.server_url.clone(),
@@ -962,16 +1081,17 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
                 if cache_cb.generation() != expected_cache_gen {
                     return;
                 }
-                let (Some(pic), Some(spin), Some(fail)) =
-                    (pic_weak.upgrade(), spin_weak.upgrade(), fail_weak.upgrade())
-                else {
-                    return;
-                };
-                spin.stop();
-                spin.set_visible(false);
                 if cache_cb.original_download_state(&att_id_thumb).is_expired() {
-                    fail.set_visible(false);
-                    pic.set_visible(false);
+                    if let Some(spin) = spin_weak.upgrade() {
+                        spin.stop();
+                        spin.set_visible(false);
+                    }
+                    if let Some(fail) = fail_weak.upgrade() {
+                        fail.set_visible(false);
+                    }
+                    if let Some(pic) = pic_weak.upgrade() {
+                        pic.set_visible(false);
+                    }
                     if let Some(exp) = exp_weak_thumb.upgrade() {
                         exp.set_visible(true);
                     }
@@ -985,54 +1105,115 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
                 }
                 match res {
                     Ok((bytes, mime)) => {
-                        if let Some(tex) = texture_from_bytes(&bytes, Some(&mime)) {
-                            if !has_known_dims {
-                                if let Some((fit_w, fit_h)) = compute_aspect_fit_dimensions(
-                                    tex.width().max(0) as u32,
-                                    tex.height().max(0) as u32,
-                                    INLINE_IMAGE_MAX_WIDTH,
-                                    INLINE_IMAGE_MAX_HEIGHT,
-                                ) {
-                                    pic.set_size_request(fit_w as i32, fit_h as i32);
-                                    if let Some(ov) = overlay_weak.upgrade() {
-                                        ov.set_size_request(fit_w as i32, fit_h as i32);
+                        let key = DecodedTextureCacheKey::new(
+                            TextureCacheKind::AttachmentThumb,
+                            &srv_thumb,
+                            &id_thumb,
+                            &att_id_thumb,
+                            "thumb",
+                        );
+                        let cache_dec = Arc::clone(&cache_cb);
+                        let att_dec = att_id_thumb.clone();
+                        let pic_dec = pic_weak.clone();
+                        let spin_dec = spin_weak.clone();
+                        let fail_dec = fail_weak.clone();
+                        let exp_dec = exp_weak_thumb.clone();
+                        let hdr_dec = hdr_weak_thumb.clone();
+                        let live_dec = live_weak_thumb.clone();
+                        let ov_dec = overlay_weak.clone();
+                        let btn_dec = btn_weak.clone();
+                        let outer_dec = outer_weak_sz.clone();
+                        let tw_dec = tail_weak_thumb.clone();
+                        let grad_dec = Rc::clone(&corner_grad_thumb);
+                        let still_dec = Rc::clone(&still_thumb);
+                        decode_texture_async(
+                            bytes,
+                            Some(mime),
+                            tex_cache_thumb,
+                            key,
+                            move |maybe_tex| {
+                                if cache_dec.generation() != expected_cache_gen {
+                                    return;
+                                }
+                                let (Some(pic), Some(spin), Some(fail)) =
+                                    (pic_dec.upgrade(), spin_dec.upgrade(), fail_dec.upgrade())
+                                else {
+                                    return;
+                                };
+                                spin.stop();
+                                spin.set_visible(false);
+                                if cache_dec.original_download_state(&att_dec).is_expired() {
+                                    fail.set_visible(false);
+                                    pic.set_visible(false);
+                                    if let Some(exp) = exp_dec.upgrade() {
+                                        exp.set_visible(true);
                                     }
-                                    let tap_w = fit_w.max(IMAGE_MIN_TAP_SIZE) as i32;
-                                    let tap_h = fit_h.max(IMAGE_MIN_TAP_SIZE) as i32;
-                                    if let Some(btn) = btn_weak.upgrade() {
-                                        btn.set_size_request(tap_w, tap_h);
+                                    if let Some(h) = hdr_dec.upgrade() {
+                                        h.set_visible(false);
                                     }
-                                    if let Some(outer) = outer_weak_sz.upgrade() {
-                                        outer.set_size_request(
-                                            tap_w + tail_pad_start + tail_pad_end,
-                                            tap_h,
+                                    if let Some(l) = live_dec.upgrade() {
+                                        l.set_visible(false);
+                                    }
+                                    return;
+                                }
+                                if let Some(tex) = maybe_tex {
+                                    if !has_known_dims {
+                                        if let Some((fit_w, fit_h)) = compute_aspect_fit_dimensions(
+                                            tex.width().max(0) as u32,
+                                            tex.height().max(0) as u32,
+                                            INLINE_IMAGE_MAX_WIDTH,
+                                            INLINE_IMAGE_MAX_HEIGHT,
+                                        ) {
+                                            pic.set_size_request(fit_w as i32, fit_h as i32);
+                                            if let Some(ov) = ov_dec.upgrade() {
+                                                ov.set_size_request(fit_w as i32, fit_h as i32);
+                                            }
+                                            let tap_w = fit_w.max(IMAGE_MIN_TAP_SIZE) as i32;
+                                            let tap_h = fit_h.max(IMAGE_MIN_TAP_SIZE) as i32;
+                                            if let Some(btn) = btn_dec.upgrade() {
+                                                btn.set_size_request(tap_w, tap_h);
+                                            }
+                                            if let Some(outer) = outer_dec.upgrade() {
+                                                outer.set_size_request(
+                                                    tap_w + tail_pad_start + tail_pad_end,
+                                                    tap_h,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref tw) = tw_dec {
+                                        let sampled = sample_and_cache_corner_gradient(
+                                            &att_dec,
+                                            &tex,
+                                            physical_right,
                                         );
+                                        *grad_dec.borrow_mut() = sampled;
+                                        if let Some(tail) = tw.upgrade() {
+                                            tail.queue_draw();
+                                        }
                                     }
+                                    *still_dec.borrow_mut() = Some(tex.clone());
+                                    pic.set_paintable(Some(&tex));
+                                    pic.set_visible(true);
+                                    fail.set_visible(false);
+                                } else {
+                                    fail.set_visible(true);
                                 }
-                            }
-                            if let Some(ref tw) = tail_weak_thumb {
-                                let sampled = sample_and_cache_corner_gradient(
-                                    &att_id_thumb,
-                                    &tex,
-                                    physical_right,
-                                );
-                                *corner_grad_thumb.borrow_mut() = sampled;
-                                if let Some(tail) = tw.upgrade() {
-                                    tail.queue_draw();
-                                }
-                            }
-                            *still_thumb.borrow_mut() = Some(tex.clone());
-                            pic.set_paintable(Some(&tex));
-                            pic.set_visible(true);
-                            fail.set_visible(false);
-                        } else {
-                            fail.set_visible(true);
-                        }
+                            },
+                        );
                     }
                     Err(err) => {
+                        if let Some(spin) = spin_weak.upgrade() {
+                            spin.stop();
+                            spin.set_visible(false);
+                        }
                         if is_attachment_expired_message(&err) {
-                            fail.set_visible(false);
-                            pic.set_visible(false);
+                            if let Some(fail) = fail_weak.upgrade() {
+                                fail.set_visible(false);
+                            }
+                            if let Some(pic) = pic_weak.upgrade() {
+                                pic.set_visible(false);
+                            }
                             if let Some(exp) = exp_weak_thumb.upgrade() {
                                 exp.set_visible(true);
                             }
@@ -1042,7 +1223,7 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
                             if let Some(l) = live_weak_thumb.upgrade() {
                                 l.set_visible(false);
                             }
-                        } else {
+                        } else if let Some(fail) = fail_weak.upgrade() {
                             fail.set_visible(true);
                         }
                     }
@@ -1055,18 +1236,8 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
         fail_box.set_visible(true);
     }
 
-    // Subscribe to `.original` state updates outside lock and apply on GTK main loop.
-    let (obs_tx, obs_rx) = mpsc::channel::<OriginalDownloadStateChange>();
-    let obs_tx = Mutex::new(obs_tx);
+    // Subscribe to `.original` state updates via coalesced event-driven `glib::idle_add_once`.
     let watched_id = att_id.clone();
-    let observer_id = opts.cache.subscribe_original_state(Arc::new(move |change| {
-        if change.attachment_id == watched_id {
-            if let Ok(tx) = obs_tx.lock() {
-                let _ = tx.send(change.clone());
-            }
-        }
-    }));
-    let obs_cache = Arc::clone(&opts.cache);
     let obs_btn_weak = button.downgrade();
     let obs_badges_weak = badges_weak.clone();
     let obs_exp_weak = expired_box.downgrade();
@@ -1078,53 +1249,54 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     let obs_audio_weak = audio_btn.downgrade();
     let obs_media = Rc::clone(&active_media);
     let obs_policy = Rc::clone(&audio_policy);
-    glib::timeout_add_local(Duration::from_millis(32), move || {
-        let Some(btn) = obs_btn_weak.upgrade() else {
-            obs_cache.unsubscribe_original_state(observer_id);
-            return glib::ControlFlow::Break;
-        };
-        loop {
-            match obs_rx.try_recv() {
-                Ok(change) => {
-                    apply_original_badge_state(&obs_badges_weak, &change.state);
-                    apply_card_a11y_for_state(&btn, base_a11y, &change.state, is_zh_hans);
-                    if change.state.is_expired() {
-                        stop_media_file(&obs_media, None, None);
-                        obs_policy.borrow_mut().end_playback();
-                        if let Some(sp) = obs_spin_weak.upgrade() {
-                            sp.stop();
-                            sp.set_visible(false);
-                        }
-                        if let Some(f) = obs_fail_weak.upgrade() {
-                            f.set_visible(false);
-                        }
-                        if let Some(p) = obs_pic_weak.upgrade() {
-                            p.set_paintable(None::<&gdk::Texture>);
-                            p.set_visible(false);
-                        }
-                        if let Some(h) = obs_hdr_weak.upgrade() {
-                            h.set_visible(false);
-                        }
-                        if let Some(l) = obs_live_weak.upgrade() {
-                            l.set_visible(false);
-                        }
-                        if let Some(a) = obs_audio_weak.upgrade() {
-                            a.set_visible(false);
-                        }
-                        if let Some(exp) = obs_exp_weak.upgrade() {
-                            exp.set_visible(true);
-                        }
+    let (sink_id, observer_id, obs_unsub) = subscribe_original_state_on_main(
+        Arc::clone(&opts.cache),
+        move |change| change.attachment_id == watched_id,
+        move |batch| {
+            let Some(btn) = obs_btn_weak.upgrade() else {
+                return false;
+            };
+            for change in batch {
+                apply_original_badge_state(&obs_badges_weak, &change.state);
+                apply_card_a11y_for_state(&btn, base_a11y, &change.state, is_zh_hans);
+                if change.state.is_expired() {
+                    stop_media_file(&obs_media, None, None);
+                    obs_policy.borrow_mut().end_playback();
+                    if let Some(sp) = obs_spin_weak.upgrade() {
+                        sp.stop();
+                        sp.set_visible(false);
+                    }
+                    if let Some(f) = obs_fail_weak.upgrade() {
+                        f.set_visible(false);
+                    }
+                    if let Some(p) = obs_pic_weak.upgrade() {
+                        p.set_paintable(None::<&gdk::Texture>);
+                        p.set_visible(false);
+                    }
+                    if let Some(h) = obs_hdr_weak.upgrade() {
+                        h.set_visible(false);
+                    }
+                    if let Some(l) = obs_live_weak.upgrade() {
+                        l.set_visible(false);
+                    }
+                    if let Some(a) = obs_audio_weak.upgrade() {
+                        a.set_visible(false);
+                    }
+                    if let Some(exp) = obs_exp_weak.upgrade() {
+                        exp.set_visible(true);
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    obs_cache.unsubscribe_original_state(observer_id);
-                    return glib::ControlFlow::Break;
-                }
             }
-        }
-        glib::ControlFlow::Continue
-    });
+            true
+        },
+    );
+    attach_observer_auto_cleanup(
+        &button,
+        Arc::clone(&opts.cache),
+        sink_id,
+        observer_id,
+        obs_unsub,
+    );
 
     // Non-nested audio toggle button (controls Live Photo media stream only; zero voice interaction).
     let audio_policy_click = Rc::clone(&audio_policy);
@@ -1462,7 +1634,7 @@ struct DeckRuntime {
     state: RefCell<PhotoStackState>,
     attachment_ids: Vec<String>,
     metadata: HashMap<String, AttachmentResponse>,
-    textures: RefCell<HashMap<String, gdk::Texture>>,
+    texture_cache: SharedTextureCache,
     failed_ids: RefCell<HashMap<String, bool>>,
     drag_dx: Cell<f64>,
     drag_lock: Cell<PhotoStackDragLock>,
@@ -1501,6 +1673,22 @@ struct DeckRuntime {
     window_weak: glib::WeakRef<gtk::Widget>,
     on_open: OpenGalleryFn,
     layer_cards: RefCell<Vec<LayerCardWeak>>,
+}
+
+impl DeckRuntime {
+    fn texture_key(&self, att_id: &str) -> DecodedTextureCacheKey {
+        DecodedTextureCacheKey::new(
+            TextureCacheKind::AttachmentThumb,
+            &self.server_url,
+            &self.identity,
+            att_id,
+            "thumb",
+        )
+    }
+
+    fn get_texture(&self, att_id: &str) -> Option<gdk::Texture> {
+        self.texture_cache.get(&self.texture_key(att_id))
+    }
 }
 
 fn build_multi_image_stack<W: IsA<gtk::Widget>>(
@@ -1620,7 +1808,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         state: RefCell::new(PhotoStackState::new(count, 0, PhotoStackMode::Stack)),
         attachment_ids: ids.clone(),
         metadata: opts.metadata.clone(),
-        textures: RefCell::new(HashMap::new()),
+        texture_cache: opts.texture_cache.clone(),
         failed_ids: RefCell::new(HashMap::new()),
         drag_dx: Cell::new(0.0),
         drag_lock: Cell::new(PhotoStackDragLock::Undecided),
@@ -1937,7 +2125,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
             &tile_outer,
             Rc::new(move || {
                 let rt = rt_tm_copy.upgrade()?;
-                let still = rt.textures.borrow().get(&att_tm_copy).cloned();
+                let still = rt.get_texture(&att_tm_copy);
                 load_best_copy_texture(&rt.cache, &att_tm_copy, still)
             }),
             Rc::new(move || {
@@ -1947,7 +2135,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                 let st = rt.cache.original_download_state(&att_tm_can);
                 !st.is_expired()
                     && (matches!(st, OriginalDownloadState::Ready(_))
-                        || rt.textures.borrow().contains_key(&att_tm_can))
+                        || rt.get_texture(&att_tm_can).is_some())
             }),
             Rc::new(move || {
                 let Some(rt) = rt_tm_open.upgrade() else {
@@ -2061,109 +2249,98 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         }
     });
 
-    // Subscribe to `.original` download state changes for all IDs in this deck/grid.
-    let (obs_tx, obs_rx) = mpsc::channel::<OriginalDownloadStateChange>();
-    let obs_tx = Mutex::new(obs_tx);
+    // Subscribe to `.original` download state changes via coalesced `glib::idle_add_once`.
     let watched_ids: HashSet<String> = ids.iter().cloned().collect();
-    let observer_id = opts.cache.subscribe_original_state(Arc::new(move |change| {
-        if watched_ids.contains(&change.attachment_id) {
-            if let Ok(tx) = obs_tx.lock() {
-                let _ = tx.send(change.clone());
-            }
-        }
-    }));
-    let obs_cache = Arc::clone(&opts.cache);
     let rt_obs_weak = Rc::downgrade(&runtime);
-    glib::timeout_add_local(Duration::from_millis(32), move || {
-        let Some(rt) = rt_obs_weak.upgrade() else {
-            obs_cache.unsubscribe_original_state(observer_id);
-            return glib::ControlFlow::Break;
-        };
-        if rt.stack_root_weak.upgrade().is_none() {
-            obs_cache.unsubscribe_original_state(observer_id);
-            return glib::ControlFlow::Break;
-        }
-        let mut touched_active = false;
-        loop {
-            match obs_rx.try_recv() {
-                Ok(change) => {
-                    let badges_for_id = rt
-                        .grid_orig_badges
-                        .borrow()
-                        .get(&change.attachment_id)
-                        .cloned();
-                    if let Some(badges) = badges_for_id {
-                        for b in &badges {
-                            apply_original_badge_state(b, &change.state);
-                        }
-                    }
-                    let buttons_for_id = rt
-                        .grid_tile_buttons
-                        .borrow()
-                        .get(&change.attachment_id)
-                        .cloned();
-                    if let Some(btns) = buttons_for_id {
-                        for (btn_weak, base_label) in &btns {
-                            if let Some(btn) = btn_weak.upgrade() {
-                                apply_card_a11y_for_state(
-                                    &btn,
-                                    base_label,
-                                    &change.state,
-                                    rt.is_zh_hans,
-                                );
-                            }
-                        }
-                    }
-                    if change.state.is_expired() {
-                        if rt.playing_att_id.borrow().as_deref()
-                            == Some(change.attachment_id.as_str())
-                        {
-                            stop_deck_live_playback(&rt);
-                        }
-                        if let Some(vis_list) = rt
-                            .grid_tile_visuals
-                            .borrow()
-                            .get(&change.attachment_id)
-                            .cloned()
-                        {
-                            for vis in vis_list {
-                                if let Some(w) = vis.live_pill.upgrade() {
-                                    w.set_visible(false);
-                                }
-                                if let Some(w) = vis.hdr_pill.upgrade() {
-                                    w.set_visible(false);
-                                }
-                                if let Some(w) = vis.spinner.upgrade() {
-                                    w.stop();
-                                    w.set_visible(false);
-                                }
-                                if let Some(w) = vis.fail_box.upgrade() {
-                                    w.set_visible(false);
-                                }
-                                if let Some(w) = vis.picture.upgrade() {
-                                    w.set_paintable(None::<&gdk::Texture>);
-                                    w.set_visible(false);
-                                }
-                                if let Some(w) = vis.expired_box.upgrade() {
-                                    w.set_visible(true);
-                                }
-                            }
-                        }
-                    }
-                    touched_active = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    obs_cache.unsubscribe_original_state(observer_id);
-                    return glib::ControlFlow::Break;
-                }
+    let (sink_id, observer_id, obs_unsub) = subscribe_original_state_on_main(
+        Arc::clone(&opts.cache),
+        move |change| watched_ids.contains(&change.attachment_id),
+        move |batch| {
+            let Some(rt) = rt_obs_weak.upgrade() else {
+                return false;
+            };
+            if rt.stack_root_weak.upgrade().is_none() {
+                return false;
             }
-        }
-        if touched_active {
-            render_deck(&rt);
-        }
-        glib::ControlFlow::Continue
-    });
+            let mut touched_active = false;
+            for change in batch {
+                let badges_for_id = rt
+                    .grid_orig_badges
+                    .borrow()
+                    .get(&change.attachment_id)
+                    .cloned();
+                if let Some(badges) = badges_for_id {
+                    for b in &badges {
+                        apply_original_badge_state(b, &change.state);
+                    }
+                }
+                let buttons_for_id = rt
+                    .grid_tile_buttons
+                    .borrow()
+                    .get(&change.attachment_id)
+                    .cloned();
+                if let Some(btns) = buttons_for_id {
+                    for (btn_weak, base_label) in &btns {
+                        if let Some(btn) = btn_weak.upgrade() {
+                            apply_card_a11y_for_state(
+                                &btn,
+                                base_label,
+                                &change.state,
+                                rt.is_zh_hans,
+                            );
+                        }
+                    }
+                }
+                if change.state.is_expired() {
+                    if rt.playing_att_id.borrow().as_deref() == Some(change.attachment_id.as_str())
+                    {
+                        stop_deck_live_playback(&rt);
+                    }
+                    if let Some(vis_list) = rt
+                        .grid_tile_visuals
+                        .borrow()
+                        .get(&change.attachment_id)
+                        .cloned()
+                    {
+                        for vis in vis_list {
+                            if let Some(w) = vis.live_pill.upgrade() {
+                                w.set_visible(false);
+                            }
+                            if let Some(w) = vis.hdr_pill.upgrade() {
+                                w.set_visible(false);
+                            }
+                            if let Some(w) = vis.spinner.upgrade() {
+                                w.stop();
+                                w.set_visible(false);
+                            }
+                            if let Some(w) = vis.fail_box.upgrade() {
+                                w.set_visible(false);
+                            }
+                            if let Some(w) = vis.picture.upgrade() {
+                                w.set_paintable(None::<&gdk::Texture>);
+                                w.set_visible(false);
+                            }
+                            if let Some(w) = vis.expired_box.upgrade() {
+                                w.set_visible(true);
+                            }
+                        }
+                    }
+                }
+                touched_active = true;
+            }
+            if touched_active {
+                render_deck(&rt);
+            }
+            true
+        },
+    );
+    attach_observer_auto_cleanup(
+        &stack_overlay,
+        Arc::clone(&opts.cache),
+        sink_id,
+        observer_id,
+        obs_unsub,
+    );
 
     // Hover chevrons reveal smoothly on pointer enter/leave and notify the
     // timeline to suppress swipe-for-timestamp. Leaving NEVER cancels eager downloads.
@@ -2341,7 +2518,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
             st.clamp_to(rt.attachment_ids.len());
             let att_id = rt.attachment_ids.get(st.active_index())?.clone();
             drop(st);
-            let still = rt.textures.borrow().get(&att_id).cloned();
+            let still = rt.get_texture(&att_id);
             load_best_copy_texture(&rt.cache, &att_id, still)
         }),
         Rc::new(move || {
@@ -2357,7 +2534,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
             let dl_st = rt.cache.original_download_state(&att_id);
             !dl_st.is_expired()
                 && (matches!(dl_st, OriginalDownloadState::Ready(_))
-                    || rt.textures.borrow().contains_key(&att_id))
+                    || rt.get_texture(&att_id).is_some())
         }),
         Rc::new(move || {
             if let Some(rt) = rt_sc_open.upgrade() {
@@ -2449,6 +2626,9 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         }
         let rt_done = Rc::downgrade(&runtime);
         let cache_cb = Arc::clone(&opts.cache);
+        let tex_cache_cb = opts.texture_cache.clone();
+        let srv_cb = opts.server_url.clone();
+        let user_cb = opts.identity.clone();
         let id_done = att_id.clone();
         let pics = grid_pictures.remove(att_id).unwrap_or_default();
         let spins = grid_spinners.remove(att_id).unwrap_or_default();
@@ -2465,40 +2645,71 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                 if cache_cb.generation() != expected_gen {
                     return;
                 }
-                for sw in &spins {
-                    if let Some(s) = sw.upgrade() {
-                        s.stop();
-                        s.set_visible(false);
-                    }
-                }
-                let rt_opt = rt_done.upgrade();
                 match res {
                     Ok((bytes, mime)) => {
-                        if let Some(tex) = texture_from_bytes(&bytes, Some(&mime)) {
-                            if let Some(ref rt) = rt_opt {
-                                rt.textures
-                                    .borrow_mut()
-                                    .insert(id_done.clone(), tex.clone());
-                                rt.failed_ids.borrow_mut().remove(&id_done);
-                            }
-                            for pw in &pics {
-                                if let Some(p) = pw.upgrade() {
-                                    p.set_paintable(Some(&tex));
-                                    p.set_visible(true);
+                        let key = DecodedTextureCacheKey::new(
+                            TextureCacheKind::AttachmentThumb,
+                            &srv_cb,
+                            &user_cb,
+                            &id_done,
+                            "thumb",
+                        );
+                        let cache_dec = Arc::clone(&cache_cb);
+                        let rt_dec = rt_done;
+                        let id_dec = id_done;
+                        let pics_dec = pics;
+                        let spins_dec = spins;
+                        let fails_dec = fails;
+                        decode_texture_async(
+                            bytes,
+                            Some(mime),
+                            tex_cache_cb,
+                            key,
+                            move |maybe_tex| {
+                                if cache_dec.generation() != expected_gen {
+                                    return;
                                 }
-                            }
-                        } else {
-                            if let Some(ref rt) = rt_opt {
-                                rt.failed_ids.borrow_mut().insert(id_done.clone(), true);
-                            }
-                            for fw in &fails {
-                                if let Some(f) = fw.upgrade() {
-                                    f.set_visible(true);
+                                for sw in &spins_dec {
+                                    if let Some(s) = sw.upgrade() {
+                                        s.stop();
+                                        s.set_visible(false);
+                                    }
                                 }
-                            }
-                        }
+                                let rt_opt = rt_dec.upgrade();
+                                if let Some(tex) = maybe_tex {
+                                    if let Some(ref rt) = rt_opt {
+                                        rt.failed_ids.borrow_mut().remove(&id_dec);
+                                    }
+                                    for pw in &pics_dec {
+                                        if let Some(p) = pw.upgrade() {
+                                            p.set_paintable(Some(&tex));
+                                            p.set_visible(true);
+                                        }
+                                    }
+                                } else {
+                                    if let Some(ref rt) = rt_opt {
+                                        rt.failed_ids.borrow_mut().insert(id_dec.clone(), true);
+                                    }
+                                    for fw in &fails_dec {
+                                        if let Some(f) = fw.upgrade() {
+                                            f.set_visible(true);
+                                        }
+                                    }
+                                }
+                                if let Some(ref rt) = rt_opt {
+                                    render_deck(rt);
+                                }
+                            },
+                        );
                     }
                     Err(err) => {
+                        for sw in &spins {
+                            if let Some(s) = sw.upgrade() {
+                                s.stop();
+                                s.set_visible(false);
+                            }
+                        }
+                        let rt_opt = rt_done.upgrade();
                         if !is_attachment_expired_message(&err) {
                             if let Some(ref rt) = rt_opt {
                                 rt.failed_ids.borrow_mut().insert(id_done.clone(), true);
@@ -2509,10 +2720,10 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                                 }
                             }
                         }
+                        if let Some(ref rt) = rt_opt {
+                            render_deck(rt);
+                        }
                     }
-                }
-                if let Some(ref rt) = rt_opt {
-                    render_deck(rt);
                 }
             },
         );
@@ -2587,9 +2798,7 @@ fn build_stack_card_button(
 fn stop_deck_live_playback(runtime: &Rc<DeckRuntime>) {
     runtime.audio_policy.borrow_mut().end_playback();
     let prev_att = runtime.playing_att_id.borrow_mut().take();
-    let still = prev_att
-        .as_deref()
-        .and_then(|id| runtime.textures.borrow().get(id).cloned());
+    let still = prev_att.as_deref().and_then(|id| runtime.get_texture(id));
     let top_pic = runtime
         .layer_cards
         .borrow()
@@ -2665,11 +2874,7 @@ fn maybe_start_deck_live_playback(runtime: &Rc<DeckRuntime>) {
             &path,
             muted,
             &top_pic_weak,
-            move || {
-                rt_still
-                    .upgrade()
-                    .and_then(|r| r.textures.borrow().get(&att_still).cloned())
-            },
+            move || rt_still.upgrade().and_then(|r| r.get_texture(&att_still)),
             move || {
                 if let Some(r) = rt_err.upgrade() {
                     stop_deck_live_playback(&r);
@@ -2875,7 +3080,7 @@ fn render_deck(runtime: &Rc<DeckRuntime>) {
             .translate(&graphene::Point::new(-cx, -cy));
         deck_fixed.set_child_transform(&button, Some(&transform));
 
-        let maybe_tex = runtime.textures.borrow().get(att_id).cloned();
+        let maybe_tex = runtime.get_texture(att_id);
         let is_failed = runtime
             .failed_ids
             .borrow()

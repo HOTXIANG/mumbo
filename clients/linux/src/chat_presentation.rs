@@ -2323,6 +2323,349 @@ pub const fn toolbar_pill_order() -> [&'static str; 3] {
     ["deafen", "mute", "leave"]
 }
 
+/// Deterministic FNV-1a 64-bit hash for compact structural diff keys (zero external deps).
+pub fn stable_text_hash(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Structural identity of a rendered timeline message row.
+/// Any change here triggers a full timeline reset so edits, deletes, or reorders render cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineRowStructuralKey {
+    pub id: u64,
+    pub server_id: Option<String>,
+    pub is_system: bool,
+    pub is_local: bool,
+    pub is_direct: bool,
+    pub sender_identity: String,
+    pub sender_display_name_hash: u64,
+    pub body_hash: u64,
+    pub attachment_ids: Vec<String>,
+    pub timestamp_label: String,
+    pub show_header: bool,
+    pub show_time_separator: bool,
+}
+
+/// Leaf-patchable state of a rendered timeline message row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineRenderKey {
+    pub structural: TimelineRowStructuralKey,
+    pub position: BubblePosition,
+    pub shows_tail: bool,
+    pub delivery_caption: Option<String>,
+    pub watermark_sig: String,
+    pub show_inline_watermark_summary: bool,
+    pub is_dm_read: bool,
+    pub dm_receipt_sig: String,
+}
+
+/// Deterministic incremental update plan returned by [`plan_timeline_diff`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineDiffOp {
+    NoOp,
+    Incremental {
+        /// Existing indices whose bubble tail/group position changed (e.g. previous tail neighbor).
+        updated_tail_indices: Vec<usize>,
+        /// Existing indices whose receipt/watermark/delivery footer changed.
+        updated_receipt_indices: Vec<usize>,
+        /// Start index (`..next.len()`) of newly appended rows.
+        appended_start: usize,
+    },
+    Reset,
+}
+
+/// Plans the minimal DOM/widget update from `prev` to `next` timeline render keys.
+///
+/// Guarantees:
+/// - Identical slices return [`TimelineDiffOp::NoOp`].
+/// - Empty-to-non-empty, non-empty-to-empty, shrinks, or structural edits return [`TimelineDiffOp::Reset`].
+/// - Single appends, tail-neighbor grouping updates, and read-receipt/watermark advances return
+///   [`TimelineDiffOp::Incremental`] so existing Photo Stack widgets remain alive.
+pub fn plan_timeline_diff(
+    prev: &[TimelineRenderKey],
+    next: &[TimelineRenderKey],
+) -> TimelineDiffOp {
+    if prev == next {
+        return TimelineDiffOp::NoOp;
+    }
+    if prev.is_empty() || next.is_empty() || next.len() < prev.len() {
+        return TimelineDiffOp::Reset;
+    }
+    let mut updated_tail_indices = Vec::new();
+    let mut updated_receipt_indices = Vec::new();
+    for (idx, (old_k, new_k)) in prev.iter().zip(next.iter()).enumerate() {
+        if old_k.structural != new_k.structural {
+            return TimelineDiffOp::Reset;
+        }
+        if old_k.position != new_k.position || old_k.shows_tail != new_k.shows_tail {
+            updated_tail_indices.push(idx);
+        }
+        if old_k.delivery_caption != new_k.delivery_caption
+            || old_k.watermark_sig != new_k.watermark_sig
+            || old_k.show_inline_watermark_summary != new_k.show_inline_watermark_summary
+            || old_k.is_dm_read != new_k.is_dm_read
+            || old_k.dm_receipt_sig != new_k.dm_receipt_sig
+        {
+            updated_receipt_indices.push(idx);
+        }
+    }
+    TimelineDiffOp::Incremental {
+        updated_tail_indices,
+        updated_receipt_indices,
+        appended_start: prev.len(),
+    }
+}
+
+/// Structural properties of a channel row; changes require rebuilding the channel tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelRowStructuralKey {
+    pub channel_id: String,
+    pub name: String,
+    pub depth: usize,
+    pub max_users: Option<u32>,
+    pub is_root: bool,
+    pub is_active: bool,
+    pub is_selected: bool,
+    pub is_switching: bool,
+    pub badges_sig: String,
+    pub first_stream_sid: Option<String>,
+    pub anim_on: bool,
+}
+
+/// Leaf-patchable properties of a channel row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelRowLeafKey {
+    pub unread_count: u64,
+    pub mention_count: u64,
+    pub live_count: usize,
+    pub participant_count: usize,
+    pub switch_progress_pct: u32,
+}
+
+/// Structural properties of a participant row; changes require rebuilding the channel tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParticipantRowStructuralKey {
+    pub channel_id: String,
+    pub identity: String,
+    pub display_name: String,
+    pub has_avatar: bool,
+    pub can_move_anywhere: bool,
+    pub is_self: bool,
+}
+
+/// Leaf-patchable properties of a participant row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParticipantRowLeafKey {
+    pub is_speaking: bool,
+    pub is_muted: bool,
+    pub is_deafened: bool,
+    pub user_volume_pct: u32,
+    pub user_muted: bool,
+}
+
+pub type ParticipantTreeEntryKey = (ParticipantRowStructuralKey, ParticipantRowLeafKey);
+pub type ChannelTreeEntryKey = (
+    ChannelRowStructuralKey,
+    ChannelRowLeafKey,
+    Vec<ParticipantTreeEntryKey>,
+);
+
+/// Combined channel-tree snapshot key for structural vs. leaf-only patch classification.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChannelTreeSnapshotKey {
+    pub channels: Vec<ChannelTreeEntryKey>,
+}
+
+/// Deterministic channel-tree patch plan returned by [`plan_channel_tree_patch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelTreePatchOp {
+    NoOp,
+    PatchLeaves {
+        channel_ids: Vec<String>,
+        participants: Vec<(String, String)>,
+    },
+    StructuralRebuild,
+}
+
+/// Classifies whether a channel tree update can patch retained leaf widgets in place
+/// or requires a structural rebuild.
+pub fn plan_channel_tree_patch(
+    prev: &ChannelTreeSnapshotKey,
+    next: &ChannelTreeSnapshotKey,
+) -> ChannelTreePatchOp {
+    if prev == next {
+        return ChannelTreePatchOp::NoOp;
+    }
+    if prev.channels.len() != next.channels.len() {
+        return ChannelTreePatchOp::StructuralRebuild;
+    }
+    let mut channel_ids = Vec::new();
+    let mut participants = Vec::new();
+    for ((p_ch_s, p_ch_l, p_parts), (n_ch_s, n_ch_l, n_parts)) in
+        prev.channels.iter().zip(next.channels.iter())
+    {
+        if p_ch_s != n_ch_s || p_parts.len() != n_parts.len() {
+            return ChannelTreePatchOp::StructuralRebuild;
+        }
+        if p_ch_l != n_ch_l {
+            channel_ids.push(n_ch_s.channel_id.clone());
+        }
+        for ((p_s, p_l), (n_s, n_l)) in p_parts.iter().zip(n_parts.iter()) {
+            if p_s != n_s {
+                return ChannelTreePatchOp::StructuralRebuild;
+            }
+            if p_l != n_l {
+                participants.push((n_s.channel_id.clone(), n_s.identity.clone()));
+            }
+        }
+    }
+    if channel_ids.is_empty() && participants.is_empty() {
+        ChannelTreePatchOp::NoOp
+    } else {
+        ChannelTreePatchOp::PatchLeaves {
+            channel_ids,
+            participants,
+        }
+    }
+}
+
+/// Bitmask of dirty UI subsystems for frame-coalesced main-loop updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UiDirtyFlags(u8);
+
+impl UiDirtyFlags {
+    pub const NONE: Self = Self(0);
+    pub const AUDIO_METER: Self = Self(1 << 0);
+    pub const SPEAKING: Self = Self(1 << 1);
+    pub const CHANNEL_TREE_LEAVES: Self = Self(1 << 2);
+    pub const CHANNEL_TREE_STRUCTURAL: Self = Self(1 << 3);
+    pub const MESSAGES: Self = Self(1 << 4);
+    pub const PENDING_ATTACHMENTS: Self = Self(1 << 5);
+    pub const DM_INBOX: Self = Self(1 << 6);
+    pub const FULL: Self = Self(1 << 7);
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Returns `true` when only meter and/or speaking leaf updates are pending.
+    pub const fn is_leaf_voice_only(self) -> bool {
+        let leaf_mask = Self::AUDIO_METER.0 | Self::SPEAKING.0;
+        self.0 != 0 && (self.0 & !leaf_mask) == 0
+    }
+
+    /// Returns `true` when a full structural channel tree rebuild is needed.
+    pub const fn needs_channel_tree_rebuild(self) -> bool {
+        (self.0 & (Self::CHANNEL_TREE_STRUCTURAL.0 | Self::FULL.0)) != 0
+    }
+
+    /// Returns `true` when the message timeline must be diffed/patched.
+    pub const fn needs_messages_patch(self) -> bool {
+        (self.0 & (Self::MESSAGES.0 | Self::FULL.0)) != 0
+    }
+}
+
+/// Coalesces bursty dirty-flag updates so at most one main-loop idle callback is queued.
+#[derive(Debug, Default)]
+pub struct UiCoalescer {
+    dirty: UiDirtyFlags,
+    scheduled: bool,
+}
+
+impl UiCoalescer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks `flags` dirty. Returns `true` iff the caller must schedule a single
+    /// main-loop flush callback (`glib::idle_add_local_once`).
+    pub fn mark(&mut self, flags: UiDirtyFlags) -> bool {
+        if flags.is_empty() {
+            return false;
+        }
+        self.dirty.insert(flags);
+        if self.scheduled {
+            false
+        } else {
+            self.scheduled = true;
+            true
+        }
+    }
+
+    /// Drains pending dirty flags and resets the scheduled latch.
+    pub fn take_pending(&mut self) -> UiDirtyFlags {
+        let pending = self.dirty;
+        self.dirty = UiDirtyFlags::NONE;
+        self.scheduled = false;
+        pending
+    }
+
+    pub fn pending(&self) -> UiDirtyFlags {
+        self.dirty
+    }
+
+    pub fn is_scheduled(&self) -> bool {
+        self.scheduled
+    }
+}
+
+/// Maps fine-grained snapshot change booleans into minimal [`UiDirtyFlags`].
+#[allow(clippy::too_many_arguments)]
+pub fn classify_snapshot_delta_flags(
+    meter_changed: bool,
+    speaking_changed: bool,
+    unread_or_badge_changed: bool,
+    tree_structural_changed: bool,
+    messages_changed: bool,
+    pending_changed: bool,
+    dm_changed: bool,
+    chrome_changed: bool,
+) -> UiDirtyFlags {
+    let mut flags = UiDirtyFlags::NONE;
+    if meter_changed {
+        flags.insert(UiDirtyFlags::AUDIO_METER);
+    }
+    if speaking_changed {
+        flags.insert(UiDirtyFlags::SPEAKING);
+    }
+    if unread_or_badge_changed {
+        flags.insert(UiDirtyFlags::CHANNEL_TREE_LEAVES);
+    }
+    if tree_structural_changed {
+        flags.insert(UiDirtyFlags::CHANNEL_TREE_STRUCTURAL);
+    }
+    if messages_changed {
+        flags.insert(UiDirtyFlags::MESSAGES);
+    }
+    if pending_changed {
+        flags.insert(UiDirtyFlags::PENDING_ATTACHMENTS);
+    }
+    if dm_changed {
+        flags.insert(UiDirtyFlags::DM_INBOX);
+    }
+    if chrome_changed {
+        flags.insert(UiDirtyFlags::FULL);
+    }
+    flags
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3227,5 +3570,203 @@ mod tests {
         let mut past_ttl = make("carol", "Carol");
         past_ttl.expires_at = Some("2026-12-26T08:59:59Z".to_string());
         assert_eq!(next_typing_expiry_delay_ms(&[past_ttl], now_ms), Some(50));
+    }
+
+    fn render_key(id: u64, body: &str, pos: BubblePosition, wm: &str) -> TimelineRenderKey {
+        TimelineRenderKey {
+            structural: TimelineRowStructuralKey {
+                id,
+                server_id: Some(format!("srv-{id}")),
+                is_system: false,
+                is_local: true,
+                is_direct: false,
+                sender_identity: "me".to_string(),
+                sender_display_name_hash: stable_text_hash("Me"),
+                body_hash: stable_text_hash(body),
+                attachment_ids: Vec::new(),
+                timestamp_label: "10:00".to_string(),
+                show_header: false,
+                show_time_separator: false,
+            },
+            position: pos,
+            shows_tail: pos.shows_tail(),
+            delivery_caption: None,
+            watermark_sig: wm.to_string(),
+            show_inline_watermark_summary: !wm.is_empty(),
+            is_dm_read: false,
+            dm_receipt_sig: String::new(),
+        }
+    }
+
+    #[test]
+    fn plan_timeline_diff_handles_noop_append_receipt_and_reset() {
+        let a = render_key(1, "hello", BubblePosition::Single, "");
+        let b = render_key(2, "world", BubblePosition::Last, "alice");
+        assert_eq!(plan_timeline_diff(&[], &[]), TimelineDiffOp::NoOp);
+        assert_eq!(
+            plan_timeline_diff(&[], std::slice::from_ref(&a)),
+            TimelineDiffOp::Reset
+        );
+        assert_eq!(
+            plan_timeline_diff(std::slice::from_ref(&a), &[]),
+            TimelineDiffOp::Reset
+        );
+        assert_eq!(
+            plan_timeline_diff(std::slice::from_ref(&a), std::slice::from_ref(&a)),
+            TimelineDiffOp::NoOp
+        );
+
+        // Append updates previous tail neighbor position and appends only index 1.
+        let a_top = render_key(1, "hello", BubblePosition::First, "");
+        assert_eq!(
+            plan_timeline_diff(std::slice::from_ref(&a), &[a_top.clone(), b.clone()]),
+            TimelineDiffOp::Incremental {
+                updated_tail_indices: vec![0],
+                updated_receipt_indices: vec![],
+                appended_start: 1,
+            }
+        );
+
+        // Read-receipt watermark advance patches strictly receipt index without rebuilding rows.
+        let mut b_read = b.clone();
+        b_read.watermark_sig = "alice,bob".to_string();
+        assert_eq!(
+            plan_timeline_diff(&[a_top.clone(), b.clone()], &[a_top.clone(), b_read]),
+            TimelineDiffOp::Incremental {
+                updated_tail_indices: vec![],
+                updated_receipt_indices: vec![1],
+                appended_start: 2,
+            }
+        );
+
+        // Editing body text or shrinking timeline triggers Reset.
+        let a_edited = render_key(1, "hello edited", BubblePosition::Single, "");
+        assert_eq!(
+            plan_timeline_diff(std::slice::from_ref(&a), &[a_edited]),
+            TimelineDiffOp::Reset
+        );
+        assert_eq!(
+            plan_timeline_diff(&[a_top, b], std::slice::from_ref(&a)),
+            TimelineDiffOp::Reset
+        );
+    }
+
+    #[test]
+    fn plan_channel_tree_patch_distinguishes_leaf_from_structural() {
+        let base = ChannelTreeSnapshotKey {
+            channels: vec![(
+                ChannelRowStructuralKey {
+                    channel_id: "ch1".to_string(),
+                    name: "General".to_string(),
+                    depth: 0,
+                    max_users: Some(10),
+                    is_root: true,
+                    is_active: true,
+                    is_selected: true,
+                    is_switching: false,
+                    badges_sig: String::new(),
+                    first_stream_sid: None,
+                    anim_on: true,
+                },
+                ChannelRowLeafKey {
+                    unread_count: 0,
+                    mention_count: 0,
+                    live_count: 0,
+                    participant_count: 1,
+                    switch_progress_pct: 0,
+                },
+                vec![(
+                    ParticipantRowStructuralKey {
+                        channel_id: "ch1".to_string(),
+                        identity: "alice".to_string(),
+                        display_name: "Alice".to_string(),
+                        has_avatar: true,
+                        can_move_anywhere: false,
+                        is_self: true,
+                    },
+                    ParticipantRowLeafKey {
+                        is_speaking: false,
+                        is_muted: false,
+                        is_deafened: false,
+                        user_volume_pct: 100,
+                        user_muted: false,
+                    },
+                )],
+            )],
+        };
+        assert_eq!(
+            plan_channel_tree_patch(&base, &base),
+            ChannelTreePatchOp::NoOp
+        );
+
+        // Speaking & unread change -> PatchLeaves only.
+        let mut leaf = base.clone();
+        leaf.channels[0].1.unread_count = 3;
+        leaf.channels[0].2[0].1.is_speaking = true;
+        assert_eq!(
+            plan_channel_tree_patch(&base, &leaf),
+            ChannelTreePatchOp::PatchLeaves {
+                channel_ids: vec!["ch1".to_string()],
+                participants: vec![("ch1".to_string(), "alice".to_string())],
+            }
+        );
+
+        // Participant membership change -> StructuralRebuild.
+        let mut added = base.clone();
+        added.channels[0].2.push((
+            ParticipantRowStructuralKey {
+                channel_id: "ch1".to_string(),
+                identity: "bob".to_string(),
+                display_name: "Bob".to_string(),
+                has_avatar: false,
+                can_move_anywhere: false,
+                is_self: false,
+            },
+            ParticipantRowLeafKey {
+                is_speaking: false,
+                is_muted: false,
+                is_deafened: false,
+                user_volume_pct: 100,
+                user_muted: false,
+            },
+        ));
+        assert_eq!(
+            plan_channel_tree_patch(&base, &added),
+            ChannelTreePatchOp::StructuralRebuild
+        );
+
+        // Channel rename -> StructuralRebuild.
+        let mut renamed = base.clone();
+        renamed.channels[0].0.name = "Lounge".to_string();
+        assert_eq!(
+            plan_channel_tree_patch(&base, &renamed),
+            ChannelTreePatchOp::StructuralRebuild
+        );
+    }
+
+    #[test]
+    fn ui_coalescer_coalesces_bursty_marks_and_separates_voice_leaves() {
+        let mut c = UiCoalescer::new();
+        assert!(!c.mark(UiDirtyFlags::NONE));
+        assert!(!c.is_scheduled());
+        assert!(c.mark(UiDirtyFlags::AUDIO_METER));
+        assert!(c.is_scheduled());
+        // Subsequent marks before flush coalesce onto the same scheduled callback.
+        assert!(!c.mark(UiDirtyFlags::SPEAKING));
+        assert!(c.pending().is_leaf_voice_only());
+        assert!(!c.pending().needs_channel_tree_rebuild());
+        assert!(!c.pending().needs_messages_patch());
+
+        let drained = c.take_pending();
+        assert!(drained.contains(UiDirtyFlags::AUDIO_METER));
+        assert!(drained.contains(UiDirtyFlags::SPEAKING));
+        assert!(!c.is_scheduled());
+        assert!(c.pending().is_empty());
+
+        let msg_flags =
+            classify_snapshot_delta_flags(false, false, false, false, true, false, false, false);
+        assert!(msg_flags.needs_messages_patch());
+        assert!(!msg_flags.needs_channel_tree_rebuild());
+        assert!(!msg_flags.is_leaf_voice_only());
     }
 }
