@@ -43,6 +43,15 @@ public sealed class ParticipantMovePickerRequestEventArgs(
     public ParticipantState Participant { get; } = participant;
 }
 
+/// <summary>Event args raised when the user clicks a participant row or selects "View Profile".</summary>
+public sealed class ParticipantProfileRequestedEventArgs(
+    ParticipantState participant,
+    FrameworkElement anchorElement) : EventArgs
+{
+    public ParticipantState Participant { get; } = participant;
+    public FrameworkElement AnchorElement { get; } = anchorElement;
+}
+
 /// <summary>
 /// NeoMumble-aligned hierarchical channel tree pane for WinUI 3.
 /// Replicates NeoMumble's compact macOS <c>ChannelView.swift</c> and <c>ChannelListView.swift</c>
@@ -199,6 +208,8 @@ public sealed partial class ChannelTreePane : UserControl
 
     /// <summary>Raised when the user chooses "Move to Channel…" from a participant context menu.</summary>
     public event EventHandler<ParticipantMovePickerRequestEventArgs>? ParticipantMovePickerRequested;
+
+    public event EventHandler<ParticipantProfileRequestedEventArgs>? ParticipantProfileRequested;
 
     /// <summary>Currently active voice channel ID highlighted in semantic green.</summary>
     public string? ActiveChannelId { get; private set; }
@@ -1567,6 +1578,17 @@ public sealed partial class ChannelTreePane : UserControl
 
         rowBorder.Child = grid;
         rowBorder.ContextFlyout = BuildParticipantContextFlyout(channelId, participant, canDrag);
+        rowBorder.Tapped += (_, args) =>
+        {
+            if (args.Handled)
+            {
+                return;
+            }
+
+            ParticipantProfileRequested?.Invoke(
+                this,
+                new ParticipantProfileRequestedEventArgs(participant, rowBorder));
+        };
         string statusLabel = WorkspaceFormatting.FormatParticipantStatusLabel(participant);
         ToolTipService.SetToolTip(rowBorder, statusLabel);
         AutomationProperties.SetName(rowBorder, statusLabel);
@@ -1578,6 +1600,24 @@ public sealed partial class ChannelTreePane : UserControl
     {
         var flyout = new MenuFlyout();
         AttachFlyoutLifecycle(flyout);
+
+        var viewProfileItem = new MenuFlyoutItem
+        {
+            Text = "View Profile",
+            Icon = new FontIcon { Glyph = "\uE77B" },
+        };
+        AutomationProperties.SetName(viewProfileItem, $"View profile for {participant.DisplayName}");
+        viewProfileItem.Click += (_, _) =>
+        {
+            if (FindParticipantAnchor(channelId, participant.Identity) is FrameworkElement anchor)
+            {
+                ParticipantProfileRequested?.Invoke(
+                    this,
+                    new ParticipantProfileRequestedEventArgs(participant, anchor));
+            }
+        };
+        flyout.Items.Add(viewProfileItem);
+        flyout.Items.Add(new MenuFlyoutSeparator());
 
         if (canMove)
         {
@@ -1613,6 +1653,11 @@ public sealed partial class ChannelTreePane : UserControl
 
         return flyout;
     }
+
+    private FrameworkElement? FindParticipantAnchor(string channelId, string identity) =>
+        _participantVisuals.TryGetValue((channelId, identity), out ParticipantRowVisual? visual)
+            ? visual.RowBorder
+            : this;
 
     private void AttachFlyoutLifecycle(MenuFlyout flyout)
     {

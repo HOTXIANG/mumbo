@@ -104,6 +104,21 @@
                         </StackPanel>
                     </Button>
 
+                    <Button x:Name="ProfileTabButton"
+                            Tag="Profile"
+                            Click="TabButton_Click"
+                            MinWidth="82"
+                            Padding="12,7"
+                            CornerRadius="10"
+                            BorderThickness="1"
+                            Background="Transparent"
+                            BorderBrush="Transparent">
+                        <StackPanel Spacing="4" HorizontalAlignment="Center">
+                            <FontIcon x:Name="ProfileTabIcon" Glyph="&#xE77B;" FontSize="18" HorizontalAlignment="Center" />
+                            <TextBlock x:Name="ProfileTabLabel" Text="Profile" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
                     <Button x:Name="InputTabButton"
                             Tag="Input"
                             Click="TabButton_Click"
@@ -295,6 +310,240 @@
                                     Click="OpenAboutButton_Click" />
                         </Grid>
                     </Border>
+                </StackPanel>
+
+                <!-- 2. PROFILE TAB -->
+                <StackPanel x:Name="ProfilePanel" Spacing="14" Visibility="Collapsed">
+                    <!-- Disconnected / Not-in-channel empty state -->
+                    <Border x:Name="ProfileDisconnectedCard"
+                            CornerRadius="12"
+                            Padding="20,18"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1"
+                            Visibility="Visible">
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <FontIcon Glyph="&#xE77B;"
+                                      FontSize="20"
+                                      Foreground="{ThemeResource PrefSecondaryTextBrush}"
+                                      VerticalAlignment="Center" />
+                            <TextBlock Text="Join a voice channel on a connected server to edit your profile and avatar."
+                                       FontSize="13"
+                                       TextWrapping="Wrap"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                        </StackPanel>
+                    </Border>
+
+                    <StackPanel x:Name="ProfileEditorContent" Spacing="14" Visibility="Collapsed">
+                        <!-- Avatar Card -->
+                        <Border CornerRadius="12"
+                                Padding="20,16"
+                                Background="{ThemeResource PrefCardBrush}"
+                                BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                BorderThickness="1">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+
+                                <Grid Grid.Column="0" Width="72" Height="72" VerticalAlignment="Center">
+                                    <Border x:Name="ProfileAvatarFallbackCircle"
+                                            Width="72"
+                                            Height="72"
+                                            CornerRadius="36">
+                                        <TextBlock x:Name="ProfileAvatarInitialsText"
+                                                   Text="?"
+                                                   FontSize="26"
+                                                   FontWeight="Bold"
+                                                   Foreground="White"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center" />
+                                    </Border>
+                                    <Ellipse x:Name="ProfileAvatarImageEllipse"
+                                             Width="72"
+                                             Height="72"
+                                             Visibility="Collapsed" />
+                                </Grid>
+
+                                <StackPanel Grid.Column="1" Spacing="8" VerticalAlignment="Center">
+                                    <TextBlock x:Name="ProfileIdentityLabel"
+                                               Text="@user"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button x:Name="ProfileChangeAvatarButton"
+                                                CornerRadius="8"
+                                                Padding="12,6"
+                                                Click="ProfileChangeAvatarButton_Click">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <FontIcon Glyph="&#xE8B9;" FontSize="12" />
+                                                <TextBlock Text="Choose Image…" FontSize="12" />
+                                            </StackPanel>
+                                        </Button>
+
+                                        <Button x:Name="ProfileRemoveAvatarButton"
+                                                CornerRadius="8"
+                                                Padding="12,6"
+                                                Visibility="Collapsed"
+                                                Click="ProfileRemoveAvatarButton_Click">
+                                            <TextBlock Text="Remove" FontSize="12" Foreground="{ThemeResource PrefRedBrush}" />
+                                        </Button>
+                                    </StackPanel>
+
+                                    <TextBlock x:Name="ProfileAvatarSummaryText"
+                                               Text="Automatically cropped to a square, resized to ≤512 px, and compressed off the UI thread."
+                                               FontSize="11"
+                                               TextWrapping="Wrap"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+
+                        <!-- Identity & Bio Card -->
+                        <Border CornerRadius="12"
+                                Padding="20,16"
+                                Background="{ThemeResource PrefCardBrush}"
+                                BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                BorderThickness="1">
+                            <StackPanel Spacing="12">
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="Display Name"
+                                               FontSize="12"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                    <TextBox x:Name="ProfileDisplayNameTextBox"
+                                             PlaceholderText="Display Name"
+                                             TextChanged="ProfileDraft_TextChanged" />
+                                    <TextBlock x:Name="ProfileDisplayNameCounterText"
+                                               Text="0 / 128"
+                                               FontSize="11"
+                                               FontFamily="Cascadia Mono, Consolas"
+                                               HorizontalAlignment="Right"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+
+                                <StackPanel Spacing="8">
+                                    <Grid>
+                                        <TextBlock Text="Bio (Restricted Safe Markdown)"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   VerticalAlignment="Center"
+                                                   Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                        <Border HorizontalAlignment="Right"
+                                                CornerRadius="8"
+                                                Padding="2"
+                                                Background="{ThemeResource PrefSegmentedTrackBrush}"
+                                                BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                                BorderThickness="1">
+                                            <StackPanel Orientation="Horizontal" Spacing="2">
+                                                <Button x:Name="ProfileBioEditTabButton"
+                                                        Content="Edit"
+                                                        FontSize="11.5"
+                                                        Padding="12,4"
+                                                        CornerRadius="6"
+                                                        BorderThickness="0"
+                                                        Click="ProfileBioEditTabButton_Click" />
+                                                <Button x:Name="ProfileBioPreviewTabButton"
+                                                        Content="Preview"
+                                                        FontSize="11.5"
+                                                        Padding="12,4"
+                                                        CornerRadius="6"
+                                                        BorderThickness="0"
+                                                        Click="ProfileBioPreviewTabButton_Click" />
+                                            </StackPanel>
+                                        </Border>
+                                    </Grid>
+
+                                    <TextBox x:Name="ProfileBioTextBox"
+                                             AcceptsReturn="True"
+                                             TextWrapping="Wrap"
+                                             MinHeight="110"
+                                             MaxHeight="200"
+                                             PlaceholderText="Write a short bio (no raw HTML)…"
+                                             ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                             TextChanged="ProfileDraft_TextChanged" />
+
+                                    <Border x:Name="ProfileBioPreviewBorder"
+                                            Visibility="Collapsed"
+                                            MinHeight="110"
+                                            MaxHeight="180"
+                                            CornerRadius="8"
+                                            Padding="12,10"
+                                            Background="{ThemeResource PrefSubCardBrush}"
+                                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                            BorderThickness="1">
+                                        <Grid>
+                                            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                                                          HorizontalScrollBarVisibility="Disabled">
+                                                <RichTextBlock x:Name="ProfileBioPreviewRichText"
+                                                               FontSize="13"
+                                                               TextWrapping="Wrap"
+                                                               IsTextSelectionEnabled="True"
+                                                               Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                            </ScrollViewer>
+                                            <controls:SoftScrollEdgeOverlay Axis="Vertical" EdgeSize="16" MaxOpacity="0.65" />
+                                        </Grid>
+                                    </Border>
+
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0"
+                                                   Text="Supports plain text and safe links (http/https/mailto/mumbo). No raw HTML."
+                                                   FontSize="11"
+                                                   TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                        <TextBlock x:Name="ProfileBioByteCounterText"
+                                                   Grid.Column="1"
+                                                   Text="0 / 2048 bytes"
+                                                   FontSize="11"
+                                                   FontFamily="Cascadia Mono, Consolas"
+                                                   VerticalAlignment="Center"
+                                                   Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                    </Grid>
+                                </StackPanel>
+
+                                <Border x:Name="ProfileStatusBanner"
+                                        Visibility="Collapsed"
+                                        CornerRadius="8"
+                                        Padding="10,8"
+                                        BorderThickness="1">
+                                    <TextBlock x:Name="ProfileStatusText"
+                                               FontSize="12"
+                                               TextWrapping="Wrap" />
+                                </Border>
+
+                                <Grid>
+                                    <Button x:Name="ProfileRevertButton"
+                                            Content="Revert"
+                                            CornerRadius="8"
+                                            Padding="14,6"
+                                            HorizontalAlignment="Left"
+                                            Click="ProfileRevertButton_Click" />
+                                    <StackPanel Orientation="Horizontal"
+                                                Spacing="8"
+                                                HorizontalAlignment="Right">
+                                        <ProgressRing x:Name="ProfileBusyRing"
+                                                      Width="18"
+                                                      Height="18"
+                                                      IsActive="False"
+                                                      Visibility="Collapsed" />
+                                        <Button x:Name="ProfileSaveButton"
+                                                Content="Save Profile"
+                                                CornerRadius="8"
+                                                Padding="16,6"
+                                                Click="ProfileSaveButton_Click" />
+                                    </StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
                 </StackPanel>
 
                 <!-- 2. INPUT TAB -->

@@ -54,6 +54,7 @@ public sealed partial class PreferencesWindow : Window
         string tabName = tab switch
         {
             PreferencesTab.General => "General",
+            PreferencesTab.Profile => "Profile",
             PreferencesTab.Input => "Input",
             PreferencesTab.Output => "Output",
             PreferencesTab.Notifications => "Notifications",
