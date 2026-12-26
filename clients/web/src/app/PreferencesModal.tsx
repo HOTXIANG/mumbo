@@ -14,7 +14,9 @@ import {
   VOLUME_MAX,
   VOLUME_MIN,
   audioDevicePickerSelection,
+  detectPreferredLocale,
   formattedDbfs,
+  getMentionLabels,
   systemDefaultDeviceLabel,
 } from "./state.ts";
 import { AudioMeterBar } from "./AudioMeterBar.tsx";
@@ -45,6 +47,7 @@ interface PreferencesModalProps {
   onAudioBitrateChange: (bitrateBps: number) => void;
   onHiResAudioChange: (enabled: boolean) => void;
   onAutoGainControlChange: (enabled: boolean) => void;
+  onNotifyChatMentionChange?: (enabled: boolean) => void;
   onLoopbackModeChange: (mode: LoopbackMode) => void;
   onLoopbackGainChange: (gain: number) => void;
   onLoopbackStop: () => void;
@@ -89,6 +92,7 @@ export function PreferencesModal({
   onAudioBitrateChange,
   onHiResAudioChange,
   onAutoGainControlChange,
+  onNotifyChatMentionChange,
   onLoopbackModeChange,
   onLoopbackGainChange,
   onLoopbackStop,
@@ -132,6 +136,7 @@ export function PreferencesModal({
   ).sort((a, b) => a - b);
   const showPermissionBanner =
     preview.status === "denied" || preview.status === "error";
+  const mentionLabels = getMentionLabels(detectPreferredLocale());
 
   return (
     <div
@@ -202,6 +207,28 @@ export function PreferencesModal({
                     </button>
                   ))}
                 </div>
+              </section>
+
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">{mentionLabels.eventNotificationsTitle}</h3>
+                <label class="prefs-toggle-row prefs-switch-row" for="prefs-notify-chat-mention">
+                  <span>{mentionLabels.chatMentionToggle}</span>
+                  <span class="apple-switch">
+                    <input
+                      id="prefs-notify-chat-mention"
+                      type="checkbox"
+                      role="switch"
+                      checked={state.notifyChatMention}
+                      aria-checked={state.notifyChatMention}
+                      onChange={(e) =>
+                        onNotifyChatMentionChange?.((e.currentTarget as HTMLInputElement).checked)
+                      }
+                    />
+                    <span class="apple-switch-track" aria-hidden="true">
+                      <span class="apple-switch-thumb" />
+                    </span>
+                  </span>
+                </label>
               </section>
 
               <section class="prefs-card">
