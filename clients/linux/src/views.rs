@@ -61,12 +61,23 @@ use crate::attachments::{
     PENDING_TILE_MAX_HEIGHT, PENDING_TILE_MAX_WIDTH,
 };
 use crate::chat_presentation::{
-    classify_message_positions, decide_clipboard_paste, default_sender_pill_metrics,
-    format_time_separator_label, format_unread_badge, partition_image_filenames,
-    paste_rejection_message, resolve_delivery_caption_with_receipts,
+    chat_mention_pref_label, classify_message_positions, decide_clipboard_paste,
+    decide_composer_mention_key, default_sender_pill_metrics, dm_action_label,
+    dm_back_to_channel_label, dm_empty_inbox_label, dm_empty_thread_title, dm_ignored_label,
+    dm_new_title, dm_no_matching_people_label, dm_online_label, dm_privacy_footer_label,
+    dm_search_placeholder, dm_section_title, dm_unread_a11y_label, filter_dm_picker_users,
+    format_dm_preview, format_dm_relative_time, format_time_separator_label, format_unread_badge,
+    is_message_mentioning_user, mention_all_subtitle, mention_badge_a11y_label,
+    partition_image_filenames, paste_rejection_message, resolve_delivery_caption_with_receipts,
     should_allow_timeline_timestamp_swipe, should_show_scroll_to_bottom, should_show_send_button,
-    should_show_time_separator, typing_accessibility_summary, typing_dot_offset,
-    typing_dot_opacity, BubblePosition, PasteDecision, SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT,
+    should_show_time_separator, tokenize_message_mentions, typing_accessibility_summary,
+    typing_dot_offset, typing_dot_opacity, BubblePosition, ComposerKeyAction,
+    MentionAutocompleteState, MentionToken, MentionUserInfo, PasteDecision, DM_BADGE_HEIGHT,
+    DM_BADGE_MIN_WIDTH, DM_EMPTY_AVATAR_SIZE, DM_HEADER_AVATAR_SIZE, DM_HEADER_HEIGHT,
+    DM_ONLINE_DOT_SIZE, DM_PICKER_AVATAR_SIZE, DM_PICKER_MAX_HEIGHT, DM_PICKER_ROW_HEIGHT,
+    DM_PICKER_WIDTH, DM_ROW_AVATAR_SIZE, DM_SECTION_HEADER_HEIGHT, MENTION_BADGE_HEIGHT,
+    MENTION_BADGE_MIN_WIDTH, MENTION_POPOVER_AVATAR_SIZE, MENTION_POPOVER_BOTTOM_SPACING,
+    MENTION_POPOVER_MAX_HEIGHT, PROFILE_POPOVER_WIDTH, SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT,
     TAIL_WIDTH, TYPING_DOT_DIAMETER, TYPING_DOT_SPACING,
 };
 use crate::hotkey::{PttReleaseReason, PttSource};
@@ -1272,6 +1283,196 @@ const NEOMUMBLE_CSS: &str = r#"
     transition: none;
     animation: none;
 }
+
+/* Mentions (@user / @all) & Unread @ Badges — Apple #570 Benchmark */
+.mumbo-mention-badge {
+    background-color: #b45309;
+    color: #ffffff;
+    border-radius: 999px;
+    min-width: 18px;
+    min-height: 18px;
+    padding: 0 5px;
+    font-size: 10px;
+    font-weight: 700;
+}
+.mumbo-light .mumbo-msg-mention-highlight {
+    background-color: rgba(245, 158, 11, 0.11);
+    border: 1px solid rgba(217, 119, 6, 0.42);
+    border-left: 3px solid #d97706;
+}
+.mumbo-dark .mumbo-msg-mention-highlight {
+    background-color: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(251, 191, 36, 0.46);
+    border-left: 3px solid #fbbf24;
+}
+.mumbo-mention-popover {
+    border-radius: 14px;
+    padding: 6px 8px;
+}
+.mumbo-light .mumbo-mention-popover {
+    background-color: rgba(255, 255, 255, 0.94);
+    border: 1px solid rgba(0, 0, 0, 0.10);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
+}
+.mumbo-dark .mumbo-mention-popover {
+    background-color: rgba(40, 40, 44, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+}
+.mumbo-mention-row {
+    min-height: 38px;
+    padding: 2px 10px;
+    border-radius: 9px;
+}
+.mumbo-light .mumbo-mention-row:hover {
+    background-color: rgba(0, 0, 0, 0.05);
+}
+.mumbo-dark .mumbo-mention-row:hover {
+    background-color: rgba(255, 255, 255, 0.07);
+}
+.mumbo-light .mumbo-mention-row-selected {
+    background-color: rgba(10, 132, 255, 0.14);
+}
+.mumbo-dark .mumbo-mention-row-selected {
+    background-color: rgba(10, 132, 255, 0.28);
+}
+.mumbo-mention-all-icon {
+    background-color: #b45309;
+    color: #ffffff;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+}
+.mumbo-mention-online-dot {
+    min-width: 6px;
+    min-height: 6px;
+    border-radius: 999px;
+    background-color: #34c759;
+}
+
+/* Direct Messages Inbox, Picker & Thread View — Apple #572 Benchmark */
+.mumbo-dm-section-header {
+    min-height: 28px;
+    padding: 0 6px;
+}
+.mumbo-dm-section-title {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    opacity: 0.72;
+}
+.mumbo-dm-row {
+    border-radius: 10px;
+    padding: 6px 8px;
+}
+.mumbo-light .mumbo-dm-row:hover {
+    background-color: rgba(0, 0, 0, 0.05);
+}
+.mumbo-dark .mumbo-dm-row:hover {
+    background-color: rgba(255, 255, 255, 0.06);
+}
+.mumbo-light .mumbo-dm-row-selected {
+    background-color: rgba(10, 132, 255, 0.14);
+}
+.mumbo-dark .mumbo-dm-row-selected {
+    background-color: rgba(10, 132, 255, 0.28);
+}
+.mumbo-dm-unread-badge {
+    background-color: #1d4ed8;
+    color: #ffffff;
+    border-radius: 999px;
+    min-width: 18px;
+    min-height: 18px;
+    padding: 0 5px;
+    font-size: 10px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+.mumbo-dm-online-dot {
+    min-width: 8px;
+    min-height: 8px;
+    border-radius: 999px;
+    background-color: #34c759;
+}
+.mumbo-light .mumbo-dm-online-dot {
+    border: 1.5px solid #f5f5f7;
+}
+.mumbo-dark .mumbo-dm-online-dot {
+    border: 1.5px solid #1e1e20;
+}
+.mumbo-dm-preview {
+    font-size: 12px;
+}
+.mumbo-light .mumbo-dm-preview {
+    color: #57575c;
+}
+.mumbo-dark .mumbo-dm-preview {
+    color: #a8a8ad;
+}
+.mumbo-dm-time {
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+}
+.mumbo-light .mumbo-dm-time {
+    color: #57575c;
+}
+.mumbo-dark .mumbo-dm-time {
+    color: #a8a8ad;
+}
+.mumbo-dm-ignored-pill {
+    border-radius: 999px;
+    padding: 1px 7px;
+    font-size: 10px;
+    font-weight: 600;
+}
+.mumbo-light .mumbo-dm-ignored-pill {
+    background-color: rgba(0, 0, 0, 0.08);
+    color: #45454a;
+}
+.mumbo-dark .mumbo-dm-ignored-pill {
+    background-color: rgba(255, 255, 255, 0.14);
+    color: #e5e5ea;
+}
+.mumbo-dm-thread-header {
+    min-height: 52px;
+    padding: 6px 16px;
+}
+.mumbo-light .mumbo-dm-thread-header {
+    background-color: rgba(245, 245, 247, 0.92);
+    border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+}
+.mumbo-dark .mumbo-dm-thread-header {
+    background-color: rgba(28, 28, 30, 0.92);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+}
+.mumbo-dm-back-btn {
+    border-radius: 999px;
+    min-height: 28px;
+    padding: 0 11px;
+    font-size: 12px;
+    font-weight: 600;
+}
+.mumbo-light .mumbo-dm-back-btn {
+    background-color: #ddeaf7;
+    color: #1d4ed8;
+}
+.mumbo-dark .mumbo-dm-back-btn {
+    background-color: #1f354d;
+    color: #93c5fd;
+}
+.mumbo-dm-privacy-footer {
+    font-size: 11px;
+    padding: 4px 16px 2px 16px;
+}
+.mumbo-light .mumbo-dm-privacy-footer {
+    color: #57575c;
+}
+.mumbo-dark .mumbo-dm-privacy-footer {
+    color: #a8a8ad;
+}
+.mumbo-profile-popover-body {
+    padding: 14px;
+}
 "#;
 
 const SNI_INTERFACE_XML: &str = r#"
@@ -1542,6 +1743,7 @@ struct PreferencesWidgets {
     window: adw::PreferencesWindow,
     general_page: adw::PreferencesPage,
     audio_page: adw::PreferencesPage,
+    chat_mention_row: adw::SwitchRow,
     agc_row: adw::SwitchRow,
     vad_meter: gtk::DrawingArea,
     vad_level_state: Rc<Cell<f64>>,
@@ -1578,6 +1780,22 @@ struct Widgets {
     search_revealer: gtk::Revealer,
     search_entry: gtk::SearchEntry,
     channel_tree_box: gtk::Box,
+    dm_section_box: gtk::Box,
+    dm_header_toggle: gtk::Button,
+    dm_header_chevron: gtk::Image,
+    dm_header_title: gtk::Label,
+    dm_header_unread_badge: gtk::Label,
+    dm_new_button: gtk::MenuButton,
+    dm_list_box: gtk::Box,
+    dm_thread_header: gtk::Box,
+    dm_thread_header_avatar: gtk::Box,
+    dm_thread_header_name: gtk::Label,
+    dm_thread_header_sub: gtk::Label,
+    dm_thread_back_btn: gtk::Button,
+    dm_privacy_footer: gtk::Box,
+    dm_privacy_footer_label: gtk::Label,
+    mention_popover_card: gtk::Box,
+    mention_list_box: gtk::Box,
     server_url_entry: gtk::Entry,
     identity_entry: gtk::Entry,
     bookmark_name_entry: gtk::Entry,
@@ -1629,6 +1847,8 @@ type ReadCursorTarget = (String, String, u64, u64);
 type InspectedMessageSlot = Rc<RefCell<Option<InspectedMessageTarget>>>;
 type ReaderPopoverSlot = Rc<RefCell<Option<(gtk::Popover, gtk::Box)>>>;
 type AvatarInFlightSlot = Rc<RefCell<HashSet<String>>>;
+type MentionStateSlot = Rc<RefCell<MentionAutocompleteState>>;
+type ProfilePopoverSlot = Rc<RefCell<Option<gtk::Popover>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InspectedMessageTarget {
@@ -1669,6 +1889,12 @@ struct UiContext {
     avatar_in_flight: AvatarInFlightSlot,
     inspected_message: InspectedMessageSlot,
     reader_popover: ReaderPopoverSlot,
+    profile_popover: ProfilePopoverSlot,
+    mention_state: MentionStateSlot,
+    syncing_mention_entry: Cell<bool>,
+    last_dm_refresh_scope_gen: Cell<u64>,
+    last_dm_history_peer: RefCell<Option<String>>,
+    last_rendered_dm_peer: RefCell<Option<String>>,
     photo_stack_interaction_lock: Rc<Cell<bool>>,
     syncing_audio: RefCell<bool>,
     syncing_mixer: Cell<bool>,
@@ -1811,12 +2037,65 @@ pub fn build_main_window(app: &adw::Application) {
     let channel_tree_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
     channel_tree_box.set_margin_start(6);
     channel_tree_box.set_margin_end(6);
-    channel_tree_box.set_margin_bottom(8);
+    channel_tree_box.set_margin_bottom(6);
+
+    // Collapsible sidebar Direct Messages inbox section — Apple #572 benchmark.
+    let dm_header_chevron = gtk::Image::from_icon_name("pan-down-symbolic");
+    dm_header_chevron.set_pixel_size(12);
+    let dm_header_title = gtk::Label::new(Some("DIRECT MESSAGES"));
+    dm_header_title.add_css_class("mumbo-dm-section-title");
+    dm_header_title.set_xalign(0.0);
+    dm_header_title.set_hexpand(true);
+    let dm_header_unread_badge = gtk::Label::new(None);
+    dm_header_unread_badge.add_css_class("mumbo-dm-unread-badge");
+    dm_header_unread_badge.set_size_request(DM_BADGE_MIN_WIDTH, DM_BADGE_HEIGHT);
+    dm_header_unread_badge.set_valign(gtk::Align::Center);
+    dm_header_unread_badge.set_visible(false);
+
+    let dm_toggle_content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    dm_toggle_content.set_hexpand(true);
+    dm_toggle_content.append(&dm_header_chevron);
+    dm_toggle_content.append(&dm_header_title);
+    dm_toggle_content.append(&dm_header_unread_badge);
+
+    let dm_header_toggle = gtk::Button::new();
+    dm_header_toggle.add_css_class("flat");
+    dm_header_toggle.set_hexpand(true);
+    dm_header_toggle.set_child(Some(&dm_toggle_content));
+
+    let dm_new_button = gtk::MenuButton::new();
+    dm_new_button.set_icon_name("list-add-symbolic");
+    dm_new_button.add_css_class("flat");
+    dm_new_button.set_tooltip_text(Some("New Direct Message"));
+    dm_new_button.update_property(&[gtk::accessible::Property::Label("New Direct Message")]);
+    dm_new_button.set_valign(gtk::Align::Center);
+
+    let dm_header_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    dm_header_row.add_css_class("mumbo-dm-section-header");
+    dm_header_row.set_size_request(-1, DM_SECTION_HEADER_HEIGHT);
+    dm_header_row.append(&dm_header_toggle);
+    dm_header_row.append(&dm_new_button);
+
+    let dm_list_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    dm_list_box.set_margin_top(2);
+
+    let dm_section_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    dm_section_box.set_margin_start(6);
+    dm_section_box.set_margin_end(6);
+    dm_section_box.set_margin_top(8);
+    dm_section_box.set_margin_bottom(8);
+    dm_section_box.append(&dm_header_row);
+    dm_section_box.append(&dm_list_box);
+
+    let sidebar_tree_container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sidebar_tree_container.append(&channel_tree_box);
+    sidebar_tree_container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    sidebar_tree_container.append(&dm_section_box);
 
     let channel_scroll = gtk::ScrolledWindow::new();
     channel_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     channel_scroll.set_vexpand(true);
-    channel_scroll.set_child(Some(&channel_tree_box));
+    channel_scroll.set_child(Some(&sidebar_tree_container));
 
     let new_channel_entry = gtk::Entry::new();
     new_channel_entry.set_placeholder_text(Some("New child channel…"));
@@ -2188,8 +2467,71 @@ pub fn build_main_window(app: &adw::Application) {
     composer_capsule.append(&composer_plus_overlay);
     composer_capsule.append(&composer_field);
 
+    let mention_list_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let mention_scroll = gtk::ScrolledWindow::new();
+    mention_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    mention_scroll.set_max_content_height(MENTION_POPOVER_MAX_HEIGHT);
+    mention_scroll.set_propagate_natural_height(true);
+    mention_scroll.set_child(Some(&mention_list_box));
+
+    let mention_popover_card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    mention_popover_card.add_css_class("mumbo-mention-popover");
+    mention_popover_card.set_margin_start(14);
+    mention_popover_card.set_margin_end(14);
+    mention_popover_card.set_margin_bottom(MENTION_POPOVER_BOTTOM_SPACING);
+    mention_popover_card
+        .update_property(&[gtk::accessible::Property::Label("Mention suggestions")]);
+    mention_popover_card.append(&mention_scroll);
+    mention_popover_card.set_visible(false);
+
+    // Dedicated 1:1 DM thread header & privacy footer — Apple #572 benchmark.
+    let dm_thread_header_avatar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    dm_thread_header_avatar.set_size_request(DM_HEADER_AVATAR_SIZE, DM_HEADER_AVATAR_SIZE);
+    dm_thread_header_avatar.set_valign(gtk::Align::Center);
+    let dm_thread_header_name = gtk::Label::new(None);
+    dm_thread_header_name.add_css_class("heading");
+    dm_thread_header_name.set_xalign(0.0);
+    dm_thread_header_name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let dm_thread_header_sub = gtk::Label::new(None);
+    dm_thread_header_sub.add_css_class("caption");
+    dm_thread_header_sub.add_css_class("dim-label");
+    dm_thread_header_sub.set_xalign(0.0);
+    dm_thread_header_sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let dm_header_labels = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    dm_header_labels.set_hexpand(true);
+    dm_header_labels.set_valign(gtk::Align::Center);
+    dm_header_labels.append(&dm_thread_header_name);
+    dm_header_labels.append(&dm_thread_header_sub);
+
+    let dm_thread_back_btn = gtk::Button::with_label("← Back to #General");
+    dm_thread_back_btn.add_css_class("flat");
+    dm_thread_back_btn.add_css_class("mumbo-dm-back-btn");
+    dm_thread_back_btn.set_valign(gtk::Align::Center);
+    dm_thread_back_btn.set_tooltip_text(Some("Back to channel"));
+
+    let dm_thread_header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    dm_thread_header.add_css_class("mumbo-dm-thread-header");
+    dm_thread_header.set_size_request(-1, DM_HEADER_HEIGHT);
+    dm_thread_header.append(&dm_thread_header_avatar);
+    dm_thread_header.append(&dm_header_labels);
+    dm_thread_header.append(&dm_thread_back_btn);
+    dm_thread_header.set_visible(false);
+
+    let dm_privacy_icon = gtk::Image::from_icon_name("channel-secure-symbolic");
+    dm_privacy_icon.set_pixel_size(12);
+    dm_privacy_icon.add_css_class("dim-label");
+    let dm_privacy_footer_label = gtk::Label::new(None);
+    dm_privacy_footer_label.set_wrap(true);
+    let dm_privacy_footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    dm_privacy_footer.add_css_class("mumbo-dm-privacy-footer");
+    dm_privacy_footer.set_halign(gtk::Align::Center);
+    dm_privacy_footer.append(&dm_privacy_icon);
+    dm_privacy_footer.append(&dm_privacy_footer_label);
+    dm_privacy_footer.set_visible(false);
+
     let composer_dock = gtk::Box::new(gtk::Orientation::Vertical, 0);
     composer_dock.add_css_class("mumbo-composer-dock");
+    composer_dock.append(&mention_popover_card);
     composer_dock.append(&pending_attachments_scroll);
     composer_dock.append(&composer_capsule);
 
@@ -2206,8 +2548,10 @@ pub fn build_main_window(app: &adw::Application) {
 
     let detail_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
     detail_pane.append(&switch_status_bar);
+    detail_pane.append(&dm_thread_header);
     detail_pane.append(&messages_overlay);
     detail_pane.append(&typing_container);
+    detail_pane.append(&dm_privacy_footer);
     detail_pane.append(&composer_dock);
     detail_pane.append(&voice_banner);
 
@@ -2262,6 +2606,22 @@ pub fn build_main_window(app: &adw::Application) {
         search_revealer: search_revealer.clone(),
         search_entry: search_entry.clone(),
         channel_tree_box,
+        dm_section_box,
+        dm_header_toggle,
+        dm_header_chevron,
+        dm_header_title,
+        dm_header_unread_badge,
+        dm_new_button,
+        dm_list_box,
+        dm_thread_header,
+        dm_thread_header_avatar,
+        dm_thread_header_name,
+        dm_thread_header_sub,
+        dm_thread_back_btn,
+        dm_privacy_footer,
+        dm_privacy_footer_label,
+        mention_popover_card,
+        mention_list_box,
         server_url_entry,
         identity_entry,
         bookmark_name_entry,
@@ -2333,6 +2693,12 @@ pub fn build_main_window(app: &adw::Application) {
         avatar_in_flight: Rc::new(RefCell::new(HashSet::new())),
         inspected_message: Rc::new(RefCell::new(None)),
         reader_popover: Rc::new(RefCell::new(None)),
+        profile_popover: Rc::new(RefCell::new(None)),
+        mention_state: Rc::new(RefCell::new(MentionAutocompleteState::default())),
+        syncing_mention_entry: Cell::new(false),
+        last_dm_refresh_scope_gen: Cell::new(0),
+        last_dm_history_peer: RefCell::new(None),
+        last_rendered_dm_peer: RefCell::new(None),
         photo_stack_interaction_lock: Rc::new(Cell::new(false)),
         syncing_audio: RefCell::new(false),
         syncing_mixer: Cell::new(false),
@@ -3584,17 +3950,96 @@ fn wire_signals(
             open_go_live_dialog(&ctx_pstr);
         });
 
-    // Conditional inline send button visibility (`↑` shown only when draft or attachment exists).
-    let ctx_chg = Rc::clone(ctx);
-    ctx.widgets.message_entry.connect_changed(move |_| {
-        sync_send_button_visibility(&ctx_chg);
+    // Wire collapsible sidebar DM inbox toggle, + New DM picker, and Back to #<Channel>.
+    let ctx_dmt = Rc::clone(ctx);
+    ctx.widgets.dm_header_toggle.connect_clicked(move |_| {
+        let snap = if let Ok(mut guard) = ctx_dmt.session.lock() {
+            let next = !guard.snapshot().dm_section_expanded;
+            guard.set_dm_section_expanded(next);
+            guard.snapshot()
+        } else {
+            return;
+        };
+        apply_snapshot(&ctx_dmt, snap);
     });
 
-    // Clipboard Ctrl+V image / file paste (capture phase so plain text paste still works).
+    let dm_picker_popover = gtk::Popover::new();
+    let ctx_dmn = Rc::clone(ctx);
+    ctx.widgets
+        .dm_new_button
+        .set_popover(Some(&dm_picker_popover));
+    dm_picker_popover.connect_show(move |pop| {
+        rebuild_dm_picker_popover(&ctx_dmn, pop);
+    });
+
+    let ctx_dmb = Rc::clone(ctx);
+    ctx.widgets.dm_thread_back_btn.connect_clicked(move |_| {
+        close_direct_message_view(&ctx_dmb);
+    });
+
+    // Conditional inline send button visibility + live `@` mention autocomplete updates.
+    let ctx_chg = Rc::clone(ctx);
+    ctx.widgets.message_entry.connect_changed(move |entry| {
+        sync_send_button_visibility(&ctx_chg);
+        if ctx_chg.syncing_mention_entry.get() {
+            return;
+        }
+        let text = entry.text().to_string();
+        let cursor_byte = char_index_to_byte(&text, entry.position());
+        let snap = ctx_chg.latest_snapshot.borrow().clone();
+        let is_dm = snap.active_direct_target.is_some();
+        let users = collect_mention_users(&snap);
+        let self_id = snap.local_identity.as_deref();
+        ctx_chg.mention_state.borrow_mut().update_from_input(
+            &text,
+            cursor_byte,
+            &users,
+            is_dm,
+            self_id,
+        );
+        rebuild_mention_popover(&ctx_chg);
+    });
+
+    // Capture-phase key handling: `@` mention autocomplete precedence + Ctrl+V image paste.
     let paste_ctrl = gtk::EventControllerKey::new();
     paste_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
     let ctx_paste = Rc::clone(ctx);
     paste_ctrl.connect_key_pressed(move |_, key, _, mods| {
+        let key_name = key.name().map(|s| s.to_string()).unwrap_or_default();
+        let has_shift_or_alt = mods.contains(gdk::ModifierType::SHIFT_MASK)
+            || mods.contains(gdk::ModifierType::ALT_MASK);
+        let (is_open, cand_count) = {
+            let ms = ctx_paste.mention_state.borrow();
+            (ms.is_open(), ms.candidates().len())
+        };
+        match decide_composer_mention_key(&key_name, has_shift_or_alt, is_open, cand_count) {
+            ComposerKeyAction::MoveSelectionUp => {
+                ctx_paste.mention_state.borrow_mut().move_up();
+                rebuild_mention_popover(&ctx_paste);
+                return glib::Propagation::Stop;
+            }
+            ComposerKeyAction::MoveSelectionDown => {
+                ctx_paste.mention_state.borrow_mut().move_down();
+                rebuild_mention_popover(&ctx_paste);
+                return glib::Propagation::Stop;
+            }
+            ComposerKeyAction::AcceptCandidate => {
+                accept_selected_mention(&ctx_paste, None);
+                return glib::Propagation::Stop;
+            }
+            ComposerKeyAction::DismissPopover => {
+                ctx_paste.mention_state.borrow_mut().dismiss();
+                rebuild_mention_popover(&ctx_paste);
+                return glib::Propagation::Stop;
+            }
+            ComposerKeyAction::InsertNewline => {
+                ctx_paste.mention_state.borrow_mut().dismiss();
+                rebuild_mention_popover(&ctx_paste);
+                return glib::Propagation::Proceed;
+            }
+            ComposerKeyAction::PassThrough => {}
+        }
+
         if mods.contains(gdk::ModifierType::CONTROL_MASK)
             && (key == gdk::Key::v || key == gdk::Key::V)
             && try_paste_clipboard_images(&ctx_paste)
@@ -3609,11 +4054,11 @@ fn wire_signals(
     install_image_drop_target(ctx, &ctx.widgets.composer_capsule);
     install_image_drop_target(ctx, &ctx.widgets.messages_scroll);
 
-    // Send chat message with optional image attachments (button + Enter).
+    // Send chat message or 1:1 DM with optional image attachments & mention metadata.
     let ctx_send = Rc::clone(ctx);
     let send_fn = move || {
         let text = ctx_send.widgets.message_entry.text().to_string();
-        let (has_busy, has_failed, attachment_ids, ch_id) = match ctx_send.session.lock() {
+        let (has_busy, has_failed, attachment_ids, ch_id, dm_peer) = match ctx_send.session.lock() {
             Ok(guard) => {
                 let pending = guard.pending_attachments();
                 let busy = pending.iter().any(|item| item.is_busy());
@@ -3622,7 +4067,8 @@ fn wire_signals(
                     .any(|item| matches!(item.status, PendingAttachmentStatus::Failed { .. }));
                 let ids = guard.ready_pending_attachment_ids();
                 let ch = guard.selected_channel_id().map(str::to_string);
-                (busy, failed, ids, ch)
+                let peer = guard.active_direct_target().map(|t| t.identity.clone());
+                (busy, failed, ids, ch, peer)
             }
             Err(_) => return,
         };
@@ -3645,19 +4091,121 @@ fn wire_signals(
         if text.trim().is_empty() && attachment_ids.is_empty() {
             return;
         }
+
+        let is_dm = dm_peer.is_some();
+        let (mention_identities, mention_all) = ctx_send
+            .mention_state
+            .borrow_mut()
+            .consume_for_submit(&text, is_dm);
+        rebuild_mention_popover(&ctx_send);
+
+        ctx_send.syncing_mention_entry.set(true);
+        ctx_send.widgets.message_entry.set_text("");
+        ctx_send.syncing_mention_entry.set(false);
+        let client_msg_id = generate_client_msg_id();
+
+        if let Some(peer_id) = dm_peer {
+            let (api_client, bearer_token, epoch, scope_gen, server_key, identity, next_snap) =
+                match ctx_send.session.lock() {
+                    Ok(mut state) => {
+                        let _ = state.send_local_direct_message(
+                            &peer_id,
+                            text.clone(),
+                            attachment_ids.clone(),
+                            mention_identities.clone(),
+                            Some(client_msg_id.clone()),
+                        );
+                        state.clear_pending_attachments();
+                        (
+                            state.api_client(),
+                            state.active_join_token().map(str::to_string),
+                            state.connection_epoch(),
+                            state.session_scope_generation(),
+                            state.server_key(),
+                            state.local_identity().map(str::to_string),
+                            state.snapshot(),
+                        )
+                    }
+                    Err(_) => return,
+                };
+            apply_snapshot(&ctx_send, next_snap);
+
+            if let (Some(client), Some(token)) = (api_client, bearer_token) {
+                let req = CreateMessageRequest {
+                    client_msg_id,
+                    sender_identity: None,
+                    sender_display_name: None,
+                    body: text.trim().to_string(),
+                    format: MessageFormat::Plain,
+                    reply_to_id: None,
+                    attachment_ids,
+                    mention_identities,
+                    mention_all: false,
+                };
+                let tx = ctx_send.tx.clone();
+                let session = Arc::clone(&ctx_send.session);
+                std::thread::spawn(move || {
+                    match client.send_direct_message(&token, &peer_id, &req) {
+                        Ok(resp) => {
+                            if let Ok(mut guard) = session.lock() {
+                                if guard.connection_epoch() != epoch
+                                    || guard.session_scope_generation() != scope_gen
+                                    || guard.server_key() != server_key
+                                    || guard.local_identity().map(str::to_string) != identity
+                                    || guard.active_join_token().map(str::to_string).as_deref()
+                                        != Some(token.as_str())
+                                {
+                                    return;
+                                }
+                                if guard.upsert_direct_message(&peer_id, &resp.message, false) {
+                                    let _ = tx.send(UiUpdate {
+                                        snapshot: guard.snapshot(),
+                                        toast: None,
+                                    });
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            // Never leak DM bodies, peer identities, or tokens in error toasts/logs.
+                            if let Ok(guard) = session.lock() {
+                                if guard.connection_epoch() != epoch
+                                    || guard.session_scope_generation() != scope_gen
+                                    || guard.server_key() != server_key
+                                    || guard.local_identity().map(str::to_string) != identity
+                                    || guard.active_join_token().map(str::to_string).as_deref()
+                                        != Some(token.as_str())
+                                {
+                                    return;
+                                }
+                                let _ = tx.send(UiUpdate {
+                                    snapshot: guard.snapshot(),
+                                    toast: Some(ToastMessage {
+                                        title: "Direct message".to_string(),
+                                        message: "Direct message could not be sent.".to_string(),
+                                        severity: ToastSeverity::Error,
+                                    }),
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+            return;
+        }
+
         let Some(ch_id) = ch_id else {
             return;
         };
 
-        ctx_send.widgets.message_entry.set_text("");
-        let client_msg_id = generate_client_msg_id();
         let (api_client, bearer_token, epoch, scope_gen, server_key, identity, next_snap) =
             match ctx_send.session.lock() {
                 Ok(mut state) => {
-                    let _ = state.send_local_message_with_attachments_and_client_id(
+                    let _ = state.send_local_message_full(
                         &ch_id,
                         text.clone(),
                         attachment_ids.clone(),
+                        mention_identities.clone(),
+                        mention_all,
                         Some(client_msg_id.clone()),
                     );
                     state.clear_pending_attachments();
@@ -3685,6 +4233,8 @@ fn wire_signals(
                 format: MessageFormat::Plain,
                 reply_to_id: None,
                 attachment_ids,
+                mention_identities,
+                mention_all,
             };
             let tx = ctx_send.tx.clone();
             let session = Arc::clone(&ctx_send.session);
@@ -3859,6 +4409,27 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
     });
     general_group.add(&tray_row);
     general_page.add(&general_group);
+
+    let notifications_group = adw::PreferencesGroup::builder()
+        .title("Event Notifications")
+        .build();
+    let chat_mention_row = adw::SwitchRow::builder()
+        .title(chat_mention_pref_label(ctx.reader_locale))
+        .subtitle("Show notifications when someone mentions you or @all")
+        .active(settings.notify_chat_mention)
+        .build();
+    let ctx_cm = Rc::clone(ctx);
+    chat_mention_row.connect_active_notify(move |row| {
+        let enabled = row.is_active();
+        if let Ok(mut guard) = ctx_cm.session.lock() {
+            guard.audio_settings_mut().notify_chat_mention = enabled;
+            let snap = guard.snapshot();
+            drop(guard);
+            *ctx_cm.latest_snapshot.borrow_mut() = snap;
+        }
+    });
+    notifications_group.add(&chat_mention_row);
+    general_page.add(&notifications_group);
     prefs.add(&general_page);
 
     // Audio & VAD page (matching macos-preferences-input-dark.png).
@@ -4513,6 +5084,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
         window: prefs.clone(),
         general_page: general_page.clone(),
         audio_page: audio_page.clone(),
+        chat_mention_row,
         agc_row,
         vad_meter,
         vad_level_state,
@@ -4583,6 +5155,11 @@ fn sync_preferences_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     let Some(pw) = ctx.prefs_widgets.borrow().clone() else {
         return;
     };
+
+    if pw.chat_mention_row.is_active() != snapshot.audio_settings.notify_chat_mention {
+        pw.chat_mention_row
+            .set_active(snapshot.audio_settings.notify_chat_mention);
+    }
 
     let in_voice = matches!(snapshot.voice_state, VoiceConnectionState::Connected { .. });
     let preview_active = snapshot.local_mic_preview_active;
@@ -5279,8 +5856,14 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             th.backoff.clear();
         }
         close_reader_inspector_popover(ctx);
+        close_profile_popover(ctx);
+        ctx.mention_state.borrow_mut().reset();
+        rebuild_mention_popover(ctx);
         ctx.last_cursor_refresh_token.borrow_mut().take();
         ctx.last_cursor_refresh_channel.borrow_mut().take();
+        ctx.last_dm_history_peer.borrow_mut().take();
+        ctx.last_dm_refresh_scope_gen.set(0);
+        ctx.last_rendered_dm_peer.borrow_mut().take();
         ctx.was_joined.set(false);
         ctx.avatar_cache.clear_for_disconnect();
         ctx.avatar_in_flight.borrow_mut().clear();
@@ -5305,53 +5888,113 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     ctx.widgets.sidebar_stack.set_visible_child_name("channels");
     ctx.widgets.content_stack.set_visible_child_name("detail");
 
+    ctx.widgets
+        .dm_section_box
+        .set_visible(snapshot.is_connected);
     sync_switch_transition_widgets(ctx, &snapshot, anim_on);
     rebuild_channel_tree(ctx, &snapshot, anim_on);
+    rebuild_dm_inbox_section(ctx, &snapshot);
 
     let in_voice = matches!(snapshot.voice_state, VoiceConnectionState::Connected { .. });
     ctx.widgets.leave_button.set_visible(in_voice);
     ctx.widgets.leave_button.set_sensitive(in_voice);
 
-    let selected = snapshot.selected_channel_id.as_deref().and_then(|id| {
-        snapshot
-            .flat_channels
-            .iter()
-            .find(|e| e.channel.id == id)
-            .map(|e| &e.channel)
-    });
-
-    if let Some(channel) = selected {
-        ctx.widgets.content_title.set_title(&channel.name);
-        ctx.widgets.content_title.set_subtitle(&channel.room_name);
+    let locale = ctx.reader_locale;
+    if let Some(ref dm_target) = snapshot.active_direct_target {
+        let is_online = snapshot.is_identity_online(&dm_target.identity);
+        let online_text = dm_online_label(is_online, locale);
+        ctx.widgets.content_title.set_title(&dm_target.display_name);
+        ctx.widgets
+            .content_title
+            .set_subtitle(&format!("@{} · {online_text}", dm_target.identity));
         ctx.widgets
             .message_entry
-            .set_placeholder_text(Some(&format!("Message #{}…", channel.name)));
-        let live_count = snapshot.channel_live_count(&channel.id);
-        let streams_label = if live_count > 0 {
-            format!("Streams ({live_count})")
-        } else {
-            "Streams".to_string()
-        };
-        if let Some(child) = ctx
-            .widgets
-            .composer_plus_streams_item
-            .child()
-            .and_then(|c| c.downcast::<gtk::Label>().ok())
-        {
-            child.set_text(&streams_label);
+            .set_placeholder_text(Some(&format!("Message {}…", dm_target.display_name)));
+
+        ctx.widgets.dm_thread_header.set_visible(true);
+        ctx.widgets
+            .dm_thread_header_name
+            .set_text(&dm_target.display_name);
+        ctx.widgets
+            .dm_thread_header_sub
+            .set_text(&format!("@{} · {online_text}", dm_target.identity));
+        let back_lbl = format!(
+            "← {}",
+            dm_back_to_channel_label(&snapshot.active_channel_name(), locale)
+        );
+        ctx.widgets.dm_thread_back_btn.set_label(&back_lbl);
+        ctx.widgets
+            .dm_thread_back_btn
+            .update_property(&[gtk::accessible::Property::Label(&back_lbl)]);
+
+        while let Some(child) = ctx.widgets.dm_thread_header_avatar.first_child() {
+            ctx.widgets.dm_thread_header_avatar.remove(&child);
         }
-        if live_count > 0 {
+        let conv_meta = snapshot
+            .direct_conversations
+            .iter()
+            .find(|c| c.peer_identity == dm_target.identity);
+        let avatar = build_dm_avatar_with_presence(
+            ctx,
+            &snapshot,
+            &dm_target.identity,
+            &dm_target.display_name,
+            conv_meta.and_then(|c| c.peer_has_avatar),
+            conv_meta.and_then(|c| c.peer_avatar_etag.as_deref()),
+            DM_HEADER_AVATAR_SIZE,
+            is_online,
+        );
+        ctx.widgets.dm_thread_header_avatar.append(&avatar);
+
+        ctx.widgets.dm_privacy_footer.set_visible(true);
+        ctx.widgets
+            .dm_privacy_footer_label
+            .set_text(&dm_privacy_footer_label(&dm_target.display_name, locale));
+        ctx.widgets.composer_plus_badge.set_visible(false);
+    } else {
+        ctx.widgets.dm_thread_header.set_visible(false);
+        ctx.widgets.dm_privacy_footer.set_visible(false);
+        let selected = snapshot.selected_channel_id.as_deref().and_then(|id| {
+            snapshot
+                .flat_channels
+                .iter()
+                .find(|e| e.channel.id == id)
+                .map(|e| &e.channel)
+        });
+
+        if let Some(channel) = selected {
+            ctx.widgets.content_title.set_title(&channel.name);
+            ctx.widgets.content_title.set_subtitle(&channel.room_name);
             ctx.widgets
-                .composer_plus_badge
-                .set_text(&live_count.to_string());
-            ctx.widgets.composer_plus_badge.set_visible(true);
+                .message_entry
+                .set_placeholder_text(Some(&format!("Message #{}…", channel.name)));
+            let live_count = snapshot.channel_live_count(&channel.id);
+            let streams_label = if live_count > 0 {
+                format!("Streams ({live_count})")
+            } else {
+                "Streams".to_string()
+            };
+            if let Some(child) = ctx
+                .widgets
+                .composer_plus_streams_item
+                .child()
+                .and_then(|c| c.downcast::<gtk::Label>().ok())
+            {
+                child.set_text(&streams_label);
+            }
+            if live_count > 0 {
+                ctx.widgets
+                    .composer_plus_badge
+                    .set_text(&live_count.to_string());
+                ctx.widgets.composer_plus_badge.set_visible(true);
+            } else {
+                ctx.widgets.composer_plus_badge.set_visible(false);
+            }
         } else {
+            ctx.widgets.content_title.set_title("Channel");
+            ctx.widgets.content_title.set_subtitle("");
             ctx.widgets.composer_plus_badge.set_visible(false);
         }
-    } else {
-        ctx.widgets.content_title.set_title("Channel");
-        ctx.widgets.content_title.set_subtitle("");
-        ctx.widgets.composer_plus_badge.set_visible(false);
     }
 
     ctx.widgets.voice_banner.set_visible(!in_voice);
@@ -5384,8 +6027,14 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             th.backoff.clear();
         }
         close_reader_inspector_popover(ctx);
+        close_profile_popover(ctx);
+        ctx.mention_state.borrow_mut().reset();
+        rebuild_mention_popover(ctx);
         ctx.last_cursor_refresh_token.borrow_mut().take();
         ctx.last_cursor_refresh_channel.borrow_mut().take();
+        ctx.last_dm_history_peer.borrow_mut().take();
+        ctx.last_dm_refresh_scope_gen.set(0);
+        ctx.last_rendered_dm_peer.borrow_mut().take();
         ctx.was_joined.set(false);
         ctx.avatar_cache.clear_for_server_switch();
         ctx.avatar_in_flight.borrow_mut().clear();
@@ -5457,8 +6106,24 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
                 fetch_channel_read_cursors_async(ctx, active_ch);
             }
         }
+        if ctx.last_dm_refresh_scope_gen.get() != snapshot.session_scope_generation {
+            ctx.last_dm_refresh_scope_gen
+                .set(snapshot.session_scope_generation);
+            fetch_direct_conversations_async(ctx);
+        }
     } else if !is_joined_now {
         ctx.last_cursor_refresh_token.borrow_mut().take();
+    }
+
+    if let Some(ref dm_target) = snapshot.active_direct_target {
+        if is_joined_now
+            && ctx.last_dm_history_peer.borrow().as_deref() != Some(dm_target.identity.as_str())
+        {
+            *ctx.last_dm_history_peer.borrow_mut() = Some(dm_target.identity.clone());
+            fetch_direct_history_async(ctx, dm_target.identity.clone());
+        }
+    } else {
+        ctx.last_dm_history_peer.borrow_mut().take();
     }
 
     if let Some(ch_id) = snapshot.selected_channel_id.as_deref() {
@@ -5807,6 +6472,18 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
             row_box.append(&live_pill);
         }
 
+        let mention_count = snapshot.channel_mention_count(&ch.id);
+        if mention_count > 0 {
+            let mention_lbl = gtk::Label::new(Some("@"));
+            mention_lbl.add_css_class("mumbo-mention-badge");
+            mention_lbl.set_size_request(MENTION_BADGE_MIN_WIDTH, MENTION_BADGE_HEIGHT);
+            mention_lbl.set_valign(gtk::Align::Center);
+            mention_lbl.update_property(&[gtk::accessible::Property::Label(
+                &mention_badge_a11y_label(mention_count, ctx.reader_locale),
+            )]);
+            row_box.append(&mention_lbl);
+        }
+
         let unread = snapshot.channel_unread_count(&ch.id);
         if let Some(badge_text) = format_unread_badge(unread) {
             let unread_lbl = gtk::Label::new(Some(&badge_text));
@@ -5832,7 +6509,11 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
         let ctx_sel = Rc::clone(ctx);
         let ch_id = ch.id.clone();
         row_btn.connect_clicked(move |_| {
+            close_profile_popover(&ctx_sel);
+            ctx_sel.mention_state.borrow_mut().reset();
+            rebuild_mention_popover(&ctx_sel);
             if let Ok(mut state) = ctx_sel.session.lock() {
+                state.close_direct_message();
                 state.set_selected_channel_id(Some(ch_id.clone()));
                 let snap = state.snapshot();
                 drop(state);
@@ -6172,7 +6853,8 @@ fn build_participant_row(
         row.append(&state_icon);
     }
 
-    // Drag-to-move source + right-click "Move to Channel…" fallback when allowed.
+    // Unified participant right-click context menu ("Direct Message" + "Move to Channel…").
+    let is_self = snapshot.local_identity.as_deref() == Some(identity);
     let can_move_anywhere = snapshot.can_move_any_participant(identity, source_channel_id);
     if can_move_anywhere {
         let payload = DraggedParticipant {
@@ -6187,7 +6869,8 @@ fn build_participant_row(
             Some(gdk::ContentProvider::for_value(&payload.to_value()))
         });
         row.add_controller(drag_source);
-
+    }
+    if can_move_anywhere || !is_self {
         let right_click = gtk::GestureClick::new();
         right_click.set_button(3);
         let row_weak = row.downgrade();
@@ -6209,19 +6892,40 @@ fn build_participant_row(
             popover.set_has_arrow(false);
             popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
 
-            let move_item = make_overflow_menu_button("Move to Channel…", false);
-            let a11y_label = format!("Move {name_menu} to channel");
-            move_item.update_property(&[gtk::accessible::Property::Label(&a11y_label)]);
-            let pop_m = popover.clone();
-            let ctx_m = Rc::clone(&ctx_menu);
-            let id_m = id_menu.clone();
-            let name_m = name_menu.clone();
-            let src_m = src_menu.clone();
-            move_item.connect_clicked(move |_| {
-                pop_m.popdown();
-                open_move_participant_dialog(&ctx_m, id_m.clone(), name_m.clone(), src_m.clone());
-            });
-            menu_box.append(&move_item);
+            if !is_self {
+                let dm_item =
+                    make_overflow_menu_button(dm_action_label(ctx_menu.reader_locale), false);
+                let pop_dm = popover.clone();
+                let ctx_dm = Rc::clone(&ctx_menu);
+                let id_dm = id_menu.clone();
+                let name_dm = name_menu.clone();
+                dm_item.connect_clicked(move |_| {
+                    pop_dm.popdown();
+                    open_direct_message_view(&ctx_dm, &id_dm, Some(&name_dm));
+                });
+                menu_box.append(&dm_item);
+            }
+
+            if can_move_anywhere {
+                let move_item = make_overflow_menu_button("Move to Channel…", false);
+                let a11y_label = format!("Move {name_menu} to channel");
+                move_item.update_property(&[gtk::accessible::Property::Label(&a11y_label)]);
+                let pop_m = popover.clone();
+                let ctx_m = Rc::clone(&ctx_menu);
+                let id_m = id_menu.clone();
+                let name_m = name_menu.clone();
+                let src_m = src_menu.clone();
+                move_item.connect_clicked(move |_| {
+                    pop_m.popdown();
+                    open_move_participant_dialog(
+                        &ctx_m,
+                        id_m.clone(),
+                        name_m.clone(),
+                        src_m.clone(),
+                    );
+                });
+                menu_box.append(&move_item);
+            }
 
             popover.set_child(Some(&menu_box));
             popover.connect_closed(|p| {
@@ -6688,10 +7392,16 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     }
 
     // Check `seen_message_ids` before clearing so only newly arriving messages animate.
-    let channel_changed = *ctx.last_rendered_channel_id.borrow() != snapshot.selected_channel_id;
+    let dm_peer_now = snapshot
+        .active_direct_target
+        .as_ref()
+        .map(|t| t.identity.clone());
+    let channel_changed = *ctx.last_rendered_channel_id.borrow() != snapshot.selected_channel_id
+        || *ctx.last_rendered_dm_peer.borrow() != dm_peer_now;
     let should_animate_new = !channel_changed && animations_enabled();
     if channel_changed {
         ctx.seen_message_ids.borrow_mut().clear();
+        *ctx.last_rendered_dm_peer.borrow_mut() = dm_peer_now.clone();
     }
     let prev_seen: HashSet<u64> = ctx.seen_message_ids.borrow().clone();
     let is_dark = ctx.widgets.window.has_css_class("mumbo-dark");
@@ -6702,20 +7412,71 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         .contains(gtk::StateFlags::DIR_RTL);
     let reduced_motion = !animations_enabled();
 
-    if snapshot.messages.is_empty() {
-        let empty = gtk::Label::new(Some("No messages in this channel yet."));
-        empty.add_css_class("dim-label");
-        empty.add_css_class("caption");
-        empty.set_margin_top(24);
-        ctx.widgets.messages_box.append(&empty);
+    let is_dm_view = snapshot.active_direct_target.is_some();
+    let timeline: Vec<ChannelMessage> = snapshot
+        .current_timeline_messages()
+        .iter()
+        .filter(|m| m.is_system || m.is_local || !snapshot.is_ignored(&m.sender_identity))
+        .cloned()
+        .collect();
+
+    if timeline.is_empty() {
+        if let Some(ref dm_target) = snapshot.active_direct_target {
+            let empty_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
+            empty_box.set_halign(gtk::Align::Center);
+            empty_box.set_valign(gtk::Align::Center);
+            empty_box.set_margin_top(48);
+            let conv_meta = snapshot
+                .direct_conversations
+                .iter()
+                .find(|c| c.peer_identity == dm_target.identity);
+            let avatar = build_reader_avatar_widget(
+                ctx,
+                snapshot,
+                &dm_target.identity,
+                &dm_target.display_name,
+                conv_meta.and_then(|c| c.peer_has_avatar),
+                conv_meta.and_then(|c| c.peer_avatar_etag.as_deref()),
+                DM_EMPTY_AVATAR_SIZE,
+                false,
+            );
+            avatar.set_halign(gtk::Align::Center);
+            let title = gtk::Label::new(Some(&dm_empty_thread_title(
+                &dm_target.display_name,
+                ctx.reader_locale,
+            )));
+            title.add_css_class("title-4");
+            let sub = gtk::Label::new(Some(&dm_privacy_footer_label(
+                &dm_target.display_name,
+                ctx.reader_locale,
+            )));
+            sub.add_css_class("dim-label");
+            sub.add_css_class("caption");
+            sub.set_wrap(true);
+            sub.set_justify(gtk::Justification::Center);
+            empty_box.append(&avatar);
+            empty_box.append(&title);
+            empty_box.append(&sub);
+            ctx.widgets.messages_box.append(&empty_box);
+        } else {
+            let empty = gtk::Label::new(Some("No messages in this channel yet."));
+            empty.add_css_class("dim-label");
+            empty.add_css_class("caption");
+            empty.set_margin_top(24);
+            ctx.widgets.messages_box.append(&empty);
+        }
     } else {
-        let positions = classify_message_positions(&snapshot.messages);
-        let watermarks = snapshot
-            .selected_channel_id
-            .as_deref()
-            .map(|ch| snapshot.watermark_readers_by_message(ch))
-            .unwrap_or_default();
-        let latest_read_outgoing_idx = snapshot.messages.iter().rposition(|m| {
+        let positions = classify_message_positions(&timeline);
+        let watermarks = if is_dm_view {
+            HashMap::new()
+        } else {
+            snapshot
+                .selected_channel_id
+                .as_deref()
+                .map(|ch| snapshot.watermark_readers_by_message(ch))
+                .unwrap_or_default()
+        };
+        let latest_read_outgoing_idx = timeline.iter().rposition(|m| {
             !m.is_system
                 && !m.is_direct
                 && m.is_local
@@ -6723,7 +7484,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                     .as_deref()
                     .is_some_and(|sid| watermarks.contains_key(sid))
         });
-        let latest_read_dm_outgoing_idx = snapshot.messages.iter().rposition(|m| {
+        let latest_read_dm_outgoing_idx = timeline.iter().rposition(|m| {
             !m.is_system
                 && m.is_direct
                 && m.is_local
@@ -6734,9 +7495,9 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         let locale = ctx.reader_locale;
         let mut prev: Option<&ChannelMessage> = None;
         let mut prev_non_system: Option<&ChannelMessage> = None;
-        let mut next_seen = HashSet::with_capacity(snapshot.messages.len());
+        let mut next_seen = HashSet::with_capacity(timeline.len());
 
-        for (idx, msg) in snapshot.messages.iter().enumerate() {
+        for (idx, msg) in timeline.iter().enumerate() {
             next_seen.insert(msg.id);
             let is_new_msg = should_animate_new && !prev_seen.contains(&msg.id);
 
@@ -6858,6 +7619,15 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                         pill.append(&avatar_badge);
                         pill.append(&name_lbl);
                         pill.append(&time_lbl);
+                        if snapshot.local_identity.as_deref() != Some(msg.sender_identity.as_str())
+                        {
+                            attach_sender_dm_context_menu(
+                                ctx,
+                                &pill,
+                                &msg.sender_identity,
+                                &msg.sender_display_name,
+                            );
+                        }
                     }
                     group.append(&pill);
                 }
@@ -6872,8 +7642,9 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
 
             if !msg.body.is_empty() {
                 let shows_tail = position.effective_shows_tail(!valid_ids.is_empty());
-                let bubble_row =
-                    build_message_bubble_row(ctx, msg, position, shows_tail, is_dark, is_rtl);
+                let bubble_row = build_message_bubble_row(
+                    ctx, snapshot, msg, position, shows_tail, is_dark, is_rtl,
+                );
                 if is_new_msg {
                     bubble_row.add_css_class(if msg.is_local {
                         "mumbo-msg-enter-outgoing"
@@ -7029,13 +7800,9 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                     }
                 } else if msg.is_local {
                     let reader_count = snapshot.channel_read_cursor_summary(&msg.channel_id, msg);
-                    if let Some(caption_text) = resolve_delivery_caption_with_receipts(
-                        &snapshot.messages,
-                        idx,
-                        false,
-                        reader_count,
-                    )
-                    .label()
+                    if let Some(caption_text) =
+                        resolve_delivery_caption_with_receipts(&timeline, idx, false, reader_count)
+                            .label()
                     {
                         let caption = gtk::Label::new(Some(&caption_text));
                         caption.add_css_class("mumbo-delivery-caption");
@@ -7095,13 +7862,9 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                     }
                 } else {
                     let reader_count = snapshot.channel_read_cursor_summary(&msg.channel_id, msg);
-                    if let Some(caption_text) = resolve_delivery_caption_with_receipts(
-                        &snapshot.messages,
-                        idx,
-                        false,
-                        reader_count,
-                    )
-                    .label()
+                    if let Some(caption_text) =
+                        resolve_delivery_caption_with_receipts(&timeline, idx, false, reader_count)
+                            .label()
                     {
                         let caption = gtk::Label::new(Some(&caption_text));
                         caption.add_css_class("mumbo-delivery-caption");
@@ -7123,7 +7886,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         // on message receipt / timeline load. Do NOT enqueue before join token is ready.
         let mut eager_ids: Vec<String> = Vec::new();
         let mut eager_seen: HashSet<String> = HashSet::new();
-        for msg in snapshot.messages.iter().rev() {
+        for msg in timeline.iter().rev() {
             for att_id in &msg.attachment_ids {
                 if is_valid_attachment_id(att_id) && eager_seen.insert(att_id.clone()) {
                     eager_ids.push(att_id.clone());
@@ -7179,12 +7942,20 @@ fn compute_messages_signature(
     has_join_token: bool,
     locale: ReaderLocale,
 ) -> String {
+    let dm_peer = snapshot
+        .active_direct_target
+        .as_ref()
+        .map(|t| t.identity.as_str())
+        .unwrap_or("");
+    let count = snapshot.current_timeline_messages().len();
     format!(
-        "{:?}|{}|{}|{}|{}",
+        "{:?}|{}|{}|{}|{}|{}|{}",
         snapshot.selected_channel_id,
+        dm_peer,
         has_join_token,
         snapshot.event_sequence_applied,
-        snapshot.messages.len(),
+        count,
+        snapshot.ignored_identities.len(),
         snapshot.messages_read_receipt_signature(locale),
     )
 }
@@ -7216,6 +7987,7 @@ fn show_attachment_toast(ctx: &Rc<UiContext>, title: &str, message: &str) {
 
 fn build_message_bubble_row(
     ctx: &Rc<UiContext>,
+    snapshot: &SessionSnapshot,
     msg: &ChannelMessage,
     position: BubblePosition,
     shows_tail: bool,
@@ -7234,15 +8006,81 @@ fn build_message_bubble_row(
     hover_time.set_valign(gtk::Align::End);
     hover_time.set_margin_bottom(3);
 
+    let local_id = snapshot.local_identity.as_deref().unwrap_or("");
+    let is_mentioned_self_or_all = if !msg.is_local && !msg.is_direct && !local_id.is_empty() {
+        let core_msg = mumbo_core::ChatMessage {
+            id: msg.server_id.clone().unwrap_or_default(),
+            seq: msg.seq.unwrap_or(0),
+            client_msg_id: msg.client_msg_id.clone().unwrap_or_default(),
+            scope: mumbo_core::MessageScope::Channel,
+            channel_id: Some(msg.channel_id.clone()),
+            sender_identity: msg.sender_identity.clone(),
+            sender_display_name: Some(msg.sender_display_name.clone()),
+            recipient_identity: None,
+            body: msg.body.clone(),
+            format: mumbo_core::MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: msg.attachment_ids.clone(),
+            mention_identities: msg.mention_identities.clone(),
+            mention_all: msg.mention_all,
+            created_at: msg.timestamp_label.clone(),
+        };
+        is_message_mentioning_user(&core_msg, local_id)
+    } else {
+        false
+    };
+
     let bubble_overlay = gtk::Overlay::new();
-    let bubble = gtk::Label::new(Some(&msg.body));
+    let bubble = gtk::Label::new(None);
     bubble.set_wrap(true);
     bubble.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     bubble.set_selectable(true);
+    bubble.set_track_visited_links(false);
     bubble.set_xalign(0.0);
-    bubble.add_css_class(if msg.is_direct {
-        "mumbo-msg-dm"
-    } else if msg.is_local {
+
+    let has_structured_mentions =
+        !msg.mention_identities.is_empty() || (!msg.is_direct && msg.mention_all);
+    if has_structured_mentions {
+        let markup = build_mention_pango_markup(
+            &msg.body,
+            &msg.mention_identities,
+            !msg.is_direct && msg.mention_all,
+            local_id,
+            msg.is_local,
+            is_dark,
+        );
+        bubble.set_markup(&markup);
+        let ctx_link = Rc::clone(ctx);
+        let bubble_weak = bubble.downgrade();
+        bubble.connect_activate_link(move |_, uri| {
+            if let Some(target_id) = uri.strip_prefix("mumbo-mention://user/") {
+                if let Some(anchor) = bubble_weak.upgrade() {
+                    let snap = ctx_link.latest_snapshot.borrow().clone();
+                    let disp = snap
+                        .presence
+                        .iter()
+                        .find(|p| p.identity == target_id)
+                        .map(|p| p.display_name.clone())
+                        .or_else(|| {
+                            snap.direct_conversations
+                                .iter()
+                                .find(|c| c.peer_identity == target_id)
+                                .and_then(|c| c.peer_display_name.clone())
+                        })
+                        .unwrap_or_else(|| target_id.to_string());
+                    present_user_profile_popover(&ctx_link, &anchor, target_id, &disp);
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+    } else {
+        bubble.set_text(&msg.body);
+    }
+
+    // Dedicated 1:1 DM thread uses standard iMessage blue/gray bubbles (matching Apple #572).
+    bubble.add_css_class(if msg.is_local {
         "mumbo-msg-outgoing"
     } else {
         "mumbo-msg-incoming"
@@ -7252,6 +8090,9 @@ fn build_message_bubble_row(
     } else {
         "mumbo-bubble-incoming"
     });
+    if is_mentioned_self_or_all {
+        bubble.add_css_class("mumbo-msg-mention-highlight");
+    }
     bubble.add_css_class(position.css_class());
     if is_rtl {
         bubble.add_css_class("mumbo-msg-rtl");
@@ -7274,7 +8115,7 @@ fn build_message_bubble_row(
 
     if shows_tail {
         let physical_right = (msg.is_local && !is_rtl) || (!msg.is_local && is_rtl);
-        let tail = build_bubble_tail_area(physical_right, msg.is_local, msg.is_direct, is_dark);
+        let tail = build_bubble_tail_area(physical_right, msg.is_local, false, is_dark);
         tail.set_halign(if msg.is_local {
             gtk::Align::End
         } else {
@@ -9393,7 +10234,7 @@ fn apply_sse_event_and_emit(
     bearer_token: Option<&str>,
     event: &DecodedSseEvent,
 ) {
-    let snapshot = match session.lock() {
+    let (snapshot, mention_toast) = match session.lock() {
         Ok(mut guard) => {
             if !guard.is_connected()
                 || guard.connection_epoch() != epoch
@@ -9407,13 +10248,23 @@ fn apply_sse_event_and_emit(
             if !guard.apply_sse_event(event) {
                 return;
             }
-            guard.snapshot()
+            let notif = guard.drain_mention_notifications().into_iter().next();
+            let toast = notif.map(|n| ToastMessage {
+                title: if n.is_mention_all {
+                    format!("{} mentioned @all", n.sender_display_name)
+                } else {
+                    format!("{} mentioned you", n.sender_display_name)
+                },
+                message: String::new(),
+                severity: ToastSeverity::Info,
+            });
+            (guard.snapshot(), toast)
         }
         Err(_) => return,
     };
     let _ = tx.send(UiUpdate {
         snapshot,
-        toast: None,
+        toast: mention_toast,
     });
 }
 
@@ -9689,4 +10540,843 @@ fn spawn_debug_mcp_bridge() -> Option<mumbo_core::mcp_http::McpHttpBridgeHandle>
             None
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Mentions (`@user` / `@all`) & 1:1 Direct Messaging UI Helpers (#574)
+// Replicates docs/ui-reference/mentions-and-direct-messages/ (Apple #570/#572).
+// ---------------------------------------------------------------------------
+
+fn char_index_to_byte(text: &str, char_pos: i32) -> usize {
+    if char_pos <= 0 {
+        return 0;
+    }
+    text.char_indices()
+        .nth(char_pos as usize)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len())
+}
+
+fn build_mention_pango_markup(
+    body: &str,
+    mention_identities: &[String],
+    mention_all: bool,
+    local_identity: &str,
+    is_outgoing: bool,
+    is_dark: bool,
+) -> String {
+    let tokens = tokenize_message_mentions(body, mention_identities, mention_all);
+    let mut out = String::with_capacity(body.len() + 64);
+    for token in tokens {
+        match token {
+            MentionToken::Plain(plain) => {
+                out.push_str(&glib::markup_escape_text(&plain));
+            }
+            MentionToken::MentionAll(raw) => {
+                let escaped = glib::markup_escape_text(&raw);
+                if is_outgoing {
+                    // White on darkened blue pill (`#0864C2`) approximates black@24% over #0A84FF (>= 5.5:1 WCAG AA).
+                    out.push_str(&format!(
+                        "<span background=\"#0864C2\" foreground=\"#FFFFFF\" weight=\"bold\"> {escaped} </span>"
+                    ));
+                } else {
+                    let (fg, bg) = if is_dark {
+                        ("#FCD34D", "#4B3B16")
+                    } else {
+                        ("#92400E", "#FEF3C7")
+                    };
+                    out.push_str(&format!(
+                        "<span background=\"{bg}\" foreground=\"{fg}\" weight=\"bold\"> {escaped} </span>"
+                    ));
+                }
+            }
+            MentionToken::MentionUser { raw, identity } => {
+                let escaped_raw = glib::markup_escape_text(&raw);
+                let escaped_id = glib::markup_escape_text(&identity);
+                let is_self = !local_identity.is_empty() && identity == local_identity;
+                let href = format!("mumbo-mention://user/{escaped_id}");
+                if is_outgoing {
+                    out.push_str(&format!(
+                        "<a href=\"{href}\"><span background=\"#0864C2\" foreground=\"#FFFFFF\" weight=\"bold\"> {escaped_raw} </span></a>"
+                    ));
+                } else if is_self {
+                    let (fg, bg) = if is_dark {
+                        ("#FCD34D", "#4B3B16")
+                    } else {
+                        ("#92400E", "#FEF3C7")
+                    };
+                    out.push_str(&format!(
+                        "<a href=\"{href}\"><span background=\"{bg}\" foreground=\"{fg}\" weight=\"bold\"> {escaped_raw} </span></a>"
+                    ));
+                } else {
+                    let (fg, bg) = if is_dark {
+                        ("#93C5FD", "#1F354D")
+                    } else {
+                        ("#1D4ED8", "#DDEAF7")
+                    };
+                    out.push_str(&format!(
+                        "<a href=\"{href}\"><span background=\"{bg}\" foreground=\"{fg}\" weight=\"bold\"> {escaped_raw} </span></a>"
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_mention_users(snapshot: &SessionSnapshot) -> Vec<MentionUserInfo> {
+    let active_ch = snapshot.selected_channel_id.as_deref();
+    let mut by_id: HashMap<String, MentionUserInfo> = HashMap::new();
+    for p in &snapshot.presence {
+        let id = p.identity.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let in_ch = active_ch == Some(p.channel_id.as_str());
+        let entry = by_id
+            .entry(id.to_string())
+            .or_insert_with(|| MentionUserInfo {
+                identity: id.to_string(),
+                display_name: p.display_name.clone(),
+                alias: snapshot.social_aliases.get(id).cloned(),
+                is_in_active_channel: in_ch,
+                is_online: true,
+                is_recent_sender: false,
+                is_ignored: snapshot.is_ignored(id),
+            });
+        entry.is_in_active_channel |= in_ch;
+        entry.is_online = true;
+    }
+    for msg in &snapshot.messages {
+        if msg.is_system {
+            continue;
+        }
+        let id = msg.sender_identity.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let entry = by_id
+            .entry(id.to_string())
+            .or_insert_with(|| MentionUserInfo {
+                identity: id.to_string(),
+                display_name: msg.sender_display_name.clone(),
+                alias: snapshot.social_aliases.get(id).cloned(),
+                is_in_active_channel: false,
+                is_online: false,
+                is_recent_sender: true,
+                is_ignored: snapshot.is_ignored(id),
+            });
+        entry.is_recent_sender = true;
+    }
+    for conv in &snapshot.direct_conversations {
+        let id = conv.peer_identity.trim();
+        if id.is_empty() {
+            continue;
+        }
+        by_id
+            .entry(id.to_string())
+            .or_insert_with(|| MentionUserInfo {
+                identity: id.to_string(),
+                display_name: conv
+                    .peer_display_name
+                    .clone()
+                    .unwrap_or_else(|| id.to_string()),
+                alias: snapshot.social_aliases.get(id).cloned(),
+                is_in_active_channel: false,
+                is_online: false,
+                is_recent_sender: false,
+                is_ignored: snapshot.is_ignored(id),
+            });
+    }
+    by_id.into_values().collect()
+}
+
+fn rebuild_mention_popover(ctx: &Rc<UiContext>) {
+    while let Some(child) = ctx.widgets.mention_list_box.first_child() {
+        ctx.widgets.mention_list_box.remove(&child);
+    }
+    let (is_open, candidates, selected_idx) = {
+        let ms = ctx.mention_state.borrow();
+        (ms.is_open(), ms.candidates().to_vec(), ms.selected_index())
+    };
+    if !is_open {
+        ctx.widgets.mention_popover_card.set_visible(false);
+        return;
+    }
+
+    let snap = ctx.latest_snapshot.borrow().clone();
+    let locale = ctx.reader_locale;
+    for (idx, cand) in candidates.iter().enumerate() {
+        let row_btn = gtk::Button::new();
+        row_btn.add_css_class("flat");
+        row_btn.add_css_class("mumbo-mention-row");
+        if idx == selected_idx {
+            row_btn.add_css_class("mumbo-mention-row-selected");
+        }
+        let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        hbox.set_valign(gtk::Align::Center);
+
+        if cand.is_all {
+            let icon = gtk::Label::new(Some("@"));
+            icon.add_css_class("mumbo-mention-all-icon");
+            icon.set_size_request(MENTION_POPOVER_AVATAR_SIZE, MENTION_POPOVER_AVATAR_SIZE);
+            icon.set_halign(gtk::Align::Center);
+            icon.set_valign(gtk::Align::Center);
+            hbox.append(&icon);
+
+            let col = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            col.set_hexpand(true);
+            let title = gtk::Label::new(Some("@all"));
+            title.add_css_class("heading");
+            title.set_xalign(0.0);
+            let sub = gtk::Label::new(Some(mention_all_subtitle(locale)));
+            sub.add_css_class("caption");
+            sub.add_css_class("dim-label");
+            sub.set_xalign(0.0);
+            col.append(&title);
+            col.append(&sub);
+            hbox.append(&col);
+
+            let tag = gtk::Label::new(Some("@all"));
+            tag.add_css_class("caption");
+            tag.add_css_class("dim-label");
+            hbox.append(&tag);
+            row_btn.update_property(&[gtk::accessible::Property::Label("Mention everyone (@all)")]);
+        } else {
+            let avatar = build_reader_avatar_widget(
+                ctx,
+                &snap,
+                &cand.identity,
+                &cand.display_name,
+                None,
+                None,
+                MENTION_POPOVER_AVATAR_SIZE,
+                true,
+            );
+            hbox.append(&avatar);
+
+            let name_lbl = gtk::Label::new(Some(&cand.display_name));
+            name_lbl.add_css_class("heading");
+            name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            hbox.append(&name_lbl);
+
+            let handle_lbl = gtk::Label::new(Some(&format!("@{}", cand.identity)));
+            handle_lbl.add_css_class("caption");
+            handle_lbl.add_css_class("dim-label");
+            handle_lbl.set_hexpand(true);
+            handle_lbl.set_xalign(0.0);
+            hbox.append(&handle_lbl);
+
+            if cand.is_in_active_channel {
+                let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                dot.add_css_class("mumbo-mention-online-dot");
+                dot.set_valign(gtk::Align::Center);
+                hbox.append(&dot);
+            }
+            let a11y = format!("{}, @{}", cand.display_name, cand.identity);
+            row_btn.update_property(&[gtk::accessible::Property::Label(&a11y)]);
+        }
+
+        row_btn.set_child(Some(&hbox));
+        let ctx_c = Rc::clone(ctx);
+        row_btn.connect_clicked(move |_| {
+            accept_selected_mention(&ctx_c, Some(idx));
+        });
+        ctx.widgets.mention_list_box.append(&row_btn);
+    }
+
+    ctx.widgets.mention_popover_card.set_visible(true);
+}
+
+fn accept_selected_mention(ctx: &Rc<UiContext>, explicit_idx: Option<usize>) {
+    let text = ctx.widgets.message_entry.text().to_string();
+    let accepted = {
+        let mut ms = ctx.mention_state.borrow_mut();
+        match explicit_idx {
+            Some(i) => ms.accept_index(&text, i),
+            None => ms.accept_selected(&text),
+        }
+    };
+    if let Some((next_text, next_cursor_byte)) = accepted {
+        let char_pos = next_text[..next_cursor_byte.min(next_text.len())]
+            .chars()
+            .count() as i32;
+        ctx.syncing_mention_entry.set(true);
+        ctx.widgets.message_entry.set_text(&next_text);
+        ctx.widgets.message_entry.set_position(char_pos);
+        ctx.syncing_mention_entry.set(false);
+        ctx.widgets.message_entry.grab_focus();
+    }
+    rebuild_mention_popover(ctx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dm_avatar_with_presence(
+    ctx: &Rc<UiContext>,
+    snapshot: &SessionSnapshot,
+    user_id: &str,
+    display_name: &str,
+    has_avatar: Option<bool>,
+    avatar_etag: Option<&str>,
+    size_px: i32,
+    is_online: bool,
+) -> gtk::Overlay {
+    let overlay = gtk::Overlay::new();
+    overlay.set_size_request(size_px, size_px);
+    overlay.set_valign(gtk::Align::Center);
+    let avatar = build_reader_avatar_widget(
+        ctx,
+        snapshot,
+        user_id,
+        display_name,
+        has_avatar,
+        avatar_etag,
+        size_px,
+        false,
+    );
+    overlay.set_child(Some(&avatar));
+    if is_online {
+        let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        dot.add_css_class("mumbo-dm-online-dot");
+        dot.set_size_request(DM_ONLINE_DOT_SIZE, DM_ONLINE_DOT_SIZE);
+        dot.set_halign(gtk::Align::End);
+        dot.set_valign(gtk::Align::End);
+        dot.set_can_target(false);
+        overlay.add_overlay(&dot);
+        overlay.set_clip_overlay(&dot, false);
+    }
+    overlay
+}
+
+fn rebuild_dm_inbox_section(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    let locale = ctx.reader_locale;
+    ctx.widgets
+        .dm_header_title
+        .set_text(dm_section_title(locale));
+    ctx.widgets
+        .dm_header_chevron
+        .set_icon_name(Some(if snapshot.dm_section_expanded {
+            "pan-down-symbolic"
+        } else {
+            "pan-end-symbolic"
+        }));
+
+    let total_unread = snapshot.total_direct_unread_count();
+    if !snapshot.dm_section_expanded && total_unread > 0 {
+        if let Some(text) = format_unread_badge(total_unread) {
+            ctx.widgets.dm_header_unread_badge.set_text(&text);
+            ctx.widgets.dm_header_unread_badge.update_property(&[
+                gtk::accessible::Property::Label(&dm_unread_a11y_label(total_unread, locale)),
+            ]);
+            ctx.widgets.dm_header_unread_badge.set_visible(true);
+        }
+    } else {
+        ctx.widgets.dm_header_unread_badge.set_visible(false);
+    }
+
+    while let Some(child) = ctx.widgets.dm_list_box.first_child() {
+        ctx.widgets.dm_list_box.remove(&child);
+    }
+    ctx.widgets
+        .dm_list_box
+        .set_visible(snapshot.dm_section_expanded);
+    if !snapshot.dm_section_expanded {
+        return;
+    }
+
+    let visible_convs: Vec<_> = snapshot
+        .direct_conversations
+        .iter()
+        .filter(|c| !snapshot.is_ignored(&c.peer_identity))
+        .collect();
+    if visible_convs.is_empty() {
+        let empty = gtk::Label::new(Some(dm_empty_inbox_label(locale)));
+        empty.add_css_class("caption");
+        empty.add_css_class("dim-label");
+        empty.set_xalign(0.0);
+        empty.set_margin_start(10);
+        empty.set_margin_top(4);
+        empty.set_margin_bottom(4);
+        ctx.widgets.dm_list_box.append(&empty);
+        return;
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let active_peer = snapshot
+        .active_direct_target
+        .as_ref()
+        .map(|t| t.identity.as_str());
+    let local_id = snapshot.local_identity.as_deref().unwrap_or("");
+
+    for conv in visible_convs {
+        let display_name = conv
+            .peer_display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(conv.peer_identity.as_str());
+        let is_online = snapshot.is_identity_online(&conv.peer_identity);
+        let is_selected = active_peer == Some(conv.peer_identity.as_str());
+        let unread = snapshot
+            .direct_unread_counts
+            .get(&conv.peer_identity)
+            .copied()
+            .unwrap_or(conv.unread_count as u64);
+
+        let btn = gtk::Button::new();
+        btn.add_css_class("flat");
+        btn.add_css_class("mumbo-dm-row");
+        if is_selected {
+            btn.add_css_class("mumbo-dm-row-selected");
+        }
+
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let avatar = build_dm_avatar_with_presence(
+            ctx,
+            snapshot,
+            &conv.peer_identity,
+            display_name,
+            conv.peer_has_avatar,
+            conv.peer_avatar_etag.as_deref(),
+            DM_ROW_AVATAR_SIZE,
+            is_online,
+        );
+        row.append(&avatar);
+
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        col.set_hexpand(true);
+        col.set_valign(gtk::Align::Center);
+
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let name_lbl = gtk::Label::new(Some(display_name));
+        name_lbl.add_css_class("heading");
+        name_lbl.set_xalign(0.0);
+        name_lbl.set_hexpand(true);
+        name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        top.append(&name_lbl);
+
+        let rel_time = format_dm_relative_time(&conv.last_message_at, now_ms);
+        if !rel_time.is_empty() {
+            let time_lbl = gtk::Label::new(Some(&rel_time));
+            time_lbl.add_css_class("mumbo-dm-time");
+            top.append(&time_lbl);
+        }
+        col.append(&top);
+
+        let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let from_self = !local_id.is_empty() && conv.last_message_sender_identity == local_id;
+        let preview = format_dm_preview(
+            &conv.last_message_preview,
+            conv.last_message_preview == "[Image]",
+            from_self,
+            locale,
+        );
+        let preview_lbl = gtk::Label::new(Some(&preview));
+        preview_lbl.add_css_class("mumbo-dm-preview");
+        preview_lbl.set_xalign(0.0);
+        preview_lbl.set_hexpand(true);
+        preview_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        bottom.append(&preview_lbl);
+
+        if unread > 0 && !is_selected {
+            if let Some(badge_text) = format_unread_badge(unread) {
+                let badge = gtk::Label::new(Some(&badge_text));
+                badge.add_css_class("mumbo-dm-unread-badge");
+                badge.set_size_request(DM_BADGE_MIN_WIDTH, DM_BADGE_HEIGHT);
+                badge.set_valign(gtk::Align::Center);
+                bottom.append(&badge);
+            }
+        }
+        col.append(&bottom);
+        row.append(&col);
+        btn.set_child(Some(&row));
+
+        let ctx_o = Rc::clone(ctx);
+        let peer_o = conv.peer_identity.clone();
+        let name_o = display_name.to_string();
+        btn.connect_clicked(move |_| {
+            open_direct_message_view(&ctx_o, &peer_o, Some(&name_o));
+        });
+        ctx.widgets.dm_list_box.append(&btn);
+    }
+}
+
+fn rebuild_dm_picker_popover(ctx: &Rc<UiContext>, pop: &gtk::Popover) {
+    let locale = ctx.reader_locale;
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    body.set_size_request(DM_PICKER_WIDTH, -1);
+    body.set_margin_start(12);
+    body.set_margin_end(12);
+    body.set_margin_top(12);
+    body.set_margin_bottom(12);
+
+    let title = gtk::Label::new(Some(dm_new_title(locale)));
+    title.add_css_class("title-4");
+    title.set_xalign(0.0);
+    body.append(&title);
+
+    let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some(dm_search_placeholder(locale)));
+    search.add_css_class("mumbo-search-capsule");
+    body.append(&search);
+
+    body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+    let list_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_max_content_height(DM_PICKER_MAX_HEIGHT - 96);
+    scroll.set_propagate_natural_height(true);
+    scroll.set_child(Some(&list_box));
+    body.append(&scroll);
+
+    let populate = {
+        let ctx_p = Rc::clone(ctx);
+        let list_ref = list_box.clone();
+        let pop_ref = pop.clone();
+        move |query: &str| {
+            while let Some(child) = list_ref.first_child() {
+                list_ref.remove(&child);
+            }
+            let snap = ctx_p.latest_snapshot.borrow().clone();
+            let users = collect_mention_users(&snap);
+            let filtered = filter_dm_picker_users(&users, query, snap.local_identity.as_deref());
+            if filtered.is_empty() {
+                let empty = gtk::Label::new(Some(dm_no_matching_people_label(locale)));
+                empty.add_css_class("caption");
+                empty.add_css_class("dim-label");
+                empty.set_margin_top(12);
+                empty.set_margin_bottom(12);
+                list_ref.append(&empty);
+                return;
+            }
+            for u in filtered {
+                let row_btn = gtk::Button::new();
+                row_btn.add_css_class("flat");
+                row_btn.add_css_class("mumbo-dm-row");
+                row_btn.set_size_request(-1, DM_PICKER_ROW_HEIGHT);
+                let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let disp = u.effective_display_name().to_string();
+                let avatar = build_dm_avatar_with_presence(
+                    &ctx_p,
+                    &snap,
+                    &u.identity,
+                    &disp,
+                    None,
+                    None,
+                    DM_PICKER_AVATAR_SIZE,
+                    u.is_online,
+                );
+                hbox.append(&avatar);
+                let col = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                col.set_hexpand(true);
+                let name_lbl = gtk::Label::new(Some(&disp));
+                name_lbl.add_css_class("heading");
+                name_lbl.set_xalign(0.0);
+                name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                let handle = gtk::Label::new(Some(&format!("@{}", u.identity)));
+                handle.add_css_class("caption");
+                handle.add_css_class("dim-label");
+                handle.set_xalign(0.0);
+                col.append(&name_lbl);
+                col.append(&handle);
+                hbox.append(&col);
+                if u.is_ignored {
+                    let pill = gtk::Label::new(Some(dm_ignored_label(locale)));
+                    pill.add_css_class("mumbo-dm-ignored-pill");
+                    pill.set_valign(gtk::Align::Center);
+                    hbox.append(&pill);
+                }
+                row_btn.set_child(Some(&hbox));
+                let ctx_open = Rc::clone(&ctx_p);
+                let pop_close = pop_ref.clone();
+                let peer_id = u.identity.clone();
+                let peer_name = disp.clone();
+                row_btn.connect_clicked(move |_| {
+                    pop_close.popdown();
+                    open_direct_message_view(&ctx_open, &peer_id, Some(&peer_name));
+                });
+                list_ref.append(&row_btn);
+            }
+        }
+    };
+    populate("");
+    search.connect_search_changed(move |entry| {
+        populate(&entry.text());
+    });
+    pop.set_child(Some(&body));
+}
+
+fn open_direct_message_view(ctx: &Rc<UiContext>, peer_identity: &str, display_name: Option<&str>) {
+    close_profile_popover(ctx);
+    close_reader_inspector_popover(ctx);
+    ctx.mention_state.borrow_mut().reset();
+    rebuild_mention_popover(ctx);
+    let snap = if let Ok(mut guard) = ctx.session.lock() {
+        if !guard.open_direct_message(peer_identity, display_name) {
+            return;
+        }
+        guard.snapshot()
+    } else {
+        return;
+    };
+    apply_snapshot(ctx, snap);
+}
+
+fn close_direct_message_view(ctx: &Rc<UiContext>) {
+    close_profile_popover(ctx);
+    close_reader_inspector_popover(ctx);
+    ctx.mention_state.borrow_mut().reset();
+    rebuild_mention_popover(ctx);
+    let snap = if let Ok(mut guard) = ctx.session.lock() {
+        guard.close_direct_message();
+        guard.snapshot()
+    } else {
+        return;
+    };
+    apply_snapshot(ctx, snap);
+}
+
+fn close_profile_popover(ctx: &Rc<UiContext>) {
+    if let Some(pop) = ctx.profile_popover.borrow_mut().take() {
+        pop.popdown();
+        if pop.parent().is_some() {
+            pop.unparent();
+        }
+    }
+}
+
+fn present_user_profile_popover(
+    ctx: &Rc<UiContext>,
+    anchor: &impl IsA<gtk::Widget>,
+    user_id: &str,
+    display_name: &str,
+) {
+    close_profile_popover(ctx);
+    let snap = ctx.latest_snapshot.borrow().clone();
+    let is_self = snap.local_identity.as_deref() == Some(user_id);
+    let is_ignored = snap.is_ignored(user_id);
+    let locale = ctx.reader_locale;
+
+    let pop = gtk::Popover::new();
+    pop.set_parent(anchor);
+    pop.set_autohide(true);
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    body.add_css_class("mumbo-profile-popover-body");
+    body.set_size_request(PROFILE_POPOVER_WIDTH, -1);
+
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let avatar =
+        build_reader_avatar_widget(ctx, &snap, user_id, display_name, None, None, 48, false);
+    header.append(&avatar);
+    let info_col = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    info_col.set_valign(gtk::Align::Center);
+    let name_lbl = gtk::Label::new(Some(display_name));
+    name_lbl.add_css_class("title-4");
+    name_lbl.set_xalign(0.0);
+    let handle_lbl = gtk::Label::new(Some(&format!("@{user_id}")));
+    handle_lbl.add_css_class("caption");
+    handle_lbl.add_css_class("dim-label");
+    handle_lbl.set_xalign(0.0);
+    info_col.append(&name_lbl);
+    info_col.append(&handle_lbl);
+    header.append(&info_col);
+    body.append(&header);
+
+    if !is_self {
+        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+
+        let msg_btn = gtk::Button::with_label(dm_action_label(locale));
+        msg_btn.add_css_class("suggested-action");
+        let ctx_m = Rc::clone(ctx);
+        let id_m = user_id.to_string();
+        let name_m = display_name.to_string();
+        let pop_m = pop.clone();
+        msg_btn.connect_clicked(move |_| {
+            pop_m.popdown();
+            open_direct_message_view(&ctx_m, &id_m, Some(&name_m));
+        });
+        actions.append(&msg_btn);
+
+        let ignore_lbl = if is_ignored {
+            match locale {
+                ReaderLocale::En => "Unignore",
+                ReaderLocale::ZhHans => "取消忽略",
+            }
+        } else {
+            match locale {
+                ReaderLocale::En => "Ignore",
+                ReaderLocale::ZhHans => "忽略",
+            }
+        };
+        let ignore_btn = gtk::Button::with_label(ignore_lbl);
+        let ctx_i = Rc::clone(ctx);
+        let id_i = user_id.to_string();
+        let pop_i = pop.clone();
+        ignore_btn.connect_clicked(move |_| {
+            if let Ok(mut guard) = ctx_i.session.lock() {
+                guard.set_identity_ignored(&id_i, !is_ignored);
+                let next_snap = guard.snapshot();
+                drop(guard);
+                apply_snapshot(&ctx_i, next_snap);
+            }
+            pop_i.popdown();
+        });
+        actions.append(&ignore_btn);
+        body.append(&actions);
+    }
+
+    pop.set_child(Some(&body));
+    let slot = Rc::clone(&ctx.profile_popover);
+    pop.connect_closed(move |p| {
+        let is_same = slot.borrow().as_ref() == Some(p);
+        if is_same {
+            slot.borrow_mut().take();
+        }
+        if p.parent().is_some() {
+            p.unparent();
+        }
+    });
+    *ctx.profile_popover.borrow_mut() = Some(pop.clone());
+    pop.popup();
+}
+
+fn attach_sender_dm_context_menu(
+    ctx: &Rc<UiContext>,
+    anchor: &impl IsA<gtk::Widget>,
+    sender_identity: &str,
+    sender_display_name: &str,
+) {
+    let right_click = gtk::GestureClick::new();
+    right_click.set_button(3);
+    let anchor_weak = anchor.downgrade();
+    let ctx_m = Rc::clone(ctx);
+    let id_m = sender_identity.to_string();
+    let name_m = sender_display_name.to_string();
+    right_click.connect_pressed(move |_, _, x, y| {
+        let Some(target) = anchor_weak.upgrade() else {
+            return;
+        };
+        let pop = gtk::Popover::new();
+        pop.set_parent(&target);
+        pop.set_has_arrow(false);
+        pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        menu_box.set_margin_start(6);
+        menu_box.set_margin_end(6);
+        menu_box.set_margin_top(6);
+        menu_box.set_margin_bottom(6);
+        let dm_btn = make_overflow_menu_button(dm_action_label(ctx_m.reader_locale), false);
+        let ctx_o = Rc::clone(&ctx_m);
+        let id_o = id_m.clone();
+        let name_o = name_m.clone();
+        let pop_o = pop.clone();
+        dm_btn.connect_clicked(move |_| {
+            pop_o.popdown();
+            open_direct_message_view(&ctx_o, &id_o, Some(&name_o));
+        });
+        menu_box.append(&dm_btn);
+        pop.set_child(Some(&menu_box));
+        pop.connect_closed(|p| {
+            p.unparent();
+        });
+        pop.popup();
+    });
+    anchor.add_controller(right_click);
+}
+
+fn fetch_direct_conversations_async(ctx: &Rc<UiContext>) {
+    let (client, token, epoch, scope_gen, server_key, identity, request_gen) =
+        match ctx.session.lock() {
+            Ok(g) => {
+                let (Some(c), Some(tok)) =
+                    (g.api_client(), g.active_join_token().map(str::to_string))
+                else {
+                    return;
+                };
+                (
+                    c,
+                    tok,
+                    g.connection_epoch(),
+                    g.session_scope_generation(),
+                    g.server_key(),
+                    g.local_identity().map(str::to_string),
+                    g.direct_conversations_mutation_generation(),
+                )
+            }
+            Err(_) => return,
+        };
+    let session = Arc::clone(&ctx.session);
+    let tx = ctx.tx.clone();
+    std::thread::spawn(move || {
+        let Ok(resp) = client.list_direct_conversations(&token, Some(50)) else {
+            return;
+        };
+        if let Ok(mut guard) = session.lock() {
+            if !guard.is_connected()
+                || guard.connection_epoch() != epoch
+                || guard.session_scope_generation() != scope_gen
+                || guard.server_key() != server_key
+                || guard.local_identity().map(str::to_string) != identity
+                || guard.active_join_token().map(str::to_string).as_deref() != Some(token.as_str())
+            {
+                return;
+            }
+            if guard.apply_direct_conversations_snapshot(resp.conversations, request_gen) {
+                let _ = tx.send(UiUpdate {
+                    snapshot: guard.snapshot(),
+                    toast: None,
+                });
+            }
+        }
+    });
+}
+
+fn fetch_direct_history_async(ctx: &Rc<UiContext>, peer_identity: String) {
+    let (client, token, epoch, scope_gen, server_key, identity) = match ctx.session.lock() {
+        Ok(g) => {
+            let (Some(c), Some(tok)) = (g.api_client(), g.active_join_token().map(str::to_string))
+            else {
+                return;
+            };
+            (
+                c,
+                tok,
+                g.connection_epoch(),
+                g.session_scope_generation(),
+                g.server_key(),
+                g.local_identity().map(str::to_string),
+            )
+        }
+        Err(_) => return,
+    };
+    let session = Arc::clone(&ctx.session);
+    let tx = ctx.tx.clone();
+    std::thread::spawn(move || {
+        let Ok(resp) = client.list_direct_messages(&peer_identity, &token, None, Some(50)) else {
+            return;
+        };
+        if let Ok(mut guard) = session.lock() {
+            if !guard.is_connected()
+                || guard.connection_epoch() != epoch
+                || guard.session_scope_generation() != scope_gen
+                || guard.server_key() != server_key
+                || guard.local_identity().map(str::to_string) != identity
+                || guard.active_join_token().map(str::to_string).as_deref() != Some(token.as_str())
+            {
+                return;
+            }
+            if guard.apply_direct_history(&peer_identity, &resp) {
+                let _ = tx.send(UiUpdate {
+                    snapshot: guard.snapshot(),
+                    toast: None,
+                });
+            }
+        }
+    });
 }

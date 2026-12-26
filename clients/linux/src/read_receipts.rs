@@ -740,6 +740,8 @@ mod tests {
             reply_to_id: None,
             tree_root_id: None,
             attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: false,
             created_at: "2026-12-26T09:00:00Z".to_string(),
         }
     }

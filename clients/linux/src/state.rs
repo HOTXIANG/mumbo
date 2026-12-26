@@ -25,9 +25,9 @@ use crate::api::{
     channel_password_error, is_move_permission_denied, spawn_livekit_prewarm, ApiError,
     ChannelLiveResponse, ChannelPasswordError, ChannelReadCursorsResponse, ChannelReadSummary,
     ChannelsWithMetadata, CreateLoopbackSessionRequest, CreateWhipIngressResponse, DecodedSseEvent,
-    DirectMessageListResponse, DirectReadCursor, DirectReadCursorResponse, HttpTransport,
-    LiveStream, LiveStreamPreset, MoveChannelParticipantRequest, MoveChannelParticipantResponse,
-    MumboApiClient, PeerReadReceipt, ReadCursor, ReadCursorScope,
+    DirectConversation, DirectMessageListResponse, DirectReadCursor, DirectReadCursorResponse,
+    HttpTransport, LiveStream, LiveStreamPreset, MoveChannelParticipantRequest,
+    MoveChannelParticipantResponse, MumboApiClient, PeerReadReceipt, ReadCursor, ReadCursorScope,
 };
 pub use crate::api::{
     ChannelCapabilities, EffectivePermissions, ServerCapabilities, TokenServerTiming,
@@ -39,6 +39,7 @@ use crate::attachments::{
 pub use crate::chat_presentation::{
     default_sender_pill_metrics, sender_pill_metrics, SenderPillMetrics,
 };
+use crate::chat_presentation::{is_message_mentioning_user, sort_direct_conversations};
 use crate::hotkey::{
     probe_current_ptt_backend, GlobalHotkeyBinding, PttAction, PttBackend, PttHotkeyController,
     PttReleaseReason, PttSource,
@@ -310,6 +311,7 @@ pub struct AudioSettings {
     pub ptt_shortcut: String,
     pub appearance: AppearanceMode,
     pub close_to_tray: bool,
+    pub notify_chat_mention: bool,
 }
 
 impl Default for AudioSettings {
@@ -333,6 +335,7 @@ impl Default for AudioSettings {
             ptt_shortcut: DEFAULT_PTT_SHORTCUT.to_string(),
             appearance: AppearanceMode::System,
             close_to_tray: true,
+            notify_chat_mention: true,
         }
     }
 }
@@ -501,6 +504,32 @@ pub fn format_user_count(current: usize, max_users: i32) -> (String, bool) {
     }
 }
 
+/// Active 1:1 direct message peer selection. Redacts `identity` and `display_name`
+/// in [`std::fmt::Debug`] so private DM peers never leak into diagnostics/logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ActiveDirectTarget {
+    pub identity: String,
+    pub display_name: String,
+}
+
+impl std::fmt::Debug for ActiveDirectTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveDirectTarget")
+            .field("identity", &"<redacted>")
+            .field("display_name", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Non-DM mention notification event drained by the UI layer for toasts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionNotificationEvent {
+    pub channel_id: String,
+    pub message_id: String,
+    pub sender_display_name: String,
+    pub is_mention_all: bool,
+}
+
 /// Channel or system chat message rendered in the workspace messages pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelMessage {
@@ -518,6 +547,8 @@ pub struct ChannelMessage {
     pub is_direct: bool,
     pub direct_peer: Option<String>,
     pub attachment_ids: Vec<String>,
+    pub mention_identities: Vec<String>,
+    pub mention_all: bool,
 }
 
 /// Returns `true` when advancing a read cursor from `(current_id, current_seq)` to
@@ -1229,7 +1260,13 @@ pub struct SessionSnapshot {
     pub live_tracks: LiveTracksSnapshot,
     pub live_error: Option<String>,
     pub channel_unread_counts: HashMap<String, u64>,
+    pub channel_mention_counts: HashMap<String, u64>,
     pub direct_unread_counts: HashMap<String, u64>,
+    pub direct_conversations: Vec<DirectConversation>,
+    pub active_direct_target: Option<ActiveDirectTarget>,
+    pub direct_messages: Vec<ChannelMessage>,
+    pub dm_section_expanded: bool,
+    pub ignored_identities: HashSet<String>,
     pub channel_read_cursors: HashMap<String, Vec<ReadCursor>>,
     pub direct_peer_receipts: HashMap<String, PeerReadReceipt>,
     pub social_aliases: HashMap<String, String>,
@@ -1246,6 +1283,66 @@ impl SessionSnapshot {
             .get(channel_id)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Returns the unread `@` mention count for `channel_id`.
+    pub fn channel_mention_count(&self, channel_id: &str) -> u64 {
+        self.channel_mention_counts
+            .get(channel_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns total unread direct messages across all conversations.
+    pub fn total_direct_unread_count(&self) -> u64 {
+        let mut total = 0u64;
+        for (peer, count) in &self.direct_unread_counts {
+            if !self.ignored_identities.contains(peer) {
+                total = total.saturating_add(*count);
+            }
+        }
+        if total == 0 {
+            for conv in &self.direct_conversations {
+                if !self.ignored_identities.contains(&conv.peer_identity) {
+                    total = total.saturating_add(conv.unread_count as u64);
+                }
+            }
+        }
+        total
+    }
+
+    /// Returns `true` when `identity` is in the local ignore list.
+    pub fn is_ignored(&self, identity: &str) -> bool {
+        self.ignored_identities.contains(identity.trim())
+    }
+
+    /// Returns the active timeline messages strictly separated between channel
+    /// and dedicated 1:1 DM thread.
+    pub fn current_timeline_messages(&self) -> &[ChannelMessage] {
+        if self.active_direct_target.is_some() {
+            &self.direct_messages
+        } else {
+            &self.messages
+        }
+    }
+
+    /// Returns the display name of the currently selected channel (for `"Back to #<Channel>"`).
+    pub fn active_channel_name(&self) -> String {
+        if let Some(ch_id) = self.selected_channel_id.as_deref() {
+            if let Some(entry) = self.flat_channels.iter().find(|e| e.channel.id == ch_id) {
+                let name = entry.channel.name.trim();
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+        }
+        "General".to_string()
+    }
+
+    /// Returns `true` when `identity` appears online in server presence.
+    pub fn is_identity_online(&self, identity: &str) -> bool {
+        let id = identity.trim();
+        !id.is_empty() && self.presence.iter().any(|p| p.identity.trim() == id)
     }
 
     /// Returns whether the caller holds `move` ACL permission on `channel_id`
@@ -1373,6 +1470,8 @@ impl SessionSnapshot {
             reply_to_id: None,
             tree_root_id: None,
             attachment_ids: msg.attachment_ids.clone(),
+            mention_identities: msg.mention_identities.clone(),
+            mention_all: !msg.is_direct && msg.mention_all,
             created_at: msg.timestamp_label.clone(),
         })
     }
@@ -1832,12 +1931,20 @@ pub struct MumboSessionState {
     event_sequence_applied: u64,
     channel_read_cursors: HashMap<String, Vec<ReadCursor>>,
     channel_unread_counts: HashMap<String, u64>,
+    channel_mention_counts: HashMap<String, u64>,
     channel_read_summaries: HashMap<String, ChannelReadSummary>,
     last_reported_channel_cursor: HashMap<String, (String, Option<u64>)>,
     direct_self_cursors: HashMap<String, DirectReadCursor>,
     direct_peer_receipts: HashMap<String, PeerReadReceipt>,
     direct_unread_counts: HashMap<String, u64>,
     last_reported_direct_cursor: HashMap<String, (String, Option<u64>)>,
+    direct_messages_by_peer: HashMap<String, Vec<ChannelMessage>>,
+    direct_conversations: Vec<DirectConversation>,
+    direct_conversations_mutation_generation: u64,
+    active_direct_target: Option<ActiveDirectTarget>,
+    dm_section_expanded: bool,
+    ignored_identities: HashSet<String>,
+    pending_mention_notifications: Vec<MentionNotificationEvent>,
 }
 
 impl Drop for MumboSessionState {
@@ -1923,12 +2030,20 @@ impl MumboSessionState {
             event_sequence_applied: 0,
             channel_read_cursors: HashMap::new(),
             channel_unread_counts: HashMap::new(),
+            channel_mention_counts: HashMap::new(),
             channel_read_summaries: HashMap::new(),
             last_reported_channel_cursor: HashMap::new(),
             direct_self_cursors: HashMap::new(),
             direct_peer_receipts: HashMap::new(),
             direct_unread_counts: HashMap::new(),
             last_reported_direct_cursor: HashMap::new(),
+            direct_messages_by_peer: HashMap::new(),
+            direct_conversations: Vec::new(),
+            direct_conversations_mutation_generation: 0,
+            active_direct_target: None,
+            dm_section_expanded: true,
+            ignored_identities: HashSet::new(),
+            pending_mention_notifications: Vec::new(),
         }
     }
 
@@ -2111,7 +2226,427 @@ impl MumboSessionState {
     }
 
     pub fn set_selected_channel_id(&mut self, channel_id: Option<String>) {
+        if let Some(ref ch) = channel_id {
+            if self.active_direct_target.is_none() {
+                self.channel_mention_counts.remove(ch);
+            }
+        }
         self.selected_channel_id = channel_id;
+    }
+
+    /// Returns the monotonic mutation generation for the DM inbox so in-flight
+    /// `GET /api/v1/direct-messages` responses never overwrite newer SSE/optimistic rows.
+    pub fn direct_conversations_mutation_generation(&self) -> u64 {
+        self.direct_conversations_mutation_generation
+    }
+
+    /// Returns the currently focused 1:1 DM target, if any.
+    pub fn active_direct_target(&self) -> Option<&ActiveDirectTarget> {
+        self.active_direct_target.as_ref()
+    }
+
+    /// Returns stored direct messages for `peer_identity` (strictly separated from channels).
+    pub fn direct_messages_for_peer(&self, peer_identity: &str) -> &[ChannelMessage] {
+        self.direct_messages_by_peer
+            .get(peer_identity.trim())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Returns active sorted DM conversations.
+    pub fn direct_conversations(&self) -> &[DirectConversation] {
+        &self.direct_conversations
+    }
+
+    /// Toggles sidebar DM inbox expansion state.
+    pub fn set_dm_section_expanded(&mut self, expanded: bool) {
+        self.dm_section_expanded = expanded;
+    }
+
+    /// Opens a dedicated 1:1 DM view for `peer_identity` without touching LiveKit voice.
+    /// Rejects blank or self identities.
+    pub fn open_direct_message(&mut self, peer_identity: &str, display_name: Option<&str>) -> bool {
+        let peer = peer_identity.trim();
+        if peer.is_empty() || self.local_identity() == Some(peer) {
+            return false;
+        }
+        let resolved_name = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.direct_conversations
+                    .iter()
+                    .find(|c| c.peer_identity == peer)
+                    .and_then(|c| c.peer_display_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                self.presence
+                    .iter()
+                    .find(|p| p.identity == peer)
+                    .map(|p| p.display_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| peer.to_string());
+        self.active_direct_target = Some(ActiveDirectTarget {
+            identity: peer.to_string(),
+            display_name: resolved_name,
+        });
+        self.direct_unread_counts.remove(peer);
+        if let Some(conv) = self
+            .direct_conversations
+            .iter_mut()
+            .find(|c| c.peer_identity == peer)
+        {
+            conv.unread_count = 0;
+        }
+        true
+    }
+
+    /// Closes the dedicated 1:1 DM view and returns to the selected channel without
+    /// touching LiveKit voice transport.
+    pub fn close_direct_message(&mut self) {
+        self.active_direct_target = None;
+        if let Some(ch) = self.selected_channel_id.clone() {
+            self.channel_mention_counts.remove(&ch);
+        }
+    }
+
+    /// Adds or removes an identity from the local ignore list.
+    pub fn set_identity_ignored(&mut self, identity: &str, ignored: bool) {
+        let id = identity.trim();
+        if id.is_empty() || self.local_identity() == Some(id) {
+            return;
+        }
+        if ignored {
+            self.ignored_identities.insert(id.to_string());
+        } else {
+            self.ignored_identities.remove(id);
+        }
+    }
+
+    /// Returns whether `identity` is ignored locally.
+    pub fn is_identity_ignored(&self, identity: &str) -> bool {
+        self.ignored_identities.contains(identity.trim())
+    }
+
+    /// Returns the unread `@` mention count for `channel_id`.
+    pub fn channel_mention_count(&self, channel_id: &str) -> u64 {
+        self.channel_mention_counts
+            .get(channel_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Drains queued mention notification events (already gated on `notify_chat_mention`
+    /// and `!is_identity_ignored`).
+    pub fn drain_mention_notifications(&mut self) -> Vec<MentionNotificationEvent> {
+        std::mem::take(&mut self.pending_mention_notifications)
+    }
+
+    /// Clears all DM inbox/thread/focus/mention state on disconnect or server switch.
+    pub fn clear_direct_and_mention_state(&mut self) {
+        self.direct_messages_by_peer.clear();
+        self.direct_conversations.clear();
+        self.direct_conversations_mutation_generation = self
+            .direct_conversations_mutation_generation
+            .wrapping_add(1);
+        self.active_direct_target = None;
+        self.channel_mention_counts.clear();
+        self.pending_mention_notifications.clear();
+    }
+
+    /// Merges an in-flight `GET /api/v1/direct-messages` snapshot only if no newer
+    /// local SSE or optimistic DM mutation occurred since `request_generation`.
+    pub fn apply_direct_conversations_snapshot(
+        &mut self,
+        mut conversations: Vec<DirectConversation>,
+        request_generation: u64,
+    ) -> bool {
+        if request_generation != self.direct_conversations_mutation_generation {
+            return false;
+        }
+        let active_peer = self
+            .active_direct_target
+            .as_ref()
+            .map(|t| t.identity.as_str());
+        self.direct_unread_counts.clear();
+        for conv in &mut conversations {
+            if active_peer == Some(conv.peer_identity.as_str()) {
+                conv.unread_count = 0;
+            } else if conv.unread_count > 0 {
+                self.direct_unread_counts
+                    .insert(conv.peer_identity.clone(), conv.unread_count as u64);
+            }
+        }
+        sort_direct_conversations(&mut conversations);
+        self.direct_conversations = conversations;
+        self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+        true
+    }
+
+    fn upsert_direct_conversation_from_message(
+        &mut self,
+        peer_id: &str,
+        msg: &ChannelMessage,
+        created_at: &str,
+        increment_unread: bool,
+    ) {
+        let preview = if !msg.body.trim().is_empty() {
+            msg.body.trim().replace('\n', " ")
+        } else if !msg.attachment_ids.is_empty() {
+            "[Image]".to_string()
+        } else {
+            String::new()
+        };
+        let is_viewing = self
+            .active_direct_target
+            .as_ref()
+            .is_some_and(|t| t.identity == peer_id);
+        let peer_display = if !msg.is_local && !msg.sender_display_name.trim().is_empty() {
+            Some(msg.sender_display_name.clone())
+        } else {
+            self.presence
+                .iter()
+                .find(|p| p.identity == peer_id)
+                .map(|p| p.display_name.clone())
+                .filter(|s| !s.trim().is_empty())
+        };
+        if let Some(existing) = self
+            .direct_conversations
+            .iter_mut()
+            .find(|c| c.peer_identity == peer_id)
+        {
+            if let Some(d) = peer_display {
+                existing.peer_display_name = Some(d);
+            }
+            if let Some(ref sid) = msg.server_id {
+                existing.last_message_id = sid.clone();
+            }
+            if let Some(seq) = msg.seq {
+                existing.last_message_seq = seq;
+            }
+            existing.last_message_preview = preview;
+            existing.last_message_sender_identity = msg.sender_identity.clone();
+            if !created_at.trim().is_empty() {
+                existing.last_message_at = created_at.to_string();
+            }
+            if is_viewing {
+                existing.unread_count = 0;
+            } else if increment_unread {
+                existing.unread_count = existing.unread_count.saturating_add(1);
+            }
+        } else {
+            self.direct_conversations.push(DirectConversation {
+                peer_identity: peer_id.to_string(),
+                peer_display_name: peer_display,
+                peer_has_avatar: None,
+                peer_avatar_etag: None,
+                last_message_id: msg.server_id.clone().unwrap_or_default(),
+                last_message_seq: msg.seq.unwrap_or(0),
+                last_message_preview: preview,
+                last_message_sender_identity: msg.sender_identity.clone(),
+                last_message_at: created_at.to_string(),
+                unread_count: usize::from(increment_unread && !is_viewing),
+            });
+        }
+        sort_direct_conversations(&mut self.direct_conversations);
+    }
+
+    /// Upserts a direct message strictly into `direct_messages_by_peer[peer_identity]`,
+    /// never touching `messages_by_channel`. Coerces `mention_all` to `false`.
+    pub fn upsert_direct_message(
+        &mut self,
+        peer_identity: &str,
+        dto: &MessageDto,
+        increment_unread_if_background: bool,
+    ) -> bool {
+        let peer = peer_identity.trim();
+        let server_id = dto.id.trim();
+        if peer.is_empty() || server_id.is_empty() {
+            return false;
+        }
+        let client_id = dto.client_msg_id.trim();
+        let seq = (dto.seq > 0).then_some(dto.seq as u64);
+        let valid_attachments: Vec<String> = dto
+            .attachment_ids
+            .iter()
+            .filter(|id| is_valid_attachment_id(id))
+            .take(MAX_ATTACHMENTS_PER_MESSAGE)
+            .cloned()
+            .collect();
+        let local_id = self.local_identity().map(str::to_string);
+        let is_local = local_id.as_deref() == Some(dto.sender_identity.trim());
+        let display_name = if dto.sender_display_name.trim().is_empty() {
+            dto.sender_identity.clone()
+        } else {
+            dto.sender_display_name.clone()
+        };
+        let ts_label = format_message_timestamp_label(&dto.created_at);
+
+        let messages = self
+            .direct_messages_by_peer
+            .entry(peer.to_string())
+            .or_default();
+        if let Some(existing) = messages.iter_mut().find(|m| {
+            m.server_id.as_deref() == Some(server_id)
+                || (!client_id.is_empty() && m.client_msg_id.as_deref() == Some(client_id))
+        }) {
+            let mut updated = false;
+            if existing.server_id.as_deref() != Some(server_id) {
+                existing.server_id = Some(server_id.to_string());
+                updated = true;
+            }
+            if !client_id.is_empty() && existing.client_msg_id.as_deref() != Some(client_id) {
+                existing.client_msg_id = Some(client_id.to_string());
+                updated = true;
+            }
+            if seq.is_some() && existing.seq != seq {
+                existing.seq = seq;
+                updated = true;
+            }
+            if existing.body != dto.body {
+                existing.body = dto.body.clone();
+                updated = true;
+            }
+            if existing.attachment_ids != valid_attachments {
+                existing.attachment_ids = valid_attachments;
+                updated = true;
+            }
+            if existing.mention_identities != dto.mention_identities {
+                existing.mention_identities = dto.mention_identities.clone();
+                updated = true;
+            }
+            existing.mention_all = false;
+            if updated {
+                let cloned = existing.clone();
+                self.direct_conversations_mutation_generation = self
+                    .direct_conversations_mutation_generation
+                    .wrapping_add(1);
+                self.upsert_direct_conversation_from_message(peer, &cloned, &dto.created_at, false);
+            }
+            return updated;
+        }
+
+        let id = self.next_message_id;
+        self.next_message_id = self.next_message_id.wrapping_add(1);
+        let msg = ChannelMessage {
+            id,
+            server_id: Some(server_id.to_string()),
+            client_msg_id: (!client_id.is_empty()).then(|| client_id.to_string()),
+            seq,
+            channel_id: String::new(),
+            sender_identity: dto.sender_identity.clone(),
+            sender_display_name: display_name,
+            body: dto.body.clone(),
+            timestamp_label: ts_label,
+            is_local,
+            is_system: false,
+            is_direct: true,
+            direct_peer: Some(peer.to_string()),
+            attachment_ids: valid_attachments,
+            mention_identities: dto.mention_identities.clone(),
+            mention_all: false,
+        };
+        if let Some(new_seq) = seq {
+            let insert_at = messages
+                .iter()
+                .position(|m| m.seq.is_some_and(|s| s > new_seq))
+                .unwrap_or(messages.len());
+            messages.insert(insert_at, msg.clone());
+        } else {
+            messages.push(msg.clone());
+        }
+
+        let is_viewing = self
+            .active_direct_target
+            .as_ref()
+            .is_some_and(|t| t.identity == peer);
+        let should_inc_unread = increment_unread_if_background
+            && !is_local
+            && !is_viewing
+            && !self.ignored_identities.contains(dto.sender_identity.trim());
+        if should_inc_unread {
+            *self
+                .direct_unread_counts
+                .entry(peer.to_string())
+                .or_insert(0) += 1;
+        }
+        self.direct_conversations_mutation_generation = self
+            .direct_conversations_mutation_generation
+            .wrapping_add(1);
+        self.upsert_direct_conversation_from_message(
+            peer,
+            &msg,
+            &dto.created_at,
+            should_inc_unread,
+        );
+        true
+    }
+
+    /// Sends an optimistic local 1:1 DM into `direct_messages_by_peer[peer_identity]`.
+    pub fn send_local_direct_message(
+        &mut self,
+        peer_identity: &str,
+        body: impl Into<String>,
+        attachment_ids: Vec<String>,
+        mention_identities: Vec<String>,
+        client_msg_id: Option<String>,
+    ) -> Option<ChannelMessage> {
+        let peer = peer_identity.trim();
+        let text = body.into();
+        let trimmed = text.trim();
+        let valid_attachments: Vec<String> = attachment_ids
+            .into_iter()
+            .filter(|id| is_valid_attachment_id(id))
+            .take(MAX_ATTACHMENTS_PER_MESSAGE)
+            .collect();
+        if peer.is_empty() || (trimmed.is_empty() && valid_attachments.is_empty()) {
+            return None;
+        }
+        let (identity, display_name) = match &self.active_bookmark {
+            Some(b) => (
+                b.identity.clone(),
+                if b.display_name.trim().is_empty() {
+                    b.identity.clone()
+                } else {
+                    b.display_name.clone()
+                },
+            ),
+            None => ("local".to_string(), "You".to_string()),
+        };
+        let id = self.next_message_id;
+        self.next_message_id = self.next_message_id.wrapping_add(1);
+        let msg = ChannelMessage {
+            id,
+            server_id: None,
+            client_msg_id: client_msg_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            seq: None,
+            channel_id: String::new(),
+            sender_identity: identity,
+            sender_display_name: display_name,
+            body: trimmed.to_string(),
+            timestamp_label: current_clock_label(),
+            is_local: true,
+            is_system: false,
+            is_direct: true,
+            direct_peer: Some(peer.to_string()),
+            attachment_ids: valid_attachments,
+            mention_identities,
+            mention_all: false,
+        };
+        self.direct_messages_by_peer
+            .entry(peer.to_string())
+            .or_default()
+            .push(msg.clone());
+        self.direct_conversations_mutation_generation = self
+            .direct_conversations_mutation_generation
+            .wrapping_add(1);
+        self.upsert_direct_conversation_from_message(peer, &msg, "", false);
+        Some(msg)
     }
 
     pub fn set_transmit_mode(&mut self, mode: TransmitMode) {
@@ -2454,8 +2989,8 @@ impl MumboSessionState {
         self.apply_direct_cursors_inner(peer, Some(&resp.self_cursor), resp.peer_cursor.as_ref())
     }
 
-    /// Applies a `GET /api/v1/direct-messages/{identity}` response's read cursors
-    /// with fail-closed local identity validation.
+    /// Applies a `GET /api/v1/direct-messages/{identity}` response's messages and
+    /// read cursors with fail-closed local identity validation.
     pub fn apply_direct_history(
         &mut self,
         peer_identity: &str,
@@ -2465,8 +3000,26 @@ impl MumboSessionState {
             return false;
         };
         let peer = peer_identity.trim();
-        if peer.is_empty() {
+        if peer.is_empty() || peer == local_id {
             return false;
+        }
+        let mut changed = false;
+        for dto in &resp.messages {
+            let sender = dto.sender_identity.trim();
+            let recip = dto
+                .recipient_identity
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("");
+            if dto.scope != crate::attachments::MessageScope::Direct {
+                continue;
+            }
+            if !((sender == local_id && recip == peer) || (sender == peer && recip == local_id)) {
+                continue;
+            }
+            if self.upsert_direct_message(peer, dto, false) {
+                changed = true;
+            }
         }
         let valid_self = resp
             .self_cursor
@@ -2476,7 +3029,10 @@ impl MumboSessionState {
             .peer_cursor
             .as_ref()
             .filter(|p| p.identity.trim() == peer);
-        self.apply_direct_cursors_inner(peer, valid_self, valid_peer)
+        if self.apply_direct_cursors_inner(peer, valid_self, valid_peer) {
+            changed = true;
+        }
+        changed
     }
 
     fn apply_direct_cursors_inner(
@@ -2629,6 +3185,15 @@ impl MumboSessionState {
         if ch.is_empty() || server_id.is_empty() {
             return false;
         }
+        // Fail-closed timeline isolation: direct messages NEVER enter `messages_by_channel`.
+        if dto.scope == crate::attachments::MessageScope::Direct
+            || dto
+                .recipient_identity
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty())
+        {
+            return false;
+        }
         let client_id = dto.client_msg_id.trim();
         let seq = (dto.seq > 0).then_some(dto.seq as u64);
         let valid_attachments: Vec<String> = dto
@@ -2677,6 +3242,14 @@ impl MumboSessionState {
                 existing.sender_display_name = display_name;
                 updated = true;
             }
+            if existing.mention_identities != dto.mention_identities {
+                existing.mention_identities = dto.mention_identities.clone();
+                updated = true;
+            }
+            if existing.mention_all != dto.mention_all {
+                existing.mention_all = dto.mention_all;
+                updated = true;
+            }
             return updated;
         }
 
@@ -2689,7 +3262,7 @@ impl MumboSessionState {
             seq,
             channel_id: ch.to_string(),
             sender_identity: dto.sender_identity.clone(),
-            sender_display_name: display_name,
+            sender_display_name: display_name.clone(),
             body: dto.body.clone(),
             timestamp_label: ts_label,
             is_local,
@@ -2697,6 +3270,8 @@ impl MumboSessionState {
             is_direct: false,
             direct_peer: None,
             attachment_ids: valid_attachments,
+            mention_identities: dto.mention_identities.clone(),
+            mention_all: dto.mention_all,
         };
         if let Some(new_seq) = seq {
             let insert_at = messages
@@ -2708,14 +3283,36 @@ impl MumboSessionState {
             messages.push(msg);
         }
 
-        if increment_unread_if_background
-            && !is_local
-            && self.selected_channel_id.as_deref() != Some(ch)
-        {
-            *self
-                .channel_unread_counts
-                .entry(ch.to_string())
-                .or_insert(0) += 1;
+        let sender_ignored = self.ignored_identities.contains(dto.sender_identity.trim());
+        let is_viewing_channel =
+            self.selected_channel_id.as_deref() == Some(ch) && self.active_direct_target.is_none();
+        if increment_unread_if_background && !is_local && !sender_ignored {
+            if !is_viewing_channel {
+                *self
+                    .channel_unread_counts
+                    .entry(ch.to_string())
+                    .or_insert(0) += 1;
+            }
+            if let Some(ref local_id_str) = local_id {
+                let core_msg = dto.to_core_chat_message();
+                if is_message_mentioning_user(&core_msg, local_id_str) {
+                    if !is_viewing_channel {
+                        *self
+                            .channel_mention_counts
+                            .entry(ch.to_string())
+                            .or_insert(0) += 1;
+                    }
+                    if self.audio_settings.notify_chat_mention {
+                        self.pending_mention_notifications
+                            .push(MentionNotificationEvent {
+                                channel_id: ch.to_string(),
+                                message_id: server_id.to_string(),
+                                sender_display_name: display_name,
+                                is_mention_all: dto.mention_all,
+                            });
+                    }
+                }
+            }
         }
         true
     }
@@ -3153,6 +3750,8 @@ impl MumboSessionState {
             is_direct: false,
             direct_peer: None,
             attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: false,
         });
     }
 
@@ -3188,6 +3787,26 @@ impl MumboSessionState {
         channel_id: &str,
         body: impl Into<String>,
         attachment_ids: Vec<String>,
+        client_msg_id: Option<String>,
+    ) -> Option<ChannelMessage> {
+        self.send_local_message_full(
+            channel_id,
+            body,
+            attachment_ids,
+            Vec::new(),
+            false,
+            client_msg_id,
+        )
+    }
+
+    /// Sends an optimistic local channel message including optional mention metadata.
+    pub fn send_local_message_full(
+        &mut self,
+        channel_id: &str,
+        body: impl Into<String>,
+        attachment_ids: Vec<String>,
+        mention_identities: Vec<String>,
+        mention_all: bool,
         client_msg_id: Option<String>,
     ) -> Option<ChannelMessage> {
         let text = body.into();
@@ -3230,6 +3849,8 @@ impl MumboSessionState {
             is_direct: false,
             direct_peer: None,
             attachment_ids: valid_attachments,
+            mention_identities,
+            mention_all,
         };
         self.messages_by_channel
             .entry(channel_id.to_string())
@@ -3672,6 +4293,7 @@ impl MumboSessionState {
         self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
         self.event_sequence_applied = 0;
         self.clear_read_receipt_state();
+        self.clear_direct_and_mention_state();
         self.record_recent_bookmark(bookmark.clone());
         self.last_ping_ms
             .insert(bookmark.base_url.clone(), elapsed_ms);
@@ -3961,7 +4583,49 @@ impl MumboSessionState {
                 message,
                 ..
             } => {
+                // Fail-closed: never allow direct messages into channel timeline via public event.
+                if message.scope == crate::attachments::MessageScope::Direct
+                    || message
+                        .recipient_identity
+                        .as_deref()
+                        .is_some_and(|r| !r.trim().is_empty())
+                {
+                    return false;
+                }
                 let changed = self.upsert_server_message(channel_id, message, true);
+                if changed {
+                    self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+                }
+                changed
+            }
+            DecodedSseEvent::DirectMessageCreated { event } => {
+                // Fail-closed bidirectional participant isolation with zero logging.
+                let Some(local_id) = self.local_identity().map(str::to_string) else {
+                    return false;
+                };
+                if event.message.scope != MessageScope::Direct {
+                    return false;
+                }
+                let sender = event.message.sender_identity.trim();
+                let Some(recipient) = event
+                    .message
+                    .recipient_identity
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                if sender.is_empty() || (sender != local_id && recipient != local_id) {
+                    return false;
+                }
+                let peer_id = if sender == local_id {
+                    recipient
+                } else {
+                    sender
+                };
+                let dto = MessageDto::from_core_chat_message(&event.message);
+                let changed = self.upsert_direct_message(peer_id, &dto, true);
                 if changed {
                     self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
                 }
@@ -4580,6 +5244,7 @@ impl MumboSessionState {
         self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
         self.event_sequence_applied = 0;
         self.clear_read_receipt_state();
+        self.clear_direct_and_mention_state();
         self.api_client = None;
         self.active_bookmark = None;
         self.server_info = None;
@@ -4801,6 +5466,11 @@ impl MumboSessionState {
                 p
             })
             .collect();
+        let direct_messages = self
+            .active_direct_target
+            .as_ref()
+            .map(|t| self.direct_messages_for_peer(&t.identity).to_vec())
+            .unwrap_or_default();
         SessionSnapshot {
             is_connected: self.is_connected,
             server_info: self.server_info.clone(),
@@ -4860,7 +5530,13 @@ impl MumboSessionState {
             live_tracks: self.voice.live_tracks_snapshot(),
             live_error: self.live_error.clone(),
             channel_unread_counts: self.channel_unread_counts.clone(),
+            channel_mention_counts: self.channel_mention_counts.clone(),
             direct_unread_counts: self.direct_unread_counts.clone(),
+            direct_conversations: self.direct_conversations.clone(),
+            active_direct_target: self.active_direct_target.clone(),
+            direct_messages,
+            dm_section_expanded: self.dm_section_expanded,
+            ignored_identities: self.ignored_identities.clone(),
             channel_read_cursors: self.channel_read_cursors.clone(),
             direct_peer_receipts: self.direct_peer_receipts.clone(),
             social_aliases: HashMap::new(),
@@ -6581,6 +7257,8 @@ mod tests {
             reply_to_id: None,
             tree_root_id: None,
             attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: false,
             created_at: "2026-12-25T01:00:00Z".to_string(),
         };
         assert!(session.apply_sse_event(&DecodedSseEvent::MessageCreated {
@@ -6611,6 +7289,8 @@ mod tests {
             reply_to_id: None,
             tree_root_id: None,
             attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: false,
             created_at: "2026-12-25T01:01:00Z".to_string(),
         };
         assert!(session.apply_sse_event(&DecodedSseEvent::MessageCreated {
@@ -6899,6 +7579,8 @@ mod tests {
                         reply_to_id: None,
                         tree_root_id: None,
                         attachment_ids: Vec::new(),
+                        mention_identities: Vec::new(),
+                        mention_all: false,
                         created_at: "2026-12-26T09:00:00Z".to_string(),
                     },
                     MessageDto {
@@ -6915,6 +7597,8 @@ mod tests {
                         reply_to_id: None,
                         tree_root_id: None,
                         attachment_ids: Vec::new(),
+                        mention_identities: Vec::new(),
+                        mention_all: false,
                         created_at: "2026-12-26T09:01:00Z".to_string(),
                     },
                 ],
@@ -8053,5 +8737,277 @@ mod join_latency_tests {
         assert_eq!(toast.severity, ToastSeverity::Warning);
         assert!(!toast.message.contains("supersecretjwt"));
         assert!(session.last_join_timing().mic_publish_ms.is_some());
+    }
+
+    #[test]
+    fn direct_message_sse_isolation_participant_check_sorting_and_disconnect_wipe() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let bookmark = ServerBookmark {
+            id: "local".to_string(),
+            name: "Local".to_string(),
+            base_url: "http://127.0.0.1:8080".to_string(),
+            identity: "jordan".to_string(),
+            display_name: "Jordan".to_string(),
+        };
+        let info = ServerInfo {
+            name: "Mumbo".to_string(),
+            version: "0.1.0".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "ws://127.0.0.1:7880".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 1,
+            mcp_endpoint: None,
+        };
+        let root = Channel {
+            id: "root".to_string(),
+            parent_id: None,
+            name: "General".to_string(),
+            description: String::new(),
+            position: 0,
+            max_users: 0,
+            temporary: false,
+            has_password: false,
+            allow_screen_share: true,
+            allow_video: true,
+            room_name: "mumbo-root".to_string(),
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+            my_permissions: None,
+        };
+        let client = MumboApiClient::new("http://127.0.0.1:8080").unwrap();
+        session
+            .apply_connected(client, bookmark, info, vec![root], Vec::new(), 10)
+            .expect("connected");
+
+        // Third-party DM event MUST be dropped fail-closed.
+        let third_party = DecodedSseEvent::DirectMessageCreated {
+            event: crate::api::DirectMessageCreatedEvent {
+                id: 0,
+                timestamp: "2026-12-26T10:00:00Z".to_string(),
+                event_type: "direct_message_created".to_string(),
+                identity: Some("jordan".to_string()),
+                message: ChatMessage {
+                    id: "dm-x".to_string(),
+                    seq: 1,
+                    client_msg_id: "c-x".to_string(),
+                    scope: MessageScope::Direct,
+                    channel_id: None,
+                    sender_identity: "alice".to_string(),
+                    sender_display_name: Some("Alice".to_string()),
+                    recipient_identity: Some("bob".to_string()),
+                    body: "not for jordan".to_string(),
+                    format: MessageFormat::Plain,
+                    reply_to_id: None,
+                    tree_root_id: None,
+                    attachment_ids: Vec::new(),
+                    mention_identities: Vec::new(),
+                    mention_all: false,
+                    created_at: "2026-12-26T10:00:00Z".to_string(),
+                },
+            },
+        };
+        assert!(!session.apply_sse_event(&third_party));
+        assert!(session.direct_conversations().is_empty());
+
+        // Direct message arriving via public channel event MUST NOT enter messages_by_channel.
+        let leaked_dto = MessageDto {
+            id: "dm-leak".to_string(),
+            seq: 2,
+            client_msg_id: "c-leak".to_string(),
+            scope: crate::attachments::MessageScope::Direct,
+            channel_id: Some("root".to_string()),
+            sender_identity: "maya".to_string(),
+            sender_display_name: "Maya".to_string(),
+            recipient_identity: Some("jordan".to_string()),
+            body: "should not enter channel".to_string(),
+            format: crate::attachments::MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: false,
+            created_at: "2026-12-26T10:01:00Z".to_string(),
+        };
+        assert!(!session.apply_sse_event(&DecodedSseEvent::MessageCreated {
+            id: 5,
+            channel_id: "root".to_string(),
+            message: leaked_dto,
+        }));
+        assert!(session
+            .messages_for_channel("root")
+            .iter()
+            .all(|m| m.is_system));
+
+        // Valid incoming DM creates conversation, increments unread, never leaks to channel.
+        let initial_gen = session.direct_conversations_mutation_generation();
+        let valid_dm = DecodedSseEvent::DirectMessageCreated {
+            event: crate::api::DirectMessageCreatedEvent {
+                id: 0,
+                timestamp: "2026-12-26T10:02:00Z".to_string(),
+                event_type: "direct_message_created".to_string(),
+                identity: Some("jordan".to_string()),
+                message: ChatMessage {
+                    id: "dm-1".to_string(),
+                    seq: 1,
+                    client_msg_id: "c-1".to_string(),
+                    scope: MessageScope::Direct,
+                    channel_id: None,
+                    sender_identity: "maya".to_string(),
+                    sender_display_name: Some("Maya Chen".to_string()),
+                    recipient_identity: Some("jordan".to_string()),
+                    body: String::new(),
+                    format: MessageFormat::Plain,
+                    reply_to_id: None,
+                    tree_root_id: None,
+                    attachment_ids: vec!["att_0123456789abcdef0123456789abcdef".to_string()],
+                    mention_identities: Vec::new(),
+                    mention_all: true,
+                    created_at: "2026-12-26T10:02:00Z".to_string(),
+                },
+            },
+        };
+        assert!(session.apply_sse_event(&valid_dm));
+        assert!(session.direct_conversations_mutation_generation() > initial_gen);
+        assert!(session
+            .messages_for_channel("root")
+            .iter()
+            .all(|m| m.is_system));
+        assert_eq!(session.direct_messages_for_peer("maya").len(), 1);
+        assert!(!session.direct_messages_for_peer("maya")[0].mention_all);
+        assert_eq!(
+            session.direct_conversations()[0].last_message_preview,
+            "[Image]"
+        );
+        assert_eq!(session.direct_unread_count("maya"), 1);
+
+        // Stale in-flight GET snapshot must NOT overwrite newer SSE mutation.
+        assert!(!session.apply_direct_conversations_snapshot(Vec::new(), initial_gen));
+        assert_eq!(session.direct_conversations().len(), 1);
+
+        // Opening DM clears unread and keeps ActiveDirectTarget redacted in Debug.
+        assert!(!session.open_direct_message("jordan", Some("Jordan")));
+        assert!(session.open_direct_message("maya", None));
+        assert_eq!(session.direct_unread_count("maya"), 0);
+        let target_dbg = format!("{:?}", session.active_direct_target().unwrap());
+        assert!(!target_dbg.contains("maya"));
+        assert!(!target_dbg.contains("Maya"));
+
+        // Disconnect wipes all DM state cleanly.
+        session.disconnect().expect("disconnect");
+        assert!(session.direct_conversations().is_empty());
+        assert!(session.direct_messages_for_peer("maya").is_empty());
+        assert!(session.active_direct_target().is_none());
+    }
+
+    #[test]
+    fn channel_mention_counts_respect_self_ignored_and_preference_toggle() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let bookmark = ServerBookmark {
+            id: "local".to_string(),
+            name: "Local".to_string(),
+            base_url: "http://127.0.0.1:8080".to_string(),
+            identity: "jordan".to_string(),
+            display_name: "Jordan".to_string(),
+        };
+        let info = ServerInfo {
+            name: "Mumbo".to_string(),
+            version: "0.1.0".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "ws://127.0.0.1:7880".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 2,
+            mcp_endpoint: None,
+        };
+        let ch = |id: &str, name: &str| Channel {
+            id: id.to_string(),
+            parent_id: None,
+            name: name.to_string(),
+            description: String::new(),
+            position: 0,
+            max_users: 0,
+            temporary: false,
+            has_password: false,
+            allow_screen_share: true,
+            allow_video: true,
+            room_name: format!("mumbo-{id}"),
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+            my_permissions: None,
+        };
+        let client = MumboApiClient::new("http://127.0.0.1:8080").unwrap();
+        session
+            .apply_connected(
+                client,
+                bookmark,
+                info,
+                vec![ch("root", "General"), ch("studio", "Studio")],
+                Vec::new(),
+                10,
+            )
+            .expect("connected");
+        session.set_selected_channel_id(Some("root".to_string()));
+
+        let make_msg = |id: &str, sender: &str, mentions: Vec<&str>, all: bool| MessageDto {
+            id: id.to_string(),
+            seq: 1,
+            client_msg_id: format!("c-{id}"),
+            scope: crate::attachments::MessageScope::Channel,
+            channel_id: Some("studio".to_string()),
+            sender_identity: sender.to_string(),
+            sender_display_name: sender.to_string(),
+            recipient_identity: None,
+            body: "ping".to_string(),
+            format: crate::attachments::MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: Vec::new(),
+            mention_identities: mentions.into_iter().map(str::to_string).collect(),
+            mention_all: all,
+            created_at: "2026-12-26T10:00:00Z".to_string(),
+        };
+
+        // Self-mention does not increment badge or notify.
+        assert!(session.upsert_server_message(
+            "studio",
+            &make_msg("m1", "jordan", vec!["jordan"], true),
+            true
+        ));
+        assert_eq!(session.channel_mention_count("studio"), 0);
+        assert!(session.drain_mention_notifications().is_empty());
+
+        // Ignored sender is suppressed.
+        session.set_identity_ignored("spammer", true);
+        assert!(session.upsert_server_message(
+            "studio",
+            &make_msg("m2", "spammer", vec!["jordan"], false),
+            true
+        ));
+        assert_eq!(session.channel_mention_count("studio"), 0);
+        assert!(session.drain_mention_notifications().is_empty());
+
+        // Valid @jordan mention increments badge and emits toast notification.
+        assert!(session.upsert_server_message(
+            "studio",
+            &make_msg("m3", "maya", vec!["jordan"], false),
+            true
+        ));
+        assert_eq!(session.channel_mention_count("studio"), 1);
+        assert_eq!(session.drain_mention_notifications().len(), 1);
+
+        // Disabling `notify_chat_mention` keeps unread badge but suppresses toast notification.
+        session.audio_settings_mut().notify_chat_mention = false;
+        assert!(session.upsert_server_message(
+            "studio",
+            &make_msg("m4", "alex", vec![], true),
+            true
+        ));
+        assert_eq!(session.channel_mention_count("studio"), 2);
+        assert!(session.drain_mention_notifications().is_empty());
+
+        // Viewing channel clears mention badge.
+        session.set_selected_channel_id(Some("studio".to_string()));
+        assert_eq!(session.channel_mention_count("studio"), 0);
     }
 }
