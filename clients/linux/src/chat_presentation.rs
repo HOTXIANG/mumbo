@@ -43,6 +43,22 @@ pub const TYPING_DOT_STAGGER_SECONDS: f64 = 0.16;
 pub const TYPING_DOT_CYCLE_DURATION: f64 = 0.96;
 /// Static dot opacity when reduced motion is enabled.
 pub const TYPING_REDUCED_MOTION_OPACITY: f64 = 0.45;
+/// Circular diameter (px) of overlapping typing-indicator mini-avatars.
+pub const TYPING_MINI_AVATAR_SIZE: i32 = 18;
+/// Horizontal overlap (px) between adjacent typing mini-avatars.
+pub const TYPING_MINI_AVATAR_OVERLAP: i32 = -4;
+/// Horizontal step (px) between consecutive typing mini-avatar origins (`18 - 4 = 14`).
+pub const TYPING_MINI_AVATAR_STEP: i32 = TYPING_MINI_AVATAR_SIZE + TYPING_MINI_AVATAR_OVERLAP;
+/// Width (px) of the separating canvas-colored ring around typing mini-avatars.
+pub const TYPING_MINI_AVATAR_RING_WIDTH: f64 = 1.5;
+/// Maximum visible mini-avatars inside the typing indicator capsule.
+pub const TYPING_MAX_VISIBLE_MINI_AVATARS: usize = 3;
+/// Maximum displayed typer names in the localized caption before overflowing.
+pub const TYPING_MAX_VISIBLE_NAMES: usize = 2;
+/// Interval (ms) between active typing heartbeats (`3.0s`).
+pub const TYPING_HEARTBEAT_INTERVAL_MS: i64 = 3_000;
+/// Idle timeout (ms) before automatically stopping an active typing indicator (`4.0s`).
+pub const TYPING_IDLE_TIMEOUT_MS: i64 = 4_000;
 
 /// Diameter (px) of the circular floating glass scroll-to-bottom button.
 pub const SCROLL_TO_BOTTOM_BUTTON_SIZE: i32 = 36;
@@ -498,6 +514,270 @@ pub fn typing_accessibility_summary(participants: &[String]) -> String {
         [one] => format!("{one} typing"),
         [one, two] => format!("{one} and {two} typing"),
         [one, two, rest @ ..] => format!("{one}, {two}, and {} more typing", rest.len()),
+    }
+}
+
+/// Formats a localized who-is-typing caption for pre-ordered active typers.
+///
+/// English directly delegates to `mumbo_core::format_typing_summary`.
+/// Simplified Chinese matches `docs/ui-reference/typing-indicator/` conventions:
+/// - 1 typer: `"Alice 正在输入…"`
+/// - 2 typers: `"Alice、Bob 正在输入…"`
+/// - 4 typers (`max_names = 2`): `"Alice、Bob 等 4 人正在输入…"`
+pub fn format_typing_summary_localized(
+    typers: &[mumbo_core::TypingUpdatedPayload],
+    max_names: usize,
+    locale: ReaderLocale,
+) -> Option<String> {
+    if typers.is_empty() {
+        return None;
+    }
+    if locale == ReaderLocale::En {
+        return mumbo_core::format_typing_summary(typers, max_names);
+    }
+    if max_names == 0 {
+        return Some(format!("{} 人正在输入…", typers.len()));
+    }
+    let names: Vec<&str> = typers
+        .iter()
+        .map(|payload| {
+            payload
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(payload.identity.as_str())
+        })
+        .collect();
+    if names.len() > max_names {
+        return Some(format!(
+            "{} 等 {} 人正在输入…",
+            names[..max_names].join("、"),
+            names.len()
+        ));
+    }
+    match names.as_slice() {
+        [only] => Some(format!("{only} 正在输入…")),
+        _ => Some(format!("{} 正在输入…", names.join("、"))),
+    }
+}
+
+/// Computes the clamped expiry delay (ms) until the earliest active typer expires
+/// relative to `now_ms`. Returns `None` when `typers` is empty.
+pub fn next_typing_expiry_delay_ms(
+    typers: &[mumbo_core::TypingUpdatedPayload],
+    now_ms: i64,
+) -> Option<u64> {
+    if typers.is_empty() {
+        return None;
+    }
+    let min_remaining = typers
+        .iter()
+        .map(|typer| {
+            typer
+                .expires_at
+                .as_deref()
+                .and_then(parse_rfc3339_millis)
+                .map(|exp_ms| {
+                    if exp_ms <= now_ms {
+                        0
+                    } else {
+                        exp_ms
+                            .saturating_sub(now_ms)
+                            .clamp(mumbo_core::MIN_TYPING_TTL_MS, mumbo_core::MAX_TYPING_TTL_MS)
+                    }
+                })
+                .unwrap_or(mumbo_core::DEFAULT_TYPING_TTL_MS)
+        })
+        .min()
+        .unwrap_or(mumbo_core::DEFAULT_TYPING_TTL_MS);
+    Some(min_remaining.max(50) as u64)
+}
+
+/// Conversation target for outgoing typing indicator emissions.
+#[derive(Clone, PartialEq, Eq)]
+pub enum TypingTarget {
+    Channel(String),
+    Direct(String),
+}
+
+impl std::fmt::Debug for TypingTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Channel(ch) => f.debug_tuple("Channel").field(ch).finish(),
+            Self::Direct(_) => f.debug_tuple("Direct").field(&"<redacted>").finish(),
+        }
+    }
+}
+
+/// Single typing indicator emission command produced by [`TypingComposerEmitter`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct TypingEmitCommand {
+    pub target: TypingTarget,
+    pub is_typing: bool,
+}
+
+impl std::fmt::Debug for TypingEmitCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.target {
+            TypingTarget::Channel(_) => f
+                .debug_struct("TypingEmitCommand")
+                .field("target", &self.target)
+                .field("is_typing", &self.is_typing)
+                .finish(),
+            TypingTarget::Direct(_) => f
+                .debug_struct("TypingEmitCommand")
+                .field("target", &self.target)
+                .field("is_typing", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+/// Pure, clock-injectable composer state machine for typing heartbeats and stops.
+///
+/// Guarantees:
+/// - Immediate `true` on first non-empty edit.
+/// - `3.0s` heartbeat while active and non-empty.
+/// - Immediate `false` on send, clearing to empty, channel/DM switch, focus blur,
+///   or `4.0s` idle — never emitting duplicate stop commands.
+#[derive(Debug, Clone, Default)]
+pub struct TypingComposerEmitter {
+    active_target: Option<TypingTarget>,
+    last_sent_ms: i64,
+    last_edit_ms: i64,
+}
+
+impl TypingComposerEmitter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active_target.is_some()
+    }
+
+    pub fn active_target(&self) -> Option<&TypingTarget> {
+        self.active_target.as_ref()
+    }
+
+    /// Processes a composer text change at `now_ms`.
+    pub fn on_text_changed(
+        &mut self,
+        target: Option<TypingTarget>,
+        has_non_empty_text: bool,
+        now_ms: i64,
+    ) -> Vec<TypingEmitCommand> {
+        let mut cmds = Vec::new();
+        if self.active_target.as_ref() != target.as_ref() {
+            if let Some(prev) = self.active_target.take() {
+                cmds.push(TypingEmitCommand {
+                    target: prev,
+                    is_typing: false,
+                });
+            }
+        }
+        let Some(target) = target else {
+            return cmds;
+        };
+        if !has_non_empty_text {
+            if let Some(prev) = self.active_target.take() {
+                cmds.push(TypingEmitCommand {
+                    target: prev,
+                    is_typing: false,
+                });
+            }
+            return cmds;
+        }
+        self.last_edit_ms = now_ms;
+        if self.active_target.is_none() {
+            self.active_target = Some(target.clone());
+            self.last_sent_ms = now_ms;
+            cmds.push(TypingEmitCommand {
+                target,
+                is_typing: true,
+            });
+        } else if now_ms.saturating_sub(self.last_sent_ms) >= TYPING_HEARTBEAT_INTERVAL_MS {
+            self.last_sent_ms = now_ms;
+            cmds.push(TypingEmitCommand {
+                target,
+                is_typing: true,
+            });
+        }
+        cmds
+    }
+
+    /// Advances timers at `now_ms`, emitting a `3.0s` heartbeat or `4.0s` idle stop.
+    pub fn on_tick(&mut self, now_ms: i64) -> Vec<TypingEmitCommand> {
+        let Some(target) = self.active_target.clone() else {
+            return Vec::new();
+        };
+        if now_ms.saturating_sub(self.last_edit_ms) >= TYPING_IDLE_TIMEOUT_MS {
+            self.active_target = None;
+            return vec![TypingEmitCommand {
+                target,
+                is_typing: false,
+            }];
+        }
+        if now_ms.saturating_sub(self.last_sent_ms) >= TYPING_HEARTBEAT_INTERVAL_MS {
+            self.last_sent_ms = now_ms;
+            return vec![TypingEmitCommand {
+                target,
+                is_typing: true,
+            }];
+        }
+        Vec::new()
+    }
+
+    /// Emits an immediate stop when the user submits a message (no-op if inactive).
+    pub fn on_submit(&mut self) -> Vec<TypingEmitCommand> {
+        self.stop_active()
+    }
+
+    /// Emits an immediate stop when the composer loses focus (no-op if inactive).
+    pub fn on_blur(&mut self) -> Vec<TypingEmitCommand> {
+        self.stop_active()
+    }
+
+    /// Emits an immediate stop if the active target differs from `new_target`.
+    pub fn on_target_switch(&mut self, new_target: Option<TypingTarget>) -> Vec<TypingEmitCommand> {
+        if self.active_target.as_ref() == new_target.as_ref() {
+            return Vec::new();
+        }
+        self.stop_active()
+    }
+
+    /// Resets local composer typing state on disconnect/session change without sending HTTP.
+    pub fn on_disconnect(&mut self) {
+        self.active_target = None;
+        self.last_sent_ms = 0;
+        self.last_edit_ms = 0;
+    }
+
+    /// Returns milliseconds until the next heartbeat or idle-stop transition.
+    pub fn next_tick_delay_ms(&self, now_ms: i64) -> Option<u64> {
+        self.active_target.as_ref()?;
+        let heartbeat_due = self
+            .last_sent_ms
+            .saturating_add(TYPING_HEARTBEAT_INTERVAL_MS)
+            .saturating_sub(now_ms)
+            .max(0);
+        let idle_due = self
+            .last_edit_ms
+            .saturating_add(TYPING_IDLE_TIMEOUT_MS)
+            .saturating_sub(now_ms)
+            .max(0);
+        Some(heartbeat_due.min(idle_due) as u64)
+    }
+
+    fn stop_active(&mut self) -> Vec<TypingEmitCommand> {
+        match self.active_target.take() {
+            Some(target) => vec![TypingEmitCommand {
+                target,
+                is_typing: false,
+            }],
+            None => Vec::new(),
+        }
     }
 }
 
@@ -2756,5 +3036,196 @@ mod tests {
         assert!(wcag_contrast_ratio_hex(SELF_ACCENT_LIGHT_HEX, "#FFFFFF").unwrap() >= 4.5);
         assert!(wcag_contrast_ratio_hex(SELF_ACCENT_DARK_HEX, "#1C1C1E").unwrap() >= 4.5);
         assert_eq!(UNREAD_BADGE_RED_HEX, "#ff3b30");
+    }
+
+    #[test]
+    fn typing_composer_emitter_transitions_and_no_duplicate_stops() {
+        let mut emitter = TypingComposerEmitter::new();
+        let ch = TypingTarget::Channel("root".to_string());
+        let dm = TypingTarget::Direct("bob".to_string());
+
+        // Empty input emits nothing.
+        assert!(emitter
+            .on_text_changed(Some(ch.clone()), false, 0)
+            .is_empty());
+        assert!(emitter.next_tick_delay_ms(0).is_none());
+
+        // First non-empty edit emits immediate true.
+        let c1 = emitter.on_text_changed(Some(ch.clone()), true, 1_000);
+        assert_eq!(
+            c1,
+            vec![TypingEmitCommand {
+                target: ch.clone(),
+                is_typing: true
+            }]
+        );
+        // Heartbeat due at 3.0s, idle due at 4.0s.
+        assert_eq!(emitter.next_tick_delay_ms(1_000), Some(3_000));
+
+        // Typing again before 3.0s refreshes idle timer without re-emitting.
+        assert!(emitter
+            .on_text_changed(Some(ch.clone()), true, 2_500)
+            .is_empty());
+        assert_eq!(emitter.next_tick_delay_ms(2_500), Some(1_500));
+
+        // At 4_000 (3.0s after last_sent), heartbeat fires true.
+        assert_eq!(
+            emitter.on_tick(4_000),
+            vec![TypingEmitCommand {
+                target: ch.clone(),
+                is_typing: true
+            }]
+        );
+        assert_eq!(emitter.next_tick_delay_ms(4_000), Some(2_500));
+
+        // At 6_500 (4.0s after last_edit=2_500), idle fires false once.
+        assert_eq!(
+            emitter.on_tick(6_500),
+            vec![TypingEmitCommand {
+                target: ch.clone(),
+                is_typing: false
+            }]
+        );
+        assert!(emitter.on_tick(10_000).is_empty());
+        assert!(emitter.on_blur().is_empty());
+        assert!(emitter.on_submit().is_empty());
+
+        // Clearing to empty emits immediate false once.
+        assert_eq!(
+            emitter
+                .on_text_changed(Some(ch.clone()), true, 10_000)
+                .len(),
+            1
+        );
+        assert_eq!(
+            emitter.on_text_changed(Some(ch.clone()), false, 10_200),
+            vec![TypingEmitCommand {
+                target: ch.clone(),
+                is_typing: false
+            }]
+        );
+        assert!(emitter
+            .on_text_changed(Some(ch.clone()), false, 10_300)
+            .is_empty());
+
+        // Switching channel -> DM emits stop for old channel.
+        assert_eq!(
+            emitter
+                .on_text_changed(Some(ch.clone()), true, 11_000)
+                .len(),
+            1
+        );
+        assert_eq!(
+            emitter.on_target_switch(Some(dm.clone())),
+            vec![TypingEmitCommand {
+                target: ch,
+                is_typing: false
+            }]
+        );
+        assert!(emitter.on_target_switch(Some(dm.clone())).is_empty());
+
+        // Submit and blur emit stop once each; Debug redacts DM targets.
+        let dm_start = emitter.on_text_changed(Some(dm.clone()), true, 12_000);
+        assert!(!format!("{dm_start:?}").contains("bob"));
+        assert_eq!(
+            emitter.on_submit(),
+            vec![TypingEmitCommand {
+                target: dm.clone(),
+                is_typing: false
+            }]
+        );
+        assert!(emitter.on_submit().is_empty());
+
+        assert_eq!(
+            emitter
+                .on_text_changed(Some(dm.clone()), true, 13_000)
+                .len(),
+            1
+        );
+        assert_eq!(
+            emitter.on_blur(),
+            vec![TypingEmitCommand {
+                target: dm,
+                is_typing: false
+            }]
+        );
+        assert!(emitter.on_blur().is_empty());
+    }
+
+    #[test]
+    fn localized_typing_summary_matches_en_and_zh_hans_conventions() {
+        let make = |id: &str, name: &str| mumbo_core::TypingUpdatedPayload {
+            scope: "channel".to_string(),
+            identity: id.to_string(),
+            channel_id: Some("root".to_string()),
+            peer_identity: None,
+            is_typing: true,
+            expires_at: None,
+            updated_at: "2026-12-26T09:00:00Z".to_string(),
+            display_name: Some(name.to_string()),
+            has_avatar: Some(false),
+            avatar_etag: None,
+        };
+        let one = [make("alice", "Alice")];
+        let two = [make("alice", "Alice"), make("bob", "Bob")];
+        let four = [
+            make("alice", "Alice"),
+            make("bob", "Bob"),
+            make("carol", "Carol"),
+            make("dave", "Dave"),
+        ];
+
+        assert_eq!(
+            format_typing_summary_localized(&[], 2, ReaderLocale::En),
+            None
+        );
+        assert_eq!(
+            format_typing_summary_localized(&one, 2, ReaderLocale::En).as_deref(),
+            Some("Alice is typing…")
+        );
+        assert_eq!(
+            format_typing_summary_localized(&two, 2, ReaderLocale::En).as_deref(),
+            Some("Alice and Bob are typing…")
+        );
+        assert_eq!(
+            format_typing_summary_localized(&four, 2, ReaderLocale::En).as_deref(),
+            Some("Alice, Bob, and 2 more are typing…")
+        );
+
+        assert_eq!(
+            format_typing_summary_localized(&one, 2, ReaderLocale::ZhHans).as_deref(),
+            Some("Alice 正在输入…")
+        );
+        assert_eq!(
+            format_typing_summary_localized(&two, 2, ReaderLocale::ZhHans).as_deref(),
+            Some("Alice、Bob 正在输入…")
+        );
+        assert_eq!(
+            format_typing_summary_localized(&four, 2, ReaderLocale::ZhHans).as_deref(),
+            Some("Alice、Bob 等 4 人正在输入…")
+        );
+
+        assert_eq!(TYPING_MINI_AVATAR_SIZE, 18);
+        assert_eq!(TYPING_MINI_AVATAR_OVERLAP, -4);
+        assert_eq!(TYPING_MAX_VISIBLE_MINI_AVATARS, 3);
+
+        // Clamped expiry delays match TypingTracker's [2s, 10s] bounds.
+        let now_ms = parse_rfc3339_millis("2026-12-26T09:00:00Z").unwrap();
+        assert_eq!(next_typing_expiry_delay_ms(&[], now_ms), None);
+        let mut short_ttl = make("alice", "Alice");
+        short_ttl.expires_at = Some("2026-12-26T09:00:00.500Z".to_string());
+        assert_eq!(
+            next_typing_expiry_delay_ms(&[short_ttl], now_ms),
+            Some(2_000)
+        );
+        let mut long_ttl = make("bob", "Bob");
+        long_ttl.expires_at = Some("2026-12-26T09:01:00Z".to_string());
+        assert_eq!(
+            next_typing_expiry_delay_ms(&[long_ttl], now_ms),
+            Some(10_000)
+        );
+        let mut past_ttl = make("carol", "Carol");
+        past_ttl.expires_at = Some("2026-12-26T08:59:59Z".to_string());
+        assert_eq!(next_typing_expiry_delay_ms(&[past_ttl], now_ms), Some(50));
     }
 }
