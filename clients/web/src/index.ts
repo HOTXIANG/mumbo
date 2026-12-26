@@ -4,7 +4,9 @@
  */
 
 import {
+  MAX_LIVE_VIDEO_BYTES,
   isAllowedAttachmentMimeType,
+  isAllowedLiveVideoMimeType,
   isValidAttachmentId,
   normalizeMimeType,
   redactSecretsFromError,
@@ -106,6 +108,12 @@ export interface HealthResponse {
   status: string;
 }
 
+export interface RetentionPolicyInfo {
+  message_retention_seconds: number;
+  attachment_retention_seconds: number;
+  max_retention_seconds: number;
+}
+
 export interface ServerInfo {
   name: string;
   version: string;
@@ -115,6 +123,7 @@ export interface ServerInfo {
   channel_count: number;
   mcp_endpoint?: string;
   server_loopback_enabled?: boolean;
+  retention_policy?: RetentionPolicyInfo;
 }
 
 export type E2EEMode = "none" | "sframe_shared_key" | "sframe_ratchet";
@@ -1429,12 +1438,62 @@ export class MumboAPIClient {
     return (await res.json()) as Attachment;
   }
 
+  async uploadAttachmentLiveVideo(options: {
+    attachmentId: string;
+    file: Blob;
+    token: string;
+    signal?: AbortSignal;
+  }): Promise<Attachment> {
+    if (!isValidAttachmentId(options.attachmentId)) {
+      throw new MumboAPIError(400, "invalid_attachment_id", "Invalid attachment ID format.");
+    }
+    const token = options.token.trim();
+    if (!token) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    if (options.file.size > MAX_LIVE_VIDEO_BYTES) {
+      throw new MumboAPIError(
+        413,
+        "attachment_too_large",
+        "Live Photo video exceeds the 15 MiB limit.",
+      );
+    }
+    const mimeType = normalizeMimeType(options.file.type ?? "");
+    if (!isAllowedLiveVideoMimeType(mimeType)) {
+      throw new MumboAPIError(
+        415,
+        "unsupported_media_type",
+        "Unsupported Live Photo video type. Use MP4 or QuickTime MOV.",
+      );
+    }
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/attachments/${encodeURIComponent(options.attachmentId)}/live-video`,
+      {
+        method: "PUT",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": mimeType,
+          Authorization: `Bearer ${token}`,
+        },
+        cache: "no-store",
+        body: options.file,
+        signal: options.signal,
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [token]);
+    }
+    return (await res.json()) as Attachment;
+  }
+
   async downloadAttachment(
     attachmentId: string,
     options: {
       token: string;
       variant?: AttachmentVariant;
       ifNoneMatch?: string | null;
+      range?: string | null;
       signal?: AbortSignal;
     },
   ): Promise<AttachmentDownloadResult> {
@@ -1445,12 +1504,18 @@ export class MumboAPIClient {
     if (!token) {
       throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
     }
-    const variant: AttachmentVariant = options.variant === "thumb" ? "thumb" : "original";
+    const variant: AttachmentVariant =
+      options.variant === "thumb" || options.variant === "live_video"
+        ? options.variant
+        : "original";
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
     };
     if (options.ifNoneMatch && options.ifNoneMatch.trim().length > 0) {
       headers["If-None-Match"] = options.ifNoneMatch.trim();
+    }
+    if (options.range && options.range.trim().length > 0) {
+      headers.Range = options.range.trim();
     }
 
     const res = await this.fetchImpl(
@@ -1472,13 +1537,21 @@ export class MumboAPIClient {
       };
     }
 
-    if (!res.ok) {
+    if (res.status !== 206 && !res.ok) {
       throw await this.parseAPIError(res, [token]);
     }
 
-    const data = await res.arrayBuffer();
     const mimeType =
       normalizeMimeType(res.headers.get("content-type") ?? "") || "application/octet-stream";
+    if (variant === "live_video" && !isAllowedLiveVideoMimeType(mimeType)) {
+      throw new MumboAPIError(
+        415,
+        "unsupported_media_type",
+        "Unsupported Live Photo video content type.",
+      );
+    }
+
+    const data = await res.arrayBuffer();
     const blob = typeof Blob !== "undefined" ? new Blob([data], { type: mimeType }) : undefined;
     return {
       status: "ok",
@@ -1488,6 +1561,8 @@ export class MumboAPIClient {
       blob,
       mimeType,
       eTag: res.headers.get("etag"),
+      isPartial: res.status === 206,
+      contentRange: res.headers.get("content-range"),
     };
   }
 
@@ -1930,6 +2005,7 @@ export type {
 } from "./loopback.ts";
 
 export {
+  ALLOWED_LIVE_VIDEO_MIME_TYPES,
   ATTACHMENT_ID_PATTERN,
   ATTACHMENT_UPLOAD_LIMITS,
   BoundedAttachmentObjectUrlCache,
@@ -1941,6 +2017,8 @@ export {
   GALLERY_MIN_ZOOM,
   GALLERY_ZOOM_STEP,
   IDLE_ORIGINAL_DOWNLOAD_STATE,
+  MAX_LIVE_VIDEO_BYTES,
+  MAX_LIVE_VIDEO_DURATION_MS,
   buildAttachmentCacheKey,
   buildJpegQualitySchedule,
   clampGalleryZoom,
@@ -1953,13 +2031,20 @@ export {
   formatAttachmentBytes,
   formatAttachmentDimensions,
   formatOriginalDownloadAriaLabel,
+  formatRetentionDuration,
   generateClientMessageUuid,
+  getExpiredMediaCopy,
   isAllowedAttachmentMimeType,
+  isAllowedLiveVideoMimeType,
+  isAttachmentExpiredError,
+  isHdrAttachment,
+  isLivePhotoAttachment,
   isValidAttachmentId,
   normalizeCacheServerUrl,
   normalizeMimeType,
   redactSecretsFromError,
   replaceFilenameExtension,
+  resolveLivePhotoAudioPolicy,
   sanitizeOriginalDownloadError,
   sanitizeUploadFilename,
   selectCompressionPlan,
@@ -1968,6 +2053,7 @@ export {
 } from "./attachments.ts";
 export type {
   AllowedAttachmentMimeType,
+  AllowedLiveVideoMimeType,
   Attachment,
   AttachmentCacheScope,
   AttachmentDownloadResult,
@@ -1979,8 +2065,11 @@ export type {
   CompressedImageResult,
   CompressionPlan,
   EagerOriginalDownloadQueueOptions,
+  ExpiredMediaCopy,
   ImageCompressionBitmapLike,
   ImageCompressionDeps,
+  LivePhotoAudioPolicy,
+  LivePhotoAudioPolicyInput,
   MessageMutationResponse,
   OriginalDownloadLoader,
   OriginalDownloadState,

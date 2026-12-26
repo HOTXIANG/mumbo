@@ -5,9 +5,13 @@ import {
   clampGalleryZoom,
   formatAttachmentBytes,
   formatAttachmentDimensions,
+  getExpiredMediaCopy,
+  isHdrAttachment,
+  isLivePhotoAttachment,
+  resolveLivePhotoAudioPolicy,
   stepGalleryIndex,
 } from "../attachments.ts";
-import type { Attachment, AttachmentVariant } from "../attachments.ts";
+import type { Attachment, AttachmentVariant, OriginalDownloadState } from "../attachments.ts";
 import {
   clampStackIndex,
   computeQuickLookMorphOrigin,
@@ -21,15 +25,25 @@ import {
   IconClose,
   IconCopy,
   IconDownload,
+  IconLivePhoto,
+  IconLivePhotoPlay,
   IconRefresh,
+  IconSpeaker,
+  IconSpeakerOff,
   IconZoomIn,
   IconZoomOut,
 } from "./Icons.tsx";
+import { ExpiredMediaPlaceholder } from "./PhotoStackView.tsx";
 
 export interface ImageGalleryModalProps {
   attachmentIds: string[];
   initialIndex: number;
   metadataById: Record<string, Attachment>;
+  originalDownloadStatesById?: Readonly<Record<string, OriginalDownloadState>>;
+  retentionSeconds?: number | null;
+  isVoiceCallActive?: boolean;
+  isDeafened?: boolean;
+  locale?: string;
   originRect?: RectLike | null;
   onRequestRestoreFocus?: () => void;
   getCachedAttachmentUrl?: (attachmentId: string, variant: AttachmentVariant) => string | null;
@@ -39,6 +53,8 @@ export interface ImageGalleryModalProps {
     variant: AttachmentVariant,
     options?: { forceRevalidate?: boolean },
   ) => Promise<string | null>;
+  onLoadLiveVideoUrl?: (attachmentId: string) => Promise<string | null>;
+  onReleaseLiveVideoUrl?: (attachmentId: string) => void;
   onDownloadAttachment?: (
     attachmentId: string,
   ) => Promise<{ blob: Blob; filename: string; mimeType: string } | null>;
@@ -50,11 +66,18 @@ export function ImageGalleryModal({
   attachmentIds,
   initialIndex,
   metadataById,
+  originalDownloadStatesById,
+  retentionSeconds,
+  isVoiceCallActive = false,
+  isDeafened = false,
+  locale,
   originRect,
   onRequestRestoreFocus,
   getCachedAttachmentUrl,
   getPrefetchedDimensions,
   onLoadAttachmentUrl,
+  onLoadLiveVideoUrl,
+  onReleaseLiveVideoUrl,
   onDownloadAttachment,
   onNotify,
   onClose,
@@ -81,10 +104,20 @@ export function ImageGalleryModal({
       typeof ClipboardItem !== "undefined",
   );
   const [busyAction, setBusyAction] = useState<"copy" | "download" | null>(null);
+  const [liveVideoUrl, setLiveVideoUrl] = useState<string | null>(null);
+  const [livePlaying, setLivePlaying] = useState(false);
+  const [liveFailed, setLiveFailed] = useState(false);
+  const [hasExplicitUserUnmute, setHasExplicitUserUnmute] = useState(false);
+  const [hasExplicitUserMute, setHasExplicitUserMute] = useState(false);
 
   const dragStartRef = useRef<{ x: number; y: number; originX: number; originY: number } | null>(
     null,
   );
+  const liveVideoRef = useRef<HTMLVideoElement | null>(null);
+  const livePlayTokenRef = useRef(0);
+  const currentIdRef = useRef<string | null>(null);
+  const releaseLiveVideoRef = useRef(onReleaseLiveVideoUrl);
+  releaseLiveVideoRef.current = onReleaseLiveVideoUrl;
   const tempObjectUrlsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closingRef = useRef(false);
@@ -92,7 +125,20 @@ export function ImageGalleryModal({
 
   const safeIndex = clampStackIndex(currentIndex, attachmentIds.length);
   const currentId = attachmentIds[safeIndex] ?? null;
+  currentIdRef.current = currentId;
   const currentMeta = currentId ? metadataById[currentId] : undefined;
+  const currentOriginalState = currentId ? originalDownloadStatesById?.[currentId] : undefined;
+  const isExpired = currentOriginalState?.status === "expired";
+  const isHdr = !isExpired && isHdrAttachment(currentMeta);
+  const isLivePhoto = !isExpired && isLivePhotoAttachment(currentMeta);
+  const copy = getExpiredMediaCopy(locale);
+  const audioPolicy = resolveLivePhotoAudioPolicy({
+    isVoiceCallActive,
+    isDeafened,
+    isHoverTriggered: false,
+    hasExplicitUserUnmute,
+    hasExplicitUserMute,
+  });
 
   const prefersReducedMotion =
     typeof window !== "undefined" &&
@@ -105,6 +151,59 @@ export function ImageGalleryModal({
         height: window.innerHeight,
       })
     : null;
+
+  const stopLivePlayback = useCallback((targetId?: string | null) => {
+    livePlayTokenRef.current += 1;
+    const video = liveVideoRef.current;
+    if (video) {
+      try {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      } catch {
+        // Ignore media teardown errors in headless or restricted runtimes.
+      }
+    }
+    setLivePlaying(false);
+    setLiveVideoUrl(null);
+    setHasExplicitUserUnmute(false);
+    setHasExplicitUserMute(false);
+    const idToRelease = targetId ?? currentIdRef.current;
+    if (idToRelease) {
+      releaseLiveVideoRef.current?.(idToRelease);
+    }
+  }, []);
+
+  const startLivePlayback = useCallback(() => {
+    if (!currentId || !isLivePhoto || isExpired || !onLoadLiveVideoUrl) return;
+    setLiveFailed(false);
+    const token = ++livePlayTokenRef.current;
+    const requestedId = currentId;
+    void onLoadLiveVideoUrl(requestedId)
+      .then((nextUrl) => {
+        if (livePlayTokenRef.current !== token || currentIdRef.current !== requestedId) return;
+        if (!nextUrl) {
+          setLiveFailed(true);
+          return;
+        }
+        setLiveVideoUrl(nextUrl);
+        setLivePlaying(true);
+      })
+      .catch(() => {
+        if (livePlayTokenRef.current !== token || currentIdRef.current !== requestedId) return;
+        setLiveFailed(true);
+      });
+  }, [currentId, isExpired, isLivePhoto, onLoadLiveVideoUrl]);
+
+  const toggleLiveAudio = useCallback(() => {
+    if (audioPolicy.effectiveMuted) {
+      setHasExplicitUserUnmute(true);
+      setHasExplicitUserMute(false);
+    } else {
+      setHasExplicitUserUnmute(false);
+      setHasExplicitUserMute(true);
+    }
+  }, [audioPolicy.effectiveMuted]);
 
   const revokeAllTempUrls = useCallback(() => {
     for (const [url, timer] of tempObjectUrlsRef.current.entries()) {
@@ -121,6 +220,7 @@ export function ImageGalleryModal({
   const requestClose = useCallback(() => {
     if (closingRef.current) return;
     closingRef.current = true;
+    stopLivePlayback();
     revokeAllTempUrls();
     if (prefersReducedMotion) {
       onClose();
@@ -131,7 +231,7 @@ export function ImageGalleryModal({
       closeTimerRef.current = null;
       onClose();
     }, 180);
-  }, [onClose, prefersReducedMotion, revokeAllTempUrls]);
+  }, [onClose, prefersReducedMotion, revokeAllTempUrls, stopLivePlayback]);
 
   // Clamp index smoothly if attachmentIds shrinks while open.
   useEffect(() => {
@@ -158,10 +258,46 @@ export function ImageGalleryModal({
         clearTimeout(closeTimerRef.current);
         closeTimerRef.current = null;
       }
+      stopLivePlayback();
       revokeAllTempUrls();
       onRequestRestoreFocus?.();
     };
-  }, [onRequestRestoreFocus, revokeAllTempUrls]);
+  }, [onRequestRestoreFocus, revokeAllTempUrls, stopLivePlayback]);
+
+  // Reset and stop Live Photo playback when switching images or expiring.
+  useEffect(() => {
+    setLiveFailed(false);
+    return () => {
+      stopLivePlayback(currentId);
+    };
+  }, [currentId, stopLivePlayback]);
+
+  useEffect(() => {
+    if (isExpired) {
+      stopLivePlayback(currentId);
+    }
+  }, [currentId, isExpired, stopLivePlayback]);
+
+  useEffect(() => {
+    const video = liveVideoRef.current;
+    if (!video) return;
+    video.muted = audioPolicy.effectiveMuted;
+  }, [audioPolicy.effectiveMuted, liveVideoUrl]);
+
+  useEffect(() => {
+    const video = liveVideoRef.current;
+    if (!video || !livePlaying || !liveVideoUrl) return;
+    video.muted = audioPolicy.effectiveMuted;
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.catch === "function") {
+      playPromise.catch(() => {
+        if (livePlaying) {
+          setLivePlaying(false);
+          setLiveFailed(true);
+        }
+      });
+    }
+  }, [audioPolicy.effectiveMuted, livePlaying, liveVideoUrl]);
 
   const resetTransform = () => {
     setZoom(GALLERY_MIN_ZOOM);
@@ -174,6 +310,7 @@ export function ImageGalleryModal({
     setCurrentIndex((prev) => {
       const next = stepGalleryIndex(prev, delta, attachmentIds.length);
       if (next !== prev) {
+        stopLivePlayback(attachmentIds[prev] ?? null);
         resetTransform();
       }
       return next;
@@ -190,6 +327,12 @@ export function ImageGalleryModal({
 
   useEffect(() => {
     if (!currentId) return;
+    if (isExpired) {
+      setLoading(false);
+      setFailed(false);
+      setImageUrl(null);
+      return;
+    }
     // Consume prefetched "original" URL synchronously to avoid two-stage flash.
     const cachedUrl =
       retrySeq === 0 && getCachedAttachmentUrl
@@ -226,7 +369,7 @@ export function ImageGalleryModal({
     return () => {
       active = false;
     };
-  }, [currentId, retrySeq, getCachedAttachmentUrl, onLoadAttachmentUrl]);
+  }, [currentId, isExpired, retrySeq, getCachedAttachmentUrl, onLoadAttachmentUrl]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -396,11 +539,54 @@ export function ImageGalleryModal({
       }}
     >
       <header class="image-gallery-topbar">
-        <span class="image-gallery-counter" aria-live="polite">
-          {attachmentIds.length > 0 ? `${safeIndex + 1} / ${attachmentIds.length}` : "Gallery"}
-        </span>
+        <div class="image-gallery-meta-badges">
+          <span class="image-gallery-counter" aria-live="polite">
+            {attachmentIds.length > 0 ? `${safeIndex + 1} / ${attachmentIds.length}` : "Gallery"}
+          </span>
+          {isLivePhoto && (
+            <span class={`chat-media-badge-live inline${livePlaying ? " playing" : ""}`} aria-hidden="true">
+              {livePlaying ? <IconLivePhotoPlay size={11} /> : <IconLivePhoto size={11} />}
+              <span>LIVE</span>
+            </span>
+          )}
+          {isHdr && (
+            <span class="chat-media-badge-hdr inline" aria-hidden="true">
+              HDR
+            </span>
+          )}
+        </div>
 
         <div class="image-gallery-actions">
+          {isLivePhoto && onLoadLiveVideoUrl && !liveFailed && (
+            <>
+              <button
+                type="button"
+                class="image-gallery-circle-btn"
+                onClick={() => {
+                  if (livePlaying) {
+                    stopLivePlayback(currentId);
+                  } else {
+                    startLivePlayback();
+                  }
+                }}
+                aria-label={livePlaying ? "Pause Live Photo" : copy.replayLivePhotoLabel}
+                title={livePlaying ? "Pause Live Photo" : copy.replayLivePhotoLabel}
+              >
+                {livePlaying ? <IconLivePhotoPlay size={15} /> : <IconLivePhoto size={15} />}
+              </button>
+              <button
+                type="button"
+                class="image-gallery-circle-btn"
+                onClick={toggleLiveAudio}
+                aria-label={audioPolicy.effectiveMuted ? copy.unmuteLivePhotoLabel : copy.muteLivePhotoLabel}
+                aria-pressed={!audioPolicy.effectiveMuted}
+                title={audioPolicy.effectiveMuted ? copy.unmuteLivePhotoLabel : copy.muteLivePhotoLabel}
+              >
+                {audioPolicy.effectiveMuted ? <IconSpeakerOff size={15} /> : <IconSpeaker size={15} />}
+              </button>
+            </>
+          )}
+
           <div class="image-gallery-action-group" role="group" aria-label="Zoom controls">
             <button
               type="button"
@@ -438,7 +624,7 @@ export function ImageGalleryModal({
               type="button"
               class="image-gallery-circle-btn"
               onClick={() => void handleCopy()}
-              disabled={busyAction !== null || !imageUrl}
+              disabled={busyAction !== null || !imageUrl || isExpired}
               aria-label="Copy image"
               title="Copy image"
             >
@@ -451,7 +637,7 @@ export function ImageGalleryModal({
               type="button"
               class="image-gallery-circle-btn"
               onClick={() => void handleDownload()}
-              disabled={busyAction !== null || !imageUrl}
+              disabled={busyAction !== null || !imageUrl || isExpired}
               aria-label="Download image"
               title="Download original image"
             >
@@ -492,14 +678,23 @@ export function ImageGalleryModal({
         )}
 
         <div class="image-gallery-viewport">
-          {loading && !imageUrl && (
+          {isExpired && (
+            <div class="image-gallery-expired">
+              <ExpiredMediaPlaceholder
+                retentionSeconds={retentionSeconds}
+                locale={locale}
+              />
+            </div>
+          )}
+
+          {!isExpired && loading && !imageUrl && (
             <div class="image-gallery-status" aria-label="Loading full-resolution image">
               <span class="chat-spinner light" aria-hidden="true" />
               <span>Loading full image…</span>
             </div>
           )}
 
-          {!loading && failed && (
+          {!isExpired && !loading && failed && (
             <div class="image-gallery-status">
               <IconAlert size={28} />
               <span>Unable to load full-resolution image</span>
@@ -513,26 +708,46 @@ export function ImageGalleryModal({
             </div>
           )}
 
-          {imageUrl && (
-            <img
-              src={imageUrl}
-              alt={dimensionsLabel ? `Image attachment (${dimensionsLabel})` : "Image attachment"}
-              width={knownWidth > 0 ? knownWidth : undefined}
-              height={knownHeight > 0 ? knownHeight : undefined}
-              class={`image-gallery-img${zoom > 1.05 ? " zoomed" : ""}${dragging ? " dragging" : ""}`}
+          {!isExpired && imageUrl && (
+            <div
+              class={`image-gallery-media-frame${zoom > 1.05 ? " zoomed" : ""}${dragging ? " dragging" : ""}`}
               style={{
                 transform: imageTransform,
                 ...(knownWidth > 0 && knownHeight > 0
                   ? { aspectRatio: `${knownWidth} / ${knownHeight}` }
                   : {}),
               }}
-              draggable={false}
               onDblClick={handleDoubleClick}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerUp}
-            />
+            >
+              <img
+                src={imageUrl}
+                alt={dimensionsLabel ? `Image attachment (${dimensionsLabel})` : "Image attachment"}
+                width={knownWidth > 0 ? knownWidth : undefined}
+                height={knownHeight > 0 ? knownHeight : undefined}
+                class={`image-gallery-img${isHdr ? " chat-hdr-media" : ""}${zoom > 1.05 ? " zoomed" : ""}${dragging ? " dragging" : ""}`}
+                draggable={false}
+              />
+              {isLivePhoto && (
+                <video
+                  ref={liveVideoRef}
+                  src={liveVideoUrl ?? undefined}
+                  class={`image-gallery-live-video${livePlaying && liveVideoUrl && !liveFailed ? " playing" : ""}`}
+                  playsInline
+                  muted={audioPolicy.effectiveMuted}
+                  preload="none"
+                  aria-hidden="true"
+                  onError={() => {
+                    setLiveFailed(true);
+                    stopLivePlayback(currentId);
+                  }}
+                  onEnded={() => stopLivePlayback(currentId)}
+                />
+              )}
+            </div>
           )}
         </div>
 
