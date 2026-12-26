@@ -1447,6 +1447,71 @@ public sealed class MumboApiClient
             .ConfigureAwait(false);
     }
 
+    /// <summary>Broadcasts an ephemeral typing indicator in a channel (<c>POST /api/v1/channels/{id}/typing</c>).</summary>
+    public async Task<TypingStatusResponse> SetChannelTypingAsync(
+        string channelId,
+        bool isTyping,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedChannelId = Uri.EscapeDataString(channelId.Trim());
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedChannelId}/typing");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(new SetTypingRequest(isTyping), options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<TypingStatusResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Sends a strictly private ephemeral typing indicator to a 1:1 DM peer
+    /// (<c>POST /api/v1/direct-messages/{identity}/typing</c>). Always sends
+    /// <c>Cache-Control: no-store</c> and never logs peer identity or typing state.
+    /// </summary>
+    public async Task<TypingStatusResponse> SetDirectTypingAsync(
+        string peerIdentity,
+        bool isTyping,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            throw new ArgumentException("Peer identity must not be empty.", nameof(peerIdentity));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedPeer = Uri.EscapeDataString(peerIdentity.Trim());
+        Uri targetUri = BuildUri($"api/v1/direct-messages/{encodedPeer}/typing");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(new SetTypingRequest(isTyping), options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<TypingStatusResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
     /// <summary>Lists sanitized live streams for a channel via <c>GET /api/v1/channels/{id}/live</c>.</summary>
     public async Task<ChannelLiveResponse> GetChannelLiveStreamsAsync(
         string channelId,

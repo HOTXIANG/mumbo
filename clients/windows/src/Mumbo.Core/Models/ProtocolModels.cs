@@ -107,6 +107,7 @@ public sealed record ServerEvent(
     [property: JsonPropertyName("live_stream")] LiveStream? LiveStream = null,
     [property: JsonPropertyName("message")] MessageDto? Message = null,
     [property: JsonPropertyName("read_cursor")] ReadCursorUpdatedPayload? ReadCursor = null,
+    [property: JsonPropertyName("typing")] TypingUpdatedPayload? Typing = null,
     [property: JsonIgnore] bool HasWireEventId = false);
 /// <summary>Request payload for POST /api/v1/channels.</summary>
 public sealed record CreateChannelRequest(
@@ -604,6 +605,35 @@ public sealed record ReadCursorUpdatedPayload(
     [property: JsonPropertyName("channel_id")] string? ChannelId = null,
     [property: JsonPropertyName("peer_identity")] string? PeerIdentity = null,
     [property: JsonPropertyName("last_read_seq")] ulong? LastReadSeq = null,
+    [property: JsonPropertyName("display_name")] string? DisplayName = null,
+    [property: JsonPropertyName("has_avatar")] bool? HasAvatar = null,
+    [property: JsonPropertyName("avatar_etag")] string? AvatarETag = null);
+
+/// <summary>Optional request body for channel or direct typing indicator endpoints.</summary>
+public sealed record SetTypingRequest(
+    [property: JsonPropertyName("is_typing"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? IsTyping = null);
+
+/// <summary>Response payload echoed by channel or direct typing indicator endpoints.</summary>
+public sealed record TypingStatusResponse(
+    [property: JsonPropertyName("scope")] string Scope,
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("is_typing")] bool IsTyping,
+    [property: JsonPropertyName("channel_id")] string? ChannelId = null,
+    [property: JsonPropertyName("peer_identity")] string? PeerIdentity = null,
+    [property: JsonPropertyName("expires_at")] string? ExpiresAt = null);
+
+/// <summary>
+/// Ephemeral payload emitted inside <c>typing_updated</c> SSE events for both
+/// <c>channel</c> and <c>direct</c> scopes. Never persisted, buffered, or logged for DMs.
+/// </summary>
+public sealed record TypingUpdatedPayload(
+    [property: JsonPropertyName("scope")] string Scope,
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("is_typing")] bool IsTyping,
+    [property: JsonPropertyName("updated_at")] string UpdatedAt,
+    [property: JsonPropertyName("channel_id")] string? ChannelId = null,
+    [property: JsonPropertyName("peer_identity")] string? PeerIdentity = null,
+    [property: JsonPropertyName("expires_at")] string? ExpiresAt = null,
     [property: JsonPropertyName("display_name")] string? DisplayName = null,
     [property: JsonPropertyName("has_avatar")] bool? HasAvatar = null,
     [property: JsonPropertyName("avatar_etag")] string? AvatarETag = null);
