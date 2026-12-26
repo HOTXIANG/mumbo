@@ -188,6 +188,74 @@ func TestHealthAndServerInfo(t *testing.T) {
 	if info.MCPEndpoint != "/mcp" {
 		t.Fatalf("expected mcp_endpoint /mcp, got %q", info.MCPEndpoint)
 	}
+
+	// Ensure no duplicate /api/v1/info route exists.
+	infoRec := doJSON(t, h, http.MethodGet, "/api/v1/info", nil)
+	if infoRec.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/v1/info: want 404, got %d", infoRec.Code)
+	}
+}
+
+func TestServerInfoSanitizesLiveKitURLCredentials(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "ws_userinfo_stripped",
+			raw:  "ws://user:pass@localhost:7880",
+			want: "ws://localhost:7880",
+		},
+		{
+			name: "wss_userinfo_stripped_preserves_path",
+			raw:  "wss://tok-user:s3cr3t@sfu.example.com:7443/rtc",
+			want: "wss://sfu.example.com:7443/rtc",
+		},
+		{
+			name: "clean_url_unchanged",
+			raw:  "ws://localhost:7880",
+			want: "ws://localhost:7880",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := channel.NewStore()
+			minter, err := livekit.NewMinter(testAPIKey, testAPISecret, time.Hour)
+			if err != nil {
+				t.Fatalf("NewMinter: %v", err)
+			}
+			cfg := config.Config{
+				ListenAddr:       ":0",
+				LiveKitURL:       tc.raw,
+				LiveKitAPIKey:    testAPIKey,
+				LiveKitAPISecret: testAPISecret,
+				ServerName:       "Mumbo Test",
+				ServerVersion:    "0.1.0",
+				ProtocolVersion:  "1",
+				TokenTTL:         time.Hour,
+			}
+			h := NewHandler(cfg, store, minter, minter, nil)
+			rec := doJSON(t, h, http.MethodGet, "/api/v1/server", nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/v1/server: want 200, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			var info serverInfoResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil {
+				t.Fatalf("decode server info: %v", err)
+			}
+			if info.LiveKitURL != tc.want {
+				t.Fatalf("livekit_url: want %q, got %q", tc.want, info.LiveKitURL)
+			}
+			body := rec.Body.String()
+			for _, forbidden := range []string{"user:pass", "pass@", "s3cr3t", "tok-user"} {
+				if strings.Contains(body, forbidden) {
+					t.Fatalf("server info leaked credential substring %q: %s", forbidden, body)
+				}
+			}
+		})
+	}
 }
 
 func TestChannelLifecycle(t *testing.T) {
@@ -340,6 +408,12 @@ func TestCreateToken(t *testing.T) {
 	if !slices.Equal(claims.Video.CanPublishSources, []string{"microphone"}) {
 		t.Fatalf("expected audio-only canPublishSources [microphone] on root, got %v", claims.Video.CanPublishSources)
 	}
+	assertTokenServerTimingHeader(
+		t,
+		rec.Header().Get("Server-Timing"),
+		false,
+		resp.Token, "alice", "Alice", "mumbo-root", "root", "desktop", testAPISecret, testAPIKey,
+	)
 }
 
 func TestCreateTokenChannelMediaACL(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -31,10 +32,11 @@ import (
 )
 
 const (
-	maxJSONBodyBytes  = 1 << 20 // 1 MiB
-	maxIdentityLength = 128
-	maxDisplayNameLen = 128
-	roomCallTimeout   = 5 * time.Second
+	maxJSONBodyBytes            = 1 << 20 // 1 MiB
+	maxIdentityLength           = 128
+	maxDisplayNameLen           = 128
+	roomCallTimeout             = 5 * time.Second
+	defaultConflictProbeTimeout = 1 * time.Second
 )
 
 // Server wires HTTP routes for the Mumbo control plane API.
@@ -74,6 +76,7 @@ type Server struct {
 	metrics                 *observability.Metrics
 	startedAt               time.Time
 	sharedAdminRoutes       bool
+	conflictProbeTimeout    time.Duration
 	sseHeartbeat            time.Duration
 	publicEvents            *PublicEventHub
 	publicEventSubBuf       int
@@ -134,6 +137,27 @@ func WithRoomManager(rm livekit.RoomManager) Option {
 	return func(s *Server) {
 		s.rooms = rm
 	}
+}
+
+// WithConflictProbeTimeout overrides the timeout applied to LiveKit
+// ParticipantInspector.GetParticipant conflict probes inside
+// isIdentityActiveInRoom. Non-positive values fall back to
+// defaultConflictProbeTimeout (1s).
+func WithConflictProbeTimeout(d time.Duration) Option {
+	return func(s *Server) {
+		if d <= 0 {
+			s.conflictProbeTimeout = defaultConflictProbeTimeout
+			return
+		}
+		s.conflictProbeTimeout = d
+	}
+}
+
+func (s *Server) effectiveConflictProbeTimeout() time.Duration {
+	if s.conflictProbeTimeout > 0 {
+		return s.conflictProbeTimeout
+	}
+	return defaultConflictProbeTimeout
 }
 
 // WithPresenceTracker wires a live presence Tracker for webhooks, capacity checks,
@@ -658,7 +682,7 @@ func (s *Server) handleServerInfo(w http.ResponseWriter, _ *http.Request) {
 		Name:                  s.cfg.ServerName,
 		Version:               s.cfg.ServerVersion,
 		ProtocolVersion:       s.cfg.ProtocolVersion,
-		LiveKitURL:            s.cfg.LiveKitURL,
+		LiveKitURL:            redactURLCredentials(s.cfg.LiveKitURL),
 		RootChannelID:         channel.RootChannelID,
 		ChannelCount:          s.channels.Count(),
 		MCPEndpoint:           mcpEndpoint,
@@ -1017,12 +1041,15 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	perms, ok := s.enforceChannelEnterACL(w, r, ch.ID, identity)
+	var timing tokenStageTiming
+
+	perms, ok := s.enforceChannelEnterACLTimed(w, r, ch.ID, identity, &timing)
 	if !ok {
 		return
 	}
 
 	if err := ch.VerifyPassword(req.Password); err != nil {
+		timing.setHeader(w)
 		if errors.Is(err, channel.ErrPasswordRequired) {
 			writeError(w, http.StatusForbidden, "channel_password_required", "channel password is required")
 			return
@@ -1031,19 +1058,20 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.resolveIdentityConflict(w, r, ch, identity) {
+	if !s.resolveIdentityConflict(w, r, ch, identity, &timing) {
 		return
 	}
 
 	if ch.MaxUsers > 0 && s.presence != nil {
 		if !s.presence.HasParticipant(ch.RoomName(), identity) &&
 			s.presence.RoomParticipantCount(ch.RoomName()) >= ch.MaxUsers {
+			timing.setHeader(w)
 			writeError(w, http.StatusConflict, "channel_full", "channel has reached max_users capacity")
 			return
 		}
 	}
 
-	res, ok := s.mintChannelJoinToken(w, ch, userID, identity, displayName, req.Metadata, attrs, perms)
+	res, ok := s.mintChannelJoinToken(w, ch, userID, identity, displayName, req.Metadata, attrs, perms, &timing)
 	if !ok {
 		return
 	}
@@ -1055,6 +1083,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		"identity":   res.Identity,
 		"source":     "http",
 	})
+	timing.setHeader(w)
 	writeJSON(w, http.StatusOK, s.buildJoinTokenResponse(ch, res))
 }
 
@@ -1104,12 +1133,15 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	perms, ok := s.enforceChannelEnterACL(w, r, ch.ID, identity)
+	var timing tokenStageTiming
+
+	perms, ok := s.enforceChannelEnterACLTimed(w, r, ch.ID, identity, &timing)
 	if !ok {
 		return
 	}
 
 	if err := ch.VerifyPassword(req.Password); err != nil {
+		timing.setHeader(w)
 		if errors.Is(err, channel.ErrPasswordRequired) {
 			writeError(w, http.StatusForbidden, "channel_password_required", "channel password is required")
 			return
@@ -1121,12 +1153,13 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 	if ch.MaxUsers > 0 && s.presence != nil {
 		if !s.presence.HasParticipant(ch.RoomName(), identity) &&
 			s.presence.RoomParticipantCount(ch.RoomName()) >= ch.MaxUsers {
+			timing.setHeader(w)
 			writeError(w, http.StatusConflict, "channel_full", "channel has reached max_users capacity")
 			return
 		}
 	}
 
-	res, ok := s.mintChannelJoinToken(w, ch, userID, identity, displayName, req.Metadata, attrs, perms)
+	res, ok := s.mintChannelJoinToken(w, ch, userID, identity, displayName, req.Metadata, attrs, perms, &timing)
 	if !ok {
 		return
 	}
@@ -1138,10 +1171,47 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 		"identity":   res.Identity,
 		"source":     "http",
 	})
+	timing.setHeader(w)
 	writeJSON(w, http.StatusOK, s.buildJoinTokenResponse(ch, res))
 }
 
+type tokenStageTiming struct {
+	acl      time.Duration
+	conflict time.Duration
+	mint     time.Duration
+}
+
+func (t *tokenStageTiming) setHeader(w http.ResponseWriter) {
+	if t == nil {
+		return
+	}
+	setTokenServerTimingHeader(w, t.acl, t.conflict, t.mint)
+}
+
+func setTokenServerTimingHeader(w http.ResponseWriter, aclDur, conflictDur, mintDur time.Duration) {
+	toMS := func(d time.Duration) float64 {
+		if d < 0 {
+			return 0
+		}
+		return float64(d) / float64(time.Millisecond)
+	}
+	w.Header().Set("Server-Timing", fmt.Sprintf(
+		"acl;dur=%.1f, conflict;dur=%.1f, mint;dur=%.1f",
+		toMS(aclDur), toMS(conflictDur), toMS(mintDur),
+	))
+}
+
 func (s *Server) enforceChannelEnterACL(w http.ResponseWriter, r *http.Request, channelID, identity string) (acl.EffectivePermissions, bool) {
+	return s.enforceChannelEnterACLTimed(w, r, channelID, identity, nil)
+}
+
+func (s *Server) enforceChannelEnterACLTimed(w http.ResponseWriter, r *http.Request, channelID, identity string, timing *tokenStageTiming) (acl.EffectivePermissions, bool) {
+	start := time.Now()
+	finish := func() {
+		if timing != nil {
+			timing.acl = time.Since(start)
+		}
+	}
 	if _, deactivated := s.resolveRBACSubject(r.Context(), identity, nil, false); deactivated {
 		if s.eventLog != nil {
 			s.eventLog.Record("token_denied", channelID, map[string]any{
@@ -1150,12 +1220,16 @@ func (s *Server) enforceChannelEnterACL(w http.ResponseWriter, r *http.Request, 
 				"code":       "user_deactivated",
 			})
 		}
+		finish()
+		timing.setHeader(w)
 		writeError(w, http.StatusForbidden, "user_deactivated", "user account is deactivated")
 		return acl.EffectivePermissions{}, false
 	}
 	perms, err := s.evaluateChannelPermissions(r.Context(), channelID, acl.Subject{Identity: identity})
 	if err != nil {
 		s.logger.Error("channel ACL evaluation failed", "channel_id", channelID, "error", err)
+		finish()
+		timing.setHeader(w)
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to evaluate channel ACL")
 		return acl.EffectivePermissions{}, false
 	}
@@ -1167,9 +1241,12 @@ func (s *Server) enforceChannelEnterACL(w http.ResponseWriter, r *http.Request, 
 				"code":       "permission_denied",
 			})
 		}
+		finish()
+		timing.setHeader(w)
 		writeError(w, http.StatusForbidden, "permission_denied", "channel enter permission denied by ACL")
 		return acl.EffectivePermissions{}, false
 	}
+	finish()
 	return perms, true
 }
 
@@ -1179,7 +1256,14 @@ func (s *Server) mintChannelJoinToken(
 	userID, identity, displayName, metadata string,
 	attrs map[string]string,
 	perms acl.EffectivePermissions,
+	timing *tokenStageTiming,
 ) (livekit.TokenResult, bool) {
+	start := time.Now()
+	finish := func() {
+		if timing != nil {
+			timing.mint = time.Since(start)
+		}
+	}
 	canPublishSources := perms.PublishSources()
 	canPublishVal := perms.CanPublish()
 	canPublishDataVal := perms.CanPublishData()
@@ -1210,6 +1294,8 @@ func (s *Server) mintChannelJoinToken(
 	})
 	if err != nil {
 		s.metrics.RecordTokenMint(false)
+		finish()
+		timing.setHeader(w)
 		switch {
 		case errors.Is(err, livekit.ErrInvalidMetadata):
 			writeError(w, http.StatusBadRequest, "invalid_metadata", err.Error())
@@ -1221,6 +1307,7 @@ func (s *Server) mintChannelJoinToken(
 		}
 		return livekit.TokenResult{}, false
 	}
+	finish()
 	return res, true
 }
 
@@ -1267,7 +1354,7 @@ func (s *Server) isIdentityActiveInRoom(ctx context.Context, roomName, identity 
 		// Cross-check LiveKit when a ParticipantInspector is available so stale
 		// ghost entries in local presence do not falsely trigger conflicts.
 		if inspector, ok := s.rooms.(livekit.ParticipantInspector); ok {
-			probeCtx, cancel := context.WithTimeout(ctx, roomCallTimeout)
+			probeCtx, cancel := context.WithTimeout(ctx, s.effectiveConflictProbeTimeout())
 			defer cancel()
 			_, err := inspector.GetParticipant(probeCtx, roomName, identity)
 			if err != nil {
@@ -1286,7 +1373,7 @@ func (s *Server) isIdentityActiveInRoom(ctx context.Context, roomName, identity 
 	}
 
 	if inspector, ok := s.rooms.(livekit.ParticipantInspector); ok {
-		probeCtx, cancel := context.WithTimeout(ctx, roomCallTimeout)
+		probeCtx, cancel := context.WithTimeout(ctx, s.effectiveConflictProbeTimeout())
 		defer cancel()
 		_, err := inspector.GetParticipant(probeCtx, roomName, identity)
 		return err == nil
@@ -1294,14 +1381,22 @@ func (s *Server) isIdentityActiveInRoom(ctx context.Context, roomName, identity 
 	return false
 }
 
-func (s *Server) resolveIdentityConflict(w http.ResponseWriter, r *http.Request, ch channel.Channel, identity string) bool {
+func (s *Server) resolveIdentityConflict(w http.ResponseWriter, r *http.Request, ch channel.Channel, identity string, timing *tokenStageTiming) bool {
+	start := time.Now()
+	finish := func() {
+		if timing != nil {
+			timing.conflict = time.Since(start)
+		}
+	}
 	policyMode := s.cfg.EffectiveIdentityConflictPolicy()
 	if policyMode == config.IdentityConflictPolicyAllowSFUDefault {
+		finish()
 		return true
 	}
 
 	roomName := ch.RoomName()
 	if !s.isIdentityActiveInRoom(r.Context(), roomName, identity) {
+		finish()
 		return true
 	}
 
@@ -1320,6 +1415,8 @@ func (s *Server) resolveIdentityConflict(w http.ResponseWriter, r *http.Request,
 			"policy":     policyMode,
 			"source":     "http",
 		})
+		finish()
+		timing.setHeader(w)
 		writeErrorDetail(w, http.StatusConflict, errorDetail{
 			Code:     "identity_in_use",
 			Message:  "identity is already active in this channel",
@@ -1355,6 +1452,8 @@ func (s *Server) resolveIdentityConflict(w http.ResponseWriter, r *http.Request,
 					"reason", "identity_takeover",
 					"error", kickErr,
 				)
+				finish()
+				timing.setHeader(w)
 				writeError(w, http.StatusBadGateway, "takeover_failed", "failed to disconnect existing session for takeover")
 				return false
 			}
@@ -1377,9 +1476,11 @@ func (s *Server) resolveIdentityConflict(w http.ResponseWriter, r *http.Request,
 			"reason":     "identity_takeover",
 			"source":     "http",
 		})
+		finish()
 		return true
 
 	default:
+		finish()
 		return true
 	}
 }

@@ -101,7 +101,11 @@ paths:
       tags: [server]
       operationId: getServerInfo
       summary: Get server metadata
-      description: Returns server identity, protocol version, configured LiveKit endpoint, and channel summary.
+      description: |
+        Returns server identity, protocol version, sanitized public LiveKit endpoint,
+        and channel summary. `livekit_url` has any embedded URL userinfo credentials
+        stripped and is safe for clients to use for early DNS/TLS pre-warming while
+        fetching channels or a join token.
       responses:
         "200":
           description: Server metadata
@@ -407,6 +411,16 @@ paths:
       responses:
         "200":
           description: Signed LiveKit join token
+          headers:
+            Server-Timing:
+              description: |
+                Privacy-safe stage timing header (`acl;dur=<ms>, conflict;dur=<ms>, mint;dur=<ms>`)
+                formatted as non-negative 1-decimal millisecond floats. Contains only fixed stage
+                names and durations — zero tokens, identities, room names, channel IDs, passwords,
+                or secrets. May also be emitted on post-stage error responses (`403`, `409`, `500`, `502`).
+              schema:
+                type: string
+                example: "acl;dur=0.2, conflict;dur=0.4, mint;dur=1.1"
           content:
             application/json:
               schema:
@@ -535,6 +549,17 @@ paths:
       responses:
         "200":
           description: Refreshed signed LiveKit join token with TTL and server clock metadata
+          headers:
+            Server-Timing:
+              description: |
+                Privacy-safe stage timing header (`acl;dur=<ms>, conflict;dur=<ms>, mint;dur=<ms>`)
+                formatted as non-negative 1-decimal millisecond floats (`conflict;dur=0.0` on refresh
+                because identity-conflict probing is skipped). Contains only fixed stage names and
+                durations — zero tokens, identities, room names, channel IDs, passwords, or secrets.
+                May also be emitted on post-stage error responses (`403`, `409`, `500`).
+              schema:
+                type: string
+                example: "acl;dur=0.2, conflict;dur=0.0, mint;dur=1.1"
           content:
             application/json:
               schema:
@@ -5877,6 +5902,7 @@ components:
         livekit_url:
           type: string
           format: uri
+          description: Public client-facing LiveKit SFU WebSocket URL with any embedded URL userinfo stripped; safe for early DNS/TLS pre-warming.
         root_channel_id:
           type: string
         channel_count:

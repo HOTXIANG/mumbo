@@ -7,6 +7,8 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +28,7 @@ type conflictTestRoomManager struct {
 	mu               sync.Mutex
 	active           map[string]map[string]bool
 	getErr           error
+	getBlock         chan struct{}
 	removeErr        error
 	removedCalls     []string
 	revokedCalls     []livekit.TokenRevocationRequest
@@ -83,10 +86,22 @@ func (m *conflictTestRoomManager) RevokeParticipantTokens(_ context.Context, req
 	}
 	return nil
 }
-func (m *conflictTestRoomManager) GetParticipant(_ context.Context, roomName, identity string) (*livekit.ParticipantStatsSnapshot, error) {
+func (m *conflictTestRoomManager) GetParticipant(ctx context.Context, roomName, identity string) (*livekit.ParticipantStatsSnapshot, error) {
+	m.mu.Lock()
+	m.getParticipantCt++
+	blockCh := m.getBlock
+	m.mu.Unlock()
+
+	if blockCh != nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-blockCh:
+		}
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.getParticipantCt++
 	if m.getErr != nil {
 		return nil, m.getErr
 	}
@@ -98,6 +113,41 @@ func (m *conflictTestRoomManager) GetParticipant(_ context.Context, roomName, id
 		}, nil
 	}
 	return nil, livekit.ErrParticipantNotFound
+}
+
+var serverTimingPattern = regexp.MustCompile(`^acl;dur=(\d+\.\d), conflict;dur=(\d+\.\d), mint;dur=(\d+\.\d)$`)
+
+func assertTokenServerTimingHeader(t *testing.T, raw string, wantZeroConflict bool, forbidden ...string) (aclMS, conflictMS, mintMS float64) {
+	t.Helper()
+	if strings.TrimSpace(raw) == "" {
+		t.Fatal("expected non-empty Server-Timing header")
+	}
+	matches := serverTimingPattern.FindStringSubmatch(raw)
+	if len(matches) != 4 {
+		t.Fatalf("unexpected Server-Timing format: %q", raw)
+	}
+	var err error
+	aclMS, err = strconv.ParseFloat(matches[1], 64)
+	if err != nil || aclMS < 0 {
+		t.Fatalf("invalid acl duration in Server-Timing %q", raw)
+	}
+	conflictMS, err = strconv.ParseFloat(matches[2], 64)
+	if err != nil || conflictMS < 0 {
+		t.Fatalf("invalid conflict duration in Server-Timing %q", raw)
+	}
+	mintMS, err = strconv.ParseFloat(matches[3], 64)
+	if err != nil || mintMS < 0 {
+		t.Fatalf("invalid mint duration in Server-Timing %q", raw)
+	}
+	if wantZeroConflict && matches[2] != "0.0" {
+		t.Fatalf("expected conflict;dur=0.0, got %q", raw)
+	}
+	for _, secret := range forbidden {
+		if secret != "" && strings.Contains(raw, secret) {
+			t.Fatalf("Server-Timing header leaked sensitive substring %q: %q", secret, raw)
+		}
+	}
+	return aclMS, conflictMS, mintMS
 }
 func (m *conflictTestRoomManager) MutePublishedTrack(context.Context, string, string, string, bool) error {
 	return nil
@@ -206,6 +256,7 @@ func TestIdentityConflictPolicyRejectAndCrossChannelSwitch(t *testing.T) {
 	if strings.TrimSpace(errResp.Error.Hint) == "" {
 		t.Fatal("expected non-empty error.hint for identity_in_use")
 	}
+	assertTokenServerTimingHeader(t, rec.Header().Get("Server-Timing"), false, "alice", "Alice", "mumbo-root", "root")
 
 	// 2. Same identity switching to a different channel (chB) -> 200 OK.
 	recSwitch := doJSON(t, h, http.MethodPost, "/api/v1/channels/"+chB.ID+"/token", map[string]any{
@@ -215,6 +266,7 @@ func TestIdentityConflictPolicyRejectAndCrossChannelSwitch(t *testing.T) {
 	if recSwitch.Code != http.StatusOK {
 		t.Fatalf("expected cross-channel switch to succeed (200), got %d: %s", recSwitch.Code, recSwitch.Body.String())
 	}
+	assertTokenServerTimingHeader(t, recSwitch.Header().Get("Server-Timing"), false, "alice", "Alice", chB.ID, chB.RoomName())
 
 	// 3. Ghost entry in tracker (LiveKit GetParticipant returns ErrParticipantNotFound) -> evicted and allowed.
 	rm.setActive("mumbo-root", "alice", false)
@@ -232,6 +284,7 @@ func TestIdentityConflictPolicyRejectAndCrossChannelSwitch(t *testing.T) {
 	// Verify event log and logs never leak JWTs.
 	var gotResp joinTokenResponse
 	_ = json.Unmarshal(recGhost.Body.Bytes(), &gotResp)
+	assertTokenServerTimingHeader(t, recGhost.Header().Get("Server-Timing"), false, gotResp.Token, "alice", "Alice", "mumbo-root", "root")
 	if strings.Contains(logBuf.String(), gotResp.Token) {
 		t.Fatal("server logs leaked raw JWT")
 	}
@@ -404,6 +457,7 @@ func TestRefreshChannelTokenValidationPolicyCapacityACLAndRedaction(t *testing.T
 	if initResp.TokenTTLSeconds != 600 || initResp.ServerTime.IsZero() {
 		t.Fatalf("expected token_ttl_seconds=600 and non-zero server_time, got %+v", initResp)
 	}
+	assertTokenServerTimingHeader(t, initRec.Header().Get("Server-Timing"), false, initResp.Token, "alice", "top-secret-pass", ch.ID, ch.RoomName())
 
 	// Mark alice present in the max_users=1 room.
 	tracker.HandleWebhookEvent(presence.WebhookEvent{
@@ -430,6 +484,7 @@ func TestRefreshChannelTokenValidationPolicyCapacityACLAndRedaction(t *testing.T
 	if refResp.Token == "" || refResp.TokenTTLSeconds != 600 || refResp.ServerTime.IsZero() {
 		t.Fatalf("unexpected refresh response metadata: %+v", refResp)
 	}
+	assertTokenServerTimingHeader(t, refRec.Header().Get("Server-Timing"), true, initResp.Token, refResp.Token, "alice", "top-secret-pass", ch.ID, ch.RoomName())
 
 	// Verify channel media ACL is reflected in refreshed JWT claims.
 	verifier, err := auth.ParseAPIToken(refResp.Token)
@@ -460,6 +515,7 @@ func TestRefreshChannelTokenValidationPolicyCapacityACLAndRedaction(t *testing.T
 	if noPassRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for missing password, got %d", noPassRec.Code)
 	}
+	assertTokenServerTimingHeader(t, noPassRec.Header().Get("Server-Timing"), true, "alice", "top-secret-pass", ch.ID, ch.RoomName())
 	badPassRec := doJSON(t, h, http.MethodPost, "/api/v1/channels/"+ch.ID+"/token/refresh", map[string]any{
 		"identity": "alice",
 		"password": "wrong",
@@ -572,4 +628,144 @@ func TestRefreshChannelTokenSharesTokenRateLimiter(t *testing.T) {
 	if rec.Header().Get("Retry-After") == "" {
 		t.Fatal("expected Retry-After header on 429 response")
 	}
+}
+
+func TestConflictProbeFastPathAndTimeout(t *testing.T) {
+	t.Run("non_positive_timeout_falls_back_to_default", func(t *testing.T) {
+		var s Server
+		WithConflictProbeTimeout(0)(&s)
+		if got := s.effectiveConflictProbeTimeout(); got != defaultConflictProbeTimeout {
+			t.Fatalf("WithConflictProbeTimeout(0): want %v, got %v", defaultConflictProbeTimeout, got)
+		}
+		WithConflictProbeTimeout(-500 * time.Millisecond)(&s)
+		if got := s.effectiveConflictProbeTimeout(); got != defaultConflictProbeTimeout {
+			t.Fatalf("WithConflictProbeTimeout(-500ms): want %v, got %v", defaultConflictProbeTimeout, got)
+		}
+		WithConflictProbeTimeout(50 * time.Millisecond)(&s)
+		if got := s.effectiveConflictProbeTimeout(); got != 50*time.Millisecond {
+			t.Fatalf("WithConflictProbeTimeout(50ms): want 50ms, got %v", got)
+		}
+	})
+
+	t.Run("fast_path_skips_get_participant_when_absent_from_presence", func(t *testing.T) {
+		rm := newConflictTestRoomManager()
+		h, _, _, _, _, _, _ := newTestTokenServer(
+			t,
+			config.IdentityConflictPolicyReject,
+			false,
+			WithRoomManager(rm),
+			WithConflictProbeTimeout(50*time.Millisecond),
+		)
+
+		rec := doJSON(t, h, http.MethodPost, "/api/v1/channels/root/token", map[string]any{
+			"identity": "alice",
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+		}
+		rm.mu.Lock()
+		calls := rm.getParticipantCt
+		rm.mu.Unlock()
+		if calls != 0 {
+			t.Fatalf("expected GetParticipant to be skipped (0 calls), got %d", calls)
+		}
+		var resp joinTokenResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		assertTokenServerTimingHeader(t, rec.Header().Get("Server-Timing"), false, resp.Token, "alice", "mumbo-root", "root")
+	})
+
+	t.Run("presence_present_probe_timeout_falls_back_to_presence", func(t *testing.T) {
+		rm := newConflictTestRoomManager()
+		rm.getBlock = make(chan struct{})
+		defer close(rm.getBlock)
+
+		h, _, tracker, _, _, _, _ := newTestTokenServer(
+			t,
+			config.IdentityConflictPolicyReject,
+			false,
+			WithRoomManager(rm),
+			WithConflictProbeTimeout(50*time.Millisecond),
+		)
+		tracker.HandleWebhookEvent(presence.WebhookEvent{
+			Event:       "participant_joined",
+			Room:        presence.WebhookRoom{Name: "mumbo-root"},
+			Participant: presence.WebhookParticipant{Identity: "alice", Name: "Alice"},
+		}, func(string) string { return channel.RootChannelID })
+
+		start := time.Now()
+		rec := doJSON(t, h, http.MethodPost, "/api/v1/channels/root/token", map[string]any{
+			"identity": "alice",
+		})
+		elapsed := time.Since(start)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("expected 409 Conflict fallback to presence tracker, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("expected conflict probe timeout well below roomCallTimeout, took %v", elapsed)
+		}
+		rm.mu.Lock()
+		calls := rm.getParticipantCt
+		rm.mu.Unlock()
+		if calls != 1 {
+			t.Fatalf("expected 1 GetParticipant call, got %d", calls)
+		}
+		_, conflictMS, _ := assertTokenServerTimingHeader(t, rec.Header().Get("Server-Timing"), false, "alice", "mumbo-root", "root")
+		if conflictMS < 40.0 {
+			t.Fatalf("expected conflict duration to reflect ~50ms timeout, got %.1fms", conflictMS)
+		}
+	})
+
+	t.Run("nil_presence_probe_timeout_capped", func(t *testing.T) {
+		rm := newConflictTestRoomManager()
+		rm.getBlock = make(chan struct{})
+		defer close(rm.getBlock)
+
+		store := channel.NewStore()
+		minter, err := livekit.NewMinter("devkey", "super-secret-dev-key-at-least-32-bytes", 10*time.Minute)
+		if err != nil {
+			t.Fatalf("NewMinter: %v", err)
+		}
+		cfg := config.Config{
+			ListenAddr:             ":8080",
+			LiveKitURL:             "ws://localhost:7880",
+			LiveKitAPIKey:          "devkey",
+			LiveKitAPISecret:       "super-secret-dev-key-at-least-32-bytes",
+			ServerName:             "Mumbo",
+			ServerVersion:          "0.1.0",
+			ProtocolVersion:        "1",
+			TokenTTL:               10 * time.Minute,
+			ShutdownTimeout:        5 * time.Second,
+			IdentityConflictPolicy: config.IdentityConflictPolicyReject,
+		}
+		// Explicitly omit WithPresenceTracker so s.presence == nil.
+		h := NewHandlerWithOptions(
+			cfg, store, minter, minter, nil,
+			WithRoomManager(rm),
+			WithConflictProbeTimeout(50*time.Millisecond),
+		)
+
+		start := time.Now()
+		rec := doJSON(t, h, http.MethodPost, "/api/v1/channels/root/token", map[string]any{
+			"identity": "alice",
+		})
+		elapsed := time.Since(start)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK when nil-presence probe times out, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("expected nil-presence probe timeout well below roomCallTimeout, took %v", elapsed)
+		}
+		rm.mu.Lock()
+		calls := rm.getParticipantCt
+		rm.mu.Unlock()
+		if calls != 1 {
+			t.Fatalf("expected 1 GetParticipant call, got %d", calls)
+		}
+		var resp joinTokenResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		_, conflictMS, _ := assertTokenServerTimingHeader(t, rec.Header().Get("Server-Timing"), false, resp.Token, "alice", "mumbo-root", "root")
+		if conflictMS < 40.0 {
+			t.Fatalf("expected conflict duration to reflect ~50ms timeout, got %.1fms", conflictMS)
+		}
+	})
 }
