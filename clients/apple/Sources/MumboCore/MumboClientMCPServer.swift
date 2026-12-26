@@ -913,7 +913,7 @@ public final class MumboClientMCPServer {
             ),
             MCPTool(
                 name: "get_audio_health",
-                description: "Read the client's strictly redacted audio health snapshot (5s watchdog stall state, recovery backoff status, and bidirectional input/output callback latency histogram with P95/P99 microseconds). Read-only, loopback/debug-only, and strictly redacted: never exposes raw IPs, JWTs, passwords, secrets, or audio samples.",
+                description: "Read the client's strictly redacted audio health snapshot (5s watchdog stall state, recovery backoff status, bidirectional input/output callback latency histogram with P95/P99 microseconds, and per-phase join timing breakdown). Read-only, loopback/debug-only, and strictly redacted: never exposes raw IPs, JWTs, passwords, secrets, or audio samples.",
                 inputSchema: .object(["type": .string("object"), "additionalProperties": .bool(false), "properties": .object([:])])
             ),
             MCPTool(
@@ -1008,7 +1008,7 @@ public final class MumboClientMCPServer {
             MCPResource(
                 uri: "mumbo-client://audio-health",
                 name: "Client Audio Health",
-                description: "Redacted 5s audio watchdog state and bidirectional P95/P99 callback latency histogram without raw IPs, JWTs, passwords, secrets, or audio samples."
+                description: "Redacted 5s audio watchdog state, bidirectional P95/P99 callback latency histogram, and per-phase join timing breakdown without raw IPs, JWTs, passwords, secrets, or audio samples."
             )
         ]
     }

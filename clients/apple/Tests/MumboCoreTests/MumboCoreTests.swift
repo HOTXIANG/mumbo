@@ -109,6 +109,67 @@ final class MumboCoreTests: XCTestCase {
         XCTAssertEqual(info.channelCount, 3)
     }
 
+    func testDecodeServerInfoWithoutLivekitURLAndParseServerTiming() throws {
+        let json = """
+        {
+          "name": "Mumbo",
+          "version": "0.1.0",
+          "protocol_version": "1",
+          "root_channel_id": "root",
+          "channel_count": 3
+        }
+        """.data(using: .utf8)!
+
+        let info = try JSONDecoder().decode(MumboServerInfo.self, from: json)
+        XCTAssertNil(info.livekitURL)
+        XCTAssertEqual(info.rootChannelID, "root")
+
+        let parsed = MumboTokenServerTiming.parse(
+            headerValue: "acl;dur=12.4, conflict;dur=0.0, mint;dur=3.75;desc=\"secret-ignored\", token;dur=99.0"
+        )
+        XCTAssertEqual(parsed?.aclMs, 12.4)
+        XCTAssertEqual(parsed?.conflictMs, 0.0)
+        XCTAssertEqual(parsed?.mintMs, 3.75)
+
+        XCTAssertNil(MumboTokenServerTiming.parse(headerValue: "acl;dur=-5, conflict;dur=nan, mint;dur=abc"))
+        XCTAssertNil(MumboTokenServerTiming.parse(headerValue: nil))
+    }
+
+    func testJoinTimingSnapshotRedactsAndClamps() {
+        let snapshot = MumboJoinTimingSnapshot(
+            mode: "cold",
+            alwaysPreparedAction: "enabled",
+            serverConnectMs: -1.0,
+            tokenMintMs: .nan,
+            micPermissionMs: 2.5,
+            audioPrepareMs: 14.0,
+            roomConnectMs: 120.25,
+            audioSubscribeMs: 8.5,
+            micPublishMs: 35.0,
+            timeToEnterMs: 145.5,
+            totalReadyMs: 180.5,
+            serverTimingACLMs: 4.1,
+            serverTimingConflictMs: 0.0,
+            serverTimingMintMs: 2.2,
+            reusedCaptureOptions: false,
+            skippedRackAttach: false,
+            skippedNCAttach: true
+        )
+        XCTAssertEqual(snapshot.serverConnectMs, 0.0)
+        XCTAssertEqual(snapshot.tokenMintMs, 0.0)
+        let summary = snapshot.redactedSummary()
+        for key in [
+            "serverConnectMs=", "tokenMintMs=", "micPermissionMs=", "audioPrepareMs=",
+            "roomConnectMs=", "audioSubscribeMs=", "micPublishMs=", "timeToEnterMs=", "totalReadyMs=",
+            "serverTimingAclMs=4.10", "serverTimingConflictMs=0.00", "serverTimingMintMs=2.20"
+        ] {
+            XCTAssertTrue(summary.contains(key), "missing \(key) in \(summary)")
+        }
+        for forbidden in ["token=", "jwt", "secret", "wss://", "ws://", "password", "identity"] {
+            XCTAssertFalse(summary.lowercased().contains(forbidden), "unexpected \(forbidden) in \(summary)")
+        }
+    }
+
     func testDecodeJoinTokenResponseJSON() throws {
         let json = """
         {

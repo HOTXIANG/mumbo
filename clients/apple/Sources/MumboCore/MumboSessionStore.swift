@@ -792,11 +792,28 @@ public final class MumboSessionStore: ObservableObject {
         isMuted = savedIntentMuted
     }
 
+    private struct SpeculativeJoinTokenAttempt {
+        let channelID: String
+        let bookmarkBaseURL: String
+        let identity: String
+        let task: Task<(response: JoinTokenResponse, serverTiming: MumboTokenServerTiming?, elapsedMs: Double)?, Never>
+    }
+
     /// Rejoins the last saved channel for the active `(server_key, identity)` if present,
     /// silently falling back to `root` with a toast when the channel was deleted or forbidden.
     @discardableResult
     public func restoreLastChannel(fallbackToRoot: Bool = true) async -> Bool {
+        await restoreLastChannel(fallbackToRoot: fallbackToRoot, speculativeAttempt: nil, serverConnectMs: nil)
+    }
+
+    @discardableResult
+    private func restoreLastChannel(
+        fallbackToRoot: Bool,
+        speculativeAttempt: SpeculativeJoinTokenAttempt?,
+        serverConnectMs: Double?
+    ) async -> Bool {
         guard !isCredentialStoreLocked else {
+            speculativeAttempt?.task.cancel()
             showToast(
                 "Secure storage is locked — unlock before joining to preserve your identity.",
                 type: .info,
@@ -807,12 +824,31 @@ public final class MumboSessionStore: ObservableObject {
         guard let serverKey = currentServerKey,
               let bookmark = activeBookmark,
               let info = serverInfo else {
+            speculativeAttempt?.task.cancel()
             return false
         }
         let rootChannel = channels.first(where: { $0.id == info.rootChannelID }) ?? channels.first
         guard let saved = sessionRestoreStore.load(serverKey: serverKey, identity: bookmark.identity) else {
-            guard fallbackToRoot, let rootChannel else { return false }
-            return await performJoinChannel(rootChannel, password: nil, isUserInitiated: false)
+            guard fallbackToRoot, let rootChannel else {
+                speculativeAttempt?.task.cancel()
+                return false
+            }
+            let matchingSpeculative = speculativeAttempt.flatMap { attempt -> SpeculativeJoinTokenAttempt? in
+                if attempt.channelID == rootChannel.id,
+                   attempt.bookmarkBaseURL == bookmark.baseURLString,
+                   attempt.identity == bookmark.identity {
+                    return attempt
+                }
+                attempt.task.cancel()
+                return nil
+            }
+            return await performJoinChannel(
+                rootChannel,
+                password: nil,
+                isUserInitiated: false,
+                speculativeAttempt: matchingSpeculative,
+                serverConnectMs: serverConnectMs
+            )
         }
 
         savedIntentDeafened = saved.wasDeafened
@@ -821,14 +857,35 @@ public final class MumboSessionStore: ObservableObject {
         isMuted = savedIntentMuted
 
         if let savedChannel = channels.first(where: { $0.id == saved.channelID }) {
-            let joined = await performJoinChannel(savedChannel, password: nil, isUserInitiated: false)
+            let matchingSpeculative = speculativeAttempt.flatMap { attempt -> SpeculativeJoinTokenAttempt? in
+                if attempt.channelID == savedChannel.id,
+                   attempt.bookmarkBaseURL == bookmark.baseURLString,
+                   attempt.identity == bookmark.identity {
+                    return attempt
+                }
+                attempt.task.cancel()
+                return nil
+            }
+            let joined = await performJoinChannel(
+                savedChannel,
+                password: nil,
+                isUserInitiated: false,
+                speculativeAttempt: matchingSpeculative,
+                serverConnectMs: serverConnectMs
+            )
             if joined {
                 return true
             }
             if fallbackToRoot,
                let rootChannel,
                rootChannel.id != savedChannel.id {
-                let fallbackJoined = await performJoinChannel(rootChannel, password: nil, isUserInitiated: false)
+                let fallbackJoined = await performJoinChannel(
+                    rootChannel,
+                    password: nil,
+                    isUserInitiated: false,
+                    speculativeAttempt: nil,
+                    serverConnectMs: serverConnectMs
+                )
                 if fallbackJoined {
                     showToast("Previous channel unavailable; joined \(rootChannel.name).", type: .info)
                 }
@@ -837,8 +894,15 @@ public final class MumboSessionStore: ObservableObject {
             return false
         }
 
+        speculativeAttempt?.task.cancel()
         guard fallbackToRoot, let rootChannel else { return false }
-        let fallbackJoined = await performJoinChannel(rootChannel, password: nil, isUserInitiated: false)
+        let fallbackJoined = await performJoinChannel(
+            rootChannel,
+            password: nil,
+            isUserInitiated: false,
+            speculativeAttempt: nil,
+            serverConnectMs: serverConnectMs
+        )
         if fallbackJoined {
             showToast("Previous channel was deleted; joined \(rootChannel.name).", type: .info)
         }
@@ -2068,14 +2132,63 @@ public final class MumboSessionStore: ObservableObject {
         let client = apiClientFactory(url)
         let clock = ContinuousClock()
         let start = clock.now
+        let startNs = mumboMonotonicNowNs()
+        let transport = self.voiceTransport
+
+        let speculativeAttempt: SpeculativeJoinTokenAttempt? = {
+            guard autoJoinRoot, !isCredentialStoreLocked else { return nil }
+            let targetChannelID = sessionRestoreStore
+                .load(canonicalServerURL: normalizedBookmark.baseURLString, identity: normalizedBookmark.identity)?
+                .channelID ?? "root"
+            let speculativeBearer: String? = {
+                guard let session = activeAuthSession,
+                      let token = session.accessToken,
+                      !token.isEmpty,
+                      let canonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: normalizedBookmark.baseURLString),
+                      session.canonicalServerURL == canonical else {
+                    return nil
+                }
+                return token
+            }()
+            let request = JoinTokenRequest(
+                identity: normalizedBookmark.identity,
+                displayName: normalizedBookmark.displayName,
+                password: nil
+            )
+            let task = Task<(response: JoinTokenResponse, serverTiming: MumboTokenServerTiming?, elapsedMs: Double)?, Never> {
+                try? await client.requestJoinTokenWithTiming(
+                    channelID: targetChannelID,
+                    request: request,
+                    bearerToken: speculativeBearer
+                )
+            }
+            return SpeculativeJoinTokenAttempt(
+                channelID: targetChannelID,
+                bookmarkBaseURL: normalizedBookmark.baseURLString,
+                identity: normalizedBookmark.identity,
+                task: task
+            )
+        }()
+
+        let infoTask = Task { () throws -> MumboServerInfo in
+            let fetched = try await client.fetchServerInfo()
+            if let livekitURL = fetched.livekitURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !livekitURL.isEmpty {
+                await MainActor.run {
+                    transport.prewarmConnection(url: livekitURL)
+                }
+            }
+            return fetched
+        }
 
         do {
-            async let infoTask = client.fetchServerInfo()
             async let channelsTask = client.listChannels()
             async let presenceTask = client.fetchPresence()
 
-            let (info, fetchedChannels, fetchedPresence) = try await (infoTask, channelsTask, presenceTask)
+            let (info, fetchedChannels, fetchedPresence) = try await (infoTask.value, channelsTask, presenceTask)
             let elapsed = start.duration(to: clock.now)
+            let nowNs = mumboMonotonicNowNs()
+            let serverConnectMs = nowNs >= startNs ? Double(nowNs - startNs) / 1_000_000.0 : 0.0
             serverLatencyMs = max(
                 0,
                 Int(
@@ -2137,12 +2250,19 @@ public final class MumboSessionStore: ObservableObject {
 
             if autoJoinRoot {
                 ttsAnnouncer.announce(.serverConnected, text: "Connected to \(info.name)")
-                await restoreLastChannel(fallbackToRoot: true)
+                await restoreLastChannel(
+                    fallbackToRoot: true,
+                    speculativeAttempt: speculativeAttempt,
+                    serverConnectMs: serverConnectMs
+                )
             } else {
+                speculativeAttempt?.task.cancel()
                 ttsAnnouncer.announce(.serverConnected, text: "Connected to \(info.name)")
                 showToast("Connected to \(info.name)", type: .success)
             }
         } catch {
+            infoTask.cancel()
+            speculativeAttempt?.task.cancel()
             let clientError = MumboClientError.from(error)
             lastClientError = clientError
             showToast("Failed to connect: \(clientError.errorDescription ?? error.localizedDescription)", type: .error)
@@ -2435,14 +2555,18 @@ public final class MumboSessionStore: ObservableObject {
     private func performJoinChannel(
         _ channel: MumboChannel,
         password: String?,
-        isUserInitiated: Bool
+        isUserInitiated: Bool,
+        speculativeAttempt: SpeculativeJoinTokenAttempt? = nil,
+        serverConnectMs: Double? = nil
     ) async -> Bool {
         guard let apiClient, let activeBookmark else {
+            speculativeAttempt?.task.cancel()
             showToast("Not connected to a Mumbo server.", type: .error)
             return false
         }
 
         if isCredentialStoreLocked {
+            speculativeAttempt?.task.cancel()
             showToast(
                 "Secure storage is locked — unlock before joining to preserve your identity.",
                 type: .info,
@@ -2457,6 +2581,7 @@ public final class MumboSessionStore: ObservableObject {
         activeBackgroundRefreshTask = nil
         channelSwitchGeneration &+= 1
         let generation = channelSwitchGeneration
+        let expectedScope = sessionScopeGeneration
         let sourceChannelID = activeChannelID
 
         // Emit 0ms optimistic transition state before the first async suspension point.
@@ -2482,22 +2607,42 @@ public final class MumboSessionStore: ObservableObject {
         }()
 
         let switchTask = Task { @MainActor [weak self] () -> Bool in
-            guard let self else { return false }
+            guard let self else {
+                speculativeAttempt?.task.cancel()
+                return false
+            }
             defer {
                 if self.channelSwitchGeneration == generation {
                     self.activeSwitchTask = nil
                 }
             }
             do {
-                let tokenResponse = try await apiClient.requestJoinToken(
-                    channelID: channel.id,
-                    request: JoinTokenRequest(
-                        identity: activeBookmark.identity,
-                        displayName: activeBookmark.displayName,
-                        password: trimmedPassword
-                    ),
-                    bearerToken: activeBearer
-                )
+                let tokenResult: (response: JoinTokenResponse, serverTiming: MumboTokenServerTiming?, elapsedMs: Double)
+                if trimmedPassword == nil,
+                   let attempt = speculativeAttempt,
+                   attempt.channelID == channel.id,
+                   attempt.bookmarkBaseURL == activeBookmark.baseURLString,
+                   attempt.identity == activeBookmark.identity,
+                   let speculativeResult = await attempt.task.value,
+                   !Task.isCancelled,
+                   self.channelSwitchGeneration == generation,
+                   self.sessionScopeGeneration == expectedScope,
+                   self.activeBookmark?.baseURLString == activeBookmark.baseURLString,
+                   self.activeBookmark?.identity == activeBookmark.identity {
+                    tokenResult = speculativeResult
+                } else {
+                    speculativeAttempt?.task.cancel()
+                    tokenResult = try await apiClient.requestJoinTokenWithTiming(
+                        channelID: channel.id,
+                        request: JoinTokenRequest(
+                            identity: activeBookmark.identity,
+                            displayName: activeBookmark.displayName,
+                            password: trimmedPassword
+                        ),
+                        bearerToken: activeBearer
+                    )
+                }
+                let tokenResponse = tokenResult.response
 
                 guard !Task.isCancelled, self.channelSwitchGeneration == generation else {
                     return false
@@ -2556,6 +2701,11 @@ public final class MumboSessionStore: ObservableObject {
                 }
                 // Pre-apply target audio intent before connect so redundant post-connect RPCs are skipped.
                 self.voiceTransport.prepareAudioIntent(muted: targetMuted, deafened: targetDeafened)
+                self.voiceTransport.setJoinContextTiming(
+                    serverConnectMs: serverConnectMs,
+                    tokenMintMs: tokenResult.elapsedMs,
+                    serverTiming: tokenResult.serverTiming
+                )
 
                 // Preserve activeChannelID continuity during warm same-server switches;
                 // only clear/assign after connect succeeds (or on rollback if disconnected).
