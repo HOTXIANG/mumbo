@@ -1052,3 +1052,247 @@ test("LiveKitWebVoiceTransport binds pre-registered text stream handlers, record
   unregister();
   assert.equal(rooms[0].textHandlers.has(MUMBO_REALTIME_TOPICS.textChat), false);
 });
+
+const voiceJoin = {
+  url: "wss://lk.example.com", token: "tok", channel_id: "gen",
+  room_name: "mumbo-gen", identity: "alice", display_name: "Alice",
+};
+
+function microphoneTrack(initial = 128_000) {
+  let bitrate = initial;
+  const writes: number[] = [];
+  const sender = {
+    getParameters(): RTCRtpSendParameters {
+      return {
+        transactionId: "current", codecs: [], headerExtensions: [], rtcp: {},
+        encodings: [{ active: true, maxBitrate: bitrate, priority: "high" }],
+      };
+    },
+    async setParameters(params: RTCRtpSendParameters) {
+      assert.equal(params.transactionId, "current");
+      assert.equal(params.encodings[0].priority, "high");
+      bitrate = params.encodings[0].maxBitrate!;
+      writes.push(bitrate);
+    },
+  };
+  return {
+    kind: "audio", source: "microphone", sender, writes,
+    report: undefined as RTCStatsReportLike | undefined,
+    async getRTCStatsReport(): Promise<RTCStatsReportLike | undefined> { return this.report; },
+  };
+}
+
+function feedback(n: number, loss = 0, rtt = 0.04, sent = n * 150) {
+  return makeStatsReport([
+    { type: "outbound-rtp", kind: "audio", id: "mic", remoteId: "rr", packetsSent: sent, timestamp: n * 3000 + 100 },
+    { type: "remote-inbound-rtp", kind: "audio", id: "rr", localId: "mic", timestamp: n * 3000, fractionLost: loss, roundTripTime: rtt },
+    { type: "remote-inbound-rtp", id: "other", fractionLost: 1, roundTripTime: 1 },
+  ]);
+}
+
+function voiceCall(initial?: number) {
+  const room = new FakeRoom();
+  const track = microphoneTrack(initial);
+  room.localParticipant.audioTrackPublications.set("mic", { track });
+  const transport = new LiveKitWebVoiceTransport({ roomFactory: { createRoom: () => room } });
+  const poll = async (n: number, loss?: number, rtt?: number, sent?: number) => {
+    track.report = feedback(n, loss, rtt, sent);
+    return transport.collectMediaQoS();
+  };
+  return { room, track, transport, poll };
+}
+
+test("room ceilings survive overrides, unmute and preference changes without leaking into the next room", async () => {
+  const options: LiveKitRoomOptions[] = [];
+  const room = new FakeRoom();
+  const enabled: number[] = [];
+  room.localParticipant.setMicrophoneEnabled = async (on, _capture?: unknown, publish?: Record<string, unknown>) => {
+    if (on) enabled.push((publish?.audioPreset as { maxBitrate: number }).maxBitrate);
+  };
+  const transport = new LiveKitWebVoiceTransport({
+    roomFactory: { createRoom: opts => { options.push(opts); return room; } },
+    roomOptions: { audioPublishDefaults: { audioPreset: { maxBitrate: 320_000 } } },
+  });
+  await transport.connect({ ...voiceJoin, audio_profile: "low_bandwidth" });
+  await transport.setMuted(true);
+  await transport.setAudioQuality({ targetBitrateBps: 510_000 });
+  await transport.setMuted(false);
+  await transport.setAudioQuality({ hiResAudioEnabled: true });
+  assert.deepEqual(enabled, [12_000, 12_000]);
+  assert.equal(transport.getAudioQuality().targetBitrateBps, 510_000);
+
+  const preset = {
+    profile: "voice" as const, max_bitrate_bps: 48_000, stereo: false, dtx: true, red: true,
+    in_band_fec: true, sample_rate_hz: 48_000 as const, recommended_aec: true,
+    recommended_ns: true, recommended_agc: true, noise_cancellation_mode: "webrtc_ns" as const,
+  };
+  await transport.connect({ ...voiceJoin, audio_preset: preset });
+  await transport.connect({ ...voiceJoin, audio_preset: { ...preset, max_bitrate_bps: 128_000 } });
+  await transport.connect({ ...voiceJoin, audio_preset: { ...preset, profile: "music_hifi", max_bitrate_bps: 256_000 } });
+  await transport.connect(voiceJoin);
+  assert.deepEqual(options.map(o => o.audioPublishDefaults?.audioPreset),
+    [12_000, 48_000, 320_000, 320_000, 320_000].map(maxBitrate => ({ maxBitrate })));
+});
+
+test("speech cuts on distinct congested reports and recovers slowly without toggling the microphone", async () => {
+  const { transport, room, track, poll } = voiceCall();
+  const screen = { ...microphoneTrack(), source: "screen_share_audio" };
+  room.localParticipant.audioTrackPublications.set("screen", { track: screen });
+  await transport.connect(voiceJoin);
+  await poll(1);
+  await poll(2, 0.12, 0.18);
+  await poll(2, 0.12, 0.18); // Same RTCP report at the next QoS refresh.
+  assert.deepEqual(track.writes, []);
+  await poll(3, 0.09, 0.2);
+  assert.deepEqual(track.writes, [64_000]);
+  await poll(4, 0.09, 0.2);
+  await poll(5, 0.09, 0.2);
+  for (let n = 6; n <= 8; n++) await poll(n);
+  assert.deepEqual(track.writes, [64_000, 32_000]);
+  await poll(9, 0.03); // Hysteresis band interrupts recovery.
+  for (let n = 10; n <= 27; n++) await poll(n);
+  assert.deepEqual(track.writes, [64_000, 32_000, 48_000, 72_000, 108_000, 128_000]);
+  assert.equal(transport.getAudioQuality().targetBitrateBps, 128_000);
+  assert.deepEqual(room.micEnabledCalls, []);
+  assert.deepEqual(screen.writes, []);
+});
+
+test("downlink loss, isolated spikes, idle packets, gaps and loss without RTT inflation cannot cut speech", async () => {
+  const { transport, room, track, poll } = voiceCall();
+  await transport.connect(voiceJoin);
+  const other = microphoneTrack();
+  other.report = makeStatsReport([{ type: "inbound-rtp", kind: "audio", packetsLost: 70, packetsReceived: 30 }]);
+  room.localParticipant.audioTrackPublications.set("other", { track: other, source: "screen_share_audio" });
+  assert.equal((await poll(1)).packet_loss_ratio, 0.7);
+  await poll(2, 0.12, 0.2);
+  await poll(3);
+  await poll(4, 0.2);
+  await poll(5, 0.2);
+  await poll(6, 0.2, 0.2);
+  await poll(7, 0.2, 0.2, 901);
+  await poll(8, Number.NaN, 0.4);
+  await poll(9);
+  await poll(10, 0.1, 0.2);
+  await poll(20, 0.1, 0.2);
+  assert.deepEqual(track.writes, []);
+});
+
+test("speech floor, stricter SDK limits, music and Hi-Res opt-out", async () => {
+  for (const mode of ["speech", "music", "hires", "low"]) {
+    const { transport, track, poll } = voiceCall(mode === "low" ? 12_000 : 48_000);
+    await transport.setAudioQuality({ hiResAudioEnabled: mode === "hires" });
+    await transport.connect({ ...voiceJoin,
+      audio_profile: mode === "music" ? "music_hifi" : mode === "low" ? "low_bandwidth" : "voice" });
+    await poll(1);
+    for (let n = 2; n <= 9; n++) await poll(n, 0.1, 0.15);
+    for (let n = 10; n <= 25; n++) await poll(n);
+    assert.deepEqual(track.writes, mode === "speech" ? [24_000, 16_000, 24_000, 36_000, 48_000] : [], mode);
+  }
+});
+
+test("in-flight QoS reads are shared and discarded across mic lifecycle changes", async () => {
+  for (const change of ["mute", "deafen", "reconnect", "sender", "room"]) {
+    const { transport, room, track, poll } = voiceCall();
+    await transport.connect(voiceJoin);
+    await poll(1);
+    await poll(2, 0.12, 0.2);
+    let release!: (report: RTCStatsReportLike) => void;
+    const pending = new Promise<RTCStatsReportLike>(resolve => { release = resolve; });
+    track.getRTCStatsReport = () => pending;
+    const old = transport.collectMediaQoS();
+    assert.equal(transport.collectMediaQoS(), old);
+    const replacement = microphoneTrack();
+    if (change === "mute") await transport.setMuted(true);
+    if (change === "deafen") await transport.setDeafened(true);
+    if (change === "reconnect") { room.emit("reconnecting"); room.emit("reconnected"); }
+    if (change === "sender") track.sender = replacement.sender;
+    if (change === "room") await transport.connect({ ...voiceJoin, room_name: "next" });
+    release(feedback(3, 0.12, 0.2));
+    await old;
+    assert.deepEqual(track.writes, [], change);
+    assert.deepEqual(replacement.writes, [], change);
+    assert.ok(!room.micEnabledCalls.includes(true));
+  }
+});
+
+test("failed stats reads and rejected sender writes keep the session usable", async () => {
+  const { transport, room, track, poll } = voiceCall();
+  const other = microphoneTrack();
+  other.getRTCStatsReport = async () => { throw new Error("gone"); };
+  room.localParticipant.audioTrackPublications.set("other", { track: other, source: "screen_share_audio" });
+  await transport.connect(voiceJoin);
+  const apply = track.sender.setParameters;
+  track.sender.setParameters = async () => { throw new Error("unsupported"); };
+  await poll(1);
+  await poll(2, 0.12, 0.2);
+  await poll(3, 0.12, 0.2);
+  track.sender.setParameters = apply;
+  await poll(4, 0.12, 0.2);
+  await poll(5, 0.12, 0.2);
+  assert.deepEqual(track.writes, [64_000]);
+  assert.equal(transport.getSnapshot().connection_state.status, "connected");
+  assert.deepEqual(room.micEnabledCalls, []);
+});
+
+test("a user ceiling change during a pending cut takes precedence without overlapping writes", async () => {
+  const { transport, room, track, poll } = voiceCall();
+  await transport.connect(voiceJoin);
+  const apply = track.sender.setParameters;
+  let begin!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>(resolve => { begin = resolve; });
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  let pending = 0;
+  track.sender.setParameters = async params => {
+    pending++;
+    begin();
+    await gate;
+    await apply(params);
+    pending--;
+  };
+  await poll(1);
+  await poll(2, 0.12, 0.2);
+  const cut = poll(3, 0.12, 0.2);
+  await started;
+  const edit = transport.setAudioQuality({ targetBitrateBps: 32_000 });
+  assert.equal(pending, 1);
+  finish();
+  await Promise.all([cut, edit]);
+  assert.deepEqual(track.writes, [64_000, 32_000]);
+  assert.deepEqual(room.micEnabledCalls, []);
+});
+
+test("the first publish after a muted edit does not permanently cap later user changes", async () => {
+  const { transport, track } = voiceCall(32_000);
+  await transport.connect(voiceJoin);
+  await transport.setMuted(true);
+  await transport.setAudioQuality({ targetBitrateBps: 32_000 });
+  await transport.setMuted(false);
+  await transport.setAudioQuality({ targetBitrateBps: 96_000 });
+  assert.deepEqual(track.writes, [96_000]);
+});
+
+test("a pending quality change cannot re-enable a muted or superseded room", async () => {
+  for (const switchRoom of [true, false]) {
+    const room = new FakeRoom();
+    const transport = new LiveKitWebVoiceTransport({ roomFactory: { createRoom: () => room } });
+    await transport.connect(voiceJoin);
+    const edit = transport.setAudioQuality({ hiResAudioEnabled: true });
+    if (switchRoom) await transport.connect({ ...voiceJoin, room_name: "new" });
+    else await transport.setMuted(true);
+    await edit;
+    assert.ok(!room.micEnabledCalls.includes(true));
+  }
+});
+
+test("low-bandwidth microphone defaults do not change screen-share audio", async () => {
+  const room: LiveKitRoomLike = new FakeRoom();
+  let audioPreset;
+  room.localParticipant!.setScreenShareEnabled = async (_enabled, _capture, options) => {
+    audioPreset = options?.audioPreset;
+  };
+  const transport = new LiveKitWebVoiceTransport({ roomFactory: { createRoom: () => room } });
+  await transport.connect({ ...voiceJoin, audio_profile: "low_bandwidth" });
+  await transport.setScreenShareEnabled(true, { includeAudio: true });
+  assert.deepEqual(audioPreset, { maxBitrate: 128_000 });
+});
