@@ -2196,8 +2196,12 @@ public sealed class MumboApiClient
         {
             trimmed = trimmed["Bearer ".Length..].Trim();
         }
+        else if (string.Equals(trimmed, "Bearer", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = string.Empty;
+        }
 
-        if (trimmed.Length == 0 || trimmed.Contains('\r') || trimmed.Contains('\n'))
+        if (trimmed.Length == 0 || trimmed.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
         {
             throw new MumboApiException(
                 HttpStatusCode.Unauthorized,
