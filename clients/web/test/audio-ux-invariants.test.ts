@@ -6,11 +6,13 @@ import {
   resolveLocalSpeakingState,
 } from "../src/index.ts";
 import type {
+  AudioProfilePreset,
   LiveKitEventHandler,
   LiveKitRoomFactory,
   LiveKitRoomLike,
   LocalSpeakingStateInput,
 } from "../src/index.ts";
+import type { WebVoiceJoinParams } from "../src/session.ts";
 import {
   AUDIO_MIXER_LEASE,
   MumboWebClientController,
@@ -412,11 +414,24 @@ test("MumboWebClientController coordinates unified Preferences, standalone Mixer
   const transport = new LiveKitWebVoiceTransport({ roomFactory: factory });
   const env = makeFakeMicEnv();
   const preview = new LocalMicPreviewController(env.deps);
-  const callLog: string[] = [];
+  const joins: WebVoiceJoinParams[] = [];
+  const preset: AudioProfilePreset = {
+    profile: "low_bandwidth",
+    max_bitrate_bps: 12_000,
+    stereo: false,
+    dtx: true,
+    red: true,
+    in_band_fec: true,
+    sample_rate_hz: 48_000,
+    recommended_aec: true,
+    recommended_ns: true,
+    recommended_agc: true,
+    noise_cancellation_mode: "webrtc_ns",
+  };
 
   const origConnect = transport.connect.bind(transport);
   transport.connect = async (params) => {
-    callLog.push("transport.connect");
+    joins.push(params);
     return origConnect(params);
   };
 
@@ -467,6 +482,8 @@ test("MumboWebClientController coordinates unified Preferences, standalone Mixer
           room_name: "mumbo-lobby",
           identity: "alice",
           display_name: "Alice",
+          audio_profile: preset.profile,
+          audio_preset: preset,
           expires_at: "2026-12-25T01:00:00Z",
         }),
         { status: 200 },
@@ -544,7 +561,11 @@ test("MumboWebClientController coordinates unified Preferences, standalone Mixer
   await controller.joinChannel("root");
   assert.equal(controller.getState().localMicPreview.status, "suspended");
   assert.ok(env.stats().tracksStopped >= 1);
-  assert.equal(callLog[0], "transport.connect");
+  assert.equal(joins.length, 1);
+  assert.equal(joins[0].audio_profile, preset.profile);
+  assert.deepEqual(joins[0].audio_preset, preset);
+  assert.equal("expires_at" in joins[0], false);
+  assert.equal(transport.getAudioPublishDefaults().audioPreset.maxBitrate, 12_000);
 
   // Post-VAD speaking state guard on controller.
   getRoom()!.emit("activeSpeakersChanged", [{ identity: "alice" }, { identity: "bob" }]);

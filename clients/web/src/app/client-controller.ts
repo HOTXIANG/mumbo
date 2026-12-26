@@ -1245,14 +1245,7 @@ export class MumboWebClientController {
       // Register chat stream handlers before session.connect() so LiveKitWebVoiceTransport
       // binds them onto the new room before room.connect() finishes.
       this.registerChatStreamHandlers(join.channel_id);
-      await this.session.connect({
-        url: join.url,
-        token: join.token,
-        channel_id: join.channel_id,
-        room_name: join.room_name,
-        identity: join.identity,
-        display_name: join.display_name,
-      });
+      await this.session.connect(join);
       if (isStale()) {
         pendingToken = null;
         if (this.sessionConnectClaimGen === gen) {
