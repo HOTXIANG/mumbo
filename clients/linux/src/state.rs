@@ -11,8 +11,9 @@ use std::time::Instant;
 use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::vad::VadConfig;
 use mumbo_core::{
-    build_channel_tree, flatten_channel_tree, Channel, ChannelNode, CreateChannelRequest,
-    FlatChannelEntry, JoinTokenRequest, JoinTokenResponse, PresenceParticipant, ServerInfo,
+    build_channel_tree, flatten_channel_tree, watermark_readers_by_message, Channel, ChannelNode,
+    ChatMessage, CreateChannelRequest, FlatChannelEntry, JoinTokenRequest, JoinTokenResponse,
+    MessageFormat, MessageScope, PresenceParticipant, ServerInfo,
 };
 use mumbo_voice::{
     clamp_bitrate_bps, formatted_dbfs, AudioDeviceInfo, AudioDeviceList,
@@ -41,6 +42,11 @@ pub use crate::chat_presentation::{
 use crate::hotkey::{
     probe_current_ptt_backend, GlobalHotkeyBinding, PttAction, PttBackend, PttHotkeyController,
     PttReleaseReason, PttSource,
+};
+use crate::read_receipts::{
+    build_channel_reader_inspector_model, build_direct_reader_inspector_model,
+    merge_reader_profile_metadata, normalize_optional_string, resolve_reader_display_name,
+    ReaderInspectorModel, ReaderLocale, ReaderRowModel,
 };
 use crate::voice::{
     is_same_server_origin, resolve_local_speaking, sanitize_switch_error, ChannelSwitchPhase,
@@ -540,6 +546,25 @@ pub fn read_cursor_should_advance(
         return false;
     }
     cur_id != Some(cand_id)
+}
+
+/// Returns `true` when `(current_id, current_seq)` and `(candidate_id, candidate_seq)`
+/// represent the exact same cursor position (used for non-regressive metadata enrichment).
+pub fn read_cursor_is_same_position(
+    current_id: &str,
+    current_seq: Option<u64>,
+    candidate_id: &str,
+    candidate_seq: Option<u64>,
+) -> bool {
+    let cur = current_id.trim();
+    let cand = candidate_id.trim();
+    if cand.is_empty() {
+        return false;
+    }
+    match (current_seq, candidate_seq) {
+        (Some(cs), Some(ns)) if cs > 0 => cs == ns,
+        _ => cur == cand,
+    }
 }
 
 /// Returns `true` when a read cursor `(cursor_id, cursor_seq)` covers `(message_id, message_seq)`.
@@ -1207,6 +1232,7 @@ pub struct SessionSnapshot {
     pub direct_unread_counts: HashMap<String, u64>,
     pub channel_read_cursors: HashMap<String, Vec<ReadCursor>>,
     pub direct_peer_receipts: HashMap<String, PeerReadReceipt>,
+    pub social_aliases: HashMap<String, String>,
     pub session_scope_generation: u64,
     pub event_sequence_applied: u64,
     pub server_key: String,
@@ -1289,6 +1315,336 @@ impl SessionSnapshot {
             }
         }
         readers.len()
+    }
+
+    fn presence_display_names_for_channel(&self, channel_id: &str) -> HashMap<String, String> {
+        let mut names = HashMap::new();
+        for p in &self.presence {
+            let id = p.identity.trim();
+            if id.is_empty() {
+                continue;
+            }
+            if let Some(name) = normalize_optional_string(Some(&p.display_name)) {
+                if p.channel_id == channel_id || !names.contains_key(id) {
+                    names.insert(id.to_string(), name);
+                }
+            }
+        }
+        names
+    }
+
+    fn history_sender_names(&self) -> HashMap<String, String> {
+        let mut names = HashMap::new();
+        for msg in self.messages.iter().rev() {
+            if msg.is_system {
+                continue;
+            }
+            let id = msg.sender_identity.trim();
+            if id.is_empty() || names.contains_key(id) {
+                continue;
+            }
+            if let Some(name) = normalize_optional_string(Some(&msg.sender_display_name)) {
+                names.insert(id.to_string(), name);
+            }
+        }
+        names
+    }
+
+    fn to_core_chat_message(msg: &ChannelMessage) -> Option<ChatMessage> {
+        let server_id = msg.server_id.as_deref()?.trim();
+        if server_id.is_empty() {
+            return None;
+        }
+        Some(ChatMessage {
+            id: server_id.to_string(),
+            seq: msg.seq.unwrap_or(0),
+            client_msg_id: msg.client_msg_id.clone().unwrap_or_default(),
+            scope: if msg.is_direct {
+                MessageScope::Direct
+            } else {
+                MessageScope::Channel
+            },
+            channel_id: Some(msg.channel_id.clone()),
+            sender_identity: msg.sender_identity.clone(),
+            sender_display_name: normalize_optional_string(Some(&msg.sender_display_name)),
+            recipient_identity: msg.direct_peer.clone(),
+            body: msg.body.clone(),
+            format: MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: msg.attachment_ids.clone(),
+            created_at: msg.timestamp_label.clone(),
+        })
+    }
+
+    fn enriched_channel_cursors(
+        &self,
+        channel_id: &str,
+        presence_names: &HashMap<String, String>,
+        history_names: &HashMap<String, String>,
+        exclude_local: bool,
+    ) -> Vec<ReadCursor> {
+        let Some(raw) = self.channel_read_cursors.get(channel_id) else {
+            return Vec::new();
+        };
+        let local_id = self.local_identity.as_deref().map(str::trim);
+        raw.iter()
+            .filter(|c| {
+                let id = c.identity.trim();
+                !id.is_empty() && (!exclude_local || Some(id) != local_id)
+            })
+            .map(|c| {
+                let mut clone = c.clone();
+                let resolved = resolve_reader_display_name(
+                    &clone.identity,
+                    clone.display_name.as_deref(),
+                    &self.social_aliases,
+                    presence_names,
+                    history_names,
+                );
+                clone.display_name = Some(resolved);
+                clone
+            })
+            .collect()
+    }
+
+    /// Resolves a reader display name via the 5-step Apple `#562` fallback chain.
+    pub fn resolved_reader_display_name(
+        &self,
+        channel_id: &str,
+        identity: &str,
+        cursor_display_name: Option<&str>,
+    ) -> String {
+        let presence_names = self.presence_display_names_for_channel(channel_id);
+        let history_names = self.history_sender_names();
+        resolve_reader_display_name(
+            identity,
+            cursor_display_name,
+            &self.social_aliases,
+            &presence_names,
+            &history_names,
+        )
+    }
+
+    /// Computes per-message watermark reader lists using `mumbo_core::watermark_readers_by_message`
+    /// with the 5-step display-name fallback applied. Local user is excluded from watermark stacks.
+    pub fn watermark_readers_by_message(
+        &self,
+        channel_id: &str,
+    ) -> HashMap<String, Vec<ReadCursor>> {
+        let presence_names = self.presence_display_names_for_channel(channel_id);
+        let history_names = self.history_sender_names();
+        let enriched =
+            self.enriched_channel_cursors(channel_id, &presence_names, &history_names, true);
+        if enriched.is_empty() {
+            return HashMap::new();
+        }
+        let core_messages: Vec<ChatMessage> = self
+            .messages
+            .iter()
+            .filter(|m| {
+                !m.is_system && !m.is_direct && m.channel_id == channel_id && m.seq.is_some()
+            })
+            .filter_map(Self::to_core_chat_message)
+            .collect();
+        let mut by_msg: HashMap<String, Vec<ReadCursor>> =
+            watermark_readers_by_message(&core_messages, &enriched)
+                .into_iter()
+                .map(|(k, v)| (k, v.into_iter().cloned().collect()))
+                .collect();
+
+        // Fallback for legacy messages with `seq == None`: match exact `last_read_message_id`.
+        let legacy_ids: HashSet<&str> = self
+            .messages
+            .iter()
+            .filter(|m| {
+                !m.is_system && !m.is_direct && m.channel_id == channel_id && m.seq.is_none()
+            })
+            .filter_map(|m| m.server_id.as_deref())
+            .collect();
+        if !legacy_ids.is_empty() {
+            for cursor in &enriched {
+                if cursor.last_read_seq.is_some() {
+                    continue;
+                }
+                let mid = cursor.last_read_message_id.trim();
+                if legacy_ids.contains(mid)
+                    && !self.messages.iter().any(|m| {
+                        m.server_id.as_deref() == Some(mid)
+                            && m.sender_identity.trim() == cursor.identity.trim()
+                    })
+                {
+                    by_msg
+                        .entry(mid.to_string())
+                        .or_default()
+                        .push(cursor.clone());
+                }
+            }
+        }
+        by_msg
+    }
+
+    /// Builds a [`ReaderInspectorModel`] for any sent channel or direct message.
+    pub fn reader_inspector_model(&self, message: &ChannelMessage) -> ReaderInspectorModel {
+        let Some(server_id) = message
+            .server_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return if message.is_direct {
+                build_direct_reader_inspector_model(None)
+            } else {
+                ReaderInspectorModel {
+                    readers: Vec::new(),
+                    unread_participants: Vec::new(),
+                    is_direct_message: false,
+                }
+            };
+        };
+        let presence_names = self.presence_display_names_for_channel(&message.channel_id);
+        let history_names = self.history_sender_names();
+
+        if message.is_direct {
+            let peer_reader = message.direct_peer.as_deref().and_then(|peer| {
+                let receipt = self.direct_peer_receipts.get(peer)?;
+                if !read_cursor_covers_message(
+                    &receipt.last_read_message_id,
+                    receipt.last_read_seq,
+                    server_id,
+                    message.seq,
+                ) {
+                    return None;
+                }
+                let display_name = resolve_reader_display_name(
+                    &receipt.identity,
+                    receipt.display_name.as_deref(),
+                    &self.social_aliases,
+                    &presence_names,
+                    &history_names,
+                );
+                Some(ReaderRowModel {
+                    identity: receipt.identity.clone(),
+                    display_name,
+                    has_avatar: receipt.has_avatar,
+                    avatar_etag: receipt.avatar_etag.clone(),
+                    read_at: receipt.updated_at.clone(),
+                })
+            });
+            return build_direct_reader_inspector_model(peer_reader);
+        }
+
+        let Some(core_msg) = Self::to_core_chat_message(message) else {
+            return ReaderInspectorModel {
+                readers: Vec::new(),
+                unread_participants: Vec::new(),
+                is_direct_message: false,
+            };
+        };
+        let enriched = self.enriched_channel_cursors(
+            &message.channel_id,
+            &presence_names,
+            &history_names,
+            false,
+        );
+        let member_ids: Vec<String> = self
+            .presence
+            .iter()
+            .filter(|p| p.channel_id == message.channel_id)
+            .map(|p| p.identity.clone())
+            .collect();
+        build_channel_reader_inspector_model(
+            &core_msg,
+            &enriched,
+            &member_ids,
+            self.local_identity.as_deref(),
+            &self.social_aliases,
+            &presence_names,
+            &history_names,
+        )
+    }
+
+    /// Computes a stable signature of all message read-receipt metadata (reader identities,
+    /// resolved display names, avatar flags/etags, timestamps, DM receipt metadata, and locale)
+    /// so UI incremental refreshes never stall when only profile metadata or timestamps change.
+    pub fn messages_read_receipt_signature(&self, locale: ReaderLocale) -> String {
+        let mut sig = format!("{}|", locale.code());
+        let watermarks = self
+            .selected_channel_id
+            .as_deref()
+            .map(|ch| self.watermark_readers_by_message(ch))
+            .unwrap_or_default();
+        let presence_names = self
+            .selected_channel_id
+            .as_deref()
+            .map(|ch| self.presence_display_names_for_channel(ch))
+            .unwrap_or_default();
+        let history_names = self.history_sender_names();
+
+        for msg in &self.messages {
+            sig.push_str(&msg.id.to_string());
+            sig.push(':');
+            if let Some(ref sid) = msg.server_id {
+                sig.push_str(sid);
+            }
+            sig.push(':');
+            sig.push_str(&msg.attachment_ids.len().to_string());
+            sig.push(':');
+            sig.push_str(
+                &self
+                    .channel_read_cursor_summary(&msg.channel_id, msg)
+                    .to_string(),
+            );
+            if msg.is_direct {
+                if let Some(peer) = msg.direct_peer.as_deref() {
+                    if let Some(receipt) = self.direct_peer_receipts.get(peer) {
+                        let resolved = resolve_reader_display_name(
+                            &receipt.identity,
+                            receipt.display_name.as_deref(),
+                            &self.social_aliases,
+                            &presence_names,
+                            &history_names,
+                        );
+                        sig.push_str("|dm:");
+                        sig.push_str(&receipt.identity);
+                        sig.push(':');
+                        sig.push_str(&resolved);
+                        sig.push(':');
+                        sig.push_str(&receipt.last_read_message_id);
+                        sig.push(':');
+                        sig.push_str(
+                            &receipt
+                                .last_read_seq
+                                .map(|s| s.to_string())
+                                .unwrap_or_default(),
+                        );
+                        sig.push(':');
+                        sig.push_str(receipt.updated_at.as_deref().unwrap_or(""));
+                        sig.push(':');
+                        sig.push_str(&format!("{:?}", receipt.has_avatar));
+                        sig.push(':');
+                        sig.push_str(receipt.avatar_etag.as_deref().unwrap_or(""));
+                    }
+                }
+            } else if let Some(sid) = msg.server_id.as_deref() {
+                if let Some(readers) = watermarks.get(sid) {
+                    sig.push_str("|wm:");
+                    for r in readers {
+                        sig.push_str(&r.identity);
+                        sig.push('=');
+                        sig.push_str(r.display_name.as_deref().unwrap_or(""));
+                        sig.push('=');
+                        sig.push_str(&format!("{:?}", r.has_avatar));
+                        sig.push('=');
+                        sig.push_str(r.avatar_etag.as_deref().unwrap_or(""));
+                        sig.push('=');
+                        sig.push_str(&r.updated_at);
+                        sig.push(';');
+                    }
+                }
+            }
+            sig.push(',');
+        }
+        sig
     }
 
     /// Returns `true` when the DM peer's read receipt covers `message`.
@@ -1975,7 +2331,9 @@ impl MumboSessionState {
     }
 
     /// Applies a single `ReadCursor` into `channel_read_cursors` monotonically.
-    /// Updates `channel_unread_counts` only when `is_self` and the cursor is initial/advancing.
+    /// Preserves existing profile metadata when omitted and clears `avatar_etag`
+    /// when `has_avatar == Some(false)`. Updates `channel_unread_counts` only when
+    /// `is_self` and the cursor advances.
     pub fn apply_channel_read_cursor(&mut self, cursor: &ReadCursor) -> bool {
         let ch = cursor.channel_id.trim();
         let reader = cursor.identity.trim();
@@ -1986,6 +2344,7 @@ impl MumboSessionState {
         let is_self = self.local_identity() == Some(reader);
         let list = self.channel_read_cursors.entry(ch.to_string()).or_default();
         let mut changed = false;
+        let mut advanced = false;
         if let Some(existing) = list.iter_mut().find(|c| c.identity.trim() == reader) {
             if read_cursor_should_advance(
                 Some(&existing.last_read_message_id),
@@ -1993,25 +2352,71 @@ impl MumboSessionState {
                 msg_id,
                 cursor.last_read_seq,
             ) {
-                *existing = cursor.clone();
+                existing.last_read_message_id = msg_id.to_string();
+                existing.last_read_seq = cursor.last_read_seq;
+                existing.unread_count = cursor.unread_count;
+                if !cursor.updated_at.trim().is_empty() {
+                    existing.updated_at = cursor.updated_at.clone();
+                }
+                let _ = merge_reader_profile_metadata(
+                    &mut existing.display_name,
+                    &mut existing.has_avatar,
+                    &mut existing.avatar_etag,
+                    cursor.display_name.as_deref(),
+                    cursor.has_avatar,
+                    cursor.avatar_etag.as_deref(),
+                );
                 changed = true;
+                advanced = true;
+            } else if read_cursor_is_same_position(
+                &existing.last_read_message_id,
+                existing.last_read_seq,
+                msg_id,
+                cursor.last_read_seq,
+            ) {
+                changed = merge_reader_profile_metadata(
+                    &mut existing.display_name,
+                    &mut existing.has_avatar,
+                    &mut existing.avatar_etag,
+                    cursor.display_name.as_deref(),
+                    cursor.has_avatar,
+                    cursor.avatar_etag.as_deref(),
+                );
             }
         } else {
-            list.push(cursor.clone());
+            let mut normalized = cursor.clone();
+            normalized.display_name = None;
+            normalized.has_avatar = None;
+            normalized.avatar_etag = None;
+            let _ = merge_reader_profile_metadata(
+                &mut normalized.display_name,
+                &mut normalized.has_avatar,
+                &mut normalized.avatar_etag,
+                cursor.display_name.as_deref(),
+                cursor.has_avatar,
+                cursor.avatar_etag.as_deref(),
+            );
+            list.push(normalized);
             changed = true;
+            advanced = true;
         }
         if is_self {
-            if changed {
+            if advanced {
                 if cursor.unread_count == 0 {
                     self.channel_unread_counts.remove(ch);
                 } else {
-                    self.channel_unread_counts
-                        .insert(ch.to_string(), cursor.unread_count);
+                    self.channel_unread_counts.insert(
+                        ch.to_string(),
+                        u64::try_from(cursor.unread_count).unwrap_or(u64::MAX),
+                    );
                 }
             }
             // Always record self cursor monotonically (even if `changed == false`)
             // so a replayed/SSE-first cursor never leaves `last_reported` behind.
             self.record_reported_channel_read_cursor(ch, msg_id, cursor.last_read_seq);
+        }
+        if changed {
+            self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
         }
         changed
     }
@@ -2118,17 +2523,61 @@ impl MumboSessionState {
         }
         if let Some(pc) = peer_cursor {
             if !pc.last_read_message_id.trim().is_empty() {
-                let existing = self.direct_peer_receipts.get(peer);
-                let should_update = existing.is_none()
-                    || read_cursor_should_advance(
-                        existing.map(|e| e.last_read_message_id.as_str()),
-                        existing.and_then(|e| e.last_read_seq),
+                if let Some(existing) = self.direct_peer_receipts.get_mut(peer) {
+                    if read_cursor_should_advance(
+                        Some(existing.last_read_message_id.as_str()),
+                        existing.last_read_seq,
                         &pc.last_read_message_id,
                         pc.last_read_seq,
+                    ) {
+                        existing.last_read_message_id = pc.last_read_message_id.clone();
+                        existing.last_read_seq = pc.last_read_seq;
+                        if pc
+                            .updated_at
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        {
+                            existing.updated_at = pc.updated_at.clone();
+                        }
+                        let _ = merge_reader_profile_metadata(
+                            &mut existing.display_name,
+                            &mut existing.has_avatar,
+                            &mut existing.avatar_etag,
+                            pc.display_name.as_deref(),
+                            pc.has_avatar,
+                            pc.avatar_etag.as_deref(),
+                        );
+                        changed = true;
+                    } else if read_cursor_is_same_position(
+                        &existing.last_read_message_id,
+                        existing.last_read_seq,
+                        &pc.last_read_message_id,
+                        pc.last_read_seq,
+                    ) && merge_reader_profile_metadata(
+                        &mut existing.display_name,
+                        &mut existing.has_avatar,
+                        &mut existing.avatar_etag,
+                        pc.display_name.as_deref(),
+                        pc.has_avatar,
+                        pc.avatar_etag.as_deref(),
+                    ) {
+                        changed = true;
+                    }
+                } else {
+                    let mut normalized = pc.clone();
+                    normalized.display_name = None;
+                    normalized.has_avatar = None;
+                    normalized.avatar_etag = None;
+                    let _ = merge_reader_profile_metadata(
+                        &mut normalized.display_name,
+                        &mut normalized.has_avatar,
+                        &mut normalized.avatar_etag,
+                        pc.display_name.as_deref(),
+                        pc.has_avatar,
+                        pc.avatar_etag.as_deref(),
                     );
-                if should_update {
                     self.direct_peer_receipts
-                        .insert(peer.to_string(), pc.clone());
+                        .insert(peer.to_string(), normalized);
                     changed = true;
                 }
             }
@@ -2150,29 +2599,13 @@ impl MumboSessionState {
             }
         }
         if let Some(ref rc) = response.read_cursor {
-            let mapped = ReadCursor {
-                identity: rc.identity.clone(),
-                channel_id: rc.channel_id.clone(),
-                last_read_message_id: rc.last_read_message_id.clone(),
-                last_read_seq: rc.last_read_seq,
-                unread_count: rc.unread_count,
-                updated_at: rc.updated_at.clone(),
-            };
-            if self.apply_channel_read_cursor(&mapped) {
+            if self.apply_channel_read_cursor(rc) {
                 changed = true;
             }
         }
         if let Some(ref list) = response.read_cursors {
             for rc in list {
-                let mapped = ReadCursor {
-                    identity: rc.identity.clone(),
-                    channel_id: rc.channel_id.clone(),
-                    last_read_message_id: rc.last_read_message_id.clone(),
-                    last_read_seq: rc.last_read_seq,
-                    unread_count: rc.unread_count,
-                    updated_at: rc.updated_at.clone(),
-                };
-                if self.apply_channel_read_cursor(&mapped) {
+                if self.apply_channel_read_cursor(rc) {
                     changed = true;
                 }
             }
@@ -3541,7 +3974,10 @@ impl MumboSessionState {
                 if msg_id.is_empty() || reader.is_empty() {
                     return false;
                 }
-                match payload.scope {
+                let Some(scope) = ReadCursorScope::parse(&payload.scope) else {
+                    return false;
+                };
+                match scope {
                     ReadCursorScope::Channel => {
                         let Some(ch) = payload
                             .channel_id
@@ -3566,18 +4002,54 @@ impl MumboSessionState {
                             ) {
                                 existing.last_read_message_id = msg_id.to_string();
                                 existing.last_read_seq = payload.last_read_seq;
-                                existing.updated_at = payload.updated_at.clone();
+                                if !payload.updated_at.trim().is_empty() {
+                                    existing.updated_at = payload.updated_at.clone();
+                                }
+                                let _ = merge_reader_profile_metadata(
+                                    &mut existing.display_name,
+                                    &mut existing.has_avatar,
+                                    &mut existing.avatar_etag,
+                                    payload.display_name.as_deref(),
+                                    payload.has_avatar,
+                                    payload.avatar_etag.as_deref(),
+                                );
                                 changed = true;
+                            } else if read_cursor_is_same_position(
+                                &existing.last_read_message_id,
+                                existing.last_read_seq,
+                                msg_id,
+                                payload.last_read_seq,
+                            ) {
+                                changed = merge_reader_profile_metadata(
+                                    &mut existing.display_name,
+                                    &mut existing.has_avatar,
+                                    &mut existing.avatar_etag,
+                                    payload.display_name.as_deref(),
+                                    payload.has_avatar,
+                                    payload.avatar_etag.as_deref(),
+                                );
                             }
                         } else {
-                            list.push(ReadCursor {
+                            let mut entry = ReadCursor {
                                 identity: reader.to_string(),
                                 channel_id: ch.to_string(),
                                 last_read_message_id: msg_id.to_string(),
                                 last_read_seq: payload.last_read_seq,
                                 unread_count: 0,
                                 updated_at: payload.updated_at.clone(),
-                            });
+                                display_name: None,
+                                has_avatar: None,
+                                avatar_etag: None,
+                            };
+                            let _ = merge_reader_profile_metadata(
+                                &mut entry.display_name,
+                                &mut entry.has_avatar,
+                                &mut entry.avatar_etag,
+                                payload.display_name.as_deref(),
+                                payload.has_avatar,
+                                payload.avatar_etag.as_deref(),
+                            );
+                            list.push(entry);
                             changed = true;
                         }
                         if is_self {
@@ -3635,6 +4107,9 @@ impl MumboSessionState {
                                 last_read_message_id: msg_id.to_string(),
                                 last_read_seq: payload.last_read_seq,
                                 updated_at: Some(payload.updated_at.clone()),
+                                display_name: payload.display_name.clone(),
+                                has_avatar: payload.has_avatar,
+                                avatar_etag: payload.avatar_etag.clone(),
                             };
                             self.apply_direct_cursors_inner(reader, None, Some(&pc))
                         };
@@ -4388,6 +4863,7 @@ impl MumboSessionState {
             direct_unread_counts: self.direct_unread_counts.clone(),
             channel_read_cursors: self.channel_read_cursors.clone(),
             direct_peer_receipts: self.direct_peer_receipts.clone(),
+            social_aliases: HashMap::new(),
             session_scope_generation: self.session_scope_generation,
             event_sequence_applied: self.event_sequence_applied,
             server_key: self.server_key(),
@@ -6156,13 +6632,16 @@ mod tests {
                     room_name: None,
                     identity: Some("bob".to_string()),
                     read_cursor: crate::api::ReadCursorUpdatedPayload {
-                        scope: ReadCursorScope::Channel,
+                        scope: "channel".to_string(),
                         identity: "bob".to_string(),
                         channel_id: Some("root".to_string()),
                         peer_identity: None,
                         last_read_message_id: "srv-1".to_string(),
                         last_read_seq: Some(5),
                         updated_at: "2026-12-25T01:02:00Z".to_string(),
+                        display_name: Some("Bob".to_string()),
+                        has_avatar: Some(true),
+                        avatar_etag: Some("etag-bob-1".to_string()),
                     },
                 },
             })
@@ -6183,13 +6662,16 @@ mod tests {
                     room_name: None,
                     identity: Some("bob".to_string()),
                     read_cursor: crate::api::ReadCursorUpdatedPayload {
-                        scope: ReadCursorScope::Channel,
+                        scope: "channel".to_string(),
                         identity: "bob".to_string(),
                         channel_id: Some("root".to_string()),
                         peer_identity: None,
                         last_read_message_id: "srv-0".to_string(),
                         last_read_seq: Some(2),
                         updated_at: "2026-12-25T01:03:00Z".to_string(),
+                        display_name: None,
+                        has_avatar: None,
+                        avatar_etag: None,
                     },
                 },
             })
@@ -6206,13 +6688,16 @@ mod tests {
                     room_name: None,
                     identity: Some("charlie".to_string()),
                     read_cursor: crate::api::ReadCursorUpdatedPayload {
-                        scope: ReadCursorScope::Direct,
+                        scope: "direct".to_string(),
                         identity: "charlie".to_string(),
                         channel_id: None,
                         peer_identity: Some("dave".to_string()),
                         last_read_message_id: "dm-secret".to_string(),
                         last_read_seq: Some(9),
                         updated_at: "2026-12-25T01:04:00Z".to_string(),
+                        display_name: None,
+                        has_avatar: None,
+                        avatar_etag: None,
                     },
                 },
             })
@@ -6231,13 +6716,16 @@ mod tests {
                     room_name: None,
                     identity: Some("bob".to_string()),
                     read_cursor: crate::api::ReadCursorUpdatedPayload {
-                        scope: ReadCursorScope::Direct,
+                        scope: "direct".to_string(),
                         identity: "bob".to_string(),
                         channel_id: None,
                         peer_identity: Some("alice".to_string()),
                         last_read_message_id: "dm-1".to_string(),
                         last_read_seq: Some(1),
                         updated_at: "2026-12-25T01:05:00Z".to_string(),
+                        display_name: Some("Bob".to_string()),
+                        has_avatar: Some(false),
+                        avatar_etag: Some("stale".to_string()),
                     },
                 },
             })
@@ -6308,13 +6796,16 @@ mod tests {
                     room_name: None,
                     identity: Some("alice".to_string()),
                     read_cursor: crate::api::ReadCursorUpdatedPayload {
-                        scope: ReadCursorScope::Channel,
+                        scope: "channel".to_string(),
                         identity: "alice".to_string(),
                         channel_id: Some("root".to_string()),
                         peer_identity: None,
                         last_read_message_id: "msg-5".to_string(),
                         last_read_seq: Some(5),
                         updated_at: "2026-12-25T01:02:00Z".to_string(),
+                        display_name: None,
+                        has_avatar: None,
+                        avatar_etag: None,
                     },
                 },
             })
@@ -6325,6 +6816,208 @@ mod tests {
         assert!(!session.should_report_channel_read_cursor("root", "msg-4", Some(4)));
         // Newer message msg-6 still arms cleanly.
         assert!(session.should_report_channel_read_cursor("root", "msg-6", Some(6)));
+    }
+
+    #[test]
+    fn read_cursor_metadata_merge_watermarks_and_signature_invalidation() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let bookmark = ServerBookmark {
+            id: "local".to_string(),
+            name: "Local".to_string(),
+            base_url: "http://127.0.0.1:8080".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+        };
+        let info = ServerInfo {
+            name: "Test".to_string(),
+            version: "1".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "ws://127.0.0.1:7880".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 1,
+            mcp_endpoint: None,
+        };
+        let channels = vec![Channel {
+            id: "root".to_string(),
+            parent_id: None,
+            name: "Lobby".to_string(),
+            description: String::new(),
+            room_name: "mumbo-root".to_string(),
+            position: 0,
+            max_users: 0,
+            allow_screen_share: false,
+            allow_video: true,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            temporary: false,
+            has_password: false,
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+            my_permissions: None,
+        }];
+        let client = MumboApiClient::new("http://127.0.0.1:8080").unwrap();
+        session
+            .apply_connected(client, bookmark, info, channels, Vec::new(), 5)
+            .expect("connected");
+        session.apply_refreshed_presence(vec![
+            PresenceParticipant {
+                identity: "kai".to_string(),
+                display_name: "Kai".to_string(),
+                channel_id: "root".to_string(),
+                room_name: "mumbo-root".to_string(),
+                is_muted: false,
+                server_muted: false,
+                server_deafened: false,
+                joined_at: "2026-12-26T09:00:00Z".to_string(),
+            },
+            PresenceParticipant {
+                identity: "omar".to_string(),
+                display_name: "Omar".to_string(),
+                channel_id: "root".to_string(),
+                room_name: "mumbo-root".to_string(),
+                is_muted: false,
+                server_muted: false,
+                server_deafened: false,
+                joined_at: "2026-12-26T09:00:00Z".to_string(),
+            },
+        ]);
+
+        session.apply_channel_history(
+            "root",
+            &MessageListResponse {
+                messages: vec![
+                    MessageDto {
+                        id: "m1".to_string(),
+                        seq: 1,
+                        client_msg_id: "c1".to_string(),
+                        scope: crate::attachments::MessageScope::Channel,
+                        channel_id: Some("root".to_string()),
+                        sender_identity: "maya".to_string(),
+                        sender_display_name: "Maya".to_string(),
+                        recipient_identity: None,
+                        body: "hello".to_string(),
+                        format: crate::attachments::MessageFormat::Plain,
+                        reply_to_id: None,
+                        tree_root_id: None,
+                        attachment_ids: Vec::new(),
+                        created_at: "2026-12-26T09:00:00Z".to_string(),
+                    },
+                    MessageDto {
+                        id: "m2".to_string(),
+                        seq: 2,
+                        client_msg_id: "c2".to_string(),
+                        scope: crate::attachments::MessageScope::Channel,
+                        channel_id: Some("root".to_string()),
+                        sender_identity: "alice".to_string(),
+                        sender_display_name: "Alice".to_string(),
+                        recipient_identity: None,
+                        body: "world".to_string(),
+                        format: crate::attachments::MessageFormat::Plain,
+                        reply_to_id: None,
+                        tree_root_id: None,
+                        attachment_ids: Vec::new(),
+                        created_at: "2026-12-26T09:01:00Z".to_string(),
+                    },
+                ],
+                next_cursor: None,
+                has_more: false,
+                read_cursor: None,
+                read_cursors: None,
+            },
+        );
+
+        // Initial enriched cursor for Maya covering m2.
+        assert!(session.apply_channel_read_cursor(&ReadCursor {
+            identity: "maya".to_string(),
+            channel_id: "root".to_string(),
+            last_read_message_id: "m2".to_string(),
+            last_read_seq: Some(2),
+            unread_count: 0,
+            updated_at: "2026-12-26T09:02:00Z".to_string(),
+            display_name: Some("Maya".to_string()),
+            has_avatar: Some(true),
+            avatar_etag: Some("etag-1".to_string()),
+        }));
+        let snap1 = session.snapshot();
+        let sig1 = snap1.messages_read_receipt_signature(ReaderLocale::En);
+        let wm1 = snap1.watermark_readers_by_message("root");
+        assert_eq!(wm1["m2"].len(), 1);
+        assert_eq!(wm1["m2"][0].display_name.as_deref(), Some("Maya"));
+
+        // Same-position update with omitted optional metadata preserves existing fields.
+        assert!(!session.apply_channel_read_cursor(&ReadCursor {
+            identity: "maya".to_string(),
+            channel_id: "root".to_string(),
+            last_read_message_id: "m2".to_string(),
+            last_read_seq: Some(2),
+            unread_count: 0,
+            updated_at: "2026-12-26T09:02:00Z".to_string(),
+            display_name: None,
+            has_avatar: None,
+            avatar_etag: None,
+        }));
+
+        // Same-position update setting `has_avatar: Some(false)` clears `avatar_etag`
+        // and updates display_name, invalidating the messages signature.
+        assert!(session.apply_channel_read_cursor(&ReadCursor {
+            identity: "maya".to_string(),
+            channel_id: "root".to_string(),
+            last_read_message_id: "m2".to_string(),
+            last_read_seq: Some(2),
+            unread_count: 0,
+            updated_at: "2026-12-26T09:02:00Z".to_string(),
+            display_name: Some("Maya Lin".to_string()),
+            has_avatar: Some(false),
+            avatar_etag: Some("should-be-cleared".to_string()),
+        }));
+        let snap2 = session.snapshot();
+        let sig2 = snap2.messages_read_receipt_signature(ReaderLocale::En);
+        assert_ne!(sig1, sig2);
+        let wm2 = snap2.watermark_readers_by_message("root");
+        assert_eq!(wm2["m2"][0].display_name.as_deref(), Some("Maya Lin"));
+        assert_eq!(wm2["m2"][0].has_avatar, Some(false));
+        assert_eq!(wm2["m2"][0].avatar_etag, None);
+
+        // Inspector shows Maya as reader and Kai + Omar as unread in channel.
+        let m2 = snap2
+            .messages
+            .iter()
+            .find(|m| m.server_id.as_deref() == Some("m2"))
+            .unwrap();
+        let insp = snap2.reader_inspector_model(m2);
+        assert_eq!(insp.readers.len(), 1);
+        assert_eq!(insp.readers[0].display_name, "Maya Lin");
+        let unread_ids: Vec<&str> = insp
+            .unread_participants
+            .iter()
+            .map(|u| u.identity.as_str())
+            .collect();
+        assert_eq!(unread_ids, vec!["kai", "omar"]);
+        assert!(!insp.is_direct_message);
+
+        // Kai reading m1 (his watermark) lands on m1, NOT m2.
+        assert!(session.apply_channel_read_cursor(&ReadCursor {
+            identity: "kai".to_string(),
+            channel_id: "root".to_string(),
+            last_read_message_id: "m1".to_string(),
+            last_read_seq: Some(1),
+            unread_count: 1,
+            updated_at: "2026-12-26T09:03:00Z".to_string(),
+            display_name: None,
+            has_avatar: None,
+            avatar_etag: None,
+        }));
+        // Even though Kai's own cursor covers m1, m1 was authored by Maya so Kai lands on m1!
+        let snap3 = session.snapshot();
+        let wm3 = snap3.watermark_readers_by_message("root");
+        assert_eq!(wm3["m1"].len(), 1);
+        assert_eq!(wm3["m1"][0].identity, "kai");
+        assert_eq!(wm3["m1"][0].display_name.as_deref(), Some("Kai"));
+        assert_eq!(wm3["m2"].len(), 1);
+        assert_eq!(wm3["m2"][0].identity, "maya");
+        assert_ne!(
+            sig2,
+            snap3.messages_read_receipt_signature(ReaderLocale::En)
+        );
     }
 }
 

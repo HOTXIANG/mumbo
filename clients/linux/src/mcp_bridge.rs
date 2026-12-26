@@ -240,6 +240,7 @@ mod tests {
             direct_unread_counts: HashMap::new(),
             channel_read_cursors: HashMap::new(),
             direct_peer_receipts: HashMap::new(),
+            social_aliases: HashMap::new(),
             session_scope_generation: 0,
             event_sequence_applied: 0,
             server_key: String::new(),

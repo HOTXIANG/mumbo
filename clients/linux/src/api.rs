@@ -246,18 +246,10 @@ pub struct SetReadCursorRequest {
     pub last_read_message_id: String,
 }
 
-/// Channel read cursor DTO matching `protocol/openapi.yaml` (`ReadCursor`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadCursor {
-    pub identity: String,
-    pub channel_id: String,
-    pub last_read_message_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_read_seq: Option<u64>,
-    #[serde(default)]
-    pub unread_count: u64,
-    pub updated_at: String,
-}
+/// Re-exported `mumbo-core` read-receipt DTOs carrying optional profile metadata
+/// (`display_name`, `has_avatar`, `avatar_etag`). `PeerReadReceipt` and
+/// `ReadCursorUpdatedPayload` strictly omit `unread_count`.
+pub use mumbo_core::{PeerReadReceipt, ReadCursor, ReadCursorUpdatedPayload};
 
 /// Response payload for `GET /api/v1/channels/{id}/read-cursors`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,18 +271,6 @@ pub struct DirectReadCursor {
     pub last_read_seq: Option<u64>,
     #[serde(default)]
     pub unread_count: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<String>,
-}
-
-/// Peer's DM read position matching `protocol/openapi.yaml` (`PeerReadReceipt`).
-/// Intentionally omits `unread_count` to preserve DM privacy isolation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerReadReceipt {
-    pub identity: String,
-    pub last_read_message_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_read_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
 }
@@ -326,20 +306,21 @@ pub enum ReadCursorScope {
     Direct,
 }
 
-/// Payload inside `read_cursor_updated` SSE events.
-/// Intentionally omits `unread_count`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadCursorUpdatedPayload {
-    pub scope: ReadCursorScope,
-    pub identity: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_identity: Option<String>,
-    pub last_read_message_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_read_seq: Option<u64>,
-    pub updated_at: String,
+impl ReadCursorScope {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "channel" => Some(Self::Channel),
+            "direct" => Some(Self::Direct),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Channel => "channel",
+            Self::Direct => "direct",
+        }
+    }
 }
 
 /// Wire-format `read_cursor_updated` SSE event (`protocol/openapi.yaml`).
@@ -358,6 +339,24 @@ pub struct ReadCursorUpdatedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
     pub read_cursor: ReadCursorUpdatedPayload,
+}
+
+impl ReadCursorUpdatedEvent {
+    pub fn scope(&self) -> Option<ReadCursorScope> {
+        ReadCursorScope::parse(&self.read_cursor.scope)
+    }
+}
+
+/// Result of `GET /api/v1/users/{id}/avatar`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AvatarDownloadResult {
+    Data {
+        bytes: Vec<u8>,
+        mime_type: String,
+        etag: Option<String>,
+    },
+    NotModified,
+    NotFound,
 }
 
 /// Public event types emitted by `GET /api/v1/events` (`server/internal/api/events_stream.go`).
@@ -2567,6 +2566,78 @@ impl MumboApiClient {
         decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
     }
 
+    /// `GET /api/v1/users/{id}/avatar` with header-only Bearer auth and `ETag` / `304` / `404` support.
+    pub fn fetch_user_avatar(
+        &self,
+        bearer_token: &str,
+        user_id: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<AvatarDownloadResult, ApiError> {
+        let auth_header = build_bearer_header(bearer_token)?;
+        let trimmed_id = user_id.trim();
+        if trimmed_id.is_empty() || has_ctl_char(trimmed_id) {
+            return Err(ApiError::InvalidArgument(
+                "user id must not be empty or contain control characters".to_string(),
+            ));
+        }
+
+        let mut headers = vec![
+            ("Authorization".to_string(), auth_header),
+            (
+                "Accept".to_string(),
+                "image/png, image/jpeg, image/webp, image/gif".to_string(),
+            ),
+        ];
+        if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+            if has_ctl_char(etag) {
+                return Err(ApiError::InvalidArgument(
+                    "If-None-Match header must not contain control characters".to_string(),
+                ));
+            }
+            headers.push(("If-None-Match".to_string(), etag.to_string()));
+        }
+
+        let url = format!(
+            "{}/api/v1/users/{}/avatar",
+            self.base_url,
+            percent_encode_path_segment(trimmed_id)
+        );
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url,
+            headers,
+            body: None,
+            max_response_bytes: Some(crate::read_receipts::MAX_AVATAR_DOWNLOAD_BYTES),
+        })?;
+
+        if resp.status == 304 {
+            return Ok(AvatarDownloadResult::NotModified);
+        }
+        if resp.status == 404 {
+            return Ok(AvatarDownloadResult::NotFound);
+        }
+        ensure_success_with_secret(&resp, Some(bearer_token.trim()))?;
+
+        let mime_type = resp
+            .header("content-type")
+            .and_then(normalize_image_mime_type)
+            .ok_or_else(|| {
+                ApiError::Transport("avatar response returned unsupported MIME type".to_string())
+            })?
+            .to_string();
+        let etag = resp
+            .header("etag")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        Ok(AvatarDownloadResult::Data {
+            bytes: resp.body,
+            mime_type,
+            etag,
+        })
+    }
+
     /// `GET /api/v1/channels/{id}/read-cursors` (requires Bearer join JWT).
     pub fn get_channel_read_cursors(
         &self,
@@ -4404,7 +4475,7 @@ mod tests {
 
         match reader.next_event().expect("ev2") {
             Some(DecodedSseEvent::ReadCursorUpdated { event }) => {
-                assert_eq!(event.read_cursor.scope, ReadCursorScope::Direct);
+                assert_eq!(event.scope(), Some(ReadCursorScope::Direct));
                 let serialized = serde_json::to_string(&event.read_cursor).unwrap();
                 assert!(!serialized.contains("unread_count"));
             }
@@ -4414,6 +4485,106 @@ mod tests {
         assert_eq!(reader.last_event_id(), Some("11"));
         assert!(reader.next_event().expect("eof").is_none());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn enriched_read_cursor_dtos_parse_optional_profile_metadata_and_omit_unread_count() {
+        let legacy: ReadCursor = serde_json::from_str(
+            r#"{"identity":"bob","channel_id":"root","last_read_message_id":"msg-1","unread_count":0,"updated_at":"2026-12-26T00:00:00Z"}"#,
+        )
+        .expect("legacy ReadCursor");
+        assert_eq!(legacy.display_name, None);
+        assert_eq!(legacy.has_avatar, None);
+        assert_eq!(legacy.avatar_etag, None);
+
+        let enriched: ReadCursor = serde_json::from_str(
+            r#"{"identity":"maya","channel_id":"root","last_read_message_id":"msg-2","last_read_seq":2,"unread_count":1,"updated_at":"2026-12-26T09:42:00Z","display_name":"Maya","has_avatar":true,"avatar_etag":"abc123"}"#,
+        )
+        .expect("enriched ReadCursor");
+        assert_eq!(enriched.display_name.as_deref(), Some("Maya"));
+        assert_eq!(enriched.has_avatar, Some(true));
+        assert_eq!(enriched.avatar_etag.as_deref(), Some("abc123"));
+
+        let peer: PeerReadReceipt = serde_json::from_str(
+            r#"{"identity":"maya","last_read_message_id":"dm-5","last_read_seq":5,"updated_at":"2026-12-26T09:42:00Z","display_name":"Maya","has_avatar":true,"avatar_etag":"def456"}"#,
+        )
+        .expect("enriched PeerReadReceipt");
+        let peer_json = serde_json::to_string(&peer).expect("serialize peer");
+        assert!(!peer_json.contains("unread_count"));
+
+        let event: ReadCursorUpdatedEvent = serde_json::from_str(
+            r#"{"id":7,"timestamp":"2026-12-26T09:42:00Z","type":"read_cursor_updated","channel_id":"root","read_cursor":{"scope":"channel","identity":"maya","channel_id":"root","last_read_message_id":"msg-2","last_read_seq":2,"updated_at":"2026-12-26T09:42:00Z","display_name":"Maya","has_avatar":false}}"#,
+        )
+        .expect("enriched ReadCursorUpdatedEvent");
+        assert_eq!(event.scope(), Some(ReadCursorScope::Channel));
+        assert_eq!(event.read_cursor.has_avatar, Some(false));
+        let payload_json = serde_json::to_string(&event.read_cursor).expect("serialize payload");
+        assert!(!payload_json.contains("unread_count"));
+    }
+
+    #[test]
+    fn fetch_user_avatar_uses_bearer_header_etag_and_handles_304_404() {
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            HttpResponse {
+                status: 200,
+                headers: vec![
+                    ("Content-Type".to_string(), "image/png".to_string()),
+                    ("ETag".to_string(), "\"sha256-abc\"".to_string()),
+                ],
+                body: png_bytes.clone(),
+            },
+            HttpResponse {
+                status: 304,
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+            HttpResponse {
+                status: 404,
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock.clone()).unwrap();
+
+        match client
+            .fetch_user_avatar("join-jwt-avatar", "maya", None)
+            .expect("200 avatar")
+        {
+            AvatarDownloadResult::Data {
+                bytes,
+                mime_type,
+                etag,
+            } => {
+                assert_eq!(bytes, png_bytes);
+                assert_eq!(mime_type, "image/png");
+                assert_eq!(etag.as_deref(), Some("\"sha256-abc\""));
+            }
+            other => panic!("expected Data, got {other:?}"),
+        }
+        assert_eq!(
+            client
+                .fetch_user_avatar("join-jwt-avatar", "maya", Some("\"sha256-abc\""))
+                .expect("304 avatar"),
+            AvatarDownloadResult::NotModified
+        );
+        assert_eq!(
+            client
+                .fetch_user_avatar("join-jwt-avatar", "ghost", None)
+                .expect("404 avatar"),
+            AvatarDownloadResult::NotFound
+        );
+
+        let recorded = mock.recorded();
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "Bearer join-jwt-avatar"));
+        assert!(!recorded[0].url.contains("token="));
+        assert!(recorded[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "If-None-Match" && v == "\"sha256-abc\""));
     }
 
     #[test]
