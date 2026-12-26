@@ -47,14 +47,16 @@ public extension Color {
     static var systemGray4: Color { Color(nsColor: .systemGray).opacity(0.35) }
     static var systemGray5: Color { Color(nsColor: .systemGray).opacity(0.2) }
     static var secondarySystemBackground: Color { Color(nsColor: .controlBackgroundColor) }
+}
+#endif
 
+public extension Color {
     static func mumboSelfAccent(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
             ? Color.cyan
             : Color(red: 0.0, green: 0.44, blue: 0.72)
     }
 }
-#endif
 
 /// Cross-platform layout metrics migrated from NeoMumble's `ChannelView.swift`.
 public enum MumboChannelMetrics {
