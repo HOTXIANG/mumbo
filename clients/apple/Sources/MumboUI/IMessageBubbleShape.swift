@@ -472,7 +472,9 @@ public enum IMessageDeliveryCaption: Equatable, Sendable {
     case sending
     case delivered
     case read
+    case readAt(timeText: String)
     case readBy(count: Int)
+    case readSummary(text: String, count: Int)
     case failed(reason: String)
 
     public static func resolve(
@@ -482,7 +484,9 @@ public enum IMessageDeliveryCaption: Equatable, Sendable {
         directPeerReceipt: MumboPeerReadReceipt? = nil,
         channelReadCursors: [MumboReadCursor] = [],
         localIdentity: String? = nil,
-        latestReadOutgoingMessageID: UUID? = nil
+        latestReadOutgoingMessageID: UUID? = nil,
+        readerSummary: String? = nil,
+        dmReadTimestamp: String? = nil
     ) -> IMessageDeliveryCaption {
         switch message.deliveryState {
         case .sending:
@@ -499,6 +503,10 @@ public enum IMessageDeliveryCaption: Equatable, Sendable {
                         messageSeq: message.seq
                     ) {
                         if latestReadOutgoingMessageID == nil || message.id == latestReadOutgoingMessageID {
+                            if let ts = dmReadTimestamp?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !ts.isEmpty {
+                                return .readAt(timeText: ts)
+                            }
                             return .read
                         }
                         return .none
@@ -512,6 +520,10 @@ public enum IMessageDeliveryCaption: Equatable, Sendable {
                     )
                     if count > 0 {
                         if latestReadOutgoingMessageID == nil || message.id == latestReadOutgoingMessageID {
+                            if let summary = readerSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !summary.isEmpty {
+                                return .readSummary(text: summary, count: count)
+                            }
                             return .readBy(count: count)
                         }
                         return .none

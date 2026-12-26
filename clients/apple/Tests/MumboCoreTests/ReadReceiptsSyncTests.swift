@@ -688,4 +688,481 @@ struct ReadReceiptsSyncTests {
         _ = await store.loadDirectMessages(peerIdentity: "alice", loadMore: true)
         #expect(store.unreadCount(forDirectPeer: "alice") == 0)
     }
+
+    @Test("Decodes enriched reader metadata fields and keeps older payloads backward-compatible")
+    func decodesEnrichedReaderProfileMetadata() throws {
+        let enrichedCursorJSON = """
+        {
+          "identity": "alice",
+          "channel_id": "ch-1",
+          "last_read_message_id": "m-42",
+          "last_read_seq": 42,
+          "unread_count": 0,
+          "updated_at": "2026-12-26T02:00:00Z",
+          "display_name": "Alice Mercer",
+          "has_avatar": true,
+          "avatar_etag": "\\"abc123\\""
+        }
+        """.data(using: .utf8)!
+        let cursor = try JSONDecoder().decode(MumboReadCursor.self, from: enrichedCursorJSON)
+        #expect(cursor.displayName == "Alice Mercer")
+        #expect(cursor.hasAvatar == true)
+        #expect(cursor.avatarETag == "\"abc123\"")
+
+        let legacyCursorJSON = """
+        {
+          "identity": "bob",
+          "channel_id": "ch-1",
+          "last_read_message_id": "m-10",
+          "unread_count": 1,
+          "updated_at": "2026-12-26T01:00:00Z"
+        }
+        """.data(using: .utf8)!
+        let legacyCursor = try JSONDecoder().decode(MumboReadCursor.self, from: legacyCursorJSON)
+        #expect(legacyCursor.displayName == nil)
+        #expect(legacyCursor.hasAvatar == nil)
+        #expect(legacyCursor.avatarETag == nil)
+
+        let peerJSON = """
+        {
+          "identity": "alice",
+          "last_read_message_id": "dm-9",
+          "last_read_seq": 9,
+          "updated_at": "2026-12-26T02:01:00Z",
+          "display_name": "Alice Mercer",
+          "has_avatar": true,
+          "avatar_etag": "etag-peer"
+        }
+        """.data(using: .utf8)!
+        let peer = try JSONDecoder().decode(MumboPeerReadReceipt.self, from: peerJSON)
+        #expect(peer.displayName == "Alice Mercer")
+        #expect(peer.hasAvatar == true)
+        #expect(peer.avatarETag == "etag-peer")
+        let encodedPeer = try JSONSerialization.jsonObject(with: JSONEncoder().encode(peer)) as? [String: Any]
+        #expect(encodedPeer?["unread_count"] == nil)
+
+        let eventJSON = """
+        {
+          "scope": "direct",
+          "identity": "alice",
+          "peer_identity": "me",
+          "last_read_message_id": "dm-11",
+          "last_read_seq": 11,
+          "updated_at": "2026-12-26T02:02:00Z",
+          "display_name": "Alice Mercer",
+          "has_avatar": false
+        }
+        """.data(using: .utf8)!
+        let eventPayload = try JSONDecoder().decode(MumboReadCursorEventPayload.self, from: eventJSON)
+        #expect(eventPayload.displayName == "Alice Mercer")
+        #expect(eventPayload.hasAvatar == false)
+        #expect(eventPayload.avatarETag == nil)
+        let encodedEvent = try JSONSerialization.jsonObject(with: JSONEncoder().encode(eventPayload)) as? [String: Any]
+        #expect(encodedEvent?["unread_count"] == nil)
+    }
+
+    @Test("Pure MumboReadReceiptPolicy helpers: sorting, watermarks, summaries, timestamps, and 5-step fallback")
+    func pureReadReceiptPolicyHelpers() {
+        let now = Date(timeIntervalSince1970: 1_766_714_400)
+        let msg1 = MumboChatMessage(
+            clientMsgID: "c1", serverMessageID: "m1", seq: 1,
+            senderID: "me", senderName: "Me", channelID: "ch-1",
+            body: "Hi", deliveryState: .sent, kind: .channel, sentAt: now
+        )
+        let msg2 = MumboChatMessage(
+            clientMsgID: "c2", serverMessageID: "m2", seq: 2,
+            senderID: "alice", senderName: "Alice History", channelID: "ch-1",
+            body: "Hello", deliveryState: .sent, kind: .channel, sentAt: now.addingTimeInterval(10)
+        )
+        let msg3 = MumboChatMessage(
+            clientMsgID: "c3", serverMessageID: "m3", seq: 3,
+            senderID: "me", senderName: "Me", channelID: "ch-1",
+            body: "Update", deliveryState: .sent, kind: .channel, sentAt: now.addingTimeInterval(20)
+        )
+
+        let social: [String: ParticipantSocialPreference] = [
+            "alice": ParticipantSocialPreference(note: "Tank")
+        ]
+        let presence = [
+            PresenceParticipant(
+                identity: "bob",
+                displayName: "Bob Live",
+                channelID: "ch-1",
+                roomName: "mumbo-ch-1",
+                isMuted: false,
+                joinedAt: "2026-12-26T00:00:00Z"
+            )
+        ]
+        let historyNames = [
+            "carol": "Carol History",
+            "alice": "Alice History"
+        ]
+
+        // 5-step display name fallback chain
+        #expect(
+            MumboReadReceiptPolicy.resolveReaderDisplayName(
+                identity: "alice",
+                cursorDisplayName: "Alice Cursor",
+                socialPreferences: social,
+                presenceParticipants: presence,
+                historySenderNames: historyNames
+            ) == "Alice Cursor (Tank)"
+        )
+        #expect(
+            MumboReadReceiptPolicy.resolveReaderDisplayName(
+                identity: "alice",
+                cursorDisplayName: "  ",
+                socialPreferences: [:],
+                presenceParticipants: [],
+                historySenderNames: historyNames
+            ) == "Alice History"
+        )
+        #expect(
+            MumboReadReceiptPolicy.resolveReaderDisplayName(
+                identity: "bob",
+                cursorDisplayName: nil,
+                socialPreferences: [:],
+                presenceParticipants: presence,
+                historySenderNames: ["bob": "Bob Old"]
+            ) == "Bob Live"
+        )
+        #expect(
+            MumboReadReceiptPolicy.resolveReaderDisplayName(
+                identity: "dave",
+                cursorDisplayName: nil,
+                socialPreferences: [:],
+                presenceParticipants: [],
+                historySenderNames: [:]
+            ) == "dave"
+        )
+
+        let cursors = [
+            MumboReadCursor(identity: "me", channelID: "ch-1", lastReadMessageID: "m3", lastReadSeq: 3, unreadCount: 0, updatedAt: "2026-12-26T02:05:00Z", displayName: "Me"),
+            MumboReadCursor(identity: "alice", channelID: "ch-1", lastReadMessageID: "m3", lastReadSeq: 3, unreadCount: 0, updatedAt: "2026-12-26T02:03:00Z", displayName: "Alice"),
+            MumboReadCursor(identity: "bob", channelID: "ch-1", lastReadMessageID: "m3", lastReadSeq: 3, unreadCount: 0, updatedAt: "2026-12-26T02:04:00Z", displayName: nil),
+            MumboReadCursor(identity: "carol", channelID: "ch-1", lastReadMessageID: "m1", lastReadSeq: 1, unreadCount: 2, updatedAt: "2026-12-26T02:04:00Z", displayName: nil),
+            MumboReadCursor(identity: "dave", channelID: "ch-1", lastReadMessageID: "m2", lastReadSeq: 2, unreadCount: 1, updatedAt: "2026-12-26T02:02:00Z", displayName: "Dave")
+        ]
+
+        // readersForMessage sorts updatedAt DESC, then displayName ASC, then identity ASC, excluding sender.
+        let readersM1 = MumboReadReceiptPolicy.readersForMessage(
+            cursors: cursors,
+            messageID: "m1",
+            messageSeq: 1,
+            excludingIdentity: "me",
+            socialPreferences: [:],
+            presenceParticipants: presence,
+            historySenderNames: historyNames
+        )
+        #expect(readersM1.map(\.identity) == ["bob", "carol", "alice", "dave"])
+
+        // watermarkReadersByMessage places each reader at latest covered non-self message.
+        let watermarks = MumboReadReceiptPolicy.watermarkReadersByMessage(
+            messages: [msg1, msg2, msg3],
+            cursors: cursors,
+            excludingIdentity: "me",
+            socialPreferences: [:],
+            presenceParticipants: presence,
+            historySenderNames: historyNames
+        )
+        #expect(watermarks["m3"]?.map(\.identity) == ["bob", "alice"])
+        #expect(watermarks["m2"]?.map(\.identity) == ["dave"])
+        #expect(watermarks["m1"]?.map(\.identity) == ["carol"])
+
+        // formatReaderSummary (1, 2, 3+ in EN and ZH)
+        let en = Locale(identifier: "en_US")
+        let zh = Locale(identifier: "zh_Hans")
+        #expect(MumboReadReceiptPolicy.formatReaderSummary(readers: [], locale: en) == "")
+        #expect(MumboReadReceiptPolicy.formatReaderSummary(readers: Array(readersM1.prefix(1)), locale: en) == "Read by Bob Live")
+        #expect(MumboReadReceiptPolicy.formatReaderSummary(readers: Array(readersM1.prefix(2)), locale: en) == "Read by Bob Live, Carol History")
+        #expect(MumboReadReceiptPolicy.formatReaderSummary(readers: readersM1, locale: en) == "Read by Bob Live, Carol History +2")
+        #expect(MumboReadReceiptPolicy.formatReaderSummary(readers: Array(readersM1.prefix(1)), locale: zh) == "Bob Live 已读")
+        #expect(MumboReadReceiptPolicy.formatReaderSummary(readers: Array(readersM1.prefix(2)), locale: zh) == "Bob Live、Carol History 已读")
+        #expect(MumboReadReceiptPolicy.formatReaderSummary(readers: readersM1, locale: zh) == "Bob Live、Carol History 等 4 人已读")
+
+        // formatReadTimestamp in UTC
+        #expect(
+            MumboReadReceiptPolicy.formatReadTimestamp(
+                "2026-12-26T09:05:12Z",
+                locale: en,
+                timeZone: TimeZone(secondsFromGMT: 0)!
+            ) == "09:05"
+        )
+        #expect(MumboReadReceiptPolicy.formatReadTimestamp(nil) == nil)
+        #expect(MumboReadReceiptPolicy.formatReadTimestamp("not-a-date") == nil)
+    }
+
+    @Test("Non-regressive metadata merge preserves profile fields across partial SSE events")
+    @MainActor
+    func nonRegressiveMetadataMergeAndSSE() async throws {
+        defer { ReadReceiptsMockURLProtocol.reset() }
+        ReadReceiptsMockURLProtocol.install { req in
+            let path = req.url?.path ?? ""
+            let body: Data
+            switch path {
+            case "/api/v1/server":
+                body = #"{"server_id":"srv-test","name":"Demo","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":1}"#.data(using: .utf8)!
+            case "/api/v1/channels":
+                body = #"{"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-26T00:00:00Z"}]}"#.data(using: .utf8)!
+            case "/api/v1/presence":
+                body = #"{"participants":[]}"#.data(using: .utf8)!
+            case "/api/v1/channels/root/read-cursors":
+                body = #"""
+                {
+                  "channel_id": "root",
+                  "read_cursors": [
+                    {
+                      "identity": "alice",
+                      "channel_id": "root",
+                      "last_read_message_id": "m5",
+                      "last_read_seq": 5,
+                      "unread_count": 0,
+                      "updated_at": "2026-12-26T02:00:00Z",
+                      "display_name": "Alice Mercer",
+                      "has_avatar": true,
+                      "avatar_etag": "etag-1"
+                    }
+                  ],
+                  "total_readers": 1
+                }
+                """#.data(using: .utf8)!
+            case "/api/v1/direct-messages/alice/read-cursor":
+                body = #"""
+                {
+                  "peer_identity": "alice",
+                  "self_cursor": {
+                    "identity": "me",
+                    "peer_identity": "alice",
+                    "last_read_message_id": "dm-2",
+                    "last_read_seq": 2,
+                    "unread_count": 0,
+                    "updated_at": "2026-12-26T02:00:00Z"
+                  },
+                  "peer_cursor": {
+                    "identity": "alice",
+                    "last_read_message_id": "dm-4",
+                    "last_read_seq": 4,
+                    "updated_at": "2026-12-26T02:00:00Z",
+                    "display_name": "Alice Mercer",
+                    "has_avatar": true,
+                    "avatar_etag": "dm-etag-1"
+                  }
+                }
+                """#.data(using: .utf8)!
+            default:
+                body = #"{}"#.data(using: .utf8)!
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        final class StreamBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cont: AsyncThrowingStream<MumboServerEvent, Error>.Continuation?
+            func set(_ c: AsyncThrowingStream<MumboServerEvent, Error>.Continuation) { lock.withLock { cont = c } }
+            func get() -> AsyncThrowingStream<MumboServerEvent, Error>.Continuation? { lock.withLock { cont } }
+        }
+        let streamBox = StreamBox()
+        let suite = "ReadReceiptsSyncTests.meta.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = MumboSessionStore(
+            userDefaults: defaults,
+            credentialStore: MumboInMemoryCredentialStore(),
+            presencePollInterval: .seconds(60),
+            authenticatedEventStreamFactory: { _, _, _ in
+                AsyncThrowingStream { c in streamBox.set(c) }
+            },
+            apiClientFactory: { makeMockAPIClient(baseURL: $0) }
+        )
+
+        let bookmark = MumboServerBookmark(name: "Meta", baseURLString: "https://meta.example.test", identity: "me", displayName: "Me")
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        store.setActiveJoinToken("tok-meta")
+        try await Task.sleep(for: .milliseconds(30))
+
+        #expect(await store.refreshChannelReadCursors(channelID: "root"))
+        #expect(await store.refreshDirectReadCursor(peerIdentity: "alice"))
+
+        // Emit advancing SSE event WITHOUT optional metadata -> must preserve existing displayName/hasAvatar/avatarETag.
+        streamBox.get()?.yield(
+            MumboServerEvent(
+                id: 1,
+                timestamp: "2026-12-26T02:05:00Z",
+                type: "read_cursor_updated",
+                channelID: "root",
+                identity: "alice",
+                readCursor: MumboReadCursorEventPayload(
+                    scope: "channel",
+                    identity: "alice",
+                    channelID: "root",
+                    lastReadMessageID: "m6",
+                    lastReadSeq: 6,
+                    updatedAt: "2026-12-26T02:05:00Z"
+                )
+            )
+        )
+        // Emit regressive DM SSE event (dm-2 < dm-4) -> must NOT move backward.
+        streamBox.get()?.yield(
+            MumboServerEvent(
+                id: 0,
+                timestamp: "2026-12-26T02:01:00Z",
+                type: "read_cursor_updated",
+                identity: "alice",
+                readCursor: MumboReadCursorEventPayload(
+                    scope: "direct",
+                    identity: "alice",
+                    peerIdentity: "me",
+                    lastReadMessageID: "dm-2",
+                    lastReadSeq: 2,
+                    updatedAt: "2026-12-26T02:01:00Z"
+                )
+            )
+        )
+        // Emit same-message DM SSE event clearing avatar (hasAvatar: false) -> clears avatarETag while keeping displayName.
+        streamBox.get()?.yield(
+            MumboServerEvent(
+                id: 0,
+                timestamp: "2026-12-26T02:06:00Z",
+                type: "read_cursor_updated",
+                identity: "alice",
+                readCursor: MumboReadCursorEventPayload(
+                    scope: "direct",
+                    identity: "alice",
+                    peerIdentity: "me",
+                    lastReadMessageID: "dm-4",
+                    lastReadSeq: 4,
+                    updatedAt: "2026-12-26T02:06:00Z",
+                    hasAvatar: false
+                )
+            )
+        )
+
+        let settled = await waitUntil {
+            store.channelReadCursors(for: "root").first?.lastReadMessageID == "m6"
+                && store.directPeerReceipt(for: "alice")?.hasAvatar == false
+        }
+        #expect(settled)
+
+        let aliceCursor = store.channelReadCursors(for: "root").first(where: { $0.identity == "alice" })
+        #expect(aliceCursor?.lastReadMessageID == "m6")
+        #expect(aliceCursor?.displayName == "Alice Mercer")
+        #expect(aliceCursor?.hasAvatar == true)
+        #expect(aliceCursor?.avatarETag == "etag-1")
+
+        let alicePeer = store.directPeerReceipt(for: "alice")
+        #expect(alicePeer?.lastReadMessageID == "dm-4")
+        #expect(alicePeer?.displayName == "Alice Mercer")
+        #expect(alicePeer?.hasAvatar == false)
+        #expect(alicePeer?.avatarETag == nil)
+    }
+
+    @Test("Joining a channel triggers post-join channel and focused DM cursor refreshes")
+    @MainActor
+    func postJoinCursorSyncRefreshesChannelAndFocusedDM() async throws {
+        defer { ReadReceiptsMockURLProtocol.reset() }
+        ReadReceiptsMockURLProtocol.install { req in
+            let path = req.url?.path ?? ""
+            let body: Data
+            switch path {
+            case "/api/v1/server":
+                body = #"{"server_id":"srv-test","name":"Demo","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":1}"#.data(using: .utf8)!
+            case "/api/v1/channels":
+                body = #"{"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-26T00:00:00Z"}]}"#.data(using: .utf8)!
+            case "/api/v1/presence":
+                body = #"{"participants":[]}"#.data(using: .utf8)!
+            case "/api/v1/channels/root/token":
+                body = #"{"token":"tok-joined","url":"wss://livekit.example.test","room_name":"mumbo-root","identity":"me","display_name":"Me","channel_id":"root","expires_at":"2026-12-26T03:00:00Z"}"#.data(using: .utf8)!
+            case "/api/v1/channels/root/live":
+                body = #"{"channel_id":"root","room_name":"mumbo-root","e2ee_enabled":false,"whip_available":false,"max_concurrent_streams":4,"active_count":0,"streams":[]}"#.data(using: .utf8)!
+            case "/api/v1/channels/root/read-cursors":
+                body = #"""
+                {
+                  "channel_id": "root",
+                  "read_cursors": [
+                    {
+                      "identity": "alice",
+                      "channel_id": "root",
+                      "last_read_message_id": "m-post-join",
+                      "last_read_seq": 7,
+                      "unread_count": 0,
+                      "updated_at": "2026-12-26T02:10:00Z",
+                      "display_name": "Alice"
+                    }
+                  ],
+                  "total_readers": 1
+                }
+                """#.data(using: .utf8)!
+            case "/api/v1/direct-messages/alice/read-cursor":
+                body = #"""
+                {
+                  "peer_identity": "alice",
+                  "self_cursor": {
+                    "identity": "me",
+                    "peer_identity": "alice",
+                    "last_read_message_id": "dm-1",
+                    "last_read_seq": 1,
+                    "unread_count": 0,
+                    "updated_at": "2026-12-26T02:09:00Z"
+                  },
+                  "peer_cursor": {
+                    "identity": "alice",
+                    "last_read_message_id": "dm-post-join",
+                    "last_read_seq": 3,
+                    "updated_at": "2026-12-26T02:10:00Z",
+                    "display_name": "Alice"
+                  }
+                }
+                """#.data(using: .utf8)!
+            default:
+                body = #"{}"#.data(using: .utf8)!
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, body)
+        }
+
+        let suite = "ReadReceiptsSyncTests.postjoin.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            credentialStore: MumboInMemoryCredentialStore(),
+            presencePollInterval: .seconds(60),
+            authenticatedEventStreamFactory: { _, _, _ in AsyncThrowingStream { _ in } },
+            apiClientFactory: { makeMockAPIClient(baseURL: $0) }
+        )
+
+        let bookmark = MumboServerBookmark(name: "PostJoin", baseURLString: "https://postjoin.example.test", identity: "me", displayName: "Me")
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        store.setFocusedChannel("root")
+        store.setFocusedDirectPeer("alice")
+
+        // Before joining, activeJoinToken is nil -> early false, no cursor HTTP request fired.
+        #expect(await store.refreshChannelReadCursors(channelID: "root") == false)
+        #expect(await store.refreshDirectReadCursor(peerIdentity: "alice") == false)
+        let preJoinPaths = ReadReceiptsMockURLProtocol.requests().map(\.path)
+        #expect(!preJoinPaths.contains("/api/v1/channels/root/read-cursors"))
+        #expect(!preJoinPaths.contains("/api/v1/direct-messages/alice/read-cursor"))
+
+        // Joining the channel assigns activeJoinToken and runs post-join cursor refreshes.
+        let rootChannel = try #require(store.channels.first(where: { $0.id == "root" }))
+        _ = await store.joinChannel(rootChannel, isUserInitiated: true)
+
+        let synced = await waitUntil {
+            store.channelReadCursors(for: "root").first?.lastReadMessageID == "m-post-join"
+                && store.directPeerReceipt(for: "alice")?.lastReadMessageID == "dm-post-join"
+        }
+        #expect(synced)
+
+        let cursorRequests = ReadReceiptsMockURLProtocol.requests().filter {
+            $0.path == "/api/v1/channels/root/read-cursors"
+                || $0.path == "/api/v1/direct-messages/alice/read-cursor"
+        }
+        #expect(!cursorRequests.isEmpty)
+        for req in cursorRequests {
+            #expect(req.authorization == "Bearer tok-joined")
+        }
+    }
 }

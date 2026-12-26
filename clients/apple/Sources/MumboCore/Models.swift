@@ -1608,6 +1608,9 @@ public struct MumboReadCursor: Codable, Equatable, Sendable {
     public let lastReadSeq: UInt64?
     public let unreadCount: Int
     public let updatedAt: String
+    public let displayName: String?
+    public let hasAvatar: Bool?
+    public let avatarETag: String?
 
     enum CodingKeys: String, CodingKey {
         case identity
@@ -1616,6 +1619,9 @@ public struct MumboReadCursor: Codable, Equatable, Sendable {
         case lastReadSeq = "last_read_seq"
         case unreadCount = "unread_count"
         case updatedAt = "updated_at"
+        case displayName = "display_name"
+        case hasAvatar = "has_avatar"
+        case avatarETag = "avatar_etag"
     }
 
     public init(
@@ -1624,7 +1630,10 @@ public struct MumboReadCursor: Codable, Equatable, Sendable {
         lastReadMessageID: String,
         lastReadSeq: UInt64? = nil,
         unreadCount: Int,
-        updatedAt: String
+        updatedAt: String,
+        displayName: String? = nil,
+        hasAvatar: Bool? = nil,
+        avatarETag: String? = nil
     ) {
         self.identity = identity
         self.channelID = channelID
@@ -1632,6 +1641,9 @@ public struct MumboReadCursor: Codable, Equatable, Sendable {
         self.lastReadSeq = lastReadSeq
         self.unreadCount = unreadCount
         self.updatedAt = updatedAt
+        self.displayName = displayName
+        self.hasAvatar = hasAvatar
+        self.avatarETag = avatarETag
     }
 }
 
@@ -1697,24 +1709,36 @@ public struct MumboPeerReadReceipt: Codable, Equatable, Sendable {
     public let lastReadMessageID: String
     public let lastReadSeq: UInt64?
     public let updatedAt: String?
+    public let displayName: String?
+    public let hasAvatar: Bool?
+    public let avatarETag: String?
 
     enum CodingKeys: String, CodingKey {
         case identity
         case lastReadMessageID = "last_read_message_id"
         case lastReadSeq = "last_read_seq"
         case updatedAt = "updated_at"
+        case displayName = "display_name"
+        case hasAvatar = "has_avatar"
+        case avatarETag = "avatar_etag"
     }
 
     public init(
         identity: String,
         lastReadMessageID: String,
         lastReadSeq: UInt64? = nil,
-        updatedAt: String? = nil
+        updatedAt: String? = nil,
+        displayName: String? = nil,
+        hasAvatar: Bool? = nil,
+        avatarETag: String? = nil
     ) {
         self.identity = identity
         self.lastReadMessageID = lastReadMessageID
         self.lastReadSeq = lastReadSeq
         self.updatedAt = updatedAt
+        self.displayName = displayName
+        self.hasAvatar = hasAvatar
+        self.avatarETag = avatarETag
     }
 }
 
@@ -1780,6 +1804,9 @@ public struct MumboReadCursorEventPayload: Codable, Equatable, Sendable {
     public let lastReadMessageID: String
     public let lastReadSeq: UInt64?
     public let updatedAt: String
+    public let displayName: String?
+    public let hasAvatar: Bool?
+    public let avatarETag: String?
 
     enum CodingKeys: String, CodingKey {
         case scope
@@ -1789,6 +1816,9 @@ public struct MumboReadCursorEventPayload: Codable, Equatable, Sendable {
         case lastReadMessageID = "last_read_message_id"
         case lastReadSeq = "last_read_seq"
         case updatedAt = "updated_at"
+        case displayName = "display_name"
+        case hasAvatar = "has_avatar"
+        case avatarETag = "avatar_etag"
     }
 
     public init(
@@ -1798,7 +1828,10 @@ public struct MumboReadCursorEventPayload: Codable, Equatable, Sendable {
         peerIdentity: String? = nil,
         lastReadMessageID: String,
         lastReadSeq: UInt64? = nil,
-        updatedAt: String
+        updatedAt: String,
+        displayName: String? = nil,
+        hasAvatar: Bool? = nil,
+        avatarETag: String? = nil
     ) {
         self.scope = scope
         self.identity = identity
@@ -1807,6 +1840,43 @@ public struct MumboReadCursorEventPayload: Codable, Equatable, Sendable {
         self.lastReadMessageID = lastReadMessageID
         self.lastReadSeq = lastReadSeq
         self.updatedAt = updatedAt
+        self.displayName = displayName
+        self.hasAvatar = hasAvatar
+        self.avatarETag = avatarETag
+    }
+}
+
+/// Resolved reader entry displayed in watermark avatar stacks, inline summaries,
+/// and the Reader Inspector popover/sheet.
+public struct MumboMessageReader: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { identity }
+    public let identity: String
+    public let displayName: String
+    public let hasAvatar: Bool?
+    public let avatarETag: String?
+    public let readAt: String?
+    public let readAtDate: Date?
+    public let lastReadMessageID: String
+    public let lastReadSeq: UInt64?
+
+    public init(
+        identity: String,
+        displayName: String,
+        hasAvatar: Bool? = nil,
+        avatarETag: String? = nil,
+        readAt: String? = nil,
+        readAtDate: Date? = nil,
+        lastReadMessageID: String,
+        lastReadSeq: UInt64? = nil
+    ) {
+        self.identity = identity
+        self.displayName = displayName
+        self.hasAvatar = hasAvatar
+        self.avatarETag = avatarETag
+        self.readAt = readAt
+        self.readAtDate = readAtDate ?? readAt.flatMap { MumboChatMessage.parseISO8601Date($0) }
+        self.lastReadMessageID = lastReadMessageID
+        self.lastReadSeq = lastReadSeq
     }
 }
 
@@ -1907,6 +1977,304 @@ public enum MumboReadReceiptPolicy {
             messageID: messageID,
             messageSeq: messageSeq
         )
+    }
+
+    /// Trims a string and returns `nil` when empty.
+    public static func nonEmptyTrimmed(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Resolves a reader's display label using the exact 5-step fallback chain:
+    /// 1. Local social alias/note (`ParticipantSocialPreference.resolvedDisplayLabel`)
+    /// 2. `cursor.displayName`
+    /// 3. Live presence participant display name (`PresenceParticipant` / `MumboParticipant`)
+    /// 4. History message sender display name
+    /// 5. Raw `identity`
+    public static func resolveReaderDisplayName(
+        identity: String,
+        cursorDisplayName: String? = nil,
+        socialPreferences: [String: ParticipantSocialPreference] = [:],
+        presenceParticipants: [PresenceParticipant] = [],
+        channelParticipants: [MumboParticipant] = [],
+        historySenderNames: [String: String] = [:]
+    ) -> String {
+        let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let presenceName = presenceParticipants
+            .first(where: { $0.identity.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedID })
+            .flatMap { nonEmptyTrimmed($0.displayName) }
+            ?? channelParticipants
+            .first(where: { $0.id.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedID })
+            .flatMap { nonEmptyTrimmed($0.displayName) }
+        let baseName = nonEmptyTrimmed(cursorDisplayName)
+            ?? presenceName
+            ?? nonEmptyTrimmed(historySenderNames[trimmedID])
+            ?? trimmedID
+        if let pref = socialPreferences[trimmedID] {
+            return pref.resolvedDisplayLabel(serverDisplayName: baseName)
+        }
+        return baseName
+    }
+
+    /// Builds a lookup of non-empty history sender display names keyed by trimmed identity.
+    /// Later messages take precedence so renamed senders reflect their most recent name.
+    public static func historySenderNames(from messages: [MumboChatMessage]) -> [String: String] {
+        var result: [String: String] = [:]
+        for message in messages {
+            guard message.kind != .systemEvent else { continue }
+            let id = message.senderID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, let name = nonEmptyTrimmed(message.senderName) else { continue }
+            result[id] = name
+        }
+        return result
+    }
+
+    /// Merges optional reader profile metadata without clobbering existing non-nil fields
+    /// when omitted by an older server or partial SSE payload.
+    /// If `incomingHasAvatar` is explicitly `false`, `avatarETag` is cleared.
+    public static func mergedMetadata(
+        existingDisplayName: String?,
+        existingHasAvatar: Bool?,
+        existingAvatarETag: String?,
+        incomingDisplayName: String?,
+        incomingHasAvatar: Bool?,
+        incomingAvatarETag: String?
+    ) -> (displayName: String?, hasAvatar: Bool?, avatarETag: String?) {
+        let displayName = nonEmptyTrimmed(incomingDisplayName) ?? nonEmptyTrimmed(existingDisplayName)
+        let hasAvatar = incomingHasAvatar ?? existingHasAvatar
+        let avatarETag: String?
+        if incomingHasAvatar == false {
+            avatarETag = nil
+        } else {
+            avatarETag = nonEmptyTrimmed(incomingAvatarETag) ?? nonEmptyTrimmed(existingAvatarETag)
+        }
+        return (displayName, hasAvatar, avatarETag)
+    }
+
+    /// Compares two reader entries deterministically: `updatedAt` DESC, `displayName` ASC, `identity` ASC.
+    public static func compareReaders(_ lhs: MumboMessageReader, _ rhs: MumboMessageReader) -> Bool {
+        switch (lhs.readAtDate, rhs.readAtDate) {
+        case let (lDate?, rDate?) where lDate != rDate:
+            return lDate > rDate
+        case (.some, .none):
+            return true
+        case (.none, .some):
+            return false
+        default:
+            let lRaw = lhs.readAt ?? ""
+            let rRaw = rhs.readAt ?? ""
+            if lRaw != rRaw {
+                return lRaw > rRaw
+            }
+        }
+        let nameOrder = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+        if nameOrder != .orderedSame {
+            return nameOrder == .orderedAscending
+        }
+        if lhs.displayName != rhs.displayName {
+            return lhs.displayName < rhs.displayName
+        }
+        return lhs.identity < rhs.identity
+    }
+
+    /// Returns `true` if `candidate` timestamp string is strictly newer than `current`.
+    public static func isNewerTimestamp(_ candidate: String?, than current: String?) -> Bool {
+        guard let candRaw = nonEmptyTrimmed(candidate) else { return false }
+        guard let currRaw = nonEmptyTrimmed(current) else { return true }
+        if let candDate = MumboChatMessage.parseISO8601Date(candRaw),
+           let currDate = MumboChatMessage.parseISO8601Date(currRaw) {
+            return candDate > currDate
+        }
+        return candRaw > currRaw
+    }
+
+    /// Returns distinct readers whose cursor covers the given message, sorted deterministically
+    /// (`updatedAt` DESC, `displayName` ASC, `identity` ASC).
+    public static func readersForMessage(
+        cursors: [MumboReadCursor],
+        messageID: String,
+        messageSeq: UInt64?,
+        excludingIdentity: String? = nil,
+        socialPreferences: [String: ParticipantSocialPreference] = [:],
+        presenceParticipants: [PresenceParticipant] = [],
+        channelParticipants: [MumboParticipant] = [],
+        historySenderNames: [String: String] = [:]
+    ) -> [MumboMessageReader] {
+        let excluded = nonEmptyTrimmed(excludingIdentity)
+        var byIdentity: [String: MumboMessageReader] = [:]
+        for cursor in cursors {
+            guard let readerID = nonEmptyTrimmed(cursor.identity), readerID != excluded else { continue }
+            guard cursorCoversMessage(
+                cursorMessageID: cursor.lastReadMessageID,
+                cursorSeq: cursor.lastReadSeq,
+                messageID: messageID,
+                messageSeq: messageSeq
+            ) else { continue }
+            let resolvedName = resolveReaderDisplayName(
+                identity: readerID,
+                cursorDisplayName: cursor.displayName,
+                socialPreferences: socialPreferences,
+                presenceParticipants: presenceParticipants,
+                channelParticipants: channelParticipants,
+                historySenderNames: historySenderNames
+            )
+            let readAt = nonEmptyTrimmed(cursor.updatedAt)
+            let entry = MumboMessageReader(
+                identity: readerID,
+                displayName: resolvedName,
+                hasAvatar: cursor.hasAvatar,
+                avatarETag: nonEmptyTrimmed(cursor.avatarETag),
+                readAt: readAt,
+                lastReadMessageID: cursor.lastReadMessageID,
+                lastReadSeq: cursor.lastReadSeq
+            )
+            if let existing = byIdentity[readerID] {
+                let isFresher = shouldAdvance(
+                    currentMessageID: existing.lastReadMessageID,
+                    currentSeq: existing.lastReadSeq,
+                    candidateMessageID: entry.lastReadMessageID,
+                    candidateSeq: entry.lastReadSeq
+                ) || (entry.lastReadMessageID == existing.lastReadMessageID && isNewerTimestamp(entry.readAt, than: existing.readAt))
+                if isFresher {
+                    byIdentity[readerID] = entry
+                }
+            } else {
+                byIdentity[readerID] = entry
+            }
+        }
+        return byIdentity.values.sorted(by: compareReaders)
+    }
+
+    /// Maps each reader (excluding `excludingIdentity` and each message's own sender)
+    /// to the latest visible channel message covered by their cursor, keyed by `serverMessageID`.
+    public static func watermarkReadersByMessage(
+        messages: [MumboChatMessage],
+        cursors: [MumboReadCursor],
+        excludingIdentity: String? = nil,
+        socialPreferences: [String: ParticipantSocialPreference] = [:],
+        presenceParticipants: [PresenceParticipant] = [],
+        channelParticipants: [MumboParticipant] = [],
+        historySenderNames: [String: String]? = nil
+    ) -> [String: [MumboMessageReader]] {
+        let excluded = nonEmptyTrimmed(excludingIdentity)
+        let candidateMessages = messages.filter { message in
+            message.kind != .systemEvent
+                && message.kind != .directMessage
+                && message.deliveryState == .sent
+                && nonEmptyTrimmed(message.serverMessageID) != nil
+        }
+        guard !candidateMessages.isEmpty, !cursors.isEmpty else { return [:] }
+        let resolvedHistory = historySenderNames ?? Self.historySenderNames(from: messages)
+
+        // Deduplicate cursors per reader keeping the furthest/freshest cursor.
+        var latestCursorByReader: [String: MumboReadCursor] = [:]
+        for cursor in cursors {
+            guard let readerID = nonEmptyTrimmed(cursor.identity), readerID != excluded else { continue }
+            guard nonEmptyTrimmed(cursor.lastReadMessageID) != nil else { continue }
+            if let existing = latestCursorByReader[readerID] {
+                let shouldReplace = shouldAdvance(
+                    currentMessageID: existing.lastReadMessageID,
+                    currentSeq: existing.lastReadSeq,
+                    candidateMessageID: cursor.lastReadMessageID,
+                    candidateSeq: cursor.lastReadSeq
+                ) || (cursor.lastReadMessageID == existing.lastReadMessageID && isNewerTimestamp(cursor.updatedAt, than: existing.updatedAt))
+                if shouldReplace {
+                    latestCursorByReader[readerID] = cursor
+                }
+            } else {
+                latestCursorByReader[readerID] = cursor
+            }
+        }
+
+        var buckets: [String: [MumboMessageReader]] = [:]
+        for (readerID, cursor) in latestCursorByReader {
+            guard let landingMessage = candidateMessages.last(where: { message in
+                guard let serverID = nonEmptyTrimmed(message.serverMessageID) else { return false }
+                guard message.senderID.trimmingCharacters(in: .whitespacesAndNewlines) != readerID else {
+                    return false
+                }
+                return cursorCoversMessage(
+                    cursorMessageID: cursor.lastReadMessageID,
+                    cursorSeq: cursor.lastReadSeq,
+                    messageID: serverID,
+                    messageSeq: message.seq
+                )
+            }), let serverID = nonEmptyTrimmed(landingMessage.serverMessageID) else {
+                continue
+            }
+            let displayName = resolveReaderDisplayName(
+                identity: readerID,
+                cursorDisplayName: cursor.displayName,
+                socialPreferences: socialPreferences,
+                presenceParticipants: presenceParticipants,
+                channelParticipants: channelParticipants,
+                historySenderNames: resolvedHistory
+            )
+            let reader = MumboMessageReader(
+                identity: readerID,
+                displayName: displayName,
+                hasAvatar: cursor.hasAvatar,
+                avatarETag: nonEmptyTrimmed(cursor.avatarETag),
+                readAt: nonEmptyTrimmed(cursor.updatedAt),
+                lastReadMessageID: cursor.lastReadMessageID,
+                lastReadSeq: cursor.lastReadSeq
+            )
+            buckets[serverID, default: []].append(reader)
+        }
+
+        for key in buckets.keys {
+            buckets[key]?.sort(by: compareReaders)
+        }
+        return buckets
+    }
+
+    /// Formats a compact localized inline reader summary for channel messages.
+    /// - EN: `"Read by Alice"`, `"Read by Alice, Bob"`, `"Read by Alice, Bob +2"`
+    /// - ZH: `"Alice 已读"`, `"Alice、Bob 已读"`, `"Alice、Bob 等 4 人已读"`
+    public static func formatReaderSummary(
+        readers: [MumboMessageReader],
+        locale: Locale = .current
+    ) -> String {
+        guard !readers.isEmpty else { return "" }
+        let isChinese = locale.identifier.lowercased().hasPrefix("zh")
+            || locale.language.languageCode?.identifier == "zh"
+        switch readers.count {
+        case 1:
+            let first = readers[0].displayName
+            return isChinese ? "\(first) 已读" : "Read by \(first)"
+        case 2:
+            let first = readers[0].displayName
+            let second = readers[1].displayName
+            return isChinese ? "\(first)、\(second) 已读" : "Read by \(first), \(second)"
+        default:
+            let first = readers[0].displayName
+            let second = readers[1].displayName
+            if isChinese {
+                return "\(first)、\(second) 等 \(readers.count) 人已读"
+            } else {
+                let overflow = readers.count - 2
+                return "Read by \(first), \(second) +\(overflow)"
+            }
+        }
+    }
+
+    /// Formats an ISO-8601 read timestamp as `HH:mm` in the specified timezone.
+    /// Returns `nil` when `raw` is absent or cannot be parsed.
+    public static func formatReadTimestamp(
+        _ raw: String?,
+        locale: Locale = .current,
+        timeZone: TimeZone = .current
+    ) -> String? {
+        guard let trimmed = nonEmptyTrimmed(raw),
+              let date = MumboChatMessage.parseISO8601Date(trimmed) else {
+            return nil
+        }
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
     }
 }
 

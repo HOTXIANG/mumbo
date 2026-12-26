@@ -377,6 +377,7 @@ public struct MumboAvatarView: View {
     public let versionKey: String?
     public let isTalking: Bool
     public let usesBarePlaceholder: Bool
+    public let usesInitialFallback: Bool
     public let loadAvatar: ((String, String?) async throws -> Data?)?
 
     @State private var decodedImage: CGImage?
@@ -392,6 +393,7 @@ public struct MumboAvatarView: View {
         versionKey: String? = nil,
         isTalking: Bool = false,
         usesBarePlaceholder: Bool = false,
+        usesInitialFallback: Bool = false,
         loadAvatar: ((String, String?) async throws -> Data?)? = nil
     ) {
         self.userID = userID
@@ -403,6 +405,7 @@ public struct MumboAvatarView: View {
         self.versionKey = versionKey
         self.isTalking = isTalking
         self.usesBarePlaceholder = usesBarePlaceholder
+        self.usesInitialFallback = usesInitialFallback
         self.loadAvatar = loadAvatar
     }
 
@@ -451,28 +454,66 @@ public struct MumboAvatarView: View {
 
     private var standardBody: some View {
         ZStack {
-            Circle()
-                .fill(isTalking ? Color.green.opacity(0.22) : Color.primary.opacity(0.08))
-
             if let decodedImage {
                 Image(cgImageDecorative: decodedImage)
                     .resizable()
                     .scaledToFill()
                     .frame(width: size, height: size)
                     .clipShape(Circle())
+            } else if usesInitialFallback {
+                Circle()
+                    .fill(Self.initialFallbackColor(for: userID.isEmpty ? displayName : userID))
+                Text(Self.initialCharacter(from: displayName, fallback: userID))
+                    .font(.system(size: max(8, (size * 0.50).rounded()), weight: .bold))
+                    .foregroundStyle(.white)
             } else {
+                Circle()
+                    .fill(isTalking ? Color.green.opacity(0.22) : Color.primary.opacity(0.08))
                 Image(systemName: "person.fill")
                     .font(.system(size: max(10, size * 0.52), weight: .semibold))
                     .foregroundStyle(isTalking ? Color.green : .secondary)
             }
 
-            Circle()
-                .strokeBorder(
-                    isTalking ? Color.green : Color.primary.opacity(0.10),
-                    lineWidth: isTalking ? 1.75 : 0.75
-                )
+            if !usesInitialFallback || isTalking {
+                Circle()
+                    .strokeBorder(
+                        isTalking ? Color.green : Color.primary.opacity(0.10),
+                        lineWidth: isTalking ? 1.75 : 0.75
+                    )
+            }
         }
         .shadow(color: isTalking ? Color.green.opacity(0.65) : .clear, radius: isTalking ? 4 : 0)
+    }
+
+    /// Deterministic initial letter matching `MessagesView.avatarInitial`.
+    public static func initialCharacter(from displayName: String, fallback: String = "") -> String {
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = trimmed.first {
+            return String(first).uppercased()
+        }
+        let trimmedFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = trimmedFallback.first {
+            return String(first).uppercased()
+        }
+        return "?"
+    }
+
+    /// High-contrast WCAG AA (`>= 4.5:1` with white text) deterministic fallback palette.
+    public static func initialFallbackColor(for seed: String) -> Color {
+        let palette: [Color] = [
+            Color(red: 0.118, green: 0.384, blue: 0.816), // #1E62D0
+            Color(red: 0.180, green: 0.490, blue: 0.196), // #2E7D32
+            Color(red: 0.416, green: 0.106, blue: 0.604), // #6A1B9A
+            Color(red: 0.718, green: 0.278, blue: 0.165), // #B7472A
+            Color(red: 0.000, green: 0.412, blue: 0.361), // #00695C
+            Color(red: 0.271, green: 0.353, blue: 0.392)  // #455A64
+        ]
+        var hash: UInt64 = 1469598103934665603
+        for byte in seed.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        return palette[Int(hash % UInt64(palette.count))]
     }
 
     private func fetchAndDecodeIfNeeded() async {
