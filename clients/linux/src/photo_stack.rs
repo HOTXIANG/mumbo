@@ -1014,7 +1014,10 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
         let cache_play = Arc::clone(&cache_enter);
         let att_play = att_enter.clone();
         let start_with_path = move |path: std::path::PathBuf| {
-            if !hover_check.get() || cache_play.original_download_state(&att_play).is_expired() {
+            if !hover_check.get()
+                || cache_play.original_download_state(&att_play).is_expired()
+                || !pic_play.upgrade().is_some_and(|p| p.is_mapped())
+            {
                 return;
             }
             policy_play.borrow_mut().begin_playback(true);
@@ -1097,11 +1100,21 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     });
     outer_overlay.add_controller(single_motion);
 
-    let media_destroy = Rc::clone(&active_media);
-    let policy_destroy = Rc::clone(&audio_policy);
+    let hover_unmap = Rc::clone(&hover_active);
+    let media_unmap = Rc::clone(&active_media);
+    let policy_unmap = Rc::clone(&audio_policy);
+    let audio_unmap_weak = audio_btn.downgrade();
+    let live_icon_unmap_weak = live_icon.downgrade();
     outer_overlay.connect_unmap(move |_| {
-        policy_destroy.borrow_mut().end_playback();
-        stop_media_file(&media_destroy, None, None);
+        hover_unmap.set(false);
+        policy_unmap.borrow_mut().end_playback();
+        stop_media_file(&media_unmap, None, None);
+        if let Some(abtn) = audio_unmap_weak.upgrade() {
+            abtn.set_visible(false);
+        }
+        if let Some(licon) = live_icon_unmap_weak.upgrade() {
+            set_live_badge_playing(&licon, false);
+        }
     });
 
     outer_overlay
