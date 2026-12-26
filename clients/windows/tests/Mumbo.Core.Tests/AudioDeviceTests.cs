@@ -676,6 +676,91 @@ public sealed class AudioDeviceTests
             expectedAgc: true);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("voice")]
+    [InlineData("music_hifi")]
+    public async Task NativeVoiceTransport_ForwardsRoomPresetAndKeepsUserTargetAcrossSwitches(string? conflictingProfile)
+    {
+        const string response = """
+            {
+              "url":"wss://livekit.example.com","token":"tok-test","channel_id":"ch-1",
+              "room_name":"mumbo-ch-1","identity":"alice","display_name":"Alice",
+              "expires_at":"2030-01-01T00:00:00Z","audio_profile":"voice",
+              "audio_preset":{
+                "profile":"voice","max_bitrate_bps":48000,"stereo":false,"dtx":true,
+                "red":true,"in_band_fec":true,"sample_rate_hz":48000,
+                "recommended_aec":true,"recommended_ns":true,"recommended_agc":false,
+                "noise_cancellation_mode":"webrtc_ns"
+              }
+            }
+            """;
+        var token = JsonSerializer.Deserialize<JoinTokenResponse>(response)!;
+        Assert.Equal("voice", token.AudioProfile);
+        Assert.Equal(48_000u, token.AudioPreset?.MaxBitrateBps);
+        JsonElement options = default;
+        int CaptureOptions(string json)
+        {
+            using JsonDocument payload = JsonDocument.Parse(json);
+            options = payload.RootElement.GetProperty("options").Clone();
+            return 0;
+        }
+
+        using var transport = new NativeVoiceTransport(
+            new nint(99997),
+            connectNative: (_, json) => CaptureOptions(json),
+            disconnectNative: _ => 0,
+            destroyNative: _ => { },
+            switchBeginNative: (_, _, _, _) => 1UL,
+            switchConnectNative: (_, _, json) => CaptureOptions(json));
+
+        await transport.SetAudioQualityAsync(256_000, hiResAudio: true, postVadAgcEnabled: false);
+        await transport.ConnectAsync(token);
+        Assert.Equal("voice", options.GetProperty("audio_profile").GetString());
+        JsonElement preset = options.GetProperty("audio_preset");
+        Assert.Equal(48_000u, preset.GetProperty("max_bitrate_bps").GetUInt32());
+        Assert.True(preset.GetProperty("in_band_fec").GetBoolean());
+        Assert.Equal("webrtc_ns", preset.GetProperty("noise_cancellation_mode").GetString());
+        Assert.Equal(256_000u, options.GetProperty("target_bitrate_bps").GetUInt32());
+        Assert.True(options.GetProperty("hi_res_audio").GetBoolean());
+
+        var next = token with
+        {
+            ChannelId = "ch-2", RoomName = "mumbo-ch-2", AudioProfile = "low_bandwidth",
+            AudioPreset = conflictingProfile is null ? null : token.AudioPreset! with { Profile = conflictingProfile },
+        };
+        ulong generation = await transport.BeginChannelSwitchAsync(next.ChannelId, next.RoomName, next.Url);
+        Assert.True(await transport.ConnectChannelSwitchAsync(generation, next));
+        Assert.Equal("low_bandwidth", options.GetProperty("audio_profile").GetString());
+        Assert.Equal(JsonValueKind.Null, options.GetProperty("audio_preset").ValueKind);
+        Assert.Equal(256_000u, options.GetProperty("target_bitrate_bps").GetUInt32());
+        Assert.Equal(AudioQualityProfile.MusicHiFi, transport.AudioQualityProfile);
+        Assert.Equal(256_000u, transport.AudioBitrateBps);
+    }
+
+    [Fact]
+    public async Task NativeVoiceTransport_RoomSnapshotDoesNotLeakIntoLegacyJoin()
+    {
+        string? payload = null;
+        string? state = """{"state":"Connected","channel_id":"ch-1","room_name":"mumbo-ch-1","identity":"alice","audio_profile":"low_bandwidth"}""";
+        using var transport = new NativeVoiceTransport(
+            new nint(99996),
+            connectNative: (_, json) => { payload = json; return 0; },
+            disconnectNative: _ => 0,
+            destroyNative: _ => { },
+            stateJsonProvider: () => state);
+        var token = new JoinTokenResponse(
+            "wss://livekit.example.com", "tok-test", "ch-1", "mumbo-ch-1", "alice", "Alice",
+            "2030-01-01T00:00:00Z", AudioProfile: "low_bandwidth");
+        await transport.ConnectAsync(token);
+        AssertValidConnectOptions(payload!, "low_bandwidth", 128_000, false, true);
+        Assert.Equal(AudioQualityProfile.Voice, transport.AudioQualityProfile);
+
+        state = null;
+        await transport.ConnectAsync(token with { ChannelId = "ch-2", RoomName = "mumbo-ch-2", AudioProfile = null });
+        AssertValidConnectOptions(payload!, "voice", 128_000, false, true);
+    }
+
     [Fact]
     public async Task NativeVoiceTransport_StaleNativeAudioProfile_DoesNotRevertLocalOverride()
     {

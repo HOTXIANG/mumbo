@@ -159,7 +159,8 @@ public struct AudioProfilePreset: Codable, Equatable, Hashable, Sendable {
     /// otherwise allows adjustment up to `maxOpusBitrateBps` (`510_000` bps).
     public var policyMaxBitrateBps: Int {
         let clamped = Self.clampBitrateBps(maxBitrateBps)
-        if profile == .lowBandwidth || clamped < profile.preset.maxBitrateBps {
+        if profile == .lowBandwidth { return profile.policyMaxBitrateBps }
+        if clamped < profile.preset.maxBitrateBps {
             return clamped
         }
         return Self.maxOpusBitrateBps
@@ -203,6 +204,17 @@ public struct AudioProfilePreset: Codable, Equatable, Hashable, Sendable {
         self.recommendedNS = recommendedNS
         self.recommendedAGC = recommendedAGC
         self.noiseCancellationMode = noiseCancellationMode
+    }
+}
+
+public extension JoinTokenResponse {
+    /// A conflicting or oversized preset cannot relax a low-bandwidth room.
+    /// Missing policy fields leave the caller's existing configuration intact.
+    var resolvedAudioPreset: AudioProfilePreset? {
+        if audioProfile == .lowBandwidth, audioPreset?.profile != .lowBandwidth {
+            return ChannelAudioProfile.lowBandwidth.preset
+        }
+        return audioPreset ?? audioProfile?.preset
     }
 }
 
@@ -394,7 +406,7 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
             noiseSuppression: nsEnabled,
             autoGainControl: p.recommendedAGC,
             highpassFilter: false,
-            maxBitrateBps: p.maxBitrateBps,
+            maxBitrateBps: min(p.maxBitrateBps, p.policyMaxBitrateBps),
             stereo: p.stereo,
             dtx: p.dtx,
             red: p.red,
@@ -426,7 +438,10 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
         _ preferences: UserAudioQualityPreferences,
         policyCeilingBps: Int? = nil
     ) -> AudioProcessingConfig {
-        let effectiveCeiling = policyCeilingBps.map(AudioProfilePreset.clampBitrateBps) ?? profile.policyMaxBitrateBps
+        let effectiveCeiling = min(
+            profile.policyMaxBitrateBps,
+            policyCeilingBps.map(AudioProfilePreset.clampBitrateBps) ?? AudioProfilePreset.maxOpusBitrateBps
+        )
         let clampedBitrate = min(AudioProfilePreset.clampBitrateBps(preferences.targetBitrateBps), effectiveCeiling)
         var next = normalized()
         next.maxBitrateBps = clampedBitrate
@@ -483,17 +498,10 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
     /// When the server supplies an explicit `audioPreset` or `audioProfile`, that channel
     /// preset becomes the baseline; otherwise the caller's existing config is preserved.
     public func resolved(for joinToken: JoinTokenResponse) -> AudioProcessingConfig {
-        if let preset = joinToken.audioPreset {
-            let preservedPluginMode: NoiseCancellationMode? =
-                (noiseCancellationMode == .pluginOptional) ? .pluginOptional : nil
-            return .from(preset: preset, noiseCancellationMode: preservedPluginMode)
-        }
-        if let profile = joinToken.audioProfile {
-            let preservedPluginMode: NoiseCancellationMode? =
-                (noiseCancellationMode == .pluginOptional) ? .pluginOptional : nil
-            return .preset(profile, noiseCancellationMode: preservedPluginMode)
-        }
-        return normalized()
+        guard let preset = joinToken.resolvedAudioPreset else { return normalized() }
+        let preservedPluginMode: NoiseCancellationMode? =
+            (noiseCancellationMode == .pluginOptional) ? .pluginOptional : nil
+        return .from(preset: preset, noiseCancellationMode: preservedPluginMode)
     }
 
     /// Resolves the effective configuration for a `JoinTokenResponse` and layers optional
@@ -504,8 +512,7 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
     ) -> AudioProcessingConfig {
         let base = resolved(for: joinToken)
         guard let userPreferences else { return base }
-        let ceiling = joinToken.audioPreset?.policyMaxBitrateBps
-            ?? joinToken.audioProfile?.policyMaxBitrateBps
+        let ceiling = joinToken.resolvedAudioPreset?.policyMaxBitrateBps
             ?? base.profile.policyMaxBitrateBps
         return base.applyingUserPreferences(userPreferences, policyCeilingBps: ceiling)
     }
