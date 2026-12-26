@@ -680,6 +680,7 @@ public sealed partial class MainWindow : Window
         MoreAudioMixerMenuItem.IsEnabled = true;
         MorePreferencesMenuItem.IsEnabled = true;
         MoreStatsMenuItem.IsEnabled = connected;
+        MoreModerationConsoleMenuItem.IsEnabled = connected;
         MoreRefreshMenuItem.IsEnabled = connected && !_session.IsBusy;
         MoreNewChannelMenuItem.IsEnabled = connected && !_session.IsBusy;
         MoreDisconnectMenuItem.IsEnabled = connected;
@@ -1688,6 +1689,35 @@ public sealed partial class MainWindow : Window
             if (!_isClosed)
             {
                 ToastBanner.Show(ToastKind.Error, "E2EE settings error", ex.Message);
+            }
+        }
+    }
+
+    private async void ModerationConsoleButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        string? baseUrl = _session.ActiveBookmark?.BaseUrl;
+        if (string.IsNullOrWhiteSpace(baseUrl))
+        {
+            ToastBanner.Show(ToastKind.Error, "Moderation Console unavailable", "Connect to a server first.");
+            return;
+        }
+
+        try
+        {
+            var apiClient = new MumboApiClient(baseUrl);
+            var dialog = new ModerationConsoleDialog(apiClient, _session.Channels, _session.ActiveChannelId);
+            await ShowDialogSafeAsync(dialog);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Moderation Console error", ModerationErrorFormatter.FormatError(ex));
             }
         }
     }

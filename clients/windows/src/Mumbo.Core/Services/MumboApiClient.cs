@@ -26,6 +26,10 @@ public sealed class MumboApiException : Exception
     public string ErrorCode { get; }
 
     public bool IsAttachmentExpired => StatusCode == HttpStatusCode.Gone;
+
+    public bool IsVersionConflict =>
+        StatusCode == HttpStatusCode.Conflict
+        && string.Equals(ErrorCode, "version_conflict", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>
@@ -1745,4 +1749,581 @@ public sealed class MumboApiClient
         string fallback = string.IsNullOrWhiteSpace(body) ? response.ReasonPhrase ?? "Request failed" : body;
         return new MumboApiException(response.StatusCode, "http_error", RedactToken(fallback, redactedToken, extraSecret));
     }
+
+    #region Moderation Console Admin API
+
+    /// <summary>
+    /// Validates an operator token via <c>POST /api/v1/admin/auth/login</c> and returns session metadata.
+    /// Never persists or logs the token, and redacts it from all error messages.
+    /// </summary>
+    public async Task<AdminSessionResponse> AdminLoginAsync(
+        string adminToken,
+        CancellationToken cancellationToken = default)
+    {
+        string rawAdminToken = RequireAdminBearerToken(adminToken);
+        Uri targetUri = BuildUri("api/v1/admin/auth/login");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(new AdminLoginRequest(rawAdminToken), options: JsonOptions),
+        };
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadAdminJsonOrThrowAsync<AdminSessionResponse>(
+            response, cancellationToken, rawAdminToken, extraSecret: null).ConfigureAwait(false);
+    }
+
+    /// <summary>Terminates an operator session via <c>POST /api/v1/admin/auth/logout</c>.</summary>
+    public async Task AdminLogoutAsync(
+        string adminToken,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default) =>
+        await SendAdminNoContentAsync(
+            HttpMethod.Post,
+            "api/v1/admin/auth/logout",
+            adminToken,
+            content: null,
+            ifMatchVersion: null,
+            csrfToken,
+            cancellationToken).ConfigureAwait(false);
+
+    /// <summary>Returns the current operator session via <c>GET /api/v1/admin/auth/me</c>.</summary>
+    public Task<AdminSessionResponse> AdminGetSessionMeAsync(
+        string adminToken,
+        CancellationToken cancellationToken = default) =>
+        SendAdminJsonAsync<AdminSessionResponse>(
+            HttpMethod.Get,
+            "api/v1/admin/auth/me",
+            adminToken,
+            content: null,
+            ifMatchVersion: null,
+            csrfToken: null,
+            cancellationToken);
+
+    /// <summary>Lists rooms via <c>GET /api/v1/admin/rooms</c>.</summary>
+    public Task<AdminRoomsResponse> AdminListRoomsAsync(
+        string adminToken,
+        CancellationToken cancellationToken = default) =>
+        SendAdminJsonAsync<AdminRoomsResponse>(
+            HttpMethod.Get,
+            "api/v1/admin/rooms",
+            adminToken,
+            content: null,
+            ifMatchVersion: null,
+            csrfToken: null,
+            cancellationToken);
+
+    /// <summary>Lists live participants in a room via <c>GET /api/v1/admin/rooms/{roomName}/participants</c>.</summary>
+    public Task<AdminRoomParticipantsResponse> AdminListRoomParticipantsAsync(
+        string roomName,
+        string adminToken,
+        CancellationToken cancellationToken = default)
+    {
+        string encodedRoom = EncodeAdminSegment(roomName, nameof(roomName));
+        return SendAdminJsonAsync<AdminRoomParticipantsResponse>(
+            HttpMethod.Get,
+            $"api/v1/admin/rooms/{encodedRoom}/participants",
+            adminToken,
+            content: null,
+            ifMatchVersion: null,
+            csrfToken: null,
+            cancellationToken);
+    }
+
+    /// <summary>Kicks a participant via <c>POST /api/v1/admin/rooms/{roomName}/participants/{identity}/kick</c>.</summary>
+    public Task<AdminModerationResponse> AdminKickParticipantAsync(
+        string roomName,
+        string identity,
+        string? reason,
+        string adminToken,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        string encodedRoom = EncodeAdminSegment(roomName, nameof(roomName));
+        string encodedIdentity = EncodeAdminSegment(identity, nameof(identity));
+        string? trimmedReason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim();
+        return SendAdminJsonAsync<AdminModerationResponse>(
+            HttpMethod.Post,
+            $"api/v1/admin/rooms/{encodedRoom}/participants/{encodedIdentity}/kick",
+            adminToken,
+            JsonContent.Create(new AdminKickRequest(trimmedReason), options: JsonOptions),
+            ifMatchVersion: null,
+            csrfToken,
+            cancellationToken);
+    }
+
+    /// <summary>Server-mutes or unmutes a participant via <c>POST /api/v1/admin/rooms/{roomName}/participants/{identity}/mute</c>.</summary>
+    public Task<AdminModerationResponse> AdminMuteParticipantAsync(
+        string roomName,
+        string identity,
+        bool muted,
+        string? reason,
+        string adminToken,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        string encodedRoom = EncodeAdminSegment(roomName, nameof(roomName));
+        string encodedIdentity = EncodeAdminSegment(identity, nameof(identity));
+        string? trimmedReason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim();
+        return SendAdminJsonAsync<AdminModerationResponse>(
+            HttpMethod.Post,
+            $"api/v1/admin/rooms/{encodedRoom}/participants/{encodedIdentity}/mute",
+            adminToken,
+            JsonContent.Create(new AdminMuteRequest(muted, trimmedReason), options: JsonOptions),
+            ifMatchVersion: null,
+            csrfToken,
+            cancellationToken);
+    }
+
+    /// <summary>Server-deafens or undeafens a participant via <c>POST /api/v1/admin/rooms/{roomName}/participants/{identity}/deafen</c>.</summary>
+    public Task<AdminModerationResponse> AdminDeafenParticipantAsync(
+        string roomName,
+        string identity,
+        bool deafened,
+        string? reason,
+        string adminToken,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        string encodedRoom = EncodeAdminSegment(roomName, nameof(roomName));
+        string encodedIdentity = EncodeAdminSegment(identity, nameof(identity));
+        string? trimmedReason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim();
+        return SendAdminJsonAsync<AdminModerationResponse>(
+            HttpMethod.Post,
+            $"api/v1/admin/rooms/{encodedRoom}/participants/{encodedIdentity}/deafen",
+            adminToken,
+            JsonContent.Create(new AdminDeafenRequest(deafened, trimmedReason), options: JsonOptions),
+            ifMatchVersion: null,
+            csrfToken,
+            cancellationToken);
+    }
+
+    /// <summary>Lists ban rules via <c>GET /api/v1/admin/bans</c>.</summary>
+    public async Task<IReadOnlyList<AdminBan>> AdminListBansAsync(
+        string adminToken,
+        bool includeExpired = false,
+        CancellationToken cancellationToken = default)
+    {
+        string path = includeExpired ? "api/v1/admin/bans?include_expired=true" : "api/v1/admin/bans";
+        AdminBanListResponse response = await SendAdminJsonAsync<AdminBanListResponse>(
+            HttpMethod.Get,
+            path,
+            adminToken,
+            content: null,
+            ifMatchVersion: null,
+            csrfToken: null,
+            cancellationToken).ConfigureAwait(false);
+        return response.Bans ?? [];
+    }
+
+    /// <summary>Creates a ban rule via <c>POST /api/v1/admin/bans</c>.</summary>
+    public Task<AdminBan> AdminCreateBanAsync(
+        AdminCreateBanRequest request,
+        string adminToken,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAdminJsonAsync<AdminBan>(
+            HttpMethod.Post,
+            "api/v1/admin/bans",
+            adminToken,
+            JsonContent.Create(request, options: JsonOptions),
+            ifMatchVersion: null,
+            csrfToken,
+            cancellationToken);
+    }
+
+    /// <summary>Updates a ban rule via <c>PATCH /api/v1/admin/bans/{id}</c> with optional <c>If-Match</c>.</summary>
+    public Task<AdminBan> AdminUpdateBanAsync(
+        string banId,
+        AdminUpdateBanRequest request,
+        string adminToken,
+        long? ifMatchVersion = null,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        string encodedId = EncodeAdminSegment(banId, nameof(banId));
+        return SendAdminJsonAsync<AdminBan>(
+            HttpMethod.Patch,
+            $"api/v1/admin/bans/{encodedId}",
+            adminToken,
+            JsonContent.Create(request, options: JsonOptions),
+            ifMatchVersion,
+            csrfToken,
+            cancellationToken);
+    }
+
+    /// <summary>Deletes (unbans) a ban rule via <c>DELETE /api/v1/admin/bans/{id}</c> with optional <c>If-Match</c>.</summary>
+    public Task AdminDeleteBanAsync(
+        string banId,
+        string adminToken,
+        long? ifMatchVersion = null,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        string encodedId = EncodeAdminSegment(banId, nameof(banId));
+        return SendAdminNoContentAsync(
+            HttpMethod.Delete,
+            $"api/v1/admin/bans/{encodedId}",
+            adminToken,
+            content: null,
+            ifMatchVersion,
+            csrfToken,
+            cancellationToken);
+    }
+
+    /// <summary>Lists registered users via <c>GET /api/v1/admin/users</c>.</summary>
+    public Task<RegisteredUserListResponse> AdminListUsersAsync(
+        string adminToken,
+        string? query = null,
+        string? role = null,
+        string? status = null,
+        int limit = 100,
+        int offset = 0,
+        CancellationToken cancellationToken = default)
+    {
+        var queryItems = new List<string>
+        {
+            $"limit={Math.Clamp(limit, 1, 200)}",
+            $"offset={Math.Max(0, offset)}",
+        };
+        if (!string.IsNullOrWhiteSpace(query))
+        {
+            queryItems.Add($"q={Uri.EscapeDataString(query.Trim())}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(role))
+        {
+            queryItems.Add($"role={Uri.EscapeDataString(role.Trim())}");
+        }
+
+        string? normalizedStatus = RegisteredUserStatusValues.Normalize(status);
+        if (normalizedStatus is not null)
+        {
+            queryItems.Add($"status={Uri.EscapeDataString(normalizedStatus)}");
+        }
+
+        return SendAdminJsonAsync<RegisteredUserListResponse>(
+            HttpMethod.Get,
+            $"api/v1/admin/users?{string.Join('&', queryItems)}",
+            adminToken,
+            content: null,
+            ifMatchVersion: null,
+            csrfToken: null,
+            cancellationToken);
+    }
+
+    /// <summary>Creates a registered user via <c>POST /api/v1/admin/users</c>.</summary>
+    public Task<RegisteredUser> AdminCreateUserAsync(
+        CreateRegisteredUserRequest request,
+        string adminToken,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAdminJsonAsync<RegisteredUser>(
+            HttpMethod.Post,
+            "api/v1/admin/users",
+            adminToken,
+            JsonContent.Create(request, options: JsonOptions),
+            ifMatchVersion: null,
+            csrfToken,
+            cancellationToken);
+    }
+
+    /// <summary>Updates a registered user via <c>PATCH /api/v1/admin/users/{userId}</c> with optional <c>If-Match</c>.</summary>
+    public Task<RegisteredUserMutationResponse> AdminUpdateUserAsync(
+        string userId,
+        UpdateRegisteredUserRequest request,
+        string adminToken,
+        long? ifMatchVersion = null,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        string encodedId = EncodeAdminSegment(userId, nameof(userId));
+        return SendAdminJsonAsync<RegisteredUserMutationResponse>(
+            HttpMethod.Patch,
+            $"api/v1/admin/users/{encodedId}",
+            adminToken,
+            JsonContent.Create(request, options: JsonOptions),
+            ifMatchVersion,
+            csrfToken,
+            cancellationToken);
+    }
+
+    /// <summary>Deletes a registered user via <c>DELETE /api/v1/admin/users/{userId}</c> with optional <c>If-Match</c>.</summary>
+    public Task<DeleteRegisteredUserResponse> AdminDeleteUserAsync(
+        string userId,
+        string adminToken,
+        long? ifMatchVersion = null,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        string encodedId = EncodeAdminSegment(userId, nameof(userId));
+        return SendAdminJsonAsync<DeleteRegisteredUserResponse>(
+            HttpMethod.Delete,
+            $"api/v1/admin/users/{encodedId}",
+            adminToken,
+            content: null,
+            ifMatchVersion,
+            csrfToken,
+            cancellationToken);
+    }
+
+    /// <summary>Lists hierarchical RBAC roles via <c>GET /api/v1/admin/roles</c>.</summary>
+    public async Task<IReadOnlyList<RbacRole>> AdminListRolesAsync(
+        string adminToken,
+        CancellationToken cancellationToken = default)
+    {
+        RbacRoleListResponse response = await SendAdminJsonAsync<RbacRoleListResponse>(
+            HttpMethod.Get,
+            "api/v1/admin/roles",
+            adminToken,
+            content: null,
+            ifMatchVersion: null,
+            csrfToken: null,
+            cancellationToken).ConfigureAwait(false);
+        return response.Roles ?? [];
+    }
+
+    /// <summary>Creates a hierarchical RBAC role via <c>POST /api/v1/admin/roles</c>.</summary>
+    public Task<RbacRole> AdminCreateRoleAsync(
+        CreateRbacRoleRequest request,
+        string adminToken,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAdminJsonAsync<RbacRole>(
+            HttpMethod.Post,
+            "api/v1/admin/roles",
+            adminToken,
+            JsonContent.Create(request, options: JsonOptions),
+            ifMatchVersion: null,
+            csrfToken,
+            cancellationToken);
+    }
+
+    /// <summary>Updates a hierarchical RBAC role via <c>PATCH /api/v1/admin/roles/{roleId}</c> with optional <c>If-Match</c>.</summary>
+    public Task<RbacRoleMutationResponse> AdminUpdateRoleAsync(
+        string roleId,
+        UpdateRbacRoleRequest request,
+        string adminToken,
+        long? ifMatchVersion = null,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        string encodedId = EncodeAdminSegment(roleId, nameof(roleId));
+        return SendAdminJsonAsync<RbacRoleMutationResponse>(
+            HttpMethod.Patch,
+            $"api/v1/admin/roles/{encodedId}",
+            adminToken,
+            JsonContent.Create(request, options: JsonOptions),
+            ifMatchVersion,
+            csrfToken,
+            cancellationToken);
+    }
+
+    /// <summary>Deletes a hierarchical RBAC role via <c>DELETE /api/v1/admin/roles/{roleId}</c> with optional <c>If-Match</c>.</summary>
+    public Task<DeleteRbacRoleResponse> AdminDeleteRoleAsync(
+        string roleId,
+        string adminToken,
+        long? ifMatchVersion = null,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        string encodedId = EncodeAdminSegment(roleId, nameof(roleId));
+        return SendAdminJsonAsync<DeleteRbacRoleResponse>(
+            HttpMethod.Delete,
+            $"api/v1/admin/roles/{encodedId}",
+            adminToken,
+            content: null,
+            ifMatchVersion,
+            csrfToken,
+            cancellationToken);
+    }
+
+    /// <summary>Gets channel role overrides (ACL) via <c>GET /api/v1/admin/channels/{id}/role-overrides</c>.</summary>
+    public Task<ChannelRoleOverridesResponse> AdminGetChannelRoleOverridesAsync(
+        string channelId,
+        string adminToken,
+        CancellationToken cancellationToken = default)
+    {
+        string encodedId = EncodeAdminSegment(channelId, nameof(channelId));
+        return SendAdminJsonAsync<ChannelRoleOverridesResponse>(
+            HttpMethod.Get,
+            $"api/v1/admin/channels/{encodedId}/role-overrides",
+            adminToken,
+            content: null,
+            ifMatchVersion: null,
+            csrfToken: null,
+            cancellationToken);
+    }
+
+    /// <summary>Replaces channel role overrides (ACL) via <c>PUT /api/v1/admin/channels/{id}/role-overrides</c> with optional <c>If-Match</c>.</summary>
+    public Task<PutChannelRoleOverridesResponse> AdminPutChannelRoleOverridesAsync(
+        string channelId,
+        PutChannelRoleOverridesRequest request,
+        string adminToken,
+        long? ifMatchVersion = null,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        string encodedId = EncodeAdminSegment(channelId, nameof(channelId));
+        return SendAdminJsonAsync<PutChannelRoleOverridesResponse>(
+            HttpMethod.Put,
+            $"api/v1/admin/channels/{encodedId}/role-overrides",
+            adminToken,
+            JsonContent.Create(request, options: JsonOptions),
+            ifMatchVersion,
+            csrfToken,
+            cancellationToken);
+    }
+
+    private static string RequireAdminBearerToken(string? adminToken)
+    {
+        string trimmed = (adminToken ?? string.Empty).Trim();
+        if (trimmed.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed["Bearer ".Length..].Trim();
+        }
+        else if (string.Equals(trimmed, "Bearer", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = string.Empty;
+        }
+
+        if (trimmed.Length == 0 || trimmed.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
+        {
+            throw new MumboApiException(
+                HttpStatusCode.Unauthorized,
+                "unauthorized",
+                "An explicit admin or moderator bearer token is required.");
+        }
+
+        return trimmed;
+    }
+
+    private static string EncodeAdminSegment(string raw, string paramName)
+    {
+        string validated = ModerationErrorFormatter.ValidatePathSegment(raw, paramName);
+        return Uri.EscapeDataString(validated);
+    }
+
+    private HttpRequestMessage CreateAdminRequest(
+        HttpMethod method,
+        string relativePath,
+        string rawAdminToken,
+        HttpContent? content,
+        long? ifMatchVersion,
+        string? csrfToken,
+        out string? safeCsrf)
+    {
+        Uri targetUri = BuildUri(relativePath);
+        EnsureSameOrigin(targetUri);
+
+        var request = new HttpRequestMessage(method, targetUri)
+        {
+            Content = content,
+        };
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawAdminToken);
+
+        if (ifMatchVersion is long ver && ver > 0)
+        {
+            request.Headers.TryAddWithoutValidation("If-Match", ModerationErrorFormatter.FormatStrongETag(ver));
+        }
+
+        safeCsrf = null;
+        if (!string.IsNullOrWhiteSpace(csrfToken))
+        {
+            safeCsrf = SanitizeHeaderValue(csrfToken);
+            if (safeCsrf.Length > 0)
+            {
+                request.Headers.TryAddWithoutValidation("X-CSRF-Token", safeCsrf);
+            }
+        }
+
+        return request;
+    }
+
+    private async Task<T> SendAdminJsonAsync<T>(
+        HttpMethod method,
+        string relativePath,
+        string adminToken,
+        HttpContent? content,
+        long? ifMatchVersion,
+        string? csrfToken,
+        CancellationToken cancellationToken)
+    {
+        string rawAdminToken = RequireAdminBearerToken(adminToken);
+        using HttpRequestMessage request = CreateAdminRequest(
+            method, relativePath, rawAdminToken, content, ifMatchVersion, csrfToken, out string? safeCsrf);
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadAdminJsonOrThrowAsync<T>(response, cancellationToken, rawAdminToken, safeCsrf)
+            .ConfigureAwait(false);
+    }
+
+    private async Task SendAdminNoContentAsync(
+        HttpMethod method,
+        string relativePath,
+        string adminToken,
+        HttpContent? content,
+        long? ifMatchVersion,
+        string? csrfToken,
+        CancellationToken cancellationToken)
+    {
+        string rawAdminToken = RequireAdminBearerToken(adminToken);
+        using HttpRequestMessage request = CreateAdminRequest(
+            method, relativePath, rawAdminToken, content, ifMatchVersion, csrfToken, out string? safeCsrf);
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await BuildAdminApiExceptionAsync(response, cancellationToken, rawAdminToken, safeCsrf)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<T> ReadAdminJsonOrThrowAsync<T>(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken,
+        string? redactedToken,
+        string? extraSecret)
+    {
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await BuildAdminApiExceptionAsync(response, cancellationToken, redactedToken, extraSecret)
+                .ConfigureAwait(false);
+        }
+
+        T? value = await response.Content.ReadFromJsonAsync<T>(JsonOptions, cancellationToken)
+            .ConfigureAwait(false);
+        return value ?? throw new InvalidOperationException(
+            $"Server returned empty JSON body for {typeof(T).Name}.");
+    }
+
+    private static async Task<MumboApiException> BuildAdminApiExceptionAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken,
+        string? redactedToken,
+        string? extraSecret)
+    {
+        MumboApiException raw = await BuildApiExceptionAsync(response, cancellationToken, redactedToken, extraSecret)
+            .ConfigureAwait(false);
+        string safeMessage = ModerationErrorFormatter.RedactTokens(raw.Message, redactedToken, extraSecret);
+        return new MumboApiException(raw.StatusCode, raw.ErrorCode, safeMessage);
+    }
+
+    #endregion
 }
