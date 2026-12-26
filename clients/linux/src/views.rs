@@ -4890,15 +4890,19 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
     let prefs_app_weak = prefs.downgrade();
     appearance_row.connect_selected_notify(move |row| {
         let mode = AppearanceMode::from_index(row.selected());
-        sync_appearance_class(&ctx_app.widgets.window, mode);
-        if let Some(pw) = prefs_app_weak.upgrade() {
-            sync_appearance_class(&pw, mode);
-        }
+        // Update session and `latest_snapshot` (dropping both guards) before
+        // `sync_appearance_class` runs so a synchronous `notify::dark` signal
+        // from `style_mgr.set_color_scheme` never reads a stale mode or borrows
+        // a held `RefMut`.
         if let Ok(mut guard) = ctx_app.session.lock() {
             guard.audio_settings_mut().appearance = mode;
             let snap = guard.snapshot();
             drop(guard);
             *ctx_app.latest_snapshot.borrow_mut() = snap;
+        }
+        sync_appearance_class(&ctx_app.widgets.window, mode);
+        if let Some(pw) = prefs_app_weak.upgrade() {
+            sync_appearance_class(&pw, mode);
         }
     });
     general_group.add(&appearance_row);

@@ -1533,6 +1533,14 @@ mod tests {
         assert!((hs.plateau_stop - 10.0 / 40.0).abs() < 1e-12);
         assert!((hs.fade_end_stop - 30.0 / 40.0).abs() < 1e-12);
 
+        let he = overscanned_scroll_edge_geometry(20.0, 100.0, false, false, 10.0).unwrap();
+        assert_eq!(he.width, 40.0);
+        assert_eq!(he.height, 120.0);
+        assert_eq!(he.grad_start, 30.0);
+        assert_eq!(he.grad_end, -10.0);
+        assert!((he.plateau_stop - 10.0 / 40.0).abs() < 1e-12);
+        assert!((he.fade_end_stop - 30.0 / 40.0).abs() < 1e-12);
+
         // Overshoot blur radius clamps cleanly to MAX_GSK_BLUR_RADIUS_PX.
         let clamped = overscanned_scroll_edge_geometry(200.0, 24.0, true, true, 99.0).unwrap();
         assert_eq!(clamped.x, -MAX_GSK_BLUR_RADIUS_PX);
