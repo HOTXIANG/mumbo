@@ -1975,6 +1975,8 @@ export function ChatPane({
             class="mention-popover"
             role="listbox"
             aria-label={mentionLabels.suggestionsLabel}
+            data-glass-surface="static-chrome"
+            data-glass-role="popover"
             style={{
               maxHeight: `${MENTION_UI_STYLE.popoverMaxHeight}px`,
             }}
@@ -2236,7 +2238,11 @@ export function ChatPane({
             )}
           </div>
 
-          <div class={`chat-composer-field${showInlineSend ? " has-send" : ""}`}>
+          <div
+            class={`chat-composer-field${showInlineSend ? " has-send" : ""}`}
+            data-glass-surface="static-chrome"
+            data-glass-role="composer"
+          >
             <textarea
               ref={composerRef}
               class="chat-input"
@@ -2378,6 +2384,8 @@ export function ChatPane({
             role="dialog"
             aria-modal="false"
             aria-label={profilePopover.displayName}
+            data-glass-surface="static-chrome"
+            data-glass-role="popover"
             style={{ top: `${Math.round(top)}px`, left: `${Math.round(left)}px`, width: `${popW}px` }}
           >
             <div class="user-profile-top">

@@ -28,6 +28,13 @@ import { LoopbackBanner } from "./LoopbackPanel.tsx";
 import { LiveStageView } from "./LiveStageView.tsx";
 import { GoLiveModal } from "./GoLiveModal.tsx";
 import {
+  buildAllLiquidGlassFilterConfigs,
+  detectLiquidGlassCapability,
+  subscribeLiquidGlassEnvironment,
+} from "./liquid-glass.ts";
+import type { LiquidGlassCapability } from "./liquid-glass.ts";
+import { shouldBlockQuickLookSpaceKey } from "./imessage.ts";
+import {
   IconAlert,
   IconBroadcast,
   IconCheck,
@@ -57,8 +64,6 @@ function nextTheme(theme: ThemePreference): ThemePreference {
   return "system";
 }
 
-import { shouldBlockQuickLookSpaceKey } from "./imessage.ts";
-
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   return shouldBlockQuickLookSpaceKey({
@@ -78,8 +83,77 @@ function isQuickLookBlockingSpace(target: EventTarget | null): boolean {
   return false;
 }
 
+const LIQUID_GLASS_FILTER_CONFIGS = buildAllLiquidGlassFilterConfigs();
+
+function LiquidGlassSvgDefs() {
+  return (
+    <svg
+      class="liquid-glass-svg-defs"
+      aria-hidden="true"
+      width="0"
+      height="0"
+      focusable="false"
+    >
+      <defs>
+        {LIQUID_GLASS_FILTER_CONFIGS.map((cfg) => (
+          <filter
+            key={cfg.id}
+            id={cfg.id}
+            x="-4%"
+            y="-4%"
+            width="108%"
+            height="108%"
+            color-interpolation-filters="sRGB"
+          >
+            <feTurbulence
+              type="fractalNoise"
+              baseFrequency={cfg.baseFrequency}
+              numOctaves={cfg.numOctaves}
+              seed={cfg.seed}
+              result="noise"
+            />
+            <feGaussianBlur
+              in="noise"
+              stdDeviation={cfg.blurStdDeviation}
+              result="softNoise"
+            />
+            <feDisplacementMap
+              in="SourceGraphic"
+              in2="softNoise"
+              scale={cfg.scale}
+              xChannelSelector="R"
+              yChannelSelector="G"
+              result="refracted"
+            />
+            <feComponentTransfer in="refracted">
+              <feFuncR
+                type="linear"
+                slope={cfg.specularSlope}
+                intercept={cfg.specularIntercept}
+              />
+              <feFuncG
+                type="linear"
+                slope={cfg.specularSlope}
+                intercept={cfg.specularIntercept}
+              />
+              <feFuncB
+                type="linear"
+                slope={cfg.specularSlope}
+                intercept={cfg.specularIntercept}
+              />
+            </feComponentTransfer>
+          </filter>
+        ))}
+      </defs>
+    </svg>
+  );
+}
+
 export function App({ controller, onRefreshQoS }: AppProps) {
   const [state, setState] = useState<WebAppViewState>(() => controller.getState());
+  const [liquidGlassCapability, setLiquidGlassCapability] = useState<LiquidGlassCapability>(
+    () => detectLiquidGlassCapability(),
+  );
   const [splitEnabled, setSplitEnabled] = useState<boolean>(() =>
     typeof window !== "undefined" ? computeSplitViewEnabled(window.innerWidth, true) : true,
   );
@@ -102,6 +176,16 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   const moreTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => controller.subscribe(setState), [controller]);
+
+  useEffect(() => {
+    const syncCapability = () => setLiquidGlassCapability(detectLiquidGlassCapability());
+    syncCapability();
+    return subscribeLiquidGlassEnvironment(syncCapability);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-liquid-glass", liquidGlassCapability);
+  }, [liquidGlassCapability]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -437,7 +521,13 @@ export function App({ controller, onRefreshQoS }: AppProps) {
     state.toasts.length > 0 ? (
       <div class="toast-stack" role="region" aria-label="Notifications">
         {state.toasts.map((toast) => (
-          <div key={toast.id} class={`toast-banner ${toast.tone}`} role="status">
+          <div
+            key={toast.id}
+            class={`toast-banner ${toast.tone}`}
+            role="status"
+            data-glass-surface="static-chrome"
+            data-glass-role="popover"
+          >
             <span class="toast-icon">
               {toast.tone === "error" ? (
                 <IconAlert />
@@ -467,6 +557,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   if (!state.serverConnected) {
     return (
       <>
+        {liquidGlassCapability === "svg-refraction" && <LiquidGlassSvgDefs />}
         <WelcomeView
           state={state}
           onServerUrlChange={(url) => controller.setServerUrl(url)}
@@ -524,7 +615,12 @@ export function App({ controller, onRefreshQoS }: AppProps) {
 
   return (
     <div class="app-shell">
-      <header class="app-toolbar">
+      {liquidGlassCapability === "svg-refraction" && <LiquidGlassSvgDefs />}
+      <header
+        class="app-toolbar"
+        data-glass-surface="static-chrome"
+        data-glass-role="toolbar"
+      >
         <div class="toolbar-left">
           <span class="toolbar-title">{state.serverInfo?.name ?? "Mumbo Server"}</span>
           <span class={`rtt-dot ${rttTone}`} title="Control-plane HTTP RTT">
@@ -533,7 +629,13 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         </div>
 
         <div class="toolbar-right">
-          <div class="toolbar-pill-group" role="group" aria-label="Audio controls">
+          <div
+            class="toolbar-pill-group"
+            role="group"
+            aria-label="Audio controls"
+            data-glass-surface="static-chrome"
+            data-glass-role="toolbar"
+          >
             <button
               type="button"
               class={`toolbar-icon-btn${state.isDeafened ? " state-deafened" : ""}`}
@@ -589,7 +691,13 @@ export function App({ controller, onRefreshQoS }: AppProps) {
             </button>
 
             {moreMenuOpen && (
-              <div class="toolbar-more-menu" role="menu" aria-label="More actions">
+              <div
+                class="toolbar-more-menu"
+                role="menu"
+                aria-label="More actions"
+                data-glass-surface="static-chrome"
+                data-glass-role="popover"
+              >
                 <button
                   type="button"
                   role="menuitem"

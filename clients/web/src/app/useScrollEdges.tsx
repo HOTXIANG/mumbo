@@ -101,6 +101,8 @@ export function ScrollEdgeOverlays({
         class="scroll-edge-overlay top"
         aria-hidden="true"
         data-edge-opacity={String(edges.topEdgeOpacity)}
+        data-glass-surface="static-chrome"
+        data-glass-role="scroll-edge"
         style={{
           opacity: edges.topEdgeOpacity,
           ...(topOffsetPx > 0 ? { top: `${topOffsetPx}px` } : {}),
@@ -110,6 +112,8 @@ export function ScrollEdgeOverlays({
         class="scroll-edge-overlay bottom"
         aria-hidden="true"
         data-edge-opacity={String(edges.bottomEdgeOpacity)}
+        data-glass-surface="static-chrome"
+        data-glass-role="scroll-edge"
         style={{
           opacity: edges.bottomEdgeOpacity,
           ...(bottomOffsetPx > 0 ? { bottom: `${bottomOffsetPx}px` } : {}),
