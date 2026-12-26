@@ -274,6 +274,9 @@ fn is_false(b: &bool) -> bool {
 /// SSE event type name for ephemeral private direct-message delivery.
 pub const DIRECT_MESSAGE_CREATED_EVENT_TYPE: &str = "direct_message_created";
 
+/// SSE event type name for ephemeral typing-indicator updates.
+pub const TYPING_UPDATED_EVENT_TYPE: &str = "typing_updated";
+
 /// Persisted control-plane chat message aligned with `protocol/openapi.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -620,6 +623,488 @@ pub struct SetReadCursorRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
     pub last_read_message_id: String,
+}
+
+/// Default typing-indicator TTL in milliseconds (6 seconds).
+pub const DEFAULT_TYPING_TTL_MS: i64 = 6_000;
+/// Minimum allowed typing-indicator TTL in milliseconds (2 seconds).
+pub const MIN_TYPING_TTL_MS: i64 = 2_000;
+/// Maximum allowed typing-indicator TTL in milliseconds (10 seconds).
+pub const MAX_TYPING_TTL_MS: i64 = 10_000;
+
+/// Request payload for `POST /api/v1/channels/{id}/typing` and
+/// `POST /api/v1/direct-messages/{identity}/typing`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetTypingRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_typing: Option<bool>,
+}
+
+impl Default for SetTypingRequest {
+    fn default() -> Self {
+        Self {
+            is_typing: Some(true),
+        }
+    }
+}
+
+impl SetTypingRequest {
+    /// Creates a request starting or refreshing a typing indicator.
+    pub fn start() -> Self {
+        Self {
+            is_typing: Some(true),
+        }
+    }
+
+    /// Creates a request explicitly stopping a typing indicator.
+    pub fn stop() -> Self {
+        Self {
+            is_typing: Some(false),
+        }
+    }
+}
+
+/// Response payload from `POST /api/v1/channels/{id}/typing` and
+/// `POST /api/v1/direct-messages/{identity}/typing`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypingStatusResponse {
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_identity: Option<String>,
+    pub identity: String,
+    pub is_typing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// Ephemeral typing-indicator SSE update payload.
+///
+/// Implements a privacy-safe [`std::fmt::Debug`] that redacts `identity`,
+/// `peer_identity`, `display_name`, and `avatar_etag` when `scope == "direct"`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypingUpdatedPayload {
+    pub scope: String,
+    pub identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_identity: Option<String>,
+    pub is_typing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_avatar: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_etag: Option<String>,
+}
+
+impl std::fmt::Debug for TypingUpdatedPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut ds = f.debug_struct("TypingUpdatedPayload");
+        if self.scope == "direct" {
+            ds.field("scope", &self.scope)
+                .field("identity", &"<redacted>")
+                .field("channel_id", &self.channel_id)
+                .field(
+                    "peer_identity",
+                    &self.peer_identity.as_ref().map(|_| "<redacted>"),
+                )
+                .field("is_typing", &self.is_typing)
+                .field("expires_at", &self.expires_at)
+                .field("updated_at", &self.updated_at)
+                .field(
+                    "display_name",
+                    &self.display_name.as_ref().map(|_| "<redacted>"),
+                )
+                .field("has_avatar", &self.has_avatar)
+                .field(
+                    "avatar_etag",
+                    &self.avatar_etag.as_ref().map(|_| "<redacted>"),
+                )
+                .finish()
+        } else {
+            ds.field("scope", &self.scope)
+                .field("identity", &self.identity)
+                .field("channel_id", &self.channel_id)
+                .field("peer_identity", &self.peer_identity)
+                .field("is_typing", &self.is_typing)
+                .field("expires_at", &self.expires_at)
+                .field("updated_at", &self.updated_at)
+                .field("display_name", &self.display_name)
+                .field("has_avatar", &self.has_avatar)
+                .field("avatar_etag", &self.avatar_etag)
+                .finish()
+        }
+    }
+}
+
+/// Ephemeral SSE event envelope for `typing_updated` notifications.
+///
+/// Always carries `id == 0` (SSE `id:` line omitted). When
+/// `typing.scope == "direct"`, [`std::fmt::Debug`] redacts `identity` and
+/// delegates `typing` to its redacted formatter.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypingUpdatedEvent {
+    pub id: u64,
+    pub timestamp: String,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    pub typing: TypingUpdatedPayload,
+}
+
+impl std::fmt::Debug for TypingUpdatedEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut ds = f.debug_struct("TypingUpdatedEvent");
+        ds.field("id", &self.id)
+            .field("timestamp", &self.timestamp)
+            .field("event_type", &self.event_type)
+            .field("channel_id", &self.channel_id)
+            .field("room_name", &self.room_name);
+        if self.typing.scope == "direct" {
+            ds.field("identity", &self.identity.as_ref().map(|_| "<redacted>"));
+        } else {
+            ds.field("identity", &self.identity);
+        }
+        ds.field("typing", &self.typing).finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TypingEntry {
+    payload: TypingUpdatedPayload,
+    expires_at_ms: i64,
+}
+
+fn effective_typer_display_name(payload: &TypingUpdatedPayload) -> &str {
+    payload
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(payload.identity.as_str())
+}
+
+fn cmp_typing_payloads(a: &TypingUpdatedPayload, b: &TypingUpdatedPayload) -> std::cmp::Ordering {
+    let a_name = effective_typer_display_name(a);
+    let b_name = effective_typer_display_name(b);
+    compare_updated_at_desc(&a.updated_at, &b.updated_at)
+        .then_with(|| {
+            a_name
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(b_name.chars().flat_map(char::to_lowercase))
+        })
+        .then_with(|| a_name.cmp(b_name))
+        .then_with(|| a.identity.cmp(&b.identity))
+}
+
+fn prune_typing_map_expired(
+    buckets: &mut HashMap<String, HashMap<String, TypingEntry>>,
+    now_ms: i64,
+) -> usize {
+    let mut removed = 0;
+    buckets.retain(|_, entries| {
+        let before = entries.len();
+        entries.retain(|_, entry| entry.expires_at_ms > now_ms);
+        removed += before - entries.len();
+        !entries.is_empty()
+    });
+    removed
+}
+
+fn remove_typing_entry(
+    buckets: &mut HashMap<String, HashMap<String, TypingEntry>>,
+    bucket_key: &str,
+    identity: &str,
+) -> bool {
+    let Some(entries) = buckets.get_mut(bucket_key) else {
+        return false;
+    };
+    let removed = entries.remove(identity).is_some();
+    if entries.is_empty() {
+        buckets.remove(bucket_key);
+    }
+    removed
+}
+
+/// Pure in-memory TTL tracker for active channel and direct-message typers.
+#[derive(Debug, Clone)]
+pub struct TypingTracker {
+    default_ttl_ms: i64,
+    channels: HashMap<String, HashMap<String, TypingEntry>>,
+    direct: HashMap<String, HashMap<String, TypingEntry>>,
+}
+
+impl Default for TypingTracker {
+    fn default() -> Self {
+        Self::new(DEFAULT_TYPING_TTL_MS)
+    }
+}
+
+impl TypingTracker {
+    /// Creates a new tracker with `default_ttl_ms` clamped to
+    /// `[MIN_TYPING_TTL_MS, MAX_TYPING_TTL_MS]`.
+    pub fn new(default_ttl_ms: i64) -> Self {
+        Self {
+            default_ttl_ms: default_ttl_ms.clamp(MIN_TYPING_TTL_MS, MAX_TYPING_TTL_MS),
+            channels: HashMap::new(),
+            direct: HashMap::new(),
+        }
+    }
+
+    fn resolve_expires_at_ms(&self, expires_at: Option<&str>, now_ms: i64) -> Option<i64> {
+        match expires_at.and_then(channel_switch::parse_rfc3339_millis) {
+            Some(parsed_ms) if parsed_ms <= now_ms => None,
+            Some(parsed_ms) => {
+                let remaining = parsed_ms
+                    .saturating_sub(now_ms)
+                    .clamp(MIN_TYPING_TTL_MS, MAX_TYPING_TTL_MS);
+                Some(now_ms.saturating_add(remaining))
+            }
+            None => Some(now_ms.saturating_add(self.default_ttl_ms)),
+        }
+    }
+
+    /// Applies a `typing_updated` payload deterministically relative to `now_ms`.
+    ///
+    /// Returns `true` when an active entry was inserted/refreshed or when an
+    /// existing entry was removed by an explicit stop or already-expired event.
+    pub fn apply_event(
+        &mut self,
+        payload: TypingUpdatedPayload,
+        self_identity: &str,
+        ignored_identities: &HashSet<String>,
+        now_ms: i64,
+    ) -> bool {
+        let is_self_or_ignored = payload.identity.trim().is_empty()
+            || (!self_identity.is_empty() && payload.identity == self_identity)
+            || ignored_identities.contains(&payload.identity);
+
+        match payload.scope.as_str() {
+            "channel" => {
+                prune_typing_map_expired(&mut self.channels, now_ms);
+                let Some(channel_id) = payload
+                    .channel_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                if is_self_or_ignored {
+                    return false;
+                }
+                if !payload.is_typing {
+                    return remove_typing_entry(&mut self.channels, channel_id, &payload.identity);
+                }
+                let Some(expires_at_ms) =
+                    self.resolve_expires_at_ms(payload.expires_at.as_deref(), now_ms)
+                else {
+                    return remove_typing_entry(&mut self.channels, channel_id, &payload.identity);
+                };
+                let identity = payload.identity.clone();
+                self.channels
+                    .entry(channel_id.to_string())
+                    .or_default()
+                    .insert(
+                        identity,
+                        TypingEntry {
+                            payload,
+                            expires_at_ms,
+                        },
+                    );
+                true
+            }
+            "direct" => {
+                prune_typing_map_expired(&mut self.direct, now_ms);
+                let Some(peer_identity) = payload
+                    .peer_identity
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                if !self_identity.is_empty()
+                    && payload.identity != self_identity
+                    && peer_identity != self_identity
+                {
+                    return false;
+                }
+                if is_self_or_ignored {
+                    return false;
+                }
+                let identity = payload.identity.clone();
+                if !payload.is_typing {
+                    return remove_typing_entry(&mut self.direct, &identity, &identity);
+                }
+                let Some(expires_at_ms) =
+                    self.resolve_expires_at_ms(payload.expires_at.as_deref(), now_ms)
+                else {
+                    return remove_typing_entry(&mut self.direct, &identity, &identity);
+                };
+                self.direct.entry(identity.clone()).or_default().insert(
+                    identity,
+                    TypingEntry {
+                        payload,
+                        expires_at_ms,
+                    },
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Immediately clears any active typing entry for `msg.sender_identity` in
+    /// the matching channel, tree, or direct-message conversation.
+    pub fn clear_on_message(&mut self, msg: &ChatMessage, self_identity: &str) -> bool {
+        if msg.sender_identity.trim().is_empty()
+            || (!self_identity.is_empty() && msg.sender_identity == self_identity)
+        {
+            return false;
+        }
+        match msg.scope {
+            MessageScope::Channel | MessageScope::Tree => {
+                let Some(channel_id) = msg
+                    .channel_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                remove_typing_entry(&mut self.channels, channel_id, &msg.sender_identity)
+            }
+            MessageScope::Direct => {
+                if !self_identity.is_empty() {
+                    if let Some(recipient) = msg
+                        .recipient_identity
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if recipient != self_identity {
+                            return false;
+                        }
+                    }
+                }
+                remove_typing_entry(&mut self.direct, &msg.sender_identity, &msg.sender_identity)
+            }
+        }
+    }
+
+    /// Removes all expired typing entries and drops empty conversation buckets.
+    pub fn prune_expired(&mut self, now_ms: i64) -> usize {
+        prune_typing_map_expired(&mut self.channels, now_ms)
+            + prune_typing_map_expired(&mut self.direct, now_ms)
+    }
+
+    /// Returns active non-self, non-ignored typers for a channel sorted by
+    /// `updated_at DESC`, effective display name `ASC`, and `identity ASC`.
+    pub fn active_for_channel(
+        &mut self,
+        channel_id: &str,
+        self_identity: &str,
+        ignored_identities: &HashSet<String>,
+        now_ms: i64,
+    ) -> Vec<TypingUpdatedPayload> {
+        prune_typing_map_expired(&mut self.channels, now_ms);
+        let Some(entries) = self.channels.get(channel_id) else {
+            return Vec::new();
+        };
+        let mut active: Vec<TypingUpdatedPayload> = entries
+            .values()
+            .filter(|entry| {
+                (self_identity.is_empty() || entry.payload.identity != self_identity)
+                    && !ignored_identities.contains(&entry.payload.identity)
+            })
+            .map(|entry| entry.payload.clone())
+            .collect();
+        active.sort_by(cmp_typing_payloads);
+        active
+    }
+
+    /// Returns active non-self, non-ignored typers for a direct conversation
+    /// sorted by `updated_at DESC`, effective display name `ASC`, and `identity ASC`.
+    pub fn active_for_direct(
+        &mut self,
+        peer_identity: &str,
+        self_identity: &str,
+        ignored_identities: &HashSet<String>,
+        now_ms: i64,
+    ) -> Vec<TypingUpdatedPayload> {
+        prune_typing_map_expired(&mut self.direct, now_ms);
+        let Some(entries) = self.direct.get(peer_identity) else {
+            return Vec::new();
+        };
+        let mut active: Vec<TypingUpdatedPayload> = entries
+            .values()
+            .filter(|entry| {
+                (self_identity.is_empty() || entry.payload.identity != self_identity)
+                    && !ignored_identities.contains(&entry.payload.identity)
+            })
+            .map(|entry| entry.payload.clone())
+            .collect();
+        active.sort_by(cmp_typing_payloads);
+        active
+    }
+
+    /// Clears all tracked typing entries for `channel_id`.
+    pub fn clear_channel(&mut self, channel_id: &str) {
+        self.channels.remove(channel_id);
+    }
+
+    /// Clears all tracked channel and direct-message typing entries.
+    pub fn clear_all(&mut self) {
+        self.channels.clear();
+        self.direct.clear();
+    }
+}
+
+/// Formats a concise typing-indicator summary for a pre-ordered list of active
+/// typers.
+///
+/// Returns `None` when `typers` is empty, `"1 person is typing…"` /
+/// `"{n} people are typing…"` when `max_names == 0`, natural prose when
+/// `typers.len() <= max_names`, and `"{names}, and {overflow} more are typing…"`
+/// when overflowing `max_names`.
+pub fn format_typing_summary(typers: &[TypingUpdatedPayload], max_names: usize) -> Option<String> {
+    if typers.is_empty() {
+        return None;
+    }
+    if max_names == 0 {
+        return if typers.len() == 1 {
+            Some("1 person is typing…".to_string())
+        } else {
+            Some(format!("{} people are typing…", typers.len()))
+        };
+    }
+    let names: Vec<&str> = typers.iter().map(effective_typer_display_name).collect();
+    if names.len() > max_names {
+        let overflow = names.len() - max_names;
+        return Some(format!(
+            "{}, and {overflow} more are typing…",
+            names[..max_names].join(", ")
+        ));
+    }
+    match names.as_slice() {
+        [only] => Some(format!("{only} is typing…")),
+        [first, second] => Some(format!("{first} and {second} are typing…")),
+        [head @ .., last] => Some(format!("{}, and {last} are typing…", head.join(", "))),
+        [] => None,
+    }
 }
 
 /// Paginated response payload for channel and direct-message history endpoints.
@@ -4410,5 +4895,902 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_typing_payload(
+        scope: &str,
+        identity: &str,
+        channel_id: Option<&str>,
+        peer_identity: Option<&str>,
+        display_name: Option<&str>,
+        is_typing: bool,
+        updated_at: &str,
+        expires_at: Option<&str>,
+    ) -> TypingUpdatedPayload {
+        TypingUpdatedPayload {
+            scope: scope.to_string(),
+            identity: identity.to_string(),
+            channel_id: channel_id.map(str::to_string),
+            peer_identity: peer_identity.map(str::to_string),
+            is_typing,
+            expires_at: expires_at.map(str::to_string),
+            updated_at: updated_at.to_string(),
+            display_name: display_name.map(str::to_string),
+            has_avatar: Some(false),
+            avatar_etag: None,
+        }
+    }
+
+    fn sample_chat_message(
+        scope: MessageScope,
+        channel_id: Option<&str>,
+        sender_identity: &str,
+        recipient_identity: Option<&str>,
+    ) -> ChatMessage {
+        ChatMessage {
+            id: "msg-1".to_string(),
+            seq: 1,
+            client_msg_id: "cmsg-1".to_string(),
+            scope,
+            channel_id: channel_id.map(str::to_string),
+            sender_identity: sender_identity.to_string(),
+            sender_display_name: None,
+            recipient_identity: recipient_identity.map(str::to_string),
+            body: "hello".to_string(),
+            format: MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: false,
+            created_at: "2026-12-26T08:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn typing_dtos_round_trip_and_omit_unset_fields() {
+        let omitted_req: SetTypingRequest = serde_json::from_str("{}").expect("empty request");
+        assert_eq!(omitted_req.is_typing, None);
+        assert_eq!(serde_json::to_string(&omitted_req).unwrap(), "{}");
+
+        assert_eq!(SetTypingRequest::default().is_typing, Some(true));
+        let start_req = SetTypingRequest::start();
+        let start_json = serde_json::to_string(&start_req).unwrap();
+        assert_eq!(start_json, r#"{"is_typing":true}"#);
+        assert_eq!(
+            serde_json::from_str::<SetTypingRequest>(&start_json).unwrap(),
+            start_req
+        );
+
+        let stop_req = SetTypingRequest::stop();
+        let stop_json = serde_json::to_string(&stop_req).unwrap();
+        assert_eq!(stop_json, r#"{"is_typing":false}"#);
+        assert_eq!(
+            serde_json::from_str::<SetTypingRequest>(&stop_json).unwrap(),
+            stop_req
+        );
+
+        let channel_resp = TypingStatusResponse {
+            scope: "channel".to_string(),
+            channel_id: Some("general".to_string()),
+            peer_identity: None,
+            identity: "alice".to_string(),
+            is_typing: true,
+            expires_at: Some("2026-12-26T08:00:06Z".to_string()),
+        };
+        let channel_val = serde_json::to_value(&channel_resp).unwrap();
+        assert_eq!(channel_val["scope"], "channel");
+        assert_eq!(channel_val["channel_id"], "general");
+        assert!(channel_val.get("peer_identity").is_none());
+        assert_eq!(channel_val["expires_at"], "2026-12-26T08:00:06Z");
+        assert_eq!(
+            serde_json::from_value::<TypingStatusResponse>(channel_val).unwrap(),
+            channel_resp
+        );
+
+        let direct_stop_resp = TypingStatusResponse {
+            scope: "direct".to_string(),
+            channel_id: None,
+            peer_identity: Some("bob".to_string()),
+            identity: "alice".to_string(),
+            is_typing: false,
+            expires_at: None,
+        };
+        let direct_val = serde_json::to_value(&direct_stop_resp).unwrap();
+        assert_eq!(direct_val["scope"], "direct");
+        assert!(direct_val.get("channel_id").is_none());
+        assert!(direct_val.get("expires_at").is_none());
+        assert_eq!(
+            serde_json::from_value::<TypingStatusResponse>(direct_val).unwrap(),
+            direct_stop_resp
+        );
+
+        // Minimal legacy-compatible payload
+        let minimal_payload: TypingUpdatedPayload = serde_json::from_str(
+            r#"{"scope":"channel","identity":"alice","is_typing":true,"updated_at":"2026-12-26T08:00:00Z"}"#,
+        )
+        .expect("minimal payload");
+        assert_eq!(minimal_payload.channel_id, None);
+        assert_eq!(minimal_payload.peer_identity, None);
+        assert_eq!(minimal_payload.expires_at, None);
+        assert_eq!(minimal_payload.display_name, None);
+        assert_eq!(minimal_payload.has_avatar, None);
+        assert_eq!(minimal_payload.avatar_etag, None);
+        let minimal_val = serde_json::to_value(&minimal_payload).unwrap();
+        assert!(minimal_val.get("display_name").is_none());
+        assert!(minimal_val.get("has_avatar").is_none());
+        assert!(minimal_val.get("avatar_etag").is_none());
+
+        // Enriched payload + event envelope
+        let enriched = TypingUpdatedPayload {
+            scope: "direct".to_string(),
+            identity: "alice".to_string(),
+            channel_id: None,
+            peer_identity: Some("bob".to_string()),
+            is_typing: true,
+            expires_at: Some("2026-12-26T08:00:06Z".to_string()),
+            updated_at: "2026-12-26T08:00:00Z".to_string(),
+            display_name: Some("Alice Wonderland".to_string()),
+            has_avatar: Some(true),
+            avatar_etag: Some("etag-secret-123".to_string()),
+        };
+        let event = TypingUpdatedEvent {
+            id: 0,
+            timestamp: "2026-12-26T08:00:00Z".to_string(),
+            event_type: TYPING_UPDATED_EVENT_TYPE.to_string(),
+            channel_id: None,
+            room_name: None,
+            identity: Some("alice".to_string()),
+            typing: enriched,
+        };
+        let event_val = serde_json::to_value(&event).unwrap();
+        assert_eq!(event_val["id"], 0);
+        assert_eq!(event_val["type"], "typing_updated");
+        assert!(event_val.get("channel_id").is_none());
+        assert!(event_val.get("room_name").is_none());
+        assert_eq!(
+            serde_json::from_value::<TypingUpdatedEvent>(event_val).unwrap(),
+            event
+        );
+    }
+
+    #[test]
+    fn typing_debug_redacts_direct_scope_and_shows_channel_scope() {
+        let direct_payload = TypingUpdatedPayload {
+            scope: "direct".to_string(),
+            identity: "secret-alice".to_string(),
+            channel_id: None,
+            peer_identity: Some("secret-bob".to_string()),
+            is_typing: true,
+            expires_at: Some("2026-12-26T08:00:06Z".to_string()),
+            updated_at: "2026-12-26T08:00:00Z".to_string(),
+            display_name: Some("Alice SecretName".to_string()),
+            has_avatar: Some(true),
+            avatar_etag: Some("etag-private-999".to_string()),
+        };
+        let direct_event = TypingUpdatedEvent {
+            id: 0,
+            timestamp: "2026-12-26T08:00:00Z".to_string(),
+            event_type: TYPING_UPDATED_EVENT_TYPE.to_string(),
+            channel_id: None,
+            room_name: None,
+            identity: Some("secret-alice".to_string()),
+            typing: direct_payload.clone(),
+        };
+
+        let payload_dbg = format!("{direct_payload:?}");
+        let event_dbg = format!("{direct_event:?}");
+        for text in [&payload_dbg, &event_dbg] {
+            assert!(text.contains("<redacted>"));
+            assert!(text.contains("direct"));
+            assert!(text.contains("has_avatar"));
+            assert!(!text.contains("secret-alice"));
+            assert!(!text.contains("secret-bob"));
+            assert!(!text.contains("Alice SecretName"));
+            assert!(!text.contains("etag-private-999"));
+        }
+
+        let channel_payload = TypingUpdatedPayload {
+            scope: "channel".to_string(),
+            identity: "public-alice".to_string(),
+            channel_id: Some("general".to_string()),
+            peer_identity: None,
+            is_typing: true,
+            expires_at: Some("2026-12-26T08:00:06Z".to_string()),
+            updated_at: "2026-12-26T08:00:00Z".to_string(),
+            display_name: Some("Alice Public".to_string()),
+            has_avatar: Some(true),
+            avatar_etag: Some("etag-public-1".to_string()),
+        };
+        let channel_event = TypingUpdatedEvent {
+            id: 0,
+            timestamp: "2026-12-26T08:00:00Z".to_string(),
+            event_type: TYPING_UPDATED_EVENT_TYPE.to_string(),
+            channel_id: Some("general".to_string()),
+            room_name: Some("mumbo-general".to_string()),
+            identity: Some("public-alice".to_string()),
+            typing: channel_payload.clone(),
+        };
+
+        let ch_payload_dbg = format!("{channel_payload:?}");
+        let ch_event_dbg = format!("{channel_event:?}");
+        for text in [&ch_payload_dbg, &ch_event_dbg] {
+            assert!(text.contains("public-alice"));
+            assert!(text.contains("Alice Public"));
+            assert!(text.contains("etag-public-1"));
+            assert!(!text.contains("<redacted>"));
+        }
+    }
+
+    #[test]
+    fn typing_tracker_clamps_ttls_and_rejects_expired_payloads() {
+        let now = channel_switch::parse_rfc3339_millis("2026-12-26T08:00:00Z").unwrap();
+        let ignored = HashSet::new();
+
+        // Constructor lower clamp to MIN_TYPING_TTL_MS (2s)
+        let mut low = TypingTracker::new(500);
+        assert!(low.apply_event(
+            sample_typing_payload(
+                "channel",
+                "alice",
+                Some("gen"),
+                None,
+                Some("Alice"),
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert_eq!(
+            low.active_for_channel("gen", "me", &ignored, now + MIN_TYPING_TTL_MS - 1)
+                .len(),
+            1
+        );
+        assert!(low
+            .active_for_channel("gen", "me", &ignored, now + MIN_TYPING_TTL_MS)
+            .is_empty());
+
+        // Constructor upper clamp to MAX_TYPING_TTL_MS (10s)
+        let mut high = TypingTracker::new(60_000);
+        assert!(high.apply_event(
+            sample_typing_payload(
+                "channel",
+                "alice",
+                Some("gen"),
+                None,
+                Some("Alice"),
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert_eq!(
+            high.active_for_channel("gen", "me", &ignored, now + MAX_TYPING_TTL_MS - 1)
+                .len(),
+            1
+        );
+        assert!(high
+            .active_for_channel("gen", "me", &ignored, now + MAX_TYPING_TTL_MS)
+            .is_empty());
+
+        // Payload expires_at clamped to [2s, 10s], and unparseable falls back to default (6s)
+        let mut tracker = TypingTracker::default();
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "short",
+                Some("gen"),
+                None,
+                None,
+                true,
+                "2026-12-26T08:00:00Z",
+                Some("2026-12-26T08:00:00.500Z"),
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "long",
+                Some("gen"),
+                None,
+                None,
+                true,
+                "2026-12-26T08:00:00Z",
+                Some("2026-12-26T08:01:00Z"),
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "bad-ts",
+                Some("gen"),
+                None,
+                None,
+                true,
+                "2026-12-26T08:00:00Z",
+                Some("not-rfc3339"),
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert_eq!(
+            tracker
+                .active_for_channel("gen", "me", &ignored, now + 1_999)
+                .len(),
+            3
+        );
+        assert_eq!(
+            tracker
+                .active_for_channel("gen", "me", &ignored, now + 2_000)
+                .len(),
+            2
+        );
+        assert_eq!(
+            tracker
+                .active_for_channel("gen", "me", &ignored, now + 6_000)
+                .len(),
+            1
+        );
+        assert!(tracker
+            .active_for_channel("gen", "me", &ignored, now + 10_000)
+            .is_empty());
+
+        // Already-expired expires_at removes existing entry instead of extending
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "alice",
+                Some("gen"),
+                None,
+                Some("Alice"),
+                true,
+                "2026-12-26T08:00:00Z",
+                Some("2026-12-26T08:00:06Z"),
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "alice",
+                Some("gen"),
+                None,
+                Some("Alice"),
+                true,
+                "2026-12-26T08:00:01Z",
+                Some("2026-12-26T08:00:01Z"),
+            ),
+            "me",
+            &ignored,
+            now + 1_000,
+        ));
+        assert!(tracker
+            .active_for_channel("gen", "me", &ignored, now + 1_000)
+            .is_empty());
+
+        // Already-expired event with no existing entry returns false
+        assert!(!tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "ghost",
+                Some("gen"),
+                None,
+                None,
+                true,
+                "2026-12-26T08:00:00Z",
+                Some("2026-12-26T07:59:59Z"),
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+    }
+
+    #[test]
+    fn typing_tracker_filters_invalid_self_ignored_and_sorts_deterministically() {
+        let now = channel_switch::parse_rfc3339_millis("2026-12-26T08:00:00Z").unwrap();
+        let mut ignored = HashSet::new();
+        ignored.insert("muted-user".to_string());
+        let mut tracker = TypingTracker::default();
+
+        // Fail-closed invalid inputs
+        assert!(!tracker.apply_event(
+            sample_typing_payload(
+                "unknown",
+                "alice",
+                Some("gen"),
+                None,
+                None,
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert!(!tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "alice",
+                Some("   "),
+                None,
+                None,
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert!(!tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "   ",
+                Some("gen"),
+                None,
+                None,
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert!(!tracker.apply_event(
+            sample_typing_payload(
+                "direct",
+                "alice",
+                None,
+                None,
+                None,
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert!(!tracker.apply_event(
+            sample_typing_payload(
+                "direct",
+                "alice",
+                None,
+                Some("charlie"),
+                None,
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+
+        // Self & ignored excluded
+        assert!(!tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "me",
+                Some("gen"),
+                None,
+                Some("Me"),
+                true,
+                "2026-12-26T08:00:01Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert!(!tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "muted-user",
+                Some("gen"),
+                None,
+                Some("Muted"),
+                true,
+                "2026-12-26T08:00:01Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+
+        // Deterministic sort: updated_at DESC, display_name ASC (case-insensitive), identity ASC
+        for payload in [
+            sample_typing_payload(
+                "channel",
+                "id-z",
+                Some("gen"),
+                None,
+                Some("bob"),
+                true,
+                "2026-12-26T08:00:02Z",
+                None,
+            ),
+            sample_typing_payload(
+                "channel",
+                "id-a",
+                Some("gen"),
+                None,
+                Some("Bob"),
+                true,
+                "2026-12-26T08:00:02Z",
+                None,
+            ),
+            sample_typing_payload(
+                "channel",
+                "id-c",
+                Some("gen"),
+                None,
+                Some("alice"),
+                true,
+                "2026-12-26T08:00:02Z",
+                None,
+            ),
+            sample_typing_payload(
+                "channel",
+                "id-new",
+                Some("gen"),
+                None,
+                Some("Zoe"),
+                true,
+                "2026-12-26T08:00:03Z",
+                None,
+            ),
+            sample_typing_payload(
+                "channel",
+                "alpha-fallback",
+                Some("gen"),
+                None,
+                Some("   "),
+                true,
+                "2026-12-26T08:00:02Z",
+                None,
+            ),
+        ] {
+            assert!(tracker.apply_event(payload, "me", &ignored, now));
+        }
+        let ids: Vec<String> = tracker
+            .active_for_channel("gen", "me", &ignored, now)
+            .into_iter()
+            .map(|p| p.identity)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["id-new", "id-c", "alpha-fallback", "id-a", "id-z"]
+        );
+
+        // Newly ignored user is filtered out on read without mutating other users
+        let mut ignored_extra = ignored.clone();
+        ignored_extra.insert("id-new".to_string());
+        let filtered: Vec<String> = tracker
+            .active_for_channel("gen", "me", &ignored_extra, now)
+            .into_iter()
+            .map(|p| p.identity)
+            .collect();
+        assert_eq!(filtered, vec!["id-c", "alpha-fallback", "id-a", "id-z"]);
+
+        // Refresh extends TTL
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "id-new",
+                Some("gen"),
+                None,
+                Some("Zoe"),
+                true,
+                "2026-12-26T08:00:04Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now + 4_000,
+        ));
+        let remaining = tracker.active_for_channel("gen", "me", &ignored, now + 6_000);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].identity, "id-new");
+
+        // Explicit stop removes entry; duplicate stop returns false
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "id-new",
+                Some("gen"),
+                None,
+                Some("Zoe"),
+                false,
+                "2026-12-26T08:00:05Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now + 6_500,
+        ));
+        assert!(!tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "id-new",
+                Some("gen"),
+                None,
+                Some("Zoe"),
+                false,
+                "2026-12-26T08:00:05Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now + 6_500,
+        ));
+    }
+
+    #[test]
+    fn typing_tracker_clear_on_message_and_prune_drop_empty_buckets() {
+        let now = channel_switch::parse_rfc3339_millis("2026-12-26T08:00:00Z").unwrap();
+        let ignored = HashSet::new();
+        let mut tracker = TypingTracker::default();
+
+        // Channel message clears channel typer
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "alice",
+                Some("gen"),
+                None,
+                Some("Alice"),
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert!(tracker.clear_on_message(
+            &sample_chat_message(MessageScope::Channel, Some("gen"), "alice", None),
+            "me",
+        ));
+        assert!(tracker.channels.is_empty());
+
+        // Tree message clears typer in target channel
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "bob",
+                Some("sub-1"),
+                None,
+                Some("Bob"),
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert!(tracker.clear_on_message(
+            &sample_chat_message(MessageScope::Tree, Some("sub-1"), "bob", None),
+            "me",
+        ));
+        assert!(tracker.channels.is_empty());
+
+        // Direct typing tracked and cleared on peer DM (self-sent ignored)
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "direct",
+                "carol",
+                None,
+                Some("me"),
+                Some("Carol"),
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert_eq!(
+            tracker
+                .active_for_direct("carol", "me", &ignored, now)
+                .len(),
+            1
+        );
+        assert!(!tracker.clear_on_message(
+            &sample_chat_message(MessageScope::Direct, None, "me", Some("carol")),
+            "me",
+        ));
+        assert!(!tracker.clear_on_message(
+            &sample_chat_message(MessageScope::Direct, None, "carol", Some("other")),
+            "me",
+        ));
+        assert!(tracker.clear_on_message(
+            &sample_chat_message(MessageScope::Direct, None, "carol", Some("me")),
+            "me",
+        ));
+        assert!(tracker.direct.is_empty());
+
+        // prune_expired removes expired entries and drops empty buckets
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "alice",
+                Some("gen"),
+                None,
+                Some("Alice"),
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "direct",
+                "dave",
+                None,
+                Some("me"),
+                Some("Dave"),
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert_eq!(tracker.prune_expired(now + DEFAULT_TYPING_TTL_MS), 2);
+        assert!(tracker.channels.is_empty());
+        assert!(tracker.direct.is_empty());
+
+        // clear_channel & clear_all
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "a",
+                Some("c1"),
+                None,
+                None,
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        assert!(tracker.apply_event(
+            sample_typing_payload(
+                "channel",
+                "b",
+                Some("c2"),
+                None,
+                None,
+                true,
+                "2026-12-26T08:00:00Z",
+                None,
+            ),
+            "me",
+            &ignored,
+            now,
+        ));
+        tracker.clear_channel("c1");
+        assert!(tracker
+            .active_for_channel("c1", "me", &ignored, now)
+            .is_empty());
+        assert_eq!(
+            tracker.active_for_channel("c2", "me", &ignored, now).len(),
+            1
+        );
+        tracker.clear_all();
+        assert!(tracker.channels.is_empty());
+        assert!(tracker.direct.is_empty());
+    }
+
+    #[test]
+    fn format_typing_summary_covers_all_counts_and_fallbacks() {
+        let alice = sample_typing_payload(
+            "channel",
+            "alice-id",
+            Some("gen"),
+            None,
+            Some("Alice"),
+            true,
+            "2026-12-26T08:00:04Z",
+            None,
+        );
+        let bob = sample_typing_payload(
+            "channel",
+            "bob-id",
+            Some("gen"),
+            None,
+            Some("Bob"),
+            true,
+            "2026-12-26T08:00:03Z",
+            None,
+        );
+        let carol = sample_typing_payload(
+            "channel",
+            "carol-id",
+            Some("gen"),
+            None,
+            Some("Carol"),
+            true,
+            "2026-12-26T08:00:02Z",
+            None,
+        );
+        let dave_blank = sample_typing_payload(
+            "channel",
+            "dave-id",
+            Some("gen"),
+            None,
+            Some("   "),
+            true,
+            "2026-12-26T08:00:01Z",
+            None,
+        );
+
+        assert_eq!(format_typing_summary(&[], 2), None);
+        assert_eq!(
+            format_typing_summary(std::slice::from_ref(&alice), 0).as_deref(),
+            Some("1 person is typing…")
+        );
+        assert_eq!(
+            format_typing_summary(&[alice.clone(), bob.clone(), carol.clone()], 0).as_deref(),
+            Some("3 people are typing…")
+        );
+        assert_eq!(
+            format_typing_summary(std::slice::from_ref(&alice), 2).as_deref(),
+            Some("Alice is typing…")
+        );
+        assert_eq!(
+            format_typing_summary(&[alice.clone(), bob.clone()], 2).as_deref(),
+            Some("Alice and Bob are typing…")
+        );
+        assert_eq!(
+            format_typing_summary(&[alice.clone(), bob.clone(), carol.clone()], 3).as_deref(),
+            Some("Alice, Bob, and Carol are typing…")
+        );
+        assert_eq!(
+            format_typing_summary(
+                &[
+                    alice.clone(),
+                    bob.clone(),
+                    carol.clone(),
+                    dave_blank.clone()
+                ],
+                2
+            )
+            .as_deref(),
+            Some("Alice, Bob, and 2 more are typing…")
+        );
+        assert_eq!(
+            format_typing_summary(&[dave_blank], 2).as_deref(),
+            Some("dave-id is typing…")
+        );
     }
 }
