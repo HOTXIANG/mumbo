@@ -2079,6 +2079,7 @@ struct UiContext {
     #[cfg(debug_assertions)]
     _mcp_bridge: RefCell<Option<mumbo_core::mcp_http::McpHttpBridgeHandle>>,
     static_glass_surfaces: RefCell<Vec<MumboGlassSurface>>,
+    prefs_window: RefCell<Option<glib::WeakRef<adw::PreferencesWindow>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -3097,6 +3098,7 @@ pub fn build_main_window(app: &adw::Application) {
             composer_capsule_glass,
             mention_glass,
         ]),
+        prefs_window: RefCell::new(None),
     });
 
     // Mount Apple-benchmark LiveStage above chat messages (zero new titlebar buttons).
@@ -3157,6 +3159,14 @@ pub fn build_main_window(app: &adw::Application) {
             .map(|mw| mw.window.clone())
         {
             sync_appearance_class(&mw_win, mode);
+        }
+        let prefs_win = ctx_theme
+            .prefs_window
+            .borrow()
+            .as_ref()
+            .and_then(|w| w.upgrade());
+        if let Some(pw) = prefs_win {
+            sync_appearance_class(&pw, mode);
         }
     });
 
@@ -4854,6 +4864,8 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
         .default_height(640)
         .build();
     prefs.add_css_class("mumbo-glass-dialog");
+    sync_appearance_class(&prefs, settings.appearance);
+    *ctx.prefs_window.borrow_mut() = Some(prefs.downgrade());
     prefs.set_destroy_with_parent(true);
 
     // General page (Appearance + Close to Tray).
@@ -4875,9 +4887,13 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
     appearance_row.set_model(Some(&appearance_model));
     appearance_row.set_selected(settings.appearance.to_index());
     let ctx_app = Rc::clone(ctx);
+    let prefs_app_weak = prefs.downgrade();
     appearance_row.connect_selected_notify(move |row| {
         let mode = AppearanceMode::from_index(row.selected());
         sync_appearance_class(&ctx_app.widgets.window, mode);
+        if let Some(pw) = prefs_app_weak.upgrade() {
+            sync_appearance_class(&pw, mode);
+        }
         if let Ok(mut guard) = ctx_app.session.lock() {
             guard.audio_settings_mut().appearance = mode;
             let snap = guard.snapshot();

@@ -67,6 +67,14 @@ const SQUIRCLE_Y3: f64 = 0.093_692_212_963_350_06;
 const SQUIRCLE_X4: f64 = 0.364_306_384_018_309_9;
 const SQUIRCLE_Y4: f64 = 0.193_050_882_410_013_14;
 
+/// Exact 3-segment unit circle control points split at the same `theta = 25°`
+/// transition angle (`k_side = (4/3) * tan(25°/4)`), enabling smooth linear
+/// blending from circle (`reach = r`) to full G2 squircle (`reach = 1.52866 * r`)
+/// while preserving `dot = 1.000000` tangent continuity at every blend factor.
+const CIRCLE_SEG1_X1: f64 = 0.853_976_251_089_011_4;
+const CIRCLE_SEG1_X2: f64 = 0.709_724_198_989_613_9;
+const CIRCLE_SEG1_Y2: f64 = 0.031_979_910_025_727_72;
+
 /// Classification determining whether a surface may use `gsk::BlurNode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SurfaceRole {
@@ -196,6 +204,68 @@ pub fn scroll_edge_blur_strength(fade_opacity: f64, policy: MaterialPolicyInput)
     clamp_blur_radius(SCROLL_EDGE_BLUR_RADIUS_PX * fade_opacity.clamp(0.0, 1.0))
 }
 
+/// Overscanned geometry & normalized gradient stop offsets for a scroll-edge
+/// `gsk::BlurNode` pass so Gaussian feathering preserves full opacity at the
+/// anchored edge (`y = 0` / `y = h` or `x = 0` / `x = w`) and never erodes
+/// perpendicular borders inward.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverscannedScrollEdgeGeometry {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub grad_start: f64,
+    pub grad_end: f64,
+    /// Normalized stop offset (`0.0..=1.0`) where the solid plateau ends.
+    pub plateau_stop: f64,
+    /// Normalized stop offset (`plateau_stop..=1.0`) where fade reaches `0.0`.
+    pub fade_end_stop: f64,
+}
+
+/// Computes overscanned fill bounds and 4-stop linear gradient geometry padded
+/// by `blur_radius` on all 4 sides for a scroll-edge fade overlay.
+///
+/// Returns `None` for non-finite or non-positive widget dimensions.
+pub fn overscanned_scroll_edge_geometry(
+    width: f64,
+    height: f64,
+    is_vertical: bool,
+    is_start: bool,
+    blur_radius: f64,
+) -> Option<OverscannedScrollEdgeGeometry> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let pad = clamp_blur_radius(blur_radius);
+    let span = if is_vertical { height } else { width };
+    let total = span + 2.0 * pad;
+    let plateau_stop = if total > 0.0 {
+        (pad / total).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fade_end_stop = if total > 0.0 {
+        ((pad + span) / total).clamp(plateau_stop, 1.0)
+    } else {
+        1.0
+    };
+    let (grad_start, grad_end) = if is_start {
+        (-pad, span + pad)
+    } else {
+        (span + pad, -pad)
+    };
+    Some(OverscannedScrollEdgeGeometry {
+        x: -pad,
+        y: -pad,
+        width: width + 2.0 * pad,
+        height: height + 2.0 * pad,
+        grad_start,
+        grad_end,
+        plateau_stop,
+        fade_end_stop,
+    })
+}
+
 /// 2D point used by the pure headless G2 squircle geometry builder.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point2D {
@@ -226,6 +296,10 @@ struct LocalCornerCurve {
     circle_arc: (Point2D, Point2D, Point2D),
 }
 
+fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
 fn compute_local_corner_curve(radius: f64, max_reach: f64) -> LocalCornerCurve {
     let target_reach = radius * CONTINUOUS_CORNER_MAX_REACH;
     let clamped_reach = target_reach.min(max_reach).max(radius);
@@ -235,8 +309,8 @@ fn compute_local_corner_curve(radius: f64, max_reach: f64) -> LocalCornerCurve {
         0.0
     };
 
-    // Smoothly fall back to an exact quarter-circle cubic Bézier when the widget
-    // is too compact for the G2 shoulder lead-in (e.g., 36x36 pill caps).
+    // Exact quarter-circle cubic Bézier fallback when clamped strictly to `radius`
+    // (e.g., 36x36 pill caps with r = 18).
     let k_r = radius * CIRCLE_BEZIER_K;
     let circle_arc = (
         Point2D {
@@ -250,7 +324,7 @@ fn compute_local_corner_curve(radius: f64, max_reach: f64) -> LocalCornerCurve {
         Point2D { x: 0.0, y: radius },
     );
 
-    if blend <= 1e-6 || clamped_reach / radius < SQUIRCLE_X1 {
+    if blend <= 1e-6 {
         return LocalCornerCurve {
             reach: radius,
             segments: [circle_arc; 3],
@@ -259,14 +333,20 @@ fn compute_local_corner_curve(radius: f64, max_reach: f64) -> LocalCornerCurve {
         };
     }
 
+    // Smoothly blend control points `p1..p8` proportionally from the 3-segment
+    // unit circle (`blend = 0.0`) to the exact G2 squircle (`blend = 1.0`).
+    // Both endpoints share the same `P3` tangent ray, keeping exact G1 tangent
+    // continuity (`dot = 1.0`) and smooth curvature across narrow bands like
+    // `108x38, r = 18`.
     let r = radius;
-    let p1 = Point2D {
-        x: r * SQUIRCLE_X1,
-        y: 0.0,
-    };
+    let p1x = lerp_f64(CIRCLE_SEG1_X1, SQUIRCLE_X1, blend);
+    let p2x = lerp_f64(CIRCLE_SEG1_X2, SQUIRCLE_X2, blend);
+    let p2y = lerp_f64(CIRCLE_SEG1_Y2, 0.0, blend);
+
+    let p1 = Point2D { x: r * p1x, y: 0.0 };
     let p2 = Point2D {
-        x: r * SQUIRCLE_X2,
-        y: 0.0,
+        x: r * p2x,
+        y: r * p2y,
     };
     let p3 = Point2D {
         x: r * SQUIRCLE_X3,
@@ -285,13 +365,10 @@ fn compute_local_corner_curve(radius: f64, max_reach: f64) -> LocalCornerCurve {
         y: r * SQUIRCLE_X3,
     };
     let p7 = Point2D {
-        x: 0.0,
-        y: r * SQUIRCLE_X2,
+        x: r * p2y,
+        y: r * p2x,
     };
-    let p8 = Point2D {
-        x: 0.0,
-        y: r * SQUIRCLE_X1,
-    };
+    let p8 = Point2D { x: 0.0, y: r * p1x };
     let p9 = Point2D {
         x: 0.0,
         y: clamped_reach,
@@ -411,8 +488,8 @@ mod gui {
 
     use super::{
         build_g2_squircle_path, clamp_blur_radius, clamp_squircle_radius,
-        is_software_gsk_renderer_name, resolve_material_tier, scroll_edge_blur_strength,
-        MaterialPolicyInput, MaterialTier, SquircleCmd, SurfaceRole,
+        is_software_gsk_renderer_name, overscanned_scroll_edge_geometry, resolve_material_tier,
+        scroll_edge_blur_strength, MaterialPolicyInput, MaterialTier, SquircleCmd, SurfaceRole,
     };
 
     /// Layered specular highlight & graceful fallback CSS for static floating
@@ -494,10 +571,12 @@ mumbo-glass-surface.mumbo-liquid-glass-solid,
 }
 
 /* Static dialog / preferences surface specular rim (OS window chrome untouched). */
+.mumbo-dark.mumbo-glass-dialog,
 .mumbo-dark .mumbo-glass-dialog {
     background-color: rgba(34, 34, 38, 0.92);
     border-top: 1px solid rgba(255, 255, 255, 0.14);
 }
+.mumbo-light.mumbo-glass-dialog,
 .mumbo-light .mumbo-glass-dialog {
     background-color: rgba(248, 248, 250, 0.94);
     border-top: 1px solid rgba(255, 255, 255, 0.78);
@@ -683,6 +762,12 @@ mumbo-glass-surface.mumbo-liquid-glass-solid,
     /// Appends a bounded `gsk::BlurNode` glass backing layer clipped to a G2
     /// continuous squircle plus a crisp top specular rim highlight.
     ///
+    /// Note: GTK4/GSK4 does not provide a native compositor backdrop-readback
+    /// render node, so `gsk::BlurNode` diffuses an overscanned frosted
+    /// translucent wash combined with interior top/bottom luminous highlight
+    /// sheen inside the G2 squircle clip. Foreground child text/icons are
+    /// snapshotted afterward and remain razor sharp.
+    ///
     /// Strictly a no-op when `tier` forbids `gsk::BlurNode` or bounds are degenerate.
     pub fn append_bounded_blur_glass_layer(
         snapshot: &gtk::Snapshot,
@@ -704,41 +789,93 @@ mumbo-glass-surface.mumbo-liquid-glass-solid,
             return;
         }
 
-        let bounds = graphene::Rect::new(0.0, 0.0, width, height);
+        let pad = clamped_blur;
+        let total_h = height + 2.0 * pad;
+        let padded_bounds = graphene::Rect::new(-pad, -pad, width + 2.0 * pad, total_h);
+        let top_stop = (pad / total_h).clamp(0.0, 1.0);
+        let bottom_stop = ((pad + height) / total_h).clamp(top_stop, 1.0);
+        let padded_start = graphene::Point::new(0.0, -pad);
+        let padded_end = graphene::Point::new(0.0, height + pad);
         let start = graphene::Point::new(0.0, 0.0);
-        let end = graphene::Point::new(0.0, height);
 
-        let (top_color, bottom_color, specular_top, specular_bottom) = if is_dark {
+        let (
+            top_color,
+            bottom_color,
+            bloom_top,
+            bloom_bottom,
+            clear_white,
+            specular_top,
+            specular_bottom,
+        ) = if is_dark {
             (
                 gdk::RGBA::new(0.24, 0.24, 0.26, 0.34),
                 gdk::RGBA::new(0.14, 0.14, 0.16, 0.26),
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.22),
+                gdk::RGBA::new(1.0, 1.0, 1.0, 0.18),
+                gdk::RGBA::new(0.68, 0.74, 0.88, 0.10),
+                gdk::RGBA::new(1.0, 1.0, 1.0, 0.0),
+                gdk::RGBA::new(1.0, 1.0, 1.0, 0.24),
                 gdk::RGBA::new(1.0, 1.0, 1.0, 0.0),
             )
         } else {
             (
+                gdk::RGBA::new(1.0, 1.0, 1.0, 0.44),
+                gdk::RGBA::new(0.95, 0.95, 0.97, 0.30),
                 gdk::RGBA::new(1.0, 1.0, 1.0, 0.42),
-                gdk::RGBA::new(0.95, 0.95, 0.97, 0.28),
-                gdk::RGBA::new(1.0, 1.0, 1.0, 0.58),
+                gdk::RGBA::new(0.84, 0.89, 0.96, 0.18),
+                gdk::RGBA::new(1.0, 1.0, 1.0, 0.0),
+                gdk::RGBA::new(1.0, 1.0, 1.0, 0.62),
                 gdk::RGBA::new(1.0, 1.0, 1.0, 0.0),
             )
         };
 
-        // Record the ambient translucent glass wash into a child snapshot and
-        // wrap it in a bounded `gsk::BlurNode` so foreground children stay sharp.
+        // Overscan the base translucent fill by `pad = clamped_blur` on all 4
+        // sides so edges never erode inward against transparent space, and layer
+        // interior top/bottom luminous sheen gradients inside the child snapshot
+        // so `gsk::BlurNode` produces smooth diffused depth & ambient bloom.
         let inner = gtk::Snapshot::new();
         let tint_stops = [
             gsk::ColorStop::new(0.0, top_color),
+            gsk::ColorStop::new(top_stop, top_color),
+            gsk::ColorStop::new(bottom_stop, bottom_color),
             gsk::ColorStop::new(1.0, bottom_color),
         ];
-        inner.append_linear_gradient(&bounds, &start, &end, &tint_stops);
+        inner.append_linear_gradient(&padded_bounds, &padded_start, &padded_end, &tint_stops);
+
+        let bloom_h = (height * 0.42).clamp(2.0, 28.0);
+        let top_bloom_bounds = graphene::Rect::new(-pad, -pad, width + 2.0 * pad, bloom_h + pad);
+        let top_bloom_stops = [
+            gsk::ColorStop::new(0.0, bloom_top),
+            gsk::ColorStop::new(1.0, clear_white),
+        ];
+        inner.append_linear_gradient(
+            &top_bloom_bounds,
+            &graphene::Point::new(0.0, 0.0),
+            &graphene::Point::new(0.0, bloom_h),
+            &top_bloom_stops,
+        );
+
+        let bot_bloom_h = (height * 0.30).clamp(2.0, 20.0);
+        let bot_bloom_y = (height - bot_bloom_h).max(0.0);
+        let bot_bloom_bounds =
+            graphene::Rect::new(-pad, bot_bloom_y, width + 2.0 * pad, bot_bloom_h + pad);
+        let bot_bloom_stops = [
+            gsk::ColorStop::new(0.0, bloom_bottom),
+            gsk::ColorStop::new(1.0, clear_white),
+        ];
+        inner.append_linear_gradient(
+            &bot_bloom_bounds,
+            &graphene::Point::new(0.0, height),
+            &graphene::Point::new(0.0, bot_bloom_y),
+            &bot_bloom_stops,
+        );
+
         if let Some(child_node) = inner.to_node() {
             let blur_node = gsk::BlurNode::new(&child_node, clamped_blur);
             snapshot.append_node(&blur_node);
         }
 
-        // Crisp unblurred top specular sheen inside the G2 squircle clip.
-        let sheen_h = (height * 0.28).clamp(1.0, 18.0);
+        // Crisp unblurred top specular rim inside the G2 squircle clip.
+        let sheen_h = (height * 0.24).clamp(1.0, 14.0);
         let sheen_bounds = graphene::Rect::new(0.0, 0.0, width, sheen_h);
         let sheen_end = graphene::Point::new(0.0, sheen_h);
         let sheen_stops = [
@@ -969,14 +1106,55 @@ mumbo-glass-surface.mumbo-liquid-glass-solid,
                 let blur_radius = scroll_edge_blur_strength(strength, policy) as f32;
 
                 if blur_radius > 0.0 {
-                    snapshot.push_clip(&bounds);
-                    let inner = gtk::Snapshot::new();
-                    inner.append_linear_gradient(&bounds, &start, &end, &stops);
-                    if let Some(child_node) = inner.to_node() {
-                        let blur_node = gsk::BlurNode::new(&child_node, blur_radius);
-                        snapshot.append_node(&blur_node);
+                    let is_vertical = matches!(axis, GlassScrollEdgeAxis::Vertical);
+                    if let Some(geo) = overscanned_scroll_edge_geometry(
+                        f64::from(w),
+                        f64::from(h),
+                        is_vertical,
+                        is_start,
+                        f64::from(blur_radius),
+                    ) {
+                        let padded_bounds = graphene::Rect::new(
+                            geo.x as f32,
+                            geo.y as f32,
+                            geo.width as f32,
+                            geo.height as f32,
+                        );
+                        let (pad_start, pad_end) = if is_vertical {
+                            (
+                                graphene::Point::new(0.0, geo.grad_start as f32),
+                                graphene::Point::new(0.0, geo.grad_end as f32),
+                            )
+                        } else {
+                            (
+                                graphene::Point::new(geo.grad_start as f32, 0.0),
+                                graphene::Point::new(geo.grad_end as f32, 0.0),
+                            )
+                        };
+                        let solid = gdk::RGBA::new(r, g, b, alpha);
+                        let clear = gdk::RGBA::new(r, g, b, 0.0);
+                        let padded_stops = [
+                            gsk::ColorStop::new(0.0, solid),
+                            gsk::ColorStop::new(geo.plateau_stop as f32, solid),
+                            gsk::ColorStop::new(geo.fade_end_stop as f32, clear),
+                            gsk::ColorStop::new(1.0, clear),
+                        ];
+                        snapshot.push_clip(&bounds);
+                        let inner = gtk::Snapshot::new();
+                        inner.append_linear_gradient(
+                            &padded_bounds,
+                            &pad_start,
+                            &pad_end,
+                            &padded_stops,
+                        );
+                        if let Some(child_node) = inner.to_node() {
+                            let blur_node = gsk::BlurNode::new(&child_node, blur_radius);
+                            snapshot.append_node(&blur_node);
+                        }
+                        snapshot.pop();
+                    } else {
+                        snapshot.append_linear_gradient(&bounds, &start, &end, &stops);
                     }
-                    snapshot.pop();
                 } else {
                     snapshot.append_linear_gradient(&bounds, &start, &end, &stops);
                 }
@@ -1280,5 +1458,84 @@ mod tests {
             pill_cubics, 4,
             "expected 4 circular cap arcs for tight pill"
         );
+    }
+
+    #[test]
+    fn squircle_intermediate_blend_stays_g1_smooth_and_in_bounds() {
+        // `108x38, r = 18` sits strictly inside `radius < max_reach < 1.52866 * radius`
+        // (max_reach = 19.0, target_reach ≈ 27.516).
+        let (w, h, r) = (108.0, 38.0, 18.0);
+        let cmds = build_g2_squircle_path(w, h, r);
+        let cubics: Vec<(Point2D, Point2D, Point2D)> = cmds
+            .iter()
+            .filter_map(|c| match *c {
+                SquircleCmd::CubicTo { c1, c2, end } => Some((c1, c2, end)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cubics.len(),
+            12,
+            "expected 4 corners * 3 blended cubic segments"
+        );
+
+        // Verify all points stay inside `[0, w] x [0, h]` and finite.
+        for p in collect_points(&cmds) {
+            assert!(p.x.is_finite() && p.y.is_finite());
+            assert!(p.x >= -1e-9 && p.x <= w + 1e-9);
+            assert!(p.y >= -1e-9 && p.y <= h + 1e-9);
+        }
+
+        // Verify exact G1 tangent continuity at the top-right shoulder join
+        // (segment 0 end -> segment 1 start) and mirror symmetry.
+        let (_s0_c1, s0_c2, s0_end) = cubics[0];
+        let (s1_c1, _s1_c2, _s1_end) = cubics[1];
+        let t_in_x = s0_end.x - s0_c2.x;
+        let t_in_y = s0_end.y - s0_c2.y;
+        let t_out_x = s1_c1.x - s0_end.x;
+        let t_out_y = s1_c1.y - s0_end.y;
+        let len_in = (t_in_x * t_in_x + t_in_y * t_in_y).sqrt();
+        let len_out = (t_out_x * t_out_x + t_out_y * t_out_y).sqrt();
+        assert!(len_in > 1e-6 && len_out > 1e-6);
+        let dot = (t_in_x * t_out_x + t_in_y * t_out_y) / (len_in * len_out);
+        assert!(
+            (dot - 1.0).abs() < 1e-9,
+            "expected exact G1 tangent join, got dot={dot}"
+        );
+    }
+
+    #[test]
+    fn overscanned_scroll_edge_geometry_preserves_edges() {
+        assert!(overscanned_scroll_edge_geometry(0.0, 24.0, true, true, 10.0).is_none());
+        assert!(overscanned_scroll_edge_geometry(100.0, f64::NAN, true, true, 10.0).is_none());
+
+        let vs = overscanned_scroll_edge_geometry(320.0, 24.0, true, true, 10.0).unwrap();
+        assert_eq!(vs.x, -10.0);
+        assert_eq!(vs.y, -10.0);
+        assert_eq!(vs.width, 340.0);
+        assert_eq!(vs.height, 44.0);
+        assert_eq!(vs.grad_start, -10.0);
+        assert_eq!(vs.grad_end, 34.0);
+        assert!((vs.plateau_stop - 10.0 / 44.0).abs() < 1e-12);
+        assert!((vs.fade_end_stop - 34.0 / 44.0).abs() < 1e-12);
+
+        let ve = overscanned_scroll_edge_geometry(320.0, 24.0, true, false, 10.0).unwrap();
+        assert_eq!(ve.grad_start, 34.0);
+        assert_eq!(ve.grad_end, -10.0);
+        assert!((ve.plateau_stop - 10.0 / 44.0).abs() < 1e-12);
+        assert!((ve.fade_end_stop - 34.0 / 44.0).abs() < 1e-12);
+
+        let hs = overscanned_scroll_edge_geometry(20.0, 100.0, false, true, 10.0).unwrap();
+        assert_eq!(hs.width, 40.0);
+        assert_eq!(hs.height, 120.0);
+        assert_eq!(hs.grad_start, -10.0);
+        assert_eq!(hs.grad_end, 30.0);
+        assert!((hs.plateau_stop - 10.0 / 40.0).abs() < 1e-12);
+        assert!((hs.fade_end_stop - 30.0 / 40.0).abs() < 1e-12);
+
+        // Overshoot blur radius clamps cleanly to MAX_GSK_BLUR_RADIUS_PX.
+        let clamped = overscanned_scroll_edge_geometry(200.0, 24.0, true, true, 99.0).unwrap();
+        assert_eq!(clamped.x, -MAX_GSK_BLUR_RADIUS_PX);
+        assert_eq!(clamped.height, 24.0 + 2.0 * MAX_GSK_BLUR_RADIUS_PX);
     }
 }
