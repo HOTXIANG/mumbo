@@ -321,9 +321,11 @@ final class AudioPluginRackHardeningTests: XCTestCase {
             stopFlag.deallocate()
         }
 
+        let readerStarted = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInteractive).async {
+            readerStarted.signal()
             var reads = 0
-            while MumboLockFreeAtomics.loadInt32(stopFlag) == 0 {
+            while MumboLockFreeAtomics.loadInt32(stopFlag) == 0 || reads <= 100 {
                 slot.withCurrentSnapshot { snap in
                     if let snap {
                         XCTAssertGreaterThanOrEqual(snap.value, 1)
@@ -335,6 +337,7 @@ final class AudioPluginRackHardeningTests: XCTestCase {
             readerDone.fulfill()
         }
 
+        XCTAssertEqual(readerStarted.wait(timeout: .now() + 2.0), .success)
         for i in 3...500 {
             slot.publish(DummySnapshot(value: i, onDeinit: {}))
         }
