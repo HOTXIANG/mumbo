@@ -208,6 +208,7 @@ public struct MessagesView: View {
     public let attachmentsByID: [String: MumboAttachment]
     public let directMessageTarget: DirectMessageTarget?
     public let typingParticipants: [String]
+    public let typingParticipantItems: [TypingParticipant]
     public let channelReadCursors: [MumboReadCursor]
     public let directPeerReceipt: MumboPeerReadReceipt?
     public let channelParticipants: [MumboParticipant]
@@ -235,6 +236,8 @@ public struct MessagesView: View {
     public let onToggleCamera: (() -> Void)?
     public let onOpenStreamsPanel: (() -> Void)?
     public let onMarkConversationRead: ((String, UInt64?) -> Void)?
+    public let onComposerTypingChanged: ((Bool) -> Void)?
+    public let onComposerDraftEdited: ((Bool) -> Void)?
     public let onClearDirectMessageTarget: (() -> Void)?
     public let onLoadMoreHistory: (() async -> Void)?
     public let onSendMessage: (String) async -> Bool
@@ -302,6 +305,7 @@ public struct MessagesView: View {
     @State private var fullscreenLivePhotoAttachment: MumboAttachment?
     @State private var isDropTargeted: Bool = false
     @State private var isComposerFocused: Bool = false
+    @State private var suppressTypingOnNextDraftChange: Bool = false
     @StateObject private var quickLookFrameStore = MumboQuickLookFrameStore()
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -330,6 +334,7 @@ public struct MessagesView: View {
         attachmentsByID: [String: MumboAttachment] = [:],
         directMessageTarget: DirectMessageTarget? = nil,
         typingParticipants: [String] = [],
+        typingParticipantItems: [TypingParticipant] = [],
         channelReadCursors: [MumboReadCursor] = [],
         directPeerReceipt: MumboPeerReadReceipt? = nil,
         channelParticipants: [MumboParticipant] = [],
@@ -357,6 +362,8 @@ public struct MessagesView: View {
         onToggleCamera: (() -> Void)? = nil,
         onOpenStreamsPanel: (() -> Void)? = nil,
         onMarkConversationRead: ((String, UInt64?) -> Void)? = nil,
+        onComposerTypingChanged: ((Bool) -> Void)? = nil,
+        onComposerDraftEdited: ((Bool) -> Void)? = nil,
         onClearDirectMessageTarget: (() -> Void)? = nil,
         onLoadMoreHistory: (() async -> Void)? = nil,
         onSendMessage: @escaping (String) async -> Bool,
@@ -388,6 +395,7 @@ public struct MessagesView: View {
         self.attachmentsByID = attachmentsByID
         self.directMessageTarget = directMessageTarget
         self.typingParticipants = typingParticipants
+        self.typingParticipantItems = typingParticipantItems
         self.channelReadCursors = channelReadCursors
         self.directPeerReceipt = directPeerReceipt
         self.channelParticipants = channelParticipants
@@ -415,6 +423,8 @@ public struct MessagesView: View {
         self.onToggleCamera = onToggleCamera
         self.onOpenStreamsPanel = onOpenStreamsPanel
         self.onMarkConversationRead = onMarkConversationRead
+        self.onComposerTypingChanged = onComposerTypingChanged
+        self.onComposerDraftEdited = onComposerDraftEdited
         self.onClearDirectMessageTarget = onClearDirectMessageTarget
         self.onLoadMoreHistory = onLoadMoreHistory
         self.onSendMessage = onSendMessage
@@ -642,6 +652,31 @@ public struct MessagesView: View {
         avatarIdentity.isEmpty ? (localIdentity ?? "") : avatarIdentity
     }
 
+    private var hasActiveTypingIndicator: Bool {
+        !typingParticipantItems.isEmpty || !typingParticipants.isEmpty
+    }
+
+    private func emitTypingChanged(_ isTyping: Bool) {
+        if let onComposerTypingChanged {
+            onComposerTypingChanged(isTyping)
+        } else {
+            onComposerDraftEdited?(isTyping)
+        }
+    }
+
+    private func handleDraftTypingChange(_ newValue: String) {
+        if suppressTypingOnNextDraftChange {
+            suppressTypingOnNextDraftChange = false
+            return
+        }
+        let hasText = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasText && isJoined && isComposerFocused {
+            emitTypingChanged(true)
+        } else {
+            emitTypingChanged(false)
+        }
+    }
+
     private var effectiveReaderLocale: Locale {
         if let preferred = Bundle.main.preferredLocalizations.first, !preferred.isEmpty {
             return Locale(identifier: preferred)
@@ -815,9 +850,22 @@ public struct MessagesView: View {
                                 }
                             }
 
-                            if !typingParticipants.isEmpty {
+                            if hasActiveTypingIndicator {
                                 HStack {
-                                    IMessageTypingIndicatorBubble(participants: typingParticipants)
+                                    if !typingParticipantItems.isEmpty {
+                                        IMessageTypingIndicatorBubble(
+                                            typingParticipants: typingParticipantItems,
+                                            ringColor: .secondarySystemBackground,
+                                            serverKey: avatarServerKey,
+                                            localIdentity: effectiveAvatarLocalIdentity,
+                                            sessionScopeGeneration: sessionScopeGeneration,
+                                            avatarVersionsByID: avatarVersionsByID,
+                                            locale: effectiveReaderLocale,
+                                            loadAvatar: onLoadUserAvatar
+                                        )
+                                    } else {
+                                        IMessageTypingIndicatorBubble(participants: typingParticipants)
+                                    }
                                     Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
                                 }
                                 .padding(.top, 2)
@@ -944,9 +992,12 @@ public struct MessagesView: View {
                     .onChange(of: scenePhase) { _, newPhase in
                         if newPhase == .active {
                             reportLatestReadIfVisible()
+                        } else {
+                            emitTypingChanged(false)
                         }
                     }
                     .onChange(of: channel.id) { _, _ in
+                        emitTypingChanged(false)
                         inspectedMessageID = nil
                         inspectedMentionParticipant = nil
                         inspectedMentionMessageID = nil
@@ -966,6 +1017,7 @@ public struct MessagesView: View {
                         reportLatestReadIfVisible()
                     }
                     .onChange(of: directMessageTarget?.identity) { _, _ in
+                        emitTypingChanged(false)
                         inspectedMessageID = nil
                         inspectedMentionParticipant = nil
                         inspectedMentionMessageID = nil
@@ -987,6 +1039,8 @@ public struct MessagesView: View {
                     .onChange(of: isJoined) { wasJoined, nowJoined in
                         if !wasJoined && nowJoined {
                             reportLatestReadIfVisible()
+                        } else if wasJoined && !nowJoined {
+                            emitTypingChanged(false)
                         }
                     }
                     .onPreferenceChange(BottomAnchorOffsetKey.self) { bottomMaxY in
@@ -1039,8 +1093,8 @@ public struct MessagesView: View {
                             knownMessageIDs.formUnion(currentIDs)
                         }
                     }
-                    .onChange(of: typingParticipants.isEmpty) { _, isEmpty in
-                        if !isEmpty && isLockedToBottom {
+                    .onChange(of: hasActiveTypingIndicator) { _, isActive in
+                        if isActive && isLockedToBottom {
                             withAnimation(IMessageMotionTokens.scrollToBottomAnimation(reduceMotion: reduceMotion)) {
                                 proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
                             }
@@ -1230,6 +1284,7 @@ public struct MessagesView: View {
         }
         #endif
         .onDisappear {
+            emitTypingChanged(false)
             hoverDelayTask?.cancel()
             hoverDelayTask = nil
             hoveredMessageID = nil
@@ -2217,6 +2272,12 @@ public struct MessagesView: View {
                                 caretUTF16Offset = newValue.utf16.count
                                 refreshActiveMentionQuery(caret: caretUTF16Offset)
                             }
+                            handleDraftTypingChange(newValue)
+                        }
+                        .onChange(of: isComposerFocused) { wasFocused, nowFocused in
+                            if wasFocused && !nowFocused {
+                                emitTypingChanged(false)
+                            }
                         }
                         .padding(.vertical, 8)
                         .frame(maxWidth: .infinity, minHeight: MumboChatStyle.composerButtonSize, alignment: .leading)
@@ -2546,6 +2607,7 @@ public struct MessagesView: View {
             return
         }
         isComposerFocused = false
+        emitTypingChanged(false)
         #if os(macOS)
         NSApp.keyWindow?.makeFirstResponder(nil)
         #elseif os(iOS)
@@ -2978,6 +3040,7 @@ public struct MessagesView: View {
             isDirectMessage: isPM
         )
         isSending = true
+        emitTypingChanged(false)
         let submitChannelID = channel.id
         let savedDraft = draftText
         let savedSelectedMentions = selectedMentionIdentities
@@ -3005,6 +3068,9 @@ public struct MessagesView: View {
                 sent = await onSendMessage(text)
             }
             if !sent && channel.id == submitChannelID {
+                if draftText != savedDraft {
+                    suppressTypingOnNextDraftChange = true
+                }
                 draftText = savedDraft
                 selectedMentionIdentities = savedSelectedMentions
                 attachmentQueue.restoreItems(savedItems)
