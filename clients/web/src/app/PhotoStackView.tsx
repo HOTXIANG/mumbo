@@ -211,6 +211,7 @@ function useLivePhotoHoverPlayback({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const playTokenRef = useRef(0);
   const activeIdRef = useRef(attachmentId);
+  const leasedIdRef = useRef<string | null>(null);
   const releaseCbRef = useRef(onReleaseLiveVideoUrl);
 
   activeIdRef.current = attachmentId;
@@ -233,9 +234,10 @@ function useLivePhotoHoverPlayback({
     setHasExplicitUserMute(false);
     if (releaseSource) {
       setVideoUrl(null);
-      const idToRelease = targetId ?? activeIdRef.current;
-      if (idToRelease) {
-        releaseCbRef.current?.(idToRelease);
+      const leasedId = leasedIdRef.current;
+      if (leasedId && (!targetId || leasedId === targetId)) {
+        leasedIdRef.current = null;
+        releaseCbRef.current?.(leasedId);
       }
     }
   }, []);
@@ -246,10 +248,23 @@ function useLivePhotoHoverPlayback({
     const requestedId = attachmentId;
     void onLoadLiveVideoUrl(requestedId)
       .then((nextUrl) => {
-        if (playTokenRef.current !== token || activeIdRef.current !== requestedId) return;
         if (!nextUrl) {
-          setVideoFailed(true);
+          if (playTokenRef.current === token && activeIdRef.current === requestedId) {
+            setVideoFailed(true);
+          }
           return;
+        }
+        if (playTokenRef.current !== token || activeIdRef.current !== requestedId) {
+          releaseCbRef.current?.(requestedId);
+          return;
+        }
+        if (leasedIdRef.current === requestedId) {
+          releaseCbRef.current?.(requestedId);
+        } else {
+          if (leasedIdRef.current) {
+            releaseCbRef.current?.(leasedIdRef.current);
+          }
+          leasedIdRef.current = requestedId;
         }
         setVideoUrl(nextUrl);
         setIsPlaying(true);

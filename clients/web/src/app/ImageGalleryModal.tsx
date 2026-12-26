@@ -116,6 +116,7 @@ export function ImageGalleryModal({
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
   const livePlayTokenRef = useRef(0);
   const currentIdRef = useRef<string | null>(null);
+  const leasedLiveIdRef = useRef<string | null>(null);
   const releaseLiveVideoRef = useRef(onReleaseLiveVideoUrl);
   releaseLiveVideoRef.current = onReleaseLiveVideoUrl;
   const tempObjectUrlsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -168,9 +169,10 @@ export function ImageGalleryModal({
     setLiveVideoUrl(null);
     setHasExplicitUserUnmute(false);
     setHasExplicitUserMute(false);
-    const idToRelease = targetId ?? currentIdRef.current;
-    if (idToRelease) {
-      releaseLiveVideoRef.current?.(idToRelease);
+    const leasedId = leasedLiveIdRef.current;
+    if (leasedId && (!targetId || leasedId === targetId)) {
+      leasedLiveIdRef.current = null;
+      releaseLiveVideoRef.current?.(leasedId);
     }
   }, []);
 
@@ -181,10 +183,23 @@ export function ImageGalleryModal({
     const requestedId = currentId;
     void onLoadLiveVideoUrl(requestedId)
       .then((nextUrl) => {
-        if (livePlayTokenRef.current !== token || currentIdRef.current !== requestedId) return;
         if (!nextUrl) {
-          setLiveFailed(true);
+          if (livePlayTokenRef.current === token && currentIdRef.current === requestedId) {
+            setLiveFailed(true);
+          }
           return;
+        }
+        if (livePlayTokenRef.current !== token || currentIdRef.current !== requestedId) {
+          releaseLiveVideoRef.current?.(requestedId);
+          return;
+        }
+        if (leasedLiveIdRef.current === requestedId) {
+          releaseLiveVideoRef.current?.(requestedId);
+        } else {
+          if (leasedLiveIdRef.current) {
+            releaseLiveVideoRef.current?.(leasedLiveIdRef.current);
+          }
+          leasedLiveIdRef.current = requestedId;
         }
         setLiveVideoUrl(nextUrl);
         setLivePlaying(true);
