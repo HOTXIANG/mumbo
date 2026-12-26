@@ -1359,4 +1359,514 @@ public sealed class AttachmentTests
 
         Assert.False(PhotoStackCornerColorMath.TrySampleBottomCornerBgra8([], 4, 4, true, out _, out _));
     }
+
+    [Fact]
+    public void ServerInfoAndAttachmentDto_DecodeRetentionHdrAndLivePhotoFields_WithBackwardCompat()
+    {
+        const string legacyServerJson = """
+        {
+          "name": "Legacy",
+          "version": "0.1.0",
+          "protocol_version": "1",
+          "livekit_url": "ws://127.0.0.1:7880",
+          "root_channel_id": "root",
+          "channel_count": 1
+        }
+        """;
+        ServerInfo? legacyServer = JsonSerializer.Deserialize<ServerInfo>(legacyServerJson);
+        Assert.NotNull(legacyServer);
+        Assert.Null(legacyServer!.RetentionPolicy);
+
+        const string retentionServerJson = """
+        {
+          "name": "Modern",
+          "version": "0.2.0",
+          "protocol_version": "1",
+          "livekit_url": "ws://127.0.0.1:7880",
+          "root_channel_id": "root",
+          "channel_count": 2,
+          "retention_policy": {
+            "message_retention_seconds": 2592000,
+            "attachment_retention_seconds": 604800,
+            "max_retention_seconds": 7776000
+          }
+        }
+        """;
+        ServerInfo? modernServer = JsonSerializer.Deserialize<ServerInfo>(retentionServerJson);
+        Assert.NotNull(modernServer?.RetentionPolicy);
+        Assert.Equal(2592000, modernServer!.RetentionPolicy!.MessageRetentionSeconds);
+        Assert.Equal(604800, modernServer.RetentionPolicy.AttachmentRetentionSeconds);
+        Assert.Equal(7776000, modernServer.RetentionPolicy.MaxRetentionSeconds);
+        Assert.Equal(7, modernServer.RetentionPolicy.AttachmentRetentionDays);
+        Assert.Equal(30, modernServer.RetentionPolicy.MessageRetentionDays);
+
+        const string legacyAttachmentJson = """
+        {
+          "id": "att_0123456789abcdef0123456789abcdef",
+          "mime_type": "image/jpeg",
+          "width": 1200,
+          "height": 800,
+          "size_bytes": 12345,
+          "url": "/api/v1/attachments/att_0123456789abcdef0123456789abcdef?variant=original",
+          "thumb_url": "/api/v1/attachments/att_0123456789abcdef0123456789abcdef?variant=thumb",
+          "created_at": "2026-12-25T00:00:00Z"
+        }
+        """;
+        AttachmentResponse? legacyAtt = JsonSerializer.Deserialize<AttachmentResponse>(legacyAttachmentJson);
+        Assert.NotNull(legacyAtt);
+        Assert.False(legacyAtt!.Encrypted);
+        Assert.False(legacyAtt.IsHdr);
+        Assert.False(legacyAtt.IsHdrEnabled);
+        Assert.False(legacyAtt.IsLivePhoto);
+        Assert.Null(legacyAtt.HdrFormat);
+        Assert.Null(legacyAtt.MediaKind);
+        Assert.Null(legacyAtt.LiveVideoUrl);
+
+        const string liveHdrJson = """
+        {
+          "id": "att_0123456789abcdef0123456789abcdef",
+          "mime_type": "image/jpeg",
+          "width": 1600,
+          "height": 1200,
+          "size_bytes": 98765,
+          "url": "/api/v1/attachments/att_0123456789abcdef0123456789abcdef?variant=original",
+          "thumb_url": "/api/v1/attachments/att_0123456789abcdef0123456789abcdef?variant=thumb",
+          "created_at": "2026-12-25T00:00:00Z",
+          "is_hdr": true,
+          "hdr_format": "gain_map_jpeg",
+          "media_kind": "live_photo",
+          "live_video_mime_type": "video/quicktime",
+          "live_video_size_bytes": 420000,
+          "live_video_etag": "\"lv-etag-1\"",
+          "live_video_duration_ms": 2400,
+          "live_video_url": "/api/v1/attachments/att_0123456789abcdef0123456789abcdef?variant=live_video"
+        }
+        """;
+        AttachmentResponse? liveHdr = JsonSerializer.Deserialize<AttachmentResponse>(liveHdrJson);
+        Assert.NotNull(liveHdr);
+        Assert.True(liveHdr!.IsHdrEnabled);
+        Assert.Equal("gain_map_jpeg", liveHdr.HdrFormat);
+        Assert.True(liveHdr.IsLivePhoto);
+        Assert.Equal("live_photo", liveHdr.MediaKind);
+        Assert.Equal("video/quicktime", liveHdr.LiveVideoMimeType);
+        Assert.Equal(420000, liveHdr.LiveVideoSizeBytes);
+        Assert.Equal("\"lv-etag-1\"", liveHdr.LiveVideoETag);
+        Assert.Equal(2400, liveHdr.LiveVideoDurationMs);
+        Assert.Contains("variant=live_video", liveHdr.LiveVideoUrl);
+
+        // Encrypted attachments never report plaintext HDR or Live Photo display flags.
+        AttachmentResponse encryptedAtt = liveHdr with { Encrypted = true };
+        Assert.False(encryptedAtt.IsHdrEnabled);
+        Assert.False(encryptedAtt.IsLivePhoto);
+    }
+
+    [Fact]
+    public void AttachmentUploadLimits_LiveVideoConstantsAndVariantScopedMimeAllowlist()
+    {
+        Assert.Equal(15 * 1024 * 1024, AttachmentUploadLimits.MaxLiveVideoBytes);
+        Assert.Equal(6000, AttachmentUploadLimits.MaxLiveVideoDurationMs);
+        Assert.Equal("live_video", AttachmentVariant.LiveVideo.ToWireName());
+        Assert.Equal("thumb", AttachmentVariant.Thumb.ToWireName());
+        Assert.Equal("original", AttachmentVariant.Original.ToWireName());
+
+        Assert.True(AttachmentUploadLimits.IsAllowedLiveVideoMimeType("video/mp4"));
+        Assert.True(AttachmentUploadLimits.IsAllowedLiveVideoMimeType("video/quicktime; codecs=hvc1"));
+        Assert.False(AttachmentUploadLimits.IsAllowedLiveVideoMimeType("image/jpeg"));
+        Assert.False(AttachmentUploadLimits.IsAllowedLiveVideoMimeType("image/svg+xml"));
+        Assert.False(AttachmentUploadLimits.IsAllowedLiveVideoMimeType("text/html"));
+
+        Assert.True(AttachmentUploadLimits.IsAllowedMimeType("video/mp4", AttachmentVariant.LiveVideo));
+        Assert.False(AttachmentUploadLimits.IsAllowedMimeType("video/mp4", AttachmentVariant.Original));
+        Assert.False(AttachmentUploadLimits.IsAllowedMimeType("image/png", AttachmentVariant.LiveVideo));
+        Assert.False(AttachmentUploadLimits.IsAllowedMimeType("image/svg+xml", AttachmentVariant.LiveVideo));
+        Assert.False(AttachmentUploadLimits.IsAllowedMimeType("text/html", AttachmentVariant.LiveVideo));
+        Assert.True(AttachmentUploadLimits.IsAllowedMimeType("image/webp", AttachmentVariant.Thumb));
+    }
+
+    [Fact]
+    public async Task DownloadAttachmentAsync_LiveVideoRange206MimeValidationAnd410Redaction()
+    {
+        byte[] chunk = [0x00, 0x00, 0x00, 0x18, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'q', (byte)'t', (byte)' ', (byte)' '];
+        string? seenQuery = null;
+        string? seenRange = null;
+        int call = 0;
+
+        using var handler = new StubHandler(req =>
+        {
+            call++;
+            seenQuery = req.RequestUri?.Query;
+            seenRange = req.Headers.TryGetValues("Range", out IEnumerable<string>? rVals)
+                ? rVals.FirstOrDefault()
+                : null;
+
+            if (call == 1)
+            {
+                var partial = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(chunk),
+                };
+                partial.Content.Headers.ContentType = new MediaTypeHeaderValue("video/quicktime");
+                partial.Content.Headers.ContentRange = new ContentRangeHeaderValue(0, chunk.Length - 1, 4096);
+                partial.Headers.TryAddWithoutValidation("Accept-Ranges", "bytes");
+                partial.Headers.TryAddWithoutValidation("X-Content-Type-Options", "nosniff");
+                partial.Headers.ETag = new EntityTagHeaderValue("\"lv-1\"");
+                return partial;
+            }
+
+            if (call == 2)
+            {
+                var badImage = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent([1, 2, 3]),
+                };
+                badImage.Content.Headers.ContentType = new MediaTypeHeaderValue("image/svg+xml");
+                badImage.Headers.TryAddWithoutValidation("X-Content-Type-Options", "nosniff");
+                return badImage;
+            }
+
+            if (call == 3)
+            {
+                var badHtml = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("<html></html>", Encoding.UTF8, "text/html"),
+                };
+                badHtml.Headers.TryAddWithoutValidation("X-Content-Type-Options", "nosniff");
+                return badHtml;
+            }
+
+            return ErrorResp(HttpStatusCode.Gone, "attachment_expired", $"Expired token={TestJwt}");
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new MumboApiClient("http://127.0.0.1:8080", http);
+
+        AttachmentDownloadResult partialResult = await client.DownloadAttachmentAsync(
+            ValidAttachmentId1,
+            TestJwt,
+            AttachmentVariant.LiveVideo,
+            rangeHeader: "bytes=0-11");
+        Assert.Equal("?variant=live_video", seenQuery);
+        Assert.Equal("bytes=0-11", seenRange);
+        Assert.True(partialResult.IsPartialContent);
+        Assert.False(partialResult.IsExpired);
+        Assert.Equal("video/quicktime", partialResult.MimeType);
+        Assert.Equal("bytes", partialResult.AcceptRanges);
+        Assert.Equal(4096, partialResult.TotalLength);
+        Assert.Equal("bytes 0-11/4096", partialResult.ContentRange);
+        Assert.Equal(chunk, partialResult.Data);
+
+        MumboApiException svgEx = await Assert.ThrowsAsync<MumboApiException>(() =>
+            client.DownloadAttachmentAsync(ValidAttachmentId1, TestJwt, AttachmentVariant.LiveVideo));
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, svgEx.StatusCode);
+
+        MumboApiException htmlEx = await Assert.ThrowsAsync<MumboApiException>(() =>
+            client.DownloadAttachmentAsync(ValidAttachmentId1, TestJwt, AttachmentVariant.LiveVideo));
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, htmlEx.StatusCode);
+
+        MumboApiException expiredEx = await Assert.ThrowsAsync<MumboApiException>(() =>
+            client.DownloadAttachmentAsync(ValidAttachmentId1, TestJwt, AttachmentVariant.LiveVideo));
+        Assert.Equal(HttpStatusCode.Gone, expiredEx.StatusCode);
+        Assert.True(expiredEx.IsAttachmentExpired);
+        Assert.Equal("attachment_expired", expiredEx.ErrorCode);
+        Assert.Contains("[REDACTED]", expiredEx.Message);
+        Assert.DoesNotContain(TestJwt, expiredEx.Message);
+    }
+
+    [Fact]
+    public async Task UploadAttachmentLiveVideoAsync_ValidatesCapsMimeAndRedactsErrors()
+    {
+        byte[] movBytes = [0x00, 0x00, 0x00, 0x18, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'q', (byte)'t', (byte)' ', (byte)' '];
+        string? capturedMime = null;
+        string? capturedAuth = null;
+        int call = 0;
+
+        using var handler = new StubHandler(req =>
+        {
+            call++;
+            Assert.Equal(HttpMethod.Put, req.Method);
+            Assert.Equal($"/api/v1/attachments/{ValidAttachmentId1}/live-video", req.RequestUri?.AbsolutePath);
+            capturedAuth = req.Headers.Authorization?.ToString();
+            capturedMime = req.Content?.Headers.ContentType?.MediaType;
+
+            if (call == 1)
+            {
+                return JsonResp(HttpStatusCode.OK, MakeAttachment() with
+                {
+                    MediaKind = "live_photo",
+                    LiveVideoMimeType = "video/quicktime",
+                    LiveVideoSizeBytes = movBytes.Length,
+                    LiveVideoDurationMs = 1500,
+                    LiveVideoUrl = $"/api/v1/attachments/{ValidAttachmentId1}?variant=live_video",
+                });
+            }
+
+            return ErrorResp(HttpStatusCode.Gone, "attachment_expired", $"Expired jwt={TestJwt}");
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new MumboApiClient("http://127.0.0.1:8080", http);
+
+        AttachmentResponse updated = await client.UploadAttachmentLiveVideoAsync(
+            ValidAttachmentId1,
+            movBytes,
+            "video/quicktime",
+            TestJwt);
+        Assert.True(updated.IsLivePhoto);
+        Assert.Equal($"Bearer {TestJwt}", capturedAuth);
+        Assert.Equal("video/quicktime", capturedMime);
+
+        // Client-side guards reject disallowed MIME and >15 MiB payloads without hitting network.
+        int callsBeforeGuards = call;
+        MumboApiException badMime = await Assert.ThrowsAsync<MumboApiException>(() =>
+            client.UploadAttachmentLiveVideoAsync(ValidAttachmentId1, movBytes, "image/svg+xml", TestJwt));
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, badMime.StatusCode);
+
+        byte[] oversized = new byte[AttachmentUploadLimits.MaxLiveVideoBytes + 1];
+        MumboApiException tooBig = await Assert.ThrowsAsync<MumboApiException>(() =>
+            client.UploadAttachmentLiveVideoAsync(ValidAttachmentId1, oversized, "video/mp4", TestJwt));
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, tooBig.StatusCode);
+        Assert.Equal(callsBeforeGuards, call);
+
+        MumboApiException gone = await Assert.ThrowsAsync<MumboApiException>(() =>
+            client.UploadAttachmentLiveVideoAsync(ValidAttachmentId1, movBytes, "video/mp4", TestJwt));
+        Assert.True(gone.IsAttachmentExpired);
+        Assert.Contains("[REDACTED]", gone.Message);
+        Assert.DoesNotContain(TestJwt, gone.Message);
+    }
+
+    [Fact]
+    public async Task AttachmentCache_ExpiredIsTerminalAndEvictsAllVariants_AndLiveVideoClearedOnSwitch()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            using var cache = new MumboAttachmentCache(
+                maxTotalBytes: 1024 * 1024,
+                maxEntries: 32,
+                maxDiskBytes: 1024 * 1024,
+                maxDiskEntries: 32,
+                maxConcurrentEagerDownloads: 2,
+                diskCacheBaseDirectory: tempDir);
+
+            byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2];
+            byte[] mp4 = [0x00, 0x00, 0x00, 0x18, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'i', (byte)'s', (byte)'o', (byte)'m'];
+
+            cache.Set(ValidAttachmentId1, AttachmentVariant.Thumb, png, "image/png", "\"t1\"", "https://srv.example", "alice");
+            string? origPath = cache.StoreOriginalFile(ValidAttachmentId1, png, "image/png", "https://srv.example", "alice");
+            string? livePath = cache.StoreLiveVideoFile(ValidAttachmentId1, mp4, "video/mp4", "https://srv.example", "alice");
+            Assert.NotNull(origPath);
+            Assert.NotNull(livePath);
+            Assert.True(File.Exists(origPath));
+            Assert.True(File.Exists(livePath));
+            // LiveVideo is never mirrored into the in-memory image cache.
+            Assert.False(cache.TryGet(ValidAttachmentId1, AttachmentVariant.LiveVideo, out _, "https://srv.example", "alice"));
+            Assert.Equal(livePath, cache.GetCachedLiveVideoFilePath(ValidAttachmentId1, "https://srv.example", "alice"));
+            Assert.Null(cache.GetCachedLiveVideoFilePath(ValidAttachmentId1, "https://other.example", "alice"));
+
+            if (!OperatingSystem.IsWindows())
+            {
+                UnixFileMode dirMode = File.GetUnixFileMode(Path.GetDirectoryName(livePath)!);
+                UnixFileMode fileMode = File.GetUnixFileMode(livePath!);
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, dirMode);
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, fileMode);
+            }
+
+            // MarkExpired evicts thumb/original/live_video entries and blocks Quick Look / retries.
+            cache.MarkExpired(ValidAttachmentId1, "https://srv.example", "alice");
+            Assert.Equal(OriginalDownloadStatus.Expired, cache.GetOriginalDownloadState(ValidAttachmentId1, "https://srv.example", "alice").Status);
+            Assert.Equal(QuickLookOpenGateDecision.BlockedExpired, QuickLookOpenGate.Evaluate(OriginalDownloadState.Expired));
+            Assert.False(cache.TryGet(ValidAttachmentId1, AttachmentVariant.Thumb, out _, "https://srv.example", "alice"));
+            Assert.False(cache.TryGet(ValidAttachmentId1, AttachmentVariant.Original, out _, "https://srv.example", "alice"));
+            Assert.Null(cache.GetCachedLiveVideoFilePath(ValidAttachmentId1, "https://srv.example", "alice"));
+            Assert.False(File.Exists(origPath));
+            Assert.False(File.Exists(livePath));
+
+            int retryCalls = 0;
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId1],
+                (_, _) => { retryCalls++; return Task.FromResult(png); },
+                serverUrl: "https://srv.example",
+                identity: "alice");
+            cache.RetryOriginalDownload(
+                ValidAttachmentId1,
+                (_, _) => { retryCalls++; return Task.FromResult(png); },
+                serverUrl: "https://srv.example",
+                identity: "alice");
+            await Task.Delay(50);
+            Assert.Equal(0, retryCalls);
+
+            // Eager worker 410 Gone marks Expired and pumps subsequent queued items.
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId2, ValidAttachmentId3],
+                (id, _) =>
+                {
+                    if (id == ValidAttachmentId2)
+                    {
+                        throw new MumboApiException(HttpStatusCode.Gone, "attachment_expired", "expired");
+                    }
+
+                    return Task.FromResult(png);
+                },
+                serverUrl: "https://srv.example",
+                identity: "alice");
+            await WaitUntilAsync(() =>
+                cache.GetOriginalDownloadState(ValidAttachmentId2, "https://srv.example", "alice").IsExpired
+                && cache.GetOriginalDownloadState(ValidAttachmentId3, "https://srv.example", "alice").IsReady);
+
+            // Live video disk cache clears deterministically on channel switch.
+            string? livePath2 = cache.StoreLiveVideoFile(ValidAttachmentId3, mp4, "video/mp4", "https://srv.example", "alice");
+            Assert.NotNull(livePath2);
+            Assert.True(File.Exists(livePath2));
+            cache.ClearForChannelSwitch();
+            Assert.False(File.Exists(livePath2));
+            Assert.Equal(0, cache.DiskCount);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public void PureHelpers_BadgeVisibilityAudioPolicyAndExpiredLabels()
+    {
+        AttachmentResponse liveHdr = MakeAttachment() with
+        {
+            IsHdr = true,
+            HdrFormat = "gain_map_jpeg",
+            MediaKind = "live_photo",
+            LiveVideoUrl = $"/api/v1/attachments/{ValidAttachmentId1}?variant=live_video",
+        };
+
+        MediaBadgeVisibility visible = MediaBadgeVisibility.Compute(liveHdr, isExpired: false);
+        Assert.True(visible.ShowLiveBadge);
+        Assert.True(visible.ShowHdrBadge);
+
+        MediaBadgeVisibility expired = MediaBadgeVisibility.Compute(liveHdr, isExpired: true);
+        Assert.False(expired.ShowLiveBadge);
+        Assert.False(expired.ShowHdrBadge);
+
+        MediaBadgeVisibility encrypted = MediaBadgeVisibility.Compute(liveHdr with { Encrypted = true }, isExpired: false);
+        Assert.False(encrypted.ShowLiveBadge);
+        Assert.False(encrypted.ShowHdrBadge);
+
+        Assert.True(LivePhotoPlaybackAudioPolicy.ShouldDefaultMuted(isVoiceCallActive: true, isDeafened: false, isHoverTriggered: false));
+        Assert.True(LivePhotoPlaybackAudioPolicy.ShouldDefaultMuted(isVoiceCallActive: false, isDeafened: true, isHoverTriggered: false));
+        Assert.True(LivePhotoPlaybackAudioPolicy.ShouldDefaultMuted(isVoiceCallActive: false, isDeafened: false, isHoverTriggered: true));
+        Assert.False(LivePhotoPlaybackAudioPolicy.ShouldDefaultMuted(isVoiceCallActive: false, isDeafened: false, isHoverTriggered: false));
+
+        var state = new LivePhotoPlaybackState();
+        state.BeginPlayback(isVoiceCallActive: true, isDeafened: false, isHoverTriggered: false);
+        Assert.True(state.IsPlaying);
+        Assert.True(state.IsMuted);
+        state.ToggleAudio();
+        Assert.False(state.IsMuted);
+        Assert.True(state.HasExplicitUserUnmute);
+        state.EndPlayback();
+        Assert.False(state.IsPlaying);
+        Assert.True(state.IsMuted);
+        Assert.False(state.HasExplicitUserUnmute);
+
+        var policy = new RetentionPolicyInfo(
+            MessageRetentionSeconds: 30 * 86400L,
+            AttachmentRetentionSeconds: 7 * 86400L,
+            MaxRetentionSeconds: 90 * 86400L);
+        Assert.Equal("Media expired", ExpiredMediaLabel.FormatTitle("en-US"));
+        Assert.Equal("图片已过期", ExpiredMediaLabel.FormatTitle("zh-Hans"));
+        Assert.Equal("Retention: 7d", ExpiredMediaLabel.FormatRetentionCaption(policy, "en-US"));
+        Assert.Equal("保留期：7 天", ExpiredMediaLabel.FormatRetentionCaption(policy, "zh-CN"));
+        Assert.Null(ExpiredMediaLabel.FormatRetentionCaption(null, "en-US"));
+    }
+
+    [Fact]
+    public async Task SessionStore_Handles410WithoutToastSpam_AndClearsLiveVideoOnChannelSwitch()
+    {
+        byte[] mp4 = [0x00, 0x00, 0x00, 0x18, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'i', (byte)'s', (byte)'o', (byte)'m'];
+        using var handler = new StubHandler(req =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            if (req.Method == HttpMethod.Get && path == "/healthz")
+            {
+                return JsonResp(HttpStatusCode.OK, new HealthResponse("ok"));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/server")
+            {
+                return JsonResp(HttpStatusCode.OK, new ServerInfo(
+                    "Test",
+                    "0.2.0",
+                    "1",
+                    "ws://127.0.0.1:7880",
+                    "root",
+                    1,
+                    RetentionPolicy: new RetentionPolicyInfo(2592000, 604800, 7776000)));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/channels")
+            {
+                return JsonResp(HttpStatusCode.OK, new ChannelsResponse(
+                [
+                    new Channel("root", null, "Root", "", 0, 0, "mumbo-root", "2026-12-25T00:00:00Z"),
+                ]));
+            }
+
+            if (req.Method == HttpMethod.Get && path == "/api/v1/presence")
+            {
+                return JsonResp(HttpStatusCode.OK, new PresenceResponse([]));
+            }
+
+            if (req.Method == HttpMethod.Post && path.EndsWith("/token", StringComparison.Ordinal))
+            {
+                return JsonResp(HttpStatusCode.OK, new JoinTokenResponse(
+                    "ws://127.0.0.1:7880", TestJwt, "root", "mumbo-root", "alice", "Alice", "2099-01-01T00:00:00Z"));
+            }
+
+            if (req.Method == HttpMethod.Get && path == $"/api/v1/attachments/{ValidAttachmentId1}")
+            {
+                var ok = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(mp4),
+                };
+                ok.Content.Headers.ContentType = new MediaTypeHeaderValue("video/mp4");
+                ok.Headers.TryAddWithoutValidation("X-Content-Type-Options", "nosniff");
+                return ok;
+            }
+
+            if (req.Method == HttpMethod.Get && path == $"/api/v1/attachments/{ValidAttachmentId2}")
+            {
+                return ErrorResp(HttpStatusCode.Gone, "attachment_expired", "expired");
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var transport = new MockVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            clientFactory: url => new MumboApiClient(url, http),
+            presencePollInterval: TimeSpan.FromSeconds(30));
+
+        await session.ConnectAsync(new ServerBookmark("b1", "Local", "http://127.0.0.1:8080", "alice", "Alice"));
+        Assert.Equal(7, session.ServerInfo?.RetentionPolicy?.AttachmentRetentionDays);
+
+        await session.JoinChannelAsync("root");
+        Assert.True(session.ShouldMuteLivePhotoByDefault(isHoverTriggered: false));
+
+        string? videoPath = await session.LoadLiveVideoFileAsync(ValidAttachmentId1);
+        Assert.NotNull(videoPath);
+        Assert.True(File.Exists(videoPath));
+
+        ToastMessage? toastBefore = session.LatestToast;
+        await Assert.ThrowsAsync<MumboApiException>(() => session.LoadAttachmentBytesAsync(ValidAttachmentId2, AttachmentVariant.Thumb));
+        Assert.Equal(OriginalDownloadStatus.Expired, session.GetOriginalDownloadState(ValidAttachmentId2).Status);
+        Assert.Equal(toastBefore, session.LatestToast);
+
+        AttachmentDownloadResult rangeExpired = await session.LoadLiveVideoRangeAsync(ValidAttachmentId2, "bytes=0-100");
+        Assert.True(rangeExpired.IsExpired);
+        Assert.Equal(toastBefore, session.LatestToast);
+
+        await session.LeaveChannelAsync();
+        Assert.False(File.Exists(videoPath));
+    }
 }

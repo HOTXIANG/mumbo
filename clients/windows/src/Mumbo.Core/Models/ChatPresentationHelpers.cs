@@ -1553,3 +1553,131 @@ public static class ParticipantMoveResolver
         };
     }
 }
+
+/// <summary>Computed badge visibility for an attachment matching the Apple HDR/Live Photo reference.</summary>
+public readonly record struct MediaBadgeVisibility(bool ShowLiveBadge, bool ShowHdrBadge)
+{
+    /// <summary>
+    /// Computes subtle <c>LIVE</c> and <c>HDR</c> badge visibility.
+    /// Badges are always suppressed when the attachment is expired or client-encrypted.
+    /// </summary>
+    public static MediaBadgeVisibility Compute(AttachmentResponse? metadata, bool isExpired)
+    {
+        if (isExpired || metadata is null || metadata.Encrypted)
+        {
+            return new MediaBadgeVisibility(ShowLiveBadge: false, ShowHdrBadge: false);
+        }
+
+        return new MediaBadgeVisibility(
+            ShowLiveBadge: metadata.IsLivePhoto,
+            ShowHdrBadge: metadata.IsHdrEnabled);
+    }
+}
+
+/// <summary>
+/// Pure, offline-testable policy governing Live Photo playback mute defaults.
+/// Never modifies or interrupts active voice transport audio.
+/// </summary>
+public static class LivePhotoPlaybackAudioPolicy
+{
+    /// <summary>
+    /// Always starts muted during an active voice call, when deafened, or on hover preview.
+    /// </summary>
+    public static bool ShouldDefaultMuted(
+        bool isVoiceCallActive,
+        bool isDeafened,
+        bool isHoverTriggered = true) =>
+        isVoiceCallActive || isDeafened || isHoverTriggered;
+}
+
+/// <summary>Offline-testable per-card Live Photo playback state machine.</summary>
+public struct LivePhotoPlaybackState : IEquatable<LivePhotoPlaybackState>
+{
+    public bool IsPlaying { get; private set; }
+    public bool IsMuted { get; private set; }
+    public bool HasExplicitUserUnmute { get; private set; }
+
+    public LivePhotoPlaybackState(
+        bool isPlaying = false,
+        bool isMuted = true,
+        bool hasExplicitUserUnmute = false)
+    {
+        IsPlaying = isPlaying;
+        IsMuted = isMuted;
+        HasExplicitUserUnmute = hasExplicitUserUnmute;
+    }
+
+    public void BeginPlayback(
+        bool isVoiceCallActive,
+        bool isDeafened,
+        bool isHoverTriggered = true)
+    {
+        IsPlaying = true;
+        bool mustDefaultMute = LivePhotoPlaybackAudioPolicy.ShouldDefaultMuted(
+            isVoiceCallActive,
+            isDeafened,
+            isHoverTriggered);
+        IsMuted = mustDefaultMute ? !HasExplicitUserUnmute : false;
+    }
+
+    public void EndPlayback()
+    {
+        IsPlaying = false;
+        HasExplicitUserUnmute = false;
+        IsMuted = true;
+    }
+
+    public void ToggleAudio()
+    {
+        IsMuted = !IsMuted;
+        HasExplicitUserUnmute = !IsMuted;
+    }
+
+    public bool Equals(LivePhotoPlaybackState other) =>
+        IsPlaying == other.IsPlaying
+        && IsMuted == other.IsMuted
+        && HasExplicitUserUnmute == other.HasExplicitUserUnmute;
+
+    public override bool Equals(object? obj) =>
+        obj is LivePhotoPlaybackState other && Equals(other);
+
+    public override int GetHashCode() =>
+        HashCode.Combine(IsPlaying, IsMuted, HasExplicitUserUnmute);
+
+    public static bool operator ==(LivePhotoPlaybackState left, LivePhotoPlaybackState right) =>
+        left.Equals(right);
+
+    public static bool operator !=(LivePhotoPlaybackState left, LivePhotoPlaybackState right) =>
+        !left.Equals(right);
+}
+
+/// <summary>Localized labels for calm expired-media placeholder cards (<c>HTTP 410 Gone</c>).</summary>
+public static class ExpiredMediaLabel
+{
+    public const string EnglishTitle = "Media expired";
+    public const string ChineseTitle = "图片已过期";
+
+    public static bool IsChineseCulture(string? cultureName = null)
+    {
+        string name = string.IsNullOrWhiteSpace(cultureName)
+            ? CultureInfo.CurrentUICulture.Name
+            : cultureName.Trim();
+        return name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string FormatTitle(string? cultureName = null) =>
+        IsChineseCulture(cultureName) ? ChineseTitle : EnglishTitle;
+
+    public static string? FormatRetentionCaption(RetentionPolicyInfo? policy, string? cultureName = null)
+    {
+        if (policy is null)
+        {
+            return null;
+        }
+
+        int days = policy.AttachmentRetentionDays;
+        return IsChineseCulture(cultureName)
+            ? string.Create(CultureInfo.InvariantCulture, $"保留期：{days} 天")
+            : string.Create(CultureInfo.InvariantCulture, $"Retention: {days}d");
+    }
+}
