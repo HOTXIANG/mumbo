@@ -103,6 +103,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private bool _loopbackUplinkPaused;
     private float _loopbackAudioLevel;
     private LoopbackTelemetry? _loopbackTelemetry;
+    private E2eeStatusSnapshot _e2eeStatus = E2eeStatusSnapshot.Disabled;
 
     private NativeVoiceTransport(nint handle)
     {
@@ -3006,6 +3007,313 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 }
             }
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public E2eeStatusSnapshot E2eeStatus
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.E2eeStatus;
+            }
+
+            lock (_sync)
+            {
+                return _e2eeStatus;
+            }
+        }
+    }
+
+    public async Task<int> SetE2eeKeyAsync(
+        ReadOnlyMemory<byte> keyBytes,
+        E2eeMode mode,
+        E2eeKeyInputMode inputMode,
+        int keyIndex = 0,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (mode == E2eeMode.None)
+        {
+            return await ClearE2eeKeysAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (_fallback is not null)
+        {
+            return await _fallback.SetE2eeKeyAsync(keyBytes, mode, inputMode, keyIndex, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (keyBytes.IsEmpty || !E2eeKeyValidator.IsValidKeyIndex(keyIndex))
+        {
+            lock (_sync)
+            {
+                _e2eeStatus = new E2eeStatusSnapshot(
+                    Enabled: false,
+                    State: E2eeStatusState.Error,
+                    Mode: mode,
+                    Kdf: mode.ToKdfName(),
+                    KeyIndex: E2eeKeyValidator.ClampKeyIndex(keyIndex),
+                    Epoch: _e2eeStatus.Epoch,
+                    ErrorCode: "invalid_arg",
+                    Error: E2eeKeyValidator.FormatNativeResultError(MumboVoiceNative.ErrInvalidArg));
+            }
+
+            RaiseStateChanged();
+            return MumboVoiceNative.ErrInvalidArg;
+        }
+
+        int code = await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                if (_disposed || _handle == nint.Zero)
+                {
+                    return MumboVoiceNative.ErrNull;
+                }
+
+                try
+                {
+                    return MumboVoiceNative.SetE2eeKey(
+                        _handle,
+                        participantId: null,
+                        keyIndex,
+                        keyBytes.Span,
+                        inputMode.ToNativeInputMode());
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    return MumboVoiceNative.ErrTransport;
+                }
+                catch (DllNotFoundException)
+                {
+                    return MumboVoiceNative.ErrTransport;
+                }
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        lock (_sync)
+        {
+            if (code == MumboVoiceNative.StatusOk)
+            {
+                _e2eeStatus = new E2eeStatusSnapshot(
+                    Enabled: true,
+                    State: E2eeStatusState.Active,
+                    Mode: mode,
+                    Kdf: mode.ToKdfName(),
+                    KeyIndex: keyIndex,
+                    Epoch: 0);
+            }
+            else
+            {
+                _e2eeStatus = _e2eeStatus with
+                {
+                    State = E2eeStatusState.Error,
+                    ErrorCode = $"native_{code}",
+                    Error = E2eeKeyValidator.FormatNativeResultError(code),
+                };
+            }
+        }
+
+        RaiseStateChanged();
+        return code;
+    }
+
+    public async Task<int> RotateE2eeKeyAsync(
+        ReadOnlyMemory<byte> keyBytes,
+        E2eeKeyInputMode inputMode = E2eeKeyInputMode.Passphrase,
+        int keyIndex = -1,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return await _fallback.RotateE2eeKeyAsync(keyBytes, inputMode, keyIndex, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (keyBytes.IsEmpty)
+        {
+            return MumboVoiceNative.ErrInvalidArg;
+        }
+
+        int code = await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                if (_disposed || _handle == nint.Zero)
+                {
+                    return MumboVoiceNative.ErrNull;
+                }
+
+                try
+                {
+                    return MumboVoiceNative.RotateE2eeKey(
+                        _handle,
+                        participantId: null,
+                        keyIndex,
+                        keyBytes.Span,
+                        inputMode.ToNativeInputMode());
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    return MumboVoiceNative.ErrTransport;
+                }
+                catch (DllNotFoundException)
+                {
+                    return MumboVoiceNative.ErrTransport;
+                }
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        lock (_sync)
+        {
+            if (code == MumboVoiceNative.StatusOk)
+            {
+                int nextIndex = keyIndex >= 0
+                    ? E2eeKeyValidator.ClampKeyIndex(keyIndex)
+                    : ((_e2eeStatus.KeyIndex + 1) % (E2eeKeyValidator.MaxKeyIndex + 1));
+                _e2eeStatus = _e2eeStatus with
+                {
+                    Enabled = true,
+                    State = E2eeStatusState.Active,
+                    KeyIndex = nextIndex,
+                    Epoch = _e2eeStatus.Epoch + 1,
+                    ErrorCode = null,
+                    Error = null,
+                };
+            }
+            else
+            {
+                _e2eeStatus = _e2eeStatus with
+                {
+                    State = E2eeStatusState.Error,
+                    ErrorCode = $"native_{code}",
+                    Error = E2eeKeyValidator.FormatNativeResultError(code),
+                };
+            }
+        }
+
+        RaiseStateChanged();
+        return code;
+    }
+
+    public async Task<int> RatchetE2eeKeyAsync(
+        int keyIndex = -1,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return await _fallback.RatchetE2eeKeyAsync(keyIndex, cancellationToken).ConfigureAwait(false);
+        }
+
+        int code = await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                if (_disposed || _handle == nint.Zero)
+                {
+                    return MumboVoiceNative.ErrNull;
+                }
+
+                try
+                {
+                    return MumboVoiceNative.RatchetE2eeKey(_handle, participantId: null, keyIndex);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    return MumboVoiceNative.ErrTransport;
+                }
+                catch (DllNotFoundException)
+                {
+                    return MumboVoiceNative.ErrTransport;
+                }
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        lock (_sync)
+        {
+            if (code == MumboVoiceNative.StatusOk)
+            {
+                int targetIndex = keyIndex >= 0
+                    ? E2eeKeyValidator.ClampKeyIndex(keyIndex)
+                    : _e2eeStatus.KeyIndex;
+                _e2eeStatus = _e2eeStatus with
+                {
+                    State = E2eeStatusState.Active,
+                    KeyIndex = targetIndex,
+                    Epoch = _e2eeStatus.Epoch + 1,
+                    ErrorCode = null,
+                    Error = null,
+                };
+            }
+            else
+            {
+                _e2eeStatus = _e2eeStatus with
+                {
+                    State = E2eeStatusState.Error,
+                    ErrorCode = $"native_{code}",
+                    Error = E2eeKeyValidator.FormatNativeResultError(code),
+                };
+            }
+        }
+
+        RaiseStateChanged();
+        return code;
+    }
+
+    public async Task<int> ClearE2eeKeysAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return await _fallback.ClearE2eeKeysAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        int code = await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                if (_disposed || _handle == nint.Zero)
+                {
+                    return MumboVoiceNative.StatusOk;
+                }
+
+                try
+                {
+                    return MumboVoiceNative.ClearE2eeKeys(_handle);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    return MumboVoiceNative.StatusOk;
+                }
+                catch (DllNotFoundException)
+                {
+                    return MumboVoiceNative.StatusOk;
+                }
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        lock (_sync)
+        {
+            _e2eeStatus = E2eeStatusSnapshot.Disabled;
+        }
+
+        RaiseStateChanged();
+        return code;
     }
 
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);

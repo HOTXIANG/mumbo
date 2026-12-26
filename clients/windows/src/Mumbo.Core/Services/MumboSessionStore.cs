@@ -9096,4 +9096,135 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             return new ParticipantMoveResult(false, ErrorCode: "move_failed", ErrorMessage: userMessage, UsedAdminFallback: true);
         }
     }
+
+    /// <summary>
+    /// Redacted snapshot of the active SFrame E2EE configuration combined with active channel policy.
+    /// Never exposes raw key bytes or passphrases.
+    /// </summary>
+    public E2eeStatusSnapshot E2eeStatus
+    {
+        get
+        {
+            E2eeStatusSnapshot status = _transport.E2eeStatus;
+            bool requires = ActiveChannel?.E2eeEnabled == true;
+            return status.RequiresE2ee == requires
+                ? status
+                : status with { RequiresE2ee = requires };
+        }
+    }
+
+    /// <summary>
+    /// Configures SFrame E2EE key material on the voice transport.
+    /// Deterministically zeroizes <paramref name="keyBytes"/> before returning and never logs secrets.
+    /// </summary>
+    public async Task<E2eeStatusSnapshot> ConfigureE2eeAsync(
+        byte[] keyBytes,
+        E2eeMode mode,
+        E2eeKeyInputMode inputMode,
+        int keyIndex = 0,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(keyBytes);
+        try
+        {
+            if (mode == E2eeMode.None)
+            {
+                return await ClearE2eeKeysAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            int clampedIndex = E2eeKeyValidator.ClampKeyIndex(keyIndex);
+            int code = await _transport.SetE2eeKeyAsync(
+                keyBytes,
+                mode,
+                inputMode,
+                clampedIndex,
+                cancellationToken).ConfigureAwait(false);
+            E2eeStatusSnapshot snapshot = E2eeStatus;
+            OnPropertyChanged(nameof(E2eeStatus));
+
+            if (code == MumboVoiceNative.StatusOk)
+            {
+                PushToast("E2EE configured", $"{mode.ToDisplayName()} enabled (slot {clampedIndex}).", ToastSeverity.Success);
+            }
+            else
+            {
+                PushToast("E2EE configuration failed", E2eeKeyValidator.FormatNativeResultError(code), ToastSeverity.Error);
+            }
+
+            return snapshot;
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(keyBytes);
+        }
+    }
+
+    /// <summary>
+    /// Rotates SFrame E2EE key material on the voice transport.
+    /// Deterministically zeroizes <paramref name="keyBytes"/> before returning and never logs secrets.
+    /// </summary>
+    public async Task<E2eeStatusSnapshot> RotateE2eeKeyAsync(
+        byte[] keyBytes,
+        E2eeKeyInputMode inputMode = E2eeKeyInputMode.Passphrase,
+        int keyIndex = -1,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(keyBytes);
+        try
+        {
+            int code = await _transport.RotateE2eeKeyAsync(
+                keyBytes,
+                inputMode,
+                keyIndex,
+                cancellationToken).ConfigureAwait(false);
+            E2eeStatusSnapshot snapshot = E2eeStatus;
+            OnPropertyChanged(nameof(E2eeStatus));
+
+            if (code == MumboVoiceNative.StatusOk)
+            {
+                PushToast("E2EE key rotated", $"Rotated to epoch {snapshot.Epoch} (slot {snapshot.KeyIndex}).", ToastSeverity.Success);
+            }
+            else
+            {
+                PushToast("E2EE rotation failed", E2eeKeyValidator.FormatNativeResultError(code), ToastSeverity.Error);
+            }
+
+            return snapshot;
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(keyBytes);
+        }
+    }
+
+    /// <summary>Advances the SFrame key ratchet on the configured slot (RAM-only HKDF step).</summary>
+    public async Task<E2eeStatusSnapshot> RatchetE2eeKeyAsync(
+        int keyIndex = -1,
+        CancellationToken cancellationToken = default)
+    {
+        int code = await _transport.RatchetE2eeKeyAsync(keyIndex, cancellationToken).ConfigureAwait(false);
+        E2eeStatusSnapshot snapshot = E2eeStatus;
+        OnPropertyChanged(nameof(E2eeStatus));
+
+        if (code == MumboVoiceNative.StatusOk)
+        {
+            PushToast("E2EE key ratcheted", $"Advanced to epoch {snapshot.Epoch} (slot {snapshot.KeyIndex}).", ToastSeverity.Success);
+        }
+        else
+        {
+            PushToast("E2EE ratchet failed", E2eeKeyValidator.FormatNativeResultError(code), ToastSeverity.Error);
+        }
+
+        return snapshot;
+    }
+
+    /// <summary>Clears and zeroizes all in-memory SFrame E2EE key material.</summary>
+    public async Task<E2eeStatusSnapshot> ClearE2eeKeysAsync(CancellationToken cancellationToken = default)
+    {
+        _ = await _transport.ClearE2eeKeysAsync(cancellationToken).ConfigureAwait(false);
+        E2eeStatusSnapshot snapshot = E2eeStatus;
+        OnPropertyChanged(nameof(E2eeStatus));
+        PushToast("E2EE keys cleared", "All in-memory SFrame keys have been wiped.", ToastSeverity.Info);
+        return snapshot;
+    }
 }
