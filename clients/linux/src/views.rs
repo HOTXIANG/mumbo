@@ -47,7 +47,7 @@ use gtk4::{cairo, gdk, gio, glib};
 use libadwaita as adw;
 use mumbo_core::channel_switch::parse_rfc3339_millis;
 use mumbo_core::mcp::VoiceConnectionState;
-use mumbo_core::{CreateChannelRequest, JoinTokenRequest, ReadCursor};
+use mumbo_core::{CreateChannelRequest, JoinTokenRequest, ReadCursor, TypingUpdatedPayload};
 use mumbo_voice::{formatted_dbfs, AudioDeviceKind};
 
 use crate::api::{
@@ -67,20 +67,22 @@ use crate::chat_presentation::{
     dm_ignored_label, dm_new_title, dm_no_matching_people_label, dm_online_label,
     dm_privacy_footer_label, dm_search_placeholder, dm_section_title, dm_unread_a11y_label,
     filter_dm_picker_users, format_dm_preview, format_dm_relative_time,
-    format_time_separator_label, format_unread_badge, is_message_mentioning_user,
-    max_bubble_width_for_hover, mention_all_subtitle, mention_badge_a11y_label,
-    partition_image_filenames, paste_rejection_message, resolve_delivery_caption_with_receipts,
-    should_show_scroll_to_bottom, should_show_send_button, should_show_time_separator,
-    tokenize_message_mentions, typing_accessibility_summary, typing_dot_offset, typing_dot_opacity,
-    BubblePosition, ComposerKeyAction, MentionAutocompleteState, MentionToken, MentionUserInfo,
-    PasteDecision, TimelineSwipeLatch, DM_BADGE_HEIGHT, DM_BADGE_MIN_WIDTH, DM_EMPTY_AVATAR_SIZE,
-    DM_HEADER_AVATAR_SIZE, DM_HEADER_HEIGHT, DM_ONLINE_DOT_SIZE, DM_PICKER_AVATAR_SIZE,
-    DM_PICKER_MAX_HEIGHT, DM_PICKER_ROW_HEIGHT, DM_PICKER_WIDTH, DM_ROW_AVATAR_SIZE,
-    DM_SECTION_HEADER_HEIGHT, HOVER_TIMESTAMP_DWELL_MS, MENTION_BADGE_HEIGHT,
+    format_time_separator_label, format_typing_summary_localized, format_unread_badge,
+    is_message_mentioning_user, max_bubble_width_for_hover, mention_all_subtitle,
+    mention_badge_a11y_label, next_typing_expiry_delay_ms, partition_image_filenames,
+    paste_rejection_message, resolve_delivery_caption_with_receipts, should_show_scroll_to_bottom,
+    should_show_send_button, should_show_time_separator, tokenize_message_mentions,
+    typing_dot_offset, typing_dot_opacity, BubblePosition, ComposerKeyAction,
+    MentionAutocompleteState, MentionToken, MentionUserInfo, PasteDecision, TimelineSwipeLatch,
+    TypingComposerEmitter, TypingEmitCommand, TypingTarget, DM_BADGE_HEIGHT, DM_BADGE_MIN_WIDTH,
+    DM_EMPTY_AVATAR_SIZE, DM_HEADER_AVATAR_SIZE, DM_HEADER_HEIGHT, DM_ONLINE_DOT_SIZE,
+    DM_PICKER_AVATAR_SIZE, DM_PICKER_MAX_HEIGHT, DM_PICKER_ROW_HEIGHT, DM_PICKER_WIDTH,
+    DM_ROW_AVATAR_SIZE, DM_SECTION_HEADER_HEIGHT, HOVER_TIMESTAMP_DWELL_MS, MENTION_BADGE_HEIGHT,
     MENTION_BADGE_MIN_WIDTH, MENTION_POPOVER_AVATAR_SIZE, MENTION_POPOVER_BOTTOM_SPACING,
     MENTION_POPOVER_MAX_HEIGHT, PROFILE_POPOVER_WIDTH, SCROLL_EDGE_FADE_BAND_PX,
     SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX, SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT, TAIL_WIDTH,
-    TYPING_DOT_DIAMETER, TYPING_DOT_SPACING,
+    TYPING_DOT_DIAMETER, TYPING_DOT_SPACING, TYPING_MAX_VISIBLE_MINI_AVATARS,
+    TYPING_MAX_VISIBLE_NAMES, TYPING_MINI_AVATAR_SIZE, TYPING_MINI_AVATAR_STEP,
 };
 use crate::hotkey::{PttReleaseReason, PttSource};
 use crate::image_gallery::{
@@ -105,11 +107,11 @@ use crate::state::{
     derive_tray_menu_state, describe_move_error, device_picker_selection,
     execute_participant_move_with_fallback, fetch_connect_bundle, format_bitrate_tier_label,
     format_dbfs_percent_label, format_user_count, format_volume_percent,
-    move_error_needs_password_prompt, participant_move_scope_matches, ping_quality_class,
-    resolve_participant_move_action, selectable_bitrate_tiers_bps, should_show_message_header,
-    system_default_display_label, AppearanceMode, ChannelMessage, DraggedParticipant,
-    MoveScopeGuard, MumboSessionState, ParticipantMoveAction, PreferencesTab, ServerBookmark,
-    SessionError, SessionSnapshot, SidebarSearchState, ToastMessage, ToastSeverity,
+    move_error_needs_password_prompt, now_epoch_ms, participant_move_scope_matches,
+    ping_quality_class, resolve_participant_move_action, selectable_bitrate_tiers_bps,
+    should_show_message_header, system_default_display_label, AppearanceMode, ChannelMessage,
+    DraggedParticipant, MoveScopeGuard, MumboSessionState, ParticipantMoveAction, PreferencesTab,
+    ServerBookmark, SessionError, SessionSnapshot, SidebarSearchState, ToastMessage, ToastSeverity,
     TrayVoiceStatus, VadDetectionMode, MAX_VAD_HOLD_MS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
     SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
 };
@@ -787,6 +789,18 @@ const NEOMUMBLE_CSS: &str = r#"
     font-size: 11px;
     font-weight: 500;
     opacity: 0.72;
+}
+.mumbo-typing-mini-avatar {
+    border-radius: 999px;
+    font-size: 9px;
+    font-weight: 700;
+    opacity: 1.0;
+}
+.mumbo-light .mumbo-typing-mini-avatar {
+    border: 1.5px solid #f5f5f7;
+}
+.mumbo-dark .mumbo-typing-mini-avatar {
+    border: 1.5px solid #161618;
 }
 /* Floating glass scroll-to-bottom pill */
 .mumbo-scroll-bottom-btn {
@@ -1893,6 +1907,7 @@ struct Widgets {
     scroll_to_bottom_wrap: gtk::Overlay,
     scroll_to_bottom_badge: gtk::Label,
     typing_container: gtk::Box,
+    typing_avatar_box: gtk::Box,
     typing_dots_area: gtk::DrawingArea,
     typing_caption_label: gtk::Label,
     pending_attachments_box: gtk::Box,
@@ -2003,9 +2018,14 @@ struct UiContext {
     last_rendered_msg_sig: RefCell<String>,
     last_rendered_pending_sig: RefCell<String>,
     seen_message_ids: RefCell<HashSet<u64>>,
-    typing_participants: RefCell<Vec<String>>,
+    typing_typers: RefCell<Vec<TypingUpdatedPayload>>,
+    last_rendered_typing_sig: RefCell<String>,
     typing_tick_id: RefCell<Option<gtk::TickCallbackId>>,
     typing_phase_start: Cell<Option<i64>>,
+    typing_emitter: RefCell<TypingComposerEmitter>,
+    typing_heartbeat_source: Rc<RefCell<Option<glib::SourceId>>>,
+    typing_expiry_source: Rc<RefCell<Option<glib::SourceId>>>,
+    last_composer_typing_target: RefCell<Option<TypingTarget>>,
     search_state: RefCell<SidebarSearchState>,
     search_pull_accum: Cell<f64>,
     search_clock_origin: Instant,
@@ -2664,14 +2684,20 @@ pub fn build_main_window(app: &adw::Application) {
     messages_overlay.set_child(Some(&messages_fade));
     messages_overlay.add_overlay(&scroll_to_bottom_wrap);
 
+    let typing_avatar_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    typing_avatar_box.set_valign(gtk::Align::Center);
+    typing_avatar_box.set_visible(false);
+
     let typing_dots_area = gtk::DrawingArea::new();
     let dots_w = (TYPING_DOT_DIAMETER * 3.0 + TYPING_DOT_SPACING * 2.0 + 2.0).ceil() as i32;
     typing_dots_area.set_content_width(dots_w);
     typing_dots_area.set_content_height(14);
     typing_dots_area.set_valign(gtk::Align::Center);
 
-    let typing_caption_label = gtk::Label::new(Some("Typing…"));
+    let typing_caption_label = gtk::Label::new(None);
     typing_caption_label.add_css_class("mumbo-typing-caption");
+    typing_caption_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    typing_caption_label.set_max_width_chars(36);
     typing_caption_label.set_visible(false);
 
     let typing_capsule = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -2679,6 +2705,7 @@ pub fn build_main_window(app: &adw::Application) {
     typing_capsule.set_halign(gtk::Align::Start);
     typing_capsule.set_margin_start(16 + TAIL_WIDTH);
     typing_capsule.set_margin_bottom(6);
+    typing_capsule.append(&typing_avatar_box);
     typing_capsule.append(&typing_dots_area);
     typing_capsule.append(&typing_caption_label);
 
@@ -2944,6 +2971,7 @@ pub fn build_main_window(app: &adw::Application) {
         scroll_to_bottom_wrap,
         scroll_to_bottom_badge,
         typing_container,
+        typing_avatar_box,
         typing_dots_area,
         typing_caption_label,
         pending_attachments_box,
@@ -3032,9 +3060,14 @@ pub fn build_main_window(app: &adw::Application) {
         last_rendered_msg_sig: RefCell::new(String::new()),
         last_rendered_pending_sig: RefCell::new(String::new()),
         seen_message_ids: RefCell::new(HashSet::new()),
-        typing_participants: RefCell::new(Vec::new()),
+        typing_typers: RefCell::new(Vec::new()),
+        last_rendered_typing_sig: RefCell::new(String::new()),
         typing_tick_id: RefCell::new(None),
         typing_phase_start: Cell::new(None),
+        typing_emitter: RefCell::new(TypingComposerEmitter::new()),
+        typing_heartbeat_source: Rc::new(RefCell::new(None)),
+        typing_expiry_source: Rc::new(RefCell::new(None)),
+        last_composer_typing_target: RefCell::new(None),
         search_state: RefCell::new(SidebarSearchState::default()),
         search_pull_accum: Cell::new(0.0),
         search_clock_origin: Instant::now(),
@@ -3167,6 +3200,8 @@ pub fn build_main_window(app: &adw::Application) {
             return glib::Propagation::Stop;
         }
         stop_active_sse(&ctx_close.sse_stop);
+        cancel_typing_timers(&ctx_close);
+        ctx_close.typing_emitter.borrow_mut().on_disconnect();
         ctx_close.attachment_cache.clear_for_disconnect();
         let maybe_mixer = ctx_close.mixer_widgets.borrow_mut().take();
         if let Some(mw) = maybe_mixer {
@@ -3831,6 +3866,8 @@ fn wire_app_actions(app: &adw::Application, ctx: &Rc<UiContext>) {
     quit_action.connect_activate(move |_, _| {
         ctx_q.quitting.set(true);
         stop_active_sse(&ctx_q.sse_stop);
+        cancel_typing_timers(&ctx_q);
+        ctx_q.typing_emitter.borrow_mut().on_disconnect();
         let maybe_mixer = ctx_q.mixer_widgets.borrow_mut().take();
         if let Some(mw) = maybe_mixer {
             mw.window.close();
@@ -4008,6 +4045,8 @@ fn wire_signals(
     ctx.widgets.disconnect_button.connect_clicked(move |_| {
         pop_disc.popdown();
         stop_active_sse(&ctx_c.sse_stop);
+        cancel_typing_timers(&ctx_c);
+        ctx_c.typing_emitter.borrow_mut().on_disconnect();
         ctx_c.attachment_cache.clear_for_disconnect();
         spawn_session_task(&ctx_c, |state| state.disconnect());
     });
@@ -4334,7 +4373,7 @@ fn wire_signals(
         close_direct_message_view(&ctx_dmb);
     });
 
-    // Conditional inline send button visibility + live `@` mention autocomplete updates.
+    // Conditional inline send button visibility + live `@` mention autocomplete + typing indicator heartbeats.
     let ctx_chg = Rc::clone(ctx);
     ctx.widgets.message_entry.connect_changed(move |entry| {
         sync_send_button_visibility(&ctx_chg);
@@ -4355,7 +4394,29 @@ fn wire_signals(
             self_id,
         );
         rebuild_mention_popover(&ctx_chg);
+
+        if snap.is_connected {
+            let target = current_typing_target(&snap);
+            let now_ms = now_epoch_ms();
+            let cmds = ctx_chg.typing_emitter.borrow_mut().on_text_changed(
+                target,
+                !text.trim().is_empty(),
+                now_ms,
+            );
+            dispatch_typing_commands(&ctx_chg, cmds);
+            schedule_typing_heartbeat_tick(&ctx_chg);
+        }
     });
+
+    // Focus blur stops active composer typing immediately without duplicate stop calls.
+    let entry_focus = gtk::EventControllerFocus::new();
+    let ctx_blur = Rc::clone(ctx);
+    entry_focus.connect_leave(move |_| {
+        let cmds = ctx_blur.typing_emitter.borrow_mut().on_blur();
+        dispatch_typing_commands(&ctx_blur, cmds);
+        cancel_typing_heartbeat_timer(&ctx_blur);
+    });
+    ctx.widgets.message_entry.add_controller(entry_focus);
 
     // Capture-phase key handling: `@` mention autocomplete precedence + Ctrl+V image paste.
     let paste_ctrl = gtk::EventControllerKey::new();
@@ -4455,6 +4516,10 @@ fn wire_signals(
             .borrow_mut()
             .consume_for_submit(&text, is_dm);
         rebuild_mention_popover(&ctx_send);
+
+        let submit_cmds = ctx_send.typing_emitter.borrow_mut().on_submit();
+        dispatch_typing_commands(&ctx_send, submit_cmds);
+        cancel_typing_heartbeat_timer(&ctx_send);
 
         ctx_send.syncing_mention_entry.set(true);
         ctx_send.widgets.message_entry.set_text("");
@@ -6083,7 +6148,24 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     let anim_on = animations_enabled();
     sync_appearance_class(&ctx.widgets.window, snapshot.audio_settings.appearance);
     sync_reduced_motion_class(&ctx.widgets.window, anim_on);
-    sync_typing_indicator_visuals(ctx, !anim_on);
+    if !snapshot.is_connected {
+        cancel_typing_timers(ctx);
+        ctx.typing_emitter.borrow_mut().on_disconnect();
+        *ctx.last_composer_typing_target.borrow_mut() = None;
+    } else {
+        let next_target = current_typing_target(&snapshot);
+        let target_changed = *ctx.last_composer_typing_target.borrow() != next_target;
+        if target_changed {
+            let cmds = ctx
+                .typing_emitter
+                .borrow_mut()
+                .on_target_switch(next_target.clone());
+            dispatch_typing_commands(ctx, cmds);
+            cancel_typing_heartbeat_timer(ctx);
+            *ctx.last_composer_typing_target.borrow_mut() = next_target;
+        }
+    }
+    update_typing_indicator_from_payloads(ctx, &snapshot.active_typers, &snapshot);
 
     if let Some(tray) = ctx.tray.borrow().as_ref() {
         tray.update(&snapshot, ctx.widgets.window.is_visible());
@@ -8814,32 +8896,251 @@ fn scroll_messages_to_bottom(ctx: &Rc<UiContext>) {
     });
 }
 
-#[allow(dead_code)]
-fn update_typing_indicator(ctx: &Rc<UiContext>, participants: &[String]) {
-    *ctx.typing_participants.borrow_mut() = participants.to_vec();
-    sync_typing_indicator_visuals(ctx, !animations_enabled());
+fn current_typing_target(snapshot: &SessionSnapshot) -> Option<TypingTarget> {
+    if !snapshot.is_connected {
+        return None;
+    }
+    if let Some(ref dm) = snapshot.active_direct_target {
+        let peer = dm.identity.trim();
+        if !peer.is_empty() && snapshot.local_identity.as_deref() != Some(peer) {
+            return Some(TypingTarget::Direct(peer.to_string()));
+        }
+        return None;
+    }
+    snapshot
+        .selected_channel_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| TypingTarget::Channel(s.to_string()))
 }
 
-fn sync_typing_indicator_visuals(ctx: &Rc<UiContext>, reduced_motion: bool) {
-    let participants = ctx.typing_participants.borrow().clone();
-    let active = !participants.is_empty();
+fn cancel_typing_heartbeat_timer(ctx: &Rc<UiContext>) {
+    if let Some(id) = ctx.typing_heartbeat_source.borrow_mut().take() {
+        id.remove();
+    }
+}
+
+fn cancel_typing_expiry_timer(ctx: &Rc<UiContext>) {
+    if let Some(id) = ctx.typing_expiry_source.borrow_mut().take() {
+        id.remove();
+    }
+}
+
+fn cancel_typing_timers(ctx: &Rc<UiContext>) {
+    cancel_typing_heartbeat_timer(ctx);
+    cancel_typing_expiry_timer(ctx);
+    if let Some(tick_id) = ctx.typing_tick_id.borrow_mut().take() {
+        tick_id.remove();
+    }
+    ctx.typing_phase_start.set(None);
+}
+
+fn dispatch_typing_commands(ctx: &Rc<UiContext>, cmds: Vec<TypingEmitCommand>) {
+    if cmds.is_empty() {
+        return;
+    }
+    let (client, token, self_id) = match ctx.session.lock() {
+        Ok(guard) => {
+            if !guard.is_connected() {
+                return;
+            }
+            let (Some(client), Some(token)) = (
+                guard.api_client(),
+                guard.active_join_token().map(str::to_string),
+            ) else {
+                return;
+            };
+            (client, token, guard.local_identity().map(str::to_string))
+        }
+        Err(_) => return,
+    };
+    for cmd in cmds {
+        if let TypingTarget::Direct(ref peer) = cmd.target {
+            if peer.trim().is_empty() || self_id.as_deref() == Some(peer.trim()) {
+                continue;
+            }
+        }
+        let c = client.clone();
+        let tok = token.clone();
+        std::thread::spawn(move || {
+            // Fire-and-forget; never log DM peer identities or typing state.
+            match cmd.target {
+                TypingTarget::Channel(channel_id) => {
+                    let _ = c.set_channel_typing(&channel_id, cmd.is_typing, &tok);
+                }
+                TypingTarget::Direct(peer_identity) => {
+                    let _ = c.set_direct_typing(&peer_identity, cmd.is_typing, &tok);
+                }
+            }
+        });
+    }
+}
+
+fn schedule_typing_heartbeat_tick(ctx: &Rc<UiContext>) {
+    cancel_typing_heartbeat_timer(ctx);
+    let now_ms = now_epoch_ms();
+    let Some(delay_ms) = ctx.typing_emitter.borrow().next_tick_delay_ms(now_ms) else {
+        return;
+    };
+    let ctx_tick = Rc::clone(ctx);
+    let hb_slot = Rc::clone(&ctx.typing_heartbeat_source);
+    let src_id = glib::timeout_add_local_once(Duration::from_millis(delay_ms.max(50)), move || {
+        hb_slot.borrow_mut().take();
+        let cmds = ctx_tick.typing_emitter.borrow_mut().on_tick(now_epoch_ms());
+        dispatch_typing_commands(&ctx_tick, cmds);
+        schedule_typing_heartbeat_tick(&ctx_tick);
+    });
+    *ctx.typing_heartbeat_source.borrow_mut() = Some(src_id);
+}
+
+fn schedule_typing_expiry_tick(ctx: &Rc<UiContext>, typers: &[TypingUpdatedPayload]) {
+    cancel_typing_expiry_timer(ctx);
+    let Some(delay_ms) = next_typing_expiry_delay_ms(typers, now_epoch_ms()) else {
+        return;
+    };
+    let ctx_exp = Rc::clone(ctx);
+    let exp_slot = Rc::clone(&ctx.typing_expiry_source);
+    let src_id = glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+        exp_slot.borrow_mut().take();
+        let maybe_snap = ctx_exp.session.lock().ok().and_then(|mut guard| {
+            if guard.prune_expired_typing(now_epoch_ms()) {
+                Some(guard.snapshot())
+            } else {
+                None
+            }
+        });
+        if let Some(snap) = maybe_snap {
+            apply_snapshot(&ctx_exp, snap);
+        } else {
+            let active = ctx_exp.typing_typers.borrow().clone();
+            if !active.is_empty() {
+                schedule_typing_expiry_tick(&ctx_exp, &active);
+            }
+        }
+    });
+    *ctx.typing_expiry_source.borrow_mut() = Some(src_id);
+}
+
+fn build_typing_avatar_stack(
+    ctx: &Rc<UiContext>,
+    snapshot: &SessionSnapshot,
+    typers: &[TypingUpdatedPayload],
+) -> gtk::Fixed {
+    let (visible, _overflow) = slice_avatar_stack(typers, TYPING_MAX_VISIBLE_MINI_AVATARS);
+    let fixed = gtk::Fixed::new();
+    fixed.set_valign(gtk::Align::Center);
+    fixed.set_overflow(gtk::Overflow::Visible);
+    let total_w = if visible.is_empty() {
+        0
+    } else {
+        TYPING_MINI_AVATAR_SIZE + (visible.len().saturating_sub(1) as i32) * TYPING_MINI_AVATAR_STEP
+    };
+    fixed.set_size_request(total_w, TYPING_MINI_AVATAR_SIZE);
+
+    // Insert back-to-front so leading avatars paint on top matching Apple `.zIndex(count - index)`.
+    for (index, typer) in visible.iter().enumerate().rev() {
+        let display_name = typer
+            .display_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&typer.identity);
+        let avatar = build_reader_avatar_widget(
+            ctx,
+            snapshot,
+            &typer.identity,
+            display_name,
+            typer.has_avatar,
+            typer.avatar_etag.as_deref(),
+            TYPING_MINI_AVATAR_SIZE,
+            true,
+        );
+        avatar.add_css_class("mumbo-typing-mini-avatar");
+        let x = (index as i32) * TYPING_MINI_AVATAR_STEP;
+        fixed.put(&avatar, f64::from(x), 0.0);
+    }
+    fixed
+}
+
+fn compute_typing_signature(
+    typers: &[TypingUpdatedPayload],
+    locale: ReaderLocale,
+    snapshot: &SessionSnapshot,
+) -> String {
+    let mut sig = format!(
+        "{}|{}|{}|",
+        locale.code(),
+        snapshot.server_key,
+        snapshot.local_identity.as_deref().unwrap_or("")
+    );
+    for t in typers {
+        sig.push_str(&t.identity);
+        sig.push(':');
+        sig.push_str(t.display_name.as_deref().unwrap_or(""));
+        sig.push(':');
+        sig.push_str(match t.has_avatar {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "?",
+        });
+        sig.push(':');
+        sig.push_str(t.avatar_etag.as_deref().unwrap_or(""));
+        sig.push(';');
+    }
+    sig
+}
+
+fn update_typing_indicator_from_payloads(
+    ctx: &Rc<UiContext>,
+    typers: &[TypingUpdatedPayload],
+    snapshot: &SessionSnapshot,
+) {
+    *ctx.typing_typers.borrow_mut() = typers.to_vec();
+    let reduced_motion = !animations_enabled();
+    let active = !typers.is_empty();
     ctx.widgets.typing_container.set_visible(active);
     if !active {
-        let maybe_tick = ctx.typing_tick_id.borrow_mut().take();
-        if let Some(tick_id) = maybe_tick {
+        cancel_typing_expiry_timer(ctx);
+        if let Some(tick_id) = ctx.typing_tick_id.borrow_mut().take() {
             tick_id.remove();
         }
         ctx.typing_phase_start.set(None);
+        ctx.last_rendered_typing_sig.borrow_mut().clear();
+        while let Some(child) = ctx.widgets.typing_avatar_box.first_child() {
+            ctx.widgets.typing_avatar_box.remove(&child);
+        }
+        ctx.widgets.typing_avatar_box.set_visible(false);
+        ctx.widgets.typing_caption_label.set_visible(false);
+        ctx.widgets.typing_caption_label.set_text("");
         return;
     }
-    let summary = typing_accessibility_summary(&participants);
+
+    let sig = compute_typing_signature(typers, ctx.reader_locale, snapshot);
+    if *ctx.last_rendered_typing_sig.borrow() != sig {
+        *ctx.last_rendered_typing_sig.borrow_mut() = sig;
+        while let Some(child) = ctx.widgets.typing_avatar_box.first_child() {
+            ctx.widgets.typing_avatar_box.remove(&child);
+        }
+        let stack = build_typing_avatar_stack(ctx, snapshot, typers);
+        ctx.widgets.typing_avatar_box.append(&stack);
+        ctx.widgets.typing_avatar_box.set_visible(true);
+    }
+
+    let caption =
+        format_typing_summary_localized(typers, TYPING_MAX_VISIBLE_NAMES, ctx.reader_locale)
+            .unwrap_or_default();
+    ctx.widgets.typing_caption_label.set_text(&caption);
+    ctx.widgets
+        .typing_caption_label
+        .set_visible(!caption.is_empty());
     ctx.widgets
         .typing_container
-        .update_property(&[gtk::accessible::Property::Label(&summary)]);
-    ctx.widgets.typing_caption_label.set_visible(reduced_motion);
+        .update_property(&[gtk::accessible::Property::Label(&caption)]);
+
+    schedule_typing_expiry_tick(ctx, typers);
+
     if reduced_motion {
-        let maybe_tick = ctx.typing_tick_id.borrow_mut().take();
-        if let Some(tick_id) = maybe_tick {
+        if let Some(tick_id) = ctx.typing_tick_id.borrow_mut().take() {
             tick_id.remove();
         }
         ctx.typing_phase_start.set(None);

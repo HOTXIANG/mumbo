@@ -15,6 +15,10 @@ use mumbo_core::{
     ApiErrorEnvelope, Channel, ChannelsResponse, CreateChannelRequest, HealthResponse,
     JoinTokenRequest, JoinTokenResponse, PresenceParticipant, PresenceResponse, ServerInfo,
 };
+pub use mumbo_core::{
+    SetTypingRequest, TypingStatusResponse, TypingUpdatedEvent, TypingUpdatedPayload,
+    TYPING_UPDATED_EVENT_TYPE,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -395,6 +399,7 @@ pub const SSE_EVENT_PRESENCE_UPDATED: &str = "presence_updated";
 pub const SSE_EVENT_MESSAGE_CREATED: &str = "message_created";
 pub const SSE_EVENT_DIRECT_MESSAGE_CREATED: &str = DIRECT_MESSAGE_CREATED_EVENT_TYPE;
 pub const SSE_EVENT_READ_CURSOR_UPDATED: &str = "read_cursor_updated";
+pub const SSE_EVENT_TYPING_UPDATED: &str = TYPING_UPDATED_EVENT_TYPE;
 pub const SSE_EVENT_LIVE_STREAM_STARTED: &str = "live_stream_started";
 pub const SSE_EVENT_LIVE_STREAM_UPDATED: &str = "live_stream_updated";
 pub const SSE_EVENT_LIVE_STREAM_ENDED: &str = "live_stream_ended";
@@ -654,6 +659,9 @@ pub enum DecodedSseEvent {
     },
     ReadCursorUpdated {
         event: ReadCursorUpdatedEvent,
+    },
+    TypingUpdated {
+        event: TypingUpdatedEvent,
     },
     LiveStreamStarted {
         live_stream: LiveStream,
@@ -943,6 +951,37 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
             let event: ReadCursorUpdatedEvent = serde_json::from_value(payload).ok()?;
             Some(DecodedSseEvent::ReadCursorUpdated { event })
         }
+        SSE_EVENT_TYPING_UPDATED => {
+            let mut event: TypingUpdatedEvent = serde_json::from_value(payload).ok()?;
+            let scope = event.typing.scope.trim();
+            if scope != "channel" && scope != "direct" {
+                return None;
+            }
+            if event.typing.identity.trim().is_empty() {
+                return None;
+            }
+            if scope == "channel" {
+                let ch_id = event
+                    .typing
+                    .channel_id
+                    .as_deref()
+                    .or(event.channel_id.as_deref())
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())?
+                    .to_string();
+                event.typing.channel_id = Some(ch_id);
+            } else if event
+                .typing
+                .peer_identity
+                .as_deref()
+                .is_none_or(|p| p.trim().is_empty())
+            {
+                return None;
+            }
+            // Ephemeral typing frames never carry a public replay cursor.
+            event.id = 0;
+            Some(DecodedSseEvent::TypingUpdated { event })
+        }
         SSE_EVENT_LIVE_STREAM_STARTED
         | SSE_EVENT_LIVE_STREAM_UPDATED
         | SSE_EVENT_LIVE_STREAM_ENDED => {
@@ -962,10 +1001,13 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
     }
 }
 
-/// Returns `false` for ephemeral private SSE events (such as `direct_message_created`)
-/// so they never advance the public reconnect cursor `Last-Event-ID`.
+/// Returns `false` for ephemeral private SSE events (such as `direct_message_created`
+/// and `typing_updated`) so they never advance the public reconnect cursor `Last-Event-ID`.
 pub fn should_advance_public_event_id(event: &DecodedSseEvent) -> bool {
-    !matches!(event, DecodedSseEvent::DirectMessageCreated { .. })
+    !matches!(
+        event,
+        DecodedSseEvent::DirectMessageCreated { .. } | DecodedSseEvent::TypingUpdated { .. }
+    )
 }
 
 /// Returns `true` when the server rejected `Last-Event-ID` with HTTP 400 so the
@@ -1190,7 +1232,8 @@ impl SseEventReader {
     fn enqueue_frame(&mut self, frame: SseFrame, is_eof_partial: bool) {
         let decoded = decode_sse_frame(&frame);
         let may_advance_id = decoded.as_ref().is_none_or(should_advance_public_event_id)
-            && frame.event.as_deref().map(str::trim) != Some(SSE_EVENT_DIRECT_MESSAGE_CREATED);
+            && frame.event.as_deref().map(str::trim) != Some(SSE_EVENT_DIRECT_MESSAGE_CREATED)
+            && frame.event.as_deref().map(str::trim) != Some(SSE_EVENT_TYPING_UPDATED);
         // Only advance the cursor for truncated EOF frames (missing terminating
         // blank line) when the payload actually decoded cleanly, so reconnect
         // replays any cut-off event. Ephemeral private DM events never advance it.
@@ -1212,6 +1255,50 @@ impl SseEventReader {
 
 fn is_valid_numeric_event_id(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
+fn decode_base64url_no_pad(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Best-effort extraction of the `sub` claim from a 3-segment JWT payload for
+/// client-side self-target validation (never logs the token or claim).
+fn extract_jwt_subject(token: &str) -> Option<String> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let decoded = decode_base64url_no_pad(payload_b64)?;
+    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    value
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn read_http_header_bytes<R: Read>(reader: &mut R) -> Result<(Vec<u8>, Vec<u8>), ApiError> {
@@ -3022,6 +3109,79 @@ impl MumboApiClient {
             max_response_bytes: Some(MAX_RESPONSE_BYTES),
         })?;
         decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `POST /api/v1/channels/{id}/typing` (requires Bearer join JWT).
+    pub fn set_channel_typing(
+        &self,
+        channel_id: &str,
+        is_typing: bool,
+        bearer_token: &str,
+    ) -> Result<TypingStatusResponse, ApiError> {
+        let trimmed_channel = channel_id.trim();
+        if trimmed_channel.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed_channel);
+        let req = if is_typing {
+            SetTypingRequest::start()
+        } else {
+            SetTypingRequest::stop()
+        };
+        let body = serde_json::to_vec(&req)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/channels/{encoded}/typing", self.base_url),
+            headers: vec![("Authorization".to_string(), auth_header)],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `POST /api/v1/direct-messages/{identity}/typing` (requires Bearer join JWT,
+    /// `Cache-Control: no-store`, blank/self validation, zero logging of peer identity or state).
+    pub fn set_direct_typing(
+        &self,
+        peer_identity: &str,
+        is_typing: bool,
+        bearer_token: &str,
+    ) -> Result<TypingStatusResponse, ApiError> {
+        let trimmed_peer = peer_identity.trim();
+        if trimmed_peer.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "peer identity must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        if extract_jwt_subject(bearer_token.trim()).as_deref() == Some(trimmed_peer) {
+            return Err(ApiError::InvalidArgument(
+                "cannot send direct typing indicator to yourself".to_string(),
+            ));
+        }
+        let encoded = percent_encode_path_segment(trimmed_peer);
+        let req = if is_typing {
+            SetTypingRequest::start()
+        } else {
+            SetTypingRequest::stop()
+        };
+        let body = serde_json::to_vec(&req)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/direct-messages/{encoded}/typing", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secrets(&resp, &[Some(bearer_token.trim()), Some(trimmed_peer)])
     }
 
     /// Returns the SSE event-stream URL (`GET /api/v1/events`).
@@ -5495,5 +5655,159 @@ mod tests {
         assert!(recorded[3]
             .url
             .ends_with(&format!("/api/v1/attachments/{att_id}/live-video")));
+    }
+
+    #[test]
+    fn typing_http_requests_enforce_auth_no_store_and_blank_self_guards() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"scope":"channel","channel_id":"root","identity":"alice","is_typing":true,"expires_at":"2026-12-26T09:00:06Z"}"#.to_vec(),
+            },
+            HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"scope":"direct","peer_identity":"bob","identity":"alice","is_typing":false}"#.to_vec(),
+            },
+            HttpResponse {
+                status: 400,
+                headers: Vec::new(),
+                body: br#"{"error":{"code":"bad","message":"peer bob rejected token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.sig"}}"#.to_vec(),
+            },
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock.clone()).unwrap();
+        // JWT payload {"sub":"alice"}
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2ln";
+
+        // Blank channel, blank peer, and self-DM rejected offline.
+        assert!(client.set_channel_typing("  ", true, jwt).is_err());
+        assert!(client.set_direct_typing("  ", true, jwt).is_err());
+        assert!(client.set_direct_typing("alice", true, jwt).is_err());
+        assert!(client.set_channel_typing("root", true, "  ").is_err());
+
+        let ch_resp = client
+            .set_channel_typing("room/a b", true, jwt)
+            .expect("channel typing");
+        assert_eq!(ch_resp.scope, "channel");
+        assert!(ch_resp.is_typing);
+
+        let dm_resp = client
+            .set_direct_typing("bob", false, jwt)
+            .expect("direct typing");
+        assert_eq!(dm_resp.scope, "direct");
+        assert!(!dm_resp.is_typing);
+
+        // Errors redact both bearer token and DM peer identity.
+        let err = client
+            .set_direct_typing("bob", true, jwt)
+            .expect_err("should fail")
+            .to_string();
+        assert!(!err.contains("bob"), "DM peer leaked in error: {err}");
+        assert!(!err.contains(jwt), "JWT leaked in error: {err}");
+
+        let recorded = mock.recorded();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].method, "POST");
+        assert!(recorded[0]
+            .url
+            .ends_with("/api/v1/channels/room%2Fa%20b/typing"));
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == &format!("Bearer {jwt}")));
+        assert_eq!(
+            serde_json::from_slice::<SetTypingRequest>(recorded[0].body.as_deref().unwrap())
+                .unwrap()
+                .is_typing,
+            Some(true)
+        );
+
+        assert_eq!(recorded[1].method, "POST");
+        assert!(recorded[1]
+            .url
+            .ends_with("/api/v1/direct-messages/bob/typing"));
+        assert!(recorded[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Cache-Control" && v == "no-store"));
+        assert!(recorded[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == &format!("Bearer {jwt}")));
+        assert_eq!(
+            serde_json::from_slice::<SetTypingRequest>(recorded[1].body.as_deref().unwrap())
+                .unwrap()
+                .is_typing,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn typing_updated_sse_decodes_and_never_advances_public_event_id() {
+        let ch_json = r#"{"id":42,"timestamp":"2026-12-26T09:00:00Z","type":"typing_updated","channel_id":"root","room_name":"mumbo-root","identity":"alice","typing":{"scope":"channel","identity":"alice","channel_id":"root","is_typing":true,"expires_at":"2026-12-26T09:00:06Z","updated_at":"2026-12-26T09:00:00Z","display_name":"Alice","has_avatar":true,"avatar_etag":"e1"}}"#;
+        let dm_json = r#"{"id":0,"timestamp":"2026-12-26T09:00:01Z","type":"typing_updated","identity":"bob","typing":{"scope":"direct","identity":"bob","peer_identity":"alice","is_typing":true,"expires_at":"2026-12-26T09:00:07Z","updated_at":"2026-12-26T09:00:01Z","display_name":"Bob","has_avatar":false}}"#;
+
+        let ch_ev = decode_sse_frame(&SseFrame {
+            id: Some("99".to_string()),
+            event: Some(SSE_EVENT_TYPING_UPDATED.to_string()),
+            data: ch_json.to_string(),
+        })
+        .expect("decode channel typing");
+        assert!(!should_advance_public_event_id(&ch_ev));
+        if let DecodedSseEvent::TypingUpdated { ref event } = ch_ev {
+            assert_eq!(event.id, 0);
+            assert_eq!(event.typing.channel_id.as_deref(), Some("root"));
+        } else {
+            panic!("expected TypingUpdated");
+        }
+
+        let dm_ev = decode_sse_frame(&SseFrame {
+            id: None,
+            event: Some(SSE_EVENT_TYPING_UPDATED.to_string()),
+            data: dm_json.to_string(),
+        })
+        .expect("decode direct typing");
+        assert!(!should_advance_public_event_id(&dm_ev));
+        if let DecodedSseEvent::TypingUpdated { ref event } = dm_ev {
+            let dbg = format!("{event:?}");
+            assert!(!dbg.contains("bob"));
+            assert!(!dbg.contains("alice"));
+            assert!(!dbg.contains("Bob"));
+        } else {
+            panic!("expected TypingUpdated");
+        }
+
+        // Malformed scopes or blank channel/peer rejected.
+        let bad_scope = decode_sse_frame(&SseFrame {
+            id: None,
+            event: Some(SSE_EVENT_TYPING_UPDATED.to_string()),
+            data: r#"{"id":0,"timestamp":"2026-12-26T09:00:01Z","type":"typing_updated","typing":{"scope":"group","identity":"bob","is_typing":true,"updated_at":"2026-12-26T09:00:01Z"}}"#.to_string(),
+        });
+        assert!(bad_scope.is_none());
+
+        // Stream cursor stays pinned at 10 even after channel/DM typing frames with id 99 / 0.
+        let stream = format!(
+            "id: 10\nevent: channel_deleted\ndata: {{\"type\":\"channel_deleted\",\"channel_id\":\"old\"}}\n\n\
+             id: 99\nevent: typing_updated\ndata: {ch_json}\n\n\
+             id: 0\nevent: typing_updated\ndata: {dm_json}\n\n"
+        );
+        let mut reader =
+            SseEventReader::from_reader(Box::new(Cursor::new(stream.into_bytes())), None);
+        assert!(matches!(
+            reader.next_event().unwrap(),
+            Some(DecodedSseEvent::ChannelDeleted { .. })
+        ));
+        assert_eq!(reader.last_event_id(), Some("10"));
+        assert!(matches!(
+            reader.next_event().unwrap(),
+            Some(DecodedSseEvent::TypingUpdated { .. })
+        ));
+        assert_eq!(reader.last_event_id(), Some("10"));
+        assert!(matches!(
+            reader.next_event().unwrap(),
+            Some(DecodedSseEvent::TypingUpdated { .. })
+        ));
+        assert_eq!(reader.last_event_id(), Some("10"));
     }
 }
