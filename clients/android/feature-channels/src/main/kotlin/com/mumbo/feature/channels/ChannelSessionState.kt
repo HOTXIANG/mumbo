@@ -588,6 +588,9 @@ data class ChannelSessionUiState(
     val directUnreadCountsByPeer: Map<String, Int> = emptyMap(),
     val directSelfCursorsByPeer: Map<String, DirectReadCursor> = emptyMap(),
     val directPeerReceiptsByPeer: Map<String, PeerReadReceipt> = emptyMap(),
+    // Ephemeral typing indicators (channel + 1:1 DM). Wiped on disconnect/server switch.
+    val typingByChannel: Map<String, List<TypingIndicatorEntry>> = emptyMap(),
+    val typingByDirectPeer: Map<String, List<TypingIndicatorEntry>> = emptyMap(),
     // Mentions (#570) & dedicated 1:1 Direct Messaging (#572).
     // Strictly in-memory; DM inbox/threads/cursors wiped on disconnect/leave/join.
     val directConversations: List<DirectConversation> = emptyList(),
@@ -703,6 +706,22 @@ data class ChannelSessionUiState(
 
     fun mentionUnreadCountForChannel(channelId: String): Int =
         mentionUnreadCountsByChannel[channelId] ?: 0
+
+    /**
+     * Returns active typing indicator entries for the given channel or 1:1 DM peer,
+     * filtering out [ignoredIdentities].
+     */
+    fun activeTypingEntries(
+        channelId: String? = null,
+        directPeerIdentity: String? = null,
+    ): List<TypingIndicatorEntry> {
+        val peer = directPeerIdentity?.trim()?.takeIf { it.isNotEmpty() }
+        if (peer != null) {
+            return typingByDirectPeer[peer].orEmpty().filter { it.identity !in ignoredIdentities }
+        }
+        val chId = channelId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyList()
+        return typingByChannel[chId].orEmpty().filter { it.identity !in ignoredIdentities }
+    }
 
     val totalDirectUnreadCount: Int
         get() = directConversations.sumOf { conv ->

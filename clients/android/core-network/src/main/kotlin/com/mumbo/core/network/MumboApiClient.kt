@@ -266,6 +266,30 @@ interface MumboControlPlaneClient {
     }
 
     /**
+     * Updates ephemeral channel typing indicator via `POST /api/v1/channels/{id}/typing`.
+     */
+    suspend fun setChannelTyping(
+        channelId: String,
+        isTyping: Boolean,
+        bearerToken: String,
+    ): TypingStatusResponse {
+        throw UnsupportedOperationException("setChannelTyping is not implemented")
+    }
+
+    /**
+     * Updates ephemeral direct-message typing indicator via
+     * `POST /api/v1/direct-messages/{identity}/typing` with `Cache-Control: no-store`.
+     */
+    suspend fun setDirectTyping(
+        peerIdentity: String,
+        isTyping: Boolean,
+        bearerToken: String,
+        selfIdentity: String? = null,
+    ): TypingStatusResponse {
+        throw UnsupportedOperationException("setDirectTyping is not implemented")
+    }
+
+    /**
      * Lists sanitized live streams and capability metadata via `GET /api/v1/channels/{id}/live`.
      */
     suspend fun listChannelLiveStreams(
@@ -824,6 +848,54 @@ class MumboApiClient(
             .build()
         val body = execute(httpRequest, cleanToken)
         return decode(DirectReadCursorResponse.serializer(), body)
+    }
+
+    override suspend fun setChannelTyping(
+        channelId: String,
+        isTyping: Boolean,
+        bearerToken: String,
+    ): TypingStatusResponse {
+        val cleanChannelId = channelId.trim()
+        require(cleanChannelId.isNotEmpty()) { "Channel id must not be blank" }
+        val cleanToken = bearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        val encoded = json.encodeToString(SetTypingRequest.serializer(), SetTypingRequest(isTyping = isTyping))
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", cleanChannelId, "typing"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Authorization", "Bearer $cleanToken")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val body = execute(httpRequest, cleanToken)
+        return decode(TypingStatusResponse.serializer(), body)
+    }
+
+    override suspend fun setDirectTyping(
+        peerIdentity: String,
+        isTyping: Boolean,
+        bearerToken: String,
+        selfIdentity: String?,
+    ): TypingStatusResponse {
+        val cleanPeer = peerIdentity.trim()
+        require(cleanPeer.isNotEmpty()) { "Peer identity must not be blank" }
+        val cleanToken = bearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        val resolvedSelf = selfIdentity?.trim()?.takeIf { it.isNotEmpty() }
+            ?: extractJwtSubjectClaim(cleanToken)
+        require(resolvedSelf == null || cleanPeer != resolvedSelf) {
+            "Cannot send direct typing indicator to yourself"
+        }
+        val encoded = json.encodeToString(SetTypingRequest.serializer(), SetTypingRequest(isTyping = isTyping))
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "direct-messages", cleanPeer, "typing"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val extraRedactions = listOfNotNull(cleanPeer, resolvedSelf)
+        val body = execute(httpRequest, redactSecret = cleanToken, extraSecrets = extraRedactions)
+        return decode(TypingStatusResponse.serializer(), body)
     }
 
     override suspend fun listChannelLiveStreams(
@@ -1470,12 +1542,58 @@ class MumboApiClient(
         }
 
         /**
-         * Returns `true` for ephemeral private SSE events that must never advance the public
-         * `Last-Event-ID` replay cursor (`direct_message_created` and direct `read_cursor_updated`).
+         * Returns `true` for ephemeral private/transient SSE events that must never advance the
+         * public `Last-Event-ID` replay cursor (`direct_message_created`, direct
+         * `read_cursor_updated`, and all `typing_updated` frames).
          */
         internal fun isEphemeralPrivateEvent(event: PublicEvent): Boolean =
             event.type == PublicEvent.TYPE_DIRECT_MESSAGE_CREATED ||
+                event.type == PublicEvent.TYPE_TYPING_UPDATED ||
                 (event.type == PublicEvent.TYPE_READ_CURSOR_UPDATED && event.readCursor?.scope == "direct")
+
+        /**
+         * Best-effort extraction of the `sub` claim from a JWT payload without signature
+         * verification, strictly for client-side self-DM typing rejection. Pure Kotlin
+         * implementation to stay compatible with Android `minSdk = 24`.
+         */
+        private fun extractJwtSubjectClaim(token: String): String? {
+            val parts = token.split('.')
+            if (parts.size != 3) return null
+            val payloadBytes = decodeBase64Url(parts[1]) ?: return null
+            val payloadJson = runCatching {
+                defaultJson().decodeFromString(
+                    kotlinx.serialization.json.JsonObject.serializer(),
+                    payloadBytes.decodeToString(),
+                )
+            }.getOrNull() ?: return null
+            val subElement = payloadJson["sub"] as? kotlinx.serialization.json.JsonPrimitive ?: return null
+            return if (subElement.isString) subElement.content.trim().takeIf { it.isNotEmpty() } else null
+        }
+
+        private fun decodeBase64Url(encoded: String): ByteArray? {
+            if (encoded.isEmpty()) return null
+            val out = ByteArrayOutputStream((encoded.length * 3) / 4 + 1)
+            var buffer = 0
+            var bits = 0
+            for (ch in encoded) {
+                val value = when (ch) {
+                    in 'A'..'Z' -> ch - 'A'
+                    in 'a'..'z' -> ch - 'a' + 26
+                    in '0'..'9' -> ch - '0' + 52
+                    '-', '+' -> 62
+                    '_', '/' -> 63
+                    '=' -> break
+                    else -> return null
+                }
+                buffer = (buffer shl 6) or value
+                bits += 6
+                if (bits >= 8) {
+                    bits -= 8
+                    out.write((buffer shr bits) and 0xFF)
+                }
+            }
+            return out.toByteArray()
+        }
 
         internal fun computeBackoffMs(attempt: Int): Long {
             val clampedShift = attempt.coerceIn(0, 5)

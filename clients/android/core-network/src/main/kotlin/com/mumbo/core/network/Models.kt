@@ -282,8 +282,8 @@ data class PresenceResponse(
  */
 @Serializable
 data class PublicEvent(
-    val id: Long,
-    val timestamp: String,
+    val id: Long = 0L,
+    val timestamp: String = "",
     val type: String,
     @SerialName("channel_id")
     val channelId: String? = null,
@@ -298,6 +298,7 @@ data class PublicEvent(
     val message: MessageDto? = null,
     @SerialName("read_cursor")
     val readCursor: ReadCursorUpdatedPayload? = null,
+    val typing: TypingUpdatedPayload? = null,
 ) {
     companion object {
         const val TYPE_CHANNEL_CREATED = "channel_created"
@@ -307,6 +308,7 @@ data class PublicEvent(
         const val TYPE_MESSAGE_CREATED = "message_created"
         const val TYPE_DIRECT_MESSAGE_CREATED = "direct_message_created"
         const val TYPE_READ_CURSOR_UPDATED = "read_cursor_updated"
+        const val TYPE_TYPING_UPDATED = "typing_updated"
         const val TYPE_LIVE_STREAM_STARTED = "live_stream_started"
         const val TYPE_LIVE_STREAM_UPDATED = "live_stream_updated"
         const val TYPE_LIVE_STREAM_ENDED = "live_stream_ended"
@@ -932,6 +934,76 @@ data class ReadCursorUpdatedEvent(
     @SerialName("read_cursor")
     val readCursor: ReadCursorUpdatedPayload,
 )
+
+/**
+ * Request body for `POST /api/v1/channels/{id}/typing` and
+ * `POST /api/v1/direct-messages/{identity}/typing`.
+ */
+@Serializable
+data class SetTypingRequest(
+    @SerialName("is_typing")
+    val isTyping: Boolean? = true,
+)
+
+/**
+ * Response body from `POST /api/v1/channels/{id}/typing` and
+ * `POST /api/v1/direct-messages/{identity}/typing`.
+ */
+@Serializable
+data class TypingStatusResponse(
+    val scope: String,
+    @SerialName("channel_id")
+    val channelId: String? = null,
+    @SerialName("peer_identity")
+    val peerIdentity: String? = null,
+    val identity: String,
+    @SerialName("is_typing")
+    val isTyping: Boolean,
+    @SerialName("expires_at")
+    val expiresAt: String? = null,
+) {
+    override fun toString(): String =
+        if (scope == "direct") {
+            "TypingStatusResponse(scope=direct, <redacted>)"
+        } else {
+            "TypingStatusResponse(scope=$scope, channelId=$channelId, identity=$identity, " +
+                "isTyping=$isTyping, expiresAt=$expiresAt)"
+        }
+}
+
+/**
+ * Ephemeral SSE `typing_updated` payload (`typ-1`).
+ * Redacts all identifying fields in [toString] when `scope == "direct"`.
+ */
+@Serializable
+data class TypingUpdatedPayload(
+    val scope: String,
+    val identity: String,
+    @SerialName("channel_id")
+    val channelId: String? = null,
+    @SerialName("peer_identity")
+    val peerIdentity: String? = null,
+    @SerialName("is_typing")
+    val isTyping: Boolean,
+    @SerialName("expires_at")
+    val expiresAt: String? = null,
+    @SerialName("updated_at")
+    val updatedAt: String = "",
+    @SerialName("display_name")
+    val displayName: String? = null,
+    @SerialName("has_avatar")
+    val hasAvatar: Boolean? = null,
+    @SerialName("avatar_etag")
+    val avatarEtag: String? = null,
+) {
+    override fun toString(): String =
+        if (scope == "direct") {
+            "TypingUpdatedPayload(scope=direct, <redacted>)"
+        } else {
+            "TypingUpdatedPayload(scope=$scope, identity=$identity, channelId=$channelId, " +
+                "isTyping=$isTyping, expiresAt=$expiresAt, updatedAt=$updatedAt)"
+        }
+}
 
 @Serializable
 data class MessageListResponse(

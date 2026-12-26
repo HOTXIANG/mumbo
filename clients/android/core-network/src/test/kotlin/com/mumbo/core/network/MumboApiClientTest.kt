@@ -734,4 +734,124 @@ class MumboApiClientTest {
         assertTrue(warmed)
         assertEquals(beforeCount, server.requestCount)
     }
+
+    @Test
+    fun `setChannelTyping posts to channel typing endpoint with Bearer auth`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "scope": "channel",
+                      "channel_id": "lobby",
+                      "identity": "alice",
+                      "is_typing": true,
+                      "expires_at": "2026-12-26T09:00:06Z"
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        val response = client.setChannelTyping(
+            channelId = "lobby",
+            isTyping = true,
+            bearerToken = "jwt-channel-token",
+        )
+        assertEquals("channel", response.scope)
+        assertEquals("lobby", response.channelId)
+        assertEquals("alice", response.identity)
+        assertTrue(response.isTyping)
+        assertEquals("2026-12-26T09:00:06Z", response.expiresAt)
+
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals("/api/v1/channels/lobby/typing", req.path)
+        assertEquals("Bearer jwt-channel-token", req.getHeader("Authorization"))
+        assertTrue(req.body.readUtf8().contains("\"is_typing\":true"))
+    }
+
+    @Test
+    fun `setDirectTyping enforces no-store redacts toString and rejects blank or self`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "scope": "direct",
+                      "peer_identity": "bob",
+                      "identity": "alice",
+                      "is_typing": false
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        val response = client.setDirectTyping(
+            peerIdentity = "bob",
+            isTyping = false,
+            bearerToken = "jwt-dm-token",
+            selfIdentity = "alice",
+        )
+        assertEquals("direct", response.scope)
+        assertFalse(response.isTyping)
+        assertTrue(response.toString().contains("<redacted>"))
+        assertFalse(response.toString().contains("bob"))
+
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals("/api/v1/direct-messages/bob/typing", req.path)
+        assertEquals("Bearer jwt-dm-token", req.getHeader("Authorization"))
+        assertEquals("no-store", req.getHeader("Cache-Control"))
+        assertTrue(req.body.readUtf8().contains("\"is_typing\":false"))
+
+        // Explicit self rejection.
+        try {
+            client.setDirectTyping("alice", true, "jwt-dm-token", selfIdentity = "alice")
+            fail("Expected IllegalArgumentException for self direct typing")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+
+        // JWT `sub` claim self rejection when selfIdentity omitted.
+        // Payload: {"sub":"alice"} base64url = eyJzdWIiOiJhbGljZSJ9
+        val fakeSelfJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.sig"
+        try {
+            client.setDirectTyping("alice", true, fakeSelfJwt)
+            fail("Expected IllegalArgumentException for JWT sub self direct typing")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+
+        // Blank peer rejection.
+        try {
+            client.setDirectTyping("   ", true, "jwt-dm-token")
+            fail("Expected IllegalArgumentException for blank peer")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun `TypingUpdatedPayload redacts direct fields in toString`() {
+        val dmPayload = TypingUpdatedPayload(
+            scope = "direct",
+            identity = "secret-sender",
+            peerIdentity = "secret-peer",
+            isTyping = true,
+            expiresAt = "2026-12-26T09:00:06Z",
+            updatedAt = "2026-12-26T09:00:00Z",
+            displayName = "Secret Name",
+            hasAvatar = true,
+            avatarEtag = "etag-123",
+        )
+        val rendered = dmPayload.toString()
+        assertTrue(rendered.contains("<redacted>"))
+        assertFalse(rendered.contains("secret-sender"))
+        assertFalse(rendered.contains("secret-peer"))
+        assertFalse(rendered.contains("Secret Name"))
+    }
 }

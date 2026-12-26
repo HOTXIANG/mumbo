@@ -181,6 +181,10 @@ object NeoMumbleTokens {
     val IMessageTypingDotDiameter: Dp = 6.5.dp
     val IMessageTypingDotSpacing: Dp = 4.dp
     val IMessageTypingDotWaveOffset: Dp = (-3.5).dp
+    val IMessageTypingMiniAvatarSize: Dp = 18.dp
+    val IMessageTypingMiniAvatarOverlap: Dp = (-4).dp
+    val IMessageTypingMiniAvatarRingWidth: Dp = 1.5.dp
+    const val IMessageTypingMaxVisibleAvatars: Int = 3
     val IMessageScrollToBottomSize: Dp = 36.dp
     const val IMessageStackMaxLayers: Int = 4
     val IMessageStackCornerRadius: Dp = 18.dp
