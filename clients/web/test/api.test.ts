@@ -11,6 +11,7 @@ import {
   hasEffectiveMovePermission,
   isValidMumboRpcMethod,
   isValidMumboTopic,
+  parseServerTimingHeader,
 } from "../src/index.ts";
 import type {
   AudioProfilePreset,
@@ -817,4 +818,74 @@ test("MumboAPIClient adminMoveParticipant posts clean payload with header-only B
   assert.equal(requests[0].url.includes(adminToken), false);
   const body = JSON.parse(requests[0].body ?? "{}") as Record<string, unknown>;
   assert.deepEqual(body, { target_channel_id: "ops", reason: "Mod move" });
+});
+
+test("parseServerTimingHeader parses only numeric known stages and ignores untrusted text", () => {
+  assert.deepEqual(
+    parseServerTimingHeader("acl;dur=0.2, conflict;dur=0.4, mint;dur=1.1"),
+    { acl_ms: 0.2, conflict_ms: 0.4, mint_ms: 1.1 },
+  );
+  assert.deepEqual(
+    parseServerTimingHeader(
+      'ACL; dur=2, token;dur=9.9;desc="eyJhbGci.secret", conflict;dur=-1, mint;dur=0.5, extra;dur=NaN',
+    ),
+    { acl_ms: 2, mint_ms: 0.5 },
+  );
+  assert.equal(parseServerTimingHeader(null), undefined);
+  assert.equal(parseServerTimingHeader(""), undefined);
+  assert.equal(parseServerTimingHeader("unknown;dur=1.2, mint;dur=Infinity"), undefined);
+  assert.equal(parseServerTimingHeader("acl;dur=-0.1, conflict;dur=abc"), undefined);
+});
+
+test("MumboAPIClient requestJoinToken attaches redacted Server-Timing when present and omits when absent", async () => {
+  let includeHeader = true;
+  const { fetchImpl } = createMockFetch(() =>
+    new Response(
+      JSON.stringify({
+        url: "wss://lk.example.com",
+        token: "secret-jwt-value",
+        channel_id: "gen",
+        room_name: "mumbo-gen",
+        identity: "alice",
+        display_name: "Alice",
+        expires_at: "2026-12-26T00:00:00Z",
+      }),
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          ...(includeHeader
+            ? { "Server-Timing": "acl;dur=0.3, conflict;dur=1.2, mint;dur=0.8" }
+            : {}),
+        },
+      },
+    ),
+  );
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+
+  const withTiming = await client.requestJoinToken("gen", { identity: "alice" });
+  assert.deepEqual(withTiming.server_timing, { acl_ms: 0.3, conflict_ms: 1.2, mint_ms: 0.8 });
+
+  includeHeader = false;
+  const withoutTiming = await client.requestJoinToken("gen", { identity: "alice" });
+  assert.equal("server_timing" in withoutTiming, false);
+});
+
+test("MumboAPIClient getServerInfo tolerates missing livekit_url on legacy servers", async () => {
+  const { fetchImpl } = createMockFetch(() =>
+    new Response(
+      JSON.stringify({
+        name: "Legacy Mumbo",
+        version: "0.0.9",
+        protocol_version: "1",
+        root_channel_id: "root",
+        channel_count: 1,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+  const info = await client.getServerInfo();
+  assert.equal(info.name, "Legacy Mumbo");
+  assert.equal(info.livekit_url, undefined);
 });

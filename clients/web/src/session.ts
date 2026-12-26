@@ -149,8 +149,13 @@ function normalizeJoinParams(params: WebVoiceJoinParams): WebVoiceJoinParams {
  * - PTT transmit gating (muted while PTT is released in `"ptt"` mode),
  * - generation-guarded async transitions and token redaction on errors.
  */
+export interface MumboWebSessionControllerOptions {
+  onMediaPublishError?: (message: string) => void;
+}
+
 export class MumboWebSessionController {
   private readonly transport: WebVoiceTransport;
+  private readonly onMediaPublishError?: (message: string) => void;
   private readonly listeners = new Set<(snapshot: WebVoiceSessionSnapshot) => void>();
   private readonly unsubscribeTransport?: () => void;
 
@@ -168,8 +173,9 @@ export class MumboWebSessionController {
   private readonly inFlightSecrets = new Map<number, readonly string[]>();
   private readonly inFlightDisconnects = new Set<number>();
 
-  constructor(transport: WebVoiceTransport) {
+  constructor(transport: WebVoiceTransport, options?: MumboWebSessionControllerOptions) {
     this.transport = transport;
+    this.onMediaPublishError = options?.onMediaPublishError;
     if (typeof transport.subscribe === "function") {
       this.unsubscribeTransport = transport.subscribe((snapshot) => {
         this.handleTransportSnapshot(snapshot);
@@ -206,7 +212,8 @@ export class MumboWebSessionController {
   async connect(params: WebVoiceJoinParams): Promise<WebVoiceSessionSnapshot> {
     const normalized = normalizeJoinParams(params);
     const generation = ++this.connectGeneration;
-    this.inFlightSecrets.set(generation, [params.token, normalized.token]);
+    const secrets = [params.token, normalized.token];
+    this.inFlightSecrets.set(generation, secrets);
 
     this.channelId = normalized.channel_id;
     this.roomName = normalized.room_name;
@@ -215,33 +222,21 @@ export class MumboWebSessionController {
     this.connectionState = { status: "connecting", room_name: normalized.room_name };
     this.emit();
 
+    let delegatedSecretCleanup = false;
     try {
       await this.transport.connect(normalized);
       if (generation !== this.connectGeneration) {
         return this.getSnapshot();
       }
 
-      const effectiveMuted = this.computeEffectiveMuted();
-      this.isMuted = effectiveMuted;
-
-      const transportSnap = this.transport.getSnapshot();
-      if (transportSnap.is_deafened !== this.isDeafened) {
-        await this.transport.setDeafened(this.isDeafened);
-        if (generation !== this.connectGeneration) {
-          return this.getSnapshot();
-        }
-      }
-      const refreshedMuted = this.computeEffectiveMuted();
-      this.isMuted = refreshedMuted;
-      if (this.transport.getSnapshot().is_muted !== refreshedMuted) {
-        await this.transport.setMuted(refreshedMuted);
-        if (generation !== this.connectGeneration) {
-          return this.getSnapshot();
-        }
-      }
-
+      this.isMuted = this.computeEffectiveMuted();
       this.connectionState = { status: "connected", room_name: normalized.room_name };
       this.emit();
+
+      // Apply initial deafen/mute (which triggers setMicrophoneEnabled) concurrently
+      // under generation guard so mic acquisition never blocks connected state.
+      delegatedSecretCleanup = true;
+      void this.syncInitialMediaState(generation, secrets);
       return this.getSnapshot();
     } catch (err) {
       const rawMessage = err instanceof Error ? err.message : String(err);
@@ -251,6 +246,50 @@ export class MumboWebSessionController {
         this.emit();
       }
       throw new Error(safeMessage);
+    } finally {
+      if (!delegatedSecretCleanup) {
+        this.inFlightSecrets.delete(generation);
+      }
+    }
+  }
+
+  private async syncInitialMediaState(
+    generation: number,
+    secrets: readonly string[],
+  ): Promise<void> {
+    let attemptingUnmute = false;
+    try {
+      const transportSnap = this.transport.getSnapshot();
+      if (transportSnap.is_deafened !== this.isDeafened) {
+        await this.transport.setDeafened(this.isDeafened);
+        if (generation !== this.connectGeneration) {
+          return;
+        }
+      }
+      const refreshedMuted = this.computeEffectiveMuted();
+      this.isMuted = refreshedMuted;
+      if (this.transport.getSnapshot().is_muted !== refreshedMuted) {
+        attemptingUnmute = !refreshedMuted;
+        await this.transport.setMuted(refreshedMuted);
+        if (generation !== this.connectGeneration) {
+          return;
+        }
+      }
+      this.emit();
+    } catch (err) {
+      if (generation !== this.connectGeneration) {
+        return;
+      }
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const safeMessage = redactSensitiveMessage(rawMessage, [
+        ...secrets,
+        ...this.collectInFlightSecrets(),
+      ]);
+      if (attemptingUnmute) {
+        this.isMuted = true;
+        this.emit();
+      }
+      this.onMediaPublishError?.(safeMessage);
     } finally {
       this.inFlightSecrets.delete(generation);
     }

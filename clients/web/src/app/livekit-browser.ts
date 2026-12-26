@@ -169,6 +169,13 @@ export function createBrowserLiveKitRoomFactory(): LiveKitRoomFactory {
         get remoteParticipants() {
           return room.remoteParticipants as unknown as LiveKitRoomLike["remoteParticipants"];
         },
+        async prepareConnection(url: string, token?: string): Promise<void> {
+          if (token !== undefined) {
+            await room.prepareConnection(url, token);
+          } else {
+            await room.prepareConnection(url);
+          }
+        },
         async connect(
           url: string,
           token: string,
@@ -179,11 +186,10 @@ export function createBrowserLiveKitRoomFactory(): LiveKitRoomFactory {
           await room.connect(url, token, {
             autoSubscribe: connectOptions?.autoSubscribe ?? true,
           });
-          try {
-            await room.startAudio();
-          } catch {
+          // Fire-and-forget so browser autoplay restrictions never block connected state.
+          void room.startAudio().catch(() => {
             // Browser autoplay policy may require a subsequent user gesture.
-          }
+          });
         },
         async disconnect(stopTracks?: boolean): Promise<void> {
           audioHost.clear();
