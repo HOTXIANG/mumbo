@@ -238,6 +238,10 @@ public struct IMessagePhotoStackView: View {
     public let onDragActiveChange: ((Bool) -> Void)?
     public let onInteractionLockChange: ((Bool) -> Void)?
     public let loadData: ((String, MumboAttachmentVariant) async throws -> Data)?
+    public let onLoadLivePhotoVideo: ((String) async throws -> Data)?
+    public let isVoiceCallActive: Bool
+    public let isAudioOutputMuted: Bool
+    public let retentionPolicy: MumboRetentionPolicy?
     public let onOpenQuickLook: (([String], Int) -> Void)?
 
     @State private var stackState: IMessagePhotoStackState
@@ -249,7 +253,14 @@ public struct IMessagePhotoStackView: View {
     @State private var upgradedOriginalIDs: Set<String> = []
     @State private var originalStates: [String: MumboOriginalDownloadState] = [:]
     @State private var failedIDs: Set<String> = []
+    @State private var expiredIDs: Set<String> = []
+    @State private var detectedHDRIDs: Set<String> = []
     @State private var loadingIDs: Set<String> = []
+    @State private var activeLivePlaybackID: String?
+    @State private var liveVideoURLs: [String: URL] = [:]
+    @State private var livePlaybackStates: [String: MumboLivePhotoPlaybackState] = [:]
+    @State private var liveLoadTasks: [String: Task<Void, Never>] = [:]
+    @State private var liveLoadTaskTokens: [String: UUID] = [:]
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
@@ -271,6 +282,10 @@ public struct IMessagePhotoStackView: View {
         onDragActiveChange: ((Bool) -> Void)? = nil,
         onInteractionLockChange: ((Bool) -> Void)? = nil,
         loadData: ((String, MumboAttachmentVariant) async throws -> Data)? = nil,
+        onLoadLivePhotoVideo: ((String) async throws -> Data)? = nil,
+        isVoiceCallActive: Bool = false,
+        isAudioOutputMuted: Bool = false,
+        retentionPolicy: MumboRetentionPolicy? = nil,
         onOpenQuickLook: (([String], Int) -> Void)? = nil
     ) {
         self.attachmentIDs = attachmentIDs
@@ -286,6 +301,10 @@ public struct IMessagePhotoStackView: View {
         self.onDragActiveChange = onDragActiveChange
         self.onInteractionLockChange = onInteractionLockChange
         self.loadData = loadData
+        self.onLoadLivePhotoVideo = onLoadLivePhotoVideo
+        self.isVoiceCallActive = isVoiceCallActive
+        self.isAudioOutputMuted = isAudioOutputMuted
+        self.retentionPolicy = retentionPolicy
         self.onOpenQuickLook = onOpenQuickLook
         self._stackState = State(
             initialValue: IMessagePhotoStackState(
@@ -392,9 +411,13 @@ public struct IMessagePhotoStackView: View {
         }()
         let isOpening = (openingAttachmentID == attachmentID)
         let origState = originalState(for: attachmentID)
-        let isBlockedDownloading = isOpenBlockedByDownload(for: attachmentID)
+        let expired = isExpired(for: attachmentID)
+        let isBlocked = isOpenBlockedByDownload(for: attachmentID) || expired
+        let hdr = isHDR(for: attachmentID)
+        let live = isLivePhoto(for: attachmentID)
+        let isPlayingLive = isLivePlaybackActive(for: attachmentID)
         let placesTailOnRight = shape.placesTailOnPhysicalRight
-        let tailGradientColors = showsTail
+        let tailGradientColors = (showsTail && !expired)
             ? MumboImageCornerColorSampler.shared.colors(
                 for: attachmentID,
                 image: image,
@@ -406,7 +429,7 @@ public struct IMessagePhotoStackView: View {
             handleCardPrimaryAction(attachmentID: attachmentID, at: 0)
         } label: {
             ZStack {
-                if showsTail {
+                if showsTail && !expired {
                     shape.fill(
                         LinearGradient(
                             colors: tailGradientColors,
@@ -416,9 +439,24 @@ public struct IMessagePhotoStackView: View {
                     )
                 }
 
-                if let image {
+                if expired {
+                    MumboExpiredMediaPlaceholderView(
+                        retentionPolicy: retentionPolicy,
+                        isCompact: cardSize.width < 180 || cardSize.height < 140
+                    )
+                    .frame(width: cardSize.width, height: cardSize.height)
+                } else if isPlayingLive, let videoURL = liveVideoURLs[attachmentID] {
+                    MumboInlineLiveVideoPlayerView(
+                        fileURL: videoURL,
+                        isMuted: isLiveMuted(for: attachmentID),
+                        videoGravity: .resizeAspectFill
+                    )
+                    .frame(width: cardSize.width, height: cardSize.height)
+                    .transition(.opacity)
+                } else if let image {
                     Image(platformImage: image)
                         .resizable()
+                        .allowedDynamicRange(hdr ? .high : .standard)
                         .scaledToFit()
                         .frame(width: cardSize.width, height: cardSize.height)
                 } else if failedIDs.contains(attachmentID) {
@@ -431,7 +469,7 @@ public struct IMessagePhotoStackView: View {
                         .background(.ultraThinMaterial)
                 }
 
-                if isOpening {
+                if isOpening && !expired {
                     Color.black.opacity(0.28)
                     ProgressView()
                         .tint(.white)
@@ -452,7 +490,7 @@ public struct IMessagePhotoStackView: View {
                 y: 2
             )
             .background {
-                if let frameStore {
+                if !expired, let frameStore {
                     QuickLookThumbnailFrameProbe(
                         attachmentID: attachmentID,
                         frameStore: frameStore
@@ -462,9 +500,32 @@ public struct IMessagePhotoStackView: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(isOpening || isBlockedDownloading)
+        .disabled(isOpening || isBlocked)
+        .overlay(alignment: .topLeading) {
+            if !expired && live {
+                MumboLiveBadgePill(isPlaying: isPlayingLive, isCompact: false)
+                    .padding(8)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if !expired && hdr {
+                MumboHDRBadgePill(isCompact: false)
+                    .padding(8)
+            }
+        }
+        .overlay(alignment: .bottomLeading) {
+            if !expired && live && isPlayingLive && liveVideoURLs[attachmentID] != nil {
+                MumboLiveAudioToggleButton(
+                    isMuted: isLiveMuted(for: attachmentID),
+                    isCompact: false
+                ) {
+                    toggleLiveAudio(for: attachmentID)
+                }
+                .padding(8)
+            }
+        }
         .overlay(alignment: .bottomTrailing) {
-            if shouldShowOriginalBadge(for: attachmentID) && !isOpening {
+            if !expired && shouldShowOriginalBadge(for: attachmentID) && !isOpening {
                 MumboOriginalDownloadBadge(
                     state: origState,
                     isCompact: false,
@@ -478,27 +539,52 @@ public struct IMessagePhotoStackView: View {
         .onHover { hovering in
             onHoverChange?(attachmentID, hovering)
             onInteractionLockChange?(hovering)
+            if live && !expired {
+                if hovering {
+                    beginLivePlayback(for: attachmentID, isHoverTriggered: true)
+                } else {
+                    endLivePlayback(for: attachmentID)
+                }
+            }
         }
+        #else
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.35)
+                .onEnded { _ in
+                    guard live && !expired else { return }
+                    triggerSelectionHaptic()
+                    if isPlayingLive {
+                        endLivePlayback(for: attachmentID)
+                    } else {
+                        beginLivePlayback(for: attachmentID, isHoverTriggered: false)
+                    }
+                }
+        )
         #endif
         .onAppear {
-            if let image {
+            if let image, !expired {
                 frameStore?.updateImage(attachmentID: attachmentID, image: image)
             }
+        }
+        .onDisappear {
+            endLivePlayback(for: attachmentID)
         }
         .task(id: "\(attachmentID)-\(Int(cardSize.width))x\(Int(cardSize.height))-\(Int(MumboRetinaDecodeTarget.normalizedScale(displayScale) * 10))") {
             await loadThumbnailIfNeeded(attachmentID, logicalSize: cardSize)
         }
         .contextMenu {
-            Button {
-                copyImageToPasteboard(attachmentID: attachmentID)
-            } label: {
-                Label("Copy Image", systemImage: "doc.on.doc")
-            }
-            if !isOpening && !isBlockedDownloading {
+            if !expired {
                 Button {
-                    openQuickLook(at: 0)
+                    copyImageToPasteboard(attachmentID: attachmentID)
                 } label: {
-                    Label("Open in Quick Look", systemImage: "eye")
+                    Label("Copy Image", systemImage: "doc.on.doc")
+                }
+                if !isOpening && !isBlocked {
+                    Button {
+                        openQuickLook(at: 0)
+                    } label: {
+                        Label("Open in Quick Look", systemImage: "eye")
+                    }
                 }
             }
         }
@@ -606,14 +692,24 @@ public struct IMessagePhotoStackView: View {
             height: cardSize.height + IMessagePhotoStackMetrics.stackVerticalMargin * 2
         )
         .overlay(alignment: .topLeading) {
-            badgeCapsule
-                .padding(.top, IMessagePhotoStackMetrics.stackVerticalMargin + 8)
-                .padding(.leading, IMessagePhotoStackMetrics.stackHorizontalMargin + 8)
+            HStack(spacing: 4) {
+                badgeCapsule
+                if let activeID, !isExpired(for: activeID), isLivePhoto(for: activeID) {
+                    MumboLiveBadgePill(isPlaying: isLivePlaybackActive(for: activeID), isCompact: true)
+                }
+            }
+            .padding(.top, IMessagePhotoStackMetrics.stackVerticalMargin + 8)
+            .padding(.leading, IMessagePhotoStackMetrics.stackHorizontalMargin + 8)
         }
         .overlay(alignment: .topTrailing) {
-            modeToggleButton(overPhoto: true)
-                .padding(.top, IMessagePhotoStackMetrics.stackVerticalMargin + 8)
-                .padding(.trailing, IMessagePhotoStackMetrics.stackHorizontalMargin + 8)
+            HStack(spacing: 4) {
+                if let activeID, !isExpired(for: activeID), isHDR(for: activeID) {
+                    MumboHDRBadgePill(isCompact: true)
+                }
+                modeToggleButton(overPhoto: true)
+            }
+            .padding(.top, IMessagePhotoStackMetrics.stackVerticalMargin + 8)
+            .padding(.trailing, IMessagePhotoStackMetrics.stackHorizontalMargin + 8)
         }
         #if os(macOS)
         .overlay(alignment: .leading) {
@@ -727,7 +823,7 @@ public struct IMessagePhotoStackView: View {
                     case .blockedNotReady:
                         retryOriginalDownload(attID)
                         return .handled
-                    case .blockedDownloading, .retryRequired:
+                    case .blockedDownloading, .retryRequired, .blockedExpired:
                         return .handled
                     }
                 }
@@ -749,7 +845,11 @@ public struct IMessagePhotoStackView: View {
         )
         let image = resolvedImage(for: attachmentID)
         let origState = originalState(for: attachmentID)
-        let isBlockedTop = isTopCard && isOpenBlockedByDownload(for: attachmentID)
+        let expired = isExpired(for: attachmentID)
+        let isBlockedTop = isTopCard && (isOpenBlockedByDownload(for: attachmentID) || expired)
+        let hdr = isHDR(for: attachmentID)
+        let live = isLivePhoto(for: attachmentID)
+        let isPlayingLive = isTopCard && isLivePlaybackActive(for: attachmentID)
 
         return Button {
             if isTopCard {
@@ -763,9 +863,24 @@ public struct IMessagePhotoStackView: View {
                     .fill(.regularMaterial)
                     .overlay(shape.fill(Color.systemGray5.opacity(image == nil ? 0.72 : 0.18)))
 
-                if let image {
+                if expired {
+                    MumboExpiredMediaPlaceholderView(
+                        retentionPolicy: retentionPolicy,
+                        isCompact: size.width < 180 || size.height < 140
+                    )
+                    .frame(width: size.width, height: size.height)
+                } else if isPlayingLive, let videoURL = liveVideoURLs[attachmentID] {
+                    MumboInlineLiveVideoPlayerView(
+                        fileURL: videoURL,
+                        isMuted: isLiveMuted(for: attachmentID),
+                        videoGravity: .resizeAspectFill
+                    )
+                    .frame(width: size.width, height: size.height)
+                    .transition(.opacity)
+                } else if let image {
                     Image(platformImage: image)
                         .resizable()
+                        .allowedDynamicRange(hdr ? .high : .standard)
                         .scaledToFill()
                         .frame(width: size.width, height: size.height)
                         .clipped()
@@ -773,7 +888,7 @@ public struct IMessagePhotoStackView: View {
                     placeholderContent(failed: failedIDs.contains(attachmentID))
                 }
 
-                if isOpening {
+                if isOpening && !expired {
                     shape.fill(Color.black.opacity(0.28))
                     ProgressView()
                         .tint(.white)
@@ -794,7 +909,7 @@ public struct IMessagePhotoStackView: View {
                 y: IMessagePhotoStackMetrics.stackShadowYOffset
             )
             .background {
-                if isTopCard, let frameStore {
+                if isTopCard, !expired, let frameStore {
                     QuickLookThumbnailFrameProbe(
                         attachmentID: attachmentID,
                         frameStore: frameStore,
@@ -807,8 +922,19 @@ public struct IMessagePhotoStackView: View {
         }
         .buttonStyle(.plain)
         .disabled(isOpening || isBlockedTop)
+        .overlay(alignment: .bottomLeading) {
+            if isTopCard && !expired && live && isPlayingLive && liveVideoURLs[attachmentID] != nil {
+                MumboLiveAudioToggleButton(
+                    isMuted: isLiveMuted(for: attachmentID),
+                    isCompact: true
+                ) {
+                    toggleLiveAudio(for: attachmentID)
+                }
+                .padding(8)
+            }
+        }
         .overlay(alignment: .bottomTrailing) {
-            if isTopCard && shouldShowOriginalBadge(for: attachmentID) && !isOpening {
+            if isTopCard && !expired && shouldShowOriginalBadge(for: attachmentID) && !isOpening {
                 MumboOriginalDownloadBadge(
                     state: origState,
                     isCompact: false,
@@ -860,7 +986,11 @@ public struct IMessagePhotoStackView: View {
         let image = resolvedImage(for: attachmentID)
         let isOpening = (openingAttachmentID == attachmentID)
         let origState = originalState(for: attachmentID)
-        let isBlockedDownloading = isOpenBlockedByDownload(for: attachmentID)
+        let expired = isExpired(for: attachmentID)
+        let isBlocked = isOpenBlockedByDownload(for: attachmentID) || expired
+        let hdr = isHDR(for: attachmentID)
+        let live = isLivePhoto(for: attachmentID)
+        let isPlayingLive = isLivePlaybackActive(for: attachmentID)
 
         return Button {
             handleCardPrimaryAction(attachmentID: attachmentID, at: index)
@@ -870,9 +1000,29 @@ public struct IMessagePhotoStackView: View {
                     .fill(.regularMaterial)
                     .overlay(shape.fill(Color.systemGray5.opacity(image == nil ? 0.72 : 0.18)))
 
-                if let image {
+                if expired {
+                    MumboExpiredMediaPlaceholderView(
+                        retentionPolicy: retentionPolicy,
+                        isCompact: true
+                    )
+                    .frame(
+                        width: IMessagePhotoStackMetrics.gridTileWidth,
+                        height: IMessagePhotoStackMetrics.gridTileHeight
+                    )
+                } else if isPlayingLive, let videoURL = liveVideoURLs[attachmentID] {
+                    MumboInlineLiveVideoPlayerView(
+                        fileURL: videoURL,
+                        isMuted: isLiveMuted(for: attachmentID),
+                        videoGravity: .resizeAspectFill
+                    )
+                    .frame(
+                        width: IMessagePhotoStackMetrics.gridTileWidth,
+                        height: IMessagePhotoStackMetrics.gridTileHeight
+                    )
+                } else if let image {
                     Image(platformImage: image)
                         .resizable()
+                        .allowedDynamicRange(hdr ? .high : .standard)
                         .scaledToFill()
                         .frame(
                             width: IMessagePhotoStackMetrics.gridTileWidth,
@@ -883,7 +1033,7 @@ public struct IMessagePhotoStackView: View {
                     placeholderContent(failed: failedIDs.contains(attachmentID))
                 }
 
-                if isOpening {
+                if isOpening && !expired {
                     shape.fill(Color.black.opacity(0.28))
                     ProgressView()
                         .tint(.white)
@@ -907,7 +1057,7 @@ public struct IMessagePhotoStackView: View {
                 y: 2
             )
             .background {
-                if let frameStore {
+                if !expired, let frameStore {
                     QuickLookThumbnailFrameProbe(
                         attachmentID: attachmentID,
                         frameStore: frameStore
@@ -918,9 +1068,32 @@ public struct IMessagePhotoStackView: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(isOpening || isBlockedDownloading)
+        .disabled(isOpening || isBlocked)
+        .overlay(alignment: .topLeading) {
+            if !expired && live {
+                MumboLiveBadgePill(isPlaying: isPlayingLive, isCompact: true)
+                    .padding(6)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if !expired && hdr {
+                MumboHDRBadgePill(isCompact: true)
+                    .padding(6)
+            }
+        }
+        .overlay(alignment: .bottomLeading) {
+            if !expired && live && isPlayingLive && liveVideoURLs[attachmentID] != nil {
+                MumboLiveAudioToggleButton(
+                    isMuted: isLiveMuted(for: attachmentID),
+                    isCompact: true
+                ) {
+                    toggleLiveAudio(for: attachmentID)
+                }
+                .padding(6)
+            }
+        }
         .overlay(alignment: .bottomTrailing) {
-            if shouldShowOriginalBadge(for: attachmentID) && !isOpening {
+            if !expired && shouldShowOriginalBadge(for: attachmentID) && !isOpening {
                 MumboOriginalDownloadBadge(
                     state: origState,
                     isCompact: true,
@@ -934,24 +1107,36 @@ public struct IMessagePhotoStackView: View {
         .onHover { hovering in
             onHoverChange?(attachmentID, hovering)
             onInteractionLockChange?(hovering)
+            if live && !expired {
+                if hovering {
+                    beginLivePlayback(for: attachmentID, isHoverTriggered: true)
+                } else {
+                    endLivePlayback(for: attachmentID)
+                }
+            }
         }
         #endif
+        .onDisappear {
+            endLivePlayback(for: attachmentID)
+        }
         .accessibilityLabel(gridTileAccessibilityLabel(index: index, state: origState))
         .accessibilityHint(quickLookAccessibilityHint(for: attachmentID))
         .contextMenu {
-            Button {
-                copyImageToPasteboard(attachmentID: attachmentID)
-            } label: {
-                Label("Copy Image", systemImage: "doc.on.doc")
-            }
-            if !isOpening && !isBlockedDownloading {
+            if !expired {
                 Button {
-                    openQuickLook(at: index)
+                    copyImageToPasteboard(attachmentID: attachmentID)
                 } label: {
-                    Label("Open in Quick Look", systemImage: "eye")
+                    Label("Copy Image", systemImage: "doc.on.doc")
                 }
+                if !isOpening && !isBlocked {
+                    Button {
+                        openQuickLook(at: index)
+                    } label: {
+                        Label("Open in Quick Look", systemImage: "eye")
+                    }
+                }
+                Divider()
             }
-            Divider()
             Button {
                 toggleLayoutMode()
             } label: {
@@ -1187,7 +1372,107 @@ public struct IMessagePhotoStackView: View {
 
     private func isOpenBlockedByDownload(for attachmentID: String) -> Bool {
         guard shouldUseEagerCacheGate else { return false }
-        return originalState(for: attachmentID).isDownloading
+        let state = originalState(for: attachmentID)
+        return state.isDownloading || state.isExpired
+    }
+
+    private func isExpired(for attachmentID: String) -> Bool {
+        expiredIDs.contains(attachmentID) || originalState(for: attachmentID).isExpired
+    }
+
+    private func isHDR(for attachmentID: String) -> Bool {
+        attachmentsByID[attachmentID]?.isHDREnabled == true || detectedHDRIDs.contains(attachmentID)
+    }
+
+    private func isLivePhoto(for attachmentID: String) -> Bool {
+        attachmentsByID[attachmentID]?.isLivePhoto == true
+    }
+
+    private func isLivePlaybackActive(for attachmentID: String) -> Bool {
+        activeLivePlaybackID == attachmentID && livePlaybackStates[attachmentID]?.isPlaying == true
+    }
+
+    private func isLiveMuted(for attachmentID: String) -> Bool {
+        livePlaybackStates[attachmentID]?.isMuted
+            ?? MumboLivePhotoPlaybackPolicy.defaultMuted(
+                isVoiceCallActive: isVoiceCallActive,
+                isAudioOutputMuted: isAudioOutputMuted,
+                isHoverTriggered: true
+            )
+    }
+
+    private func toggleLiveAudio(for attachmentID: String) {
+        var state = livePlaybackStates[attachmentID] ?? MumboLivePhotoPlaybackState()
+        state.toggleAudio()
+        livePlaybackStates[attachmentID] = state
+    }
+
+    private func beginLivePlayback(for attachmentID: String, isHoverTriggered: Bool) {
+        guard isLivePhoto(for: attachmentID), !isExpired(for: attachmentID) else { return }
+        if let previous = activeLivePlaybackID, previous != attachmentID {
+            endLivePlayback(for: previous)
+        }
+        activeLivePlaybackID = attachmentID
+        var state = livePlaybackStates[attachmentID] ?? MumboLivePhotoPlaybackState()
+        state.beginPlayback(
+            isVoiceCallActive: isVoiceCallActive,
+            isAudioOutputMuted: isAudioOutputMuted,
+            isHoverTriggered: isHoverTriggered
+        )
+        livePlaybackStates[attachmentID] = state
+        if liveVideoURLs[attachmentID] != nil { return }
+        guard let onLoadLivePhotoVideo else { return }
+        liveLoadTasks[attachmentID]?.cancel()
+        let taskToken = UUID()
+        liveLoadTaskTokens[attachmentID] = taskToken
+        let mimeType = attachmentsByID[attachmentID]?.liveVideoMIMEType
+        liveLoadTasks[attachmentID] = Task { @MainActor in
+            defer {
+                if liveLoadTaskTokens[attachmentID] == taskToken {
+                    liveLoadTaskTokens.removeValue(forKey: attachmentID)
+                    liveLoadTasks.removeValue(forKey: attachmentID)
+                }
+            }
+            do {
+                let data = try await onLoadLivePhotoVideo(attachmentID)
+                guard !Task.isCancelled, liveLoadTaskTokens[attachmentID] == taskToken else { return }
+                let fileURL = try MumboLiveVideoTempStore.shared.writeVideo(
+                    data: data,
+                    attachmentID: attachmentID,
+                    mimeType: mimeType
+                )
+                guard !Task.isCancelled,
+                      activeLivePlaybackID == attachmentID,
+                      liveLoadTaskTokens[attachmentID] == taskToken else {
+                    MumboLiveVideoTempStore.shared.removeVideo(for: attachmentID)
+                    return
+                }
+                liveVideoURLs[attachmentID] = fileURL
+            } catch let apiError as MumboAPIError where apiError.isAttachmentExpired {
+                guard liveLoadTaskTokens[attachmentID] == taskToken else { return }
+                expiredIDs.insert(attachmentID)
+                prefetchCache?.markExpired(attachmentID: attachmentID)
+                endLivePlayback(for: attachmentID)
+            } catch {
+                guard liveLoadTaskTokens[attachmentID] == taskToken else { return }
+                endLivePlayback(for: attachmentID)
+            }
+        }
+    }
+
+    private func endLivePlayback(for attachmentID: String) {
+        liveLoadTasks[attachmentID]?.cancel()
+        liveLoadTasks.removeValue(forKey: attachmentID)
+        liveLoadTaskTokens.removeValue(forKey: attachmentID)
+        var state = livePlaybackStates[attachmentID] ?? MumboLivePhotoPlaybackState()
+        state.endPlayback()
+        livePlaybackStates[attachmentID] = state
+        if activeLivePlaybackID == attachmentID {
+            activeLivePlaybackID = nil
+        }
+        if liveVideoURLs.removeValue(forKey: attachmentID) != nil {
+            MumboLiveVideoTempStore.shared.removeVideo(for: attachmentID)
+        }
     }
 
     private func shouldShowOriginalBadge(for attachmentID: String) -> Bool {
@@ -1195,12 +1480,15 @@ public struct IMessagePhotoStackView: View {
         switch originalState(for: attachmentID) {
         case .downloading, .failed:
             return true
-        case .idle, .ready:
+        case .idle, .ready, .expired:
             return false
         }
     }
 
     private func handleCardPrimaryAction(attachmentID: String, at index: Int) {
+        if isExpired(for: attachmentID) {
+            return
+        }
         guard shouldUseEagerCacheGate else {
             openQuickLook(at: index)
             return
@@ -1210,7 +1498,7 @@ public struct IMessagePhotoStackView: View {
             openQuickLook(at: index)
         case .blockedNotReady, .retryRequired:
             retryOriginalDownload(attachmentID)
-        case .blockedDownloading:
+        case .blockedDownloading, .blockedExpired:
             break
         }
     }
@@ -1271,6 +1559,12 @@ public struct IMessagePhotoStackView: View {
             }
             if case let .ready(fileURL) = change.state {
                 await upgradeToReadyOriginal(change.attachmentID, fileURL: fileURL)
+            } else if case .expired = change.state {
+                expiredIDs.insert(change.attachmentID)
+                failedIDs.remove(change.attachmentID)
+                decodedImages.removeValue(forKey: change.attachmentID)
+                upgradedOriginalIDs.remove(change.attachmentID)
+                endLivePlayback(for: change.attachmentID)
             } else if case .idle = change.state {
                 upgradedOriginalIDs.remove(change.attachmentID)
             }
@@ -1330,23 +1624,31 @@ public struct IMessagePhotoStackView: View {
         }
 
         let decoded = await Task.detached(priority: .utility) {
-            MumboImageIODecoder.decodeThumbnail(
+            let wantsHDR = self.attachmentsByID[attachmentID]?.isHDREnabled == true
+                || MumboImageIODecoder.hasHDRGainMap(at: fileURL, mimeType: mimeType)
+            let img = MumboImageIODecoder.decodeThumbnail(
                 at: fileURL,
                 maxPixelSize: maxPixel,
                 displayScale: scale,
-                mimeType: mimeType
+                mimeType: mimeType,
+                decodeHDR: wantsHDR
             )
+            return (img, wantsHDR)
         }.value
-        guard !Task.isCancelled, let decoded else { return }
-        if let px = MumboImageAspectSizer.pixelSize(of: decoded) {
+        guard !Task.isCancelled else { return }
+        if decoded.1 {
+            detectedHDRIDs.insert(attachmentID)
+        }
+        guard let image = decoded.0 else { return }
+        if let px = MumboImageAspectSizer.pixelSize(of: image) {
             MumboAttachmentDimensionCache.shared.record(px, for: attachmentID)
         }
-        decodedImages[attachmentID] = decoded
+        decodedImages[attachmentID] = image
         upgradedOriginalIDs.insert(attachmentID)
         failedIDs.remove(attachmentID)
-        frameStore?.updateImage(attachmentID: attachmentID, image: decoded)
+        frameStore?.updateImage(attachmentID: attachmentID, image: image)
         prefetchCache?.storeImage(
-            decoded,
+            image,
             attachmentID: attachmentID,
             variant: .original,
             maxPixelSize: maxPixel
@@ -1418,11 +1720,17 @@ public struct IMessagePhotoStackView: View {
             do {
                 let data = try await loadData(attachmentID, .thumb)
                 guard !Task.isCancelled else { return }
+                let wantsHDR = metadata?.isHDREnabled == true
+                    || MumboImageIODecoder.hasHDRGainMap(from: data, mimeType: metadata?.mimeType)
+                if wantsHDR {
+                    detectedHDRIDs.insert(attachmentID)
+                }
                 let decoded = MumboImageIODecoder.decodeThumbnail(
                     from: data,
                     maxPixelSize: maxPixel,
                     displayScale: scale,
-                    mimeType: metadata?.mimeType
+                    mimeType: metadata?.mimeType,
+                    decodeHDR: wantsHDR
                 ) ?? MumboImageCompressor.decodePlatformImage(from: data)
                 if let decoded {
                     if let px = MumboImageAspectSizer.pixelSize(of: decoded) {
@@ -1443,6 +1751,14 @@ public struct IMessagePhotoStackView: View {
                     failedIDs.insert(attachmentID)
                     return
                 }
+            } catch let apiError as MumboAPIError where apiError.isAttachmentExpired {
+                expiredIDs.insert(attachmentID)
+                failedIDs.remove(attachmentID)
+                decodedImages.removeValue(forKey: attachmentID)
+                upgradedOriginalIDs.remove(attachmentID)
+                originalStates[attachmentID] = .expired
+                prefetchCache?.markExpired(attachmentID: attachmentID)
+                return
             } catch {
                 if resolvedImage(for: attachmentID) == nil {
                     failedIDs.insert(attachmentID)
@@ -1480,66 +1796,120 @@ public struct IMessagePhotoStackView: View {
         metadata: MumboAttachment?,
         state: MumboOriginalDownloadState
     ) -> String {
-        let base: String
-        if let metadata, metadata.width > 0, metadata.height > 0 {
-            base = "Image attachment, \(metadata.width) by \(metadata.height)"
+        if state.isExpired {
+            return String(localized: "Media expired")
+        }
+        var parts: [String] = []
+        if metadata?.isLivePhoto == true {
+            parts.append(String(localized: "Live Photo"))
         } else {
-            base = "Image attachment"
+            parts.append("Image attachment")
         }
-        guard shouldUseEagerCacheGate else { return base }
-        switch state {
-        case .downloading:
-            return "\(base), \(String(localized: "Downloading full-resolution image"))"
-        case .failed:
-            return "\(base), \(String(localized: "Full-resolution download failed"))"
-        case .idle, .ready:
-            return base
+        if metadata?.isHDREnabled == true {
+            parts.append(String(localized: "HDR"))
         }
+        if let metadata, metadata.width > 0, metadata.height > 0 {
+            parts.append("\(metadata.width) by \(metadata.height)")
+        }
+        if shouldUseEagerCacheGate {
+            switch state {
+            case .downloading:
+                parts.append(String(localized: "Downloading full-resolution image"))
+            case .failed:
+                parts.append(String(localized: "Full-resolution download failed"))
+            case .expired:
+                return String(localized: "Media expired")
+            case .idle, .ready:
+                break
+            }
+        }
+        return parts.joined(separator: ", ")
     }
 
     private func stackAccessibilitySummary(
         current: IMessagePhotoStackState,
         activeID: String?
     ) -> String {
-        guard shouldUseEagerCacheGate, let activeID else {
+        guard let activeID else {
             return current.accessibilitySummary
         }
+        if isExpired(for: activeID) {
+            return "\(current.accessibilitySummary), \(String(localized: "Media expired"))"
+        }
+        var parts = [current.accessibilitySummary]
+        if isLivePhoto(for: activeID) {
+            parts.append(String(localized: "Live Photo"))
+        }
+        if isHDR(for: activeID) {
+            parts.append(String(localized: "HDR"))
+        }
+        guard shouldUseEagerCacheGate else { return parts.joined(separator: ", ") }
         switch originalState(for: activeID) {
         case .downloading:
-            return "\(current.accessibilitySummary), \(String(localized: "Downloading full-resolution image"))"
+            parts.append(String(localized: "Downloading full-resolution image"))
         case .failed:
-            return "\(current.accessibilitySummary), \(String(localized: "Full-resolution download failed"))"
+            parts.append(String(localized: "Full-resolution download failed"))
+        case .expired:
+            parts.append(String(localized: "Media expired"))
         case .idle, .ready:
-            return current.accessibilitySummary
+            break
         }
+        return parts.joined(separator: ", ")
     }
 
     private func gridTileAccessibilityLabel(
         index: Int,
         state: MumboOriginalDownloadState
     ) -> String {
-        let base = "Photo \(index + 1) of \(attachmentIDs.count)"
-        guard shouldUseEagerCacheGate else { return base }
+        if state.isExpired {
+            return "Photo \(index + 1) of \(attachmentIDs.count), \(String(localized: "Media expired"))"
+        }
+        var parts = ["Photo \(index + 1) of \(attachmentIDs.count)"]
+        if attachmentIDs.indices.contains(index) {
+            let attID = attachmentIDs[index]
+            if isLivePhoto(for: attID) {
+                parts.append(String(localized: "Live Photo"))
+            }
+            if isHDR(for: attID) {
+                parts.append(String(localized: "HDR"))
+            }
+        }
+        guard shouldUseEagerCacheGate else { return parts.joined(separator: ", ") }
         switch state {
         case .downloading:
-            return "\(base), \(String(localized: "Downloading full-resolution image"))"
+            parts.append(String(localized: "Downloading full-resolution image"))
         case .failed:
-            return "\(base), \(String(localized: "Full-resolution download failed"))"
+            parts.append(String(localized: "Full-resolution download failed"))
+        case .expired:
+            parts.append(String(localized: "Media expired"))
         case .idle, .ready:
-            return base
+            break
         }
+        return parts.joined(separator: ", ")
     }
 
     private func quickLookAccessibilityHint(for attachmentID: String) -> String {
+        if isExpired(for: attachmentID) {
+            return ""
+        }
         if shouldUseEagerCacheGate {
             switch originalState(for: attachmentID) {
             case .downloading:
                 return String(localized: "Downloading full-resolution image")
             case .idle, .failed:
                 return String(localized: "Activate to retry downloading full-resolution image")
+            case .expired:
+                return ""
             case .ready:
                 break
             }
+        }
+        if isLivePhoto(for: attachmentID) {
+            #if os(macOS)
+            return String(localized: "Hover to play Live Photo")
+            #else
+            return String(localized: "Hold to play Live Photo")
+            #endif
         }
         #if os(macOS)
         return "Click or press Space to open in Quick Look"

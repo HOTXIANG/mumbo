@@ -1,3 +1,4 @@
+import CoreImage
 import Foundation
 import ImageIO
 import MumboCore
@@ -20,13 +21,25 @@ public struct MumboCompressedImage: Equatable, Sendable {
     public let filename: String
     public let width: Int
     public let height: Int
+    public let isHDR: Bool
+    public let hdrFormat: String?
 
-    public init(data: Data, mimeType: String, filename: String, width: Int, height: Int) {
+    public init(
+        data: Data,
+        mimeType: String,
+        filename: String,
+        width: Int,
+        height: Int,
+        isHDR: Bool = false,
+        hdrFormat: String? = nil
+    ) {
         self.data = data
         self.mimeType = mimeType
         self.filename = filename
         self.width = width
         self.height = height
+        self.isHDR = isHDR
+        self.hdrFormat = hdrFormat
     }
 }
 
@@ -55,14 +68,16 @@ public enum MumboImageCompressionError: Error, Equatable, LocalizedError, Sendab
 }
 
 public enum MumboImageCompressor {
-    /// Compresses and downscales an image strictly off the main thread using `ImageIO`.
-    /// Normalizes EXIF orientation and strips metadata to minimize payload size and privacy leaks.
+    /// Compresses and downscales an image strictly off the main thread using `ImageIO` / `CoreImage`.
+    /// Normalizes EXIF orientation, strips EXIF/GPS/IPTC/TIFF metadata to minimize privacy leaks,
+    /// and optionally preserves embedded HDR Gain Map + Display P3 color space in exported JPEGs.
     public static func compressOffMainThread(
         data: Data,
         filename: String = "image.jpg",
         maxDimension: Int = MumboAttachmentUploadLimits.maxImageDimension,
         maxBytes: Int = MumboAttachmentUploadLimits.maxUploadBytes,
-        quality: Double = MumboAttachmentUploadLimits.defaultJPEGQuality
+        quality: Double = MumboAttachmentUploadLimits.defaultJPEGQuality,
+        preserveHDRGainMap: Bool = true
     ) async throws -> MumboCompressedImage {
         try await Task.detached(priority: .userInitiated) {
             try compressSync(
@@ -70,7 +85,8 @@ public enum MumboImageCompressor {
                 filename: filename,
                 maxDimension: maxDimension,
                 maxBytes: maxBytes,
-                quality: quality
+                quality: quality,
+                preserveHDRGainMap: preserveHDRGainMap
             )
         }.value
     }
@@ -80,7 +96,8 @@ public enum MumboImageCompressor {
         filename: String = "image.jpg",
         maxDimension: Int = MumboAttachmentUploadLimits.maxImageDimension,
         maxBytes: Int = MumboAttachmentUploadLimits.maxUploadBytes,
-        quality: Double = MumboAttachmentUploadLimits.defaultJPEGQuality
+        quality: Double = MumboAttachmentUploadLimits.defaultJPEGQuality,
+        preserveHDRGainMap: Bool = true
     ) throws -> MumboCompressedImage {
         guard !data.isEmpty,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
@@ -112,6 +129,21 @@ public enum MumboImageCompressor {
             )
         }
 
+        let clampedQuality = min(0.95, max(0.35, quality))
+
+        // Attempt metadata-scrubbed HDR Gain-Map JPEG export when an embedded gain map exists.
+        if preserveHDRGainMap,
+           let hdrResult = try compressHDRGainMapJPEG(
+               data: data,
+               source: source,
+               filename: filename,
+               maxDimension: boundedMaxDim,
+               maxBytes: maxBytes,
+               initialQuality: clampedQuality
+           ) {
+            return hdrResult
+        }
+
         let thumbOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -122,7 +154,6 @@ public enum MumboImageCompressor {
             throw MumboImageCompressionError.invalidImageData
         }
 
-        let clampedQuality = min(0.95, max(0.35, quality))
         var candidateQuality = clampedQuality
         var encoded: Data?
 
@@ -168,6 +199,197 @@ public enum MumboImageCompressor {
         )
     }
 
+    private static func compressHDRGainMapJPEG(
+        data: Data,
+        source: CGImageSource,
+        filename: String,
+        maxDimension: Int,
+        maxBytes: Int,
+        initialQuality: Double
+    ) throws -> MumboCompressedImage? {
+        let hasAppleGainMap = CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+            source,
+            0,
+            kCGImageAuxiliaryDataTypeHDRGainMap
+        ) != nil
+        var hasISOGainMap = false
+        if #available(macOS 15.0, iOS 18.0, *) {
+            hasISOGainMap = CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+                source,
+                0,
+                kCGImageAuxiliaryDataTypeISOGainMap
+            ) != nil
+        }
+        guard hasAppleGainMap || hasISOGainMap else {
+            return nil
+        }
+
+        guard let primaryRaw = CIImage(data: data, options: [.applyOrientationProperty: true]),
+              primaryRaw.extent.width > 0,
+              primaryRaw.extent.height > 0 else {
+            return nil
+        }
+
+        let gainMapCI: CIImage?
+        if hasAppleGainMap {
+            gainMapCI = CIImage(data: data, options: [.auxiliaryHDRGainMap: true, .applyOrientationProperty: true])
+        } else if #available(macOS 15.0, iOS 18.0, *) {
+            gainMapCI = CIImage(data: data, options: [.auxiliaryHDRGainMap: true, .applyOrientationProperty: true])
+        } else {
+            gainMapCI = nil
+        }
+
+        guard let rawGainMap = gainMapCI,
+              rawGainMap.extent.width > 0,
+              rawGainMap.extent.height > 0 else {
+            return nil
+        }
+
+        // Normalize origin to (0, 0) and downscale both primary SDR image and gain map proportionally.
+        let primaryNorm = primaryRaw.transformed(
+            by: CGAffineTransform(translationX: -primaryRaw.extent.origin.x, y: -primaryRaw.extent.origin.y)
+        )
+        let gainNorm = rawGainMap.transformed(
+            by: CGAffineTransform(translationX: -rawGainMap.extent.origin.x, y: -rawGainMap.extent.origin.y)
+        )
+
+        let maxSide = max(primaryNorm.extent.width, primaryNorm.extent.height)
+        let scale = maxSide > CGFloat(maxDimension) ? CGFloat(maxDimension) / maxSide : 1.0
+        let targetW = max(1, Int((primaryNorm.extent.width * scale).rounded()))
+        let targetH = max(1, Int((primaryNorm.extent.height * scale).rounded()))
+        let sx = CGFloat(targetW) / primaryNorm.extent.width
+        let sy = CGFloat(targetH) / primaryNorm.extent.height
+
+        let scaledPrimary = (scale < 1.0
+            ? primaryNorm.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+            : primaryNorm
+        ).cropped(to: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+
+        let gainScaleX = CGFloat(targetW) / max(1, gainNorm.extent.width) * (gainNorm.extent.width / primaryNorm.extent.width)
+        let gainScaleY = CGFloat(targetH) / max(1, gainNorm.extent.height) * (gainNorm.extent.height / primaryNorm.extent.height)
+        let gainTargetW = max(1, Int((gainNorm.extent.width * (scale < 1.0 ? sx : 1.0)).rounded()))
+        let gainTargetH = max(1, Int((gainNorm.extent.height * (scale < 1.0 ? sy : 1.0)).rounded()))
+        let scaledGainMap = (scale < 1.0
+            ? gainNorm.transformed(by: CGAffineTransform(scaleX: gainScaleX, y: gainScaleY))
+            : gainNorm
+        ).cropped(to: CGRect(x: 0, y: 0, width: gainTargetW, height: gainTargetH))
+
+        // Scrub ALL EXIF/GPS/IPTC/TIFF/MakerNote/XMP dictionaries from the primary CIImage.
+        // Preserve the auxiliary gain map's headroom metadata (do NOT call settingProperties([:])
+        // on the gain map itself, or CoreImage silently drops the gain map on encode).
+        let cleanPrimary = scaledPrimary.settingProperties([:])
+
+        let p3ColorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let context = CIContext(options: [.cacheIntermediates: false])
+        let qualityOptionKey = CIImageRepresentationOption(
+            rawValue: kCGImageDestinationLossyCompressionQuality as String
+        )
+
+        var scaledExpandedHDR: CIImage?
+        if #available(macOS 15.0, iOS 18.0, *),
+           let expanded = CIImage(data: data, options: [.expandToHDR: true, .applyOrientationProperty: true]),
+           expanded.extent.width > 0, expanded.extent.height > 0 {
+            let norm = expanded.transformed(
+                by: CGAffineTransform(translationX: -expanded.extent.origin.x, y: -expanded.extent.origin.y)
+            )
+            scaledExpandedHDR = (scale < 1.0
+                ? norm.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                : norm
+            ).cropped(to: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+                .settingProperties([:])
+        }
+
+        var candidateQuality = initialQuality
+        var encoded: Data?
+        while true {
+            var options: [CIImageRepresentationOption: Any] = [
+                qualityOptionKey: candidateQuality
+            ]
+            if #available(macOS 15.0, iOS 18.0, *), let scaledExpandedHDR, hasISOGainMap {
+                options[.hdrImage] = scaledExpandedHDR
+            } else {
+                options[.hdrGainMapImage] = scaledGainMap
+            }
+            guard let outData = context.jpegRepresentation(
+                of: cleanPrimary,
+                colorSpace: p3ColorSpace,
+                options: options
+            ) else {
+                return nil
+            }
+            encoded = outData
+            if outData.count <= maxBytes || candidateQuality <= 0.35 {
+                break
+            }
+            candidateQuality = max(0.35, candidateQuality - 0.15)
+        }
+
+        guard let rawHDRData = encoded else {
+            return nil
+        }
+
+        // Verify metadata scrub: if any privacy-sensitive dictionary leaked through CoreImage,
+        // strip it cleanly via ImageIO copy with kCGImageDestinationPreserveGainMap while
+        // explicitly nulling EXIF/GPS/IPTC/TIFF/MakerApple keys.
+        let finalData = scrubPrivacyMetadataPreservingGainMap(from: rawHDRData) ?? rawHDRData
+
+        if finalData.count > maxBytes {
+            throw MumboImageCompressionError.exceedsSizeLimit(maxBytes: maxBytes, actualBytes: finalData.count)
+        }
+
+        return MumboCompressedImage(
+            data: finalData,
+            mimeType: "image/jpeg",
+            filename: normalizedFilename(filename, ext: "jpg"),
+            width: targetW,
+            height: targetH,
+            isHDR: true,
+            hdrFormat: "gain_map_jpeg"
+        )
+    }
+
+    /// Ensures output JPEG contains zero `{GPS}`, `{Exif}`, `{IPTC}`, `{TIFF}`, or `{MakerApple}`
+    /// dictionaries while keeping the embedded HDR Gain Map intact.
+    private static func scrubPrivacyMetadataPreservingGainMap(from jpegData: Data) -> Data? {
+        guard let src = CGImageSourceCreateWithData(jpegData as CFData, nil) else {
+            return nil
+        }
+        let props = (CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]) ?? [:]
+        let sensitiveKeys: [CFString] = [
+            kCGImagePropertyGPSDictionary,
+            kCGImagePropertyExifDictionary,
+            kCGImagePropertyIPTCDictionary,
+            kCGImagePropertyTIFFDictionary,
+            kCGImagePropertyMakerAppleDictionary
+        ]
+        let hasSensitive = sensitiveKeys.contains { props[$0] != nil }
+        guard hasSensitive else {
+            return jpegData
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            out as CFMutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageDestinationPreserveGainMap: true,
+            kCGImagePropertyGPSDictionary: kCFNull as Any,
+            kCGImagePropertyExifDictionary: kCFNull as Any,
+            kCGImagePropertyIPTCDictionary: kCFNull as Any,
+            kCGImagePropertyTIFFDictionary: kCFNull as Any,
+            kCGImagePropertyMakerAppleDictionary: kCFNull as Any
+        ]
+        CGImageDestinationAddImageFromSource(dest, src, 0, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            return nil
+        }
+        return out as Data
+    }
+
     public static func decodePlatformImage(from data: Data) -> PlatformImage? {
         #if canImport(UIKit)
         UIImage(data: data)
@@ -205,6 +427,8 @@ public enum MumboImageCompressor {
         case "image/webp": return "webp"
         case "image/heic": return "heic"
         case "image/tiff": return "tiff"
+        case "video/quicktime": return "mov"
+        case "video/mp4": return "mp4"
         default: return "jpg"
         }
     }
@@ -1672,7 +1896,7 @@ struct MumboOriginalDownloadBadge: View {
             .help(reason)
             .accessibilityLabel("Retry download")
 
-        case .idle, .ready:
+        case .idle, .ready, .expired:
             EmptyView()
         }
     }
@@ -1773,7 +1997,7 @@ public struct ImageAttachmentCardView: View {
 
     private var isOpenBlockedByDownload: Bool {
         guard prefetchCache != nil else { return false }
-        return effectiveOriginalState.isDownloading
+        return effectiveOriginalState.isDownloading || effectiveOriginalState.isExpired
     }
 
     private var shouldShowOriginalBadge: Bool {
@@ -1781,7 +2005,7 @@ public struct ImageAttachmentCardView: View {
         switch effectiveOriginalState {
         case .downloading, .failed:
             return true
-        case .idle, .ready:
+        case .idle, .ready, .expired:
             return false
         }
     }
@@ -1790,6 +2014,7 @@ public struct ImageAttachmentCardView: View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let cardSize = resolvedCardSize
         let currentOriginalState = effectiveOriginalState
+        let isHDR = metadata?.isHDREnabled == true
 
         Button {
             if let prefetchCache {
@@ -1802,7 +2027,7 @@ public struct ImageAttachmentCardView: View {
                         metadata: metadata,
                         loadData: loadData
                     )
-                case .downloading:
+                case .downloading, .expired:
                     break
                 }
             } else {
@@ -1814,10 +2039,17 @@ public struct ImageAttachmentCardView: View {
                     .fill(.ultraThinMaterial)
                     .overlay(shape.fill(Color.systemGray5.opacity(image == nil ? 0.85 : 0.45)))
 
-                if let image {
+                if currentOriginalState.isExpired {
+                    MumboExpiredMediaPlaceholderView(
+                        retentionPolicy: nil,
+                        isCompact: cardSize.width < 180 || cardSize.height < 140
+                    )
+                    .frame(width: cardSize.width, height: cardSize.height)
+                } else if let image {
                     let displaySize = resolvedImageSize ?? cardSize
                     Image(platformImage: image)
                         .resizable()
+                        .allowedDynamicRange(isHDR ? .high : .standard)
                         .scaledToFit()
                         .frame(width: displaySize.width, height: displaySize.height)
                         .clipShape(shape)
@@ -1916,6 +2148,8 @@ public struct ImageAttachmentCardView: View {
             return "\(base), \(String(localized: "Downloading full-resolution image"))"
         case .failed:
             return "\(base), \(String(localized: "Full-resolution download failed"))"
+        case .expired:
+            return String(localized: "Media expired")
         case .idle, .ready:
             return base
         }
@@ -1930,6 +2164,8 @@ public struct ImageAttachmentCardView: View {
                 return String(localized: "Activate to retry downloading full-resolution image")
             case .idle:
                 return String(localized: "Activate to retry downloading full-resolution image")
+            case .expired:
+                return ""
             case .ready:
                 break
             }

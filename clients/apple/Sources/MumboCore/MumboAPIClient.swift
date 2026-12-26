@@ -77,6 +77,13 @@ public enum MumboAPIError: Error, Equatable, LocalizedError, Sendable {
         return false
     }
 
+    public var isAttachmentExpired: Bool {
+        if case let .httpError(statusCode, _, _) = self {
+            return statusCode == 410
+        }
+        return false
+    }
+
     public var errorDescription: String? {
         switch self {
         case let .invalidURL(value):
@@ -1148,14 +1155,62 @@ public struct MumboAPIClient: Sendable {
         return try decode(MumboAttachment.self, from: respData)
     }
 
-    /// Downloads an authenticated attachment blob (`original` or `thumb`) via
-    /// `GET /api/v1/attachments/{id}` with optional `If-None-Match` ETag revalidation.
+    /// Attaches a Live Photo companion video (`video/mp4`, `video/quicktime`, or opaque
+    /// `application/octet-stream` for E2EE channels) via `PUT /api/v1/attachments/{id}/live-video`.
+    /// Never exposes bearer tokens in URLs, logs, or thrown errors.
+    public func uploadLivePhotoVideo(
+        attachmentID: String,
+        data: Data,
+        mimeType: String,
+        encrypted: Bool? = nil,
+        bearerToken: String
+    ) async throws -> MumboAttachment {
+        let trimmedID = attachmentID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else {
+            throw MumboAPIError.invalidURL("attachment id must not be empty")
+        }
+        let trimmedToken = try Self.requireBearerToken(bearerToken)
+        let encodedID = Self.encodePathSegment(trimmedID)
+        let safeMIMEType = mimeType
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !safeMIMEType.isEmpty else {
+            throw MumboAPIError.httpError(
+                statusCode: 415,
+                code: "unsupported_media_type",
+                message: "live video MIME type is required"
+            )
+        }
+        let query = encrypted.map { "?encrypted=\($0 ? "true" : "false")" } ?? ""
+        var request = URLRequest(url: try makeURL(path: "api/v1/attachments/\(encodedID)/live-video\(query)"))
+        request.httpMethod = "PUT"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(safeMIMEType, forHTTPHeaderField: "Content-Type")
+        request.setValue(Self.bearerHeaderValue(trimmedToken), forHTTPHeaderField: "Authorization")
+        request.httpBody = data
+
+        let (respData, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw MumboAPIError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw makeHTTPError(statusCode: http.statusCode, data: respData, bearerToken: trimmedToken)
+        }
+        return try decode(MumboAttachment.self, from: respData)
+    }
+
+    /// Downloads an authenticated attachment blob (`original`, `thumb`, or `live_video`) via
+    /// `GET /api/v1/attachments/{id}` with optional `If-None-Match` ETag revalidation and
+    /// optional HTTP `Range` header (for `variant=live_video`).
     /// Never exposes bearer tokens in URLs or thrown errors.
     public func downloadAttachment(
         id: String,
         variant: MumboAttachmentVariant = .thumb,
         bearerToken: String,
-        ifNoneMatch: String? = nil
+        ifNoneMatch: String? = nil,
+        range: String? = nil
     ) async throws -> MumboAttachmentDownloadResult {
         let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty else {
@@ -1172,9 +1227,15 @@ public struct MumboAPIClient: Sendable {
         var pathSegmentAllowed = CharacterSet.urlPathAllowed
         pathSegmentAllowed.remove(charactersIn: "/")
         let encodedID = trimmedID.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? trimmedID
-        let path = variant == .thumb
-            ? "api/v1/attachments/\(encodedID)?variant=thumb"
-            : "api/v1/attachments/\(encodedID)"
+        let path: String
+        switch variant {
+        case .thumb:
+            path = "api/v1/attachments/\(encodedID)?variant=thumb"
+        case .liveVideo:
+            path = "api/v1/attachments/\(encodedID)?variant=live_video"
+        case .original:
+            path = "api/v1/attachments/\(encodedID)"
+        }
         var request = URLRequest(url: try makeURL(path: path))
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -1182,6 +1243,19 @@ public struct MumboAPIClient: Sendable {
         request.setValue(authHeader, forHTTPHeaderField: "Authorization")
         if let ifNoneMatch = ifNoneMatch?.trimmingCharacters(in: .whitespacesAndNewlines), !ifNoneMatch.isEmpty {
             request.setValue(ifNoneMatch, forHTTPHeaderField: "If-None-Match")
+        }
+        if let range {
+            guard !range.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" }) else {
+                throw MumboAPIError.httpError(
+                    statusCode: 400,
+                    code: "invalid_header",
+                    message: "Range header contains disallowed control characters"
+                )
+            }
+            let trimmedRange = range.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedRange.isEmpty {
+                request.setValue(trimmedRange, forHTTPHeaderField: "Range")
+            }
         }
 
         let (data, response) = try await session.data(for: request)

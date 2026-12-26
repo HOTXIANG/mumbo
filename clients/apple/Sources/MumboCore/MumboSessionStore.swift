@@ -4245,11 +4245,77 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
+    /// Returns `true` when the given channel (or the active channel) has E2EE enabled
+    /// according to either live channel metadata or the channel directory snapshot.
+    public func isChannelE2EEEnabled(channelID: String? = nil) -> Bool {
+        guard let targetID = channelID ?? activeChannelID else { return false }
+        if channelLiveMetaByChannel[targetID]?.e2eeEnabled == true {
+            return true
+        }
+        if channels.first(where: { $0.id == targetID })?.isE2EEEnabled == true {
+            return true
+        }
+        return false
+    }
+
     /// Uploads a pre-compressed image via the authenticated attachment API (#315).
+    /// Fails closed if a plaintext HDR image is targeted at an E2EE-enabled channel.
+    /// Uses a full 4-field session-scope guard across the async await boundary.
     public func uploadImageAttachment(
         data: Data,
         mimeType: String,
         filename: String,
+        channelID: String? = nil,
+        recipientIdentity: String? = nil,
+        isHDR: Bool = false
+    ) async throws -> MumboAttachment {
+        guard let apiClient, let token = activeJoinToken else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "join a channel before uploading attachments"
+            )
+        }
+        let resolvedChannelID = recipientIdentity == nil ? (channelID ?? activeChannelID) : nil
+        if recipientIdentity == nil,
+           isHDR,
+           mimeType != "application/octet-stream",
+           let resolvedChannelID,
+           isChannelE2EEEnabled(channelID: resolvedChannelID) {
+            throw MumboAPIError.httpError(
+                statusCode: 409,
+                code: "e2ee_attachment_plaintext_forbidden",
+                message: "Plaintext HDR images cannot be uploaded to end-to-end encrypted channels."
+            )
+        }
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let attachment = try await apiClient.uploadAttachment(
+            data: data,
+            mimeType: mimeType,
+            filename: filename,
+            channelID: resolvedChannelID,
+            recipientIdentity: recipientIdentity,
+            bearerToken: token
+        )
+        if sessionScopeGeneration == expectedScope,
+           currentServerKey == expectedServerKey,
+           activeBookmark?.identity == expectedIdentity,
+           activeJoinToken == token {
+            attachmentsByID[attachment.id] = attachment
+        }
+        return attachment
+    }
+
+    /// Uploads a Live Photo companion video via `PUT /api/v1/attachments/{id}/live-video`.
+    /// Fails closed when plaintext video targets an E2EE-enabled channel (never falsely
+    /// blocking 1:1 DMs sent while viewing an E2EE channel), enforces full 4-field session
+    /// scope guards across awaits/catches, and never logs attachment bytes, filenames, or DM peers.
+    public func uploadLivePhotoVideo(
+        attachmentID: String,
+        data: Data,
+        mimeType: String,
         channelID: String? = nil,
         recipientIdentity: String? = nil
     ) async throws -> MumboAttachment {
@@ -4260,21 +4326,54 @@ public final class MumboSessionStore: ObservableObject {
                 message: "join a channel before uploading attachments"
             )
         }
-        let attachment = try await apiClient.uploadAttachment(
-            data: data,
-            mimeType: mimeType,
-            filename: filename,
-            channelID: recipientIdentity == nil ? (channelID ?? activeChannelID) : nil,
-            recipientIdentity: recipientIdentity,
-            bearerToken: token
-        )
-        attachmentsByID[attachment.id] = attachment
-        return attachment
+        let normalizedMIME = mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isEncryptedPayload = (normalizedMIME == "application/octet-stream")
+        let resolvedChannelID = recipientIdentity == nil ? (channelID ?? activeChannelID) : nil
+        if recipientIdentity == nil,
+           !isEncryptedPayload,
+           let resolvedChannelID,
+           isChannelE2EEEnabled(channelID: resolvedChannelID) {
+            throw MumboAPIError.httpError(
+                statusCode: 409,
+                code: "e2ee_attachment_plaintext_forbidden",
+                message: "Plaintext Live Photos cannot be uploaded to end-to-end encrypted channels."
+            )
+        }
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let cacheServerKey = expectedServerKey ?? ""
+        let cacheIdentity = expectedIdentity ?? ""
+        do {
+            let updated = try await apiClient.uploadLivePhotoVideo(
+                attachmentID: attachmentID,
+                data: data,
+                mimeType: normalizedMIME,
+                encrypted: isEncryptedPayload ? true : nil,
+                bearerToken: token
+            )
+            if sessionScopeGeneration == expectedScope,
+               currentServerKey == expectedServerKey,
+               activeBookmark?.identity == expectedIdentity,
+               activeJoinToken == token {
+                attachmentsByID[updated.id] = updated
+            }
+            return updated
+        } catch let error as MumboAPIError where error.isAttachmentExpired {
+            if sessionScopeGeneration == expectedScope,
+               currentServerKey == expectedServerKey,
+               activeBookmark?.identity == expectedIdentity,
+               activeJoinToken == token {
+                attachmentCache.removeAllVariants(id: attachmentID, serverKey: cacheServerKey, identity: cacheIdentity)
+            }
+            throw error
+        }
     }
 
-    /// Downloads an authenticated attachment (`thumb` or `original`) using in-memory LRU cache
+    /// Downloads an authenticated attachment (`thumb`, `original`, or `live_video`) using in-memory LRU cache
     /// scoped to `(serverKey, identity)` with ETag revalidation. Fails closed when no session
-    /// join token is active and never logs bearer JWTs.
+    /// join token is active, validates full 4-field session scope across awaits/catches,
+    /// evicts stale entries on HTTP `410 Gone`, and never logs bearer JWTs.
     public func loadAttachmentData(
         id: String,
         variant: MumboAttachmentVariant = .thumb
@@ -4286,29 +4385,48 @@ public final class MumboSessionStore: ObservableObject {
                 message: "join a channel to load attachments"
             )
         }
-        let serverKey = currentServerKey ?? ""
-        let identity = activeBookmark?.identity ?? ""
+        let expectedScope = sessionScopeGeneration
+        let expectedServerKey = currentServerKey
+        let expectedIdentity = activeBookmark?.identity
+        let serverKey = expectedServerKey ?? ""
+        let identity = expectedIdentity ?? ""
         let cached = attachmentCache.get(id: id, variant: variant, serverKey: serverKey, identity: identity)
-        let result = try await apiClient.downloadAttachment(
-            id: id,
-            variant: variant,
-            bearerToken: token,
-            ifNoneMatch: cached?.eTag
-        )
+        let result: MumboAttachmentDownloadResult
+        do {
+            result = try await apiClient.downloadAttachment(
+                id: id,
+                variant: variant,
+                bearerToken: token,
+                ifNoneMatch: cached?.eTag
+            )
+        } catch let error as MumboAPIError where error.isAttachmentExpired {
+            if sessionScopeGeneration == expectedScope,
+               currentServerKey == expectedServerKey,
+               activeBookmark?.identity == expectedIdentity,
+               activeJoinToken == token {
+                attachmentCache.removeAllVariants(id: id, serverKey: serverKey, identity: identity)
+            }
+            throw error
+        }
         switch result {
         case .notModified:
             if let cached { return cached.data }
             throw MumboAPIError.invalidResponse
         case let .data(data, mimeType, eTag):
-            attachmentCache.set(
-                id: id,
-                variant: variant,
-                data: data,
-                mimeType: mimeType,
-                eTag: eTag,
-                serverKey: serverKey,
-                identity: identity
-            )
+            if sessionScopeGeneration == expectedScope,
+               currentServerKey == expectedServerKey,
+               activeBookmark?.identity == expectedIdentity,
+               activeJoinToken == token {
+                attachmentCache.set(
+                    id: id,
+                    variant: variant,
+                    data: data,
+                    mimeType: mimeType,
+                    eTag: eTag,
+                    serverKey: serverKey,
+                    identity: identity
+                )
+            }
             return data
         }
     }

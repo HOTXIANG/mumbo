@@ -1801,9 +1801,35 @@ public struct MumboWorkspaceView: View {
                             recipientIdentity: recipientIdentity
                         )
                     },
+                    onUploadImageHDR: { data, mimeType, filename, recipientIdentity, isHDR in
+                        try await store.uploadImageAttachment(
+                            data: data,
+                            mimeType: mimeType,
+                            filename: filename,
+                            channelID: recipientIdentity == nil ? channel.id : nil,
+                            recipientIdentity: recipientIdentity,
+                            isHDR: isHDR
+                        )
+                    },
+                    onUploadLivePhotoVideo: { attachmentID, data, mimeType in
+                        try await store.uploadLivePhotoVideo(
+                            attachmentID: attachmentID,
+                            data: data,
+                            mimeType: mimeType,
+                            channelID: directMessageTarget == nil ? channel.id : nil,
+                            recipientIdentity: directMessageTarget?.identity
+                        )
+                    },
                     onLoadAttachmentData: { id, variant in
                         try await store.loadAttachmentData(id: id, variant: variant)
                     },
+                    onLoadLivePhotoVideo: { id in
+                        try await store.loadAttachmentData(id: id, variant: .liveVideo)
+                    },
+                    isVoiceCallActive: store.isVoiceActive,
+                    isAudioOutputMuted: store.isLoopbackOutputMuted,
+                    isChannelE2EE: directMessageTarget == nil && store.isChannelE2EEEnabled(channelID: channel.id),
+                    retentionPolicy: store.serverInfo?.retentionPolicy,
                     onLoadUserAvatar: { userID, knownETag in
                         try await store.loadUserAvatarData(userID: userID, knownETag: knownETag)
                     },

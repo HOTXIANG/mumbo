@@ -94,6 +94,33 @@ public struct MumboStatusProbeResult: Equatable, Sendable {
     }
 }
 
+/// Server retention policy metadata advertised by `GET /api/v1/server`.
+public struct MumboRetentionPolicy: Codable, Equatable, Sendable {
+    public let messageRetentionSeconds: Int64
+    public let attachmentRetentionSeconds: Int64
+    public let maxRetentionSeconds: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case messageRetentionSeconds = "message_retention_seconds"
+        case attachmentRetentionSeconds = "attachment_retention_seconds"
+        case maxRetentionSeconds = "max_retention_seconds"
+    }
+
+    public init(
+        messageRetentionSeconds: Int64,
+        attachmentRetentionSeconds: Int64,
+        maxRetentionSeconds: Int64
+    ) {
+        self.messageRetentionSeconds = messageRetentionSeconds
+        self.attachmentRetentionSeconds = attachmentRetentionSeconds
+        self.maxRetentionSeconds = maxRetentionSeconds
+    }
+
+    public var attachmentRetentionDays: Int {
+        max(1, Int((Double(attachmentRetentionSeconds) / 86_400.0).rounded()))
+    }
+}
+
 public struct MumboServerInfo: Codable, Equatable, Sendable {
     public let serverID: String?
     public let name: String
@@ -104,6 +131,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
     public let channelCount: Int
     public let mcpEndpoint: String?
     public let serverLoopbackEnabled: Bool?
+    public let retentionPolicy: MumboRetentionPolicy?
 
     public var isServerLoopbackEnabled: Bool {
         serverLoopbackEnabled ?? false
@@ -119,6 +147,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         case channelCount = "channel_count"
         case mcpEndpoint = "mcp_endpoint"
         case serverLoopbackEnabled = "server_loopback_enabled"
+        case retentionPolicy = "retention_policy"
     }
 
     public init(
@@ -130,7 +159,8 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         channelCount: Int,
         mcpEndpoint: String? = nil,
         serverID: String? = nil,
-        serverLoopbackEnabled: Bool? = nil
+        serverLoopbackEnabled: Bool? = nil,
+        retentionPolicy: MumboRetentionPolicy? = nil
     ) {
         self.serverID = serverID
         self.name = name
@@ -141,6 +171,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         self.channelCount = channelCount
         self.mcpEndpoint = mcpEndpoint
         self.serverLoopbackEnabled = serverLoopbackEnabled
+        self.retentionPolicy = retentionPolicy
     }
 
     public init(from decoder: Decoder) throws {
@@ -154,6 +185,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         self.channelCount = try container.decode(Int.self, forKey: .channelCount)
         self.mcpEndpoint = try container.decodeIfPresent(String.self, forKey: .mcpEndpoint)
         self.serverLoopbackEnabled = try container.decodeIfPresent(Bool.self, forKey: .serverLoopbackEnabled)
+        self.retentionPolicy = try container.decodeIfPresent(MumboRetentionPolicy.self, forKey: .retentionPolicy)
     }
 }
 
@@ -1377,10 +1409,13 @@ public struct CreateMessageRequest: Codable, Equatable, Sendable {
 public enum MumboAttachmentVariant: String, Codable, Equatable, Sendable {
     case original
     case thumb
+    case liveVideo = "live_video"
 }
 
 public enum MumboAttachmentUploadLimits {
     public static let maxUploadBytes: Int = 10 * 1024 * 1024 // 10 MiB
+    public static let maxLiveVideoBytes: Int = 15 * 1024 * 1024 // 15 MiB
+    public static let maxLiveVideoDurationMs: Int = 6_000
     public static let maxImageDimension: Int = 2048
     public static let defaultJPEGQuality: Double = 0.82
     public static let maxAttachmentsPerMessage: Int = 10
@@ -1389,6 +1424,10 @@ public enum MumboAttachmentUploadLimits {
         "image/png",
         "image/gif",
         "image/webp"
+    ]
+    public static let allowedLiveVideoMIMETypes: Set<String> = [
+        "video/quicktime",
+        "video/mp4"
     ]
 }
 
@@ -1400,8 +1439,29 @@ public struct MumboAttachment: Codable, Identifiable, Equatable, Sendable {
     public let sizeBytes: Int64
     public let url: String
     public let thumbURL: String
+    public let encrypted: Bool?
+    public let isHDR: Bool?
+    public let hdrFormat: String?
+    public let mediaKind: String?
+    public let liveVideoMIMEType: String?
+    public let liveVideoSizeBytes: Int64?
+    public let liveVideoETag: String?
+    public let liveVideoDurationMs: Int?
+    public let liveVideoURL: String?
     public let createdAt: String
     public let expiresAt: String?
+
+    public var isEncryptedBlob: Bool {
+        encrypted == true
+    }
+
+    public var isHDREnabled: Bool {
+        isHDR == true
+    }
+
+    public var isLivePhoto: Bool {
+        mediaKind == "live_photo" || liveVideoURL != nil || liveVideoMIMEType != nil
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -1411,6 +1471,15 @@ public struct MumboAttachment: Codable, Identifiable, Equatable, Sendable {
         case sizeBytes = "size_bytes"
         case url
         case thumbURL = "thumb_url"
+        case encrypted
+        case isHDR = "is_hdr"
+        case hdrFormat = "hdr_format"
+        case mediaKind = "media_kind"
+        case liveVideoMIMEType = "live_video_mime_type"
+        case liveVideoSizeBytes = "live_video_size_bytes"
+        case liveVideoETag = "live_video_etag"
+        case liveVideoDurationMs = "live_video_duration_ms"
+        case liveVideoURL = "live_video_url"
         case createdAt = "created_at"
         case expiresAt = "expires_at"
     }
@@ -1424,7 +1493,16 @@ public struct MumboAttachment: Codable, Identifiable, Equatable, Sendable {
         url: String,
         thumbURL: String,
         createdAt: String,
-        expiresAt: String? = nil
+        expiresAt: String? = nil,
+        encrypted: Bool? = nil,
+        isHDR: Bool? = nil,
+        hdrFormat: String? = nil,
+        mediaKind: String? = nil,
+        liveVideoMIMEType: String? = nil,
+        liveVideoSizeBytes: Int64? = nil,
+        liveVideoETag: String? = nil,
+        liveVideoDurationMs: Int? = nil,
+        liveVideoURL: String? = nil
     ) {
         self.id = id
         self.mimeType = mimeType
@@ -1433,6 +1511,15 @@ public struct MumboAttachment: Codable, Identifiable, Equatable, Sendable {
         self.sizeBytes = sizeBytes
         self.url = url
         self.thumbURL = thumbURL
+        self.encrypted = encrypted
+        self.isHDR = isHDR
+        self.hdrFormat = hdrFormat
+        self.mediaKind = mediaKind
+        self.liveVideoMIMEType = liveVideoMIMEType
+        self.liveVideoSizeBytes = liveVideoSizeBytes
+        self.liveVideoETag = liveVideoETag
+        self.liveVideoDurationMs = liveVideoDurationMs
+        self.liveVideoURL = liveVideoURL
         self.createdAt = createdAt
         self.expiresAt = expiresAt
     }
@@ -1532,6 +1619,24 @@ public final class MumboAttachmentCache: @unchecked Sendable {
         defer { lock.unlock() }
         if let existing = entries.removeValue(forKey: key) {
             totalBytes -= existing.data.count
+        }
+    }
+
+    /// Removes all cached variants (`original`, `thumb`, `liveVideo`) for an attachment ID
+    /// (for example after receiving HTTP `410 Gone`).
+    public func removeAllVariants(
+        id: String,
+        serverKey: String = "",
+        identity: String = ""
+    ) {
+        let variants: [MumboAttachmentVariant] = [.original, .thumb, .liveVideo]
+        lock.lock()
+        defer { lock.unlock() }
+        for variant in variants {
+            let key = Self.cacheKey(id: id, variant: variant, serverKey: serverKey, identity: identity)
+            if let existing = entries.removeValue(forKey: key) {
+                totalBytes -= existing.data.count
+            }
         }
     }
 

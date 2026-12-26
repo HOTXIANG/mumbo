@@ -2624,7 +2624,199 @@
           }
         }
       }
+    },
+  "Could not load Live Photo video" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Could not load Live Photo video"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "无法加载实况照片视频"
+        }
+      }
     }
+  },
+  "Could not upload Live Photo video; still image uploaded." : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Could not upload Live Photo video; still image uploaded."
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "实况照片视频上传失败，已上传静态图片。"
+        }
+      }
+    }
+  },
+  "HDR" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "HDR"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "HDR"
+        }
+      }
+    }
+  },
+  "Hold to play Live Photo" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Hold to play Live Photo"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "长按播放实况照片"
+        }
+      }
+    }
+  },
+  "Hover to play Live Photo" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Hover to play Live Photo"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "悬停播放实况照片"
+        }
+      }
+    }
+  },
+  "LIVE" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "LIVE"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "LIVE"
+        }
+      }
+    }
+  },
+  "Live Photo" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Live Photo"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "实况照片"
+        }
+      }
+    }
+  },
+  "Live Photo video skipped in end-to-end encrypted channel; still image uploaded." : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Live Photo video skipped in end-to-end encrypted channel; still image uploaded."
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "端到端加密频道已跳过实况照片视频，仅上传静态图片。"
+        }
+      }
+    }
+  },
+  "Media expired" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Media expired"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "图片已过期"
+        }
+      }
+    }
+  },
+  "Mute Live Photo" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Mute Live Photo"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "静音实况照片"
+        }
+      }
+    }
+  },
+  "Retention: %lldd" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Retention: %lldd"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "保留期：%lld 天"
+        }
+      }
+    }
+  },
+  "Unmute Live Photo" : {
+    "localizations" : {
+      "en" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "Unmute Live Photo"
+        }
+      },
+      "zh-Hans" : {
+        "stringUnit" : {
+          "state" : "translated",
+          "value" : "取消静音实况照片"
+        }
+      }
+    }
+  }
   },
   "version" : "1.0"
 }
