@@ -4547,7 +4547,7 @@ export interface ChannelRowComparable {
   memberCount: number;
   e2eeEnabled: boolean;
   e2eeMode?: string;
-  audioProfile?: string;
+  audioProfile?: Channel["audio_profile"];
   depth: number;
   hasChildren: boolean;
   isExpanded: boolean;
