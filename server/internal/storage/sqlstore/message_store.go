@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -155,6 +156,17 @@ func encodeAttachmentIDs(ids []string) (string, error) {
 	return string(raw), nil
 }
 
+func encodeMentionIdentities(ids []string) (string, error) {
+	if len(ids) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
 func scanMessage(scanner interface {
 	Scan(dest ...any) error
 }) (message.Message, error) {
@@ -163,6 +175,8 @@ func scanMessage(scanner interface {
 		scopeStr       string
 		formatStr      string
 		attachmentsRaw string
+		mentionsRaw    string
+		mentionAll     bool
 		createdRaw     string
 	)
 	if err := scanner.Scan(
@@ -179,6 +193,8 @@ func scanMessage(scanner interface {
 		&m.ReplyToID,
 		&m.TreeRootID,
 		&attachmentsRaw,
+		&mentionsRaw,
+		&mentionAll,
 		&createdRaw,
 	); err != nil {
 		return message.Message{}, err
@@ -190,6 +206,15 @@ func scanMessage(scanner interface {
 			return message.Message{}, fmt.Errorf("parse message %q attachment_ids: %w", m.ID, err)
 		}
 	}
+	if strings.TrimSpace(mentionsRaw) != "" {
+		if err := json.Unmarshal([]byte(mentionsRaw), &m.MentionIdentities); err != nil {
+			return message.Message{}, fmt.Errorf("parse message %q mention_identities: %w", m.ID, err)
+		}
+		if len(m.MentionIdentities) == 0 {
+			m.MentionIdentities = nil
+		}
+	}
+	m.MentionAll = mentionAll
 	ts, err := parseTime(createdRaw)
 	if err != nil {
 		return message.Message{}, fmt.Errorf("parse message %q created_at: %w", m.ID, err)
@@ -222,6 +247,13 @@ func (s *MessageStore) Create(in message.CreateInput) (message.Message, bool, er
 	attachmentIDs, err := validateMsgAttachmentIDs(in.AttachmentIDs)
 	if err != nil {
 		return message.Message{}, false, err
+	}
+	mentionIdentities, err := message.ValidateMentionIdentities(in.MentionIdentities)
+	if err != nil {
+		return message.Message{}, false, err
+	}
+	if in.Scope == message.ScopeDirect && in.MentionAll {
+		return message.Message{}, false, fmt.Errorf("%w: mention_all is not allowed on direct messages", message.ErrInvalidInput)
 	}
 	var body string
 	if strings.TrimSpace(in.Body) != "" || len(attachmentIDs) == 0 {
@@ -264,7 +296,7 @@ func (s *MessageStore) Create(in message.CreateInput) (message.Message, bool, er
 	// Check idempotency by client_msg_id.
 	existing, err := scanMessage(tx.QueryRowContext(ctx, s.dialect.Rebind(`
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
 		FROM messages
 		WHERE client_msg_id = ?
 		ORDER BY seq ASC
@@ -290,6 +322,10 @@ func (s *MessageStore) Create(in message.CreateInput) (message.Message, bool, er
 	if err != nil {
 		return message.Message{}, false, fmt.Errorf("encode attachment_ids: %w", err)
 	}
+	mentionsJSON, err := encodeMentionIdentities(mentionIdentities)
+	if err != nil {
+		return message.Message{}, false, fmt.Errorf("encode mention_identities: %w", err)
+	}
 	seq := maxSeq + 1
 	msg := message.Message{
 		ID:                makeMsgID(seq),
@@ -304,14 +340,16 @@ func (s *MessageStore) Create(in message.CreateInput) (message.Message, bool, er
 		Format:            format,
 		ReplyToID:         replyToID,
 		AttachmentIDs:     attachmentIDs,
+		MentionIdentities: mentionIdentities,
+		MentionAll:        in.MentionAll,
 		CreatedAt:         s.now(),
 	}
 
 	if _, err := tx.ExecContext(ctx, s.dialect.Rebind(`
 		INSERT INTO messages (
 			seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-			recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`),
 		msg.Seq,
 		msg.ID,
@@ -326,6 +364,8 @@ func (s *MessageStore) Create(in message.CreateInput) (message.Message, bool, er
 		msg.ReplyToID,
 		msg.TreeRootID,
 		attachmentsJSON,
+		mentionsJSON,
+		msg.MentionAll,
 		formatTime(msg.CreatedAt),
 	); err != nil {
 		return message.Message{}, false, fmt.Errorf("insert message: %w", err)
@@ -360,6 +400,10 @@ func (s *MessageStore) CreateTreeBroadcast(in message.TreeBroadcastInput) ([]mes
 		return nil, false, err
 	}
 	attachmentIDs, err := validateMsgAttachmentIDs(in.AttachmentIDs)
+	if err != nil {
+		return nil, false, err
+	}
+	mentionIdentities, err := message.ValidateMentionIdentities(in.MentionIdentities)
 	if err != nil {
 		return nil, false, err
 	}
@@ -405,7 +449,7 @@ func (s *MessageStore) CreateTreeBroadcast(in message.TreeBroadcastInput) ([]mes
 	// Check existing tree broadcast with same (sender_identity, root_channel_id, client_msg_id).
 	rows, err := tx.QueryContext(ctx, s.dialect.Rebind(`
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
 		FROM messages
 		WHERE client_msg_id = ?
 		ORDER BY seq ASC
@@ -453,13 +497,17 @@ func (s *MessageStore) CreateTreeBroadcast(in message.TreeBroadcastInput) ([]mes
 	if err != nil {
 		return nil, false, fmt.Errorf("encode attachment_ids: %w", err)
 	}
+	mentionsJSON, err := encodeMentionIdentities(mentionIdentities)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode mention_identities: %w", err)
+	}
 	now := s.now()
 	created := make([]message.Message, 0, len(targets))
 	insertSQL := s.dialect.Rebind(`
 		INSERT INTO messages (
 			seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-			recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	for _, tid := range targets {
 		maxSeq++
@@ -476,6 +524,8 @@ func (s *MessageStore) CreateTreeBroadcast(in message.TreeBroadcastInput) ([]mes
 			ReplyToID:         replyToID,
 			TreeRootID:        rootID,
 			AttachmentIDs:     attachmentIDs,
+			MentionIdentities: slices.Clone(mentionIdentities),
+			MentionAll:        in.MentionAll,
 			CreatedAt:         now,
 		}
 		if _, err := tx.ExecContext(ctx, insertSQL,
@@ -492,6 +542,8 @@ func (s *MessageStore) CreateTreeBroadcast(in message.TreeBroadcastInput) ([]mes
 			msg.ReplyToID,
 			msg.TreeRootID,
 			attachmentsJSON,
+			mentionsJSON,
+			msg.MentionAll,
 			formatTime(msg.CreatedAt),
 		); err != nil {
 			return nil, false, fmt.Errorf("insert tree broadcast message: %w", err)
@@ -512,7 +564,7 @@ func (s *MessageStore) resolveBeforeSeq(ctx context.Context, raw string, matches
 	}
 	m, err := scanMessage(s.db.QueryRowContext(ctx, s.dialect.Rebind(`
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
 		FROM messages
 		WHERE id = ?
 	`), cursor))
@@ -571,7 +623,7 @@ func (s *MessageStore) ListChannelMessages(channelID string, opts message.ListOp
 
 	query := `
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
 		FROM messages
 		WHERE scope IN ('channel', 'tree') AND channel_id = ?
 	`
@@ -631,7 +683,7 @@ func (s *MessageStore) ListDirectMessages(identityA, identityB string, opts mess
 
 	query := `
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, mention_identities_json, mention_all, created_at
 		FROM messages
 		WHERE scope = 'direct'
 		  AND ((sender_identity = ? AND recipient_identity = ?) OR (sender_identity = ? AND recipient_identity = ?))

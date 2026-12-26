@@ -1070,3 +1070,89 @@ func (b *lockedBuffer) String() string {
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
+
+func TestEventsSSE_MessageCreatedMentionsAndSliceImmutability(t *testing.T) {
+	hub := NewPublicEventHub(16)
+	_, _, sub := hub.subscribeWithReplay(0, 8, []string{PublicEventMessageCreated})
+	defer sub.close()
+
+	mentions := []string{"bob", "carol"}
+	msgWithMentions := message.Message{
+		ID:                "msg-1",
+		Seq:               1,
+		ClientMsgID:       "00000000-0000-4000-8000-000000000010",
+		Scope:             message.ScopeChannel,
+		ChannelID:         "general",
+		SenderIdentity:    "alice",
+		Body:              "ping @bob @carol @all",
+		Format:            message.FormatPlain,
+		MentionIdentities: mentions,
+		MentionAll:        true,
+		CreatedAt:         time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC),
+	}
+	hub.PublishMessageCreated(msgWithMentions, "mumbo-general")
+
+	// Mutate caller slice after publish; subscriber copy and ring buffer must remain unaffected.
+	mentions[0] = "MUTATED"
+
+	ev := <-sub.events
+	if ev.Message == nil || !ev.Message.MentionAll || len(ev.Message.MentionIdentities) != 2 || ev.Message.MentionIdentities[0] != "bob" {
+		t.Fatalf("unexpected SSE message mentions (possible slice aliasing): %+v", ev.Message)
+	}
+	cloned := clonePublicEvent(ev)
+	cloned.Message.MentionIdentities[1] = "CLONE_MUTATED"
+	if ev.Message.MentionIdentities[1] != "carol" {
+		t.Fatalf("clonePublicEvent shared MentionIdentities backing array: got %q", ev.Message.MentionIdentities[1])
+	}
+
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"mention_identities":["bob","carol"]`) || !strings.Contains(string(raw), `"mention_all":true`) {
+		t.Fatalf("expected mentions in SSE JSON payload, got %s", raw)
+	}
+
+	// Message without mentions omits both fields.
+	plainMsg := message.Message{
+		ID:             "msg-2",
+		Seq:            2,
+		ClientMsgID:    "00000000-0000-4000-8000-000000000011",
+		Scope:          message.ScopeTree,
+		ChannelID:      "general",
+		SenderIdentity: "alice",
+		Body:           "tree plain",
+		Format:         message.FormatPlain,
+		CreatedAt:      time.Date(2026, 12, 26, 1, 1, 0, 0, time.UTC),
+	}
+	hub.PublishMessageCreated(plainMsg, "mumbo-general")
+	plainEv := <-sub.events
+	plainRaw, err := json.Marshal(plainEv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plainRaw), "mention_identities") || strings.Contains(string(plainRaw), "mention_all") {
+		t.Fatalf("expected unset mentions omitted in SSE JSON payload, got %s", plainRaw)
+	}
+
+	// Tree message with mentions emits both fields.
+	treeMentionMsg := message.Message{
+		ID:                "msg-3",
+		Seq:               3,
+		ClientMsgID:       "00000000-0000-4000-8000-000000000012",
+		Scope:             message.ScopeTree,
+		ChannelID:         "sub1",
+		TreeRootID:        "general",
+		SenderIdentity:    "alice",
+		Body:              "tree alert",
+		Format:            message.FormatPlain,
+		MentionIdentities: []string{"dave"},
+		MentionAll:        true,
+		CreatedAt:         time.Date(2026, 12, 26, 1, 2, 0, 0, time.UTC),
+	}
+	hub.PublishMessageCreated(treeMentionMsg, "mumbo-sub1")
+	treeEv := <-sub.events
+	if treeEv.Message == nil || !treeEv.Message.MentionAll || len(treeEv.Message.MentionIdentities) != 1 || treeEv.Message.MentionIdentities[0] != "dave" {
+		t.Fatalf("unexpected tree SSE message mentions: %+v", treeEv.Message)
+	}
+}

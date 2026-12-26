@@ -1110,3 +1110,210 @@ func TestReadCursorProfileEnrichmentAndAutoAdvancePrivacy(t *testing.T) {
 		}
 	}
 }
+
+func TestStructuredMentionsValidationDMsAndRateLimit(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	cfg := config.Config{
+		ListenAddr:                   ":0",
+		LiveKitURL:                   "ws://localhost:7880",
+		LiveKitAPIKey:                "devkey",
+		LiveKitAPISecret:             "secret-test-key",
+		ServerName:                   "Mumbo",
+		ServerVersion:                "0.1.0",
+		ProtocolVersion:              "1",
+		TokenTTL:                     time.Hour,
+		MessageRateLimitPerMin:       60,
+		TreeBroadcastRateLimitPerMin: 60,
+	}
+	chStore := channel.NewStore()
+	parent, err := chStore.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "Parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := chStore.Create(channel.CreateRequest{ParentID: parent.ID, Name: "Child"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewPublicEventHub(64)
+	evLog := events.NewLog(128)
+	msgStore := message.NewMemoryStore()
+
+	h := NewHandlerWithOptions(
+		cfg,
+		chStore,
+		minter,
+		minter,
+		logger,
+		WithPublicEventHub(hub),
+		WithEventLog(evLog),
+		WithMessageStore(msgStore),
+		WithMentionAllRateLimiter(1),
+	)
+
+	aliceAuth := mintBearerForTest(t, minter, "alice", parent.RoomName())
+	bobAuth := mintBearerForTest(t, minter, "bob", parent.RoomName())
+
+	// Legacy request omits mention_identities and mention_all keys in JSON response (omitempty).
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+parent.ID+"/messages",
+		strings.NewReader(`{"client_msg_id":"`+uuidForTest(101)+`","body":"plain hello"}`))
+	req.Header.Set("Authorization", aliceAuth)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("legacy channel message: want 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var rawLegacy map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &rawLegacy); err != nil {
+		t.Fatal(err)
+	}
+	legacyMsg := rawLegacy["message"].(map[string]any)
+	if _, ok := legacyMsg["mention_identities"]; ok {
+		t.Fatalf("expected mention_identities omitted on legacy message, got %v", legacyMsg)
+	}
+	if _, ok := legacyMsg["mention_all"]; ok {
+		t.Fatalf("expected mention_all omitted on legacy message, got %v", legacyMsg)
+	}
+
+	// Channel message with mention_identities (trimmed, deduplicated, order-preserved) and mention_all: true.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+parent.ID+"/messages",
+		strings.NewReader(`{"client_msg_id":"`+uuidForTest(102)+`","body":"@all check with @bob","mention_identities":[" bob ","charlie","bob"," alice"],"mention_all":true}`))
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("mention channel message: want 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var mutResp messageMutationResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &mutResp); err != nil {
+		t.Fatal(err)
+	}
+	wantMentions := []string{"bob", "charlie", "alice"}
+	if !mutResp.Message.MentionAll || len(mutResp.Message.MentionIdentities) != len(wantMentions) {
+		t.Fatalf("unexpected mentions on created message: %+v", mutResp.Message)
+	}
+	for i, want := range wantMentions {
+		if mutResp.Message.MentionIdentities[i] != want {
+			t.Fatalf("mention_identities[%d]: want %q, got %q", i, want, mutResp.Message.MentionIdentities[i])
+		}
+	}
+
+	// Second @all send from same sender (alice) is rate-limited (429 + Retry-After) without logging body.
+	const secretAllBody = "SUPER_SECRET_RATE_LIMITED_BODY_TOKEN"
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+parent.ID+"/messages",
+		strings.NewReader(`{"client_msg_id":"`+uuidForTest(103)+`","body":"`+secretAllBody+`","mention_all":true}`))
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("second @all from alice: want 429, got %d: %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on 429 response")
+	}
+	if !strings.Contains(w.Body.String(), `"code":"rate_limited"`) {
+		t.Fatalf("expected code=rate_limited, got %s", w.Body.String())
+	}
+	if strings.Contains(logBuf.String(), secretAllBody) {
+		t.Fatalf("rate-limit warning leaked message body in logs")
+	}
+	foundRateLimitEvent := false
+	for _, entry := range evLog.List("", 100) {
+		raw, _ := json.Marshal(entry)
+		if strings.Contains(string(raw), secretAllBody) {
+			t.Fatalf("eventLog leaked message body: %s", raw)
+		}
+		if entry.Type == "rate_limited" && entry.Summary == "mention_all" {
+			foundRateLimitEvent = true
+		}
+	}
+	if !foundRateLimitEvent {
+		t.Fatalf("expected rate_limited mention_all event in eventLog")
+	}
+
+	// Non-@all message from the same sender (alice) MUST continue succeeding with 201.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+parent.ID+"/messages",
+		strings.NewReader(`{"client_msg_id":"`+uuidForTest(104)+`","body":"normal message still ok","mention_identities":["bob"]}`))
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("non-@all message after @all limit: want 201, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Tree broadcast from bob (separate identity bucket) with mentions and mention_all: true succeeds.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+parent.ID+"/messages/tree",
+		strings.NewReader(`{"client_msg_id":"`+uuidForTest(105)+`","body":"tree alert","mention_identities":[" alice ","alice","dave"],"mention_all":true}`))
+	req.Header.Set("Authorization", bobAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("tree broadcast with mentions: want 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var treeResp treeBroadcastResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &treeResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(treeResp.Messages) != 2 {
+		t.Fatalf("expected 2 fanned-out messages (parent + child=%s), got %d", child.ID, len(treeResp.Messages))
+	}
+	for _, m := range treeResp.Messages {
+		if !m.MentionAll || len(m.MentionIdentities) != 2 || m.MentionIdentities[0] != "alice" || m.MentionIdentities[1] != "dave" {
+			t.Fatalf("unexpected tree message mentions: %+v", m)
+		}
+	}
+
+	// Tree broadcast second @all from bob -> 429 rate_limited.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+parent.ID+"/messages/tree",
+		strings.NewReader(`{"client_msg_id":"`+uuidForTest(106)+`","body":"tree alert 2","mention_all":true}`))
+	req.Header.Set("Authorization", bobAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("second tree @all from bob: want 429 with Retry-After, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Reject mention_all: true on direct messages with 400 invalid_message.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/direct-messages/bob",
+		strings.NewReader(`{"client_msg_id":"`+uuidForTest(107)+`","body":"dm all","mention_all":true}`))
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"invalid_message"`) {
+		t.Fatalf("DM with mention_all: want 400 invalid_message, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Invalid mention_identities cases -> 400 invalid_message.
+	tooMany := make([]string, message.MaxMentionsPerMessage+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("user-%d", i)
+	}
+	overlength := strings.Repeat("a", message.MaxIdentityLength+1)
+	invalidCases := []struct {
+		name string
+		list []string
+	}{
+		{"empty_entry", []string{"   "}},
+		{"control_char", []string{"alice\nbob"}},
+		{"overlength", []string{overlength}},
+		{"exceeds_max_count", tooMany},
+	}
+	for i, tc := range invalidCases {
+		bodyJSON, _ := json.Marshal(map[string]any{
+			"client_msg_id":      uuidForTest(200 + i),
+			"body":               "bad mentions",
+			"mention_identities": tc.list,
+		})
+		req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+parent.ID+"/messages", bytes.NewReader(bodyJSON))
+		req.Header.Set("Authorization", aliceAuth)
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"invalid_message"`) {
+			t.Fatalf("invalid mention case %s: want 400 invalid_message, got %d: %s", tc.name, w.Code, w.Body.String())
+		}
+	}
+}

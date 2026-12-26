@@ -285,6 +285,18 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_dm_read_cursors_peer ON dm_read_cursors(peer_identity, identity)`,
 		},
 	},
+	{
+		version: 3,
+		name:    "add_message_mentions",
+		sqlite: []string{
+			`ALTER TABLE messages ADD COLUMN mention_identities_json TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE messages ADD COLUMN mention_all INTEGER NOT NULL DEFAULT 0`,
+		},
+		postgres: []string{
+			`ALTER TABLE messages ADD COLUMN IF NOT EXISTS mention_identities_json TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE messages ADD COLUMN IF NOT EXISTS mention_all BOOLEAN NOT NULL DEFAULT FALSE`,
+		},
+	},
 }
 
 // CurrentVersion returns the highest schema migration version defined in code.

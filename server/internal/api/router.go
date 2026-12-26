@@ -83,6 +83,7 @@ type Server struct {
 	channelMoveLimiter      *clientRateLimiter
 	messageLimiter          *clientRateLimiter
 	treeBroadcastLimiter    *clientRateLimiter
+	mentionAllLimiter       *clientRateLimiter
 	attachmentUploadLimiter *clientRateLimiter
 	statusLimiter           *clientRateLimiter
 	loopbackLimiter         *clientRateLimiter
@@ -370,6 +371,9 @@ func NewHandlerWithOptions(
 	}
 	if s.treeBroadcastLimiter == nil && cfg.TreeBroadcastRateLimitPerMin > 0 {
 		s.treeBroadcastLimiter = newClientRateLimiter(cfg.TreeBroadcastRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.mentionAllLimiter == nil {
+		s.mentionAllLimiter = newClientRateLimiter(defaultMentionAllRateLimitPerMin, defaultRateLimitWindow, nil)
 	}
 	if s.attachmentUploadLimiter == nil && cfg.AttachmentUploadRateLimitPerMin > 0 {
 		s.attachmentUploadLimiter = newClientRateLimiter(cfg.AttachmentUploadRateLimitPerMin, defaultRateLimitWindow, nil)

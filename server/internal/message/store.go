@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +36,8 @@ const (
 	MaxTreeBroadcastChannels = 64
 	// MaxAttachmentsPerMessage caps how many attachment IDs a single message may reference.
 	MaxAttachmentsPerMessage = 10
+	// MaxMentionsPerMessage caps how many structured @user mentions a single message may reference.
+	MaxMentionsPerMessage = 50
 
 	snapshotSchemaVersion = 1
 )
@@ -105,6 +108,8 @@ type Message struct {
 	ReplyToID         string    `json:"reply_to_id,omitempty"`
 	TreeRootID        string    `json:"tree_root_id,omitempty"`
 	AttachmentIDs     []string  `json:"attachment_ids,omitempty"`
+	MentionIdentities []string  `json:"mention_identities,omitempty"`
+	MentionAll        bool      `json:"mention_all,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 }
 
@@ -121,6 +126,8 @@ type CreateInput struct {
 	ReplyToID         string
 	TreeRootID        string
 	AttachmentIDs     []string
+	MentionIdentities []string
+	MentionAll        bool
 }
 
 // TreeBroadcastInput describes parameters for broadcasting a message to a channel
@@ -135,6 +142,8 @@ type TreeBroadcastInput struct {
 	Format            Format
 	ReplyToID         string
 	AttachmentIDs     []string
+	MentionIdentities []string
+	MentionAll        bool
 }
 
 // ListOptions configures cursor-based message history pagination.
@@ -355,6 +364,33 @@ func validateAttachmentIDs(raw []string) ([]string, error) {
 		}
 		if id == "" {
 			return nil, fmt.Errorf("%w: attachment_ids must not contain empty values", ErrInvalidInput)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+// ValidateMentionIdentities validates and normalizes structured mention identities.
+// It enforces a raw input cap of MaxMentionsPerMessage before deduplication to avoid
+// unbounded work, trims whitespace, rejects empty/invalid UTF-8/control/overlength
+// entries with ErrInvalidInput, and deduplicates while preserving first-seen order.
+func ValidateMentionIdentities(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > MaxMentionsPerMessage {
+		return nil, fmt.Errorf("%w: mention_identities exceeds maximum of %d", ErrInvalidInput, MaxMentionsPerMessage)
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		id, err := validateIdentityField("mention_identity", item, true)
+		if err != nil {
+			return nil, err
 		}
 		if _, dup := seen[id]; dup {
 			continue
@@ -653,6 +689,13 @@ func (s *MemoryStore) Create(in CreateInput) (Message, bool, error) {
 	if err != nil {
 		return Message{}, false, err
 	}
+	mentionIdentities, err := ValidateMentionIdentities(in.MentionIdentities)
+	if err != nil {
+		return Message{}, false, err
+	}
+	if in.Scope == ScopeDirect && in.MentionAll {
+		return Message{}, false, fmt.Errorf("%w: mention_all is not allowed on direct messages", ErrInvalidInput)
+	}
 	var body string
 	if strings.TrimSpace(in.Body) != "" || len(attachmentIDs) == 0 {
 		body, err = SanitizeAndValidateBody(in.Body)
@@ -711,6 +754,8 @@ func (s *MemoryStore) Create(in CreateInput) (Message, bool, error) {
 		Format:            format,
 		ReplyToID:         replyToID,
 		AttachmentIDs:     attachmentIDs,
+		MentionIdentities: mentionIdentities,
+		MentionAll:        in.MentionAll,
 		CreatedAt:         s.now(),
 	}
 
@@ -754,6 +799,10 @@ func (s *MemoryStore) CreateTreeBroadcast(in TreeBroadcastInput) ([]Message, boo
 		return nil, false, err
 	}
 	attachmentIDs, err := validateAttachmentIDs(in.AttachmentIDs)
+	if err != nil {
+		return nil, false, err
+	}
+	mentionIdentities, err := ValidateMentionIdentities(in.MentionIdentities)
 	if err != nil {
 		return nil, false, err
 	}
@@ -833,6 +882,8 @@ func (s *MemoryStore) CreateTreeBroadcast(in TreeBroadcastInput) ([]Message, boo
 			ReplyToID:         replyToID,
 			TreeRootID:        rootID,
 			AttachmentIDs:     attachmentIDs,
+			MentionIdentities: slices.Clone(mentionIdentities),
+			MentionAll:        in.MentionAll,
 			CreatedAt:         now,
 		}
 		s.messages = append(s.messages, msg)
