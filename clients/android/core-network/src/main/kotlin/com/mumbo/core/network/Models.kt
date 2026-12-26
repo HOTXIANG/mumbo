@@ -17,7 +17,7 @@ data class ServerInfo(
     @SerialName("protocol_version")
     val protocolVersion: String,
     @SerialName("livekit_url")
-    val livekitUrl: String = "",
+    val livekitUrl: String,
     @SerialName("root_channel_id")
     val rootChannelId: String,
     @SerialName("channel_count")

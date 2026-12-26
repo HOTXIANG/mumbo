@@ -597,6 +597,23 @@ class MumboApiClientTest {
         )
         val empty = client.getServerInfo()
         assertEquals("", empty.livekitUrl)
+
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "name": "NullUrl",
+                  "version": "0.0.1",
+                  "protocol_version": "1",
+                  "livekit_url": null,
+                  "root_channel_id": "root",
+                  "channel_count": 1
+                }
+                """.trimIndent(),
+            ),
+        )
+        val nullUrl = client.getServerInfo()
+        assertEquals("", nullUrl.livekitUrl)
     }
 
     @Test

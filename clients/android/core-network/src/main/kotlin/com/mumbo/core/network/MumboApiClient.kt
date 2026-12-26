@@ -16,6 +16,9 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.SerializationStrategy
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl
@@ -297,7 +300,13 @@ class MumboApiClient(
     }
 
     override suspend fun getServerInfo(): ServerInfo {
-        return get(ServerInfo.serializer(), "api", "v1", "server")
+        val request = Request.Builder()
+            .url(buildUrl("api", "v1", "server"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .get()
+            .build()
+        val body = execute(request)
+        return decodeServerInfo(body)
     }
 
     override suspend fun listChannels(): List<Channel> {
@@ -1039,6 +1048,35 @@ class MumboApiClient(
     }
 
     private class AttachmentSizeExceededException : IOException()
+
+    private fun decodeServerInfo(rawBody: String): ServerInfo {
+        return try {
+            json.decodeFromString(ServerInfo.serializer(), rawBody)
+        } catch (err: SerializationException) {
+            val obj = try {
+                json.parseToJsonElement(rawBody) as? JsonObject
+            } catch (_: SerializationException) {
+                null
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+            val existing = obj?.get("livekit_url")
+            if (obj != null && (existing == null || existing is JsonNull)) {
+                val patched = JsonObject(obj + ("livekit_url" to JsonPrimitive("")))
+                try {
+                    json.decodeFromJsonElement(ServerInfo.serializer(), patched)
+                } catch (retryErr: SerializationException) {
+                    throw MumboApiException.DecodingError(retryErr.message ?: "Invalid JSON", retryErr)
+                } catch (retryErr: IllegalArgumentException) {
+                    throw MumboApiException.DecodingError(retryErr.message ?: "Malformed JSON", retryErr)
+                }
+            } else {
+                throw MumboApiException.DecodingError(err.message ?: "Invalid JSON", err)
+            }
+        } catch (err: IllegalArgumentException) {
+            throw MumboApiException.DecodingError(err.message ?: "Malformed JSON", err)
+        }
+    }
 
     private fun <T> decode(deserializer: DeserializationStrategy<T>, rawBody: String): T {
         return try {

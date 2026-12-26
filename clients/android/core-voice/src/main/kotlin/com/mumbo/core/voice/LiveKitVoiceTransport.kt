@@ -634,6 +634,8 @@ class LiveKitVoiceTransport(
         }
         val activeRoom = room
         if (activeRoom != null) {
+            micPublishJob?.cancel()
+            micPublishJob = null
             activeRoom.localParticipant.setMicrophoneEnabled(!effectiveMuted)
             rebuildParticipants(activeRoom)
         }
