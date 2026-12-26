@@ -413,6 +413,7 @@ public struct MumboWorkspaceView: View {
                 animation: searchRevealAnimation,
                 searchState: $searchState,
                 onDisconnect: {
+                    store.stopOutboundTyping()
                     directMessageTarget = nil
                     movePickerParticipant = nil
                     activePage = .channels
@@ -1106,6 +1107,9 @@ public struct MumboWorkspaceView: View {
     private func openDirectMessage(identity: String, displayName: String) {
         let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty, trimmedID != store.activeBookmark?.identity else { return }
+        if directMessageTarget?.identity != trimmedID {
+            store.stopOutboundTyping()
+        }
         let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         directMessageTarget = MessagesView.DirectMessageTarget(
             identity: trimmedID,
@@ -1679,6 +1683,9 @@ public struct MumboWorkspaceView: View {
                     isLoadingHistory: store.isLoadingChatHistoryByChannel.contains(channel.id),
                     attachmentsByID: store.attachmentsByID,
                     directMessageTarget: directMessageTarget,
+                    typingParticipantItems: directMessageTarget.map {
+                        store.typingParticipants(forDirectPeer: $0.identity)
+                    } ?? store.typingParticipants(forChannel: channel.id),
                     channelReadCursors: store.channelReadCursors(for: channel.id),
                     directPeerReceipt: directMessageTarget.flatMap { store.directPeerReceipt(for: $0.identity) },
                     channelParticipants: store.participantsByChannel[channel.id] ?? [],
@@ -1744,7 +1751,21 @@ public struct MumboWorkspaceView: View {
                             )
                         }
                     },
+                    onComposerTypingChanged: { isTyping in
+                        if let pmTarget = directMessageTarget {
+                            store.reportDirectComposerTyping(
+                                peerIdentity: pmTarget.identity,
+                                isTyping: isTyping
+                            )
+                        } else {
+                            store.reportChannelComposerTyping(
+                                channelID: channel.id,
+                                isTyping: isTyping
+                            )
+                        }
+                    },
                     onClearDirectMessageTarget: {
+                        store.stopOutboundTyping()
                         directMessageTarget = nil
                         store.setFocusedDirectPeer(nil)
                     },

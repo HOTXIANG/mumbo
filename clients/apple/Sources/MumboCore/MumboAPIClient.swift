@@ -694,6 +694,43 @@ public struct MumboAPIClient: Sendable {
         return try decode(MumboDirectReadCursorResponse.self, from: data)
     }
 
+    @discardableResult
+    public func sendChannelTyping(
+        channelID: String,
+        isTyping: Bool,
+        bearerToken: String
+    ) async throws -> TypingStatusResponse {
+        let encodedID = channelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelID
+        let bodyData = try encoder.encode(SetTypingRequest(isTyping: isTyping))
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/channels/\(encodedID)/typing",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(TypingStatusResponse.self, from: data)
+    }
+
+    @discardableResult
+    public func sendDirectTyping(
+        peerIdentity: String,
+        isTyping: Bool,
+        bearerToken: String
+    ) async throws -> TypingStatusResponse {
+        let encodedPeer = peerIdentity.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? peerIdentity
+        let bodyData = try encoder.encode(SetTypingRequest(isTyping: isTyping))
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/direct-messages/\(encodedPeer)/typing",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            headers: ["Cache-Control": "no-store"]
+        )
+        return try decode(TypingStatusResponse.self, from: data)
+    }
+
     // MARK: - Admin Auth, Moderation, Bans, Registered Users & Channel Role/ACL
 
     public static func strongETag(forVersion version: Int64) -> String {
