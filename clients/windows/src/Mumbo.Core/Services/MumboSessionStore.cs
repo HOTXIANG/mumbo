@@ -3535,12 +3535,20 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(bookmark);
+        bool switchingServerOrIdentity;
+        lock (_stateSync)
+        {
+            switchingServerOrIdentity = _activeBookmark is not null
+                && (!string.Equals(_activeBookmark.BaseUrl, bookmark.BaseUrl, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(_activeBookmark.Identity, bookmark.Identity, StringComparison.Ordinal));
+        }
+
         CancelActiveSwitch();
         CancelPrewarm();
         CancelAndClearSpeculativeJoinToken();
         WipeEphemeralWhipSession();
         ResetLiveStageLocalState(clearChannelStreams: true);
-        ClearJoinTokenAndAttachmentState();
+        ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: switchingServerOrIdentity);
         ClearModeratorSession();
         _activeVoiceServerUrl = null;
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
@@ -3586,7 +3594,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             await StopEventStreamAsync().ConfigureAwait(false);
 
             ResetChatHistoryTracking();
-            ClearReadReceiptAndDirectState(bumpScopeGeneration: true);
+            ClearReadReceiptAndDirectState(bumpScopeGeneration: true, clearFocusedDirectPeer: switchingServerOrIdentity);
             ulong connectedScopeGen;
             lock (_stateSync)
             {
@@ -4277,7 +4285,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             // Atomically swap join token and clear prior room's attachment cache to prevent cross-room leakage.
             WipeEphemeralWhipSession();
             ResetLiveStageLocalState(clearChannelStreams: false);
-            ClearJoinTokenAndAttachmentState();
+            ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: false);
             SetActiveJoinToken(token.Token, channelId);
             _activeVoiceServerUrl = token.Url;
             SelectedChannelId = channelId;
@@ -4926,6 +4934,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _directMessagesByPeer.Clear();
             _directConversations.Clear();
             _directConversationsMutationGeneration++;
+            _focusedDirectPeerIdentity = null;
             _channelMentionUnreadByChannel.Clear();
             _lastSentChannelCursorByChannel.Clear();
             _lastSentDirectCursorByPeer.Clear();
@@ -6020,7 +6029,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private void ClearJoinTokenAndAttachmentState(bool restartEventStream = true)
+    private void ClearJoinTokenAndAttachmentState(bool restartEventStream = true, bool clearFocusedDirectPeer = true)
     {
         Interlocked.Increment(ref _attachmentSessionEpoch);
         lock (_stateSync)
@@ -6034,6 +6043,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _directMessagesByPeer.Clear();
             _directConversations.Clear();
             _directConversationsMutationGeneration++;
+            if (clearFocusedDirectPeer)
+            {
+                _focusedDirectPeerIdentity = null;
+            }
             _lastSentDirectCursorByPeer.Clear();
             _userAvatarCacheByKey.Clear();
             _userAvatarCacheLru.Clear();
@@ -6359,7 +6372,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             {
                 WipeEphemeralWhipSession();
                 ResetLiveStageLocalState(clearChannelStreams: false);
-                ClearJoinTokenAndAttachmentState();
+                ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: false);
                 _activeVoiceServerUrl = null;
                 IsScreenShareEnabled = false;
                 IsCameraEnabled = false;
@@ -7294,7 +7307,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         return true;
     }
 
-    private void ClearReadReceiptAndDirectState(bool bumpScopeGeneration)
+    private void ClearReadReceiptAndDirectState(bool bumpScopeGeneration, bool clearFocusedDirectPeer = true)
     {
         lock (_stateSync)
         {
@@ -7312,6 +7325,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _directMessagesByPeer.Clear();
             _directConversations.Clear();
             _directConversationsMutationGeneration++;
+            if (clearFocusedDirectPeer)
+            {
+                _focusedDirectPeerIdentity = null;
+            }
             _channelMentionUnreadByChannel.Clear();
             _lastSentChannelCursorByChannel.Clear();
             _lastSentDirectCursorByPeer.Clear();
@@ -8769,6 +8786,38 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             OnPropertyChanged("DirectConversations");
             OnPropertyChanged("ReadReceipts");
             OnPropertyChanged("ChatMessages");
+        }
+    }
+
+    /// <summary>Returns a thread-safe snapshot of currently ignored user identities.</summary>
+    public IReadOnlySet<string> GetIgnoredIdentitiesSnapshot()
+    {
+        lock (_stateSync)
+        {
+            return new HashSet<string>(_ignoredIdentities, StringComparer.Ordinal);
+        }
+    }
+
+    /// <summary>
+    /// Returns an opaque scope key for the active `(server, identity, join token)` tuple
+    /// so UI callers detect direct token swaps without exposing the raw bearer token.
+    /// Returns <see langword="null"/> when no active join token is present.
+    /// </summary>
+    public string? GetDirectInboxScopeKey()
+    {
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return null;
+            }
+
+            string server = _apiClient.BaseUri.AbsoluteUri;
+            string identity = _activeBookmark?.Identity ?? string.Empty;
+            byte[] tokenHash = System.Security.Cryptography.SHA256.HashData(
+                System.Text.Encoding.UTF8.GetBytes(_activeJoinToken));
+            string digest = Convert.ToHexString(tokenHash.AsSpan(0, 8));
+            return $"{server}|{identity}|{_sessionScopeGeneration}|{digest}";
         }
     }
 

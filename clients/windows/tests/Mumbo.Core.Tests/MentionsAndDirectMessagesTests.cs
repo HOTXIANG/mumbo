@@ -555,8 +555,24 @@ public sealed class MentionsAndDirectMessagesTests
         Assert.Equal(2, store.GetChannelMentionUnreadCount("ch1"));
         Assert.Equal(2, notifications.Count);
 
-        // 8. Full disconnect wipe clears DM inbox, threads, and mention badges.
+        // 8. Ignored snapshot returns isolated copy; inbox scope key changes on token swap without leaking raw token.
+        IReadOnlySet<string> ignoredSnapshot = store.GetIgnoredIdentitiesSnapshot();
+        Assert.Contains("spammer", ignoredSnapshot);
+        string? scopeKey1 = store.GetDirectInboxScopeKey();
+        Assert.NotNull(scopeKey1);
+        Assert.DoesNotContain("join-jwt-123", scopeKey1, StringComparison.Ordinal);
+        SetPrivateField(store, "_activeJoinToken", "join-jwt-456");
+        string? scopeKey2 = store.GetDirectInboxScopeKey();
+        Assert.NotNull(scopeKey2);
+        Assert.NotEqual(scopeKey1, scopeKey2);
+        Assert.DoesNotContain("join-jwt-456", scopeKey2, StringComparison.Ordinal);
+
+        // 9. Full disconnect wipe clears DM inbox, threads, mention badges, focused DM peer, and inbox scope key.
+        store.OpenDirectConversation("maya");
+        Assert.Equal("maya", store.FocusedDirectPeerIdentity);
         await store.DisconnectAsync();
+        Assert.Null(store.FocusedDirectPeerIdentity);
+        Assert.Null(store.GetDirectInboxScopeKey());
         Assert.Empty(store.GetDirectConversationsSnapshot());
         Assert.Empty(store.GetDirectMessages("maya"));
         Assert.Equal(0, store.GetChannelMentionUnreadCount("ch1"));

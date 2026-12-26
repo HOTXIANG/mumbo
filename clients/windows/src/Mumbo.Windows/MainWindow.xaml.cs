@@ -75,7 +75,7 @@ public sealed partial class MainWindow : Window
     private string? _lastMessageId;
     private bool _wasMessagesJoined;
     private string? _lastDirectPeerId;
-    private bool _hydratedDirectInboxForToken;
+    private string? _hydratedDirectInboxScopeKey;
     private NotificationPreferencesSnapshot _notificationPreferences = new(
         UserJoined: true,
         UserLeft: true,
@@ -683,20 +683,26 @@ public sealed partial class MainWindow : Window
 
         if (!connected)
         {
+            _hydratedDirectInboxScopeKey = null;
+            _lastDirectPeerId = null;
             SyncWelcomeServers();
             FloatingPtt.ForceRelease();
             FloatingPtt.Visibility = Visibility.Collapsed;
         }
         else
         {
-            if (_session.HasActiveJoinToken && !_hydratedDirectInboxForToken)
+            string? inboxScopeKey = _session.GetDirectInboxScopeKey();
+            if (!string.IsNullOrEmpty(inboxScopeKey))
             {
-                _hydratedDirectInboxForToken = true;
-                _ = _session.LoadDirectConversationsAsync();
+                if (!string.Equals(_hydratedDirectInboxScopeKey, inboxScopeKey, StringComparison.Ordinal))
+                {
+                    _hydratedDirectInboxScopeKey = inboxScopeKey;
+                    _ = _session.LoadDirectConversationsAsync();
+                }
             }
-            else if (!_session.HasActiveJoinToken)
+            else
             {
-                _hydratedDirectInboxForToken = false;
+                _hydratedDirectInboxScopeKey = null;
             }
 
             HashSet<string> onlineIds = new(StringComparer.Ordinal);
@@ -709,6 +715,7 @@ public sealed partial class MainWindow : Window
             }
 
             IReadOnlyDictionary<string, int> mentionCounts = _session.GetChannelMentionUnreadCountsSnapshot();
+            IReadOnlySet<string> ignoredIds = _session.GetIgnoredIdentitiesSnapshot();
             ChannelTreePane.UpdateTree(
                 _session.ChannelTree,
                 _session.ParticipantsByChannel,
@@ -729,7 +736,7 @@ public sealed partial class MainWindow : Window
                 _session.ActiveBookmark?.Identity,
                 BuildMentionCandidates(),
                 onlineIds,
-                new HashSet<string>(StringComparer.Ordinal),
+                ignoredIds,
                 mentionCounts);
 
             LiveStageView.RefreshFromSession(_session.ActiveChannelId ?? _session.SelectedChannelId);

@@ -3482,6 +3482,7 @@ public sealed partial class MessagesPane : UserControl
             {
                 _mentionSelectedIndex = (_mentionSelectedIndex + 1) % _mentionCandidates.Count;
                 RenderMentionSuggestions();
+                ScrollSelectedMentionIntoView();
                 e.Handled = true;
                 return;
             }
@@ -3490,6 +3491,7 @@ public sealed partial class MessagesPane : UserControl
             {
                 _mentionSelectedIndex = (_mentionSelectedIndex - 1 + _mentionCandidates.Count) % _mentionCandidates.Count;
                 RenderMentionSuggestions();
+                ScrollSelectedMentionIntoView();
                 e.Handled = true;
                 return;
             }
@@ -3579,6 +3581,46 @@ public sealed partial class MessagesPane : UserControl
 
         e.Handled = true;
         TrySubmitComposer();
+    }
+
+    private void ComposerOverlayBorder_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (MentionAutocompleteBorder is null || !double.IsFinite(e.NewSize.Height) || e.NewSize.Height <= 0)
+        {
+            return;
+        }
+
+        double bottomOffset = e.NewSize.Height + MentionUiTokens.PopoverBottomSpacing;
+        MentionAutocompleteBorder.Margin = new Thickness(14, 0, 14, bottomOffset);
+    }
+
+    private void ScrollSelectedMentionIntoView()
+    {
+        if (MentionSuggestionsScrollViewer is null || _mentionSelectedIndex < 0 || _mentionSelectedIndex >= MentionSuggestionsPanel.Children.Count)
+        {
+            return;
+        }
+
+        double targetOffset = _mentionSelectedIndex * (MentionUiTokens.PopoverRowHeight + 2.0);
+        double viewport = MentionSuggestionsScrollViewer.ViewportHeight;
+        if (viewport <= 0)
+        {
+            return;
+        }
+
+        double current = MentionSuggestionsScrollViewer.VerticalOffset;
+        if (targetOffset < current)
+        {
+            MentionSuggestionsScrollViewer.ChangeView(null, targetOffset, null, disableAnimation: true);
+        }
+        else if (targetOffset + MentionUiTokens.PopoverRowHeight > current + viewport)
+        {
+            MentionSuggestionsScrollViewer.ChangeView(
+                null,
+                Math.Max(0, targetOffset + MentionUiTokens.PopoverRowHeight - viewport),
+                null,
+                disableAnimation: true);
+        }
     }
 
     private void SendButton_Click(object sender, RoutedEventArgs e)

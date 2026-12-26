@@ -593,6 +593,36 @@ public sealed partial class ChannelTreePane : UserControl
             AppendNodeSignature(root, depth: 0, sb);
         }
 
+        sb.Append("|DM:")
+            .Append(_isDirectSectionExpanded ? '1' : '0').Append(':')
+            .Append(_focusedDirectPeerIdentity ?? string.Empty).Append(':')
+            .Append(_localIdentity ?? string.Empty).Append(':')
+            .Append(ActualTheme == ElementTheme.Light ? 'L' : 'D').Append(':');
+        foreach (DirectConversation c in _directConversations)
+        {
+            sb.Append(c.PeerIdentity).Append(',')
+                .Append(c.PeerDisplayName ?? string.Empty).Append(',')
+                .Append(c.LastMessageSeq).Append(',')
+                .Append(c.LastMessageAt).Append(',')
+                .Append(c.LastMessagePreview).Append(',')
+                .Append(c.LastMessageSenderIdentity).Append(',')
+                .Append(c.UnreadCount).Append(',')
+                .Append(_onlineIdentities.Contains(c.PeerIdentity) ? '1' : '0')
+                .Append(_ignoredIdentities.Contains(c.PeerIdentity) ? '1' : '0').Append(';');
+        }
+
+        sb.Append("|IG:");
+        foreach (string id in _ignoredIdentities.OrderBy(static s => s, StringComparer.Ordinal))
+        {
+            sb.Append(id).Append(',');
+        }
+
+        sb.Append("|ON:");
+        foreach (string id in _onlineIdentities.OrderBy(static s => s, StringComparer.Ordinal))
+        {
+            sb.Append(id).Append(',');
+        }
+
         return sb.ToString();
     }
 
@@ -701,7 +731,13 @@ public sealed partial class ChannelTreePane : UserControl
             _mentionCountsByChannel = mentionCountsByChannel;
         }
 
-        RebuildOrUpdateInPlace(forceRebuild: true);
+        if (_openFlyoutCount > 0)
+        {
+            _pendingRebuild = true;
+            return;
+        }
+
+        RebuildOrUpdateInPlace(forceRebuild: false);
     }
 
     private int GetMentionUnreadCount(string channelId) =>
@@ -759,6 +795,7 @@ public sealed partial class ChannelTreePane : UserControl
                 Children = { chevron, title },
             },
         };
+        ApplyTransparentButtonOverrides(toggleBtn);
         AutomationProperties.SetName(toggleBtn, "Direct Messages");
         ToolTipService.SetToolTip(toggleBtn, _isDirectSectionExpanded ? "Collapse direct messages" : "Open direct messages");
         toggleBtn.Click += (_, _) =>
@@ -815,6 +852,7 @@ public sealed partial class ChannelTreePane : UserControl
                 Foreground = BrushMuted,
             },
         };
+        ApplyTransparentButtonOverrides(addBtn);
         AutomationProperties.SetName(addBtn, "New Direct Message");
         ToolTipService.SetToolTip(addBtn, "New Direct Message");
         addBtn.Click += (_, _) => ShowNewDirectMessagePicker(addBtn);
@@ -898,7 +936,7 @@ public sealed partial class ChannelTreePane : UserControl
                 Width = DirectMessageUiTokens.OnlineDotSize + 2,
                 Height = DirectMessageUiTokens.OnlineDotSize + 2,
                 Fill = BrushGreen,
-                Stroke = BrushFromArgb(0xFF, 0x1E, 0x1E, 0x22),
+                Stroke = GetPresenceDotRingBrush(),
                 StrokeThickness = DirectMessageUiTokens.OnlineDotBorderWidth,
                 HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Bottom,
@@ -1000,6 +1038,16 @@ public sealed partial class ChannelTreePane : UserControl
     private void ShowNewDirectMessagePicker(FrameworkElement anchor)
     {
         var flyout = new Flyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+        flyout.Opened += (_, _) => _openFlyoutCount++;
+        flyout.Closed += (_, _) =>
+        {
+            _openFlyoutCount = Math.Max(0, _openFlyoutCount - 1);
+            if (_openFlyoutCount == 0 && _pendingRebuild)
+            {
+                _pendingRebuild = false;
+                RebuildOrUpdateInPlace(forceRebuild: false);
+            }
+        };
         var root = new StackPanel
         {
             Width = DirectMessageUiTokens.PickerWidth,
@@ -1087,7 +1135,7 @@ public sealed partial class ChannelTreePane : UserControl
                         Width = 8,
                         Height = 8,
                         Fill = BrushGreen,
-                        Stroke = BrushFromArgb(0xFF, 0x1E, 0x1E, 0x22),
+                        Stroke = GetPresenceDotRingBrush(),
                         StrokeThickness = 1.5,
                         HorizontalAlignment = HorizontalAlignment.Right,
                         VerticalAlignment = VerticalAlignment.Bottom,
@@ -1139,6 +1187,7 @@ public sealed partial class ChannelTreePane : UserControl
                     BorderThickness = new Thickness(0),
                     Content = rowGrid,
                 };
+                ApplyTransparentButtonOverrides(itemBtn);
                 itemBtn.Click += (_, _) =>
                 {
                     flyout.Hide();
@@ -1152,6 +1201,28 @@ public sealed partial class ChannelTreePane : UserControl
         searchBox.TextChanged += (_, _) => Populate(searchBox.Text);
         flyout.Content = root;
         flyout.ShowAt(anchor);
+    }
+
+    private SolidColorBrush GetPresenceDotRingBrush() =>
+        ActualTheme == ElementTheme.Light
+            ? BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7)
+            : BrushFromArgb(0xFF, 0x1E, 0x1E, 0x22);
+
+    private void ApplyTransparentButtonOverrides(Button button)
+    {
+        bool isLight = ActualTheme == ElementTheme.Light;
+        SolidColorBrush hoverBg = isLight
+            ? BrushFromArgb(0x14, 0x00, 0x00, 0x00)
+            : BrushFromArgb(0x1A, 0xFF, 0xFF, 0xFF);
+        SolidColorBrush pressedBg = isLight
+            ? BrushFromArgb(0x24, 0x00, 0x00, 0x00)
+            : BrushFromArgb(0x29, 0xFF, 0xFF, 0xFF);
+        SolidColorBrush fg = isLight ? BrushFromArgb(0xFF, 0x1C, 0x1C, 0x1E) : BrushPrimaryText;
+
+        button.Resources["ButtonBackgroundPointerOver"] = hoverBg;
+        button.Resources["ButtonBackgroundPressed"] = pressedBg;
+        button.Resources["ButtonForegroundPointerOver"] = fg;
+        button.Resources["ButtonForegroundPressed"] = fg;
     }
 
     private void UpdateEmptyState(int visibleChannelCount)

@@ -411,7 +411,8 @@
             <Border x:Name="ComposerOverlayBorder"
                     VerticalAlignment="Bottom"
                     Padding="14,18,14,10"
-                    BorderThickness="0">
+                    BorderThickness="0"
+                    SizeChanged="ComposerOverlayBorder_SizeChanged">
                 <Border.Background>
                     <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
                         <GradientStop x:Name="ComposerFadeStopTop" Color="#00161618" Offset="0.0" />
