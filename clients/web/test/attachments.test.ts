@@ -1510,31 +1510,21 @@ test("Controller loads live_video, fails closed on E2EE, transitions 410 to expi
   let expiredMode = false;
 
   const mockRoom: LiveKitRoomLike = {
-    name: "room-root",
-    state: "connected",
     localParticipant: {
       identity: "alice",
-      name: "Alice",
       setMicrophoneEnabled: async () => undefined,
-      isMicrophoneEnabled: false,
-      sendText: async () => undefined,
-      sendBytes: async () => undefined,
-      publishData: async () => undefined,
-      performRpc: async () => "",
-      registerRpcMethod: () => undefined,
-      unregisterRpcMethod: () => undefined,
     },
     remoteParticipants: new Map(),
     connect: async () => undefined,
     disconnect: async () => undefined,
-    on: () => mockRoom,
-    off: () => mockRoom,
+    on: () => undefined,
+    off: () => undefined,
     registerTextStreamHandler: () => undefined,
     unregisterTextStreamHandler: () => undefined,
     registerByteStreamHandler: () => undefined,
     unregisterByteStreamHandler: () => undefined,
   };
-  const factory: LiveKitRoomFactory = () => mockRoom;
+  const factory: LiveKitRoomFactory = { createRoom: () => mockRoom };
   const transport = new LiveKitWebVoiceTransport({ roomFactory: factory });
 
   const mockFetch: typeof fetch = async (input, init) => {

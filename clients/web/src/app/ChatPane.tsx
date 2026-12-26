@@ -1349,7 +1349,7 @@ export function ChatPane({
                                 null
                               }
                               isVoiceCallActive={
-                                state.connectionState === "connected" ||
+                                state.connectionState.status === "connected" ||
                                 state.joinedChannelId !== null
                               }
                               isDeafened={state.isDeafened}
@@ -2043,7 +2043,7 @@ export function ChatPane({
             state.serverInfo?.retention_policy?.attachment_retention_seconds ?? null
           }
           isVoiceCallActive={
-            state.connectionState === "connected" || state.joinedChannelId !== null
+            state.connectionState.status === "connected" || state.joinedChannelId !== null
           }
           isDeafened={state.isDeafened}
           locale={locale}
