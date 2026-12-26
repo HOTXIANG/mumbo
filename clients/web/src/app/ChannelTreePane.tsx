@@ -1,17 +1,23 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ChannelNode, PresenceParticipant } from "../index.ts";
 import {
+  DIRECT_MESSAGE_UI_STYLE,
   INITIAL_SIDEBAR_SEARCH_STATE,
   SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX,
   buildFilteredChannelTree,
   buildParticipantMapByChannel,
   canMoveParticipant,
+  detectPreferredLocale,
   formatAudioProfileBadge,
+  formatRelativeDirectTime,
   getActiveLiveStreams,
+  getDirectMessageLabels,
+  getMentionLabels,
   isChannelFull,
   reduceSidebarSearchState,
   resolveParticipantDragMove,
   sanitizeAvatarUrl,
+  sumDirectUnreadCount,
 } from "./state.ts";
 import type { SidebarSearchState, WebAppViewState } from "./state.ts";
 import {
@@ -19,16 +25,20 @@ import {
   isBlankAreaDomTarget,
   shouldBlurOnBlankAreaClick,
 } from "./imessage.ts";
+import { ReaderAvatar } from "./ReadReceiptComponents.tsx";
 import {
+  IconBan,
   IconBroadcast,
   IconChevronDown,
   IconChevronRight,
   IconHash,
   IconLink,
   IconLock,
+  IconMessage,
   IconMicOff,
   IconPhone,
   IconPlay,
+  IconPlus,
   IconSearch,
   IconSliders,
   IconSpeakerOff,
@@ -60,6 +70,11 @@ interface ChannelTreePaneProps {
   onOpenGoLive?: (channelId: string) => void;
   onWatchLive?: (channelId: string) => void;
   onCopyChannelInvite?: (channelId: string) => void;
+  onOpenDirectMessage?: (peerIdentity: string, displayName?: string) => void;
+  onToggleDirectSection?: () => void;
+  onToggleIgnoreUser?: (identity: string, ignored: boolean) => void;
+  getCachedUserAvatarUrl?: (userId: string, knownETag?: string) => string | null;
+  onLoadUserAvatarUrl?: (userId: string, knownETag?: string) => Promise<string | null>;
 }
 
 export function ChannelTreePane({
@@ -75,6 +90,11 @@ export function ChannelTreePane({
   onOpenGoLive,
   onWatchLive,
   onCopyChannelInvite,
+  onOpenDirectMessage,
+  onToggleDirectSection,
+  onToggleIgnoreUser,
+  getCachedUserAvatarUrl,
+  onLoadUserAvatarUrl,
 }: ChannelTreePaneProps) {
   const [contextMenu, setContextMenu] = useState<
     | { kind: "channel"; channelId: string; x: number; y: number }
@@ -93,7 +113,13 @@ export function ChannelTreePane({
     allowed: boolean;
   } | null>(null);
   const [failedAvatars, setFailedAvatars] = useState<Record<string, true>>({});
+  const [dmPickerOpen, setDmPickerOpen] = useState(false);
+  const [dmPickerQuery, setDmPickerQuery] = useState("");
+  const [dmPickerAnchor, setDmPickerAnchor] = useState<{ top: number; left: number } | null>(null);
 
+  const dmPickerRef = useRef<HTMLDivElement | null>(null);
+  const dmPickerSearchRef = useRef<HTMLInputElement | null>(null);
+  const dmPlusBtnRef = useRef<HTMLButtonElement | null>(null);
   const pointerDownPosRef = useRef<{ x: number; y: number; blank: boolean } | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const channelListRef = useRef<HTMLDivElement | null>(null);
@@ -141,6 +167,37 @@ export function ChannelTreePane({
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [contextMenu]);
+
+  useEffect(() => {
+    if (!dmPickerOpen) return;
+    requestAnimationFrame(() => {
+      dmPickerSearchRef.current?.focus({ preventScroll: true });
+    });
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setDmPickerOpen(false);
+        dmPlusBtnRef.current?.focus({ preventScroll: true });
+      }
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target;
+      if (
+        target instanceof Node &&
+        (dmPickerRef.current?.contains(target) || dmPlusBtnRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setDmPickerOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("mousedown", onPointerDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("mousedown", onPointerDown, true);
+    };
+  }, [dmPickerOpen]);
 
   const clearDragState = () => {
     draggingRef.current = null;
@@ -225,7 +282,15 @@ export function ChannelTreePane({
     return null;
   };
 
+  const locale = detectPreferredLocale();
+  const mentionLabels = getMentionLabels(locale);
+  const dmLabels = getDirectMessageLabels(locale);
   const participantMap = buildParticipantMapByChannel(state.participants);
+  const onlineParticipantById = new Map<string, PresenceParticipant>();
+  for (const p of state.participants) {
+    onlineParticipantById.set(p.identity, p);
+  }
+  const ignoredSet = new Set(state.ignoredIdentities);
   const tree = buildFilteredChannelTree(
     state.channels,
     state.participants,
@@ -239,13 +304,77 @@ export function ChannelTreePane({
     state.channelSwitch.phase === "connecting_media" ||
     state.channelSwitch.phase === "finalizing";
   const switchingTargetId = isSwitchActive ? state.channelSwitch.targetChannelId : null;
+  const totalDmUnread = sumDirectUnreadCount(state.directConversations, state.unreadCountByPeer);
+  const totalDmUnreadBadge = formatUnreadBadgeCount(totalDmUnread);
+
+  // Build searchable candidate list for "+ New Direct Message" picker (excluding self).
+  const pickerUsers = (() => {
+    const seen = new Map<
+      string,
+      {
+        identity: string;
+        displayName: string;
+        isOnline: boolean;
+        isIgnored: boolean;
+        hasAvatar?: boolean;
+        avatarETag?: string;
+        avatarUrl?: string;
+      }
+    >();
+    const selfId = state.identity.trim();
+    for (const p of state.participants) {
+      const id = p.identity.trim();
+      if (!id || id === selfId) continue;
+      seen.set(id, {
+        identity: id,
+        displayName: p.display_name?.trim() || id,
+        isOnline: true,
+        isIgnored: ignoredSet.has(id),
+        ...(p.avatar_url ? { avatarUrl: p.avatar_url } : {}),
+      });
+    }
+    for (const conv of state.directConversations) {
+      const id = conv.peer_identity.trim();
+      if (!id || id === selfId) continue;
+      const existing = seen.get(id);
+      if (existing) {
+        if (conv.peer_has_avatar !== undefined) existing.hasAvatar = conv.peer_has_avatar;
+        if (conv.peer_avatar_etag) existing.avatarETag = conv.peer_avatar_etag;
+        if (conv.peer_display_name && existing.displayName === id) {
+          existing.displayName = conv.peer_display_name;
+        }
+      } else {
+        seen.set(id, {
+          identity: id,
+          displayName: conv.peer_display_name?.trim() || id,
+          isOnline: onlineParticipantById.has(id),
+          isIgnored: ignoredSet.has(id),
+          hasAvatar: conv.peer_has_avatar,
+          avatarETag: conv.peer_avatar_etag,
+        });
+      }
+    }
+    const q = dmPickerQuery.trim().toLowerCase();
+    return Array.from(seen.values())
+      .filter((u) => {
+        if (!q) return true;
+        return u.displayName.toLowerCase().includes(q) || u.identity.toLowerCase().includes(q);
+      })
+      .sort((a, b) => {
+        if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
+        const an = a.displayName.toLowerCase();
+        const bn = b.displayName.toLowerCase();
+        if (an !== bn) return an < bn ? -1 : 1;
+        return a.identity < b.identity ? -1 : 1;
+      });
+  })();
 
   const renderNode = (node: ChannelNode, depth: number) => {
     const ch = node.channel;
     const members = participantMap[ch.id] ?? [];
     const hasChildren = node.children.length > 0 || members.length > 0;
     const isExpanded = hasQuery || !collapsed.has(ch.id);
-    const isSelected = state.selectedChannelId === ch.id;
+    const isSelected = state.activeDirectPeer === null && state.selectedChannelId === ch.id;
     const isCurrent = state.joinedChannelId === ch.id;
     const isSwitching = switchingTargetId === ch.id;
     const full = isChannelFull(ch, members.length);
@@ -254,6 +383,7 @@ export function ChannelTreePane({
     const liveCount = activeStreams.length;
     const unreadCount = state.unreadCountByChannel[ch.id] ?? 0;
     const unreadBadge = formatUnreadBadgeCount(unreadCount);
+    const mentionUnreadCount = state.mentionUnreadCountByChannel[ch.id] ?? 0;
     const countLabel = ch.max_users > 0 ? `${members.length}/${ch.max_users}` : `${members.length}`;
     const isDropTarget = dropHover?.channelId === ch.id && dropHover.allowed;
     const isDropDenied = dropHover?.channelId === ch.id && !dropHover.allowed;
@@ -372,6 +502,16 @@ export function ChannelTreePane({
             </span>
           )}
           {profileBadge && <span class="channel-badge">{profileBadge}</span>}
+
+          {mentionUnreadCount > 0 && (
+            <span
+              class="channel-mention-badge"
+              aria-label={mentionLabels.unreadMentionsAria(mentionUnreadCount)}
+              title={mentionLabels.unreadMentionsAria(mentionUnreadCount)}
+            >
+              @
+            </span>
+          )}
 
           {unreadBadge && (
             <span
@@ -615,7 +755,228 @@ export function ChannelTreePane({
         ) : (
           tree.map((node) => renderNode(node, 0))
         )}
+
+        <section class="dm-section" aria-label={dmLabels.sectionTitle}>
+          <div class="dm-section-header">
+            <button
+              type="button"
+              class="dm-section-toggle"
+              aria-expanded={!state.directSectionCollapsed}
+              aria-label={dmLabels.sectionTitle}
+              title={
+                state.directSectionCollapsed
+                  ? dmLabels.expandSection
+                  : dmLabels.collapseSection
+              }
+              onClick={() => onToggleDirectSection?.()}
+            >
+              <span class="dm-section-chevron" aria-hidden="true">
+                {state.directSectionCollapsed ? (
+                  <IconChevronRight size={11} />
+                ) : (
+                  <IconChevronDown size={11} />
+                )}
+              </span>
+              <span class="dm-section-title">{dmLabels.sectionTitle}</span>
+            </button>
+
+            <div class="dm-section-trailing">
+              {state.directSectionCollapsed && totalDmUnreadBadge && (
+                <span
+                  class="dm-unread-badge"
+                  aria-label={dmLabels.unreadDirectAria(totalDmUnread)}
+                  title={dmLabels.unreadDirectAria(totalDmUnread)}
+                >
+                  {totalDmUnreadBadge}
+                </span>
+              )}
+              <button
+                ref={dmPlusBtnRef}
+                type="button"
+                class="dm-new-btn"
+                aria-label={dmLabels.newDirectMessage}
+                title={dmLabels.newDirectMessage}
+                aria-haspopup="dialog"
+                aria-expanded={dmPickerOpen}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
+                  const vh = typeof window !== "undefined" ? window.innerHeight : 768;
+                  const left = Math.max(
+                    8,
+                    Math.min(vw - DIRECT_MESSAGE_UI_STYLE.pickerWidth - 8, rect.left),
+                  );
+                  const top = Math.max(
+                    8,
+                    Math.min(vh - DIRECT_MESSAGE_UI_STYLE.pickerMaxHeight - 8, rect.bottom + 6),
+                  );
+                  setDmPickerAnchor({ top: Math.round(top), left: Math.round(left) });
+                  setDmPickerQuery("");
+                  setDmPickerOpen((prev) => !prev);
+                }}
+              >
+                <IconPlus size={14} />
+              </button>
+            </div>
+          </div>
+
+          {!state.directSectionCollapsed && (
+            <div class="dm-list" role="listbox" aria-label={dmLabels.sectionTitle}>
+              {state.directConversations.length === 0 ? (
+                <div class="dm-empty-hint">{dmLabels.emptyInbox}</div>
+              ) : (
+                state.directConversations.map((conv) => {
+                  const isActiveDm = state.activeDirectPeer === conv.peer_identity;
+                  const livePeer = onlineParticipantById.get(conv.peer_identity);
+                  const isOnline = Boolean(livePeer);
+                  const peerName =
+                    conv.peer_display_name || livePeer?.display_name || conv.peer_identity;
+                  const unreadCount = Math.max(
+                    0,
+                    isActiveDm
+                      ? 0
+                      : (state.unreadCountByPeer[conv.peer_identity] ?? conv.unread_count),
+                  );
+                  const unreadBadge = formatUnreadBadgeCount(unreadCount);
+                  const rawPreview =
+                    conv.last_message_preview === "[Image]"
+                      ? dmLabels.imagePreviewFallback
+                      : conv.last_message_preview;
+                  const previewText =
+                    conv.last_message_sender_identity === state.identity
+                      ? dmLabels.youPrefix(rawPreview)
+                      : rawPreview;
+                  const relTime = formatRelativeDirectTime(conv.last_message_at);
+                  const rowAriaParts = [
+                    peerName,
+                    isOnline ? dmLabels.online : dmLabels.offline,
+                    previewText,
+                  ];
+                  if (unreadCount > 0) {
+                    rowAriaParts.push(dmLabels.unreadDirectAria(unreadCount));
+                  }
+
+                  return (
+                    <button
+                      key={conv.peer_identity}
+                      type="button"
+                      role="option"
+                      aria-selected={isActiveDm}
+                      aria-label={rowAriaParts.filter(Boolean).join(", ")}
+                      class={`dm-row${isActiveDm ? " selected" : ""}`}
+                      onClick={() => onOpenDirectMessage?.(conv.peer_identity, peerName)}
+                    >
+                      <span class="dm-avatar-wrap">
+                        <ReaderAvatar
+                          identity={conv.peer_identity}
+                          displayName={peerName}
+                          size={DIRECT_MESSAGE_UI_STYLE.rowAvatarSize}
+                          hasAvatar={conv.peer_has_avatar}
+                          avatarETag={conv.peer_avatar_etag}
+                          presenceAvatarUrl={livePeer?.avatar_url}
+                          getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                          onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+                        />
+                        {isOnline && <span class="dm-online-dot" aria-hidden="true" />}
+                      </span>
+                      <span class="dm-row-body">
+                        <span class="dm-row-top">
+                          <span class="dm-row-name">{peerName}</span>
+                          {relTime && <span class="dm-row-time">{relTime}</span>}
+                        </span>
+                        <span class="dm-row-bottom">
+                          <span class="dm-row-preview">{previewText}</span>
+                          {unreadBadge && (
+                            <span class="dm-unread-badge" aria-hidden="true">
+                              {unreadBadge}
+                            </span>
+                          )}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
+        </section>
       </div>
+
+      {dmPickerOpen && (
+        <div
+          ref={dmPickerRef}
+          class="dm-picker-popover"
+          role="dialog"
+          aria-modal="false"
+          aria-label={dmLabels.newDirectMessage}
+          style={{
+            top: `${dmPickerAnchor?.top ?? 80}px`,
+            left: `${dmPickerAnchor?.left ?? 16}px`,
+            width: `${DIRECT_MESSAGE_UI_STYLE.pickerWidth}px`,
+            maxHeight: `${DIRECT_MESSAGE_UI_STYLE.pickerMaxHeight}px`,
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div class="dm-picker-header">
+            <h3 class="dm-picker-title">{dmLabels.newDirectMessage}</h3>
+            <div class="dm-picker-search-wrap">
+              <span class="dm-picker-search-icon" aria-hidden="true">
+                <IconSearch size={13} />
+              </span>
+              <input
+                ref={dmPickerSearchRef}
+                type="search"
+                class="dm-picker-search"
+                placeholder={dmLabels.searchPeoplePlaceholder}
+                aria-label={dmLabels.searchPeoplePlaceholder}
+                value={dmPickerQuery}
+                onInput={(e) => setDmPickerQuery((e.currentTarget as HTMLInputElement).value)}
+              />
+            </div>
+          </div>
+
+          <div class="dm-picker-scroll">
+            {pickerUsers.length === 0 ? (
+              <div class="dm-picker-empty">{dmLabels.noMatchingPeople}</div>
+            ) : (
+              pickerUsers.map((user) => (
+                <button
+                  key={user.identity}
+                  type="button"
+                  class="dm-picker-row"
+                  onClick={() => {
+                    setDmPickerOpen(false);
+                    setDmPickerQuery("");
+                    onOpenDirectMessage?.(user.identity, user.displayName);
+                  }}
+                >
+                  <span class="dm-avatar-wrap">
+                    <ReaderAvatar
+                      identity={user.identity}
+                      displayName={user.displayName}
+                      size={DIRECT_MESSAGE_UI_STYLE.pickerAvatarSize}
+                      hasAvatar={user.hasAvatar}
+                      avatarETag={user.avatarETag}
+                      presenceAvatarUrl={user.avatarUrl}
+                      getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                      onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+                    />
+                    {user.isOnline && <span class="dm-online-dot" aria-hidden="true" />}
+                  </span>
+                  <span class="dm-picker-row-text">
+                    <span class="dm-picker-name">{user.displayName}</span>
+                    <span class="dm-picker-handle">@{user.identity}</span>
+                  </span>
+                  {user.isIgnored && (
+                    <span class="dm-ignored-pill">{dmLabels.ignored}</span>
+                  )}
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      )}
 
       <footer class="channels-footer">
         <span>
@@ -718,6 +1079,20 @@ export function ChannelTreePane({
             style={{ top: `${contextMenu.y}px`, left: `${contextMenu.x}px` }}
             onClick={(e) => e.stopPropagation()}
           >
+            {!isSelf && onOpenDirectMessage && (
+              <button
+                type="button"
+                role="menuitem"
+                class="toolbar-more-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  onOpenDirectMessage(target.identity, displayName);
+                }}
+              >
+                <IconMessage size={13} />
+                <span>{mentionLabels.directMessageAction}</span>
+              </button>
+            )}
             {canMoveAny && onRequestMoveParticipant && (
               <button
                 type="button"
@@ -746,6 +1121,27 @@ export function ChannelTreePane({
                 <IconSliders size={13} />
                 <span>Audio Settings…</span>
               </button>
+            )}
+            {!isSelf && onToggleIgnoreUser && (
+              <>
+                <div class="toolbar-more-divider" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="toolbar-more-item"
+                  onClick={() => {
+                    setContextMenu(null);
+                    onToggleIgnoreUser(target.identity, !ignoredSet.has(target.identity));
+                  }}
+                >
+                  <IconBan size={13} />
+                  <span>
+                    {ignoredSet.has(target.identity)
+                      ? dmLabels.unignoreUser
+                      : dmLabels.ignoreUser}
+                  </span>
+                </button>
+              </>
             )}
           </div>
         );

@@ -35,9 +35,11 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -63,10 +65,12 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.ChatBubble
@@ -154,6 +158,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
@@ -169,6 +179,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -204,6 +216,9 @@ import com.mumbo.feature.channels.ChannelChatMessage
 import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.FeedbackMessage
 import com.mumbo.feature.channels.FeedbackType
+import com.mumbo.feature.channels.MentionCandidate
+import com.mumbo.feature.channels.MentionToken
+import com.mumbo.feature.channels.MentionsAndDmPolicy
 import com.mumbo.feature.channels.MessageDeliveryState
 import com.mumbo.feature.channels.MessageReader
 import com.mumbo.feature.channels.PendingAttachment
@@ -614,6 +629,8 @@ private enum class ChatBubbleTone {
 
 private val CHAT_URL_REGEX = Regex("https?://[^\\s<>()]+")
 
+private const val MENTION_USER_ANNOTATION_TAG = "MENTION_USER"
+
 private fun formatChatBodyWithLinks(
     body: String,
     linkColor: Color,
@@ -630,6 +647,96 @@ private fun formatChatBodyWithLinks(
                 start = match.range.first,
                 end = match.range.first + raw.length,
             )
+        }
+    }
+}
+
+private fun formatChatBodyWithLinksAndMentions(
+    body: String,
+    mentionIdentities: List<String>,
+    mentionAll: Boolean,
+    isOutgoingRegular: Boolean,
+    isDark: Boolean,
+    linkColor: Color,
+    localIdentity: String?,
+    displayNameLookup: (String) -> String?,
+): AnnotatedString {
+    val tokens = MentionsAndDmPolicy.tokenizeMessageMentions(
+        body = body,
+        mentionIdentities = mentionIdentities,
+        mentionAll = mentionAll,
+        displayNameLookup = displayNameLookup,
+    )
+    val selfId = localIdentity?.trim().orEmpty()
+    return buildAnnotatedString {
+        var cursor = 0
+        for (token in tokens) {
+            when (token) {
+                is MentionToken.PlainText -> {
+                    append(token.raw)
+                    for (match in CHAT_URL_REGEX.findAll(token.raw)) {
+                        val rawUrl = match.value.trimEnd('.', ',', ';', ':', '!', '?', ')')
+                        if (rawUrl.isNotEmpty()) {
+                            addStyle(
+                                style = SpanStyle(
+                                    color = linkColor,
+                                    textDecoration = TextDecoration.Underline,
+                                ),
+                                start = cursor + match.range.first,
+                                end = cursor + match.range.first + rawUrl.length,
+                            )
+                        }
+                    }
+                    cursor += token.raw.length
+                }
+
+                is MentionToken.MentionAll -> {
+                    val start = cursor
+                    val end = start + token.raw.length
+                    append(token.raw)
+                    addStyle(
+                        style = SpanStyle(
+                            color = if (isOutgoingRegular) MentionTokens.OutgoingPillText else MentionTokens.selfPillTextColor(isDark),
+                            background = if (isOutgoingRegular) MentionTokens.OutgoingPillBg else MentionTokens.selfPillBgColor(isDark),
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        start = start,
+                        end = end,
+                    )
+                    cursor = end
+                }
+
+                is MentionToken.MentionUser -> {
+                    val start = cursor
+                    val end = start + token.raw.length
+                    val isSelfMention = selfId.isNotEmpty() && token.identity == selfId
+                    append(token.raw)
+                    addStyle(
+                        style = SpanStyle(
+                            color = when {
+                                isOutgoingRegular -> MentionTokens.OutgoingPillText
+                                isSelfMention -> MentionTokens.selfPillTextColor(isDark)
+                                else -> MentionTokens.userPillTextColor(isDark)
+                            },
+                            background = when {
+                                isOutgoingRegular -> MentionTokens.OutgoingPillBg
+                                isSelfMention -> MentionTokens.selfPillBgColor(isDark)
+                                else -> MentionTokens.userPillBgColor(isDark)
+                            },
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        start = start,
+                        end = end,
+                    )
+                    addStringAnnotation(
+                        tag = MENTION_USER_ANNOTATION_TAG,
+                        annotation = token.identity,
+                        start = start,
+                        end = end,
+                    )
+                    cursor = end
+                }
+            }
         }
     }
 }
@@ -723,6 +830,16 @@ fun RoomChatPane(
     typingUsers: List<String> = emptyList(),
     onPasteImage: ((Uri) -> Unit)? = null,
     onPasteError: ((String) -> Unit)? = null,
+    onSendMessageWithMentions: ((body: String, mentionIdentities: List<String>, mentionAll: Boolean) -> Unit)? = null,
+    mentionCandidates: List<MentionCandidate> = emptyList(),
+    localIdentity: String? = null,
+    ignoredIdentities: Set<String> = emptySet(),
+    directBackChannelName: String? = null,
+    directPeerOnline: Boolean = false,
+    onCloseDirectChat: (() -> Unit)? = null,
+    onOpenDirectMessage: ((identity: String, displayName: String?) -> Unit)? = null,
+    onTapMentionUser: ((identity: String, displayName: String) -> Unit)? = null,
+    onToggleIgnoreUser: ((identity: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -730,6 +847,7 @@ fun RoomChatPane(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val coroutineScope = rememberCoroutineScope()
+    val isChinese = remember { ReadReceiptPolicy.isChineseLocale() }
 
     val textFieldState = rememberTextFieldState()
     var isComposerFocused by remember { mutableStateOf(false) }
@@ -740,6 +858,11 @@ fun RoomChatPane(
     var timelineRootOffset by remember { mutableStateOf(Offset.Zero) }
     val photoStackBoundsByMsgId = remember { mutableStateMapOf<String, FloatArray>() }
     var revealedTimestampMsgId by remember { mutableStateOf<String?>(null) }
+    var selectedMentionIdentities by remember(channelName, isDirectChat, directPeerIdentity) {
+        mutableStateOf<List<String>>(emptyList())
+    }
+    var mentionHighlightIndex by remember { mutableIntStateOf(0) }
+    var mentionDismissedAtStart by remember { mutableIntStateOf(-1) }
     val listState = rememberLazyListState()
 
     val swipeRevealMaxPx = with(density) { NeoMumbleTokens.IMessageSwipeTimestampMax.toPx() }
@@ -750,12 +873,58 @@ fun RoomChatPane(
     val currentOnReportLatestRead by rememberUpdatedState(onReportLatestRead)
     var wasJoined by remember { mutableStateOf(isJoined) }
 
+    val draftText = textFieldState.text.toString()
+    val draftCaretIndex = textFieldState.selection.end
+    val activeMentionQuery = remember(draftText, draftCaretIndex, mentionDismissedAtStart) {
+        val parsed = MentionsAndDmPolicy.extractActiveMentionQuery(draftText, draftCaretIndex)
+        if (parsed != null && parsed.startIndex == mentionDismissedAtStart) null else parsed
+    }
+    val filteredMentionCandidates = remember(
+        activeMentionQuery,
+        mentionCandidates,
+        isDirectChat,
+        localIdentity,
+        isChinese,
+    ) {
+        val query = activeMentionQuery ?: return@remember emptyList()
+        MentionsAndDmPolicy.filterMentionCandidates(
+            candidates = mentionCandidates,
+            query = query.query,
+            includeAll = !isDirectChat,
+            selfIdentity = localIdentity,
+            limit = 16,
+            isChineseLocale = isChinese,
+        )
+    }
+    val isMentionPopoverOpen = filteredMentionCandidates.isNotEmpty() && activeMentionQuery != null
+    val mentionDisplayNameLookup = remember(mentionCandidates, messages) {
+        val map = LinkedHashMap<String, String>()
+        for (c in mentionCandidates) {
+            if (!c.isAll && c.displayName.isNotBlank()) map[c.identity] = c.displayName
+        }
+        for (m in messages) {
+            if (!m.isSystem && m.senderId.isNotBlank() && m.senderName.isNotBlank() && m.senderId !in map) {
+                map[m.senderId] = m.senderName
+            }
+        }
+        { id: String -> map[id] }
+    }
+
     // Mirror Apple's `.onChange(of: isJoined)` false -> true read-cursor report trigger.
     LaunchedEffect(isJoined, channelName) {
         if (isJoined && !wasJoined) {
             currentOnReportLatestRead?.invoke()
         }
         wasJoined = isJoined
+    }
+
+    LaunchedEffect(activeMentionQuery?.startIndex, activeMentionQuery?.query) {
+        mentionHighlightIndex = 0
+        val currentQuery = activeMentionQuery
+        if (currentQuery == null && mentionDismissedAtStart >= 0) {
+            val rawCheck = MentionsAndDmPolicy.extractActiveMentionQuery(draftText, draftCaretIndex)
+            if (rawCheck == null) mentionDismissedAtStart = -1
+        }
     }
 
     // Eagerly enqueue `.original` downloads newest-first whenever channel messages load/arrive.
@@ -794,7 +963,6 @@ fun RoomChatPane(
         }
     }
 
-    val draftText = textFieldState.text.toString()
     val hasInFlightAttachment = pendingAttachments.any {
         it.status == PendingAttachmentStatus.Compressing ||
             it.status == PendingAttachmentStatus.Uploading
@@ -849,11 +1017,44 @@ fun RoomChatPane(
         }
     }
 
+    val acceptMentionCandidate: (MentionCandidate) -> Unit = { candidate ->
+        val query = activeMentionQuery
+        if (query != null) {
+            val (replaced, newCursor) = MentionsAndDmPolicy.replaceActiveMentionQuery(
+                text = textFieldState.text.toString(),
+                activeQuery = query,
+                candidate = candidate,
+            )
+            textFieldState.edit {
+                replace(0, length, replaced)
+                selection = TextRange(newCursor)
+            }
+            if (!candidate.isAll && candidate.identity !in selectedMentionIdentities) {
+                selectedMentionIdentities = selectedMentionIdentities + candidate.identity
+            }
+            mentionDismissedAtStart = -1
+            mentionHighlightIndex = 0
+        }
+    }
+
     val send = {
         val trimmed = textFieldState.text.toString().trim()
         if (!hasInFlightAttachment && (trimmed.isNotEmpty() || hasReadyAttachment)) {
-            onSendMessage(trimmed)
+            val (validMentions, validAll) = MentionsAndDmPolicy.extractSubmittedMentions(
+                body = trimmed,
+                selectedIdentities = selectedMentionIdentities,
+                isDirectMessage = isDirectChat,
+            )
+            val mentionHandler = onSendMessageWithMentions
+            if (mentionHandler != null) {
+                mentionHandler(trimmed, validMentions, if (isDirectChat) false else validAll)
+            } else {
+                onSendMessage(trimmed)
+            }
             textFieldState.clearText()
+            selectedMentionIdentities = emptyList()
+            mentionDismissedAtStart = -1
+            mentionHighlightIndex = 0
         }
     }
 
@@ -891,6 +1092,11 @@ fun RoomChatPane(
     val currentPhotoStackDragging by rememberUpdatedState(isPhotoStackDragging)
     val currentPhotoStackLocked by rememberUpdatedState(isPhotoStackLocked)
     val currentTimelineRootOffset by rememberUpdatedState(timelineRootOffset)
+    val headerTopInset = if (isDirectChat && !directBackChannelName.isNullOrBlank()) {
+        DirectMessageTokens.HeaderMinHeight + 1.dp
+    } else {
+        0.dp
+    }
 
     Box(
         modifier = modifier
@@ -901,6 +1107,7 @@ fun RoomChatPane(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .padding(top = headerTopInset)
                 .onGloballyPositioned { coords ->
                     if (coords.isAttached) {
                         timelineRootOffset = coords.positionInRoot()
@@ -997,6 +1204,20 @@ fun RoomChatPane(
                 ),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
+                if (isDirectChat && messages.isEmpty()) {
+                    item(key = "dm-empty-state") {
+                        val peerIdVal = directPeerIdentity.orEmpty()
+                        val peerNameVal = directPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: channelName
+                        DirectMessageEmptyState(
+                            peerIdentity = peerIdVal,
+                            peerDisplayName = peerNameVal,
+                            peerHasAvatar = directPeerHasAvatar,
+                            peerAvatarEtag = directPeerAvatarEtag,
+                            isChinese = isChinese,
+                            loadAvatar = loadAvatar,
+                        )
+                    }
+                }
                 itemsIndexed(
                     items = messages,
                     key = { _, msg -> msg.id },
@@ -1056,6 +1277,12 @@ fun RoomChatPane(
                                 directPeerAvatarEtag = directPeerAvatarEtag,
                                 onInspectReaders = onInspectReaders?.let { handler -> { handler(msg) } },
                                 loadAvatar = loadAvatar,
+                                localIdentity = localIdentity,
+                                isPeerIgnored = msg.senderId.trim() in ignoredIdentities,
+                                mentionDisplayNameLookup = mentionDisplayNameLookup,
+                                onTapMentionUser = onTapMentionUser,
+                                onOpenDirectMessage = onOpenDirectMessage,
+                                onToggleIgnoreUser = onToggleIgnoreUser,
                                 swipeOffsetPx = swipeRevealOffset.value,
                                 isTimestampRevealed = isTimestampRevealed,
                                 animateEntrance = isNewArrival,
@@ -1149,6 +1376,27 @@ fun RoomChatPane(
             )
         }
 
+        val safeBackChannel = directBackChannelName
+        val safeCloseDm = onCloseDirectChat
+        if (isDirectChat && !safeBackChannel.isNullOrBlank() && safeCloseDm != null) {
+            val peerIdVal = directPeerIdentity.orEmpty()
+            val peerNameVal = directPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: channelName
+            DirectMessageHeader(
+                peerIdentity = peerIdVal,
+                peerDisplayName = peerNameVal,
+                isOnline = directPeerOnline,
+                backChannelName = safeBackChannel,
+                peerHasAvatar = directPeerHasAvatar,
+                peerAvatarEtag = directPeerAvatarEtag,
+                onBackToChannel = safeCloseDm,
+                isChinese = isChinese,
+                loadAvatar = loadAvatar,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .zIndex(2f),
+            )
+        }
+
         // Floating rounded Liquid Glass composer bar with soft vertical fade (no hard divider).
         // Zero standalone "Paste image" button: rich images paste directly via `Modifier.contentReceiver`.
         Column(
@@ -1166,6 +1414,35 @@ fun RoomChatPane(
                 )
                 .padding(top = 10.dp),
         ) {
+            // Floating `@` mention autocomplete popover directly above the `#525` composer bar.
+            AnimatedVisibility(
+                visible = isMentionPopoverOpen,
+                enter = fadeIn(tween(140)),
+                exit = fadeOut(tween(110)),
+            ) {
+                MentionAutocompleteOverlay(
+                    candidates = filteredMentionCandidates,
+                    selectedIndex = mentionHighlightIndex,
+                    onSelectCandidate = acceptMentionCandidate,
+                    isChinese = isChinese,
+                    loadAvatar = loadAvatar,
+                    modifier = Modifier.padding(
+                        start = 14.dp,
+                        end = 14.dp,
+                        bottom = MentionTokens.PopoverBottomSpacing,
+                    ),
+                )
+            }
+
+            if (isDirectChat) {
+                val peerNameVal = directPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: channelName
+                DirectMessagePrivacyFooter(
+                    peerDisplayName = peerNameVal,
+                    isChinese = isChinese,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
+            }
+
             // Pending attachment strip preserving natural aspect ratios (`84×58dp` max, `12dp` radius)
             if (pendingAttachments.isNotEmpty()) {
                 LazyRow(
@@ -1374,8 +1651,14 @@ fun RoomChatPane(
                                         ),
                                 ) {
                                     if (draftText.isEmpty()) {
+                                        val placeholderName = if (isDirectChat) {
+                                            val peerDisplay = directPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: channelName
+                                            if (isChinese) "发送私信给 $peerDisplay…" else "Message $peerDisplay…"
+                                        } else {
+                                            "Message #$channelName"
+                                        }
                                         Text(
-                                            text = "Message #$channelName",
+                                            text = placeholderName,
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = palette.labelTertiary,
                                             maxLines = 1,
@@ -1388,6 +1671,40 @@ fun RoomChatPane(
                             },
                             modifier = Modifier
                                 .weight(1f)
+                                .onPreviewKeyEvent { keyEvent ->
+                                    if (!isMentionPopoverOpen || keyEvent.type != KeyEventType.KeyDown) {
+                                        return@onPreviewKeyEvent false
+                                    }
+                                    when (keyEvent.key) {
+                                        Key.DirectionDown -> {
+                                            mentionHighlightIndex = (mentionHighlightIndex + 1) % filteredMentionCandidates.size
+                                            true
+                                        }
+                                        Key.DirectionUp -> {
+                                            mentionHighlightIndex = (mentionHighlightIndex - 1 + filteredMentionCandidates.size) % filteredMentionCandidates.size
+                                            true
+                                        }
+                                        Key.Tab -> {
+                                            val chosen = filteredMentionCandidates.getOrNull(mentionHighlightIndex)
+                                            if (chosen != null) acceptMentionCandidate(chosen)
+                                            true
+                                        }
+                                        Key.Enter, Key.NumPadEnter -> {
+                                            if (keyEvent.isShiftPressed) {
+                                                false
+                                            } else {
+                                                val chosen = filteredMentionCandidates.getOrNull(mentionHighlightIndex)
+                                                if (chosen != null) acceptMentionCandidate(chosen)
+                                                true
+                                            }
+                                        }
+                                        Key.Escape -> {
+                                            activeMentionQuery?.let { mentionDismissedAtStart = it.startIndex }
+                                            true
+                                        }
+                                        else -> false
+                                    }
+                                }
                                 .contentReceiver(receiveContentListener)
                                 .onFocusChanged { isComposerFocused = it.isFocused },
                         )
@@ -1839,6 +2156,12 @@ private fun ChatBubbleGroupItem(
     directPeerAvatarEtag: String? = null,
     onInspectReaders: (() -> Unit)? = null,
     loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
+    localIdentity: String? = null,
+    isPeerIgnored: Boolean = false,
+    mentionDisplayNameLookup: (String) -> String? = { null },
+    onTapMentionUser: ((identity: String, displayName: String) -> Unit)? = null,
+    onOpenDirectMessage: ((identity: String, displayName: String?) -> Unit)? = null,
+    onToggleIgnoreUser: ((identity: String) -> Unit)? = null,
     swipeOffsetPx: Float,
     isTimestampRevealed: Boolean,
     animateEntrance: Boolean,
@@ -1866,6 +2189,17 @@ private fun ChatBubbleGroupItem(
     val locale = remember { Locale.getDefault() }
     val isChinese = ReadReceiptPolicy.isChineseLocale(locale)
     var showContextMenu by remember(message.id) { mutableStateOf(false) }
+    var showSenderMenu by remember(message.id) { mutableStateOf(false) }
+    var bodyTextLayout by remember(message.id) { mutableStateOf<TextLayoutResult?>(null) }
+    val isMentionHighlight = !isDirectChat &&
+        !message.isLocal &&
+        !message.isSystem &&
+        tone == ChatBubbleTone.INCOMING &&
+        MentionsAndDmPolicy.isMessageMentioningUser(
+            message = message,
+            localIdentity = localIdentity,
+            isDirectMessage = isDirectChat,
+        )
     val canInspectReaders = !message.isSystem &&
         message.deliveryState == MessageDeliveryState.SENT &&
         onInspectReaders != null
@@ -1907,8 +2241,27 @@ private fun ChatBubbleGroupItem(
     val isOutgoingRegular = tone == ChatBubbleTone.OUTGOING
     val textColor = if (isOutgoingRegular) Color.White else palette.labelPrimary
     val linkColor = if (isOutgoingRegular) Color.White else palette.accentBlue
-    val formattedBody = remember(message.body, linkColor) {
-        formatChatBodyWithLinks(message.body, linkColor)
+    val formattedBody = remember(
+        message.body,
+        message.mentionIdentities,
+        message.mentionAll,
+        isDirectChat,
+        isOutgoingRegular,
+        palette.isDark,
+        linkColor,
+        localIdentity,
+        mentionDisplayNameLookup,
+    ) {
+        formatChatBodyWithLinksAndMentions(
+            body = message.body,
+            mentionIdentities = message.mentionIdentities,
+            mentionAll = if (isDirectChat) false else message.mentionAll,
+            isOutgoingRegular = isOutgoingRegular,
+            isDark = palette.isDark,
+            linkColor = linkColor,
+            localIdentity = localIdentity,
+            displayNameLookup = mentionDisplayNameLookup,
+        )
     }
 
     val bubbleModifier = when (tone) {
@@ -1942,10 +2295,20 @@ private fun ChatBubbleGroupItem(
         ChatBubbleTone.INCOMING -> Modifier
             .neoGlassShadow(palette, bubbleShape, elevation = 2.dp)
             .clip(bubbleShape)
-            .background(palette.chatBubbleIncomingGlass)
+            .background(
+                if (isMentionHighlight) {
+                    MentionTokens.bubbleWashColor(palette.isDark)
+                } else {
+                    palette.chatBubbleIncomingGlass
+                },
+            )
             .border(
                 width = 1.dp,
-                color = palette.chatBubbleIncomingBorder,
+                color = if (isMentionHighlight) {
+                    MentionTokens.bubbleBorderColor(palette.isDark)
+                } else {
+                    palette.chatBubbleIncomingBorder
+                },
                 shape = bubbleShape,
             )
 
@@ -2027,90 +2390,161 @@ private fun ChatBubbleGroupItem(
                 val oppositePad = ConcentricPillMetrics.DEFAULT_TRAILING_PADDING_DP.dp
                 val avatarSize = pillMetrics.avatarDiameterDp.dp
                 val avatarGlyphSize = (pillMetrics.avatarDiameterDp * 0.66f).coerceAtLeast(10f).dp
-                Surface(
-                    shape = CircleShape,
-                    color = palette.chatGlassPillBackground,
-                    border = palette.glassBorderStroke(palette.chatGlassPillBorder),
-                    modifier = Modifier
-                        .padding(
-                            start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
-                            end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
-                            bottom = 4.dp,
-                            top = 2.dp,
-                        )
-                        .height(pillMetrics.heightDp.dp)
-                        .neoGlassShadow(palette, CircleShape, elevation = 2.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(
-                            start = if (message.isLocal) oppositePad else edgePad,
-                            end = if (message.isLocal) edgePad else oppositePad,
-                            top = edgePad,
-                            bottom = edgePad,
-                        ),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                val canMessageSender = !message.isLocal &&
+                    !message.isSystem &&
+                    message.senderId.isNotBlank() &&
+                    message.senderId.trim() != localIdentity?.trim() &&
+                    onOpenDirectMessage != null
+                Box {
+                    Surface(
+                        shape = CircleShape,
+                        color = palette.chatGlassPillBackground,
+                        border = palette.glassBorderStroke(palette.chatGlassPillBorder),
+                        modifier = Modifier
+                            .padding(
+                                start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
+                                end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
+                                bottom = 4.dp,
+                                top = 2.dp,
+                            )
+                            .height(pillMetrics.heightDp.dp)
+                            .neoGlassShadow(palette, CircleShape, elevation = 2.dp)
+                            .then(
+                                if (canMessageSender) {
+                                    Modifier.pointerInput(message.id) {
+                                        detectTapGestures(
+                                            onLongPress = { showSenderMenu = true },
+                                        )
+                                    }
+                                } else {
+                                    Modifier
+                                },
+                            ),
                     ) {
-                        if (!message.isLocal) {
-                            Box(
-                                modifier = Modifier
-                                    .size(avatarSize)
-                                    .clip(CircleShape)
-                                    .background(palette.systemGray3),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Person,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(avatarGlyphSize),
+                        Row(
+                            modifier = Modifier.padding(
+                                start = if (message.isLocal) oppositePad else edgePad,
+                                end = if (message.isLocal) edgePad else oppositePad,
+                                top = edgePad,
+                                bottom = edgePad,
+                            ),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (!message.isLocal) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(avatarSize)
+                                        .clip(CircleShape)
+                                        .background(palette.systemGray3),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Person,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(avatarGlyphSize),
+                                    )
+                                }
+                                Text(
+                                    text = message.senderName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.labelPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
+                                Text(
+                                    text = message.timestampLabel,
+                                    fontSize = 10.sp,
+                                    color = palette.labelTertiary,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                )
+                            } else {
+                                Text(
+                                    text = message.timestampLabel,
+                                    fontSize = 10.sp,
+                                    color = palette.labelTertiary,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                )
+                                Text(
+                                    text = message.senderName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.labelPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(avatarSize)
+                                        .clip(CircleShape)
+                                        .background(palette.accentBlue),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Person,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(avatarGlyphSize),
+                                    )
+                                }
                             }
-                            Text(
-                                text = message.senderName,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.labelPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                        }
+                    }
+
+                    if (canMessageSender) {
+                        DropdownMenu(
+                            expanded = showSenderMenu,
+                            onDismissRequest = { showSenderMenu = false },
+                            containerColor = palette.secondaryBackground,
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (isChinese) "私聊" else "Direct Message",
+                                        color = palette.labelPrimary,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Message,
+                                        contentDescription = null,
+                                        tint = palette.accentBlue,
+                                    )
+                                },
+                                onClick = {
+                                    showSenderMenu = false
+                                    onOpenDirectMessage?.invoke(message.senderId, message.senderName)
+                                },
                             )
-                            Text(
-                                text = message.timestampLabel,
-                                fontSize = 10.sp,
-                                color = palette.labelTertiary,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFeatureSettings = "tnum",
-                                ),
-                            )
-                        } else {
-                            Text(
-                                text = message.timestampLabel,
-                                fontSize = 10.sp,
-                                color = palette.labelTertiary,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFeatureSettings = "tnum",
-                                ),
-                            )
-                            Text(
-                                text = message.senderName,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.labelPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .size(avatarSize)
-                                    .clip(CircleShape)
-                                    .background(palette.accentBlue),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Person,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(avatarGlyphSize),
+                            if (onToggleIgnoreUser != null) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (isPeerIgnored) {
+                                                if (isChinese) "取消忽略" else "Unignore"
+                                            } else {
+                                                if (isChinese) "忽略" else "Ignore"
+                                            },
+                                            color = if (isPeerIgnored) palette.warningOrange else palette.labelPrimary,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Block,
+                                            contentDescription = null,
+                                            tint = if (isPeerIgnored) palette.warningOrange else palette.labelSecondary,
+                                        )
+                                    },
+                                    onClick = {
+                                        showSenderMenu = false
+                                        onToggleIgnoreUser.invoke(message.senderId)
+                                    },
                                 )
                             }
                         }
@@ -2121,8 +2555,45 @@ private fun ChatBubbleGroupItem(
             if (message.body.isNotBlank()) {
                 Box {
                     Box(
-                        modifier = bubbleModifier.pointerInput(message.id, canInspectReaders) {
+                        modifier = bubbleModifier.pointerInput(
+                            message.id,
+                            formattedBody,
+                            mentionDisplayNameLookup,
+                            canInspectReaders,
+                            onTapMentionUser,
+                        ) {
                             detectTapGestures(
+                                onTap = { tapOffset ->
+                                    val layout = bodyTextLayout
+                                    val tapHandler = onTapMentionUser
+                                    if (layout != null && tapHandler != null) {
+                                        val padStartPx = with(density) {
+                                            (if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth).toPx()
+                                        }
+                                        val padTopPx = with(density) { 9.dp.toPx() }
+                                        val accentPx = if (isMentionHighlight) {
+                                            with(density) { (MentionTokens.HighlightAccentBarWidth + 8.dp).toPx() }
+                                        } else {
+                                            0f
+                                        }
+                                        val adjusted = Offset(
+                                            x = (tapOffset.x - padStartPx - accentPx).coerceAtLeast(0f),
+                                            y = (tapOffset.y - padTopPx).coerceAtLeast(0f),
+                                        )
+                                        val offset = layout.getOffsetForPosition(adjusted)
+                                        val hit = formattedBody.getStringAnnotations(
+                                            tag = MENTION_USER_ANNOTATION_TAG,
+                                            start = offset,
+                                            end = offset,
+                                        ).firstOrNull()
+                                        if (hit != null) {
+                                            val display = mentionDisplayNameLookup(hit.item) ?: hit.item
+                                            tapHandler(hit.item, display)
+                                            return@detectTapGestures
+                                        }
+                                    }
+                                    onToggleTimestampReveal()
+                                },
                                 onLongPress = {
                                     if (canInspectReaders) {
                                         showContextMenu = true
@@ -2133,17 +2604,35 @@ private fun ChatBubbleGroupItem(
                             )
                         },
                     ) {
-                        Text(
-                            text = formattedBody,
-                            color = textColor,
-                            style = MaterialTheme.typography.bodyLarge,
-                            modifier = Modifier.padding(
-                                start = if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth,
-                                end = if (message.isLocal) 14.dp + NeoMumbleTokens.IMessageTailWidth else 14.dp,
-                                top = 9.dp,
-                                bottom = 9.dp,
-                            ),
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .height(IntrinsicSize.Min)
+                                .padding(
+                                    start = if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth,
+                                    end = if (message.isLocal) 14.dp + NeoMumbleTokens.IMessageTailWidth else 14.dp,
+                                    top = 9.dp,
+                                    bottom = 9.dp,
+                                ),
+                        ) {
+                            if (isMentionHighlight) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(MentionTokens.HighlightAccentBarWidth)
+                                        .fillMaxHeight()
+                                        .heightIn(min = 18.dp)
+                                        .clip(CircleShape)
+                                        .background(MentionTokens.accentBarColor(palette.isDark)),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                            }
+                            Text(
+                                text = formattedBody,
+                                color = textColor,
+                                style = MaterialTheme.typography.bodyLarge,
+                                onTextLayout = { bodyTextLayout = it },
+                            )
+                        }
                     }
 
                     if (canInspectReaders) {
@@ -3115,6 +3604,10 @@ fun UserAudioSheet(
     canMoveParticipant: Boolean = false,
     canSelectTargetChannel: (Channel) -> Boolean = { it.id != participant.channelId },
     onMoveParticipant: ((Channel) -> Unit)? = null,
+    canDirectMessage: Boolean = false,
+    onStartDirectMessage: (() -> Unit)? = null,
+    isIgnored: Boolean = false,
+    onToggleIgnore: (() -> Unit)? = null,
 ) {
     val palette = rememberNeoMumblePalette()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -3241,6 +3734,58 @@ fun UserAudioSheet(
                             checkedTrackColor = palette.dangerRed,
                             checkedThumbColor = Color.White,
                         ),
+                    )
+                }
+            }
+
+            if (canDirectMessage && onStartDirectMessage != null) {
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onStartDirectMessage()
+                    },
+                    shape = glassRoundedShape(14.dp),
+                    border = palette.glassBorderStroke(palette.accentBlue.copy(alpha = 0.45f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.accentBlue),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = NeoMumbleTokens.MinTouchTarget)
+                        .semantics {
+                            contentDescription = "Direct message ${participant.displayName}"
+                        },
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Message,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (ReadReceiptPolicy.isChineseLocale()) "私聊" else "Message")
+                }
+            }
+
+            if (canDirectMessage && onToggleIgnore != null) {
+                OutlinedButton(
+                    onClick = onToggleIgnore,
+                    shape = glassRoundedShape(14.dp),
+                    border = palette.glassBorderStroke(),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = if (isIgnored) palette.warningOrange else palette.labelSecondary,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Block,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        if (isIgnored) {
+                            if (ReadReceiptPolicy.isChineseLocale()) "取消忽略" else "Unignore"
+                        } else {
+                            if (ReadReceiptPolicy.isChineseLocale()) "忽略" else "Ignore"
+                        },
                     )
                 }
             }
@@ -3734,7 +4279,7 @@ private fun SettingsSectionLabel(text: String) {
 }
 
 @Composable
-private fun SettingsGlassGroup(content: @Composable () -> Unit) {
+internal fun SettingsGlassGroup(content: @Composable () -> Unit) {
     val palette = rememberNeoMumblePalette()
     val shape = glassRoundedShape(18.dp)
     Surface(

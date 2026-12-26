@@ -6,6 +6,7 @@ import com.mumbo.core.network.Channel
 import com.mumbo.core.network.ChannelLiveResponse
 import com.mumbo.core.network.ChannelNode
 import com.mumbo.core.network.CreateWhipIngressResponse
+import com.mumbo.core.network.DirectConversation
 import com.mumbo.core.network.DirectReadCursor
 import com.mumbo.core.network.FlatChannelRow
 import com.mumbo.core.network.LiveStream
@@ -319,6 +320,8 @@ data class ChannelChatMessage(
     val deliveryError: String? = null,
     val seq: Long = 0L,
     val clientMsgId: String = "",
+    val mentionIdentities: List<String> = emptyList(),
+    val mentionAll: Boolean = false,
 )
 
 data class MovePasswordPromptState(
@@ -485,6 +488,16 @@ data class ChannelSessionUiState(
     val directUnreadCountsByPeer: Map<String, Int> = emptyMap(),
     val directSelfCursorsByPeer: Map<String, DirectReadCursor> = emptyMap(),
     val directPeerReceiptsByPeer: Map<String, PeerReadReceipt> = emptyMap(),
+    // Mentions (#570) & dedicated 1:1 Direct Messaging (#572).
+    // Strictly in-memory; DM inbox/threads/cursors wiped on disconnect/leave/join.
+    val directConversations: List<DirectConversation> = emptyList(),
+    val directMessagesByPeer: Map<String, List<ChannelChatMessage>> = emptyMap(),
+    val activeDirectPeer: String? = null,
+    val activeDirectPeerDisplayName: String? = null,
+    val mentionUnreadCountsByChannel: Map<String, Int> = emptyMap(),
+    val ignoredIdentities: Set<String> = emptySet(),
+    val notifyChatMention: Boolean = true,
+    val isDmSectionExpanded: Boolean = true,
     // Live local microphone input monitor (zero SFU uplink, stays live while muted).
     val localInputMonitorLevel: Float = 0f,
     val localInputMonitorDbfs: Float = -60f,
@@ -584,7 +597,144 @@ data class ChannelSessionUiState(
         unreadCountsByChannel[channelId] ?: 0
 
     fun unreadCountForDirectPeer(peerIdentity: String): Int =
-        directUnreadCountsByPeer[peerIdentity] ?: 0
+        directUnreadCountsByPeer[peerIdentity]
+            ?: directConversations.firstOrNull { it.peerIdentity == peerIdentity }?.unreadCount
+            ?: 0
+
+    fun mentionUnreadCountForChannel(channelId: String): Int =
+        mentionUnreadCountsByChannel[channelId] ?: 0
+
+    val totalDirectUnreadCount: Int
+        get() = directConversations.sumOf { conv ->
+            val tracked = directUnreadCountsByPeer[conv.peerIdentity]
+            (tracked ?: conv.unreadCount).coerceAtLeast(0)
+        }
+
+    val isViewingDirectMessage: Boolean
+        get() = !activeDirectPeer.isNullOrBlank()
+
+    /** Messages in the active 1:1 DM thread, filtering out ignored senders. */
+    val activeDirectMessages: List<ChannelChatMessage>
+        get() {
+            val peer = activeDirectPeer?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyList()
+            return directMessagesByPeer[peer].orEmpty().filter { msg ->
+                msg.isLocal || msg.isSystem || msg.senderId.trim() !in ignoredIdentities
+            }
+        }
+
+    /** Display name for the currently active DM peer. */
+    fun resolvedDirectPeerDisplayName(peerIdentity: String): String {
+        val clean = peerIdentity.trim()
+        if (clean.isEmpty()) return ""
+        activeDirectPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() && activeDirectPeer == clean }
+            ?.let { return it }
+        directConversations.firstOrNull { it.peerIdentity == clean }
+            ?.peerDisplayName?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { return it }
+        presenceParticipants.firstOrNull { it.identity == clean }
+            ?.displayName?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { return it }
+        return clean
+    }
+
+    /** Whether [peerIdentity] currently appears in live server presence. */
+    fun isPeerOnline(peerIdentity: String): Boolean {
+        val clean = peerIdentity.trim()
+        return clean.isNotEmpty() && (
+            presenceParticipants.any { it.identity == clean } ||
+                voiceParticipants.any { it.id == clean }
+            )
+    }
+
+    /** Builds ranked `@` mention candidates for either channel or DM composer. */
+    fun buildMentionCandidates(
+        isDirectMessage: Boolean,
+        channelId: String? = currentChatChannelId,
+    ): List<MentionCandidate> {
+        val self = activeBookmark?.identity?.trim().orEmpty()
+        val byIdentity = LinkedHashMap<String, MentionCandidate>()
+
+        // 1. Active channel participants first.
+        if (!isDirectMessage && !channelId.isNullOrBlank()) {
+            for (p in participantsByChannel[channelId].orEmpty()) {
+                val id = p.id.trim()
+                if (id.isEmpty() || (self.isNotEmpty() && id == self)) continue
+                byIdentity[id] = MentionCandidate(
+                    identity = id,
+                    displayName = p.displayName.trim().ifEmpty { id },
+                    isInActiveChannel = true,
+                    isOnline = true,
+                    isIgnored = id in ignoredIdentities,
+                )
+            }
+        }
+
+        // 2. Online server users.
+        for (p in presenceParticipants) {
+            val id = p.identity.trim()
+            if (id.isEmpty() || (self.isNotEmpty() && id == self)) continue
+            val existing = byIdentity[id]
+            if (existing == null) {
+                byIdentity[id] = MentionCandidate(
+                    identity = id,
+                    displayName = p.displayName.trim().ifEmpty { id },
+                    isInActiveChannel = false,
+                    isOnline = true,
+                    isIgnored = id in ignoredIdentities,
+                )
+            } else {
+                byIdentity[id] = existing.copy(
+                    isOnline = true,
+                    displayName = existing.displayName.ifBlank { p.displayName.trim().ifEmpty { id } },
+                )
+            }
+        }
+
+        // 3. Recent channel history senders.
+        val historyMessages = if (isDirectMessage) {
+            activeDirectPeer?.let { directMessagesByPeer[it] }.orEmpty()
+        } else {
+            channelId?.let { chatMessagesByChannel[it] }.orEmpty()
+        }
+        for (msg in historyMessages) {
+            if (msg.isSystem || msg.isLocal) continue
+            val id = msg.senderId.trim()
+            if (id.isEmpty() || (self.isNotEmpty() && id == self)) continue
+            if (id !in byIdentity) {
+                byIdentity[id] = MentionCandidate(
+                    identity = id,
+                    displayName = msg.senderName.trim().ifEmpty { id },
+                    isRecentSender = true,
+                    isIgnored = id in ignoredIdentities,
+                )
+            }
+        }
+
+        // Ensure DM peer is always mentionable inside their 1:1 thread.
+        if (isDirectMessage) {
+            val peer = activeDirectPeer?.trim().orEmpty()
+            if (peer.isNotEmpty() && peer != self && peer !in byIdentity) {
+                byIdentity[peer] = MentionCandidate(
+                    identity = peer,
+                    displayName = resolvedDirectPeerDisplayName(peer),
+                    isOnline = isPeerOnline(peer),
+                    isIgnored = peer in ignoredIdentities,
+                )
+            }
+        }
+
+        return byIdentity.values.toList()
+    }
+
+    /** Builds searchable people list for the `+ New Direct Message` picker (self excluded). */
+    fun directPickerPeople(query: String): List<DirectPickerPerson> =
+        MentionsAndDmPolicy.filterDirectPickerPeople(
+            participants = presenceParticipants,
+            existingConversations = directConversations,
+            query = query,
+            selfIdentity = activeBookmark?.identity,
+            ignoredIdentities = ignoredIdentities,
+        )
 
     fun readCountForChannelMessage(channelId: String, message: ChannelChatMessage): Int {
         if (!message.isLocal || message.isSystem) return 0

@@ -440,3 +440,94 @@ fun Modifier.neoGlassShadow(
 
 fun glassCapsuleShape(): Shape = CircleShape
 fun glassRoundedShape(radius: Dp): Shape = RoundedCornerShape(radius)
+
+/**
+ * Exact layout metrics and WCAG AA semantic colors replicated from
+ * `docs/ui-reference/mentions-and-direct-messages/README.md` Part 1 (`#570`).
+ */
+object MentionTokens {
+    val PopoverCornerRadius: Dp = 14.dp
+    val PopoverRowHeight: Dp = 40.dp
+    const val PopoverMaxVisibleRows: Int = 6
+    val PopoverMaxHeight: Dp = 252.dp
+    val PopoverHorizontalPadding: Dp = 8.dp
+    val PopoverVerticalPadding: Dp = 6.dp
+    val PopoverRowHorizontalPadding: Dp = 10.dp
+    val PopoverRowCornerRadius: Dp = 9.dp
+    val PopoverAvatarSize: Dp = 24.dp
+    val PopoverBottomSpacing: Dp = 6.dp
+    val PillCornerRadius: Dp = 6.dp
+    val HighlightAccentBarWidth: Dp = 3.dp
+    val SidebarBadgeMinWidth: Dp = 18.dp
+    val SidebarBadgeHeight: Dp = 18.dp
+    val PresenceDotSize: Dp = 6.dp
+
+    /** `#FFFFFF` on `#B45309` = 5.02:1 WCAG AA contrast in both Light and Dark. */
+    val BadgeFill: Color = Color(0xFFB45309)
+    val BadgeContent: Color = Color.White
+
+    fun accentBarColor(isDark: Boolean): Color =
+        if (isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
+
+    fun bubbleWashColor(isDark: Boolean): Color =
+        if (isDark) Color(0xFFF59E0B).copy(alpha = 0.16f) else Color(0xFFF59E0B).copy(alpha = 0.11f)
+
+    fun bubbleBorderColor(isDark: Boolean): Color =
+        if (isDark) Color(0xFFFBBF24).copy(alpha = 0.46f) else Color(0xFFD97706).copy(alpha = 0.42f)
+
+    fun selfPillTextColor(isDark: Boolean): Color =
+        if (isDark) Color(0xFFFCD34D) else Color(0xFF92400E)
+
+    fun selfPillBgColor(isDark: Boolean): Color =
+        if (isDark) Color(0xFFF59E0B).copy(alpha = 0.24f) else Color(0xFFF59E0B).copy(alpha = 0.20f)
+
+    fun userPillTextColor(isDark: Boolean): Color =
+        if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
+
+    fun userPillBgColor(isDark: Boolean): Color =
+        if (isDark) Color(0xFF3B82F6).copy(alpha = 0.24f) else Color(0xFF2563EB).copy(alpha = 0.12f)
+
+    /** Dark translucent pill fill on outgoing blue bubbles (`5.28:1–7.22:1` WCAG AA). */
+    val OutgoingPillBg: Color = Color.Black.copy(alpha = 0.24f)
+    val OutgoingPillText: Color = Color.White
+
+    fun selectionRowColor(accentBlue: Color, isDark: Boolean): Color =
+        accentBlue.copy(alpha = if (isDark) 0.28f else 0.14f)
+}
+
+/**
+ * Exact layout metrics and WCAG AA semantic colors replicated from
+ * `docs/ui-reference/mentions-and-direct-messages/README.md` Part 2 (`#572`).
+ */
+object DirectMessageTokens {
+    val SectionHeaderHeight: Dp = 28.dp
+    val RowCornerRadius: Dp = 10.dp
+    val RowHorizontalPadding: Dp = 8.dp
+    val RowVerticalPadding: Dp = 6.dp
+    val RowAvatarSize: Dp = 32.dp
+    val HeaderAvatarSize: Dp = 30.dp
+    val HeaderMinHeight: Dp = 52.dp
+    val OnlineDotSize: Dp = 8.dp
+    val OnlineDotBorderWidth: Dp = 1.5.dp
+    val BadgeMinWidth: Dp = 18.dp
+    val BadgeHeight: Dp = 18.dp
+    val PickerAvatarSize: Dp = 28.dp
+    val PickerRowHeight: Dp = 44.dp
+    val BackButtonHeight: Dp = 28.dp
+    val BackButtonHorizontalPadding: Dp = 11.dp
+    val EmptyStateAvatarSize: Dp = 56.dp
+
+    /** `#FFFFFF` on `#1D4ED8` = 6.70:1 WCAG AA contrast. */
+    val UnreadBadgeFill: Color = Color(0xFF1D4ED8)
+    val UnreadBadgeContent: Color = Color.White
+
+    /** Back-to-channel capsule: 5.48:1 (Light) / 6.95:1 (Dark). */
+    fun backButtonTextColor(isDark: Boolean): Color =
+        if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
+
+    fun backButtonFillColor(isDark: Boolean): Color =
+        if (isDark) Color(0xFF1F354D) else Color(0xFFDDEAF7)
+
+    fun selectedRowFill(accentBlue: Color, isDark: Boolean): Color =
+        accentBlue.copy(alpha = if (isDark) 0.28f else 0.14f)
+}

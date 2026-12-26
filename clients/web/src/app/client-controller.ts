@@ -87,11 +87,18 @@ import {
   sanitizeIdentity,
   sanitizeSwitchErrorMessage,
   saveAudioPreferences,
+  saveMentionPreferences,
   shouldAdvanceReadCursor,
   shouldFallbackToAdminMove,
   snapVolumeGain,
   wipeEphemeralWhipSession,
+  extractMentionsFromBody,
+  isMessageMentioningUser,
+  loadMentionPreferences,
+  sortDirectConversations,
+  upsertDirectConversationFromMessage,
 } from "./state.ts";
+import { sanitizeMentionIdentities } from "../attachments.ts";
 import type {
   AudioPreferencesState,
   ChannelSwitchState,
@@ -226,14 +233,22 @@ export class MumboWebClientController {
   private eventStream: MumboEventStreamClient | null = null;
   private sessionScopeGeneration = 0;
   private eventSequenceApplied = 0;
+  private directConversationsMutationGeneration = 0;
   private state: WebAppViewState = {
     ...INITIAL_WEB_APP_STATE,
     readCursorsByChannel: {},
     directReadCursorsByPeer: {},
     directPeerReceiptsByPeer: {},
     unreadCountByChannel: {},
+    mentionUnreadCountByChannel: {},
     unreadCountByPeer: {},
     directMessagesByPeer: {},
+    directConversations: [],
+    activeDirectPeer: null,
+    activeDirectPeerDisplayName: null,
+    directSectionCollapsed: false,
+    ignoredIdentities: [],
+    notifyChatMention: true,
     attachmentsById: {},
     originalDownloadStatesById: {},
     attachmentCacheEpoch: 0,
@@ -346,9 +361,12 @@ export class MumboWebClientController {
     this.localLoopback = new WebAudioLocalLoopbackEngine();
     this.storage = options.storage;
     const initialAudioPrefs = loadAudioPreferences(this.storage);
+    const initialMentionPrefs = loadMentionPreferences(this.storage);
     this.state = {
       ...this.state,
       audioPrefs: initialAudioPrefs,
+      notifyChatMention: initialMentionPrefs.notifyChatMention,
+      ignoredIdentities: initialMentionPrefs.ignoredIdentities,
     };
     this.localMicPreview =
       options.localMicPreview ?? new LocalMicPreviewController(options.localMicPreviewDeps);
@@ -733,6 +751,92 @@ export class MumboWebClientController {
     this.patch({ collapsedChannelIds });
   }
 
+  setNotifyChatMention(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.state.notifyChatMention === next) return;
+    saveMentionPreferences(
+      {
+        notifyChatMention: next,
+        ignoredIdentities: this.state.ignoredIdentities,
+      },
+      this.storage,
+    );
+    this.patch({ notifyChatMention: next });
+  }
+
+  setUserIgnored(identity: string, ignored: boolean): void {
+    const trimmed = identity.trim();
+    if (!trimmed || trimmed === this.state.identity) return;
+    const current = new Set(this.state.ignoredIdentities);
+    if (ignored) {
+      current.add(trimmed);
+    } else {
+      current.delete(trimmed);
+    }
+    const next = sanitizeMentionIdentities(Array.from(current), 200);
+    saveMentionPreferences(
+      {
+        notifyChatMention: this.state.notifyChatMention,
+        ignoredIdentities: next,
+      },
+      this.storage,
+    );
+    this.patch({ ignoredIdentities: next });
+  }
+
+  toggleDirectSectionCollapsed(): void {
+    this.patch({ directSectionCollapsed: !this.state.directSectionCollapsed });
+  }
+
+  openDirectMessage(peerIdentity: string, displayName?: string): void {
+    const trimmedPeer = peerIdentity.trim();
+    if (!trimmedPeer) return;
+    if (this.state.identity && trimmedPeer === this.state.identity) return;
+    const resolvedName =
+      displayName?.trim() ||
+      this.state.directConversations.find((c) => c.peer_identity === trimmedPeer)
+        ?.peer_display_name ||
+      this.state.participants.find((p) => p.identity === trimmedPeer)?.display_name ||
+      trimmedPeer;
+
+    const nextUnreadByPeer = { ...this.state.unreadCountByPeer, [trimmedPeer]: 0 };
+    const nextConversations = this.state.directConversations.map((c) =>
+      c.peer_identity === trimmedPeer && c.unread_count !== 0
+        ? { ...c, unread_count: 0 }
+        : c,
+    );
+    this.directConversationsMutationGeneration += 1;
+    this.patch({
+      activeDirectPeer: trimmedPeer,
+      activeDirectPeerDisplayName: resolvedName,
+      unreadCountByPeer: nextUnreadByPeer,
+      directConversations: nextConversations,
+      workspacePage: "channels",
+    });
+
+    if (this.state.serverConnected && this.activeJoinToken) {
+      void this.loadDirectMessages(trimmedPeer);
+      const existing = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+      if (existing.length > 0) {
+        this.enqueueEagerOriginalDownloads(collectNewestFirstAttachmentIds(existing));
+        const latest = existing[existing.length - 1];
+        if (latest && latest.kind === "chat") {
+          this.scheduleMarkDirectRead(trimmedPeer, latest.id, latest.seq);
+        }
+      }
+    }
+  }
+
+  closeDirectMessage(): void {
+    if (this.state.activeDirectPeer === null && this.state.activeDirectPeerDisplayName === null) {
+      return;
+    }
+    this.patch({
+      activeDirectPeer: null,
+      activeDirectPeerDisplayName: null,
+    });
+  }
+
   selectChannel(channelId: string): void {
     const prevChannelId = this.state.selectedChannelId;
     const channelChanged = prevChannelId !== channelId;
@@ -746,7 +850,16 @@ export class MumboWebClientController {
     if (prevChannelId && channelChanged) {
       this.clearOriginalDownloadsForChannelSwitch();
     }
-    this.patch({ selectedChannelId: channelId });
+    const nextMentionUnread =
+      (this.state.mentionUnreadCountByChannel[channelId] ?? 0) > 0
+        ? { ...this.state.mentionUnreadCountByChannel, [channelId]: 0 }
+        : this.state.mentionUnreadCountByChannel;
+    this.patch({
+      selectedChannelId: channelId,
+      activeDirectPeer: null,
+      activeDirectPeerDisplayName: null,
+      mentionUnreadCountByChannel: nextMentionUnread,
+    });
     this.syncMcpSelection(channelId);
     if (this.state.serverConnected) {
       void this.refreshChannelLive(channelId);
@@ -1213,6 +1326,7 @@ export class MumboWebClientController {
       void this.refreshChannelLive(join.channel_id);
       void this.loadChannelHistory(join.channel_id);
       void this.refreshChannelReadCursors(join.channel_id);
+      void this.refreshDirectConversations();
       if (this.state.selectedChannelId && this.state.selectedChannelId !== join.channel_id) {
         void this.refreshChannelReadCursors(this.state.selectedChannelId);
       }
@@ -1758,6 +1872,118 @@ export class MumboWebClientController {
     }
   }
 
+  async uploadDirectImageAttachment(
+    peerIdentity: string,
+    fileOrBlob: Blob,
+    filename?: string,
+  ): Promise<PendingAttachmentState | null> {
+    const trimmedPeer = peerIdentity.trim();
+    if (!trimmedPeer) return null;
+    const scopeKey = `dm:${trimmedPeer}`;
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) {
+      this.pushToast("error", "Sign in required", "Join a channel first to send images in direct messages.");
+      return null;
+    }
+    if (!isAllowedAttachmentMimeType(fileOrBlob.type)) {
+      this.pushToast("error", "Unsupported image", "Only PNG, JPEG, WebP, and GIF images are allowed.");
+      return null;
+    }
+    const existing = this.state.pendingAttachmentsByChannel[scopeKey] ?? [];
+    if (existing.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage) {
+      this.pushToast(
+        "error",
+        "Attachment limit reached",
+        `You can attach up to ${ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage} images per message.`,
+      );
+      return null;
+    }
+
+    const localId = `pending-${Date.now()}-${this.nextAttachmentSeq++}`;
+    const safeName = sanitizeUploadFilename(filename ?? "image.jpg");
+    const previewUrl = this.safeCreateObjectUrl(fileOrBlob);
+    const initial: PendingAttachmentState = {
+      localId,
+      channelId: scopeKey,
+      filename: safeName,
+      mimeType: fileOrBlob.type,
+      previewUrl,
+      status: "compressing",
+      progress: 0.15,
+    };
+    this.pendingUploadBlobs.set(localId, { blob: fileOrBlob, filename: safeName, channelId: scopeKey });
+    this.appendPendingAttachment(scopeKey, initial);
+
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    const expectedToken = token;
+    const isSameScope = () =>
+      !this.disposed &&
+      expectedScope === this.sessionScopeGeneration &&
+      expectedServerUrl === this.state.serverUrl &&
+      expectedIdentity === this.state.identity &&
+      expectedToken === this.activeJoinToken;
+
+    try {
+      const compressed = await compressImageBlob(fileOrBlob, safeName, ATTACHMENT_UPLOAD_LIMITS);
+      if (!isSameScope() || this.canceledPendingIds.has(localId)) {
+        this.canceledPendingIds.delete(localId);
+        return null;
+      }
+      this.pendingUploadBlobs.set(localId, {
+        blob: compressed.blob,
+        filename: compressed.filename,
+        channelId: scopeKey,
+      });
+      this.updatePendingAttachment(scopeKey, localId, {
+        filename: compressed.filename,
+        mimeType: compressed.mimeType,
+        status: "uploading",
+        progress: 0.55,
+      });
+
+      const attachment = await api.uploadAttachment({
+        file: compressed.blob,
+        filename: compressed.filename,
+        recipientIdentity: trimmedPeer,
+        token: expectedToken,
+      });
+      if (!isSameScope() || this.canceledPendingIds.has(localId)) {
+        this.canceledPendingIds.delete(localId);
+        return null;
+      }
+
+      this.pendingUploadBlobs.delete(localId);
+      const updated = this.updatePendingAttachment(scopeKey, localId, {
+        status: "uploaded",
+        progress: 1,
+        attachment,
+        errorMessage: undefined,
+      });
+      this.patch({
+        attachmentsById: {
+          ...this.state.attachmentsById,
+          [attachment.id]: attachment,
+        },
+      });
+      return updated;
+    } catch {
+      if (!isSameScope() || this.canceledPendingIds.has(localId)) {
+        this.canceledPendingIds.delete(localId);
+        return null;
+      }
+      const failed = this.updatePendingAttachment(scopeKey, localId, {
+        status: "failed",
+        progress: 0,
+        errorMessage: "Image could not be uploaded.",
+      });
+      this.pushToast("error", "Upload failed", "Image could not be uploaded.");
+      return failed;
+    }
+  }
+
   async uploadImageAttachment(
     channelId: string,
     fileOrBlob: Blob,
@@ -1896,10 +2122,13 @@ export class MumboWebClientController {
         return null;
       }
 
+      const isDirectScope = channelId.startsWith("dm:");
       const attachment = await api.uploadAttachment({
         file: uploadBlob,
         filename: uploadName,
-        channelId,
+        ...(isDirectScope
+          ? { recipientIdentity: channelId.slice(3) }
+          : { channelId }),
         token,
       });
       if (this.canceledPendingIds.has(localId) || this.disposed) {
@@ -2644,6 +2873,226 @@ export class MumboWebClientController {
     }
   }
 
+  async refreshDirectConversations(options: { limit?: number } = {}): Promise<boolean> {
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) return false;
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    const startMutationGen = this.directConversationsMutationGeneration;
+    try {
+      const res = await api.listDirectConversations({
+        token,
+        limit: options.limit ?? 50,
+      });
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.state.identity ||
+        token !== this.activeJoinToken
+      ) {
+        return false;
+      }
+      // Guard against stale in-flight GET overwriting newer live SSE or optimistic DM rows.
+      if (this.directConversationsMutationGeneration !== startMutationGen) {
+        return false;
+      }
+      const sorted = sortDirectConversations(res.conversations);
+      const nextUnreadByPeer = { ...this.state.unreadCountByPeer };
+      for (const conv of sorted) {
+        if (this.state.activeDirectPeer === conv.peer_identity) {
+          nextUnreadByPeer[conv.peer_identity] = 0;
+        } else {
+          nextUnreadByPeer[conv.peer_identity] = Math.max(0, Math.floor(conv.unread_count));
+        }
+      }
+      this.patch({
+        directConversations: sorted.map((conv) =>
+          this.state.activeDirectPeer === conv.peer_identity
+            ? { ...conv, unread_count: 0 }
+            : conv,
+        ),
+        unreadCountByPeer: nextUnreadByPeer,
+      });
+      return true;
+    } catch {
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.state.identity ||
+        token !== this.activeJoinToken
+      ) {
+        return false;
+      }
+      // Zero logging of DM inbox errors, peer identities, or tokens.
+      return false;
+    }
+  }
+
+  async sendDirectMessage(
+    peerIdentity: string,
+    rawBody: string,
+    retryMessageId?: string,
+    explicitAttachmentIds?: string[],
+    explicitMentionIdentities?: string[],
+  ): Promise<boolean> {
+    const trimmedPeer = peerIdentity.trim();
+    const body = rawBody.trim();
+    if (!trimmedPeer) return false;
+    if (this.state.identity && trimmedPeer === this.state.identity) return false;
+
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) {
+      this.pushToast("error", "Direct message unavailable", "Join a channel to activate direct messaging.");
+      return false;
+    }
+
+    const scopeKey = `dm:${trimmedPeer}`;
+    const pendingForDm = this.state.pendingAttachmentsByChannel[scopeKey] ?? [];
+    if (!explicitAttachmentIds && !retryMessageId && hasInFlightPendingAttachments(pendingForDm)) {
+      this.pushToast("info", "Uploads in progress", "Wait for image uploads to finish before sending.");
+      return false;
+    }
+
+    const attachmentIds =
+      explicitAttachmentIds !== undefined
+        ? validateAttachmentIds(explicitAttachmentIds)
+        : retryMessageId
+          ? validateAttachmentIds(
+              this.state.directMessagesByPeer[trimmedPeer]?.find((m) => m.id === retryMessageId)
+                ?.attachmentIds,
+            )
+          : getUploadedAttachmentIds(pendingForDm);
+
+    if (!body && attachmentIds.length === 0) return false;
+
+    const mentionIdentities = sanitizeMentionIdentities(explicitMentionIdentities);
+    const msgId = retryMessageId ?? generateClientMessageUuid();
+    const sentAtIso = new Date().toISOString();
+    const senderId = this.state.identity || "local-user";
+    const senderName = this.state.displayName || senderId;
+
+    const entry: ChatMessageEntry = {
+      id: msgId,
+      channelId: "",
+      kind: "chat",
+      senderId,
+      senderName,
+      recipientIdentity: trimmedPeer,
+      body,
+      variant: "pm",
+      ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+      ...(mentionIdentities.length > 0 ? { mentionIdentities } : {}),
+      sentAtIso,
+      status: "pending",
+      clientMsgId: msgId,
+    };
+
+    const existingMsgs = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+    const peerDisplayName =
+      this.state.activeDirectPeer === trimmedPeer && this.state.activeDirectPeerDisplayName
+        ? this.state.activeDirectPeerDisplayName
+        : this.state.participants.find((p) => p.identity === trimmedPeer)?.display_name;
+
+    this.directConversationsMutationGeneration += 1;
+    this.patch({
+      directMessagesByPeer: {
+        ...this.state.directMessagesByPeer,
+        [trimmedPeer]: dedupeAndMergeMessages(existingMsgs, [entry]),
+      },
+      directConversations: upsertDirectConversationFromMessage(
+        this.state.directConversations,
+        entry,
+        trimmedPeer,
+        {
+          localIdentity: this.state.identity,
+          peerDisplayName,
+          incrementUnread: false,
+        },
+      ),
+    });
+
+    if (attachmentIds.length > 0) {
+      this.enqueueEagerOriginalDownloads(attachmentIds);
+    }
+
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    const expectedToken = token;
+    const isSameScope = () =>
+      !this.disposed &&
+      expectedScope === this.sessionScopeGeneration &&
+      expectedServerUrl === this.state.serverUrl &&
+      expectedIdentity === this.state.identity &&
+      expectedToken === this.activeJoinToken;
+
+    try {
+      const created = await api.sendDirectMessage(
+        trimmedPeer,
+        {
+          client_msg_id: msgId,
+          sender_display_name: senderName,
+          body,
+          ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
+          ...(mentionIdentities.length > 0 ? { mention_identities: mentionIdentities } : {}),
+        },
+        expectedToken,
+      );
+      if (!isSameScope()) {
+        return false;
+      }
+
+      const canonical = dtoToChatMessageEntry({ ...created.message, mention_all: undefined });
+      const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+      this.directConversationsMutationGeneration += 1;
+      this.patch({
+        directMessagesByPeer: {
+          ...this.state.directMessagesByPeer,
+          [trimmedPeer]: dedupeAndMergeMessages(currentList, [canonical]),
+        },
+        directConversations: upsertDirectConversationFromMessage(
+          this.state.directConversations,
+          canonical,
+          trimmedPeer,
+          {
+            localIdentity: this.state.identity,
+            peerDisplayName,
+            incrementUnread: false,
+          },
+        ),
+      });
+
+      if (!explicitAttachmentIds && !retryMessageId && attachmentIds.length > 0) {
+        this.clearUploadedPendingAttachments(scopeKey, attachmentIds);
+      }
+      return true;
+    } catch {
+      if (!isSameScope()) {
+        return false;
+      }
+      // Generic message only — zero DM content, peer identity, cursor, or token leakage.
+      const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+      const nextList = currentList.map((m) =>
+        m.id === msgId || m.clientMsgId === msgId
+          ? { ...m, status: "failed" as const, errorMessage: "Direct message could not be sent." }
+          : m,
+      );
+      this.patch({
+        directMessagesByPeer: {
+          ...this.state.directMessagesByPeer,
+          [trimmedPeer]: nextList,
+        },
+      });
+      this.pushToast("error", "Direct message failed", "Direct message could not be sent.");
+      return false;
+    }
+  }
+
   async loadDirectMessages(
     peerIdentity: string,
     options: { before?: string; limit?: number } = {},
@@ -2974,6 +3423,7 @@ export class MumboWebClientController {
     rawBody: string,
     retryMessageId?: string,
     explicitAttachmentIds?: string[],
+    explicitMentions?: { mentionIdentities?: string[]; mentionAll?: boolean },
   ): Promise<void> {
     const body = rawBody.trim();
     const channelId = this.state.joinedChannelId ?? this.state.selectedChannelId;
@@ -3002,6 +3452,19 @@ export class MumboWebClientController {
 
     if (!body && attachmentIds.length === 0) return;
 
+    const retryEntry = retryMessageId
+      ? this.state.messagesByChannel[channelId]?.find((m) => m.id === retryMessageId)
+      : undefined;
+    const mentionIdentities = explicitMentions?.mentionIdentities
+      ? sanitizeMentionIdentities(explicitMentions.mentionIdentities)
+      : retryEntry?.mentionIdentities
+        ? sanitizeMentionIdentities(retryEntry.mentionIdentities)
+        : [];
+    const mentionAll =
+      explicitMentions?.mentionAll !== undefined
+        ? explicitMentions.mentionAll === true
+        : retryEntry?.mentionAll === true;
+
     const msgId = retryMessageId ?? generateClientMessageUuid();
     const sentAtIso = new Date().toISOString();
     const senderId = this.state.identity || "local-user";
@@ -3015,6 +3478,8 @@ export class MumboWebClientController {
       senderName,
       body,
       attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
+      ...(mentionIdentities.length > 0 ? { mentionIdentities } : {}),
+      ...(mentionAll ? { mentionAll: true } : {}),
       sentAtIso,
       status: "pending",
     };
@@ -3038,6 +3503,8 @@ export class MumboWebClientController {
       channel_id: channelId,
       body,
       ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
+      ...(mentionIdentities.length > 0 ? { mention_identities: mentionIdentities } : {}),
+      ...(mentionAll ? { mention_all: true } : {}),
       operation: "create",
       generated: false,
       sent_at: sentAtIso,
@@ -3066,6 +3533,8 @@ export class MumboWebClientController {
               sender_display_name: senderName,
               body,
               ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
+              ...(mentionIdentities.length > 0 ? { mention_identities: mentionIdentities } : {}),
+              ...(mentionAll ? { mention_all: true } : {}),
             },
             expectedToken,
           );
@@ -3709,6 +4178,7 @@ export class MumboWebClientController {
       this.state.participants,
       event,
       this.state.liveStreamsByChannel,
+      this.state.identity,
     );
     const activeChannelStillExists =
       this.state.selectedChannelId === null ||
@@ -3718,10 +4188,13 @@ export class MumboWebClientController {
     let nextSubscribed = this.state.subscribedStreamIds;
     let nextWatched = this.state.watchedStreamId;
     let nextMessagesByChannel = this.state.messagesByChannel;
+    let nextDirectMessagesByPeer = this.state.directMessagesByPeer;
+    let nextDirectConversations = this.state.directConversations;
     let nextReadCursorsByChannel = this.state.readCursorsByChannel;
     let nextDirectReadCursorsByPeer = this.state.directReadCursorsByPeer;
     let nextDirectPeerReceiptsByPeer = this.state.directPeerReceiptsByPeer;
     let nextUnreadByChannel = this.state.unreadCountByChannel;
+    let nextMentionUnreadByChannel = this.state.mentionUnreadCountByChannel;
     let nextUnreadByPeer = this.state.unreadCountByPeer;
 
     if (event.type === "live_stream_ended" || event.type === "channel_deleted") {
@@ -3756,11 +4229,85 @@ export class MumboWebClientController {
       if (entry.clientMsgId) this.clearPendingChatTimer(entry.clientMsgId);
 
       const isSelf = Boolean(this.state.identity) && entry.senderId === this.state.identity;
-      if (!isSelf && !alreadyExists && this.state.selectedChannelId !== channelId) {
+      const isFocused =
+        this.state.activeDirectPeer === null && this.state.selectedChannelId === channelId;
+      const isIgnored = this.state.ignoredIdentities.includes(entry.senderId);
+      const isMention = isMessageMentioningUser(entry, this.state.identity, {
+        ignoredIdentities: this.state.ignoredIdentities,
+      });
+
+      if (!isSelf && !alreadyExists && !isFocused && !isIgnored) {
         nextUnreadByChannel = {
           ...nextUnreadByChannel,
           [channelId]: (nextUnreadByChannel[channelId] ?? 0) + 1,
         };
+        if (isMention) {
+          nextMentionUnreadByChannel = {
+            ...nextMentionUnreadByChannel,
+            [channelId]: (nextMentionUnreadByChannel[channelId] ?? 0) + 1,
+          };
+          if (this.state.notifyChatMention) {
+            const channelName = this.resolveChannelName(channelId);
+            const toastBody =
+              entry.body ||
+              (entry.attachmentIds?.length
+                ? `${entry.attachmentIds.length} image attachment${entry.attachmentIds.length > 1 ? "s" : ""}`
+                : "Mentioned you");
+            this.pushToast(
+              "info",
+              `${entry.senderName} in #${channelName}`,
+              toastBody,
+              TOAST_CHAT_DURATION_MS,
+            );
+          }
+        }
+      }
+    }
+
+    if (next.directMessageCreated) {
+      const { peerIdentity, entry } = next.directMessageCreated;
+      const isSelf = Boolean(this.state.identity) && entry.senderId === this.state.identity;
+      const isIgnored = !isSelf && this.state.ignoredIdentities.includes(entry.senderId);
+      const existing = nextDirectMessagesByPeer[peerIdentity] ?? [];
+      const alreadyExists = existing.some(
+        (m) =>
+          m.id === entry.id ||
+          (entry.clientMsgId
+            ? m.id === entry.clientMsgId || m.clientMsgId === entry.clientMsgId
+            : m.clientMsgId === entry.id),
+      );
+      if (!isIgnored) {
+        this.directConversationsMutationGeneration += 1;
+        nextDirectMessagesByPeer = {
+          ...nextDirectMessagesByPeer,
+          [peerIdentity]: dedupeAndMergeMessages(existing, [entry]),
+        };
+        const isFocusedDm = this.state.activeDirectPeer === peerIdentity;
+        const shouldIncrementUnread = !isSelf && !alreadyExists && !isFocusedDm;
+        const peerDisplayName =
+          next.participants.find((p) => p.identity === peerIdentity)?.display_name ??
+          (!isSelf ? entry.senderName : undefined);
+        nextDirectConversations = upsertDirectConversationFromMessage(
+          nextDirectConversations,
+          entry,
+          peerIdentity,
+          {
+            localIdentity: this.state.identity,
+            peerDisplayName,
+            incrementUnread: shouldIncrementUnread,
+          },
+        );
+        if (shouldIncrementUnread) {
+          nextUnreadByPeer = {
+            ...nextUnreadByPeer,
+            [peerIdentity]: (nextUnreadByPeer[peerIdentity] ?? 0) + 1,
+          };
+        } else if (isFocusedDm && !isSelf) {
+          nextUnreadByPeer = {
+            ...nextUnreadByPeer,
+            [peerIdentity]: 0,
+          };
+        }
       }
     }
 
@@ -3780,6 +4327,18 @@ export class MumboWebClientController {
         nextDirectPeerReceiptsByPeer = applied.directPeerReceiptsByPeer;
         nextUnreadByChannel = applied.unreadCountByChannel;
         nextUnreadByPeer = applied.unreadCountByPeer;
+        if (
+          next.readCursorUpdated.scope === "direct" &&
+          next.readCursorUpdated.identity === this.state.identity &&
+          next.readCursorUpdated.peer_identity
+        ) {
+          const peerId = next.readCursorUpdated.peer_identity;
+          const nextPeerUnread = nextUnreadByPeer[peerId] ?? 0;
+          this.directConversationsMutationGeneration += 1;
+          nextDirectConversations = nextDirectConversations.map((c) =>
+            c.peer_identity === peerId ? { ...c, unread_count: nextPeerUnread } : c,
+          );
+        }
       }
     }
 
@@ -3788,10 +4347,13 @@ export class MumboWebClientController {
       participants: next.participants,
       liveStreamsByChannel: nextLiveMap,
       messagesByChannel: nextMessagesByChannel,
+      directMessagesByPeer: nextDirectMessagesByPeer,
+      directConversations: nextDirectConversations,
       readCursorsByChannel: nextReadCursorsByChannel,
       directReadCursorsByPeer: nextDirectReadCursorsByPeer,
       directPeerReceiptsByPeer: nextDirectPeerReceiptsByPeer,
       unreadCountByChannel: nextUnreadByChannel,
+      mentionUnreadCountByChannel: nextMentionUnreadByChannel,
       unreadCountByPeer: nextUnreadByPeer,
       subscribedStreamIds: nextSubscribed,
       watchedStreamId: nextWatched,
@@ -3799,6 +4361,31 @@ export class MumboWebClientController {
         ? this.state.selectedChannelId
         : (next.channels[0]?.id ?? null),
     });
+
+    if (
+      next.directMessageCreated &&
+      next.directMessageCreated.entry.attachmentIds &&
+      next.directMessageCreated.entry.attachmentIds.length > 0 &&
+      this.activeJoinToken &&
+      this.state.activeDirectPeer === next.directMessageCreated.peerIdentity &&
+      !this.state.ignoredIdentities.includes(next.directMessageCreated.entry.senderId)
+    ) {
+      this.enqueueEagerOriginalDownloads(next.directMessageCreated.entry.attachmentIds);
+    }
+
+    if (
+      next.directMessageCreated &&
+      next.directMessageCreated.entry.senderId !== this.state.identity &&
+      this.state.activeDirectPeer === next.directMessageCreated.peerIdentity &&
+      this.activeJoinToken &&
+      !this.state.ignoredIdentities.includes(next.directMessageCreated.entry.senderId)
+    ) {
+      this.scheduleMarkDirectRead(
+        next.directMessageCreated.peerIdentity,
+        next.directMessageCreated.entry.id,
+        next.directMessageCreated.entry.seq,
+      );
+    }
 
     if (
       next.messageCreated &&
@@ -3814,6 +4401,7 @@ export class MumboWebClientController {
     if (
       next.messageCreated &&
       next.messageCreated.entry.senderId !== this.state.identity &&
+      this.state.activeDirectPeer === null &&
       this.state.selectedChannelId === next.messageCreated.channelId &&
       this.activeJoinToken
     ) {
@@ -4022,6 +4610,8 @@ export class MumboWebClientController {
         let id = reader.info?.id || `rx-${Date.now()}-${this.nextMsgSeq++}`;
         let sentAtIso = new Date().toISOString();
         let attachmentIds: string[] = [];
+        let mentionIdentities: string[] = [];
+        let mentionAll = false;
         try {
           const parsed = JSON.parse(raw) as Partial<MumboTextMessagePayload>;
           if (typeof parsed.body === "string") {
@@ -4036,6 +4626,12 @@ export class MumboWebClientController {
           if (Array.isArray(parsed.attachment_ids)) {
             attachmentIds = validateAttachmentIds(parsed.attachment_ids);
           }
+          if (Array.isArray(parsed.mention_identities)) {
+            mentionIdentities = sanitizeMentionIdentities(parsed.mention_identities);
+          }
+          if (parsed.mention_all === true) {
+            mentionAll = true;
+          }
         } catch {
           // Treat plain text payloads cleanly.
         }
@@ -4044,8 +4640,16 @@ export class MumboWebClientController {
         const verifiedSenderId = participantInfo.identity || "unknown";
         const participant = this.findParticipant(verifiedSenderId);
         const senderName = participant?.display_name || verifiedSenderId;
+        const knownIds = this.state.participants.map((p) => p.identity);
+        const verifiedMentions = extractMentionsFromBody(body, [...knownIds, ...mentionIdentities], false);
+        const finalMentionIds =
+          mentionIdentities.length > 0 ? mentionIdentities : verifiedMentions.mentionIdentities;
+        const finalMentionAll = mentionAll || verifiedMentions.mentionAll;
+
+        const existingChannelMsgs = this.state.messagesByChannel[channelId] ?? [];
+        const alreadyExists = existingChannelMsgs.some((m) => m.id === id || m.clientMsgId === id);
         this.clearPendingChatTimer(id);
-        this.upsertMessage(channelId, {
+        const incomingEntry: ChatMessageEntry = {
           id,
           channelId,
           kind: "chat",
@@ -4053,15 +4657,40 @@ export class MumboWebClientController {
           senderName,
           body,
           attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
+          ...(finalMentionIds.length > 0 ? { mentionIdentities: finalMentionIds } : {}),
+          ...(finalMentionAll ? { mentionAll: true } : {}),
           sentAtIso,
           status: "sent",
-        });
+        };
+        this.upsertMessage(channelId, incomingEntry);
         if (attachmentIds.length > 0 && this.activeJoinToken) {
           this.enqueueEagerOriginalDownloads(attachmentIds);
         }
-        if (verifiedSenderId !== this.state.identity && this.state.selectedChannelId !== channelId) {
-          const toastBody = body || `${attachmentIds.length} image attachment${attachmentIds.length > 1 ? "s" : ""}`;
-          this.pushToast("info", senderName, toastBody, TOAST_CHAT_DURATION_MS);
+        const isSelf = verifiedSenderId === this.state.identity;
+        const isFocused =
+          this.state.activeDirectPeer === null && this.state.selectedChannelId === channelId;
+        const isIgnored = this.state.ignoredIdentities.includes(verifiedSenderId);
+        const isMention = isMessageMentioningUser(incomingEntry, this.state.identity, {
+          ignoredIdentities: this.state.ignoredIdentities,
+        });
+        if (!isSelf && !alreadyExists && !isFocused && !isIgnored) {
+          if (isMention) {
+            this.patch({
+              mentionUnreadCountByChannel: {
+                ...this.state.mentionUnreadCountByChannel,
+                [channelId]: (this.state.mentionUnreadCountByChannel[channelId] ?? 0) + 1,
+              },
+            });
+            if (this.state.notifyChatMention) {
+              const toastBody =
+                body || `${attachmentIds.length} image attachment${attachmentIds.length > 1 ? "s" : ""}`;
+              this.pushToast("info", senderName, toastBody, TOAST_CHAT_DURATION_MS);
+            }
+          } else {
+            const toastBody =
+              body || `${attachmentIds.length} image attachment${attachmentIds.length > 1 ? "s" : ""}`;
+            this.pushToast("info", senderName, toastBody, TOAST_CHAT_DURATION_MS);
+          }
         }
       } catch {
         // Ignore malformed incoming stream frames.
@@ -4240,15 +4869,20 @@ export class MumboWebClientController {
       this.clearUserAvatarCache();
     }
 
+    this.directConversationsMutationGeneration += 1;
     const partial: Partial<WebAppViewState> = {
       readCursorsByChannel: {},
       directReadCursorsByPeer: {},
       directPeerReceiptsByPeer: {},
       unreadCountByPeer: {},
       directMessagesByPeer: {},
+      directConversations: [],
+      activeDirectPeer: null,
+      activeDirectPeerDisplayName: null,
     };
     if (clearMessages) {
       partial.unreadCountByChannel = {};
+      partial.mentionUnreadCountByChannel = {};
       partial.messagesByChannel = {};
     }
     this.patch(partial);

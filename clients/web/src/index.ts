@@ -8,6 +8,7 @@ import {
   isValidAttachmentId,
   normalizeMimeType,
   redactSecretsFromError,
+  sanitizeMentionIdentities,
   sanitizeUploadFilename,
   validateAttachmentIds,
 } from "./attachments.ts";
@@ -266,6 +267,25 @@ export interface MessageListResponse {
   has_more: boolean;
   read_cursor?: ReadCursor;
   read_cursors?: ReadCursor[];
+}
+
+/** Mirrors `DirectConversation` in `protocol/openapi.yaml` 1:1. */
+export interface DirectConversation {
+  peer_identity: string;
+  peer_display_name?: string;
+  peer_has_avatar?: boolean;
+  peer_avatar_etag?: string;
+  last_message_id: string;
+  last_message_seq: number;
+  last_message_preview: string;
+  last_message_sender_identity: string;
+  last_message_at: string;
+  unread_count: number;
+}
+
+/** Mirrors `DirectConversationListResponse` in `protocol/openapi.yaml` 1:1. */
+export interface DirectConversationListResponse {
+  conversations: DirectConversation[];
 }
 
 /** Mirrors `DirectMessageListResponse` in `protocol/openapi.yaml` 1:1. */
@@ -852,6 +872,92 @@ export class MumboAPIClient {
     };
   }
 
+  private sanitizeDirectConversation(raw: unknown): DirectConversation | null {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    const peer_identity = typeof obj.peer_identity === "string" ? obj.peer_identity.trim() : "";
+    const last_message_id =
+      typeof obj.last_message_id === "string" ? obj.last_message_id.trim() : "";
+    const last_message_sender_identity =
+      typeof obj.last_message_sender_identity === "string"
+        ? obj.last_message_sender_identity.trim()
+        : "";
+    if (!peer_identity || !last_message_id || !last_message_sender_identity) return null;
+    const last_message_seq =
+      typeof obj.last_message_seq === "number" &&
+      Number.isFinite(obj.last_message_seq) &&
+      obj.last_message_seq >= 1
+        ? Math.floor(obj.last_message_seq)
+        : 1;
+    const unread_count =
+      typeof obj.unread_count === "number" &&
+      Number.isFinite(obj.unread_count) &&
+      obj.unread_count >= 0
+        ? Math.floor(obj.unread_count)
+        : 0;
+    const conv: DirectConversation = {
+      peer_identity,
+      last_message_id,
+      last_message_seq,
+      last_message_preview:
+        typeof obj.last_message_preview === "string" ? obj.last_message_preview : "",
+      last_message_sender_identity,
+      last_message_at: typeof obj.last_message_at === "string" ? obj.last_message_at : "",
+      unread_count,
+    };
+    if (typeof obj.peer_display_name === "string") {
+      const trimmedName = obj.peer_display_name.trim();
+      if (trimmedName.length > 0) conv.peer_display_name = trimmedName;
+    }
+    if (typeof obj.peer_has_avatar === "boolean") {
+      conv.peer_has_avatar = obj.peer_has_avatar;
+    }
+    if (conv.peer_has_avatar !== false && typeof obj.peer_avatar_etag === "string") {
+      const trimmedEtag = obj.peer_avatar_etag.trim();
+      if (trimmedEtag.length > 0) conv.peer_avatar_etag = trimmedEtag;
+    }
+    return conv;
+  }
+
+  async listDirectConversations(options: {
+    token: string;
+    limit?: number;
+  }): Promise<DirectConversationListResponse> {
+    const trimmedToken = options.token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const params = new URLSearchParams();
+    if (typeof options.limit === "number" && Number.isFinite(options.limit)) {
+      const clamped = Math.max(1, Math.min(100, Math.floor(options.limit)));
+      params.set("limit", String(clamped));
+    }
+    const qs = params.toString();
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/direct-messages${qs ? `?${qs}` : ""}`,
+      {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    const raw = (await res.json()) as Partial<DirectConversationListResponse>;
+    const conversations: DirectConversation[] = [];
+    if (Array.isArray(raw.conversations)) {
+      for (const item of raw.conversations) {
+        const sanitized = this.sanitizeDirectConversation(item);
+        if (sanitized) conversations.push(sanitized);
+      }
+    }
+    return { conversations };
+  }
+
   async listDirectMessages(
     peerIdentity: string,
     options: { token: string; before?: string; limit?: number },
@@ -1397,12 +1503,26 @@ export class MumboAPIClient {
     const sanitizedIds = body.attachment_ids
       ? validateAttachmentIds(body.attachment_ids)
       : undefined;
+    const sanitizedMentions = body.mention_identities
+      ? sanitizeMentionIdentities(body.mention_identities)
+      : [];
     const payload: SendChannelMessageRequest = {
       ...body,
-      ...(sanitizedIds && sanitizedIds.length > 0 ? { attachment_ids: sanitizedIds } : {}),
     };
-    if (!sanitizedIds || sanitizedIds.length === 0) {
+    if (sanitizedIds && sanitizedIds.length > 0) {
+      payload.attachment_ids = sanitizedIds;
+    } else {
       delete payload.attachment_ids;
+    }
+    if (sanitizedMentions.length > 0) {
+      payload.mention_identities = sanitizedMentions;
+    } else {
+      delete payload.mention_identities;
+    }
+    if (body.mention_all === true) {
+      payload.mention_all = true;
+    } else {
+      delete payload.mention_all;
     }
 
     const res = await this.fetchImpl(
@@ -1414,6 +1534,66 @@ export class MumboAPIClient {
           "Content-Type": "application/json",
           Authorization: `Bearer ${trimmedToken}`,
         },
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as MessageMutationResponse;
+  }
+
+  async sendDirectMessage(
+    peerIdentity: string,
+    body: SendChannelMessageRequest,
+    token: string,
+  ): Promise<MessageMutationResponse> {
+    const trimmedPeer = peerIdentity.trim();
+    if (!trimmedPeer) {
+      throw new MumboAPIError(400, "invalid_request", "Peer identity is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    if (body.mention_all === true) {
+      throw new MumboAPIError(
+        400,
+        "invalid_message",
+        "Direct messages cannot use @all mentions.",
+      );
+    }
+    const sanitizedIds = body.attachment_ids
+      ? validateAttachmentIds(body.attachment_ids)
+      : undefined;
+    const sanitizedMentions = body.mention_identities
+      ? sanitizeMentionIdentities(body.mention_identities)
+      : [];
+    const payload: SendChannelMessageRequest = {
+      ...body,
+    };
+    if (sanitizedIds && sanitizedIds.length > 0) {
+      payload.attachment_ids = sanitizedIds;
+    } else {
+      delete payload.attachment_ids;
+    }
+    if (sanitizedMentions.length > 0) {
+      payload.mention_identities = sanitizedMentions;
+    } else {
+      delete payload.mention_identities;
+    }
+    delete payload.mention_all;
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/direct-messages/${encodeURIComponent(trimmedPeer)}`,
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
         body: JSON.stringify(payload),
       },
     );
@@ -1570,6 +1750,8 @@ export interface MumboTextMessagePayload {
   channel_id?: string;
   body: string;
   attachment_ids?: string[];
+  mention_identities?: string[];
+  mention_all?: boolean;
   operation: MumboTextOperation;
   generated: boolean;
   sent_at: string;

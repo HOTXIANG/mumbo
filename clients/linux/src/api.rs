@@ -246,10 +246,14 @@ pub struct SetReadCursorRequest {
     pub last_read_message_id: String,
 }
 
-/// Re-exported `mumbo-core` read-receipt DTOs carrying optional profile metadata
-/// (`display_name`, `has_avatar`, `avatar_etag`). `PeerReadReceipt` and
-/// `ReadCursorUpdatedPayload` strictly omit `unread_count`.
-pub use mumbo_core::{PeerReadReceipt, ReadCursor, ReadCursorUpdatedPayload};
+/// Re-exported `mumbo-core` read-receipt and direct-message/mention DTOs.
+/// `PeerReadReceipt` and `ReadCursorUpdatedPayload` strictly omit `unread_count`.
+/// `DirectConversation` and `DirectMessageCreatedEvent` redact private DM data in `Debug`.
+pub use mumbo_core::{
+    ChatMessage, CreateMessageRequest as CoreCreateMessageRequest, DirectConversation,
+    DirectConversationListResponse, DirectMessageCreatedEvent, PeerReadReceipt, ReadCursor,
+    ReadCursorUpdatedPayload, DIRECT_MESSAGE_CREATED_EVENT_TYPE,
+};
 
 /// Response payload for `GET /api/v1/channels/{id}/read-cursors`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +369,7 @@ pub const SSE_EVENT_CHANNEL_UPDATED: &str = "channel_updated";
 pub const SSE_EVENT_CHANNEL_DELETED: &str = "channel_deleted";
 pub const SSE_EVENT_PRESENCE_UPDATED: &str = "presence_updated";
 pub const SSE_EVENT_MESSAGE_CREATED: &str = "message_created";
+pub const SSE_EVENT_DIRECT_MESSAGE_CREATED: &str = DIRECT_MESSAGE_CREATED_EVENT_TYPE;
 pub const SSE_EVENT_READ_CURSOR_UPDATED: &str = "read_cursor_updated";
 pub const SSE_EVENT_LIVE_STREAM_STARTED: &str = "live_stream_started";
 pub const SSE_EVENT_LIVE_STREAM_UPDATED: &str = "live_stream_updated";
@@ -619,6 +624,9 @@ pub enum DecodedSseEvent {
         id: u64,
         channel_id: String,
         message: MessageDto,
+    },
+    DirectMessageCreated {
+        event: DirectMessageCreatedEvent,
     },
     ReadCursorUpdated {
         event: ReadCursorUpdatedEvent,
@@ -888,6 +896,25 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
                 message,
             })
         }
+        SSE_EVENT_DIRECT_MESSAGE_CREATED => {
+            let mut event: DirectMessageCreatedEvent = serde_json::from_value(payload).ok()?;
+            if event.message.scope != mumbo_core::MessageScope::Direct {
+                return None;
+            }
+            if event.message.sender_identity.trim().is_empty()
+                || event
+                    .message
+                    .recipient_identity
+                    .as_deref()
+                    .is_none_or(|r| r.trim().is_empty())
+            {
+                return None;
+            }
+            // Private ephemeral DM frames never carry @all and never advance Last-Event-ID.
+            event.id = 0;
+            event.message.mention_all = false;
+            Some(DecodedSseEvent::DirectMessageCreated { event })
+        }
         SSE_EVENT_READ_CURSOR_UPDATED => {
             let event: ReadCursorUpdatedEvent = serde_json::from_value(payload).ok()?;
             Some(DecodedSseEvent::ReadCursorUpdated { event })
@@ -909,6 +936,12 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
         }
         _ => None,
     }
+}
+
+/// Returns `false` for ephemeral private SSE events (such as `direct_message_created`)
+/// so they never advance the public reconnect cursor `Last-Event-ID`.
+pub fn should_advance_public_event_id(event: &DecodedSseEvent) -> bool {
+    !matches!(event, DecodedSseEvent::DirectMessageCreated { .. })
 }
 
 /// Returns `true` when the server rejected `Last-Event-ID` with HTTP 400 so the
@@ -1132,10 +1165,12 @@ impl SseEventReader {
 
     fn enqueue_frame(&mut self, frame: SseFrame, is_eof_partial: bool) {
         let decoded = decode_sse_frame(&frame);
+        let may_advance_id = decoded.as_ref().is_none_or(should_advance_public_event_id)
+            && frame.event.as_deref().map(str::trim) != Some(SSE_EVENT_DIRECT_MESSAGE_CREATED);
         // Only advance the cursor for truncated EOF frames (missing terminating
         // blank line) when the payload actually decoded cleanly, so reconnect
-        // replays any cut-off event.
-        if !is_eof_partial || decoded.is_some() {
+        // replays any cut-off event. Ephemeral private DM events never advance it.
+        if may_advance_id && (!is_eof_partial || decoded.is_some()) {
             if let Some(id) = frame
                 .id
                 .as_deref()
@@ -2665,6 +2700,72 @@ impl MumboApiClient {
         decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
     }
 
+    /// `GET /api/v1/direct-messages` (requires Bearer join JWT, `Cache-Control: no-store`).
+    /// Returns the caller's active 1:1 direct message conversations sorted newest-first.
+    pub fn list_direct_conversations(
+        &self,
+        bearer_token: &str,
+        limit: Option<u32>,
+    ) -> Result<DirectConversationListResponse, ApiError> {
+        let auth_header = build_bearer_header(bearer_token)?;
+        let url = match limit {
+            Some(lim) => format!(
+                "{}/api/v1/direct-messages?limit={}",
+                self.base_url,
+                lim.clamp(1, 100)
+            ),
+            None => format!("{}/api/v1/direct-messages", self.base_url),
+        };
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url,
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `POST /api/v1/direct-messages/{identity}` (requires Bearer join JWT, `Cache-Control: no-store`).
+    /// Fails closed client-side when `request.mention_all` is `true`.
+    pub fn send_direct_message(
+        &self,
+        bearer_token: &str,
+        peer_identity: &str,
+        request: &CreateMessageRequest,
+    ) -> Result<MessageMutationResponse, ApiError> {
+        if request.mention_all {
+            return Err(ApiError::InvalidArgument(
+                "@all mentions are forbidden in direct messages".to_string(),
+            ));
+        }
+        let trimmed_peer = peer_identity.trim();
+        if trimmed_peer.is_empty() || has_ctl_char(trimmed_peer) {
+            return Err(ApiError::InvalidArgument(
+                "peer identity must not be empty or contain control characters".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed_peer);
+        let body = serde_json::to_vec(request)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/direct-messages/{encoded}", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
     /// `GET /api/v1/direct-messages/{identity}` (requires Bearer join JWT, `Cache-Control: no-store`).
     pub fn list_direct_messages(
         &self,
@@ -4042,6 +4143,8 @@ mod tests {
                     format: crate::attachments::MessageFormat::Plain,
                     reply_to_id: None,
                     attachment_ids: vec![att_id.to_string()],
+                    mention_identities: Vec::new(),
+                    mention_all: false,
                 },
             )
             .expect("send message");
@@ -4879,6 +4982,174 @@ mod tests {
         assert_eq!(
             parse_prewarm_target("http://sfu.example.com").unwrap(),
             ("sfu.example.com".to_string(), 80, false)
+        );
+    }
+
+    #[test]
+    fn direct_conversations_and_send_dm_enforce_bearer_no_store_and_forbid_mention_all() {
+        let transport = Arc::new(MockTransport::with_responses(vec![
+            HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::json!({
+                    "conversations": [{
+                        "peer_identity": "maya",
+                        "peer_display_name": "Maya Chen",
+                        "last_message_id": "dm-1",
+                        "last_message_seq": 4,
+                        "last_message_preview": "secret preview",
+                        "last_message_sender_identity": "maya",
+                        "last_message_at": "2026-12-26T10:00:00Z",
+                        "unread_count": 2
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+            },
+            HttpResponse {
+                status: 201,
+                headers: Vec::new(),
+                body: serde_json::json!({
+                    "message": {
+                        "id": "dm-2",
+                        "seq": 5,
+                        "client_msg_id": "c-2",
+                        "scope": "direct",
+                        "sender_identity": "jordan",
+                        "sender_display_name": "Jordan",
+                        "recipient_identity": "maya",
+                        "body": "hi maya",
+                        "format": "plain",
+                        "attachment_ids": [],
+                        "created_at": "2026-12-26T10:01:00Z"
+                    },
+                    "deduplicated": false
+                })
+                .to_string()
+                .into_bytes(),
+            },
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", transport.clone())
+            .expect("client");
+
+        let list = client
+            .list_direct_conversations("join-jwt-dm", Some(25))
+            .expect("list conversations");
+        assert_eq!(list.conversations.len(), 1);
+        assert_eq!(list.conversations[0].peer_identity, "maya");
+        let dbg = format!("{:?}", list.conversations[0]);
+        assert!(!dbg.contains("secret preview"));
+        assert!(!dbg.contains("maya"));
+
+        let mention_all_req = CreateMessageRequest {
+            client_msg_id: "c-bad".to_string(),
+            sender_identity: None,
+            sender_display_name: None,
+            body: "@all hello".to_string(),
+            format: crate::attachments::MessageFormat::Plain,
+            reply_to_id: None,
+            attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: true,
+        };
+        let err = client
+            .send_direct_message("join-jwt-dm", "maya", &mention_all_req)
+            .expect_err("mention_all must fail closed in DM");
+        assert!(matches!(err, ApiError::InvalidArgument(_)));
+
+        let valid_req = CreateMessageRequest {
+            client_msg_id: "c-2".to_string(),
+            sender_identity: None,
+            sender_display_name: None,
+            body: "hi @maya".to_string(),
+            format: crate::attachments::MessageFormat::Plain,
+            reply_to_id: None,
+            attachment_ids: Vec::new(),
+            mention_identities: vec!["maya".to_string()],
+            mention_all: false,
+        };
+        let sent = client
+            .send_direct_message("join-jwt-dm", "maya", &valid_req)
+            .expect("send dm");
+        assert_eq!(sent.message.id, "dm-2");
+
+        let requests = transport.recorded();
+        assert_eq!(
+            requests.len(),
+            2,
+            "rejected mention_all must not hit network"
+        );
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(
+            requests[0].url,
+            "http://127.0.0.1:8080/api/v1/direct-messages?limit=25"
+        );
+        assert!(requests[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "Bearer join-jwt-dm"));
+        assert!(requests[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Cache-Control" && v == "no-store"));
+
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(
+            requests[1].url,
+            "http://127.0.0.1:8080/api/v1/direct-messages/maya"
+        );
+        assert!(requests[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "Bearer join-jwt-dm"));
+        assert!(requests[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Cache-Control" && v == "no-store"));
+    }
+
+    #[test]
+    fn direct_message_created_sse_preserves_last_event_id_and_coerces_mention_all() {
+        let stream = concat!(
+            "id: 42\n",
+            "event: channel_deleted\n",
+            "data: {\"channel_id\":\"c1\"}\n\n",
+            "id: 0\n",
+            "event: direct_message_created\n",
+            "data: {\"id\":0,\"timestamp\":\"2026-12-26T10:02:00Z\",\"type\":\"direct_message_created\",\"identity\":\"jordan\",\"message\":{\"id\":\"dm-9\",\"seq\":9,\"client_msg_id\":\"c-9\",\"scope\":\"direct\",\"sender_identity\":\"maya\",\"sender_display_name\":\"Maya\",\"recipient_identity\":\"jordan\",\"body\":\"private\",\"format\":\"plain\",\"mention_all\":true,\"mention_identities\":[\"jordan\"],\"created_at\":\"2026-12-26T10:02:00Z\"}}\n\n",
+            "id: 99\n",
+            "event: direct_message_created\n",
+            "data: {\"id\":99,\"timestamp\":\"2026-12-26T10:03:00Z\",\"type\":\"direct_message_created\",\"identity\":\"jordan\",\"message\":{\"id\":\"dm-10\",\"seq\":10,\"client_msg_id\":\"c-10\",\"scope\":\"direct\",\"sender_identity\":\"maya\",\"recipient_identity\":\"jordan\",\"body\":\"private2\",\"format\":\"plain\",\"created_at\":\"2026-12-26T10:03:00Z\"}}\n\n"
+        );
+        let mut reader = SseEventReader::from_reader(Box::new(Cursor::new(stream)), None);
+        let first = reader.next_event().unwrap().unwrap();
+        assert!(matches!(first, DecodedSseEvent::ChannelDeleted { .. }));
+        assert_eq!(reader.last_event_id(), Some("42"));
+
+        let second = reader.next_event().unwrap().unwrap();
+        assert!(!should_advance_public_event_id(&second));
+        match second {
+            DecodedSseEvent::DirectMessageCreated { event } => {
+                assert_eq!(event.id, 0);
+                assert!(!event.message.mention_all);
+                assert_eq!(event.message.id, "dm-9");
+                let dbg = format!("{event:?}");
+                assert!(!dbg.contains("private"));
+                assert!(!dbg.contains("maya"));
+            }
+            other => panic!("expected DirectMessageCreated, got {other:?}"),
+        }
+        assert_eq!(reader.last_event_id(), Some("42"));
+
+        let third = reader.next_event().unwrap().unwrap();
+        assert!(matches!(
+            third,
+            DecodedSseEvent::DirectMessageCreated { .. }
+        ));
+        assert_eq!(
+            reader.last_event_id(),
+            Some("42"),
+            "direct_message_created must never advance public Last-Event-ID even if id is non-zero"
         );
     }
 }

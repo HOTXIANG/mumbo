@@ -73,6 +73,7 @@ Run only the checks relevant to your change (or `make test-all` when changing sh
 - **Single UI benchmark:** Apple (`clients/apple/`, iOS 17+ / macOS 14+) is the authoritative UI/UX design benchmark. Build and verify new/updated UI on Apple first according to Apple HIG, aesthetics (SwiftUI + Liquid Glass / translucency, typography, spacing, motion), and ergonomics.
 - **Record before porting:** Capture clean, synthetic-data Light/Dark screenshots plus layout metrics, design tokens, and interaction/state logic under `docs/ui-reference/` before replicating to other platforms.
 - **Faithful native replication:** Android (Jetpack Compose), Windows (WinUI 3), Linux (GTK4/libadwaita), and Web must imitate and faithfully replicate Apple's visual appearance and interaction logic while staying on their native UI SDKs (per `docs/adr/0002-native-client-sdks.md` and `docs/UI_DESIGN_RULES.md`). Only narrow OS-level chrome exceptions (window controls, system tray, ongoing notification, permission dialogs, shortcut modifiers) are allowed.
+- **Apple-native capability parity (no "OS-only" excuses):** Non-Apple clients must custom-build Apple system/HIG capabilities on their native SDKs per the mandatory **Apple-Native Capability Replication Mandate** in [`docs/UI_DESIGN_RULES.md`](docs/UI_DESIGN_RULES.md) and the canonical token/capability matrix in [`docs/ui-reference/apple-native-parity/README.md`](docs/ui-reference/apple-native-parity/README.md); only the 5 narrow OS-chrome exceptions apply.
 
 ## LiveKit Fork Boundary
 

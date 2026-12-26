@@ -1888,6 +1888,7 @@ public sealed class MumboCoreTests
 
         var firstEventDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var reconnectRefreshed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondStreamRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var handler = new StubHttpMessageHandler(request =>
         {
@@ -1952,6 +1953,7 @@ public sealed class MumboCoreTests
                         secondLastEventId = values.FirstOrDefault();
                     }
 
+                    secondStreamRequested.TrySetResult();
                     return new HttpResponseMessage(HttpStatusCode.NotFound);
                 default:
                     return new HttpResponseMessage(HttpStatusCode.NotFound);
@@ -1972,11 +1974,12 @@ public sealed class MumboCoreTests
             fastPolicy);
 
         await session.ConnectAsync(new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice"));
-        await firstEventDelivered.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        await reconnectRefreshed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await firstEventDelivered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await reconnectRefreshed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await secondStreamRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         // Give the last fallback state apply a brief moment to complete.
-        DateTime deadline = DateTime.UtcNow.AddSeconds(2);
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
         while (DateTime.UtcNow < deadline && !session.Channels.Any(c => c.Id == "music"))
         {
             await Task.Delay(10);

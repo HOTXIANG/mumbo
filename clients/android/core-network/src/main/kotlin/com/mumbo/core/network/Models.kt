@@ -283,6 +283,7 @@ data class PublicEvent(
         const val TYPE_CHANNEL_DELETED = "channel_deleted"
         const val TYPE_PRESENCE_UPDATED = "presence_updated"
         const val TYPE_MESSAGE_CREATED = "message_created"
+        const val TYPE_DIRECT_MESSAGE_CREATED = "direct_message_created"
         const val TYPE_READ_CURSOR_UPDATED = "read_cursor_updated"
         const val TYPE_LIVE_STREAM_STARTED = "live_stream_started"
         const val TYPE_LIVE_STREAM_UPDATED = "live_stream_updated"
@@ -630,6 +631,10 @@ data class CreateMessageRequest(
     val replyToId: String? = null,
     @SerialName("attachment_ids")
     val attachmentIds: List<String> = emptyList(),
+    @SerialName("mention_identities")
+    val mentionIdentities: List<String> = emptyList(),
+    @SerialName("mention_all")
+    val mentionAll: Boolean = false,
 )
 
 @Serializable
@@ -655,9 +660,64 @@ data class MessageDto(
     val treeRootId: String? = null,
     @SerialName("attachment_ids")
     val attachmentIds: List<String> = emptyList(),
+    @SerialName("mention_identities")
+    val mentionIdentities: List<String> = emptyList(),
+    @SerialName("mention_all")
+    val mentionAll: Boolean = false,
     @SerialName("created_at")
     val createdAt: String = "",
-)
+) {
+    /** Redacts direct-message bodies and participant identities from accidental log formatting. */
+    override fun toString(): String =
+        if (scope == "direct" || !recipientIdentity.isNullOrBlank()) {
+            "MessageDto(id=$id, seq=$seq, scope=direct, <redacted>)"
+        } else {
+            "MessageDto(id=$id, seq=$seq, scope=$scope, channelId=$channelId, " +
+                "senderIdentity=$senderIdentity, attachmentCount=${attachmentIds.size}, " +
+                "mentionCount=${mentionIdentities.size}, mentionAll=$mentionAll, createdAt=$createdAt)"
+        }
+}
+
+/**
+ * Summary of a caller's direct-message thread aligned with `protocol/openapi.yaml` (`DirectConversation`).
+ * Redacts all peer identity, avatar metadata, and preview text in [toString].
+ */
+@Serializable
+data class DirectConversation(
+    @SerialName("peer_identity")
+    val peerIdentity: String,
+    @SerialName("peer_display_name")
+    val peerDisplayName: String? = null,
+    @SerialName("peer_has_avatar")
+    val peerHasAvatar: Boolean? = null,
+    @SerialName("peer_avatar_etag")
+    val peerAvatarEtag: String? = null,
+    @SerialName("last_message_id")
+    val lastMessageId: String,
+    @SerialName("last_message_seq")
+    val lastMessageSeq: Long,
+    @SerialName("last_message_preview")
+    val lastMessagePreview: String,
+    @SerialName("last_message_sender_identity")
+    val lastMessageSenderIdentity: String,
+    @SerialName("last_message_at")
+    val lastMessageAt: String,
+    @SerialName("unread_count")
+    val unreadCount: Int = 0,
+) {
+    /** Redacts DM inbox details from accidental log formatting. */
+    override fun toString(): String = "DirectConversation(<redacted>)"
+}
+
+/**
+ * Response from `GET /api/v1/direct-messages`.
+ */
+@Serializable
+data class DirectConversationListResponse(
+    val conversations: List<DirectConversation> = emptyList(),
+) {
+    override fun toString(): String = "DirectConversationListResponse(count=${conversations.size})"
+}
 
 @Serializable
 data class MessageMutationResponse(

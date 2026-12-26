@@ -254,7 +254,12 @@ pub enum MessageScope {
     Tree,
 }
 
-/// Request payload for `POST /api/v1/channels/{id}/messages`.
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Request payload for `POST /api/v1/channels/{id}/messages` and
+/// `POST /api/v1/direct-messages/{identity}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateMessageRequest {
     pub client_msg_id: String,
@@ -270,6 +275,10 @@ pub struct CreateMessageRequest {
     pub reply_to_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mention_identities: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mention_all: bool,
 }
 
 /// Message DTO matching `protocol/openapi.yaml` (`Message`).
@@ -296,7 +305,78 @@ pub struct MessageDto {
     pub tree_root_id: Option<String>,
     #[serde(default)]
     pub attachment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mention_identities: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mention_all: bool,
     pub created_at: String,
+}
+
+impl MessageDto {
+    /// Converts a wire [`MessageDto`] to a shared [`mumbo_core::ChatMessage`],
+    /// coercing `mention_all` to `false` for direct messages.
+    pub fn to_core_chat_message(&self) -> mumbo_core::ChatMessage {
+        let scope = match self.scope {
+            MessageScope::Channel => mumbo_core::MessageScope::Channel,
+            MessageScope::Direct => mumbo_core::MessageScope::Direct,
+            MessageScope::Tree => mumbo_core::MessageScope::Tree,
+        };
+        let format = match self.format {
+            MessageFormat::Plain => mumbo_core::MessageFormat::Plain,
+            MessageFormat::Markdown => mumbo_core::MessageFormat::Markdown,
+        };
+        let trimmed_name = self.sender_display_name.trim();
+        mumbo_core::ChatMessage {
+            id: self.id.clone(),
+            seq: self.seq.max(0) as u64,
+            client_msg_id: self.client_msg_id.clone(),
+            scope,
+            channel_id: self.channel_id.clone(),
+            sender_identity: self.sender_identity.clone(),
+            sender_display_name: (!trimmed_name.is_empty()).then(|| trimmed_name.to_string()),
+            recipient_identity: self.recipient_identity.clone(),
+            body: self.body.clone(),
+            format,
+            reply_to_id: self.reply_to_id.clone(),
+            tree_root_id: self.tree_root_id.clone(),
+            attachment_ids: self.attachment_ids.clone(),
+            mention_identities: self.mention_identities.clone(),
+            mention_all: scope != mumbo_core::MessageScope::Direct && self.mention_all,
+            created_at: self.created_at.clone(),
+        }
+    }
+
+    /// Converts a shared [`mumbo_core::ChatMessage`] into a [`MessageDto`],
+    /// coercing `mention_all` to `false` for direct messages.
+    pub fn from_core_chat_message(msg: &mumbo_core::ChatMessage) -> Self {
+        let scope = match msg.scope {
+            mumbo_core::MessageScope::Channel => MessageScope::Channel,
+            mumbo_core::MessageScope::Direct => MessageScope::Direct,
+            mumbo_core::MessageScope::Tree => MessageScope::Tree,
+        };
+        let format = match msg.format {
+            mumbo_core::MessageFormat::Plain => MessageFormat::Plain,
+            mumbo_core::MessageFormat::Markdown => MessageFormat::Markdown,
+        };
+        Self {
+            id: msg.id.clone(),
+            seq: msg.seq.min(i64::MAX as u64) as i64,
+            client_msg_id: msg.client_msg_id.clone(),
+            scope,
+            channel_id: msg.channel_id.clone(),
+            sender_identity: msg.sender_identity.clone(),
+            sender_display_name: msg.sender_display_name.clone().unwrap_or_default(),
+            recipient_identity: msg.recipient_identity.clone(),
+            body: msg.body.clone(),
+            format,
+            reply_to_id: msg.reply_to_id.clone(),
+            tree_root_id: msg.tree_root_id.clone(),
+            attachment_ids: msg.attachment_ids.clone(),
+            mention_identities: msg.mention_identities.clone(),
+            mention_all: scope != MessageScope::Direct && msg.mention_all,
+            created_at: msg.created_at.clone(),
+        }
+    }
 }
 
 /// Response payload for `POST /api/v1/channels/{id}/messages`.

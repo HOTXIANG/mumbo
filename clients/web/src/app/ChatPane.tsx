@@ -9,27 +9,44 @@ import {
 import type { AttachmentVariant } from "../attachments.ts";
 import {
   CHAT_AUTO_SCROLL_THRESHOLD_PX,
+  DIRECT_MESSAGE_UI_STYLE,
+  MENTION_UI_STYLE,
   READ_RECEIPT_UI_STYLE,
   buildHistorySenderNames,
+  buildMentionCandidates,
   buildReaderInspectorModel,
   canSendComposerDraft,
   collectChannelGalleryAttachmentIds,
   computeWatermarkReadersByMessage,
   detectPreferredLocale,
+  extractActiveMentionQuery,
+  extractMentionsFromBody,
+  filterMentionCandidates,
   formatReadReceiptCaption,
   formatReadTimestampHHmm,
   formatReaderSummary,
   getActiveLiveStreams,
   getConcentricSenderPillMetrics,
+  getDirectMessageLabels,
   getInitials,
+  getMentionLabels,
   getReadReceiptLabels,
   groupChatMessages,
   hasInFlightPendingAttachments,
+  isMessageMentioningUser,
   readersForMessage,
   resolveReaderDisplayName,
+  tokenizeMessageMentions,
   tokenizeSafeMessageLinks,
 } from "./state.ts";
-import type { ChatMessageEntry, ToastTone, WebAppViewState } from "./state.ts";
+import type {
+  ActiveMentionQuery,
+  ChatMessageEntry,
+  MentionCandidate,
+  ToastTone,
+  WebAppViewState,
+} from "./state.ts";
+import type { PresenceParticipant } from "../index.ts";
 import {
   clampTimestampSwipeOffset,
   classifyClipboardPaste,
@@ -53,14 +70,18 @@ import {
   IconAlert,
   IconArrowDown,
   IconBroadcast,
+  IconChevronLeft,
   IconClose,
   IconImagePlus,
+  IconLock,
+  IconMessage,
   IconMessageCheck,
   IconPaperclip,
   IconPlay,
   IconPlus,
   IconRefresh,
   IconSend,
+  IconSliders,
 } from "./Icons.tsx";
 
 interface ChatPaneProps {
@@ -69,8 +90,22 @@ interface ChatPaneProps {
   onJoinChannel?: (channelId: string) => void;
   onOpenGoLive?: () => void;
   onWatchStream?: (streamId: string) => void;
-  onSendMessage: (body: string, retryId?: string) => void;
+  onSendMessage: (
+    body: string,
+    retryId?: string,
+    mentions?: { mentionIdentities?: string[]; mentionAll?: boolean },
+  ) => void;
+  onSendDirectMessage?: (
+    peerIdentity: string,
+    body: string,
+    retryId?: string,
+    mentionIdentities?: string[],
+  ) => void;
+  onOpenDirectMessage?: (peerIdentity: string, displayName?: string) => void;
+  onCloseDirectMessage?: () => void;
+  onOpenParticipantAudio?: (participant: PresenceParticipant) => void;
   onUploadImage?: (channelId: string, file: Blob, filename?: string) => void;
+  onUploadDirectImage?: (peerIdentity: string, file: Blob, filename?: string) => void;
   onRetryAttachment?: (channelId: string, localId: string) => void;
   onRemoveAttachment?: (channelId: string, localId: string) => void;
   onLoadAttachmentUrl?: (
@@ -109,6 +144,19 @@ interface MessageContextMenuState {
   messageId: string;
   x: number;
   y: number;
+  anchorRect: AnchorRect;
+}
+
+interface SenderContextMenuState {
+  identity: string;
+  displayName: string;
+  x: number;
+  y: number;
+}
+
+interface ProfilePopoverState {
+  identity: string;
+  displayName: string;
   anchorRect: AnchorRect;
 }
 
@@ -178,7 +226,12 @@ export function ChatPane({
   onOpenGoLive,
   onWatchStream,
   onSendMessage,
+  onSendDirectMessage,
+  onOpenDirectMessage,
+  onCloseDirectMessage,
+  onOpenParticipantAudio,
   onUploadImage,
+  onUploadDirectImage,
   onRetryAttachment,
   onRemoveAttachment,
   onLoadAttachmentUrl,
@@ -204,17 +257,25 @@ export function ChatPane({
   const [inspectedMessageId, setInspectedMessageId] = useState<string | null>(null);
   const [inspectorAnchorRect, setInspectorAnchorRect] = useState<AnchorRect | null>(null);
   const [msgContextMenu, setMsgContextMenu] = useState<MessageContextMenuState | null>(null);
+  const [senderContextMenu, setSenderContextMenu] = useState<SenderContextMenuState | null>(null);
+  const [profilePopover, setProfilePopover] = useState<ProfilePopoverState | null>(null);
+  const [mentionQueryState, setMentionQueryState] = useState<ActiveMentionQuery | null>(null);
+  const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
+  const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const generalFileInputRef = useRef<HTMLInputElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const msgContextMenuRef = useRef<HTMLDivElement | null>(null);
+  const senderContextMenuRef = useRef<HTMLDivElement | null>(null);
+  const profilePopoverRef = useRef<HTMLDivElement | null>(null);
   const lastInspectorTriggerRef = useRef<HTMLElement | null>(null);
   const prevIsJoinedRef = useRef(false);
   const pinnedRef = useRef(true);
   const prevEntriesLenRef = useRef(0);
-  const prevChannelIdRef = useRef<string | null>(null);
+  const prevViewKeyRef = useRef<string | null>(null);
   const dragDepthRef = useRef(0);
   const stackDraggingRef = useRef(false);
   const stackInteractionLockRef = useRef(false);
@@ -222,33 +283,98 @@ export function ChatPane({
   const blankDownRef = useRef<{ x: number; y: number; blank: boolean } | null>(null);
   const lastGalleryTriggerRef = useRef<HTMLElement | null>(null);
 
+  const locale = detectPreferredLocale();
+  const mentionLabels = getMentionLabels(locale);
+  const dmLabels = getDirectMessageLabels(locale);
+  const ignoredSet = new Set(state.ignoredIdentities);
+
+  const isDirectMode = state.activeDirectPeer !== null;
+  const activeDirectPeer = state.activeDirectPeer;
   const activeChannel = state.channels.find((c) => c.id === state.selectedChannelId) ?? null;
   const activeChannelId = activeChannel?.id ?? state.joinedChannelId;
+  const returnChannelName = activeChannel?.name ?? (activeChannelId ?? "channel");
   const isInVoiceChannel =
     state.connectionState.status === "connected" &&
     activeChannelId !== null &&
     state.joinedChannelId === activeChannelId;
 
-  const entries = activeChannelId ? (state.messagesByChannel[activeChannelId] ?? []) : [];
+  const liveDirectPeer = activeDirectPeer
+    ? (state.participants.find((p) => p.identity === activeDirectPeer) ?? null)
+    : null;
+  const directConv = activeDirectPeer
+    ? (state.directConversations.find((c) => c.peer_identity === activeDirectPeer) ?? null)
+    : null;
+  const activeDirectPeerName = activeDirectPeer
+    ? (state.activeDirectPeerDisplayName ||
+        directConv?.peer_display_name ||
+        liveDirectPeer?.display_name ||
+        activeDirectPeer)
+    : "";
+
+  const viewKey = isDirectMode && activeDirectPeer ? `dm:${activeDirectPeer}` : (activeChannelId ?? "");
+  const canCompose = isDirectMode
+    ? Boolean(state.serverConnected && activeDirectPeer)
+    : isInVoiceChannel;
+  const canAttach = isDirectMode
+    ? Boolean(state.serverConnected && activeDirectPeer && (onUploadDirectImage || onUploadImage))
+    : Boolean(isInVoiceChannel && activeChannelId && onUploadImage);
+
+  // Strict timeline separation: DMs live exclusively in directMessagesByPeer.
+  const entries = isDirectMode && activeDirectPeer
+    ? (state.directMessagesByPeer[activeDirectPeer] ?? []).filter(
+        (m) => m.senderId === state.identity || !ignoredSet.has(m.senderId),
+      )
+    : activeChannelId
+      ? (state.messagesByChannel[activeChannelId] ?? [])
+      : [];
   const groups = groupChatMessages(entries, state.identity);
-  const pendingAttachments = activeChannelId
-    ? (state.pendingAttachmentsByChannel[activeChannelId] ?? [])
+  const pendingScopeKey = isDirectMode && activeDirectPeer ? `dm:${activeDirectPeer}` : activeChannelId;
+  const pendingAttachments = pendingScopeKey
+    ? (state.pendingAttachmentsByChannel[pendingScopeKey] ?? [])
     : [];
   const inFlightUploads = hasInFlightPendingAttachments(pendingAttachments);
-  const canSend = isInVoiceChannel && canSendComposerDraft(draft, pendingAttachments);
+  const canSend = canCompose && canSendComposerDraft(draft, pendingAttachments);
   const channelGalleryIds = collectChannelGalleryAttachmentIds(entries);
 
-  const activeTypingNames = (
-    typingNames ??
-    (activeChannelId ? (state.typingParticipantsByChannel?.[activeChannelId] ?? []) : [])
-  ).filter((name) => name.trim().length > 0 && name !== state.identity);
+  const activeTypingNames = isDirectMode
+    ? []
+    : (
+        typingNames ??
+        (activeChannelId ? (state.typingParticipantsByChannel?.[activeChannelId] ?? []) : [])
+      ).filter((name) => name.trim().length > 0 && name !== state.identity);
+
+  // Mention autocomplete candidates: ranked channel participants -> online -> history senders.
+  // `@all` is strictly hidden in 1:1 DM mode.
+  const mentionCandidatePool = buildMentionCandidates({
+    participants: state.participants,
+    activeChannelId: isDirectMode ? null : activeChannelId,
+    historyEntries: entries,
+    socialAliases: state.socialAliasesByIdentity,
+    selfIdentity: state.identity,
+  });
+  const mentionCandidates =
+    mentionQueryState && mentionDismissedAt !== mentionQueryState.startIndex
+      ? filterMentionCandidates({
+          candidates: mentionCandidatePool,
+          query: mentionQueryState.query,
+          includeAll: !isDirectMode,
+          selfIdentity: state.identity,
+          limit: 24,
+          allLabel: mentionLabels.allLabel,
+        })
+      : [];
+  const isMentionPopoverOpen = canCompose && mentionQueryState !== null && mentionCandidates.length > 0;
+  const clampedMentionIdx =
+    mentionCandidates.length > 0
+      ? Math.max(0, Math.min(mentionCandidates.length - 1, mentionActiveIdx))
+      : 0;
 
   useEffect(() => {
     const el = scrollRef.current;
-    const channelChanged = prevChannelIdRef.current !== activeChannelId;
-    prevChannelIdRef.current = activeChannelId;
+    const viewChanged = prevViewKeyRef.current !== viewKey;
+    prevViewKeyRef.current = viewKey;
 
-    if (channelChanged) {
+    if (viewChanged) {
       prevEntriesLenRef.current = entries.length;
       pinnedRef.current = true;
       setIsLockedToBottom(true);
@@ -267,7 +393,7 @@ export function ChatPane({
     } else if (added > 0) {
       setUnseenCount((prev) => prev + added);
     }
-  }, [entries.length, activeChannelId, pendingAttachments.length, unseenCount]);
+  }, [entries.length, viewKey, pendingAttachments.length, unseenCount]);
 
   useEffect(() => {
     setIntakeError(null);
@@ -276,16 +402,61 @@ export function ChatPane({
     setInspectedMessageId(null);
     setInspectorAnchorRect(null);
     setMsgContextMenu(null);
-  }, [activeChannelId]);
+    setSenderContextMenu(null);
+    setProfilePopover(null);
+    setMentionQueryState(null);
+    setMentionActiveIdx(0);
+    setMentionDismissedAt(null);
+  }, [viewKey]);
 
   // Re-fire read-cursor report when joining an already-selected channel (false -> true).
   useEffect(() => {
     const wasJoined = prevIsJoinedRef.current;
     prevIsJoinedRef.current = isInVoiceChannel;
-    if (!wasJoined && isInVoiceChannel && activeChannelId && onReportLatestRead) {
+    if (!isDirectMode && !wasJoined && isInVoiceChannel && activeChannelId && onReportLatestRead) {
       onReportLatestRead(activeChannelId);
     }
-  }, [isInVoiceChannel, activeChannelId, onReportLatestRead]);
+  }, [isDirectMode, isInVoiceChannel, activeChannelId, onReportLatestRead]);
+
+  useEffect(() => {
+    if (!senderContextMenu) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSenderContextMenu(null);
+    };
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target;
+      if (target instanceof Node && senderContextMenuRef.current?.contains(target)) return;
+      setSenderContextMenu(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onOutside);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onOutside);
+    };
+  }, [senderContextMenu]);
+
+  useEffect(() => {
+    if (!profilePopover) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setProfilePopover(null);
+      }
+    };
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target;
+      if (target instanceof Node && profilePopoverRef.current?.contains(target)) return;
+      setProfilePopover(null);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("mousedown", onOutside, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("mousedown", onOutside, true);
+    };
+  }, [profilePopover]);
 
   useEffect(() => {
     if (!msgContextMenu) return;
@@ -365,8 +536,12 @@ export function ChatPane({
   const intakeFiles = useCallback(
     (files: readonly File[]) => {
       if (!files.length) return;
-      if (!isInVoiceChannel || !activeChannelId || !onUploadImage) {
-        setIntakeError("Join the channel before attaching images.");
+      if (!canAttach) {
+        setIntakeError(
+          isDirectMode
+            ? "Join a channel first to attach images in direct messages."
+            : "Join the channel before attaching images.",
+        );
         return;
       }
 
@@ -387,7 +562,11 @@ export function ChatPane({
         }
         available -= 1;
         const safeName = sanitizeUploadFilename(file.name || "pasted-image.png");
-        onUploadImage(activeChannelId, file, safeName);
+        if (isDirectMode && activeDirectPeer && onUploadDirectImage) {
+          onUploadDirectImage(activeDirectPeer, file, safeName);
+        } else if (activeChannelId && onUploadImage) {
+          onUploadImage(activeChannelId, file, safeName);
+        }
       }
 
       if (errors.length > 0) {
@@ -398,7 +577,16 @@ export function ChatPane({
         setIntakeError(null);
       }
     },
-    [activeChannelId, isInVoiceChannel, onNotify, onUploadImage, pendingAttachments.length],
+    [
+      activeChannelId,
+      activeDirectPeer,
+      canAttach,
+      isDirectMode,
+      onNotify,
+      onUploadDirectImage,
+      onUploadImage,
+      pendingAttachments.length,
+    ],
   );
 
   const handleFileChange = (e: Event) => {
@@ -454,7 +642,7 @@ export function ChatPane({
     if (!hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
     dragDepthRef.current += 1;
-    if (isInVoiceChannel && onUploadImage) {
+    if (canAttach) {
       setIsDragOver(true);
     }
   };
@@ -463,7 +651,7 @@ export function ChatPane({
     if (!hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
     if (e.dataTransfer) {
-      e.dataTransfer.dropEffect = isInVoiceChannel && onUploadImage ? "copy" : "none";
+      e.dataTransfer.dropEffect = canAttach ? "copy" : "none";
     }
   };
 
@@ -484,11 +672,66 @@ export function ChatPane({
     intakeFiles(files);
   };
 
+  const syncMentionQuery = (nextText: string, cursorPos: number | null) => {
+    const pos = cursorPos ?? nextText.length;
+    const active = extractActiveMentionQuery(nextText, pos);
+    if (!active) {
+      setMentionQueryState(null);
+      setMentionDismissedAt(null);
+      setMentionActiveIdx(0);
+      return;
+    }
+    if (mentionDismissedAt !== null && mentionDismissedAt !== active.startIndex) {
+      setMentionDismissedAt(null);
+    }
+    setMentionQueryState((prev) => {
+      if (prev?.startIndex !== active.startIndex || prev?.query !== active.query) {
+        setMentionActiveIdx(0);
+      }
+      return active;
+    });
+  };
+
+  const applyMentionCandidate = (candidate: MentionCandidate) => {
+    if (!mentionQueryState) return;
+    const tokenText = candidate.kind === "all" ? "@all" : `@${candidate.identity}`;
+    const before = draft.slice(0, mentionQueryState.startIndex);
+    const after = draft.slice(mentionQueryState.endIndex);
+    const needsSpace = after.length === 0 || !/^\s/.test(after);
+    const inserted = `${tokenText}${needsSpace ? " " : ""}`;
+    const nextDraft = `${before}${inserted}${after}`;
+    const nextCaret = before.length + inserted.length;
+    setDraft(nextDraft);
+    setMentionQueryState(null);
+    setMentionDismissedAt(null);
+    setMentionActiveIdx(0);
+    requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus({ preventScroll: true });
+        try {
+          el.setSelectionRange(nextCaret, nextCaret);
+        } catch {
+          // Ignore selection errors in test doubles.
+        }
+      }
+    });
+  };
+
   const submitDraft = () => {
     if (!canSend) return;
     const text = draft.trim();
-    onSendMessage(text);
+    const knownIds = mentionCandidatePool.map((c) => c.identity);
+    const extracted = extractMentionsFromBody(text, knownIds, isDirectMode);
+    if (isDirectMode && activeDirectPeer && onSendDirectMessage) {
+      onSendDirectMessage(activeDirectPeer, text, undefined, extracted.mentionIdentities);
+    } else {
+      onSendMessage(text, undefined, extracted);
+    }
     setDraft("");
+    setMentionQueryState(null);
+    setMentionDismissedAt(null);
+    setMentionActiveIdx(0);
     setIntakeError(null);
     pinnedRef.current = true;
     setIsLockedToBottom(true);
@@ -646,38 +889,110 @@ export function ChatPane({
     }
   };
 
-  const activeStreams = activeChannelId
+  const activeStreams = !isDirectMode && activeChannelId
     ? getActiveLiveStreams(state.liveStreamsByChannel[activeChannelId])
     : [];
   const showInlineSend = shouldShowInlineSendButton(draft, pendingAttachments.length);
   const canGoLiveHere =
+    !isDirectMode &&
     isInVoiceChannel &&
     activeChannel?.allow_screen_share !== false &&
     Boolean(onOpenGoLive);
   const pasteHint = formatPasteHint();
-  const locale = detectPreferredLocale();
   const receiptLabels = getReadReceiptLabels(locale);
-  const channelReadCursors = activeChannelId
+  const channelReadCursors = !isDirectMode && activeChannelId
     ? (state.readCursorsByChannel[activeChannelId] ?? [])
     : [];
-  const channelParticipants = activeChannelId
+  const channelParticipants = !isDirectMode && activeChannelId
     ? state.participants.filter((p) => p.channel_id === activeChannelId)
     : [];
   const historySenderNames = buildHistorySenderNames(entries);
+  const displayNameByIdentity: Record<string, string> = { ...historySenderNames };
+  for (const p of state.participants) {
+    if (p.display_name) displayNameByIdentity[p.identity] = p.display_name;
+  }
+  for (const c of state.directConversations) {
+    if (c.peer_display_name) displayNameByIdentity[c.peer_identity] = c.peer_display_name;
+  }
+  if (state.socialAliasesByIdentity) {
+    for (const [id, alias] of Object.entries(state.socialAliasesByIdentity)) {
+      if (alias.trim()) displayNameByIdentity[id] = alias.trim();
+    }
+  }
+  if (state.identity && state.displayName) {
+    displayNameByIdentity[state.identity] = state.displayName;
+  }
   const presenceAvatarUrlByIdentity: Record<string, string | undefined> = {};
   for (const participant of state.participants) {
     if (participant.avatar_url) {
       presenceAvatarUrlByIdentity[participant.identity] = participant.avatar_url;
     }
   }
-  const watermarksByMessageId = computeWatermarkReadersByMessage({
-    entries,
-    cursors: channelReadCursors,
-    excludingIdentity: state.identity,
-    socialAliases: state.socialAliasesByIdentity,
-    presenceParticipants: state.participants,
-    historySenderNames,
-  });
+  const watermarksByMessageId = isDirectMode
+    ? {}
+    : computeWatermarkReadersByMessage({
+        entries,
+        cursors: channelReadCursors,
+        excludingIdentity: state.identity,
+        socialAliases: state.socialAliasesByIdentity,
+        presenceParticipants: state.participants,
+        historySenderNames,
+      });
+
+  const renderMessageContent = (entry: ChatMessageEntry) => {
+    const tokens = tokenizeMessageMentions(
+      entry.body,
+      entry.mentionIdentities,
+      isDirectMode || entry.variant === "pm" ? false : entry.mentionAll,
+      displayNameByIdentity,
+    );
+    return tokens.map((tok, tIdx) => {
+      if (tok.kind === "mention_all") {
+        return (
+          <span key={`m-${tIdx}`} class="mention-pill all">
+            {tok.label ?? tok.raw}
+          </span>
+        );
+      }
+      if (tok.kind === "mention_user" && tok.identity) {
+        const isSelfMention = Boolean(state.identity && tok.identity === state.identity);
+        const targetId = tok.identity;
+        const targetName = displayNameByIdentity[targetId] ?? targetId;
+        return (
+          <button
+            key={`m-${tIdx}`}
+            type="button"
+            class={`mention-pill user${isSelfMention ? " self" : ""}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              const rect = e.currentTarget.getBoundingClientRect();
+              setProfilePopover({
+                identity: targetId,
+                displayName: targetName,
+                anchorRect: {
+                  top: rect.top,
+                  left: rect.left,
+                  bottom: rect.bottom,
+                  right: rect.right,
+                },
+              });
+            }}
+          >
+            {tok.label ?? tok.raw}
+          </button>
+        );
+      }
+      return tokenizeSafeMessageLinks(tok.raw).map((seg, sIdx) =>
+        seg.type === "link" ? (
+          <a key={`t-${tIdx}-${sIdx}`} href={seg.value} target="_blank" rel="noopener noreferrer">
+            {seg.value}
+          </a>
+        ) : (
+          <span key={`t-${tIdx}-${sIdx}`}>{seg.value}</span>
+        ),
+      );
+    });
+  };
 
   const openReaderInspector = useCallback((messageId: string, anchorEl: HTMLElement | null) => {
     setMsgContextMenu(null);
@@ -724,8 +1039,8 @@ export function ChatPane({
 
   return (
     <section
-      class={`chat-pane${isDragOver ? " drag-over" : ""}${pendingAttachments.length > 0 ? " has-pending" : ""}${intakeError ? " has-intake-error" : ""}`}
-      aria-label="Room chat"
+      class={`chat-pane${isDirectMode ? " is-direct-mode" : ""}${isDragOver ? " drag-over" : ""}${pendingAttachments.length > 0 ? " has-pending" : ""}${intakeError ? " has-intake-error" : ""}`}
+      aria-label={isDirectMode ? activeDirectPeerName : "Room chat"}
       onPointerDown={handlePanePointerDown}
       onClick={handlePaneClick}
       onDragEnter={handleDragEnter}
@@ -733,6 +1048,45 @@ export function ChatPane({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
+      {isDirectMode && activeDirectPeer && (
+        <header class="dm-thread-header">
+          <div class="dm-thread-peer">
+            <span class="dm-avatar-wrap">
+              <ReaderAvatar
+                identity={activeDirectPeer}
+                displayName={activeDirectPeerName}
+                size={DIRECT_MESSAGE_UI_STYLE.headerAvatarSize}
+                hasAvatar={directConv?.peer_has_avatar}
+                avatarETag={directConv?.peer_avatar_etag}
+                presenceAvatarUrl={liveDirectPeer?.avatar_url}
+                getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+              />
+              {liveDirectPeer && <span class="dm-online-dot" aria-hidden="true" />}
+            </span>
+            <div class="dm-thread-peer-meta">
+              <span class="dm-thread-peer-name">{activeDirectPeerName}</span>
+              <span class="dm-thread-peer-sub">
+                @{activeDirectPeer} · {liveDirectPeer ? dmLabels.online : dmLabels.offline}
+              </span>
+            </div>
+          </div>
+
+          {onCloseDirectMessage && (
+            <button
+              type="button"
+              class="dm-back-btn"
+              onClick={onCloseDirectMessage}
+              aria-label={dmLabels.backToChannel(returnChannelName)}
+              title={dmLabels.backToChannelHint}
+            >
+              <IconChevronLeft size={13} />
+              <span>{dmLabels.backToChannel(returnChannelName)}</span>
+            </button>
+          )}
+        </header>
+      )}
+
       <div
         class={`chat-scroll${swipeOffsetX < 0 ? " revealing-timestamps" : ""}`}
         ref={scrollRef}
@@ -743,14 +1097,31 @@ export function ChatPane({
         onPointerCancel={handleScrollPointerEnd}
       >
         {groups.length === 0 ? (
-          <div class="chat-empty">
-            <strong>No messages yet</strong>
-            <span>
-              {isInVoiceChannel
-                ? "Messages are sent via LiveKit text streams (mumbo.text.chat)."
-                : "Join the channel to start chatting in real time."}
-            </span>
-          </div>
+          isDirectMode && activeDirectPeer ? (
+            <div class="dm-empty-state">
+              <ReaderAvatar
+                identity={activeDirectPeer}
+                displayName={activeDirectPeerName}
+                size={DIRECT_MESSAGE_UI_STYLE.emptyStateAvatarSize}
+                hasAvatar={directConv?.peer_has_avatar}
+                avatarETag={directConv?.peer_avatar_etag}
+                presenceAvatarUrl={liveDirectPeer?.avatar_url}
+                getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+              />
+              <strong>{dmLabels.startConversation(activeDirectPeerName)}</strong>
+              <span>{dmLabels.privateNotice(activeDirectPeerName)}</span>
+            </div>
+          ) : (
+            <div class="chat-empty">
+              <strong>No messages yet</strong>
+              <span>
+                {isInVoiceChannel
+                  ? "Messages are sent via LiveKit text streams (mumbo.text.chat)."
+                  : "Join the channel to start chatting in real time."}
+              </span>
+            </div>
+          )
         ) : (
           groups.map((group) => {
             if (group.kind === "system") {
@@ -788,6 +1159,7 @@ export function ChatPane({
                 >
                   {showSenderHeader && (() => {
                     const pillMetrics = getConcentricSenderPillMetrics(24, 3, 1);
+                    const canDmSender = !group.isSelf && Boolean(onOpenDirectMessage);
                     return (
                       <div
                         class={`chat-sender${variantClass}${group.isSelf ? " is-self" : ""}`}
@@ -796,6 +1168,17 @@ export function ChatPane({
                           "--sender-pill-pad": `${pillMetrics.innerPadding}px`,
                           "--sender-avatar-d": `${pillMetrics.avatarDiameter}px`,
                         } as Record<string, string>}
+                        onContextMenu={(e) => {
+                          if (!canDmSender) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setSenderContextMenu({
+                            identity: group.senderId,
+                            displayName: group.senderName,
+                            x: e.clientX,
+                            y: e.clientY,
+                          });
+                        }}
                       >
                         <span
                           class={`chat-sender-avatar${group.isSelf ? " self" : ""}`}
@@ -916,6 +1299,13 @@ export function ChatPane({
                         ? receiptLabels.dmReadWithTime(dmReadTimestamp)
                         : receiptLabels.dmRead;
 
+                      const isMentionHighlighted =
+                        !group.isSelf &&
+                        !isDirectMode &&
+                        entry.variant !== "pm" &&
+                        isMessageMentioningUser(entry, state.identity, {
+                          ignoredIdentities: state.ignoredIdentities,
+                        });
                       return (
                         <div
                           key={entry.id}
@@ -924,24 +1314,14 @@ export function ChatPane({
                           <div class="chat-item-row">
                             {hasBody && (
                               <div
-                                class={`chat-bubble pos-${position}${itemVariant}${entry.status === "failed" ? " failed" : ""}${effectiveShowsTail ? " has-tail" : ""}`}
+                                class={`chat-bubble pos-${position}${itemVariant}${isMentionHighlighted ? " mention-highlighted" : ""}${entry.status === "failed" ? " failed" : ""}${effectiveShowsTail ? " has-tail" : ""}`}
                                 style={bubbleStyle}
                                 onContextMenu={handleBubbleContextMenu}
                               >
-                                {tokenizeSafeMessageLinks(entry.body).map((seg, idx) =>
-                                  seg.type === "link" ? (
-                                    <a
-                                      key={idx}
-                                      href={seg.value}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                    >
-                                      {seg.value}
-                                    </a>
-                                  ) : (
-                                    <span key={idx}>{seg.value}</span>
-                                  ),
+                                {isMentionHighlighted && (
+                                  <span class="chat-mention-accent-bar" aria-hidden="true" />
                                 )}
+                                {renderMessageContent(entry)}
                                 {effectiveShowsTail && <BubbleTail isSelf={group.isSelf} />}
                               </div>
                             )}
@@ -1056,7 +1436,21 @@ export function ChatPane({
                                   <button
                                     type="button"
                                     class="chat-retry-btn"
-                                    onClick={() => onSendMessage(entry.body, entry.id)}
+                                    onClick={() => {
+                                      if (isDirectMode && activeDirectPeer && onSendDirectMessage) {
+                                        onSendDirectMessage(
+                                          activeDirectPeer,
+                                          entry.body,
+                                          entry.id,
+                                          entry.mentionIdentities,
+                                        );
+                                      } else {
+                                        onSendMessage(entry.body, entry.id, {
+                                          mentionIdentities: entry.mentionIdentities,
+                                          mentionAll: entry.mentionAll,
+                                        });
+                                      }
+                                    }}
                                   >
                                     Retry
                                   </button>
@@ -1112,6 +1506,82 @@ export function ChatPane({
       )}
 
       <div class="chat-composer-dock">
+        {isDirectMode && activeDirectPeer && (
+          <div class="dm-privacy-footer">
+            <IconLock size={11} />
+            <span>{dmLabels.dmFooterPrivacy(activeDirectPeerName)}</span>
+          </div>
+        )}
+
+        {isMentionPopoverOpen && (
+          <div
+            class="mention-popover"
+            role="listbox"
+            aria-label={mentionLabels.suggestionsLabel}
+            style={{
+              maxHeight: `${MENTION_UI_STYLE.popoverMaxHeight}px`,
+            }}
+          >
+            {mentionCandidates.map((candidate, idx) => {
+              const isActive = idx === clampedMentionIdx;
+              const isAll = candidate.kind === "all";
+              const optionAria = isAll
+                ? mentionLabels.mentionEveryoneAria
+                : `${candidate.displayName}, @${candidate.identity}${candidate.inActiveChannel ? `, ${mentionLabels.inChannelHint}` : ""}`;
+              return (
+                <button
+                  key={isAll ? "__all__" : candidate.identity}
+                  type="button"
+                  role="option"
+                  aria-selected={isActive}
+                  aria-label={optionAria}
+                  class={`mention-row${isActive ? " active" : ""}`}
+                  onMouseEnter={() => setMentionActiveIdx(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applyMentionCandidate(candidate);
+                  }}
+                >
+                  {isAll ? (
+                    <span class="mention-all-icon" aria-hidden="true">
+                      @
+                    </span>
+                  ) : (
+                    <ReaderAvatar
+                      identity={candidate.identity}
+                      displayName={candidate.displayName}
+                      size={MENTION_UI_STYLE.popoverAvatarSize}
+                      hasAvatar={candidate.hasAvatar}
+                      avatarETag={candidate.avatarETag}
+                      presenceAvatarUrl={candidate.avatarUrl}
+                      getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                      onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+                    />
+                  )}
+                  <span class="mention-row-text">
+                    <span class="mention-row-primary">
+                      <span class="mention-row-name">{candidate.displayName}</span>
+                      {!isAll && (
+                        <span class="mention-row-handle">@{candidate.identity}</span>
+                      )}
+                    </span>
+                    {isAll && (
+                      <span class="mention-row-subtitle">{mentionLabels.allSubtitle}</span>
+                    )}
+                  </span>
+                  {isAll ? (
+                    <span class="mention-row-token" aria-hidden="true">
+                      @all
+                    </span>
+                  ) : candidate.inActiveChannel ? (
+                    <span class="mention-online-dot" aria-hidden="true" />
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {intakeError && (
           <div class="chat-intake-error" role="alert">
             <IconAlert size={13} />
@@ -1127,7 +1597,7 @@ export function ChatPane({
           </div>
         )}
 
-        {pendingAttachments.length > 0 && activeChannelId && (
+        {pendingAttachments.length > 0 && pendingScopeKey && (
           <div class="chat-pending-strip" role="region" aria-label="Pending image attachments">
             {pendingAttachments.map((item) => (
               <div key={item.localId} class={`chat-pending-card ${item.status}`}>
@@ -1161,7 +1631,7 @@ export function ChatPane({
                       <button
                         type="button"
                         class="chat-pending-retry"
-                        onClick={() => onRetryAttachment(activeChannelId, item.localId)}
+                        onClick={() => onRetryAttachment(pendingScopeKey, item.localId)}
                         aria-label={`Retry uploading ${item.filename}`}
                       >
                         <IconRefresh size={11} /> Retry
@@ -1174,7 +1644,7 @@ export function ChatPane({
                   <button
                     type="button"
                     class="chat-pending-remove"
-                    onClick={() => onRemoveAttachment(activeChannelId, item.localId)}
+                    onClick={() => onRemoveAttachment(pendingScopeKey, item.localId)}
                     aria-label={`Remove ${item.filename}`}
                     title="Remove attachment"
                   >
@@ -1234,27 +1704,30 @@ export function ChatPane({
 
             {plusMenuOpen && (
               <div class="chat-plus-menu" role="menu" aria-label="Message actions">
-                <button
-                  type="button"
-                  role="menuitem"
-                  class={`chat-plus-menu-item${state.isScreenSharing ? " live" : ""}`}
-                  disabled={!canGoLiveHere}
-                  onClick={() => {
-                    setPlusMenuOpen(false);
-                    onOpenGoLive?.();
-                  }}
-                >
-                  <IconBroadcast size={14} />
-                  <span>{state.isScreenSharing ? "Live" : "Go Live"}</span>
-                </button>
-                <div class="chat-plus-menu-divider" role="separator" />
+                {!isDirectMode && (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class={`chat-plus-menu-item${state.isScreenSharing ? " live" : ""}`}
+                      disabled={!canGoLiveHere}
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onOpenGoLive?.();
+                      }}
+                    >
+                      <IconBroadcast size={14} />
+                      <span>{state.isScreenSharing ? "Live" : "Go Live"}</span>
+                    </button>
+                    <div class="chat-plus-menu-divider" role="separator" />
+                  </>
+                )}
                 <button
                   type="button"
                   role="menuitem"
                   class="chat-plus-menu-item"
                   disabled={
-                    !isInVoiceChannel ||
-                    !onUploadImage ||
+                    !canAttach ||
                     pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
                   }
                   onClick={() => {
@@ -1270,8 +1743,7 @@ export function ChatPane({
                   role="menuitem"
                   class="chat-plus-menu-item"
                   disabled={
-                    !isInVoiceChannel ||
-                    !onUploadImage ||
+                    !canAttach ||
                     pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
                   }
                   onClick={() => {
@@ -1309,21 +1781,76 @@ export function ChatPane({
 
           <div class={`chat-composer-field${showInlineSend ? " has-send" : ""}`}>
             <textarea
+              ref={composerRef}
               class="chat-input"
               rows={1}
               value={draft}
-              disabled={!isInVoiceChannel}
+              disabled={!canCompose}
+              aria-autocomplete="list"
+              aria-expanded={isMentionPopoverOpen}
               placeholder={
-                isInVoiceChannel
+                isDirectMode
                   ? inFlightUploads
                     ? "Uploading images…"
-                    : `Message #${activeChannel?.name ?? "channel"} (Shift+Return for newline)`
-                  : "Join channel to send messages..."
+                    : dmLabels.messagePlaceholder(activeDirectPeerName)
+                  : isInVoiceChannel
+                    ? inFlightUploads
+                      ? "Uploading images…"
+                      : `Message #${activeChannel?.name ?? "channel"} (Shift+Return for newline)`
+                    : "Join channel to send messages..."
               }
-              onInput={(e) => setDraft((e.currentTarget as HTMLTextAreaElement).value)}
+              onInput={(e) => {
+                const target = e.currentTarget as HTMLTextAreaElement;
+                setDraft(target.value);
+                syncMentionQuery(target.value, target.selectionStart);
+              }}
+              onClick={(e) => {
+                const target = e.currentTarget as HTMLTextAreaElement;
+                syncMentionQuery(target.value, target.selectionStart);
+              }}
+              onKeyUp={(e) => {
+                if (
+                  e.key === "ArrowUp" ||
+                  e.key === "ArrowDown" ||
+                  e.key === "Enter" ||
+                  e.key === "Tab" ||
+                  e.key === "Escape"
+                ) {
+                  return;
+                }
+                const target = e.currentTarget as HTMLTextAreaElement;
+                syncMentionQuery(target.value, target.selectionStart);
+              }}
               onPaste={handlePaste}
               onKeyDown={(e) => {
                 if (e.isComposing || e.keyCode === 229) return;
+                if (isMentionPopoverOpen) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setMentionActiveIdx((prev) => (prev + 1) % mentionCandidates.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setMentionActiveIdx(
+                      (prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length,
+                    );
+                    return;
+                  }
+                  if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && !e.altKey)) {
+                    e.preventDefault();
+                    const picked = mentionCandidates[clampedMentionIdx];
+                    if (picked) applyMentionCandidate(picked);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setMentionDismissedAt(mentionQueryState?.startIndex ?? null);
+                    setMentionQueryState(null);
+                    return;
+                  }
+                }
                 if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
                   e.preventDefault();
                   submitDraft();
@@ -1345,6 +1872,113 @@ export function ChatPane({
           </div>
         </div>
       </div>
+
+      {senderContextMenu && (
+        <div
+          ref={senderContextMenuRef}
+          class="channel-context-menu chat-msg-context-menu"
+          role="menu"
+          aria-label={`Actions for ${senderContextMenu.displayName}`}
+          style={{ left: `${senderContextMenu.x}px`, top: `${senderContextMenu.y}px` }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            class="chat-plus-menu-item chat-msg-context-item"
+            onClick={() => {
+              const target = senderContextMenu;
+              setSenderContextMenu(null);
+              onOpenDirectMessage?.(target.identity, target.displayName);
+            }}
+          >
+            <IconMessage size={14} />
+            <span>{mentionLabels.directMessageAction}</span>
+          </button>
+        </div>
+      )}
+
+      {profilePopover && (() => {
+        const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
+        const vh = typeof window !== "undefined" ? window.innerHeight : 768;
+        const popW = 300;
+        const popH = 220;
+        const left = Math.max(12, Math.min(vw - popW - 12, profilePopover.anchorRect.left));
+        const below = profilePopover.anchorRect.bottom + 8;
+        const top =
+          below + popH + 12 > vh
+            ? Math.max(12, profilePopover.anchorRect.top - popH - 8)
+            : below;
+        const liveUser = state.participants.find((p) => p.identity === profilePopover.identity);
+        const isSelf = profilePopover.identity === state.identity;
+        return (
+          <div
+            ref={profilePopoverRef}
+            class="user-profile-popover"
+            role="dialog"
+            aria-modal="false"
+            aria-label={profilePopover.displayName}
+            style={{ top: `${Math.round(top)}px`, left: `${Math.round(left)}px`, width: `${popW}px` }}
+          >
+            <div class="user-profile-top">
+              <ReaderAvatar
+                identity={profilePopover.identity}
+                displayName={profilePopover.displayName}
+                size={52}
+                presenceAvatarUrl={liveUser?.avatar_url}
+                getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+              />
+              <div class="user-profile-meta">
+                <span class="user-profile-name">{profilePopover.displayName}</span>
+                <span class="user-profile-handle">@{profilePopover.identity}</span>
+              </div>
+              <button
+                type="button"
+                class="reader-inspector-close"
+                onClick={() => setProfilePopover(null)}
+                aria-label="Close"
+              >
+                <IconClose size={13} />
+              </button>
+            </div>
+
+            {!isSelf && (
+              <>
+                <div class="user-profile-divider" role="separator" />
+                <div class="user-profile-actions">
+                  {onOpenDirectMessage && (
+                    <button
+                      type="button"
+                      class="user-profile-action-btn"
+                      onClick={() => {
+                        const target = profilePopover;
+                        setProfilePopover(null);
+                        onOpenDirectMessage(target.identity, target.displayName);
+                      }}
+                    >
+                      <IconMessage size={13} />
+                      <span>{mentionLabels.messageAction}</span>
+                    </button>
+                  )}
+                  {liveUser && onOpenParticipantAudio && (
+                    <button
+                      type="button"
+                      class="user-profile-action-btn"
+                      onClick={() => {
+                        setProfilePopover(null);
+                        onOpenParticipantAudio(liveUser);
+                      }}
+                    >
+                      <IconSliders size={13} />
+                      <span>{mentionLabels.audioAction}</span>
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        );
+      })()}
 
       {msgContextMenu && (
         <div

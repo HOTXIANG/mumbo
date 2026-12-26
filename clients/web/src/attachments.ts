@@ -76,6 +76,8 @@ export interface SendChannelMessageRequest {
   format?: "plain" | "markdown";
   reply_to_id?: string;
   attachment_ids?: string[];
+  mention_identities?: string[];
+  mention_all?: boolean;
 }
 
 /** Mirrors `Message` in protocol/openapi.yaml 1:1. */
@@ -93,6 +95,8 @@ export interface ChannelMessageDTO {
   reply_to_id?: string;
   tree_root_id?: string;
   attachment_ids?: string[];
+  mention_identities?: string[];
+  mention_all?: boolean;
   created_at: string;
 }
 
@@ -107,6 +111,36 @@ export const DEFAULT_ATTACHMENT_CACHE_MAX_ENTRIES = 128;
 export const GALLERY_MIN_ZOOM = 1.0;
 export const GALLERY_MAX_ZOOM = 4.0;
 export const GALLERY_ZOOM_STEP = 0.25;
+export const MAX_MENTION_IDENTITIES = 50;
+export const MAX_MENTION_IDENTITY_LENGTH = 128;
+
+const MENTION_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+
+/**
+ * Normalizes optional structured `@user` mention identities per `protocol/openapi.yaml`:
+ * trims entries, rejects empty/control/overlength (>128 UTF-16 code units),
+ * deduplicates preserving insertion order, and caps at 50 entries.
+ */
+export function sanitizeMentionIdentities(
+  raw: readonly unknown[] | null | undefined,
+  maxCount: number = MAX_MENTION_IDENTITIES,
+): string[] {
+  if (!Array.isArray(raw) || maxCount <= 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (MENTION_CONTROL_CHAR_RE.test(trimmed)) continue;
+    if (Array.from(trimmed).length > MAX_MENTION_IDENTITY_LENGTH) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
 
 export function isValidAttachmentId(id: string): boolean {
   return typeof id === "string" && ATTACHMENT_ID_PATTERN.test(id);
