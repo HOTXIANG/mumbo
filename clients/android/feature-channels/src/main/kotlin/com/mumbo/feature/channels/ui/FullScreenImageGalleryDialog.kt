@@ -160,6 +160,7 @@ fun FullScreenImageGalleryDialog(
 
     var isLivePlaying by remember { mutableStateOf(false) }
     var activeLiveVideoFile by remember { mutableStateOf<File?>(null) }
+    var activeLiveVideoFileId by remember { mutableStateOf<String?>(null) }
     var liveReplayToken by remember { mutableIntStateOf(0) }
     var hasExplicitLiveAudioOverride by remember { mutableStateOf(false) }
     var explicitLiveMuted by remember { mutableStateOf(true) }
@@ -174,6 +175,7 @@ fun FullScreenImageGalleryDialog(
 
     val stopLivePlayback: () -> Unit = {
         isLivePlaying = false
+        activeLiveVideoFileId = null
         hasExplicitLiveAudioOverride = false
         explicitLiveMuted = true
     }
@@ -345,6 +347,8 @@ fun FullScreenImageGalleryDialog(
     val currentDecoded = currentId?.let { loadedImages[it] }
     val isCurrentExpired = currentId != null &&
         (expiredIds[currentId] == true || originalStatesById[currentId] is OriginalDownloadState.Expired)
+    val latestCurrentId by rememberUpdatedState(currentId)
+    val latestCurrentExpired by rememberUpdatedState(isCurrentExpired)
     val showCurrentHdr = IMessageChatPresentation.shouldShowHdrBadge(currentMeta, isCurrentExpired) ||
         (!isCurrentExpired && currentDecoded?.hasGainmap == true)
     val showCurrentLive = IMessageChatPresentation.shouldShowLiveBadge(currentMeta, isCurrentExpired)
@@ -357,13 +361,14 @@ fun FullScreenImageGalleryDialog(
             hasExplicitLiveAudioOverride = false
             explicitLiveMuted = LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall, isDeafened)
             coroutineScope.launch {
-                val cached = activeLiveVideoFile
+                val cached = if (activeLiveVideoFileId == id) activeLiveVideoFile else null
                 val file = if (cached != null && cached.isFile) {
                     cached
                 } else {
                     runCatching { loader(id) }.getOrNull()
                 }
-                if (file != null && file.isFile) {
+                if (latestCurrentId == id && !latestCurrentExpired && file != null && file.isFile) {
+                    activeLiveVideoFileId = id
                     activeLiveVideoFile = file
                     liveReplayToken += 1
                     isLivePlaying = true
@@ -661,7 +666,7 @@ fun FullScreenImageGalleryDialog(
                                             },
                                     )
                                     val liveFile = activeLiveVideoFile
-                                    if (isCurrentPage && isLivePlaying && liveFile != null) {
+                                    if (isCurrentPage && isLivePlaying && activeLiveVideoFileId == id && liveFile != null) {
                                         LivePhotoVideoSurface(
                                             videoFile = liveFile,
                                             muted = effectiveLiveMuted,

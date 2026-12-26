@@ -211,6 +211,9 @@ fun IMessagePhotoStack(
     var stackHasExplicitAudioOverride by remember(activeAttachmentId) { mutableStateOf(false) }
     var stackExplicitMuted by remember(activeAttachmentId) { mutableStateOf(true) }
     val currentLoadLiveVideo by rememberUpdatedState(loadLiveVideoFile)
+    val latestActiveAttachmentId by rememberUpdatedState(activeAttachmentId)
+    val latestIsActiveExpired by rememberUpdatedState(isActiveExpired)
+    val latestMode by rememberUpdatedState(mode)
     val stackEffectiveMuted = LivePhotoAudioPolicy.resolveEffectiveMuted(
         isInVoiceCall = isInVoiceCall,
         isDeafened = isDeafened,
@@ -227,6 +230,7 @@ fun IMessagePhotoStack(
 
     val startStackLivePlayback: () -> Unit = {
         val loader = currentLoadLiveVideo
+        val targetId = activeAttachmentId
         if (loader != null && activeIsLivePhoto && !isActiveExpired) {
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             if (stackLivePlaying) {
@@ -235,8 +239,13 @@ fun IMessagePhotoStack(
                 stackHasExplicitAudioOverride = false
                 stackExplicitMuted = LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall, isDeafened)
                 coroutineScope.launch {
-                    val file = runCatching { loader(activeAttachmentId) }.getOrNull()
-                    if (file != null && file.isFile) {
+                    val file = runCatching { loader(targetId) }.getOrNull()
+                    if (latestActiveAttachmentId == targetId &&
+                        !latestIsActiveExpired &&
+                        latestMode == PhotoStackDisplayMode.STACK &&
+                        file != null &&
+                        file.isFile
+                    ) {
                         stackLiveVideoFile = file
                         stackLivePlaying = true
                     }

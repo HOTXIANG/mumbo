@@ -637,10 +637,12 @@ data class AttachmentResponse(
     val liveVideoUrl: String? = null,
 ) {
     val isHdrImage: Boolean
-        get() = isHdr == true
+        get() = !encrypted && isHdr == true
 
     val isLivePhoto: Boolean
-        get() = mediaKind == "live_photo" || !liveVideoUrl.isNullOrBlank()
+        get() = !encrypted &&
+            (mediaKind == "live_photo" || !liveVideoUrl.isNullOrBlank()) &&
+            (liveVideoMimeType == null || liveVideoMimeType in AttachmentUploadLimits.ALLOWED_LIVE_VIDEO_MIME_TYPES)
 }
 
 sealed class AttachmentDownloadResult {
