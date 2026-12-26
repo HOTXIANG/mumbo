@@ -81,6 +81,7 @@
                 BorderBrush="{ThemeResource PrefDividerBrush}"
                 BorderThickness="0,0,0,1"
                 Padding="16,10">
+            <Grid>
             <ScrollViewer HorizontalScrollMode="Auto"
                           HorizontalScrollBarVisibility="Hidden"
                           VerticalScrollMode="Disabled"
@@ -179,11 +180,13 @@
                     </Button>
                 </StackPanel>
             </ScrollViewer>
+            <controls:SoftScrollEdgeOverlay Axis="Horizontal" EdgeSize="20" MaxOpacity="0.72" />
+            </Grid>
         </Border>
 
         <!-- Centered Scrollable Tab Content -->
-        <ScrollViewer Grid.Row="1"
-                      VerticalScrollBarVisibility="Auto"
+        <Grid Grid.Row="1">
+        <ScrollViewer VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled">
             <Grid MaxWidth="720"
                   HorizontalAlignment="Stretch"
@@ -1634,5 +1637,7 @@
                 </StackPanel>
             </Grid>
         </ScrollViewer>
+        <controls:SoftScrollEdgeOverlay Axis="Vertical" EdgeSize="26" MaxOpacity="0.82" />
+        </Grid>
     </Grid>
 </UserControl>

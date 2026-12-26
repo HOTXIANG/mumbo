@@ -80,6 +80,14 @@ public static class PhotoStackMetrics
     public const double SingleImageMaxHeight = 240.0;
     public const double SingleImageMinTapDimension = 44.0;
     public const double SingleImageInnerStrokeWidth = 0.75;
+    public const double QuickLookMinWidth = 360.0;
+    public const double QuickLookMinHeight = 280.0;
+    public const double QuickLookMaxViewportFraction = 0.78;
+    public const double QuickLookDefaultFallbackWidth = 640.0;
+    public const double QuickLookDefaultFallbackHeight = 480.0;
+    public const double MaxCardDragTiltDegrees = 7.0;
+    public const double WheelStepAccumulationThreshold = 100.0;
+    public const int WheelDebounceMs = 90;
 
     public static readonly double[] FanAnglesDegrees = [0.0, -4.5, 4.8, -3.2];
     public static readonly double[] LayerOffsetsX = [0.0, -10.0, 11.0, -6.0];
@@ -414,6 +422,241 @@ public static class PhotoStackMath
         }
 
         return dragDeltaX < 0 ? 1 : -1;
+    }
+
+    /// <summary>Computes subtle proportional card tilt in degrees during live top-card drag.</summary>
+    public static double ComputeCardDragTiltDegrees(
+        double dragDeltaX,
+        double cardWidth = PhotoStackMetrics.StackCardMaxWidth)
+    {
+        if (!double.IsFinite(dragDeltaX) || !double.IsFinite(cardWidth) || cardWidth <= 0.0)
+        {
+            return 0.0;
+        }
+
+        double normalized = Math.Clamp(dragDeltaX / cardWidth, -1.0, 1.0);
+        return normalized * PhotoStackMetrics.MaxCardDragTiltDegrees;
+    }
+
+    /// <summary>
+    /// Accumulates mouse wheel / trackpad delta into discrete card steps while resetting on
+    /// direction reversal so vertical and horizontal wheels never overskip multiple cards.
+    /// </summary>
+    public static WheelStepResult ConsumeWheelStep(
+        double accumulatedDelta,
+        double wheelDelta,
+        double threshold = PhotoStackMetrics.WheelStepAccumulationThreshold)
+    {
+        double safeThreshold = double.IsFinite(threshold) && threshold > 0.0
+            ? threshold
+            : PhotoStackMetrics.WheelStepAccumulationThreshold;
+        if (!double.IsFinite(wheelDelta) || wheelDelta == 0.0)
+        {
+            double clampedExisting = double.IsFinite(accumulatedDelta) ? accumulatedDelta : 0.0;
+            return new WheelStepResult(0, clampedExisting);
+        }
+
+        double baseAccum = double.IsFinite(accumulatedDelta) ? accumulatedDelta : 0.0;
+        if (baseAccum != 0.0 && Math.Sign(baseAccum) != Math.Sign(wheelDelta))
+        {
+            baseAccum = 0.0;
+        }
+
+        double next = baseAccum + wheelDelta;
+        if (Math.Abs(next) >= safeThreshold)
+        {
+            return new WheelStepResult(next < 0.0 ? 1 : -1, 0.0);
+        }
+
+        return new WheelStepResult(0, next);
+    }
+
+    /// <summary>Returns whether enough time has elapsed since the previous wheel-triggered card flip.</summary>
+    public static bool ShouldCycleOnWheel(
+        long lastStepTimestampMs,
+        long nowTimestampMs,
+        int debounceMs = PhotoStackMetrics.WheelDebounceMs)
+    {
+        if (lastStepTimestampMs <= 0)
+        {
+            return true;
+        }
+
+        int safeDebounce = Math.Max(0, debounceMs);
+        return (nowTimestampMs - lastStepTimestampMs) >= safeDebounce;
+    }
+
+    /// <summary>
+    /// Computes proportional 100%-scale Quick Look preview dimensions matching Apple's
+    /// <c>MacQuickLookPanelController.preferredPanelContentSize</c>: clamped between
+    /// <c>360×280</c> and <c>78%</c> of the active viewport, never upscaling past 100%.
+    /// </summary>
+    public static (double Width, double Height) ComputeQuickLookSize(
+        double pixelWidth,
+        double pixelHeight,
+        double backingScale,
+        double viewportWidth,
+        double viewportHeight)
+    {
+        double scale = double.IsFinite(backingScale) && backingScale >= 1.0 ? backingScale : 1.0;
+        double safeViewportW = double.IsFinite(viewportWidth) && viewportWidth > 0.0 ? viewportWidth : 1440.0;
+        double safeViewportH = double.IsFinite(viewportHeight) && viewportHeight > 0.0 ? viewportHeight : 900.0;
+        double maxW = Math.Max(
+            PhotoStackMetrics.QuickLookMinWidth,
+            Math.Floor(safeViewportW * PhotoStackMetrics.QuickLookMaxViewportFraction));
+        double maxH = Math.Max(
+            PhotoStackMetrics.QuickLookMinHeight,
+            Math.Floor(safeViewportH * PhotoStackMetrics.QuickLookMaxViewportFraction));
+
+        if (!double.IsFinite(pixelWidth) || pixelWidth <= 0.0
+            || !double.IsFinite(pixelHeight) || pixelHeight <= 0.0)
+        {
+            return (
+                Math.Min(PhotoStackMetrics.QuickLookDefaultFallbackWidth, maxW),
+                Math.Min(PhotoStackMetrics.QuickLookDefaultFallbackHeight, maxH));
+        }
+
+        double logicalW = pixelWidth / scale;
+        double logicalH = pixelHeight / scale;
+        double fitScale = Math.Min(1.0, Math.Min(maxW / logicalW, maxH / logicalH));
+        double targetW = Math.Ceiling(logicalW * fitScale);
+        double targetH = Math.Ceiling(logicalH * fitScale);
+
+        return (
+            Math.Clamp(targetW, PhotoStackMetrics.QuickLookMinWidth, maxW),
+            Math.Clamp(targetH, PhotoStackMetrics.QuickLookMinHeight, maxH));
+    }
+
+    /// <summary>
+    /// Computes exact origin-to-target zoom scale and translation deltas from a thumbnail's
+    /// bounds in window space to the fitted Quick Look target rectangle.
+    /// </summary>
+    public static (double Scale, double OffsetX, double OffsetY) ComputeOriginZoomTransform(
+        double originX,
+        double originY,
+        double originWidth,
+        double originHeight,
+        double targetX,
+        double targetY,
+        double targetWidth,
+        double targetHeight)
+    {
+        if (!double.IsFinite(originX) || !double.IsFinite(originY)
+            || !double.IsFinite(originWidth) || !double.IsFinite(originHeight)
+            || !double.IsFinite(targetX) || !double.IsFinite(targetY)
+            || !double.IsFinite(targetWidth) || !double.IsFinite(targetHeight)
+            || originWidth <= 0.0 || originHeight <= 0.0
+            || targetWidth <= 0.0 || targetHeight <= 0.0)
+        {
+            return (0.92, 0.0, 12.0);
+        }
+
+        double originCx = originX + (originWidth * 0.5);
+        double originCy = originY + (originHeight * 0.5);
+        double targetCx = targetX + (targetWidth * 0.5);
+        double targetCy = targetY + (targetHeight * 0.5);
+        double scale = Math.Clamp(Math.Min(originWidth / targetWidth, originHeight / targetHeight), 0.08, 1.0);
+        return (scale, originCx - targetCx, originCy - targetCy);
+    }
+}
+
+/// <summary>Result of accumulating a wheel delta into a discrete Photo Stack step.</summary>
+public readonly record struct WheelStepResult(int StepDelta, double Remainder);
+
+/// <summary>
+/// Pure 16×16 bottom-corner pixel sampler replicating Apple's <c>MumboImageCornerColorSampler</c>
+/// to drive smooth vertical gradient fills into single-image iMessage bubble tails.
+/// </summary>
+public static class PhotoStackCornerColorMath
+{
+    public const int DefaultSampleSize = 16;
+
+    /// <summary>
+    /// Samples the bottom-left or bottom-right patch of a BGRA8 image buffer, splitting the patch
+    /// horizontally into top/bottom halves for a smooth vertical gradient fill into the tail.
+    /// </summary>
+    public static bool TrySampleBottomCornerBgra8(
+        ReadOnlySpan<byte> bgraPixels,
+        int width,
+        int height,
+        bool isPhysicalRight,
+        out (byte R, byte G, byte B) topColor,
+        out (byte R, byte G, byte B) bottomColor,
+        int sampleSize = DefaultSampleSize)
+    {
+        topColor = (0x8E, 0x8E, 0x93);
+        bottomColor = (0x6E, 0x6E, 0x73);
+
+        if (width <= 0 || height <= 0 || sampleSize <= 0)
+        {
+            return false;
+        }
+
+        long expectedLength = (long)width * height * 4L;
+        if (bgraPixels.Length < expectedLength)
+        {
+            return false;
+        }
+
+        int cropW = Math.Min(sampleSize, width);
+        int cropH = Math.Min(sampleSize, height);
+        int startX = isPhysicalRight ? width - cropW : 0;
+        int startY = height - cropH;
+        int splitRow = Math.Max(1, cropH / 2);
+
+        long topR = 0, topG = 0, topB = 0, topCount = 0;
+        long botR = 0, botG = 0, botB = 0, botCount = 0;
+
+        for (int dy = 0; dy < cropH; dy++)
+        {
+            int rowOffset = (startY + dy) * width * 4;
+            bool isTopHalf = dy < splitRow || cropH == 1;
+            for (int dx = 0; dx < cropW; dx++)
+            {
+                int idx = rowOffset + ((startX + dx) * 4);
+                byte b = bgraPixels[idx];
+                byte g = bgraPixels[idx + 1];
+                byte r = bgraPixels[idx + 2];
+                byte a = bgraPixels[idx + 3];
+                if (a == 0)
+                {
+                    continue;
+                }
+
+                if (isTopHalf)
+                {
+                    topR += r;
+                    topG += g;
+                    topB += b;
+                    topCount++;
+                }
+                else
+                {
+                    botR += r;
+                    botG += g;
+                    botB += b;
+                    botCount++;
+                }
+            }
+        }
+
+        if (topCount == 0 && botCount == 0)
+        {
+            return false;
+        }
+
+        if (topCount == 0)
+        {
+            topColor = ((byte)(botR / botCount), (byte)(botG / botCount), (byte)(botB / botCount));
+            bottomColor = topColor;
+            return true;
+        }
+
+        topColor = ((byte)(topR / topCount), (byte)(topG / topCount), (byte)(topB / topCount));
+        bottomColor = botCount == 0
+            ? topColor
+            : ((byte)(botR / botCount), (byte)(botG / botCount), (byte)(botB / botCount));
+        return true;
     }
 }
 
@@ -761,13 +1004,33 @@ public static class PhotoStackGestureArbiter
 
     /// <summary>
     /// Returns <see langword="true"/> when timeline left-swipe timestamp reveal must be suppressed.
-    /// Requires all three conditions to be false to allow timeline swipe.
+    /// Requires all conditions to be false to allow timeline swipe.
     /// </summary>
     public static bool ShouldSuppressTimelineSwipe(
         bool isPointerInsidePhotoStack,
         bool isDraggingPhotoStack,
-        bool isStartLocationInsidePhotoStack) =>
-        isPointerInsidePhotoStack || isDraggingPhotoStack || isStartLocationInsidePhotoStack;
+        bool isStartLocationInsidePhotoStack,
+        bool isTextSelectionActive = false) =>
+        isPointerInsidePhotoStack
+        || isDraggingPhotoStack
+        || isStartLocationInsidePhotoStack
+        || isTextSelectionActive;
+
+    /// <summary>
+    /// Latches timeline swipe eligibility once at gesture start so drags beginning inside a
+    /// Photo Stack or active text selection never start peeking timestamps mid-gesture.
+    /// </summary>
+    public static bool LatchStartPointSwipeAllowed(
+        bool? existingLatch,
+        bool isPointerInsidePhotoStack,
+        bool isDraggingPhotoStack,
+        bool isStartLocationInsidePhotoStack,
+        bool isTextSelectionActive) =>
+        existingLatch ?? !ShouldSuppressTimelineSwipe(
+            isPointerInsidePhotoStack,
+            isDraggingPhotoStack,
+            isStartLocationInsidePhotoStack,
+            isTextSelectionActive);
 
     /// <summary>Clamps a left-swipe timestamp peek translation to <c>[-maxOffset, 0]</c>.</summary>
     public static double ClampTimestampPeekOffset(
@@ -781,6 +1044,119 @@ public static class PhotoStackGestureArbiter
 
         return Math.Clamp(deltaX, -maxOffset, 0.0);
     }
+}
+
+/// <summary>
+/// Pure policy for hover-reveal chat timestamps (<c>80ms</c> dwell, <c>90%</c> max bubble width cap).
+/// Matches Apple <c>#610</c> / <c>MessagesView.swift</c> ergonomics.
+/// </summary>
+public static class HoverTimestampPolicy
+{
+    public const int DwellMilliseconds = 80;
+    public const double MaxBubbleWidthFactor = 0.90;
+
+    /// <summary>Returns whether a hovered row has dwelled long enough to reveal its timestamp.</summary>
+    public static bool ShouldReveal(bool isPointerOver, double elapsedMs) =>
+        isPointerOver && double.IsFinite(elapsedMs) && elapsedMs >= DwellMilliseconds;
+
+    /// <summary>Caps bubble width at <c>90%</c> of available row width (and <paramref name="hardCap"/>).</summary>
+    public static double ComputeMaxBubbleWidth(double availableRowWidth, double hardCap = 520.0)
+    {
+        double safeCap = double.IsFinite(hardCap) && hardCap > 0.0 ? hardCap : 520.0;
+        if (!double.IsFinite(availableRowWidth) || availableRowWidth <= 0.0)
+        {
+            return safeCap;
+        }
+
+        return Math.Max(0.0, Math.Min(safeCap, availableRowWidth * MaxBubbleWidthFactor));
+    }
+}
+
+/// <summary>Pure opacity ramp calculator for Apple-native soft scroll-edge blur/fade overlays (<c>#549</c>).</summary>
+public static class SoftScrollEdgeMath
+{
+    public const double DefaultFadeDistance = 40.0;
+    public const double DefaultEdgeSize = 28.0;
+    public const double EdgeEpsilon = 0.5;
+
+    /// <summary>
+    /// Computes normalized <c>[0, maxOpacity]</c> start/end edge fade opacities.
+    /// Strictly returns <c>(0, 0)</c> when empty or non-scrollable, and strictly <c>0</c> at each exact edge.
+    /// </summary>
+    public static (double StartOpacity, double EndOpacity) ComputeEdgeOpacities(
+        double offset,
+        double scrollableExtent,
+        bool hasContent,
+        double fadeDistance = DefaultFadeDistance,
+        double maxOpacity = 1.0)
+    {
+        if (!hasContent
+            || !double.IsFinite(offset)
+            || !double.IsFinite(scrollableExtent)
+            || scrollableExtent <= EdgeEpsilon)
+        {
+            return (0.0, 0.0);
+        }
+
+        double safeFade = double.IsFinite(fadeDistance) && fadeDistance > 0.0
+            ? fadeDistance
+            : DefaultFadeDistance;
+        double safeMax = double.IsFinite(maxOpacity) ? Math.Clamp(maxOpacity, 0.0, 1.0) : 1.0;
+
+        double clampedOffset = Math.Clamp(offset, 0.0, scrollableExtent);
+        double start = clampedOffset <= EdgeEpsilon
+            ? 0.0
+            : Math.Clamp(clampedOffset / safeFade, 0.0, 1.0) * safeMax;
+
+        double remaining = scrollableExtent - clampedOffset;
+        double end = remaining <= EdgeEpsilon
+            ? 0.0
+            : Math.Clamp(remaining / safeFade, 0.0, 1.0) * safeMax;
+
+        return (start, end);
+    }
+}
+
+/// <summary>Canonical concentric 3-button right toolbar pill metrics matching Apple <c>MumboMacToolbarLayout</c>.</summary>
+public static class ToolbarPillMetrics
+{
+    public const double PillHeight = 36.0;
+    public const double PillRadius = 18.0;
+    public const double ButtonSlotWidth = 36.0;
+    public const double ButtonCenterSpacing = 36.0;
+}
+
+/// <summary>
+/// WCAG-verified semantic badge and self-ID accent colors matching Apple <c>#610</c>
+/// (<c>docs/ui-reference/apple-native-parity/README.md</c>).
+/// </summary>
+public static class MumboAccentPalette
+{
+    /// <summary>Accessible Apple system red (#D70015, 5.38:1 contrast vs #FFFFFF).</summary>
+    public static readonly (byte R, byte G, byte B) UnreadBadgeRedLight = (0xD7, 0x00, 0x15);
+
+    /// <summary>Accessible Apple system red for Dark Mode (#D70015, 5.38:1 contrast vs #FFFFFF).</summary>
+    public static readonly (byte R, byte G, byte B) UnreadBadgeRedDark = (0xD7, 0x00, 0x15);
+
+    /// <summary>High-contrast Light Mode self-ID accent (#0070B8, 5.24:1 vs #FFFFFF, 4.81:1 vs #F5F5F7).</summary>
+    public static readonly (byte R, byte G, byte B) SelfAccentLight = (0x00, 0x70, 0xB8);
+
+    /// <summary>Dark Mode self-ID accent (#64D2FF, 9.66:1 vs #1E1E22, 10.50:1 vs #161618).</summary>
+    public static readonly (byte R, byte G, byte B) SelfAccentDark = (0x64, 0xD2, 0xFF);
+
+    public const double UnreadBadgeMinSize = 18.0;
+    public const double UnreadBadgeSingleDigitHorizontalPadding = 0.0;
+    public const double UnreadBadgeMultiDigitHorizontalPadding = 5.0;
+
+    public static (byte R, byte G, byte B) GetUnreadBadgeBackground(bool isLightTheme) =>
+        isLightTheme ? UnreadBadgeRedLight : UnreadBadgeRedDark;
+
+    public static (byte R, byte G, byte B) GetSelfAccent(bool isLightTheme) =>
+        isLightTheme ? SelfAccentLight : SelfAccentDark;
+
+    /// <summary>Single-digit unread badges render as crisp 18×18 circles; 2+ digits expand with 5px horizontal padding.</summary>
+    public static (double HorizontalPadding, double MinSize) GetUnreadBadgeMetrics(int count) =>
+        (count < 10 ? UnreadBadgeSingleDigitHorizontalPadding : UnreadBadgeMultiDigitHorizontalPadding, UnreadBadgeMinSize);
 }
 
 /// <summary>WCAG 2.1 contrast helpers for verifying badge foreground/background legibility.</summary>
@@ -896,6 +1272,13 @@ public static class ConcentricSenderPillMath
 public sealed class SidebarSearchState
 {
     public const double RevealThreshold = 28.0;
+    public const double DismissThreshold = 18.0;
+    public const double TransitionCooldownSeconds = 0.28;
+    public const double DesktopWheelRevealThreshold = 24.0;
+    public const double DesktopWheelDismissThreshold = 18.0;
+    public const int DesktopWheelIdleResetMs = 180;
+
+    private double? _lastTransitionUptimeSeconds;
 
     public string Query { get; private set; } = string.Empty;
     public bool IsRevealedByPull { get; private set; }
@@ -908,13 +1291,46 @@ public sealed class SidebarSearchState
         || IsFocused
         || !string.IsNullOrWhiteSpace(Query);
 
-    /// <summary>Updates pull/overscroll offset measured from top (<c>VerticalOffset == 0</c>).</summary>
-    public bool OnPullOffsetChanged(double offset)
+    /// <summary>Returns whether a pull-triggered transition is currently gated by the 0.28s cooldown.</summary>
+    public bool IsCooldownActive(double nowSeconds) =>
+        _lastTransitionUptimeSeconds is double last
+        && double.IsFinite(nowSeconds)
+        && (nowSeconds - last) < TransitionCooldownSeconds;
+
+    /// <summary>
+    /// Updates pull/overscroll offset measured from top (<c>VerticalOffset == 0</c>).
+    /// Pull down (<c>&gt;= +28</c>) reveals; pull up (<c>&lt;= -18</c>) hides when query is empty and unfocused.
+    /// When <paramref name="nowSeconds"/> is provided, rapid transitions within <c>0.28s</c> are suppressed.
+    /// </summary>
+    public bool OnPullOffsetChanged(double offset, double? nowSeconds = null)
     {
+        if (!double.IsFinite(offset))
+        {
+            return false;
+        }
+
+        if (nowSeconds is double now && IsCooldownActive(now))
+        {
+            return false;
+        }
+
         bool previous = ShouldShowBar;
-        if (double.IsFinite(offset) && offset >= RevealThreshold)
+        if (offset >= RevealThreshold && !IsRevealedByPull)
         {
             IsRevealedByPull = true;
+            if (nowSeconds is double revealTime && double.IsFinite(revealTime))
+            {
+                _lastTransitionUptimeSeconds = revealTime;
+            }
+        }
+        else if (offset <= -DismissThreshold && string.IsNullOrWhiteSpace(Query) && !IsFocused && previous)
+        {
+            IsRevealedByPull = false;
+            IsRevealedByShortcut = false;
+            if (nowSeconds is double hideTime && double.IsFinite(hideTime))
+            {
+                _lastTransitionUptimeSeconds = hideTime;
+            }
         }
 
         return ShouldShowBar != previous;
@@ -967,10 +1383,11 @@ public sealed class SidebarSearchState
         IsFocused = false;
         IsRevealedByPull = false;
         IsRevealedByShortcut = false;
+        _lastTransitionUptimeSeconds = null;
     }
 
     public static int GetTransitionDurationMs(bool animationsEnabled) =>
-        animationsEnabled ? 220 : 0;
+        animationsEnabled ? 280 : 0;
 }
 
 /// <summary>Routing decision for a participant drag-to-move or menu-move action.</summary>

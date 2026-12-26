@@ -3,6 +3,7 @@
     x:Class="Mumbo.Windows.Views.LiveStageView"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Mumbo.Windows.Controls"
     Visibility="Collapsed">
 
     <StackPanel x:Name="RootPanel"
@@ -100,14 +101,17 @@
                                VerticalAlignment="Center" />
                 </Grid>
 
-                <ScrollViewer HorizontalScrollBarVisibility="Auto"
-                              HorizontalScrollMode="Auto"
-                              VerticalScrollBarVisibility="Disabled"
-                              VerticalScrollMode="Disabled">
-                    <StackPanel x:Name="OnDemandCardsPanel"
-                                Orientation="Horizontal"
-                                Spacing="8" />
-                </ScrollViewer>
+                <Grid>
+                    <ScrollViewer HorizontalScrollBarVisibility="Auto"
+                                  HorizontalScrollMode="Auto"
+                                  VerticalScrollBarVisibility="Disabled"
+                                  VerticalScrollMode="Disabled">
+                        <StackPanel x:Name="OnDemandCardsPanel"
+                                    Orientation="Horizontal"
+                                    Spacing="8" />
+                    </ScrollViewer>
+                    <controls:SoftScrollEdgeOverlay Axis="Horizontal" EdgeSize="20" MaxOpacity="0.75" />
+                </Grid>
             </StackPanel>
         </Border>
 
@@ -393,15 +397,18 @@
         </Border>
 
         <!-- Multi-Stream Thumbnail Switcher (up to 2 concurrent streams + Watch unsubscribed) -->
-        <ScrollViewer x:Name="ThumbnailSwitcherScroll"
-                      Visibility="Collapsed"
-                      HorizontalScrollBarVisibility="Auto"
-                      HorizontalScrollMode="Auto"
-                      VerticalScrollBarVisibility="Disabled"
-                      VerticalScrollMode="Disabled">
-            <StackPanel x:Name="ThumbnailSwitcherPanel"
-                        Orientation="Horizontal"
-                        Spacing="8" />
-        </ScrollViewer>
+        <Grid>
+            <ScrollViewer x:Name="ThumbnailSwitcherScroll"
+                          Visibility="Collapsed"
+                          HorizontalScrollBarVisibility="Auto"
+                          HorizontalScrollMode="Auto"
+                          VerticalScrollBarVisibility="Disabled"
+                          VerticalScrollMode="Disabled">
+                <StackPanel x:Name="ThumbnailSwitcherPanel"
+                            Orientation="Horizontal"
+                            Spacing="8" />
+            </ScrollViewer>
+            <controls:SoftScrollEdgeOverlay Axis="Horizontal" EdgeSize="20" MaxOpacity="0.75" />
+        </Grid>
     </StackPanel>
 </UserControl>

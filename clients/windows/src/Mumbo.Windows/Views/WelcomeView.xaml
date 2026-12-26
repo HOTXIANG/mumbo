@@ -2,8 +2,10 @@
 <UserControl
     x:Class="Mumbo.Windows.Views.WelcomeView"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Mumbo.Windows.Controls">
 
+    <Grid>
     <ScrollViewer
         x:Name="RootScrollViewer"
         VerticalScrollBarVisibility="Auto"
@@ -454,4 +456,6 @@
             </StackPanel>
         </Grid>
     </ScrollViewer>
+    <controls:SoftScrollEdgeOverlay Axis="Vertical" EdgeSize="28" MaxOpacity="0.80" />
+    </Grid>
 </UserControl>

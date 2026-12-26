@@ -66,7 +66,6 @@ public sealed partial class ChannelTreePane : UserControl
     private static readonly SolidColorBrush BrushLiveRed = BrushFromArgb(0xFF, 0xEB, 0x38, 0x45);
     private static readonly SolidColorBrush BrushBlue = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushIndigo = BrushFromArgb(0xFF, 0x5E, 0x5C, 0xE6);
-    private static readonly SolidColorBrush BrushCyan = BrushFromArgb(0xFF, 0x64, 0xD2, 0xFF);
     private static readonly SolidColorBrush BrushPrimaryText = BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7);
     private static readonly SolidColorBrush BrushMuted = BrushFromArgb(0xFF, 0x8E, 0x8E, 0x93);
 
@@ -82,16 +81,12 @@ public sealed partial class ChannelTreePane : UserControl
 
     private static readonly SolidColorBrush BrushLocalUserBg = BrushFromArgb(0x2E, 0x5E, 0x5C, 0xE6);
     private static readonly SolidColorBrush BrushLocalUserBorder = BrushFromArgb(0x66, 0x5E, 0x5C, 0xE6);
-    private static readonly SolidColorBrush BrushLocalTagBg = BrushFromArgb(0x28, 0x64, 0xD2, 0xFF);
     private static readonly SolidColorBrush BrushDropTargetBgDark = BrushFromArgb(0x28, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushDropTargetBorderDark = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushDropTargetBgLight = BrushFromArgb(0x24, 0x00, 0x7A, 0xFF);
     private static readonly SolidColorBrush BrushDropTargetBorderLight = BrushFromArgb(0xFF, 0x00, 0x7A, 0xFF);
 
     private static readonly SolidColorBrush BrushPillBg = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
-    // Unread badge colors: Light #005EC4 (6.18:1) and Dark #0066CC (5.57:1) both meet WCAG AA >= 4.5:1 vs #FFFFFF.
-    private static readonly SolidColorBrush BrushUnreadLightBg = BrushFromArgb(0xFF, 0x00, 0x5E, 0xC4);
-    private static readonly SolidColorBrush BrushUnreadDarkBg = BrushFromArgb(0xFF, 0x00, 0x66, 0xCC);
     private static readonly SolidColorBrush BrushWhite = new(Colors.White);
     private static readonly SolidColorBrush BrushTransparent = new(Colors.Transparent);
     private static readonly global::Windows.UI.Color ColorSpeakingGlowDark = global::Windows.UI.Color.FromArgb(0xB8, 0x30, 0xD1, 0x58);
@@ -126,12 +121,47 @@ public sealed partial class ChannelTreePane : UserControl
     private bool _pendingRebuild;
     private bool _animationsEnabled = true;
     private double _pullWheelDelta;
+    private long _lastPullWheelMs;
+    private readonly System.Diagnostics.Stopwatch _searchCooldownClock = System.Diagnostics.Stopwatch.StartNew();
     private int _searchTransitionGeneration;
 
     public ChannelTreePane()
     {
         InitializeComponent();
+        ApplyTreeEdgeThemeColor();
+        ActualThemeChanged += ChannelTreePane_ActualThemeChanged;
         UpdateEmptyState(visibleChannelCount: 0);
+    }
+
+    private void ChannelTreePane_ActualThemeChanged(FrameworkElement sender, object args)
+    {
+        ApplyTreeEdgeThemeColor();
+        RebuildOrUpdateInPlace(forceRebuild: true);
+    }
+
+    private void ApplyTreeEdgeThemeColor()
+    {
+        TreeEdgeOverlay.EdgeColor = ActualTheme == ElementTheme.Light
+            ? global::Windows.UI.Color.FromArgb(0xFF, 0xF5, 0xF5, 0xF7)
+            : global::Windows.UI.Color.FromArgb(0xFF, 0x1E, 0x1E, 0x22);
+    }
+
+    private SolidColorBrush GetSelfAccentBrush(bool isLight)
+    {
+        var rgb = MumboAccentPalette.GetSelfAccent(isLight);
+        return BrushFromArgb(0xFF, rgb.R, rgb.G, rgb.B);
+    }
+
+    private SolidColorBrush GetSelfTagBgBrush(bool isLight)
+    {
+        var rgb = MumboAccentPalette.GetSelfAccent(isLight);
+        return BrushFromArgb(isLight ? (byte)0x20 : (byte)0x28, rgb.R, rgb.G, rgb.B);
+    }
+
+    private SolidColorBrush GetUnreadBadgeRedBrush(bool isLight)
+    {
+        var rgb = MumboAccentPalette.GetUnreadBadgeBackground(isLight);
+        return BrushFromArgb(0xFF, rgb.R, rgb.G, rgb.B);
     }
 
     /// <summary>Raised when a channel row is single-clicked to select it.</summary>
@@ -370,12 +400,44 @@ public sealed partial class ChannelTreePane : UserControl
             return;
         }
 
-        int delta = e.GetCurrentPoint(TreeScrollViewer).Properties.MouseWheelDelta;
-        if (delta > 0)
+        long nowMs = Environment.TickCount64;
+        if (_lastPullWheelMs > 0 && (nowMs - _lastPullWheelMs) > SidebarSearchState.DesktopWheelIdleResetMs)
         {
-            _pullWheelDelta = Math.Min(80.0, _pullWheelDelta + (delta * 0.25));
-            if (_searchState.OnPullOffsetChanged(_pullWheelDelta))
+            _pullWheelDelta = 0;
+        }
+
+        int delta = e.GetCurrentPoint(TreeScrollViewer).Properties.MouseWheelDelta;
+        if (delta == 0)
+        {
+            return;
+        }
+
+        // Reset accumulator on direction reversal so momentum never bounces search open/closed.
+        if (_pullWheelDelta != 0 && Math.Sign(_pullWheelDelta) != Math.Sign(delta))
+        {
+            _pullWheelDelta = 0;
+        }
+
+        _lastPullWheelMs = nowMs;
+        double nowSeconds = _searchCooldownClock.Elapsed.TotalSeconds;
+        _pullWheelDelta = Math.Clamp(_pullWheelDelta + (delta * 0.25), -80.0, 80.0);
+
+        if (_pullWheelDelta >= SidebarSearchState.DesktopWheelRevealThreshold)
+        {
+            if (_searchState.OnPullOffsetChanged(SidebarSearchState.RevealThreshold, nowSeconds))
             {
+                _pullWheelDelta = 0;
+                ApplySearchBarVisibility(focusSearchBox: false);
+            }
+        }
+        else if (_pullWheelDelta <= -SidebarSearchState.DesktopWheelDismissThreshold
+            && _searchState.ShouldShowBar
+            && !_searchState.IsFocused
+            && string.IsNullOrWhiteSpace(_searchState.Query))
+        {
+            if (_searchState.OnPullOffsetChanged(-SidebarSearchState.DismissThreshold, nowSeconds))
+            {
+                _pullWheelDelta = 0;
                 ApplySearchBarVisibility(focusSearchBox: false);
             }
         }
@@ -389,7 +451,9 @@ public sealed partial class ChannelTreePane : UserControl
         }
 
         double pullY = e.Cumulative.Translation.Y;
-        if (pullY > 0 && _searchState.OnPullOffsetChanged(pullY))
+        double nowSeconds = _searchCooldownClock.Elapsed.TotalSeconds;
+        if ((pullY >= SidebarSearchState.RevealThreshold || pullY <= -SidebarSearchState.DismissThreshold)
+            && _searchState.OnPullOffsetChanged(pullY, nowSeconds))
         {
             ApplySearchBarVisibility(focusSearchBox: false);
         }
@@ -401,6 +465,8 @@ public sealed partial class ChannelTreePane : UserControl
         {
             _pullWheelDelta = 0;
         }
+
+        TreeEdgeOverlay.Refresh();
     }
 
     private void ApplySearchBarVisibility(bool focusSearchBox)
@@ -657,6 +723,8 @@ public sealed partial class ChannelTreePane : UserControl
 
     private void UpdateEmptyState(int visibleChannelCount)
     {
+        TreeEdgeOverlay.HasContent = visibleChannelCount > 0;
+        TreeEdgeOverlay.Refresh();
         if (visibleChannelCount > 0)
         {
             EmptyStateText.Visibility = Visibility.Collapsed;
@@ -1084,15 +1152,14 @@ public sealed partial class ChannelTreePane : UserControl
         if (unreadCount > 0)
         {
             string badgeText = UnreadBadgeFormatter.FormatBadgeText(unreadCount);
-            SolidColorBrush badgeBg = ActualTheme == ElementTheme.Light
-                ? BrushUnreadLightBg
-                : BrushUnreadDarkBg;
+            (double badgePadX, double badgeMinSize) = MumboAccentPalette.GetUnreadBadgeMetrics(unreadCount);
+            SolidColorBrush badgeBg = GetUnreadBadgeRedBrush(ActualTheme == ElementTheme.Light);
             var unreadBadge = new Border
             {
-                Padding = new Thickness(6, 1, 6, 1),
-                MinWidth = 18,
-                MinHeight = 18,
-                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(badgePadX, 0, badgePadX, 0),
+                MinWidth = badgeMinSize,
+                MinHeight = badgeMinSize,
+                CornerRadius = new CornerRadius(badgeMinSize * 0.5),
                 Background = badgeBg,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
@@ -1407,14 +1474,14 @@ public sealed partial class ChannelTreePane : UserControl
             {
                 Padding = new Thickness(5, 0, 5, 1),
                 CornerRadius = new CornerRadius(6),
-                Background = BrushLocalTagBg,
+                Background = GetSelfTagBgBrush(isLight),
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
                 {
                     Text = "you",
                     FontSize = 9,
                     FontWeight = FontWeights.SemiBold,
-                    Foreground = BrushCyan,
+                    Foreground = GetSelfAccentBrush(isLight),
                 },
             });
         }
@@ -1682,7 +1749,7 @@ public sealed partial class ChannelTreePane : UserControl
             : FontWeights.Medium;
         visual.NameText.Foreground = speaking
             ? BrushGreen
-            : (participant.IsLocal ? BrushCyan : BrushPrimaryText);
+            : (participant.IsLocal ? GetSelfAccentBrush(ActualTheme == ElementTheme.Light) : BrushPrimaryText);
     }
 
     private static void CopyTextToClipboard(string text)

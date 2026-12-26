@@ -110,58 +110,78 @@
                         </StackPanel>
                     </Button>
 
-                    <!-- Right: Minimal 3-Button Titlebar (Mute, Deafen, Leave) + Single Overflow Menu -->
+                    <!-- Right: Concentric 3-Button Pill (Deafen | Mute | Leave) + Single Overflow Menu (#610) -->
                     <StackPanel Grid.Column="2"
                                 Orientation="Horizontal"
-                                Spacing="6"
+                                Spacing="8"
                                 VerticalAlignment="Center">
-                        <ToggleButton x:Name="MuteButton"
-                                      MinWidth="40"
-                                      Height="28"
-                                      Padding="8,0"
-                                      CornerRadius="8"
-                                      ToolTipService.ToolTip="Mute / Unmute microphone"
-                                      Click="MuteButton_Click">
-                            <FontIcon x:Name="MuteIcon"
-                                      Glyph="&#xE720;"
-                                      FontSize="15" />
-                        </ToggleButton>
+                        <Border x:Name="ToolbarControlPill"
+                                Height="36"
+                                CornerRadius="18"
+                                Background="{ThemeResource NeoGlassCardBrush}"
+                                BorderBrush="{ThemeResource NeoGlassBorderBrush}"
+                                BorderThickness="1"
+                                VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal"
+                                        Spacing="0"
+                                        VerticalAlignment="Center">
+                                <ToggleButton x:Name="DeafenButton"
+                                              Width="36"
+                                              Height="36"
+                                              MinWidth="36"
+                                              MinHeight="36"
+                                              Padding="0"
+                                              CornerRadius="18"
+                                              Background="Transparent"
+                                              BorderThickness="0"
+                                              ToolTipService.ToolTip="Deafen / Undeafen"
+                                              Click="DeafenButton_Click">
+                                    <FontIcon x:Name="DeafenIcon"
+                                              Glyph="&#xE767;"
+                                              FontSize="15" />
+                                </ToggleButton>
 
-                        <ToggleButton x:Name="DeafenButton"
-                                      MinWidth="40"
-                                      Height="28"
-                                      Padding="8,0"
-                                      CornerRadius="8"
-                                      ToolTipService.ToolTip="Deafen / Undeafen"
-                                      Click="DeafenButton_Click">
-                            <FontIcon x:Name="DeafenIcon"
-                                      Glyph="&#xE767;"
-                                      FontSize="15" />
-                        </ToggleButton>
+                                <ToggleButton x:Name="MuteButton"
+                                              Width="36"
+                                              Height="36"
+                                              MinWidth="36"
+                                              MinHeight="36"
+                                              Padding="0"
+                                              CornerRadius="18"
+                                              Background="Transparent"
+                                              BorderThickness="0"
+                                              ToolTipService.ToolTip="Mute / Unmute microphone"
+                                              Click="MuteButton_Click">
+                                    <FontIcon x:Name="MuteIcon"
+                                              Glyph="&#xE720;"
+                                              FontSize="15" />
+                                </ToggleButton>
 
-                        <Button x:Name="LeaveVoiceButton"
-                                Width="28"
-                                Height="28"
-                                MinWidth="28"
-                                MinHeight="28"
-                                Padding="0"
-                                CornerRadius="8"
-                                Background="Transparent"
-                                BorderThickness="0"
-                                Visibility="Collapsed"
-                                AutomationProperties.Name="Leave voice channel"
-                                ToolTipService.ToolTip="Leave voice channel"
-                                Click="LeaveVoiceButton_Click">
-                            <FontIcon Glyph="&#xE778;"
-                                      FontSize="16"
-                                      Foreground="{ThemeResource NeoSemanticRedBrush}" />
-                        </Button>
+                                <Button x:Name="LeaveVoiceButton"
+                                        Width="36"
+                                        Height="36"
+                                        MinWidth="36"
+                                        MinHeight="36"
+                                        Padding="0"
+                                        CornerRadius="18"
+                                        Background="Transparent"
+                                        BorderThickness="0"
+                                        Visibility="Collapsed"
+                                        AutomationProperties.Name="Leave voice channel"
+                                        ToolTipService.ToolTip="Leave voice channel"
+                                        Click="LeaveVoiceButton_Click">
+                                    <FontIcon Glyph="&#xE778;"
+                                              FontSize="17"
+                                              Foreground="{ThemeResource NeoSemanticRedBrush}" />
+                                </Button>
+                            </StackPanel>
+                        </Border>
 
                         <Button x:Name="MoreButton"
                                 Width="34"
-                                Height="28"
+                                Height="36"
                                 Padding="0"
-                                CornerRadius="8"
+                                CornerRadius="18"
                                 ToolTipService.ToolTip="More actions"
                                 AutomationProperties.Name="More actions">
                             <FontIcon Glyph="&#xE712;" FontSize="14" />

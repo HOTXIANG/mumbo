@@ -230,6 +230,8 @@ public sealed partial class MainWindow : Window
             _session.LoadAttachmentBytesAsync(id, variant, ct);
         MessagesPane.AttachmentMetadataProvider = _session.GetAttachmentMetadata;
         MessagesPane.OriginalDownloadStateProvider = _session.GetOriginalDownloadState;
+        MessagesPane.OriginalAttachmentBytesProvider = id =>
+            _session.TryGetCachedAttachmentOriginal(id, out byte[]? data) ? data : null;
         MessagesPane.ReadReceiptCaptionProvider = msg =>
         {
             int readers = _session.GetChannelReadReceiptCount(msg.ChannelId, msg.Id, msg.Seq);
@@ -257,6 +259,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.EagerOriginalDownloadRequested += MessagesPane_EagerOriginalDownloadRequested;
         MessagesPane.RetryAttachmentOriginalRequested += MessagesPane_RetryAttachmentOriginalRequested;
         MessagesPane.EnqueueAttachmentOriginalRequested += MessagesPane_EnqueueAttachmentOriginalRequested;
+        MessagesPane.SenderProfileRequested += MessagesPane_SenderProfileRequested;
         _session.AttachmentCache.OriginalDownloadStateChanged += AttachmentCache_OriginalDownloadStateChanged;
 
         ToastBanner.Dismissed += ToastBanner_Dismissed;
@@ -301,6 +304,8 @@ public sealed partial class MainWindow : Window
         MessagesPane.EagerOriginalDownloadRequested -= MessagesPane_EagerOriginalDownloadRequested;
         MessagesPane.RetryAttachmentOriginalRequested -= MessagesPane_RetryAttachmentOriginalRequested;
         MessagesPane.EnqueueAttachmentOriginalRequested -= MessagesPane_EnqueueAttachmentOriginalRequested;
+        MessagesPane.SenderProfileRequested -= MessagesPane_SenderProfileRequested;
+        MessagesPane.OriginalAttachmentBytesProvider = null;
         MessagesPane.WindowHandleProvider = null;
         MessagesPane.UploadAttachmentAsync = null;
         MessagesPane.LoadAttachmentBytesAsync = null;
@@ -2030,6 +2035,55 @@ public sealed partial class MainWindow : Window
     private void MessagesPane_EnqueueAttachmentOriginalRequested(object? sender, string attachmentId)
     {
         _session.EnqueueEagerOriginalDownloads([attachmentId]);
+    }
+
+    private void MessagesPane_SenderProfileRequested(object? sender, SenderProfileRequestedEventArgs e)
+    {
+        if (_isClosed || string.IsNullOrWhiteSpace(e.SenderIdentity))
+        {
+            return;
+        }
+
+        bool isLocal = string.Equals(e.SenderIdentity, _session.ActiveBookmark?.Identity, StringComparison.Ordinal);
+        if (isLocal)
+        {
+            var selfContent = new StackPanel { Spacing = 6, Width = 240, Padding = new Thickness(4) };
+            selfContent.Children.Add(new TextBlock
+            {
+                Text = string.IsNullOrWhiteSpace(e.SenderDisplayName) ? e.SenderIdentity : e.SenderDisplayName,
+                FontSize = 14,
+                FontWeight = FontWeights.SemiBold,
+            });
+            selfContent.Children.Add(new TextBlock
+            {
+                Text = "This is you",
+                FontSize = 12,
+                Foreground = NeoMumbleThemeHelper.CreateBrush(
+                    NeoMumbleThemeHelper.GetNeutralGray(1)),
+            });
+            var selfFlyout = new Flyout { Content = selfContent };
+            selfFlyout.ShowAt(e.AnchorElement);
+            return;
+        }
+
+        ParticipantAudioPreference pref = _session.GetParticipantAudioPreference(e.SenderIdentity);
+        var flyoutContent = new UserAudioSettingsFlyout();
+        flyoutContent.Configure(e.SenderIdentity, e.SenderDisplayName, pref.Volume, pref.IsLocalMuted);
+
+        var flyout = new Flyout { Content = flyoutContent };
+        flyoutContent.VolumeChanged += (_, args) =>
+            _session.SetParticipantVolume(args.ParticipantIdentity, args.VolumeLinear);
+        flyoutContent.LocalMuteChanged += (_, args) =>
+            _session.SetParticipantLocalMuted(args.ParticipantIdentity, args.IsLocalMuted);
+        flyoutContent.ResetRequested += (_, args) =>
+            _session.ResetParticipantAudio(args.ParticipantIdentity);
+        flyoutContent.OpenInMixerRequested += (_, args) =>
+        {
+            flyout.Hide();
+            OpenAudioMixerWindow(args.ParticipantIdentity);
+        };
+
+        flyout.ShowAt(e.AnchorElement);
     }
 
     private void AttachmentCache_OriginalDownloadStateChanged(
