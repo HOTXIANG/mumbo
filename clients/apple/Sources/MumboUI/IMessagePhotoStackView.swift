@@ -260,6 +260,7 @@ public struct IMessagePhotoStackView: View {
     @State private var liveVideoURLs: [String: URL] = [:]
     @State private var livePlaybackStates: [String: MumboLivePhotoPlaybackState] = [:]
     @State private var liveLoadTasks: [String: Task<Void, Never>] = [:]
+    @State private var liveLoadTaskTokens: [String: UUID] = [:]
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
@@ -1422,27 +1423,38 @@ public struct IMessagePhotoStackView: View {
         if liveVideoURLs[attachmentID] != nil { return }
         guard let onLoadLivePhotoVideo else { return }
         liveLoadTasks[attachmentID]?.cancel()
+        let taskToken = UUID()
+        liveLoadTaskTokens[attachmentID] = taskToken
         let mimeType = attachmentsByID[attachmentID]?.liveVideoMIMEType
         liveLoadTasks[attachmentID] = Task { @MainActor in
-            defer { liveLoadTasks.removeValue(forKey: attachmentID) }
+            defer {
+                if liveLoadTaskTokens[attachmentID] == taskToken {
+                    liveLoadTaskTokens.removeValue(forKey: attachmentID)
+                    liveLoadTasks.removeValue(forKey: attachmentID)
+                }
+            }
             do {
                 let data = try await onLoadLivePhotoVideo(attachmentID)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, liveLoadTaskTokens[attachmentID] == taskToken else { return }
                 let fileURL = try MumboLiveVideoTempStore.shared.writeVideo(
                     data: data,
                     attachmentID: attachmentID,
                     mimeType: mimeType
                 )
-                guard activeLivePlaybackID == attachmentID else {
+                guard !Task.isCancelled,
+                      activeLivePlaybackID == attachmentID,
+                      liveLoadTaskTokens[attachmentID] == taskToken else {
                     MumboLiveVideoTempStore.shared.removeVideo(for: attachmentID)
                     return
                 }
                 liveVideoURLs[attachmentID] = fileURL
             } catch let apiError as MumboAPIError where apiError.isAttachmentExpired {
+                guard liveLoadTaskTokens[attachmentID] == taskToken else { return }
                 expiredIDs.insert(attachmentID)
                 prefetchCache?.markExpired(attachmentID: attachmentID)
                 endLivePlayback(for: attachmentID)
             } catch {
+                guard liveLoadTaskTokens[attachmentID] == taskToken else { return }
                 endLivePlayback(for: attachmentID)
             }
         }
@@ -1451,6 +1463,7 @@ public struct IMessagePhotoStackView: View {
     private func endLivePlayback(for attachmentID: String) {
         liveLoadTasks[attachmentID]?.cancel()
         liveLoadTasks.removeValue(forKey: attachmentID)
+        liveLoadTaskTokens.removeValue(forKey: attachmentID)
         var state = livePlaybackStates[attachmentID] ?? MumboLivePhotoPlaybackState()
         state.endPlayback()
         livePlaybackStates[attachmentID] = state

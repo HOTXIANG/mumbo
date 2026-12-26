@@ -1801,12 +1801,23 @@ public struct MumboWorkspaceView: View {
                             recipientIdentity: recipientIdentity
                         )
                     },
+                    onUploadImageHDR: { data, mimeType, filename, recipientIdentity, isHDR in
+                        try await store.uploadImageAttachment(
+                            data: data,
+                            mimeType: mimeType,
+                            filename: filename,
+                            channelID: recipientIdentity == nil ? channel.id : nil,
+                            recipientIdentity: recipientIdentity,
+                            isHDR: isHDR
+                        )
+                    },
                     onUploadLivePhotoVideo: { attachmentID, data, mimeType in
                         try await store.uploadLivePhotoVideo(
                             attachmentID: attachmentID,
                             data: data,
                             mimeType: mimeType,
-                            channelID: channel.id
+                            channelID: directMessageTarget == nil ? channel.id : nil,
+                            recipientIdentity: directMessageTarget?.identity
                         )
                     },
                     onLoadAttachmentData: { id, variant in
@@ -1817,7 +1828,7 @@ public struct MumboWorkspaceView: View {
                     },
                     isVoiceCallActive: store.isVoiceActive,
                     isAudioOutputMuted: store.isLoopbackOutputMuted,
-                    isChannelE2EE: store.isChannelE2EEEnabled(channelID: channel.id),
+                    isChannelE2EE: directMessageTarget == nil && store.isChannelE2EEEnabled(channelID: channel.id),
                     retentionPolicy: store.serverInfo?.retentionPolicy,
                     onLoadUserAvatar: { userID, knownETag in
                         try await store.loadUserAvatarData(userID: userID, knownETag: knownETag)

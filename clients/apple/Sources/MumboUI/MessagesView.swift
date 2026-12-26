@@ -245,6 +245,7 @@ public struct MessagesView: View {
     public let onStartDirectMessage: ((DirectMessageTarget) -> Void)?
     public let onRetryMessage: ((MumboChatMessage) async -> Bool)?
     public let onUploadImage: ((Data, String, String, String?) async throws -> MumboAttachment)?
+    public let onUploadImageHDR: ((Data, String, String, String?, Bool) async throws -> MumboAttachment)?
     public let onUploadLivePhotoVideo: ((String, Data, String) async throws -> MumboAttachment)?
     public let onLoadAttachmentData: ((String, MumboAttachmentVariant) async throws -> Data)?
     public let onLoadLivePhotoVideo: ((String) async throws -> Data)?
@@ -366,6 +367,7 @@ public struct MessagesView: View {
         onStartDirectMessage: ((DirectMessageTarget) -> Void)? = nil,
         onRetryMessage: ((MumboChatMessage) async -> Bool)? = nil,
         onUploadImage: ((Data, String, String, String?) async throws -> MumboAttachment)? = nil,
+        onUploadImageHDR: ((Data, String, String, String?, Bool) async throws -> MumboAttachment)? = nil,
         onUploadLivePhotoVideo: ((String, Data, String) async throws -> MumboAttachment)? = nil,
         onLoadAttachmentData: ((String, MumboAttachmentVariant) async throws -> Data)? = nil,
         onLoadLivePhotoVideo: ((String) async throws -> Data)? = nil,
@@ -423,6 +425,7 @@ public struct MessagesView: View {
         self.onStartDirectMessage = onStartDirectMessage
         self.onRetryMessage = onRetryMessage
         self.onUploadImage = onUploadImage
+        self.onUploadImageHDR = onUploadImageHDR
         self.onUploadLivePhotoVideo = onUploadLivePhotoVideo
         self.onLoadAttachmentData = onLoadAttachmentData
         self.onLoadLivePhotoVideo = onLoadLivePhotoVideo
@@ -3244,8 +3247,9 @@ public struct MessagesView: View {
         let targetChannelID = item.channelID
         let filename = item.filename
         let recipientID = directMessageTarget?.identity
-        let channelIsE2EE = isChannelE2EE
+        let channelIsE2EE = (recipientID == nil) && isChannelE2EE
         let liveVideoUploader = onUploadLivePhotoVideo
+        let hdrImageUploader = onUploadImageHDR
 
         let task = Task { @MainActor in
             defer { activeUploadTasks.removeValue(forKey: localID) }
@@ -3265,12 +3269,23 @@ public struct MessagesView: View {
                 ) else {
                     return
                 }
-                var uploaded = try await onUploadImage(
-                    compressed.data,
-                    compressed.mimeType,
-                    compressed.filename,
-                    recipientID
-                )
+                var uploaded: MumboAttachment
+                if let hdrImageUploader {
+                    uploaded = try await hdrImageUploader(
+                        compressed.data,
+                        compressed.mimeType,
+                        compressed.filename,
+                        recipientID,
+                        compressed.isHDR
+                    )
+                } else {
+                    uploaded = try await onUploadImage(
+                        compressed.data,
+                        compressed.mimeType,
+                        compressed.filename,
+                        recipientID
+                    )
+                }
                 guard !Task.isCancelled else { return }
 
                 if let liveVideoData, !liveVideoData.isEmpty {

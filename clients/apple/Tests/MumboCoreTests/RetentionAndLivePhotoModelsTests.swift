@@ -229,4 +229,135 @@ final class RetentionAndLivePhotoModelsTests: XCTestCase {
         XCTAssertNil(cache.get(id: id, variant: .liveVideo, serverKey: "s1", identity: "alice"))
         XCTAssertNotNil(cache.get(id: id, variant: .thumb, serverKey: "s1", identity: "bob"))
     }
+
+    @MainActor
+    func testE2EEGuardsBlockChannelPlaintextHDRAndLivePhotoButAllowDirectMessages() async throws {
+        let suite = "mumbo.tests.e2ee.livephoto.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let client = makeClient()
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            preferences: MumboPreferencesStore(userDefaults: defaults),
+            authenticatedEventStreamFactory: { _, _, _ in AsyncThrowingStream { $0.finish() } },
+            apiClientFactory: { _ in client }
+        )
+
+        let e2eeChannel = MumboChannel(
+            id: "e2ee-room",
+            parentID: "root",
+            name: "E2EE Room",
+            description: "Encrypted",
+            position: 1,
+            maxUsers: 0,
+            temporary: false,
+            hasPassword: false,
+            roomName: "mumbo-e2ee-room",
+            e2eeEnabled: true,
+            createdAt: "2026-12-26T00:00:00Z"
+        )
+        let bookmark = MumboServerBookmark(
+            name: "Local",
+            baseURLString: "http://127.0.0.1:8080",
+            identity: "alice",
+            displayName: "Alice"
+        )
+        let attID = "att_0123456789abcdef0123456789abcdef"
+        let attJSON = """
+        {
+          "id": "\(attID)",
+          "mime_type": "image/jpeg",
+          "width": 120,
+          "height": 80,
+          "size_bytes": 100,
+          "url": "/api/v1/attachments/\(attID)",
+          "thumb_url": "/api/v1/attachments/\(attID)?variant=thumb",
+          "is_hdr": true,
+          "hdr_format": "gain_map_jpeg",
+          "media_kind": "live_photo",
+          "live_video_mime_type": "video/quicktime",
+          "live_video_url": "/api/v1/attachments/\(attID)?variant=live_video",
+          "created_at": "2026-12-26T00:00:00Z"
+        }
+        """.data(using: .utf8)!
+
+        RetentionMockURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            if path == "/api/v1/server" {
+                let data = """
+                {"name":"Test","version":"0.1.0","protocol_version":"1","root_channel_id":"root","channel_count":1}
+                """.data(using: .utf8)!
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, data)
+            }
+            if path == "/api/v1/channels" {
+                let data = try JSONEncoder().encode(ChannelsResponse(channels: [e2eeChannel]))
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, data)
+            }
+            if path == "/api/v1/presence" {
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("{\"participants\":[]}".utf8))
+            }
+            if path == "/api/v1/attachments" || path == "/api/v1/attachments/\(attID)/live-video" {
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, attJSON)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!, Data())
+        }
+
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        store.applyJoinedChannel(channelID: e2eeChannel.id)
+        store.setActiveJoinToken("test-join-token-e2ee")
+
+        XCTAssertTrue(store.isChannelE2EEEnabled(channelID: e2eeChannel.id))
+
+        // Channel plaintext HDR image must fail closed with 409 e2ee_attachment_plaintext_forbidden.
+        do {
+            _ = try await store.uploadImageAttachment(
+                data: Data([0xFF, 0xD8, 0xFF]),
+                mimeType: "image/jpeg",
+                filename: "hdr.jpg",
+                channelID: e2eeChannel.id,
+                recipientIdentity: nil,
+                isHDR: true
+            )
+            XCTFail("Expected E2EE 409 for plaintext HDR channel upload")
+        } catch let MumboAPIError.httpError(statusCode, code, _) {
+            XCTAssertEqual(statusCode, 409)
+            XCTAssertEqual(code, "e2ee_attachment_plaintext_forbidden")
+        }
+
+        // Channel plaintext Live Photo video must fail closed with 409 e2ee_attachment_plaintext_forbidden.
+        do {
+            _ = try await store.uploadLivePhotoVideo(
+                attachmentID: attID,
+                data: Data([0x00, 0x00, 0x00, 0x18]),
+                mimeType: "video/quicktime",
+                channelID: e2eeChannel.id,
+                recipientIdentity: nil
+            )
+            XCTFail("Expected E2EE 409 for plaintext Live Photo channel upload")
+        } catch let MumboAPIError.httpError(statusCode, code, _) {
+            XCTAssertEqual(statusCode, 409)
+            XCTAssertEqual(code, "e2ee_attachment_plaintext_forbidden")
+        }
+
+        // 1:1 DM while viewing an E2EE channel MUST succeed for both HDR still and Live Photo video.
+        let dmStill = try await store.uploadImageAttachment(
+            data: Data([0xFF, 0xD8, 0xFF]),
+            mimeType: "image/jpeg",
+            filename: "hdr.jpg",
+            channelID: nil,
+            recipientIdentity: "maya",
+            isHDR: true
+        )
+        XCTAssertEqual(dmStill.id, attID)
+
+        let dmLive = try await store.uploadLivePhotoVideo(
+            attachmentID: attID,
+            data: Data([0x00, 0x00, 0x00, 0x18]),
+            mimeType: "video/quicktime",
+            channelID: nil,
+            recipientIdentity: "maya"
+        )
+        XCTAssertEqual(dmLive.id, attID)
+    }
 }
