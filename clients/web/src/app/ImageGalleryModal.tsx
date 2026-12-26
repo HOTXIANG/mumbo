@@ -580,9 +580,22 @@ export function ImageGalleryModal({
         if (e.target === e.currentTarget) requestClose();
       }}
     >
-      <header class="image-gallery-topbar">
-        <div class="image-gallery-meta-badges">
-          <span class="image-gallery-counter" aria-live="polite">
+      <header
+        class="image-gallery-topbar"
+        data-glass-surface="static-chrome"
+        data-glass-role="floating-gallery-badge"
+      >
+        <div
+          class="image-gallery-meta-badges"
+          data-glass-surface="static-chrome"
+          data-glass-role="floating-gallery-badge"
+        >
+          <span
+            class="image-gallery-counter"
+            aria-live="polite"
+            data-glass-surface="static-chrome"
+            data-glass-role="floating-gallery-badge"
+          >
             {attachmentIds.length > 0 ? `${safeIndex + 1} / ${attachmentIds.length}` : "Gallery"}
           </span>
           {isLivePhoto && (
@@ -629,7 +642,13 @@ export function ImageGalleryModal({
             </>
           )}
 
-          <div class="image-gallery-action-group" role="group" aria-label="Zoom controls">
+          <div
+            class="image-gallery-action-group"
+            role="group"
+            aria-label="Zoom controls"
+            data-glass-surface="static-chrome"
+            data-glass-role="floating-gallery-badge"
+          >
             <button
               type="button"
               class="image-gallery-icon-btn"
