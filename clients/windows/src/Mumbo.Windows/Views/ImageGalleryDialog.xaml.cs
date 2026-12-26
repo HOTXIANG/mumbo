@@ -669,19 +669,60 @@ public sealed partial class ImageGalleryDialog : ContentDialog
                 isDeafened: false,
                 isHoverTriggered: false);
 
-            var mediaSource = global::Windows.Media.Core.MediaSource.CreateFromUri(new Uri(filePath));
-            var player = new global::Windows.Media.Playback.MediaPlayer
+            global::Windows.Media.Core.MediaSource? mediaSource = null;
+            global::Windows.Media.Playback.MediaPlayer? player = null;
+            try
             {
-                Source = mediaSource,
-                IsLoopingEnabled = true,
-                IsMuted = _livePlaybackState.IsMuted,
-                AutoPlay = true,
-            };
+                mediaSource = global::Windows.Media.Core.MediaSource.CreateFromUri(
+                    MediaFileUriHelper.FromLocalPath(filePath));
+                player = new global::Windows.Media.Playback.MediaPlayer
+                {
+                    Source = mediaSource,
+                    IsLoopingEnabled = true,
+                    IsMuted = _livePlaybackState.IsMuted,
+                    AutoPlay = true,
+                };
+                GalleryLiveVideoPlayer.SetMediaPlayer(player);
+                GalleryLiveVideoPlayer.Visibility = Visibility.Visible;
+            }
+            catch
+            {
+                try
+                {
+                    GalleryLiveVideoPlayer.SetMediaPlayer(null);
+                    GalleryLiveVideoPlayer.Visibility = Visibility.Collapsed;
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    player?.Pause();
+                    if (player is not null)
+                    {
+                        player.Source = null;
+                    }
+
+                    player?.Dispose();
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    mediaSource?.Dispose();
+                }
+                catch
+                {
+                }
+
+                throw;
+            }
 
             _liveMediaSource = mediaSource;
             _liveMediaPlayer = player;
-            GalleryLiveVideoPlayer.SetMediaPlayer(player);
-            GalleryLiveVideoPlayer.Visibility = Visibility.Visible;
             player.Play();
             UpdateLiveControlsVisual();
         }

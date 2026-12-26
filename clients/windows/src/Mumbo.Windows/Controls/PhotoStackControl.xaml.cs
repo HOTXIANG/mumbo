@@ -117,6 +117,13 @@ public sealed partial class PhotoStackControl : UserControl
         InitializeComponent();
         ApplyThemeBrushes();
         ActualThemeChanged += PhotoStackControl_ActualThemeChanged;
+        Unloaded += PhotoStackControl_Unloaded;
+    }
+
+    private void PhotoStackControl_Unloaded(object sender, RoutedEventArgs e)
+    {
+        StopLiveVideoPlayback();
+        CancelPendingLoads();
     }
 
     /// <summary>Raised when the user clicks an image/stack or presses Space to open Quick Look.</summary>
@@ -351,6 +358,7 @@ public sealed partial class PhotoStackControl : UserControl
         _animationsEnabled = animationsEnabled;
         if (_attachmentIds.Count >= 2 && !_isGridMode)
         {
+            StopLiveVideoPlayback();
             RenderStackDeck();
         }
     }
@@ -420,6 +428,7 @@ public sealed partial class PhotoStackControl : UserControl
         ApplyThemeBrushes();
         if (!_isDisposed && _attachmentIds.Count > 0)
         {
+            StopLiveVideoPlayback();
             RenderCurrentMode();
         }
     }
@@ -782,6 +791,7 @@ public sealed partial class PhotoStackControl : UserControl
             };
             toggleItem.Click += (_, _) =>
             {
+                StopLiveVideoPlayback();
                 _isGridMode = !_isGridMode;
                 RenderCurrentMode();
             };
@@ -2394,19 +2404,60 @@ public sealed partial class PhotoStackControl : UserControl
                 isDeafened: false,
                 isHoverTriggered: isHoverTriggered);
 
-            var mediaSource = global::Windows.Media.Core.MediaSource.CreateFromUri(new Uri(filePath));
-            var player = new global::Windows.Media.Playback.MediaPlayer
+            global::Windows.Media.Core.MediaSource? mediaSource = null;
+            global::Windows.Media.Playback.MediaPlayer? player = null;
+            try
             {
-                Source = mediaSource,
-                IsLoopingEnabled = true,
-                IsMuted = _livePlaybackState.IsMuted,
-                AutoPlay = true,
-            };
+                mediaSource = global::Windows.Media.Core.MediaSource.CreateFromUri(
+                    MediaFileUriHelper.FromLocalPath(filePath));
+                player = new global::Windows.Media.Playback.MediaPlayer
+                {
+                    Source = mediaSource,
+                    IsLoopingEnabled = true,
+                    IsMuted = _livePlaybackState.IsMuted,
+                    AutoPlay = true,
+                };
+                targetElement.SetMediaPlayer(player);
+                targetElement.Visibility = Visibility.Visible;
+            }
+            catch
+            {
+                try
+                {
+                    targetElement.SetMediaPlayer(null);
+                    targetElement.Visibility = Visibility.Collapsed;
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    player?.Pause();
+                    if (player is not null)
+                    {
+                        player.Source = null;
+                    }
+
+                    player?.Dispose();
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    mediaSource?.Dispose();
+                }
+                catch
+                {
+                }
+
+                throw;
+            }
 
             _liveMediaSource = mediaSource;
             _liveMediaPlayer = player;
-            targetElement.SetMediaPlayer(player);
-            targetElement.Visibility = Visibility.Visible;
             player.Play();
             UpdateLiveAudioToggleVisual(attachmentId, isPlaying: true);
         }

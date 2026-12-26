@@ -1681,3 +1681,34 @@ public static class ExpiredMediaLabel
             : string.Create(CultureInfo.InvariantCulture, $"Retention: {days}d");
     }
 }
+
+/// <summary>Builds properly escaped <c>file:///</c> URIs for local cached media paths containing special characters.</summary>
+public static class MediaFileUriHelper
+{
+    public static Uri FromLocalPath(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            throw new ArgumentException("File path must not be empty.", nameof(filePath));
+        }
+
+        string trimmed = filePath.Trim();
+        // Preserve Windows drive letter format (e.g. C:\...) even when evaluated on Linux CI.
+        bool isWindowsDrive = trimmed.Length >= 3
+            && char.IsAsciiLetter(trimmed[0])
+            && trimmed[1] == ':'
+            && (trimmed[2] == '\\' || trimmed[2] == '/');
+        string normalized = isWindowsDrive
+            ? trimmed.Replace('\\', '/')
+            : Path.GetFullPath(trimmed).Replace('\\', '/');
+
+        string escaped = normalized
+            .TrimStart('/')
+            .Replace("%", "%25", StringComparison.Ordinal)
+            .Replace("#", "%23", StringComparison.Ordinal)
+            .Replace("?", "%3F", StringComparison.Ordinal)
+            .Replace(" ", "%20", StringComparison.Ordinal);
+
+        return new Uri($"file:///{escaped}");
+    }
+}

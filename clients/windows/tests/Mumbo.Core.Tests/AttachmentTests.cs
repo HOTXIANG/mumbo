@@ -1776,6 +1776,18 @@ public sealed class AttachmentTests
         Assert.Equal("Retention: 7d", ExpiredMediaLabel.FormatRetentionCaption(policy, "en-US"));
         Assert.Equal("保留期：7 天", ExpiredMediaLabel.FormatRetentionCaption(policy, "zh-CN"));
         Assert.Null(ExpiredMediaLabel.FormatRetentionCaption(null, "en-US"));
+
+        Uri winUri = MediaFileUriHelper.FromLocalPath(@"C:\Users\A#B 100%\temp\clip?1.mov");
+        Assert.Equal("file", winUri.Scheme);
+        Assert.Contains("A%23B%20100%25", winUri.AbsoluteUri);
+        Assert.Contains("clip%3F1.mov", winUri.AbsoluteUri);
+        Assert.True(string.IsNullOrEmpty(winUri.Fragment));
+
+        Uri posixUri = MediaFileUriHelper.FromLocalPath("/tmp/mumbo #1/clip%20test.mp4");
+        Assert.Equal("file", posixUri.Scheme);
+        Assert.True(string.IsNullOrEmpty(posixUri.Fragment));
+        Assert.Contains("mumbo%20%231", posixUri.AbsoluteUri);
+        Assert.Contains("clip%2520test.mp4", posixUri.AbsoluteUri);
     }
 
     [Fact]
