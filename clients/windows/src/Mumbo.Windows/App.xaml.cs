@@ -23,7 +23,8 @@ public partial class App : Application
             transport: NativeVoiceTransport.CreateDefault(),
             bookmarkStore: new JsonBookmarkStore(),
             audioDevicePreferenceStore: new JsonAudioDevicePreferenceStore(),
-            audioDeviceEnumerator: _audioDeviceService);
+            audioDeviceEnumerator: _audioDeviceService,
+            socialListStore: new JsonSocialListStore());
     }
 
     private static void OnAppUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)

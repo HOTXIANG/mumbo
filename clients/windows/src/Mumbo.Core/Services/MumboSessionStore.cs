@@ -94,6 +94,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private readonly IBookmarkStore? _bookmarkStore;
     private readonly IAudioDevicePreferenceStore? _audioDevicePreferenceStore;
     private readonly IAudioDeviceEnumerator? _audioDeviceEnumerator;
+    private readonly ISocialListStore? _socialListStore;
+    private SocialListPreferences _socialLists;
     private readonly Func<string, MumboApiClient> _clientFactory;
     private readonly TimeSpan _presencePollInterval;
     private readonly ReconnectPolicy _eventReconnectPolicy;
@@ -295,12 +297,15 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         TimeSpan? presencePollInterval = null,
         IAudioDevicePreferenceStore? audioDevicePreferenceStore = null,
         IAudioDeviceEnumerator? audioDeviceEnumerator = null,
-        MumboAttachmentCache? attachmentCache = null)
+        MumboAttachmentCache? attachmentCache = null,
+        ISocialListStore? socialListStore = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _bookmarkStore = bookmarkStore;
         _audioDevicePreferenceStore = audioDevicePreferenceStore;
         _audioDeviceEnumerator = audioDeviceEnumerator;
+        _socialListStore = socialListStore;
+        _socialLists = LoadSocialListsSafe(socialListStore);
         _attachmentCache = attachmentCache ?? new MumboAttachmentCache();
         _clientFactory = clientFactory ?? (url => new MumboApiClient(url));
         TimeSpan resolvedInterval = presencePollInterval ?? DefaultPresencePollInterval;
@@ -3606,6 +3611,316 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         if (removed)
         {
             RebuildParticipantsByChannel();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Local-Only Social Lists (Friends, Ignore, Aliases, Notes)
+    // -------------------------------------------------------------------------
+
+    /// <summary>Optional persistence store backing local-only social lists.</summary>
+    public ISocialListStore? SocialListStore => _socialListStore;
+
+    /// <summary>Returns a cloned snapshot of current local-only social list preferences.</summary>
+    public SocialListPreferences SocialLists
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _socialLists.Clone();
+            }
+        }
+    }
+
+    public bool IsFriend(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.IsFriend(identity);
+        }
+    }
+
+    public bool IsIgnored(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.IsIgnored(identity);
+        }
+    }
+
+    public string? GetLocalAlias(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.GetAlias(identity);
+        }
+    }
+
+    public string? GetLocalNote(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.GetNote(identity);
+        }
+    }
+
+    public SocialEntry? GetSocialEntry(string? identity)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.GetEntry(identity);
+        }
+    }
+
+    /// <summary>
+    /// Resolves a user's display name using precedence:
+    /// local alias -&gt; <paramref name="fallbackDisplayName"/> -&gt; <paramref name="identity"/>.
+    /// </summary>
+    public string ResolveSocialDisplayName(string? identity, string? fallbackDisplayName = null)
+    {
+        lock (_stateSync)
+        {
+            return _socialLists.ResolveDisplayName(identity, fallbackDisplayName);
+        }
+    }
+
+    /// <summary>
+    /// Toggles friend status for a non-local user and returns the resulting friend state.
+    /// Returns <see langword="false"/> without mutating if <paramref name="identity"/> is blank or self.
+    /// </summary>
+    public bool ToggleFriend(string identity, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return false;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        bool nextFriendState = false;
+        lock (_stateSync)
+        {
+            if (IsSelfIdentityLocked(key))
+            {
+                return false;
+            }
+
+            nextFriendState = !_socialLists.IsFriend(key);
+            if (_socialLists.SetFriend(key, nextFriendState, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+
+        return nextFriendState;
+    }
+
+    /// <summary>
+    /// Toggles ignore status for a non-local user and returns the resulting ignored state.
+    /// Returns <see langword="false"/> without mutating if <paramref name="identity"/> is blank or self.
+    /// </summary>
+    public bool ToggleIgnored(string identity, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return false;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        bool nextIgnoredState = false;
+        lock (_stateSync)
+        {
+            if (IsSelfIdentityLocked(key))
+            {
+                return false;
+            }
+
+            nextIgnoredState = !_socialLists.IsIgnored(key);
+            if (_socialLists.SetIgnored(key, nextIgnoredState, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+
+        return nextIgnoredState;
+    }
+
+    public void SetFriend(string identity, bool isFriend, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (IsSelfIdentityLocked(key))
+            {
+                return;
+            }
+
+            if (_socialLists.SetFriend(key, isFriend, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    public void SetIgnored(string identity, bool isIgnored, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (IsSelfIdentityLocked(key))
+            {
+                return;
+            }
+
+            if (_socialLists.SetIgnored(key, isIgnored, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    public void SetIgnoreVoiceUnmuteOverride(string identity, bool unmuteOverride)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (_socialLists.SetIgnoreVoiceUnmuteOverride(key, unmuteOverride))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    public void SetLocalAliasAndNote(string identity, string? alias, string? note, string? displayName = null)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (_socialLists.SetAliasAndNote(key, alias, note, displayName))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    public void RemoveSocialEntry(string identity)
+    {
+        string? key = SocialEntry.NormalizeUserId(identity);
+        if (key is null)
+        {
+            return;
+        }
+
+        SocialListPreferences? snapshotToSave = null;
+        lock (_stateSync)
+        {
+            if (_socialLists.RemoveEntry(key))
+            {
+                snapshotToSave = _socialLists.Clone();
+            }
+        }
+
+        if (snapshotToSave is not null)
+        {
+            CommitSocialLists(snapshotToSave);
+        }
+    }
+
+    private bool IsSelfIdentityLocked(string normalizedIdentity)
+    {
+        string? localIdentity = SocialEntry.NormalizeUserId(_activeBookmark?.Identity);
+        return localIdentity is not null
+            && string.Equals(localIdentity, normalizedIdentity, StringComparison.Ordinal);
+    }
+
+    private void CommitSocialLists(SocialListPreferences snapshot)
+    {
+        try
+        {
+            _socialListStore?.Save(snapshot);
+        }
+        catch
+        {
+            // Keep in-memory state responsive if disk persistence fails transiently.
+        }
+
+        OnPropertyChanged(nameof(SocialLists));
+        OnPropertyChanged(nameof(ParticipantsByChannel));
+    }
+
+    private static SocialListPreferences LoadSocialListsSafe(ISocialListStore? store)
+    {
+        if (store is null)
+        {
+            return SocialListPreferences.CreateEmpty();
+        }
+
+        try
+        {
+            SocialListPreferences loaded = store.Load() ?? SocialListPreferences.CreateEmpty();
+            SocialListPreferences copy = loaded.Clone();
+            copy.Prune();
+            return copy;
+        }
+        catch
+        {
+            return SocialListPreferences.CreateEmpty();
         }
     }
 
@@ -7862,14 +8177,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private IReadOnlyDictionary<string, string>? BuildSocialAliasSnapshot(IEnumerable<string> identities)
     {
         Func<string, string?>? provider;
+        SocialListPreferences socialSnapshot;
         lock (_stateSync)
         {
             provider = _socialAliasProvider;
-        }
-
-        if (provider is null)
-        {
-            return null;
+            socialSnapshot = _socialLists.Clone();
         }
 
         Dictionary<string, string>? aliases = null;
@@ -7881,7 +8193,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 continue;
             }
 
-            string? alias = ReadReceiptPolicy.NonEmptyTrimmed(provider(trimmed));
+            string? alias = provider is not null
+                ? ReadReceiptPolicy.NonEmptyTrimmed(provider(trimmed))
+                : null;
+            alias ??= socialSnapshot.GetAlias(trimmed);
             if (alias is null)
             {
                 continue;
