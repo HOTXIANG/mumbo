@@ -16,11 +16,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4 as gtk;
+use gtk4::gio::prelude::ActionMapExt;
 use gtk4::prelude::*;
-use gtk4::{gdk, gio, glib, graphene, gsk};
+use gtk4::{cairo, gdk, gio, glib, graphene, gsk};
 
 use crate::api::{is_attachment_expired_error, MumboApiClient};
 use crate::attachments::{
@@ -32,13 +33,219 @@ use crate::attachments::{
     INLINE_IMAGE_MAX_WIDTH,
 };
 use crate::chat_presentation::{
-    classify_photo_stack_drag, decide_quick_look_key_action, PhotoStackDragLock, PhotoStackMode,
-    PhotoStackState, QuickLookKeyAction, PHOTO_STACK_CARD_MAX_HEIGHT, PHOTO_STACK_CARD_MAX_WIDTH,
-    PHOTO_STACK_GRID_SPACING, PHOTO_STACK_GRID_TILE_HEIGHT, PHOTO_STACK_GRID_TILE_WIDTH,
-    PHOTO_STACK_H_MARGIN, PHOTO_STACK_MAX_VISIBLE_LAYERS, PHOTO_STACK_SWIPE_THRESHOLD_PX,
-    PHOTO_STACK_V_MARGIN,
+    classify_photo_stack_drag, decide_quick_look_key_action, sample_bottom_corner_gradient_argb32,
+    CornerTailGradient, PhotoStackDragLock, PhotoStackMode, PhotoStackState,
+    PhotoStackWheelAccumulator, QuickLookKeyAction, PHOTO_STACK_CARD_MAX_HEIGHT,
+    PHOTO_STACK_CARD_MAX_WIDTH, PHOTO_STACK_GRID_SPACING, PHOTO_STACK_GRID_TILE_HEIGHT,
+    PHOTO_STACK_GRID_TILE_WIDTH, PHOTO_STACK_H_MARGIN, PHOTO_STACK_MAX_VISIBLE_LAYERS,
+    PHOTO_STACK_SWIPE_THRESHOLD_PX, PHOTO_STACK_V_MARGIN, TAIL_HEIGHT, TAIL_WIDTH,
 };
 use crate::image_gallery::{fetch_attachment_async, fetch_live_video_async, texture_from_bytes};
+
+const CORNER_TAIL_CACHE_MAX_ENTRIES: usize = 256;
+
+thread_local! {
+    static CORNER_TAIL_CACHE: RefCell<HashMap<(String, bool), CornerTailGradient>> =
+        RefCell::new(HashMap::new());
+}
+
+fn sample_and_cache_corner_gradient(
+    attachment_id: &str,
+    texture: &gdk::Texture,
+    physical_right: bool,
+) -> CornerTailGradient {
+    let key = (attachment_id.to_string(), physical_right);
+    if let Some(cached) = CORNER_TAIL_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return cached;
+    }
+    let w = texture.width();
+    let h = texture.height();
+    let grad = if w > 0 && h > 0 && w <= 4096 && h <= 4096 {
+        let stride = (w as usize).saturating_mul(4);
+        let mut buf = vec![0u8; stride.saturating_mul(h as usize)];
+        texture.download(&mut buf, stride);
+        sample_bottom_corner_gradient_argb32(&buf, w as usize, h as usize, stride, physical_right)
+    } else {
+        CornerTailGradient::fallback()
+    };
+    CORNER_TAIL_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= CORNER_TAIL_CACHE_MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, grad);
+    });
+    grad
+}
+
+fn build_single_image_tail_area(
+    gradient: Rc<RefCell<CornerTailGradient>>,
+    physical_right: bool,
+) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(TAIL_WIDTH);
+    area.set_content_height(TAIL_HEIGHT + 2);
+    area.set_can_target(false);
+    area.set_focusable(false);
+
+    area.set_draw_func(move |_area, cr, width, height| {
+        let w = f64::from(width);
+        let h = (f64::from(height) - 1.0).max(1.0);
+        let tw = f64::from(TAIL_WIDTH).min(w);
+        let th = f64::from(TAIL_HEIGHT).min(h);
+        let grad_colors = *gradient.borrow();
+
+        if !physical_right {
+            cr.translate(w, 0.0);
+            cr.scale(-1.0, 1.0);
+        }
+
+        cr.move_to(0.0, h - th);
+        cr.curve_to(0.0, h - th * 0.42, tw * 0.48, h - th * 0.14, tw, h - 0.5);
+        cr.curve_to(tw * 0.48, h + 0.35, tw * 0.04, h - 0.85, 0.0, h - 2.0);
+        cr.close_path();
+
+        let linear = cairo::LinearGradient::new(0.0, h - th, 0.0, h);
+        linear.add_color_stop_rgba(
+            0.0,
+            grad_colors.top.r,
+            grad_colors.top.g,
+            grad_colors.top.b,
+            grad_colors.top.a,
+        );
+        linear.add_color_stop_rgba(
+            1.0,
+            grad_colors.bottom.r,
+            grad_colors.bottom.g,
+            grad_colors.bottom.b,
+            grad_colors.bottom.a,
+        );
+        let _ = cr.set_source(&linear);
+        let _ = cr.fill();
+    });
+
+    area
+}
+
+fn load_best_copy_texture(
+    cache: &AttachmentCache,
+    attachment_id: &str,
+    fallback_still: Option<gdk::Texture>,
+) -> Option<gdk::Texture> {
+    if let OriginalDownloadState::Ready(path) = cache.original_download_state(attachment_id) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Some(tex) = texture_from_bytes(&bytes, None) {
+                return Some(tex);
+            }
+        }
+    }
+    fallback_still
+}
+
+type MediaModeToggle = (Rc<dyn Fn() -> PhotoStackMode>, Rc<dyn Fn()>);
+
+fn attach_media_context_menu<W: IsA<gtk::Widget>>(
+    anchor: &W,
+    copy_texture: Rc<dyn Fn() -> Option<gdk::Texture>>,
+    can_copy: Rc<dyn Fn() -> bool>,
+    on_open_quick_look: Rc<dyn Fn()>,
+    can_open_quick_look: Rc<dyn Fn() -> bool>,
+    mode_toggle: Option<MediaModeToggle>,
+) {
+    let anchor_widget = anchor.clone().upcast::<gtk::Widget>();
+    let group = gio::SimpleActionGroup::new();
+
+    let copy_action = gio::SimpleAction::new("copy-image", None);
+    let anchor_copy_weak = anchor_widget.downgrade();
+    let copy_tex_fn = Rc::clone(&copy_texture);
+    copy_action.connect_activate(move |_, _| {
+        if let (Some(w), Some(tex)) = (anchor_copy_weak.upgrade(), copy_tex_fn()) {
+            w.clipboard().set_texture(&tex);
+        }
+    });
+    group.add_action(&copy_action);
+
+    let open_action = gio::SimpleAction::new("open-quick-look", None);
+    let open_fn = Rc::clone(&on_open_quick_look);
+    open_action.connect_activate(move |_, _| {
+        open_fn();
+    });
+    group.add_action(&open_action);
+
+    let toggle_action = mode_toggle.as_ref().map(|(_, toggle_fn)| {
+        let action = gio::SimpleAction::new("toggle-mode", None);
+        let tf = Rc::clone(toggle_fn);
+        action.connect_activate(move |_, _| {
+            tf();
+        });
+        group.add_action(&action);
+        action
+    });
+
+    anchor_widget.insert_action_group("media", Some(&group));
+
+    let right_click = gtk::GestureClick::new();
+    right_click.set_button(3);
+    right_click.set_propagation_phase(gtk::PropagationPhase::Bubble);
+    let anchor_pop_weak = anchor_widget.downgrade();
+    let copy_act = copy_action.clone();
+    let open_act = open_action.clone();
+    let toggle_act = toggle_action.clone();
+    right_click.connect_pressed(move |gesture, _, x, y| {
+        let Some(target) = anchor_pop_weak.upgrade() else {
+            return;
+        };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        copy_act.set_enabled(can_copy());
+        open_act.set_enabled(can_open_quick_look());
+
+        let menu = gio::Menu::new();
+        menu.append(Some("Copy Image"), Some("media.copy-image"));
+        menu.append(Some("Open in Quick Look"), Some("media.open-quick-look"));
+        if let (Some((ref get_mode, _)), Some(ref t_act)) = (&mode_toggle, &toggle_act) {
+            t_act.set_enabled(true);
+            let label = match get_mode() {
+                PhotoStackMode::Stack => "Show as Grid",
+                PhotoStackMode::Grid => "Show as Stack",
+            };
+            menu.append(Some(label), Some("media.toggle-mode"));
+        }
+
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_parent(&target);
+        popover.set_has_arrow(false);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        popover.connect_closed(|p| {
+            if p.parent().is_some() {
+                p.unparent();
+            }
+        });
+        popover.popup();
+    });
+    anchor_widget.add_controller(right_click);
+}
+
+fn is_drag_started_on_overlay_control(
+    picked: &gtk::Widget,
+    deck_fixed: &gtk::Widget,
+    boundary: &gtk::Widget,
+) -> bool {
+    let mut current = Some(picked.clone());
+    let mut hit_button = false;
+    while let Some(w) = current {
+        if w == *deck_fixed {
+            return false;
+        }
+        if w == *boundary {
+            break;
+        }
+        if w.is::<gtk::Button>() || w.is::<gtk::ToggleButton>() || w.is::<gtk::MenuButton>() {
+            hit_button = true;
+        }
+        current = w.parent();
+    }
+    hit_button
+}
 
 /// Builds a shared, zero-secret [`OriginalDownloaderFn`] backed by `MumboApiClient`.
 /// Preserves [`ATTACHMENT_EXPIRED_SENTINEL`] on HTTP `410 Gone` so `AttachmentCache`
@@ -514,6 +721,8 @@ pub struct PhotoStackOptions {
     pub api_client: Option<MumboApiClient>,
     pub bearer_token: Option<String>,
     pub is_outgoing: bool,
+    pub show_single_image_tail: bool,
+    pub is_rtl: bool,
     pub reduced_motion: bool,
     pub is_voice_active: bool,
     pub is_deafened: bool,
@@ -591,11 +800,22 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
         })
         .is_some();
 
-    // Outer overlay keeps downloading pill & Retry button strictly as non-nested
-    // siblings outside the clickable `gtk::Button`.
+    // Outer overlay keeps downloading pill, Retry button, and bubble tail strictly
+    // as non-nested siblings outside the clickable `gtk::Button`.
+    let physical_right = (opts.is_outgoing && !opts.is_rtl) || (!opts.is_outgoing && opts.is_rtl);
+    let tail_pad_start = if opts.show_single_image_tail && !opts.is_outgoing {
+        TAIL_WIDTH
+    } else {
+        0
+    };
+    let tail_pad_end = if opts.show_single_image_tail && opts.is_outgoing {
+        TAIL_WIDTH
+    } else {
+        0
+    };
     let outer_overlay = gtk::Overlay::new();
     outer_overlay.set_size_request(
-        init_w.max(IMAGE_MIN_TAP_SIZE) as i32,
+        init_w.max(IMAGE_MIN_TAP_SIZE) as i32 + tail_pad_start + tail_pad_end,
         init_h.max(IMAGE_MIN_TAP_SIZE) as i32,
     );
 
@@ -603,6 +823,8 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     button.add_css_class("mumbo-single-image-card");
     button.add_css_class("flat");
     button.set_focusable(true);
+    button.set_margin_start(tail_pad_start);
+    button.set_margin_end(tail_pad_end);
     button.set_size_request(
         init_w.max(IMAGE_MIN_TAP_SIZE) as i32,
         init_h.max(IMAGE_MIN_TAP_SIZE) as i32,
@@ -639,28 +861,44 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     let hdr_pill = build_hdr_badge_pill(false);
     hdr_pill.set_halign(gtk::Align::End);
     hdr_pill.set_valign(gtk::Align::Start);
-    hdr_pill.set_margin_end(8);
+    hdr_pill.set_margin_end(8 + tail_pad_end);
     hdr_pill.set_margin_top(8);
     outer_overlay.add_overlay(&hdr_pill);
 
     let (live_pill, live_icon) = build_live_badge_pill(false);
     live_pill.set_halign(gtk::Align::Start);
     live_pill.set_valign(gtk::Align::Start);
-    live_pill.set_margin_start(8);
+    live_pill.set_margin_start(8 + tail_pad_start);
     live_pill.set_margin_top(8);
     outer_overlay.add_overlay(&live_pill);
 
     let (audio_btn, audio_icon) = build_live_audio_toggle_button(false, opts.is_zh_hans);
     audio_btn.set_halign(gtk::Align::Start);
     audio_btn.set_valign(gtk::Align::End);
-    audio_btn.set_margin_start(8);
+    audio_btn.set_margin_start(8 + tail_pad_start);
     audio_btn.set_margin_bottom(8);
     outer_overlay.add_overlay(&audio_btn);
 
-    let badges = build_original_status_badges(false, 8, 8);
+    let badges = build_original_status_badges(false, 8 + tail_pad_end, 8);
     outer_overlay.add_overlay(&badges.downloading_pill);
     outer_overlay.add_overlay(&badges.retry_button);
     let badges_weak = badges.downgrade();
+
+    let corner_gradient = Rc::new(RefCell::new(CornerTailGradient::fallback()));
+    let tail_area_weak = if opts.show_single_image_tail {
+        let tail = build_single_image_tail_area(Rc::clone(&corner_gradient), physical_right);
+        tail.set_halign(if opts.is_outgoing {
+            gtk::Align::End
+        } else {
+            gtk::Align::Start
+        });
+        tail.set_valign(gtk::Align::End);
+        outer_overlay.add_overlay(&tail);
+        outer_overlay.set_clip_overlay(&tail, false);
+        Some(tail.downgrade())
+    } else {
+        None
+    };
 
     let init_state = opts.cache.original_download_state(&att_id);
     let init_expired = init_state.is_expired();
@@ -709,6 +947,8 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     let live_weak_thumb = live_pill.downgrade();
     let still_thumb = Rc::clone(&still_tex);
     let att_id_thumb = att_id.clone();
+    let corner_grad_thumb = Rc::clone(&corner_gradient);
+    let tail_weak_thumb = tail_area_weak.clone();
     if !init_expired && !opts.is_e2ee {
         fetch_attachment_async(
             opts.server_url.clone(),
@@ -763,8 +1003,22 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
                                         btn.set_size_request(tap_w, tap_h);
                                     }
                                     if let Some(outer) = outer_weak_sz.upgrade() {
-                                        outer.set_size_request(tap_w, tap_h);
+                                        outer.set_size_request(
+                                            tap_w + tail_pad_start + tail_pad_end,
+                                            tap_h,
+                                        );
                                     }
+                                }
+                            }
+                            if let Some(ref tw) = tail_weak_thumb {
+                                let sampled = sample_and_cache_corner_gradient(
+                                    &att_id_thumb,
+                                    &tex,
+                                    physical_right,
+                                );
+                                *corner_grad_thumb.borrow_mut() = sampled;
+                                if let Some(tail) = tw.upgrade() {
+                                    tail.queue_draw();
                                 }
                             }
                             *still_thumb.borrow_mut() = Some(tex.clone());
@@ -1117,6 +1371,66 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
         }
     });
 
+    // Right-click context menu: Copy Image / Open in Quick Look.
+    let copy_cache = Arc::clone(&opts.cache);
+    let copy_att = att_id.clone();
+    let copy_still = Rc::clone(&still_tex);
+    let can_copy_cache = Arc::clone(&opts.cache);
+    let can_copy_att = att_id.clone();
+    let can_copy_still = Rc::clone(&still_tex);
+    let menu_win_weak = window.upcast_ref::<gtk::Widget>().downgrade();
+    let menu_btn_weak = button.downgrade();
+    let menu_open = Rc::clone(on_open);
+    let menu_ids = opts.attachment_ids.clone();
+    let menu_cache = Arc::clone(&opts.cache);
+    let menu_url = opts.server_url.clone();
+    let menu_identity = opts.identity.clone();
+    let menu_client = opts.api_client.clone();
+    let menu_token = opts.bearer_token.clone();
+    let can_open_cache = Arc::clone(&opts.cache);
+    let can_open_att = att_id.clone();
+    attach_media_context_menu(
+        &outer_overlay,
+        Rc::new(move || {
+            let still = copy_still.borrow().clone();
+            load_best_copy_texture(&copy_cache, &copy_att, still)
+        }),
+        Rc::new(move || {
+            let st = can_copy_cache.original_download_state(&can_copy_att);
+            !st.is_expired()
+                && (matches!(st, OriginalDownloadState::Ready(_))
+                    || can_copy_still.borrow().is_some())
+        }),
+        Rc::new(move || {
+            let (bounds, focus_ref) = if let Some(btn) = menu_btn_weak.upgrade() {
+                let b = menu_win_weak
+                    .upgrade()
+                    .and_then(|w| widget_bounds_in_window(&btn, &w));
+                (b, Some(btn.upcast::<gtk::Widget>().downgrade()))
+            } else {
+                (None, None)
+            };
+            handle_card_activate(
+                &menu_cache,
+                &menu_url,
+                &menu_identity,
+                &menu_ids,
+                0,
+                &menu_client,
+                &menu_token,
+                &menu_open,
+                bounds,
+                focus_ref,
+            );
+        }),
+        Rc::new(move || {
+            !can_open_cache
+                .original_download_state(&can_open_att)
+                .is_expired()
+        }),
+        None,
+    );
+
     outer_overlay
 }
 
@@ -1152,6 +1466,10 @@ struct DeckRuntime {
     failed_ids: RefCell<HashMap<String, bool>>,
     drag_dx: Cell<f64>,
     drag_lock: Cell<PhotoStackDragLock>,
+    drag_committed: Cell<bool>,
+    drag_suppressed: Cell<bool>,
+    wheel_accum: RefCell<PhotoStackWheelAccumulator>,
+    epoch_start: Instant,
     card_w: i32,
     card_h: i32,
     reduced_motion: bool,
@@ -1306,6 +1624,10 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         failed_ids: RefCell::new(HashMap::new()),
         drag_dx: Cell::new(0.0),
         drag_lock: Cell::new(PhotoStackDragLock::Undecided),
+        drag_committed: Cell::new(false),
+        drag_suppressed: Cell::new(false),
+        wheel_accum: RefCell::new(PhotoStackWheelAccumulator::default()),
+        epoch_start: Instant::now(),
         card_w,
         card_h,
         reduced_motion,
@@ -1601,6 +1923,78 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         });
         tile.add_controller(key_t);
 
+        let rt_tm_copy = Rc::downgrade(&runtime);
+        let rt_tm_can_copy = Rc::downgrade(&runtime);
+        let rt_tm_open = Rc::downgrade(&runtime);
+        let rt_tm_can_open = Rc::downgrade(&runtime);
+        let rt_tm_mode_get = Rc::downgrade(&runtime);
+        let rt_tm_mode_set = Rc::downgrade(&runtime);
+        let att_tm_copy = att_id.clone();
+        let att_tm_can = att_id.clone();
+        let att_tm_open = att_id.clone();
+        let tile_weak_ctx = tile.downgrade();
+        attach_media_context_menu(
+            &tile_outer,
+            Rc::new(move || {
+                let rt = rt_tm_copy.upgrade()?;
+                let still = rt.textures.borrow().get(&att_tm_copy).cloned();
+                load_best_copy_texture(&rt.cache, &att_tm_copy, still)
+            }),
+            Rc::new(move || {
+                let Some(rt) = rt_tm_can_copy.upgrade() else {
+                    return false;
+                };
+                let st = rt.cache.original_download_state(&att_tm_can);
+                !st.is_expired()
+                    && (matches!(st, OriginalDownloadState::Ready(_))
+                        || rt.textures.borrow().contains_key(&att_tm_can))
+            }),
+            Rc::new(move || {
+                let Some(rt) = rt_tm_open.upgrade() else {
+                    return;
+                };
+                let (bounds, focus_ref) = if let Some(btn) = tile_weak_ctx.upgrade() {
+                    let b = rt
+                        .window_weak
+                        .upgrade()
+                        .and_then(|w| widget_bounds_in_window(&btn, &w));
+                    (b, Some(btn.upcast::<gtk::Widget>().downgrade()))
+                } else {
+                    (None, None)
+                };
+                handle_card_activate(
+                    &rt.cache,
+                    &rt.server_url,
+                    &rt.identity,
+                    &rt.attachment_ids,
+                    idx,
+                    &rt.api_client,
+                    &rt.bearer_token,
+                    &rt.on_open,
+                    bounds,
+                    focus_ref,
+                );
+            }),
+            Rc::new(move || {
+                rt_tm_can_open
+                    .upgrade()
+                    .is_some_and(|rt| !rt.cache.original_download_state(&att_tm_open).is_expired())
+            }),
+            Some((
+                Rc::new(move || {
+                    rt_tm_mode_get
+                        .upgrade()
+                        .map(|rt| rt.state.borrow().mode())
+                        .unwrap_or(PhotoStackMode::Grid)
+                }),
+                Rc::new(move || {
+                    if let Some(rt) = rt_tm_mode_set.upgrade() {
+                        toggle_stack_mode(&rt);
+                    }
+                }),
+            )),
+        );
+
         let col = (idx % 2) as i32;
         let row = (idx / 2) as i32;
         grid.attach(&tile_outer, col, row, 1, 1);
@@ -1814,33 +2208,66 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         stop_deck_live_playback(&rt_destroy);
     });
 
-    // Drag-to-cycle gesture on the fanned deck with direction lock and timeline
-    // swipe-for-timestamp deconfliction.
+    // Drag-to-cycle gesture in CAPTURE phase on the fanned deck so drags started
+    // directly on the top `gtk::Button` card smoothly flip the deck and cancel
+    // child click events (preventing unintended Quick Look opens on release).
     let drag = gtk::GestureDrag::new();
+    drag.set_propagation_phase(gtk::PropagationPhase::Capture);
     let rt_drag_begin = Rc::clone(&runtime);
-    drag.connect_drag_begin(move |_, _, _| {
+    drag.connect_drag_begin(move |gesture, start_x, start_y| {
         rt_drag_begin.drag_lock.set(PhotoStackDragLock::Undecided);
+        rt_drag_begin.drag_committed.set(false);
+        rt_drag_begin.drag_suppressed.set(false);
+        let hit_overlay_control = rt_drag_begin
+            .stack_root_weak
+            .upgrade()
+            .zip(rt_drag_begin.deck_fixed_weak.upgrade())
+            .and_then(|(root, fixed)| {
+                let picked = root.pick(start_x, start_y, gtk::PickFlags::DEFAULT)?;
+                Some(is_drag_started_on_overlay_control(
+                    &picked,
+                    fixed.upcast_ref::<gtk::Widget>(),
+                    root.upcast_ref::<gtk::Widget>(),
+                ))
+            })
+            .unwrap_or(false);
+        if hit_overlay_control {
+            rt_drag_begin.drag_suppressed.set(true);
+            gesture.set_state(gtk::EventSequenceState::Denied);
+            return;
+        }
         if let Some(ref cb) = rt_drag_begin.on_drag_active {
             cb(true);
         }
     });
     let rt_drag_upd = Rc::clone(&runtime);
-    drag.connect_drag_update(move |_, offset_x, offset_y| {
+    drag.connect_drag_update(move |gesture, offset_x, offset_y| {
+        if rt_drag_upd.drag_suppressed.get() {
+            return;
+        }
         let mut lock = rt_drag_upd.drag_lock.get();
         if lock == PhotoStackDragLock::Undecided {
             lock = classify_photo_stack_drag(offset_x, offset_y);
             rt_drag_upd.drag_lock.set(lock);
         }
         if lock == PhotoStackDragLock::Horizontal {
+            rt_drag_upd.drag_committed.set(true);
+            gesture.set_state(gtk::EventSequenceState::Claimed);
             rt_drag_upd.drag_dx.set(offset_x);
             render_deck(&rt_drag_upd);
         }
     });
     let rt_drag_end = Rc::clone(&runtime);
     drag.connect_drag_end(move |_, offset_x, offset_y| {
+        let suppressed = rt_drag_end.drag_suppressed.replace(false);
         let lock = rt_drag_end.drag_lock.replace(PhotoStackDragLock::Undecided);
+        let committed = rt_drag_end.drag_committed.replace(false);
         rt_drag_end.drag_dx.set(0.0);
-        if lock == PhotoStackDragLock::Horizontal
+        if suppressed {
+            return;
+        }
+        if committed
+            || lock == PhotoStackDragLock::Horizontal
             || (lock == PhotoStackDragLock::Undecided && offset_x.abs() > offset_y.abs() * 0.9)
         {
             let mut st = rt_drag_end.state.borrow_mut();
@@ -1854,7 +2281,9 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     });
     let rt_drag_cancel = Rc::clone(&runtime);
     drag.connect_cancel(move |_, _| {
+        rt_drag_cancel.drag_suppressed.set(false);
         rt_drag_cancel.drag_lock.set(PhotoStackDragLock::Undecided);
+        rt_drag_cancel.drag_committed.set(false);
         rt_drag_cancel.drag_dx.set(0.0);
         if let Some(ref cb) = rt_drag_cancel.on_drag_active {
             cb(false);
@@ -1863,23 +2292,104 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     });
     stack_overlay.add_controller(drag);
 
-    // Horizontal discrete scroll cycles cards one at a time.
+    // Horizontal & vertical wheel + smooth trackpad deltas cycle cards with debounce.
     let scroll = gtk::EventControllerScroll::new(
-        gtk::EventControllerScrollFlags::HORIZONTAL | gtk::EventControllerScrollFlags::DISCRETE,
+        gtk::EventControllerScrollFlags::HORIZONTAL | gtk::EventControllerScrollFlags::VERTICAL,
     );
     let rt_scroll = Rc::clone(&runtime);
-    scroll.connect_scroll(move |_, dx, _dy| {
-        if dx > 0.1 {
-            step_deck(&rt_scroll, 1);
-            glib::Propagation::Stop
-        } else if dx < -0.1 {
-            step_deck(&rt_scroll, -1);
+    scroll.connect_scroll(move |ctrl, dx, dy| {
+        let is_discrete = ctrl.unit() == gdk::ScrollUnit::Wheel;
+        let (norm_dx, norm_dy) = if !is_discrete && dx.abs().max(dy.abs()) > 4.0 {
+            (dx / 28.0, dy / 28.0)
+        } else {
+            (dx, dy)
+        };
+        let now_ms = rt_scroll.epoch_start.elapsed().as_millis() as u64;
+        if let Some(step) =
+            rt_scroll
+                .wheel_accum
+                .borrow_mut()
+                .feed(norm_dx, norm_dy, is_discrete, now_ms)
+        {
+            step_deck(&rt_scroll, step);
+            return glib::Propagation::Stop;
+        }
+        if norm_dx.abs() >= norm_dy.abs() && norm_dx.abs() > 0.01 {
             glib::Propagation::Stop
         } else {
             glib::Propagation::Proceed
         }
     });
+    let rt_scroll_end = Rc::clone(&runtime);
+    scroll.connect_scroll_end(move |_| {
+        rt_scroll_end.wheel_accum.borrow_mut().reset();
+    });
     stack_overlay.add_controller(scroll);
+
+    // Right-click context menu on the fanned deck.
+    let rt_sc_copy = Rc::downgrade(&runtime);
+    let rt_sc_can_copy = Rc::downgrade(&runtime);
+    let rt_sc_open = Rc::downgrade(&runtime);
+    let rt_sc_can_open = Rc::downgrade(&runtime);
+    let rt_sc_mode_get = Rc::downgrade(&runtime);
+    let rt_sc_mode_set = Rc::downgrade(&runtime);
+    attach_media_context_menu(
+        &stack_overlay,
+        Rc::new(move || {
+            let rt = rt_sc_copy.upgrade()?;
+            let mut st = rt.state.borrow_mut();
+            st.clamp_to(rt.attachment_ids.len());
+            let att_id = rt.attachment_ids.get(st.active_index())?.clone();
+            drop(st);
+            let still = rt.textures.borrow().get(&att_id).cloned();
+            load_best_copy_texture(&rt.cache, &att_id, still)
+        }),
+        Rc::new(move || {
+            let Some(rt) = rt_sc_can_copy.upgrade() else {
+                return false;
+            };
+            let mut st = rt.state.borrow_mut();
+            st.clamp_to(rt.attachment_ids.len());
+            let Some(att_id) = rt.attachment_ids.get(st.active_index()).cloned() else {
+                return false;
+            };
+            drop(st);
+            let dl_st = rt.cache.original_download_state(&att_id);
+            !dl_st.is_expired()
+                && (matches!(dl_st, OriginalDownloadState::Ready(_))
+                    || rt.textures.borrow().contains_key(&att_id))
+        }),
+        Rc::new(move || {
+            if let Some(rt) = rt_sc_open.upgrade() {
+                open_active_card_gallery(&rt);
+            }
+        }),
+        Rc::new(move || {
+            let Some(rt) = rt_sc_can_open.upgrade() else {
+                return false;
+            };
+            let mut st = rt.state.borrow_mut();
+            st.clamp_to(rt.attachment_ids.len());
+            let Some(att_id) = rt.attachment_ids.get(st.active_index()).cloned() else {
+                return false;
+            };
+            drop(st);
+            !rt.cache.original_download_state(&att_id).is_expired()
+        }),
+        Some((
+            Rc::new(move || {
+                rt_sc_mode_get
+                    .upgrade()
+                    .map(|rt| rt.state.borrow().mode())
+                    .unwrap_or(PhotoStackMode::Stack)
+            }),
+            Rc::new(move || {
+                if let Some(rt) = rt_sc_mode_set.upgrade() {
+                    toggle_stack_mode(&rt);
+                }
+            }),
+        )),
+    );
 
     // Keyboard shortcuts on focused stack: Left / Right / Space.
     let key_ctrl = gtk::EventControllerKey::new();
@@ -2054,6 +2564,9 @@ fn build_stack_card_button(
         let Some(rt) = rt_weak.upgrade() else {
             return;
         };
+        if rt.drag_committed.replace(false) {
+            return;
+        }
         if is_top {
             open_active_card_gallery(&rt);
         } else {

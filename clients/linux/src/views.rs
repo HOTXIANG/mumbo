@@ -61,24 +61,26 @@ use crate::attachments::{
     PENDING_TILE_MAX_HEIGHT, PENDING_TILE_MAX_WIDTH,
 };
 use crate::chat_presentation::{
-    chat_mention_pref_label, classify_message_positions, decide_clipboard_paste,
-    decide_composer_mention_key, default_sender_pill_metrics, dm_action_label,
-    dm_back_to_channel_label, dm_empty_inbox_label, dm_empty_thread_title, dm_ignored_label,
-    dm_new_title, dm_no_matching_people_label, dm_online_label, dm_privacy_footer_label,
-    dm_search_placeholder, dm_section_title, dm_unread_a11y_label, filter_dm_picker_users,
-    format_dm_preview, format_dm_relative_time, format_time_separator_label, format_unread_badge,
-    is_message_mentioning_user, mention_all_subtitle, mention_badge_a11y_label,
+    chat_mention_pref_label, classify_message_positions, compute_scroll_edge_fade,
+    decide_clipboard_paste, decide_composer_mention_key, default_sender_pill_metrics,
+    dm_action_label, dm_back_to_channel_label, dm_empty_inbox_label, dm_empty_thread_title,
+    dm_ignored_label, dm_new_title, dm_no_matching_people_label, dm_online_label,
+    dm_privacy_footer_label, dm_search_placeholder, dm_section_title, dm_unread_a11y_label,
+    filter_dm_picker_users, format_dm_preview, format_dm_relative_time,
+    format_time_separator_label, format_unread_badge, is_message_mentioning_user,
+    max_bubble_width_for_hover, mention_all_subtitle, mention_badge_a11y_label,
     partition_image_filenames, paste_rejection_message, resolve_delivery_caption_with_receipts,
-    should_allow_timeline_timestamp_swipe, should_show_scroll_to_bottom, should_show_send_button,
-    should_show_time_separator, tokenize_message_mentions, typing_accessibility_summary,
-    typing_dot_offset, typing_dot_opacity, BubblePosition, ComposerKeyAction,
-    MentionAutocompleteState, MentionToken, MentionUserInfo, PasteDecision, DM_BADGE_HEIGHT,
-    DM_BADGE_MIN_WIDTH, DM_EMPTY_AVATAR_SIZE, DM_HEADER_AVATAR_SIZE, DM_HEADER_HEIGHT,
-    DM_ONLINE_DOT_SIZE, DM_PICKER_AVATAR_SIZE, DM_PICKER_MAX_HEIGHT, DM_PICKER_ROW_HEIGHT,
-    DM_PICKER_WIDTH, DM_ROW_AVATAR_SIZE, DM_SECTION_HEADER_HEIGHT, MENTION_BADGE_HEIGHT,
+    should_show_scroll_to_bottom, should_show_send_button, should_show_time_separator,
+    tokenize_message_mentions, typing_accessibility_summary, typing_dot_offset, typing_dot_opacity,
+    BubblePosition, ComposerKeyAction, MentionAutocompleteState, MentionToken, MentionUserInfo,
+    PasteDecision, TimelineSwipeLatch, DM_BADGE_HEIGHT, DM_BADGE_MIN_WIDTH, DM_EMPTY_AVATAR_SIZE,
+    DM_HEADER_AVATAR_SIZE, DM_HEADER_HEIGHT, DM_ONLINE_DOT_SIZE, DM_PICKER_AVATAR_SIZE,
+    DM_PICKER_MAX_HEIGHT, DM_PICKER_ROW_HEIGHT, DM_PICKER_WIDTH, DM_ROW_AVATAR_SIZE,
+    DM_SECTION_HEADER_HEIGHT, HOVER_TIMESTAMP_DWELL_MS, MENTION_BADGE_HEIGHT,
     MENTION_BADGE_MIN_WIDTH, MENTION_POPOVER_AVATAR_SIZE, MENTION_POPOVER_BOTTOM_SPACING,
-    MENTION_POPOVER_MAX_HEIGHT, PROFILE_POPOVER_WIDTH, SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT,
-    TAIL_WIDTH, TYPING_DOT_DIAMETER, TYPING_DOT_SPACING,
+    MENTION_POPOVER_MAX_HEIGHT, PROFILE_POPOVER_WIDTH, SCROLL_EDGE_FADE_BAND_PX,
+    SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX, SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT, TAIL_WIDTH,
+    TYPING_DOT_DIAMETER, TYPING_DOT_SPACING,
 };
 use crate::hotkey::{PttReleaseReason, PttSource};
 use crate::image_gallery::{
@@ -338,8 +340,9 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 
 .mumbo-audio-pill {
-    border-radius: 999px;
-    padding: 2px 6px;
+    min-height: 36px;
+    border-radius: 18px;
+    padding: 0;
 }
 .mumbo-dark .mumbo-audio-pill {
     background-color: rgba(255, 255, 255, 0.08);
@@ -351,10 +354,10 @@ const NEOMUMBLE_CSS: &str = r#"
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
 }
 .mumbo-audio-btn {
-    min-width: 40px;
-    min-height: 28px;
-    border-radius: 999px;
-    padding: 0 8px;
+    min-width: 36px;
+    min-height: 36px;
+    border-radius: 18px;
+    padding: 0;
 }
 .mumbo-btn-muted {
     background-color: rgba(255, 149, 0, 0.24);
@@ -364,16 +367,16 @@ const NEOMUMBLE_CSS: &str = r#"
     background-color: rgba(255, 59, 48, 0.24);
     color: #ff3b30;
 }
-/* Icon-only red hangup inside #474 minimal 3-button audio pill (zero solid capsule) */
+/* Icon-only red hangup inside concentric 3-button audio pill (Deafen | Mute | Leave) */
 .mumbo-leave-icon-btn {
     background: none;
     background-color: transparent;
     border: none;
     box-shadow: none;
-    border-radius: 999px;
-    min-width: 28px;
-    min-height: 28px;
-    padding: 0 6px;
+    border-radius: 18px;
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0;
 }
 .mumbo-light .mumbo-leave-icon-btn {
     color: #ff3b30;
@@ -440,14 +443,18 @@ const NEOMUMBLE_CSS: &str = r#"
     background-color: #636366;
 }
 .mumbo-sender-avatar-local {
-    background-color: #0066cc;
+    background-color: #0070b8;
     color: #ffffff;
 }
 .mumbo-light .mumbo-sender-name-local {
-    color: #0066cc;
+    color: #0070b8;
 }
 .mumbo-dark .mumbo-sender-name-local {
-    color: #66b2ff;
+    color: #00e5ff;
+}
+.mumbo-sender-pill-btn {
+    min-height: 24px;
+    box-shadow: none;
 }
 .mumbo-sender-time {
     color: alpha(@window_fg_color, 0.58);
@@ -721,22 +728,22 @@ const NEOMUMBLE_CSS: &str = r#"
     min-width: 18px;
     min-height: 18px;
     border-radius: 999px;
-    padding: 1px 6px;
-    font-size: 11px;
+    padding: 0 5px;
+    font-size: 10px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
-    background-color: #0066cc;
+    background-color: #ff3b30;
     color: #ffffff;
 }
 .mumbo-plus-badge {
-    min-width: 15px;
-    min-height: 15px;
+    min-width: 16px;
+    min-height: 16px;
     border-radius: 999px;
     padding: 0 4px;
     font-size: 9px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
-    background-color: #0066cc;
+    background-color: #ff3b30;
     color: #ffffff;
 }
 /* Spring-like message entrance motion (degrades to opacity fade under reduced motion) */
@@ -1883,11 +1890,14 @@ struct Widgets {
     messages_box: gtk::Box,
     messages_scroll: gtk::ScrolledWindow,
     scroll_to_bottom_btn: gtk::Button,
+    scroll_to_bottom_wrap: gtk::Overlay,
+    scroll_to_bottom_badge: gtk::Label,
     typing_container: gtk::Box,
     typing_dots_area: gtk::DrawingArea,
     typing_caption_label: gtk::Label,
     pending_attachments_box: gtk::Box,
     pending_attachments_scroll: gtk::ScrolledWindow,
+    pending_attachments_fade: gtk::Overlay,
     composer_capsule: gtk::Box,
     composer_plus_badge: gtk::Label,
     composer_plus_streams_item: gtk::Button,
@@ -1977,6 +1987,7 @@ struct UiContext {
     last_dm_history_peer: RefCell<Option<String>>,
     last_rendered_dm_peer: RefCell<Option<String>>,
     photo_stack_interaction_lock: Rc<Cell<bool>>,
+    active_photo_stack_widgets: RefCell<Vec<glib::WeakRef<gtk::Widget>>>,
     syncing_audio: RefCell<bool>,
     syncing_mixer: Cell<bool>,
     quitting: Cell<bool>,
@@ -1997,10 +2008,177 @@ struct UiContext {
     typing_phase_start: Cell<Option<i64>>,
     search_state: RefCell<SidebarSearchState>,
     search_pull_accum: Cell<f64>,
+    search_clock_origin: Instant,
     move_password_tx: mpsc::Sender<MovePasswordPrompt>,
     move_password_rx: RefCell<mpsc::Receiver<MovePasswordPrompt>>,
     #[cfg(debug_assertions)]
     _mcp_bridge: RefCell<Option<mumbo_core::mcp_http::McpHttpBridgeHandle>>,
+}
+
+#[derive(Clone, Copy)]
+enum ScrollEdgeOrientation {
+    Vertical,
+    Horizontal,
+}
+
+/// Wraps a `gtk::ScrolledWindow` in a `gtk::Overlay` with soft Cairo scroll-edge
+/// fade masks (`#549` parity) ramping smoothly to strictly `0.0` at exact edges
+/// and hidden when empty / non-scrollable.
+fn wrap_with_scroll_edge_fade(
+    scroller: &gtk::ScrolledWindow,
+    orientation: ScrollEdgeOrientation,
+    has_content: Rc<dyn Fn() -> bool>,
+) -> gtk::Overlay {
+    let overlay = gtk::Overlay::new();
+    match orientation {
+        ScrollEdgeOrientation::Vertical => overlay.set_vexpand(true),
+        ScrollEdgeOrientation::Horizontal => overlay.set_hexpand(true),
+    }
+    overlay.set_child(Some(scroller));
+
+    let band = match orientation {
+        ScrollEdgeOrientation::Vertical => SCROLL_EDGE_FADE_BAND_PX,
+        ScrollEdgeOrientation::Horizontal => SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX,
+    };
+
+    let make_edge = |is_start: bool| {
+        let area = gtk::DrawingArea::new();
+        area.set_can_target(false);
+        area.set_focusable(false);
+        match orientation {
+            ScrollEdgeOrientation::Vertical => {
+                area.set_content_height(band as i32);
+                area.set_hexpand(true);
+                area.set_valign(if is_start {
+                    gtk::Align::Start
+                } else {
+                    gtk::Align::End
+                });
+            }
+            ScrollEdgeOrientation::Horizontal => {
+                area.set_content_width(band as i32);
+                area.set_vexpand(true);
+                area.set_halign(if is_start {
+                    gtk::Align::Start
+                } else {
+                    gtk::Align::End
+                });
+            }
+        }
+        let sc_weak = scroller.downgrade();
+        let content_fn = Rc::clone(&has_content);
+        area.set_draw_func(move |_a, cr, w, h| {
+            if !content_fn() {
+                return;
+            }
+            let Some(sc) = sc_weak.upgrade() else {
+                return;
+            };
+            let adj = match orientation {
+                ScrollEdgeOrientation::Vertical => sc.vadjustment(),
+                ScrollEdgeOrientation::Horizontal => sc.hadjustment(),
+            };
+            let opacities = compute_scroll_edge_fade(
+                adj.value(),
+                adj.lower(),
+                adj.upper(),
+                adj.page_size(),
+                band,
+                true,
+            );
+            let strength = if is_start {
+                opacities.start
+            } else {
+                opacities.end
+            };
+            if strength <= 0.0 {
+                return;
+            }
+            let is_dark = sc
+                .root()
+                .map(|r| r.upcast::<gtk::Widget>())
+                .map(|w| {
+                    if w.has_css_class("mumbo-dark") {
+                        true
+                    } else if w.has_css_class("mumbo-light") {
+                        false
+                    } else {
+                        adw::StyleManager::default().is_dark()
+                    }
+                })
+                .unwrap_or_else(|| adw::StyleManager::default().is_dark());
+            let (r, g, b) = if is_dark {
+                (0.086, 0.086, 0.094)
+            } else {
+                (0.961, 0.961, 0.969)
+            };
+            let wf = f64::from(w);
+            let hf = f64::from(h);
+            let grad = match (orientation, is_start) {
+                (ScrollEdgeOrientation::Vertical, true) => {
+                    cairo::LinearGradient::new(0.0, 0.0, 0.0, hf)
+                }
+                (ScrollEdgeOrientation::Vertical, false) => {
+                    cairo::LinearGradient::new(0.0, hf, 0.0, 0.0)
+                }
+                (ScrollEdgeOrientation::Horizontal, true) => {
+                    cairo::LinearGradient::new(0.0, 0.0, wf, 0.0)
+                }
+                (ScrollEdgeOrientation::Horizontal, false) => {
+                    cairo::LinearGradient::new(wf, 0.0, 0.0, 0.0)
+                }
+            };
+            grad.add_color_stop_rgba(0.0, r, g, b, 0.88 * strength);
+            grad.add_color_stop_rgba(1.0, r, g, b, 0.0);
+            let _ = cr.set_source(&grad);
+            cr.rectangle(0.0, 0.0, wf, hf);
+            let _ = cr.fill();
+        });
+        area
+    };
+
+    let start_edge = make_edge(true);
+    let end_edge = make_edge(false);
+    overlay.add_overlay(&start_edge);
+    overlay.add_overlay(&end_edge);
+
+    let adj = match orientation {
+        ScrollEdgeOrientation::Vertical => scroller.vadjustment(),
+        ScrollEdgeOrientation::Horizontal => scroller.hadjustment(),
+    };
+    let s1 = start_edge.downgrade();
+    let e1 = end_edge.downgrade();
+    let queue_pair = move || {
+        if let Some(a) = s1.upgrade() {
+            a.queue_draw();
+        }
+        if let Some(a) = e1.upgrade() {
+            a.queue_draw();
+        }
+    };
+    let qp2 = queue_pair.clone();
+    adj.connect_value_changed(move |_| queue_pair());
+    adj.connect_changed(move |_| qp2());
+
+    overlay
+}
+
+fn has_active_bubble_text_selection(messages_box: &gtk::Box) -> bool {
+    let mut stack = vec![messages_box.clone().upcast::<gtk::Widget>()];
+    while let Some(node) = stack.pop() {
+        if let Some(lbl) = node.downcast_ref::<gtk::Label>() {
+            if lbl.is_selectable() && lbl.selection_bounds().is_some() {
+                return true;
+            }
+        }
+        let mut child = node.first_child();
+        while let Some(c) = child {
+            let next = c.next_sibling();
+            stack.push(c);
+            child = next;
+        }
+    }
+    false
 }
 
 /// Builds and presents the primary Mumbo GTK4 / libadwaita window with
@@ -2098,6 +2276,11 @@ pub fn build_main_window(app: &adw::Application) {
     welcome_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     welcome_scroll.set_vexpand(true);
     welcome_scroll.set_child(Some(&welcome_sidebar));
+    let welcome_fade = wrap_with_scroll_edge_fade(
+        &welcome_scroll,
+        ScrollEdgeOrientation::Vertical,
+        Rc::new(|| true),
+    );
 
     // Connected sidebar: hidden-by-default pull-to-reveal / Ctrl+F capsule search + channel tree.
     let search_entry = gtk::SearchEntry::new();
@@ -2174,9 +2357,23 @@ pub fn build_main_window(app: &adw::Application) {
     sidebar_tree_container.append(&dm_section_box);
 
     let channel_scroll = gtk::ScrolledWindow::new();
-    channel_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    channel_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::External);
     channel_scroll.set_vexpand(true);
     channel_scroll.set_child(Some(&sidebar_tree_container));
+    let channel_tree_fade_ref = channel_tree_box.downgrade();
+    let dm_list_fade_ref = dm_list_box.downgrade();
+    let channel_fade = wrap_with_scroll_edge_fade(
+        &channel_scroll,
+        ScrollEdgeOrientation::Vertical,
+        Rc::new(move || {
+            channel_tree_fade_ref
+                .upgrade()
+                .is_some_and(|b| b.first_child().is_some())
+                || dm_list_fade_ref
+                    .upgrade()
+                    .is_some_and(|b| b.first_child().is_some())
+        }),
+    );
 
     let new_channel_entry = gtk::Entry::new();
     new_channel_entry.set_placeholder_text(Some("New child channel…"));
@@ -2202,12 +2399,12 @@ pub fn build_main_window(app: &adw::Application) {
 
     let connected_sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
     connected_sidebar.append(&search_revealer);
-    connected_sidebar.append(&channel_scroll);
+    connected_sidebar.append(&channel_fade);
     connected_sidebar.append(&create_row);
     connected_sidebar.append(&ptt_button);
 
     let sidebar_stack = gtk::Stack::new();
-    sidebar_stack.add_named(&welcome_scroll, Some("welcome"));
+    sidebar_stack.add_named(&welcome_fade, Some("welcome"));
     sidebar_stack.add_named(&connected_sidebar, Some("channels"));
     sidebar_stack.set_visible_child_name("welcome");
 
@@ -2314,10 +2511,10 @@ pub fn build_main_window(app: &adw::Application) {
     leave_button.set_sensitive(false);
     leave_button.set_visible(false);
 
-    let audio_pill = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let audio_pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     audio_pill.add_css_class("mumbo-audio-pill");
-    audio_pill.append(&mute_button);
     audio_pill.append(&deafen_button);
+    audio_pill.append(&mute_button);
     audio_pill.append(&leave_button);
     audio_pill.set_visible(true);
     content_header.pack_end(&audio_pill);
@@ -2423,25 +2620,49 @@ pub fn build_main_window(app: &adw::Application) {
     messages_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     messages_scroll.set_vexpand(true);
     messages_scroll.set_child(Some(&messages_box));
+    let messages_box_fade_ref = messages_box.downgrade();
+    let messages_fade = wrap_with_scroll_edge_fade(
+        &messages_scroll,
+        ScrollEdgeOrientation::Vertical,
+        Rc::new(move || {
+            messages_box_fade_ref
+                .upgrade()
+                .is_some_and(|b| b.first_child().is_some())
+        }),
+    );
 
     let scroll_to_bottom_btn = gtk::Button::from_icon_name("go-down-symbolic");
     scroll_to_bottom_btn.add_css_class("flat");
     scroll_to_bottom_btn.add_css_class("mumbo-scroll-bottom-btn");
     scroll_to_bottom_btn
         .set_size_request(SCROLL_TO_BOTTOM_BUTTON_SIZE, SCROLL_TO_BOTTOM_BUTTON_SIZE);
-    scroll_to_bottom_btn.set_halign(gtk::Align::End);
-    scroll_to_bottom_btn.set_valign(gtk::Align::End);
-    scroll_to_bottom_btn.set_margin_end(18);
-    scroll_to_bottom_btn.set_margin_bottom(14);
+    scroll_to_bottom_btn.set_margin_top(4);
+    scroll_to_bottom_btn.set_margin_end(4);
     scroll_to_bottom_btn.set_tooltip_text(Some("Scroll to latest message"));
     scroll_to_bottom_btn
         .update_property(&[gtk::accessible::Property::Label("Scroll to latest message")]);
-    scroll_to_bottom_btn.set_visible(false);
+
+    let scroll_to_bottom_badge = gtk::Label::new(None);
+    scroll_to_bottom_badge.add_css_class("mumbo-unread-badge");
+    scroll_to_bottom_badge.set_halign(gtk::Align::End);
+    scroll_to_bottom_badge.set_valign(gtk::Align::Start);
+    scroll_to_bottom_badge.set_can_target(false);
+    scroll_to_bottom_badge.set_visible(false);
+
+    let scroll_to_bottom_wrap = gtk::Overlay::new();
+    scroll_to_bottom_wrap.set_halign(gtk::Align::End);
+    scroll_to_bottom_wrap.set_valign(gtk::Align::End);
+    scroll_to_bottom_wrap.set_margin_end(14);
+    scroll_to_bottom_wrap.set_margin_bottom(14);
+    scroll_to_bottom_wrap.set_child(Some(&scroll_to_bottom_btn));
+    scroll_to_bottom_wrap.add_overlay(&scroll_to_bottom_badge);
+    scroll_to_bottom_wrap.set_clip_overlay(&scroll_to_bottom_badge, false);
+    scroll_to_bottom_wrap.set_visible(false);
 
     let messages_overlay = gtk::Overlay::new();
     messages_overlay.set_vexpand(true);
-    messages_overlay.set_child(Some(&messages_scroll));
-    messages_overlay.add_overlay(&scroll_to_bottom_btn);
+    messages_overlay.set_child(Some(&messages_fade));
+    messages_overlay.add_overlay(&scroll_to_bottom_wrap);
 
     let typing_dots_area = gtk::DrawingArea::new();
     let dots_w = (TYPING_DOT_DIAMETER * 3.0 + TYPING_DOT_SPACING * 2.0 + 2.0).ceil() as i32;
@@ -2476,6 +2697,17 @@ pub fn build_main_window(app: &adw::Application) {
     pending_attachments_scroll.set_min_content_height(68);
     pending_attachments_scroll.set_child(Some(&pending_attachments_box));
     pending_attachments_scroll.set_visible(false);
+    let pending_box_fade_ref = pending_attachments_box.downgrade();
+    let pending_attachments_fade = wrap_with_scroll_edge_fade(
+        &pending_attachments_scroll,
+        ScrollEdgeOrientation::Horizontal,
+        Rc::new(move || {
+            pending_box_fade_ref
+                .upgrade()
+                .is_some_and(|b| b.first_child().is_some())
+        }),
+    );
+    pending_attachments_fade.set_visible(false);
 
     let plus_go_live_item = make_overflow_menu_button("Go Live…", false);
     let plus_send_image_item = make_overflow_menu_button("Send Image", false);
@@ -2613,7 +2845,7 @@ pub fn build_main_window(app: &adw::Application) {
     let composer_dock = gtk::Box::new(gtk::Orientation::Vertical, 0);
     composer_dock.add_css_class("mumbo-composer-dock");
     composer_dock.append(&mention_popover_card);
-    composer_dock.append(&pending_attachments_scroll);
+    composer_dock.append(&pending_attachments_fade);
     composer_dock.append(&composer_capsule);
 
     let voice_banner_icon = gtk::Image::from_icon_name("audio-input-microphone-symbolic");
@@ -2709,11 +2941,14 @@ pub fn build_main_window(app: &adw::Application) {
         messages_box,
         messages_scroll,
         scroll_to_bottom_btn,
+        scroll_to_bottom_wrap,
+        scroll_to_bottom_badge,
         typing_container,
         typing_dots_area,
         typing_caption_label,
         pending_attachments_box,
         pending_attachments_scroll,
+        pending_attachments_fade,
         composer_capsule,
         composer_plus_badge,
         composer_plus_streams_item,
@@ -2781,6 +3016,7 @@ pub fn build_main_window(app: &adw::Application) {
         last_dm_history_peer: RefCell::new(None),
         last_rendered_dm_peer: RefCell::new(None),
         photo_stack_interaction_lock: Rc::new(Cell::new(false)),
+        active_photo_stack_widgets: RefCell::new(Vec::new()),
         syncing_audio: RefCell::new(false),
         syncing_mixer: Cell::new(false),
         quitting: Cell::new(false),
@@ -2801,6 +3037,7 @@ pub fn build_main_window(app: &adw::Application) {
         typing_phase_start: Cell::new(None),
         search_state: RefCell::new(SidebarSearchState::default()),
         search_pull_accum: Cell::new(0.0),
+        search_clock_origin: Instant::now(),
         move_password_tx,
         move_password_rx: RefCell::new(move_password_rx),
         #[cfg(debug_assertions)]
@@ -3088,15 +3325,17 @@ pub fn build_main_window(app: &adw::Application) {
     install_blank_area_blur(&switch_status_bar, &window);
     install_blank_area_blur(&connected_sidebar, &window);
 
-    // Pull-to-reveal capsule search on channel sidebar overscroll / top wheel pull.
+    // Pull-to-reveal capsule search on channel sidebar overscroll / top wheel pull
+    // with 280ms transition cooldown preventing momentum bounce.
     {
         let ctx_ov = Rc::clone(&ctx);
         channel_scroll.connect_edge_overshot(move |_, pos| {
             if pos == gtk::PositionType::Top {
+                let now_ms = ctx_ov.search_clock_origin.elapsed().as_millis() as u64;
                 let changed = ctx_ov
                     .search_state
                     .borrow_mut()
-                    .reveal_from_pull(SIDEBAR_SEARCH_PULL_THRESHOLD_PX);
+                    .reveal_from_pull_at(SIDEBAR_SEARCH_PULL_THRESHOLD_PX, now_ms);
                 if changed {
                     sync_sidebar_search_visibility(&ctx_ov);
                 }
@@ -3110,27 +3349,30 @@ pub fn build_main_window(app: &adw::Application) {
             let Some(cs) = cs_weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            let now_ms = ctx_sc.search_clock_origin.elapsed().as_millis() as u64;
             let at_top = cs.vadjustment().value() <= 0.5;
             if at_top && dy < 0.0 {
-                let next_accum = ctx_sc.search_pull_accum.get() + (-dy) * 24.0;
+                let base = ctx_sc.search_pull_accum.get().max(0.0);
+                let next_accum = base + (-dy) * 24.0;
                 ctx_sc.search_pull_accum.set(next_accum);
                 let revealed = ctx_sc
                     .search_state
                     .borrow_mut()
-                    .reveal_from_pull(next_accum);
+                    .reveal_from_pull_at(next_accum, now_ms);
                 if revealed {
                     ctx_sc.search_pull_accum.set(0.0);
                     sync_sidebar_search_visibility(&ctx_sc);
                 }
             } else if dy > 0.0 {
-                ctx_sc.search_pull_accum.set(0.0);
-                let was_shown = ctx_sc.search_state.borrow().should_show();
-                let (is_empty, is_focused) = {
-                    let st = ctx_sc.search_state.borrow();
-                    (st.query.is_empty(), st.is_focused)
-                };
-                if was_shown && is_empty && !is_focused {
-                    ctx_sc.search_state.borrow_mut().dismiss_if_empty();
+                let base = ctx_sc.search_pull_accum.get().min(0.0);
+                let next_up = base - dy * 24.0;
+                ctx_sc.search_pull_accum.set(next_up);
+                let dismissed = ctx_sc
+                    .search_state
+                    .borrow_mut()
+                    .dismiss_from_pull_at(-next_up, now_ms);
+                if dismissed {
+                    ctx_sc.search_pull_accum.set(0.0);
                     sync_sidebar_search_visibility(&ctx_sc);
                 }
             }
@@ -3139,16 +3381,46 @@ pub fn build_main_window(app: &adw::Application) {
         channel_scroll.add_controller(scroll_ctrl);
     }
 
-    // Timeline left-swipe timestamp peek, strictly deconflicted against Photo Stack drags.
+    // Timeline left-swipe timestamp peek with start-point latch against Photo Stack
+    // bounding rects and active text selection on selectable message bubbles.
     {
         let swipe = gtk::GestureDrag::new();
+        let swipe_latch = Rc::new(RefCell::new(TimelineSwipeLatch::default()));
+        let latch_begin = Rc::clone(&swipe_latch);
+        let ctx_begin = Rc::clone(&ctx);
+        swipe.connect_drag_begin(move |_, start_x, start_y| {
+            latch_begin.borrow_mut().reset();
+            let inside_photo_stack = ctx_begin
+                .active_photo_stack_widgets
+                .borrow()
+                .iter()
+                .filter_map(|w| w.upgrade())
+                .any(|w| {
+                    widget_bounds_in_window(&w, &ctx_begin.widgets.messages_scroll).is_some_and(
+                        |(bx, by, bw, bh)| {
+                            start_x >= f64::from(bx)
+                                && start_x <= f64::from(bx + bw)
+                                && start_y >= f64::from(by)
+                                && start_y <= f64::from(by + bh)
+                        },
+                    )
+                });
+            let selecting_text = has_active_bubble_text_selection(&ctx_begin.widgets.messages_box);
+            let _ = latch_begin.borrow_mut().latch_start(
+                inside_photo_stack,
+                ctx_begin.photo_stack_interaction_lock.get(),
+                selecting_text,
+            );
+        });
+        let latch_upd = Rc::clone(&swipe_latch);
         let lock_upd = Rc::clone(&ctx.photo_stack_interaction_lock);
         let box_upd = ctx.widgets.messages_box.downgrade();
         swipe.connect_drag_update(move |_, offset_x, offset_y| {
             let Some(msg_box) = box_upd.upgrade() else {
                 return;
             };
-            if !should_allow_timeline_timestamp_swipe(lock_upd.get(), false) {
+            let allowed = latch_upd.borrow().current().unwrap_or(false) && !lock_upd.get();
+            if !allowed {
                 msg_box.remove_css_class("mumbo-timeline-reveal-time");
                 return;
             }
@@ -3158,14 +3430,18 @@ pub fn build_main_window(app: &adw::Application) {
                 msg_box.remove_css_class("mumbo-timeline-reveal-time");
             }
         });
+        let latch_end = Rc::clone(&swipe_latch);
         let box_end = ctx.widgets.messages_box.downgrade();
         swipe.connect_drag_end(move |_, _, _| {
+            latch_end.borrow_mut().reset();
             if let Some(msg_box) = box_end.upgrade() {
                 msg_box.remove_css_class("mumbo-timeline-reveal-time");
             }
         });
+        let latch_cancel = Rc::clone(&swipe_latch);
         let box_cancel = ctx.widgets.messages_box.downgrade();
         swipe.connect_cancel(move |_, _| {
+            latch_cancel.borrow_mut().reset();
             if let Some(msg_box) = box_cancel.upgrade() {
                 msg_box.remove_css_class("mumbo-timeline-reveal-time");
             }
@@ -3176,20 +3452,20 @@ pub fn build_main_window(app: &adw::Application) {
     // Floating glass scroll-to-bottom button visibility & click handler.
     {
         let adj = ctx.widgets.messages_scroll.vadjustment();
-        let btn_val = ctx.widgets.scroll_to_bottom_btn.downgrade();
+        let wrap_val = ctx.widgets.scroll_to_bottom_wrap.downgrade();
         adj.connect_value_changed(move |a| {
-            if let Some(btn) = btn_val.upgrade() {
-                btn.set_visible(should_show_scroll_to_bottom(
+            if let Some(w) = wrap_val.upgrade() {
+                w.set_visible(should_show_scroll_to_bottom(
                     a.upper(),
                     a.value(),
                     a.page_size(),
                 ));
             }
         });
-        let btn_chg = ctx.widgets.scroll_to_bottom_btn.downgrade();
+        let wrap_chg = ctx.widgets.scroll_to_bottom_wrap.downgrade();
         adj.connect_changed(move |a| {
-            if let Some(btn) = btn_chg.upgrade() {
-                btn.set_visible(should_show_scroll_to_bottom(
+            if let Some(w) = wrap_chg.upgrade() {
+                w.set_visible(should_show_scroll_to_bottom(
                     a.upper(),
                     a.value(),
                     a.page_size(),
@@ -5509,6 +5785,16 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
     scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     scroll.set_vexpand(true);
     scroll.set_child(Some(&tracks_box));
+    let tracks_fade_ref = tracks_box.downgrade();
+    let scroll_fade = wrap_with_scroll_edge_fade(
+        &scroll,
+        ScrollEdgeOrientation::Vertical,
+        Rc::new(move || {
+            tracks_fade_ref
+                .upgrade()
+                .is_some_and(|b| b.first_child().is_some())
+        }),
+    );
 
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.set_margin_start(16);
@@ -5524,7 +5810,7 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
     body.append(&error_banner);
-    body.append(&scroll);
+    body.append(&scroll_fade);
     body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     body.append(&footer);
 
@@ -7200,6 +7486,16 @@ fn open_move_participant_dialog(
     scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     scroll.set_vexpand(true);
     scroll.set_child(Some(&list_box));
+    let move_list_fade_ref = list_box.downgrade();
+    let move_scroll_fade = wrap_with_scroll_edge_fade(
+        &scroll,
+        ScrollEdgeOrientation::Vertical,
+        Rc::new(move || {
+            move_list_fade_ref
+                .upgrade()
+                .is_some_and(|b| b.first_child().is_some())
+        }),
+    );
 
     let populate = {
         let ctx_p = Rc::clone(ctx);
@@ -7282,7 +7578,7 @@ fn open_move_participant_dialog(
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
     body.append(&filter_entry);
-    body.append(&scroll);
+    body.append(&move_scroll_fade);
 
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
@@ -7473,6 +7769,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     while let Some(child) = ctx.widgets.messages_box.first_child() {
         ctx.widgets.messages_box.remove(&child);
     }
+    ctx.active_photo_stack_widgets.borrow_mut().clear();
 
     // Check `seen_message_ids` before clearing so only newly arriving messages animate.
     let dm_peer_now = snapshot
@@ -7649,25 +7946,10 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                     }
                     group.append(&header);
                 } else {
-                    // Concentric sender pill: D = H - 2p, equal top/bottom/outer-side inset (3px),
-                    // mirrored for outgoing/local messages.
+                    // Clickable concentric sender pill opening user profile inspector.
                     let metrics = default_sender_pill_metrics();
                     let avatar_px = metrics.avatar_diameter.round() as i32;
                     let pill = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-                    pill.add_css_class("mumbo-sender-pill");
-                    if msg.is_local {
-                        pill.add_css_class("mumbo-sender-pill-local");
-                    }
-                    pill.set_halign(if msg.is_local {
-                        gtk::Align::End
-                    } else {
-                        gtk::Align::Start
-                    });
-                    if msg.is_local {
-                        pill.set_margin_end(TAIL_WIDTH);
-                    } else {
-                        pill.set_margin_start(TAIL_WIDTH);
-                    }
 
                     let initial = msg
                         .sender_display_name
@@ -7702,17 +7984,44 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                         pill.append(&avatar_badge);
                         pill.append(&name_lbl);
                         pill.append(&time_lbl);
-                        if snapshot.local_identity.as_deref() != Some(msg.sender_identity.as_str())
-                        {
-                            attach_sender_dm_context_menu(
-                                ctx,
-                                &pill,
-                                &msg.sender_identity,
-                                &msg.sender_display_name,
-                            );
-                        }
                     }
-                    group.append(&pill);
+
+                    let pill_btn = gtk::Button::new();
+                    pill_btn.add_css_class("flat");
+                    pill_btn.add_css_class("mumbo-sender-pill");
+                    pill_btn.add_css_class("mumbo-sender-pill-btn");
+                    if msg.is_local {
+                        pill_btn.add_css_class("mumbo-sender-pill-local");
+                    }
+                    pill_btn.set_halign(if msg.is_local {
+                        gtk::Align::End
+                    } else {
+                        gtk::Align::Start
+                    });
+                    if msg.is_local {
+                        pill_btn.set_margin_end(TAIL_WIDTH);
+                    } else {
+                        pill_btn.set_margin_start(TAIL_WIDTH);
+                    }
+                    pill_btn.set_tooltip_text(Some("View user profile"));
+                    pill_btn.set_child(Some(&pill));
+                    let ctx_prof = Rc::clone(ctx);
+                    let sender_id = msg.sender_identity.clone();
+                    let sender_name = msg.sender_display_name.clone();
+                    pill_btn.connect_clicked(move |btn| {
+                        present_user_profile_popover(&ctx_prof, btn, &sender_id, &sender_name);
+                    });
+                    if !msg.is_local
+                        && snapshot.local_identity.as_deref() != Some(msg.sender_identity.as_str())
+                    {
+                        attach_sender_dm_context_menu(
+                            ctx,
+                            &pill_btn,
+                            &msg.sender_identity,
+                            &msg.sender_display_name,
+                        );
+                    }
+                    group.append(&pill_btn);
                 }
             }
 
@@ -7828,6 +8137,9 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                         );
                     },
                 );
+                let show_single_image_tail =
+                    valid_ids.len() == 1 && msg.body.is_empty() && position.shows_tail();
+                let is_multi_stack = valid_ids.len() >= 2;
                 let lock_slot = Rc::clone(&ctx.photo_stack_interaction_lock);
                 let media_group = build_media_group(
                     &ctx.widgets.window,
@@ -7840,6 +8152,8 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                         api_client,
                         bearer_token,
                         is_outgoing: msg.is_local,
+                        show_single_image_tail,
+                        is_rtl,
                         reduced_motion,
                         is_voice_active,
                         is_deafened,
@@ -7852,11 +8166,19 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                     },
                     on_open,
                 );
-                // Keep sender-edge spine aligned with text bubbles (reserve tailWidth).
-                if msg.is_local {
-                    media_group.set_margin_end(TAIL_WIDTH);
-                } else {
-                    media_group.set_margin_start(TAIL_WIDTH);
+                if is_multi_stack {
+                    ctx.active_photo_stack_widgets
+                        .borrow_mut()
+                        .push(media_group.clone().upcast::<gtk::Widget>().downgrade());
+                }
+                // Keep sender-edge spine aligned with text bubbles (reserve tailWidth
+                // unless `build_single_image_card` already reserved it for its gradient tail).
+                if !show_single_image_tail {
+                    if msg.is_local {
+                        media_group.set_margin_end(TAIL_WIDTH);
+                    } else {
+                        media_group.set_margin_start(TAIL_WIDTH);
+                    }
                 }
                 if msg.body.is_empty() && !msg.is_system {
                     if let Some(target) = inspected_target_for_message(msg) {
@@ -8051,16 +8373,41 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
 
     let prev_ch = ctx.last_rendered_channel_id.borrow().clone();
     let prev_count = ctx.last_message_count.get();
-    let should_scroll =
-        prev_ch != snapshot.selected_channel_id || snapshot.messages.len() > prev_count;
+    let is_channel_open = prev_ch != snapshot.selected_channel_id;
+    let should_scroll = is_channel_open || snapshot.messages.len() > prev_count;
     *ctx.last_rendered_channel_id.borrow_mut() = snapshot.selected_channel_id.clone();
     ctx.last_message_count.set(snapshot.messages.len());
 
+    // Update red circular unread badge overlay on `scroll_to_bottom_btn`.
+    let current_unread = snapshot
+        .selected_channel_id
+        .as_deref()
+        .map(|ch| snapshot.channel_unread_count(ch))
+        .unwrap_or(0);
+    if let Some(badge_text) = format_unread_badge(current_unread) {
+        ctx.widgets.scroll_to_bottom_badge.set_text(&badge_text);
+        ctx.widgets.scroll_to_bottom_badge.set_visible(true);
+    } else {
+        ctx.widgets.scroll_to_bottom_badge.set_visible(false);
+    }
+
     if should_scroll {
         let adj = ctx.widgets.messages_scroll.vadjustment();
-        glib::idle_add_local_once(move || {
-            adj.set_value(adj.upper());
-        });
+        if is_channel_open {
+            // Anchor cleanly to bottom without visible post-render scroll jump.
+            let target = (adj.upper() - adj.page_size()).max(0.0);
+            adj.set_value(target);
+            let adj_next = adj.clone();
+            glib::idle_add_local_once(move || {
+                let settled = (adj_next.upper() - adj_next.page_size()).max(0.0);
+                adj_next.set_value(settled);
+            });
+        } else {
+            glib::idle_add_local_once(move || {
+                let settled = (adj.upper() - adj.page_size()).max(0.0);
+                adj.set_value(settled);
+            });
+        }
     }
 }
 
@@ -8164,6 +8511,11 @@ fn build_message_bubble_row(
     bubble.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     bubble.set_selectable(true);
     bubble.set_xalign(0.0);
+    let viewport_w = ctx.widgets.messages_scroll.width();
+    if viewport_w > 120 {
+        let max_px = max_bubble_width_for_hover(viewport_w);
+        bubble.set_max_width_chars((max_px / 7).max(16));
+    }
 
     let has_structured_mentions =
         !msg.mention_identities.is_empty() || (!msg.is_direct && msg.mention_all);
@@ -8261,19 +8613,44 @@ fn build_message_bubble_row(
     }
 
     let motion = gtk::EventControllerMotion::new();
+    let hover_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let timer_enter = Rc::clone(&hover_timer);
     let row_enter = row.downgrade();
     motion.connect_enter(move |_, _, _| {
-        if let Some(r) = row_enter.upgrade() {
-            r.add_css_class("mumbo-msg-row-hovered");
+        if let Some(prev) = timer_enter.borrow_mut().take() {
+            prev.remove();
         }
+        let row_fire = row_enter.clone();
+        let timer_slot = Rc::clone(&timer_enter);
+        let id = glib::timeout_add_local_once(
+            Duration::from_millis(HOVER_TIMESTAMP_DWELL_MS),
+            move || {
+                let _ = timer_slot.borrow_mut().take();
+                if let Some(r) = row_fire.upgrade() {
+                    r.add_css_class("mumbo-msg-row-hovered");
+                }
+            },
+        );
+        *timer_enter.borrow_mut() = Some(id);
     });
+    let timer_leave = Rc::clone(&hover_timer);
     let row_leave = row.downgrade();
     motion.connect_leave(move |_| {
+        if let Some(prev) = timer_leave.borrow_mut().take() {
+            prev.remove();
+        }
         if let Some(r) = row_leave.upgrade() {
             r.remove_css_class("mumbo-msg-row-hovered");
         }
     });
     row.add_controller(motion);
+
+    let timer_unmap = Rc::clone(&hover_timer);
+    row.connect_unmap(move |_| {
+        if let Some(prev) = timer_unmap.borrow_mut().take() {
+            prev.remove();
+        }
+    });
 
     row
 }
@@ -8502,10 +8879,12 @@ fn rebuild_pending_attachments(ctx: &Rc<UiContext>) {
 
     if items.is_empty() {
         ctx.widgets.pending_attachments_scroll.set_visible(false);
+        ctx.widgets.pending_attachments_fade.set_visible(false);
         return;
     }
 
     ctx.widgets.pending_attachments_scroll.set_visible(true);
+    ctx.widgets.pending_attachments_fade.set_visible(true);
     for item in &items {
         let decoded_tex = if !item.compressed_bytes.is_empty() {
             texture_from_bytes(&item.compressed_bytes, Some(&item.mime_type))
@@ -9798,6 +10177,16 @@ fn open_reader_inspector_popover(
     scroll.set_min_content_width(POPOVER_WIDTH);
     scroll.set_max_content_height(POPOVER_MAX_HEIGHT);
     scroll.set_child(Some(&content_box));
+    let reader_box_fade_ref = content_box.downgrade();
+    let reader_scroll_fade = wrap_with_scroll_edge_fade(
+        &scroll,
+        ScrollEdgeOrientation::Vertical,
+        Rc::new(move || {
+            reader_box_fade_ref
+                .upgrade()
+                .is_some_and(|b| b.first_child().is_some())
+        }),
+    );
 
     // Anchor to `messages_scroll` (not the transient message/badge widget) so
     // incoming SSE `read_cursor_updated` rebuilds never close an open inspector.
@@ -9806,7 +10195,7 @@ fn open_reader_inspector_popover(
     if let Some((x, y, w, h)) = widget_bounds_in_window(anchor, &ctx.widgets.messages_scroll) {
         popover.set_pointing_to(Some(&gdk::Rectangle::new(x, y, w, h)));
     }
-    popover.set_child(Some(&scroll));
+    popover.set_child(Some(&reader_scroll_fade));
     popover.set_has_arrow(true);
 
     let inspected_slot = Rc::clone(&ctx.inspected_message);
@@ -11162,7 +11551,17 @@ fn rebuild_dm_picker_popover(ctx: &Rc<UiContext>, pop: &gtk::Popover) {
     scroll.set_max_content_height(DM_PICKER_MAX_HEIGHT - 96);
     scroll.set_propagate_natural_height(true);
     scroll.set_child(Some(&list_box));
-    body.append(&scroll);
+    let dm_picker_fade_ref = list_box.downgrade();
+    let dm_picker_scroll_fade = wrap_with_scroll_edge_fade(
+        &scroll,
+        ScrollEdgeOrientation::Vertical,
+        Rc::new(move || {
+            dm_picker_fade_ref
+                .upgrade()
+                .is_some_and(|b| b.first_child().is_some())
+        }),
+    );
+    body.append(&dm_picker_scroll_fade);
 
     let populate = {
         let ctx_p = Rc::clone(ctx);
