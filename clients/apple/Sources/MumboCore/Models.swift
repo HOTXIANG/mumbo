@@ -1266,6 +1266,8 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
     public let replyToID: String?
     public let treeRootID: String?
     public let attachmentIDs: [String]?
+    public let mentionIdentities: [String]?
+    public let mentionAll: Bool?
     public let createdAt: String
 
     enum CodingKeys: String, CodingKey {
@@ -1282,6 +1284,8 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
         case replyToID = "reply_to_id"
         case treeRootID = "tree_root_id"
         case attachmentIDs = "attachment_ids"
+        case mentionIdentities = "mention_identities"
+        case mentionAll = "mention_all"
         case createdAt = "created_at"
     }
 
@@ -1299,6 +1303,8 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
         replyToID: String? = nil,
         treeRootID: String? = nil,
         attachmentIDs: [String]? = nil,
+        mentionIdentities: [String]? = nil,
+        mentionAll: Bool? = nil,
         createdAt: String
     ) {
         self.id = id
@@ -1314,6 +1320,8 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
         self.replyToID = replyToID
         self.treeRootID = treeRootID
         self.attachmentIDs = attachmentIDs
+        self.mentionIdentities = mentionIdentities
+        self.mentionAll = mentionAll
         self.createdAt = createdAt
     }
 }
@@ -1326,6 +1334,8 @@ public struct CreateMessageRequest: Codable, Equatable, Sendable {
     public let format: MumboMessageFormat
     public let replyToID: String?
     public let attachmentIDs: [String]?
+    public let mentionIdentities: [String]?
+    public let mentionAll: Bool?
 
     enum CodingKeys: String, CodingKey {
         case clientMsgID = "client_msg_id"
@@ -1335,6 +1345,8 @@ public struct CreateMessageRequest: Codable, Equatable, Sendable {
         case format
         case replyToID = "reply_to_id"
         case attachmentIDs = "attachment_ids"
+        case mentionIdentities = "mention_identities"
+        case mentionAll = "mention_all"
     }
 
     public init(
@@ -1344,7 +1356,9 @@ public struct CreateMessageRequest: Codable, Equatable, Sendable {
         body: String,
         format: MumboMessageFormat = .plain,
         replyToID: String? = nil,
-        attachmentIDs: [String]? = nil
+        attachmentIDs: [String]? = nil,
+        mentionIdentities: [String]? = nil,
+        mentionAll: Bool? = nil
     ) {
         self.clientMsgID = clientMsgID
         self.senderIdentity = senderIdentity
@@ -1353,6 +1367,8 @@ public struct CreateMessageRequest: Codable, Equatable, Sendable {
         self.format = format
         self.replyToID = replyToID
         self.attachmentIDs = attachmentIDs
+        self.mentionIdentities = mentionIdentities
+        self.mentionAll = mentionAll
     }
 }
 
@@ -2689,6 +2705,8 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
     public let failureReason: String?
     public let kind: Kind
     public let attachmentIDs: [String]
+    public let mentionIdentities: [String]
+    public let mentionAll: Bool
     public let systemEventKey: String?
     public let sentAt: Date
 
@@ -2726,6 +2744,8 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         case failureReason
         case kind
         case attachmentIDs = "attachment_ids"
+        case mentionIdentities = "mention_identities"
+        case mentionAll = "mention_all"
         case systemEventKey
         case sentAt
     }
@@ -2746,6 +2766,8 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         failureReason: String? = nil,
         kind: Kind = .channel,
         attachmentIDs: [String] = [],
+        mentionIdentities: [String] = [],
+        mentionAll: Bool = false,
         systemEventKey: String? = nil,
         sentAt: Date = Date()
     ) {
@@ -2767,6 +2789,8 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         self.failureReason = failureReason
         self.kind = kind
         self.attachmentIDs = attachmentIDs
+        self.mentionIdentities = mentionIdentities
+        self.mentionAll = (kind == .directMessage) ? false : mentionAll
         self.systemEventKey = systemEventKey
         self.sentAt = sentAt
     }
@@ -2788,6 +2812,8 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         let failureReason = try container.decodeIfPresent(String.self, forKey: .failureReason)
         let kind = try container.decodeIfPresent(Kind.self, forKey: .kind) ?? .channel
         let attachmentIDs = try container.decodeIfPresent([String].self, forKey: .attachmentIDs) ?? []
+        let mentionIdentities = try container.decodeIfPresent([String].self, forKey: .mentionIdentities) ?? []
+        let mentionAll = try container.decodeIfPresent(Bool.self, forKey: .mentionAll) ?? false
         let systemEventKey = try container.decodeIfPresent(String.self, forKey: .systemEventKey)
         let sentAt = try container.decode(Date.self, forKey: .sentAt)
         self.init(
@@ -2806,6 +2832,8 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             failureReason: failureReason,
             kind: kind,
             attachmentIDs: attachmentIDs,
+            mentionIdentities: mentionIdentities,
+            mentionAll: mentionAll,
             systemEventKey: systemEventKey,
             sentAt: sentAt
         )
@@ -2828,6 +2856,8 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             failureReason: failureReason,
             kind: kind,
             attachmentIDs: attachmentIDs,
+            mentionIdentities: mentionIdentities,
+            mentionAll: mentionAll,
             systemEventKey: systemEventKey,
             sentAt: sentAt
         )
@@ -2842,6 +2872,7 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             }
             return senderName
         }()
+        let resolvedKind = Self.kind(for: serverMessage.scope)
         return MumboChatMessage(
             id: id,
             clientMsgID: serverMessage.clientMsgID,
@@ -2856,8 +2887,10 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             format: serverMessage.format,
             deliveryState: .sent,
             failureReason: nil,
-            kind: Self.kind(for: serverMessage.scope),
+            kind: resolvedKind,
             attachmentIDs: serverMessage.attachmentIDs ?? attachmentIDs,
+            mentionIdentities: serverMessage.mentionIdentities ?? mentionIdentities,
+            mentionAll: resolvedKind == .directMessage ? false : (serverMessage.mentionAll ?? mentionAll),
             systemEventKey: nil,
             sentAt: parsedDate
         )
@@ -2881,6 +2914,7 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             $0.isEmpty ? nil : $0
         } ?? defaultChannelID
         let parsedDate = parseISO8601Date(message.createdAt) ?? Date()
+        let resolvedKind = kind(for: message.scope)
         return MumboChatMessage(
             id: parsedUUID,
             clientMsgID: normalizedClientID.isEmpty ? parsedUUID.uuidString.lowercased() : normalizedClientID,
@@ -2895,8 +2929,10 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
             format: message.format,
             deliveryState: .sent,
             failureReason: nil,
-            kind: kind(for: message.scope),
+            kind: resolvedKind,
             attachmentIDs: message.attachmentIDs ?? [],
+            mentionIdentities: message.mentionIdentities ?? [],
+            mentionAll: resolvedKind == .directMessage ? false : (message.mentionAll ?? false),
             systemEventKey: nil,
             sentAt: parsedDate
         )
@@ -3162,6 +3198,7 @@ public enum MumboSystemEventSynthesizer {
 
 public struct MumboUnreadTracker: Equatable, Sendable {
     public private(set) var channelCounts: [String: Int] = [:]
+    public private(set) var channelMentionCounts: [String: Int] = [:]
     public private(set) var directPeerCounts: [String: Int] = [:]
 
     public init() {}
@@ -3172,6 +3209,10 @@ public struct MumboUnreadTracker: Equatable, Sendable {
 
     public func count(forChannel channelID: String) -> Int {
         channelCounts[channelID] ?? 0
+    }
+
+    public func mentionCount(forChannel channelID: String) -> Int {
+        channelMentionCounts[channelID] ?? 0
     }
 
     public func count(forDirectPeer peerID: String) -> Int {
@@ -3190,6 +3231,21 @@ public struct MumboUnreadTracker: Equatable, Sendable {
         }
         let next = (channelCounts[channelID] ?? 0) + 1
         channelCounts[channelID] = next
+        return next
+    }
+
+    @discardableResult
+    public mutating func recordChannelMention(
+        channelID: String,
+        isFocused: Bool,
+        isFromSelf: Bool,
+        isIgnored: Bool
+    ) -> Int {
+        guard !isFocused, !isFromSelf, !isIgnored else {
+            return channelMentionCounts[channelID] ?? 0
+        }
+        let next = (channelMentionCounts[channelID] ?? 0) + 1
+        channelMentionCounts[channelID] = next
         return next
     }
 
@@ -3217,6 +3273,15 @@ public struct MumboUnreadTracker: Equatable, Sendable {
         }
     }
 
+    public mutating func setChannelMentionCount(_ count: Int, for channelID: String) {
+        let clamped = max(0, count)
+        if clamped == 0 {
+            channelMentionCounts.removeValue(forKey: channelID)
+        } else {
+            channelMentionCounts[channelID] = clamped
+        }
+    }
+
     public mutating func setDirectPeerCount(_ count: Int, for peerID: String) {
         let clamped = max(0, count)
         if clamped == 0 {
@@ -3228,6 +3293,7 @@ public struct MumboUnreadTracker: Equatable, Sendable {
 
     public mutating func clearChannel(_ channelID: String) {
         channelCounts.removeValue(forKey: channelID)
+        channelMentionCounts.removeValue(forKey: channelID)
     }
 
     public mutating func clearDirectPeer(_ peerID: String) {
@@ -3236,6 +3302,7 @@ public struct MumboUnreadTracker: Equatable, Sendable {
 
     public mutating func reset() {
         channelCounts.removeAll()
+        channelMentionCounts.removeAll()
         directPeerCounts.removeAll()
     }
 }

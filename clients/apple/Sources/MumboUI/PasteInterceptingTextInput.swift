@@ -44,6 +44,10 @@ public enum MumboComposerKeyAction: Equatable, Sendable {
     case insertNewline
     case passThrough
     case dismissFocus
+    case moveSelectionUp
+    case moveSelectionDown
+    case acceptCompletion
+    case dismissCompletion
 }
 
 /// Stateless classifier for clipboard payloads, image `UTType` filtering, IME-safe key
@@ -192,11 +196,13 @@ public enum MumboPasteInspector {
         provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
     }
 
-    /// Determines how the composer handles the Return key, guarding active IME composition.
+    /// Determines how the composer handles the Return key, guarding active IME composition
+    /// and `@` mention autocomplete selection.
     public static func actionForReturnKey(
         hasMarkedText: Bool,
         shiftPressed: Bool,
-        optionPressed: Bool
+        optionPressed: Bool,
+        isMentionPopoverOpen: Bool = false
     ) -> MumboComposerKeyAction {
         if hasMarkedText {
             return .passThrough
@@ -204,16 +210,46 @@ public enum MumboPasteInspector {
         if shiftPressed || optionPressed {
             return .insertNewline
         }
+        if isMentionPopoverOpen {
+            return .acceptCompletion
+        }
         return .submit
+    }
+
+    /// Determines how the composer handles the Tab key when `@` autocomplete is visible.
+    public static func actionForTabKey(
+        hasMarkedText: Bool,
+        isMentionPopoverOpen: Bool
+    ) -> MumboComposerKeyAction {
+        if hasMarkedText || !isMentionPopoverOpen {
+            return .passThrough
+        }
+        return .acceptCompletion
+    }
+
+    /// Determines how the composer handles Up/Down arrow keys when `@` autocomplete is visible.
+    public static func actionForArrowKey(
+        isUp: Bool,
+        hasMarkedText: Bool,
+        isMentionPopoverOpen: Bool
+    ) -> MumboComposerKeyAction {
+        if hasMarkedText || !isMentionPopoverOpen {
+            return .passThrough
+        }
+        return isUp ? .moveSelectionUp : .moveSelectionDown
     }
 
     /// Determines how the composer handles the Escape key without disrupting IME or Quick Look.
     public static func actionForEscapeKey(
         hasMarkedText: Bool,
-        isQuickLookOpen: Bool
+        isQuickLookOpen: Bool,
+        isMentionPopoverOpen: Bool = false
     ) -> MumboComposerKeyAction {
         if hasMarkedText || isQuickLookOpen {
             return .passThrough
+        }
+        if isMentionPopoverOpen {
+            return .dismissCompletion
         }
         return .dismissFocus
     }
@@ -321,6 +357,8 @@ public struct PasteInterceptingTextInput {
     public let isEnabled: Bool
     @Binding public var isFocused: Bool
     public let isQuickLookOpen: Bool
+    public let isMentionPopoverOpen: Bool
+    public let pendingCaretUTF16Offset: Int?
     public let maxLines: Int
     public let minHeight: CGFloat
     public let accessibilityLabelText: String
@@ -329,6 +367,9 @@ public struct PasteInterceptingTextInput {
     public let onPasteImages: ([MumboPastedImage], Int) -> Void
     public let onPasteImageURLs: ([URL], Int) -> Void
     public let onDismissFocus: () -> Void
+    public let onCaretChange: ((Int) -> Void)?
+    public let onMentionKeyAction: ((MumboComposerKeyAction) -> Void)?
+    public let onConsumePendingCaret: (() -> Void)?
 
     public init(
         text: Binding<String>,
@@ -336,6 +377,8 @@ public struct PasteInterceptingTextInput {
         isEnabled: Bool,
         isFocused: Binding<Bool>,
         isQuickLookOpen: Bool = false,
+        isMentionPopoverOpen: Bool = false,
+        pendingCaretUTF16Offset: Int? = nil,
         maxLines: Int = 5,
         minHeight: CGFloat = 20,
         accessibilityLabel: String = "Message composer",
@@ -343,13 +386,18 @@ public struct PasteInterceptingTextInput {
         onSubmit: @escaping () -> Void,
         onPasteImages: @escaping ([MumboPastedImage], Int) -> Void,
         onPasteImageURLs: @escaping ([URL], Int) -> Void,
-        onDismissFocus: @escaping () -> Void = {}
+        onDismissFocus: @escaping () -> Void = {},
+        onCaretChange: ((Int) -> Void)? = nil,
+        onMentionKeyAction: ((MumboComposerKeyAction) -> Void)? = nil,
+        onConsumePendingCaret: (() -> Void)? = nil
     ) {
         self._text = text
         self.placeholder = placeholder
         self.isEnabled = isEnabled
         self._isFocused = isFocused
         self.isQuickLookOpen = isQuickLookOpen
+        self.isMentionPopoverOpen = isMentionPopoverOpen
+        self.pendingCaretUTF16Offset = pendingCaretUTF16Offset
         self.maxLines = max(1, maxLines)
         self.minHeight = max(16, minHeight)
         self.accessibilityLabelText = accessibilityLabel
@@ -358,6 +406,9 @@ public struct PasteInterceptingTextInput {
         self.onPasteImages = onPasteImages
         self.onPasteImageURLs = onPasteImageURLs
         self.onDismissFocus = onDismissFocus
+        self.onCaretChange = onCaretChange
+        self.onMentionKeyAction = onMentionKeyAction
+        self.onConsumePendingCaret = onConsumePendingCaret
     }
 }
 
@@ -475,10 +526,24 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
             context.coordinator.isUpdatingFromSwiftUI = true
             let selectedRange = textView.selectedRange()
             textView.string = text
-            let safeLocation = min(selectedRange.location, (text as NSString).length)
+            let targetLocation = pendingCaretUTF16Offset ?? selectedRange.location
+            let safeLocation = max(0, min(targetLocation, (text as NSString).length))
             textView.setSelectedRange(NSRange(location: safeLocation, length: 0))
             context.coordinator.isUpdatingFromSwiftUI = false
             textView.needsDisplay = true
+            if pendingCaretUTF16Offset != nil {
+                DispatchQueue.main.async { [weak coordinator = context.coordinator] in
+                    coordinator?.parent.onConsumePendingCaret?()
+                }
+            }
+        } else if let pending = pendingCaretUTF16Offset {
+            let safeLocation = max(0, min(pending, (textView.string as NSString).length))
+            if textView.selectedRange().location != safeLocation || textView.selectedRange().length != 0 {
+                textView.setSelectedRange(NSRange(location: safeLocation, length: 0))
+            }
+            DispatchQueue.main.async { [weak coordinator = context.coordinator] in
+                coordinator?.parent.onConsumePendingCaret?()
+            }
         }
 
         if textView.placeholderString != placeholder {
@@ -667,6 +732,9 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
             textView.isQuickLookOpenProvider = { [weak self] in
                 self?.parent.isQuickLookOpen ?? false
             }
+            textView.isMentionPopoverOpenProvider = { [weak self] in
+                self?.parent.isMentionPopoverOpen ?? false
+            }
             textView.onPasteImages = { [weak self] images, total in
                 self?.parent.onPasteImages(images, total)
             }
@@ -675,6 +743,11 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
             }
             textView.onSubmit = { [weak self] in
                 self?.parent.onSubmit()
+            }
+            textView.onMentionKeyAction = { [weak self] action in
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.onMentionKeyAction?(action)
+                }
             }
             textView.onDismissFocus = { [weak self] in
                 guard let self else { return }
@@ -729,9 +802,11 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
                 targetTextView.delegate = nil
                 targetTextView.capacityProvider = nil
                 targetTextView.isQuickLookOpenProvider = nil
+                targetTextView.isMentionPopoverOpenProvider = nil
                 targetTextView.onPasteImages = nil
                 targetTextView.onPasteImageURLs = nil
                 targetTextView.onSubmit = nil
+                targetTextView.onMentionKeyAction = nil
                 targetTextView.onDismissFocus = nil
                 targetTextView.onFocusChange = nil
             }
@@ -786,11 +861,27 @@ extension PasteInterceptingTextInput: NSViewRepresentable {
         public func textDidChange(_ notification: Notification) {
             guard !isUpdatingFromSwiftUI, let textView else { return }
             let updated = textView.string
+            let caret = textView.selectedRange().location
             if parent.text != updated {
                 parent.text = updated
             }
+            if let onCaretChange = parent.onCaretChange {
+                DispatchQueue.main.async {
+                    onCaretChange(caret)
+                }
+            }
             textView.needsDisplay = true
             scheduleVerticalScrollerUpdateIfNeeded()
+        }
+
+        public func textViewDidChangeSelection(_ notification: Notification) {
+            guard !isUpdatingFromSwiftUI, let textView else { return }
+            let caret = textView.selectedRange().location
+            if let onCaretChange = parent.onCaretChange {
+                DispatchQueue.main.async {
+                    onCaretChange(caret)
+                }
+            }
         }
     }
 }
@@ -799,9 +890,11 @@ final class PasteInterceptingNSTextView: NSTextView {
     var placeholderString: String = ""
     var capacityProvider: (() -> Int)?
     var isQuickLookOpenProvider: (() -> Bool)?
+    var isMentionPopoverOpenProvider: (() -> Bool)?
     var onPasteImages: (([MumboPastedImage], Int) -> Void)?
     var onPasteImageURLs: (([URL], Int) -> Void)?
     var onSubmit: (() -> Void)?
+    var onMentionKeyAction: ((MumboComposerKeyAction) -> Void)?
     var onDismissFocus: (() -> Void)?
     var onFocusChange: ((Bool) -> Void)?
 
@@ -878,21 +971,66 @@ final class PasteInterceptingNSTextView: NSTextView {
     }
 
     override func doCommand(by selector: Selector) {
+        let mentionOpen = isMentionPopoverOpenProvider?() ?? false
+        if selector == #selector(NSResponder.moveUp(_:)) {
+            let action = MumboPasteInspector.actionForArrowKey(
+                isUp: true,
+                hasMarkedText: hasMarkedText(),
+                isMentionPopoverOpen: mentionOpen
+            )
+            if action == .moveSelectionUp {
+                onMentionKeyAction?(action)
+                return
+            }
+            super.doCommand(by: selector)
+            return
+        }
+
+        if selector == #selector(NSResponder.moveDown(_:)) {
+            let action = MumboPasteInspector.actionForArrowKey(
+                isUp: false,
+                hasMarkedText: hasMarkedText(),
+                isMentionPopoverOpen: mentionOpen
+            )
+            if action == .moveSelectionDown {
+                onMentionKeyAction?(action)
+                return
+            }
+            super.doCommand(by: selector)
+            return
+        }
+
+        if selector == #selector(NSResponder.insertTab(_:)) {
+            let action = MumboPasteInspector.actionForTabKey(
+                hasMarkedText: hasMarkedText(),
+                isMentionPopoverOpen: mentionOpen
+            )
+            if action == .acceptCompletion {
+                onMentionKeyAction?(action)
+                return
+            }
+            super.doCommand(by: selector)
+            return
+        }
+
         if selector == #selector(NSResponder.insertNewline(_:)) {
             let flags = NSApp.currentEvent?.modifierFlags ?? []
             let action = MumboPasteInspector.actionForReturnKey(
                 hasMarkedText: hasMarkedText(),
                 shiftPressed: flags.contains(.shift),
-                optionPressed: flags.contains(.option)
+                optionPressed: flags.contains(.option),
+                isMentionPopoverOpen: mentionOpen
             )
             switch action {
             case .passThrough:
                 super.doCommand(by: selector)
             case .insertNewline:
                 super.doCommand(by: #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)))
+            case .acceptCompletion:
+                onMentionKeyAction?(action)
             case .submit:
                 onSubmit?()
-            case .dismissFocus:
+            case .dismissFocus, .moveSelectionUp, .moveSelectionDown, .dismissCompletion:
                 break
             }
             return
@@ -906,15 +1044,18 @@ final class PasteInterceptingNSTextView: NSTextView {
         if selector == #selector(NSResponder.cancelOperation(_:)) {
             let action = MumboPasteInspector.actionForEscapeKey(
                 hasMarkedText: hasMarkedText(),
-                isQuickLookOpen: isQuickLookOpenProvider?() ?? false
+                isQuickLookOpen: isQuickLookOpenProvider?() ?? false,
+                isMentionPopoverOpen: mentionOpen
             )
             switch action {
             case .passThrough:
                 super.doCommand(by: selector)
+            case .dismissCompletion:
+                onMentionKeyAction?(action)
             case .dismissFocus:
                 window?.makeFirstResponder(nil)
                 onDismissFocus?()
-            case .submit, .insertNewline:
+            case .submit, .insertNewline, .moveSelectionUp, .moveSelectionDown, .acceptCompletion:
                 break
             }
             return
@@ -960,9 +1101,24 @@ extension PasteInterceptingTextInput: UIViewRepresentable {
 
         if textView.text != text && textView.markedTextRange == nil {
             context.coordinator.isUpdatingFromSwiftUI = true
+            let selected = textView.selectedRange
             textView.text = text
+            let target = pendingCaretUTF16Offset ?? selected.location
+            let safe = max(0, min(target, (text as NSString).length))
+            textView.selectedRange = NSRange(location: safe, length: 0)
             context.coordinator.isUpdatingFromSwiftUI = false
             textView.updatePlaceholderVisibility()
+            if pendingCaretUTF16Offset != nil {
+                DispatchQueue.main.async {
+                    self.onConsumePendingCaret?()
+                }
+            }
+        } else if let pending = pendingCaretUTF16Offset {
+            let safe = max(0, min(pending, (textView.text as NSString).length))
+            textView.selectedRange = NSRange(location: safe, length: 0)
+            DispatchQueue.main.async {
+                self.onConsumePendingCaret?()
+            }
         }
 
         if textView.placeholderText != placeholder {
@@ -1050,11 +1206,27 @@ extension PasteInterceptingTextInput: UIViewRepresentable {
         public func textViewDidChange(_ textView: UITextView) {
             guard !isUpdatingFromSwiftUI else { return }
             let updated = textView.text ?? ""
+            let caret = textView.selectedRange.location
             if parent.text != updated {
                 parent.text = updated
             }
+            if let onCaretChange = parent.onCaretChange {
+                DispatchQueue.main.async {
+                    onCaretChange(caret)
+                }
+            }
             (textView as? PasteInterceptingUITextView)?.updatePlaceholderVisibility()
             textView.invalidateIntrinsicContentSize()
+        }
+
+        public func textViewDidChangeSelection(_ textView: UITextView) {
+            guard !isUpdatingFromSwiftUI else { return }
+            let caret = textView.selectedRange.location
+            if let onCaretChange = parent.onCaretChange {
+                DispatchQueue.main.async {
+                    onCaretChange(caret)
+                }
+            }
         }
     }
 }
