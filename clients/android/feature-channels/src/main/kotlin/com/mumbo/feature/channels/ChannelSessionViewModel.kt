@@ -15,6 +15,7 @@ import com.mumbo.core.network.CreateMessageRequest
 import com.mumbo.core.network.CreateTokenRequest
 import com.mumbo.core.network.CreateWhipIngressRequest
 import com.mumbo.core.network.DirectReadCursor
+import com.mumbo.core.network.JoinTokenResult
 import com.mumbo.core.network.LiveStream
 import com.mumbo.core.network.LiveStreamPreset
 import com.mumbo.core.network.MessageDto
@@ -33,6 +34,7 @@ import com.mumbo.core.network.isValidAttachmentId
 import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.ChannelSwitchStatus
 import com.mumbo.core.voice.E2EEConfig
+import com.mumbo.core.voice.JoinTimingDiagnostics
 import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.StreamAudioOverride
 import com.mumbo.core.voice.VoiceConnectionState
@@ -40,8 +42,11 @@ import com.mumbo.core.voice.VoiceForegroundService
 import com.mumbo.core.voice.VoiceParticipant
 import com.mumbo.core.voice.VoiceTransport
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -73,7 +78,16 @@ class ChannelSessionViewModel(
             mimeTypeHint = mimeType,
         )
     },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
+
+    private data class SpeculativeTokenEntry(
+        val serverScopeGeneration: Long,
+        val channelId: String,
+        val identity: String,
+        val result: JoinTokenResult,
+        val fetchedAtNanoTime: Long,
+    )
 
     private data class PendingUploadSource(
         val rawBytes: ByteArray,
@@ -111,6 +125,10 @@ class ChannelSessionViewModel(
     private var pollingJob: Job? = null
     private var channelSwitchGen: Long = 0L
     private var channelSwitchJob: Job? = null
+    private var sfuPrewarmJob: Job? = null
+    private var speculativeTokenEntry: SpeculativeTokenEntry? = null
+    private var lastServerConnectMs: Double? = null
+    private var lastSeenMicPublishError: String? = null
     private var whipRequestGen: Long = 0L
     private var lastEventId: String? = null
     private var muteBeforePtt: Boolean = false
@@ -120,6 +138,8 @@ class ChannelSessionViewModel(
             voiceTransport.state.collect { snapshot ->
                 var disconnectedFromActive = false
                 var previousSubscribed = emptySet<String>()
+                var newMicPublishError: String? = null
+                val transportTiming = snapshot.switchStatus.timing
                 _uiState.update { current ->
                     val suppressDisconnect = current.switchStatus.isActive || current.switchStatus.isFailed
                     disconnectedFromActive = !suppressDisconnect && when (snapshot.connectionState) {
@@ -138,6 +158,24 @@ class ChannelSessionViewModel(
                     } else {
                         current.activeChannelId
                     }
+                    val currentTiming = current.switchStatus.timing
+                    val nextSwitchStatus = if (
+                        !disconnectedFromActive &&
+                        transportTiming != null &&
+                        snapshot.switchStatus.phase == ChannelSwitchPhase.READY &&
+                        current.switchStatus.phase == ChannelSwitchPhase.IDLE &&
+                        currentTiming != null
+                    ) {
+                        current.switchStatus.copy(
+                            timing = mergeJoinTiming(
+                                tokenTiming = currentTiming,
+                                transportTiming = transportTiming,
+                                fallbackTimeToEnterMs = currentTiming.timeToEnterMs,
+                            ),
+                        )
+                    } else {
+                        current.switchStatus
+                    }
                     current.copy(
                         connectionState = snapshot.connectionState,
                         mediaQoS = snapshot.mediaQoS,
@@ -153,6 +191,7 @@ class ChannelSessionViewModel(
                         videoQoSByTrackSid = snapshot.videoQoSByTrackSid,
                         screenSharePreset = snapshot.screenSharePreset,
                         activeChannelId = nextActiveChannelId,
+                        switchStatus = nextSwitchStatus,
                         pendingAttachments = if (disconnectedFromActive) {
                             emptyList()
                         } else {
@@ -173,6 +212,16 @@ class ChannelSessionViewModel(
                         directPeerReceiptsByPeer = if (disconnectedFromActive) emptyMap() else current.directPeerReceiptsByPeer,
                     )
                 }
+                val incomingMicError = snapshot.micPublishError
+                newMicPublishError = if (incomingMicError == null) {
+                    lastSeenMicPublishError = null
+                    null
+                } else if (incomingMicError != lastSeenMicPublishError && !disconnectedFromActive) {
+                    lastSeenMicPublishError = incomingMicError
+                    incomingMicError
+                } else {
+                    null
+                }
                 if (disconnectedFromActive) {
                     whipRequestGen += 1L
                     unsubscribeStreams(previousSubscribed)
@@ -181,6 +230,9 @@ class ChannelSessionViewModel(
                     clearSensitiveAttachmentState()
                     // Restart SSE without stale Bearer join token so DM receipts stop immediately.
                     apiClient?.let { startEventSync(it) }
+                }
+                newMicPublishError?.let { micErr ->
+                    showFeedback(FeedbackType.Error, micErr)
                 }
             }
         }
@@ -216,7 +268,10 @@ class ChannelSessionViewModel(
         }
     }
 
-    fun connectToServer(bookmark: ServerBookmark) {
+    fun connectToServer(
+        bookmark: ServerBookmark,
+        autoJoinChannelId: String? = null,
+    ) {
         val hadActiveVoice = _uiState.value.activeChannelId != null ||
             _uiState.value.connectionState is VoiceConnectionState.Connected ||
             _uiState.value.switchStatus.isActive
@@ -229,6 +284,7 @@ class ChannelSessionViewModel(
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         val connectGen = sessionScopeGeneration
+        val cleanAutoJoinId = autoJoinChannelId?.trim()?.takeIf { it.isNotEmpty() }
         viewModelScope.launch {
             if (hadActiveVoice) {
                 voiceTransport.disconnect()
@@ -253,17 +309,94 @@ class ChannelSessionViewModel(
                     feedback = null,
                 )
             }
-            val result = runCatching {
+            val connectStartNs = System.nanoTime()
+            val result = try {
                 val client = apiClientFactory(bookmark)
                 apiClient = client
-                client.healthz()
-                val serverInfo = client.getServerInfo()
-                val channels = client.listChannels(bearerToken = null)
-                val presence = runCatching { client.listPresence() }.getOrDefault(emptyList())
-                Triple(serverInfo, channels, presence)
+                val fanOut = coroutineScope {
+                    val healthDeferred = async { client.healthz() }
+                    val serverInfoDeferred = async { client.getServerInfo() }
+                    val channelsDeferred = async { client.listChannels(bearerToken = null) }
+                    val presenceDeferred = async {
+                        try {
+                            client.listPresence()
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (_: Throwable) {
+                            emptyList()
+                        }
+                    }
+                    val speculativeTokenDeferred = cleanAutoJoinId?.let { targetId ->
+                        async {
+                            try {
+                                client.createChannelTokenWithTiming(
+                                    channelId = targetId,
+                                    request = CreateTokenRequest(
+                                        identity = bookmark.identity,
+                                        displayName = bookmark.displayName,
+                                    ),
+                                )
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (_: Throwable) {
+                                // Graceful fallback if target is deleted, password-gated, or unauthorized.
+                                null
+                            }
+                        }
+                    }
+                    val info = serverInfoDeferred.await()
+                    if (sessionScopeGeneration == connectGen && info.livekitUrl.isNotBlank()) {
+                        sfuPrewarmJob?.cancel()
+                        sfuPrewarmJob = viewModelScope.launch(ioDispatcher) {
+                            try {
+                                if (sessionScopeGeneration == connectGen) {
+                                    client.prewarmSfuHost(info.livekitUrl)
+                                }
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (_: Throwable) {
+                                // Best-effort DNS/TLS pre-warm never blocks or fails connect.
+                            }
+                        }
+                    }
+                    healthDeferred.await()
+                    val loadedChannels = channelsDeferred.await()
+                    val loadedPresence = presenceDeferred.await()
+                    val specToken = speculativeTokenDeferred?.await()
+                    ConnectFanOutResult(
+                        serverInfo = info,
+                        channels = loadedChannels,
+                        presence = loadedPresence,
+                        speculativeToken = specToken,
+                    )
+                }
+                Result.success(fanOut)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                Result.failure(err)
             }
             if (sessionScopeGeneration != connectGen) return@launch
-            result.onSuccess { (serverInfo, channels, presence) ->
+            val serverConnectMs = elapsedMsSince(connectStartNs)
+            result.onSuccess { fanOut ->
+                val serverInfo = fanOut.serverInfo
+                val channels = fanOut.channels
+                val presence = fanOut.presence
+                lastServerConnectMs = serverConnectMs
+                val validSpeculative = fanOut.speculativeToken?.takeIf {
+                    cleanAutoJoinId != null && channels.any { ch -> ch.id == cleanAutoJoinId }
+                }
+                speculativeTokenEntry = if (validSpeculative != null && cleanAutoJoinId != null) {
+                    SpeculativeTokenEntry(
+                        serverScopeGeneration = connectGen,
+                        channelId = cleanAutoJoinId,
+                        identity = bookmark.identity,
+                        result = validSpeculative,
+                        fetchedAtNanoTime = System.nanoTime(),
+                    )
+                } else {
+                    null
+                }
                 var initialChannelId: String? = null
                 _uiState.update { current ->
                     val selected = current.selectedChannelId?.takeIf { id ->
@@ -307,6 +440,10 @@ class ChannelSessionViewModel(
                 startEventSync(client)
                 initialChannelId?.let { loadChannelHistory(it) }
             }.onFailure { err ->
+                sfuPrewarmJob?.cancel()
+                sfuPrewarmJob = null
+                speculativeTokenEntry = null
+                lastServerConnectMs = null
                 apiClient = null
                 _uiState.update {
                     it.copy(
@@ -759,18 +896,33 @@ class ChannelSessionViewModel(
         }
 
         channelSwitchJob = viewModelScope.launch {
+            val joinStartNs = System.nanoTime()
+            val scopeGenAtJoin = sessionScopeGeneration
+            val serverConnectMsForJoin = lastServerConnectMs
             var pendingToken: String? = null
             try {
-                val joinToken = client.createChannelToken(
+                val tokenResult = consumeSpeculativeToken(
+                    serverScopeGeneration = scopeGenAtJoin,
+                    channelId = channel.id,
+                    identity = bookmark.identity,
+                ) ?: client.createChannelTokenWithTiming(
                     channelId = channel.id,
                     request = CreateTokenRequest(
                         identity = bookmark.identity,
                         displayName = bookmark.displayName,
                     ),
                 )
+                val joinToken = tokenResult.token
                 pendingToken = joinToken.token
                 if (gen != channelSwitchGen) return@launch
 
+                val tokenTiming = JoinTimingDiagnostics(
+                    serverConnectMs = serverConnectMsForJoin,
+                    tokenMintMs = tokenResult.tokenMintMs,
+                    serverAclMs = tokenResult.serverTiming?.aclMs,
+                    serverConflictMs = tokenResult.serverTiming?.conflictMs,
+                    serverMintMs = tokenResult.serverTiming?.mintMs,
+                )
                 _uiState.update { current ->
                     if (gen != channelSwitchGen) return@update current
                     current.copy(
@@ -780,12 +932,21 @@ class ChannelSessionViewModel(
                             targetChannelName = channel.name,
                             phase = ChannelSwitchPhase.CONNECTING_MEDIA,
                             progress = ChannelSwitchPhase.CONNECTING_MEDIA.defaultProgress,
+                            timing = tokenTiming,
                         ),
                     )
                 }
 
                 voiceTransport.connect(joinToken)
                 if (gen != channelSwitchGen) return@launch
+                val transportTiming = voiceTransport.state.value.switchStatus.timing
+                val timeToEnterMs = elapsedMsSince(joinStartNs)
+                val mergedTiming = mergeJoinTiming(
+                    tokenTiming = tokenTiming,
+                    transportTiming = transportTiming,
+                    fallbackTimeToEnterMs = timeToEnterMs,
+                )
+                lastServerConnectMs = null
 
                 _uiState.update { current ->
                     if (gen != channelSwitchGen) return@update current
@@ -796,6 +957,7 @@ class ChannelSessionViewModel(
                             targetChannelName = channel.name,
                             phase = ChannelSwitchPhase.FINALIZING,
                             progress = ChannelSwitchPhase.FINALIZING.defaultProgress,
+                            timing = mergedTiming,
                         ),
                     )
                 }
@@ -829,12 +991,18 @@ class ChannelSessionViewModel(
                             targetChannelName = channel.name,
                             phase = ChannelSwitchPhase.READY,
                             progress = 1f,
+                            timing = mergedTiming,
                         ),
                     )
                 }
                 _uiState.update { current ->
                     if (gen != channelSwitchGen) return@update current
-                    current.copy(switchStatus = ChannelSwitchStatus(generation = gen))
+                    current.copy(
+                        switchStatus = ChannelSwitchStatus(
+                            generation = gen,
+                            timing = mergedTiming,
+                        ),
+                    )
                 }
                 // Restart SSE with rotated join token via Authorization: Bearer header only.
                 startEventSync(client)
@@ -879,6 +1047,7 @@ class ChannelSessionViewModel(
 
     fun leaveChannel() {
         val prevChannel = _uiState.value.activeChannel
+        speculativeTokenEntry = null
         cancelActiveSwitch(resetStatus = true)
         releasePtt()
         clearLiveStageState(clearCatalog = false)
@@ -2609,7 +2778,34 @@ class ChannelSessionViewModel(
     private fun advanceSessionScope() {
         sessionScopeGeneration += 1L
         eventSequenceApplied = 0L
+        sfuPrewarmJob?.cancel()
+        sfuPrewarmJob = null
+        speculativeTokenEntry = null
+        lastServerConnectMs = null
+        lastSeenMicPublishError = null
     }
+
+    private fun consumeSpeculativeToken(
+        serverScopeGeneration: Long,
+        channelId: String,
+        identity: String,
+    ): JoinTokenResult? {
+        val entry = speculativeTokenEntry
+        speculativeTokenEntry = null
+        if (entry == null) return null
+        if (entry.serverScopeGeneration != serverScopeGeneration) return null
+        if (entry.channelId != channelId || entry.identity != identity) return null
+        val ageNs = (System.nanoTime() - entry.fetchedAtNanoTime).coerceAtLeast(0L)
+        if (ageNs > SPECULATIVE_TOKEN_MAX_AGE_NS) return null
+        return entry.result
+    }
+
+    private data class ConnectFanOutResult(
+        val serverInfo: com.mumbo.core.network.ServerInfo,
+        val channels: List<Channel>,
+        val presence: List<com.mumbo.core.network.PresenceParticipant>,
+        val speculativeToken: JoinTokenResult?,
+    )
 
     private fun captureScope(): SessionScope? {
         val bookmark = _uiState.value.activeBookmark ?: return null
@@ -2989,6 +3185,29 @@ class ChannelSessionViewModel(
                 }
             }
         }
+
+        private const val SPECULATIVE_TOKEN_MAX_AGE_NS = 30_000_000_000L
+
+        private fun elapsedMsSince(startNs: Long): Double =
+            ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000.0
+
+        private fun mergeJoinTiming(
+            tokenTiming: JoinTimingDiagnostics?,
+            transportTiming: JoinTimingDiagnostics?,
+            fallbackTimeToEnterMs: Double?,
+        ): JoinTimingDiagnostics = JoinTimingDiagnostics(
+            serverConnectMs = tokenTiming?.serverConnectMs ?: transportTiming?.serverConnectMs,
+            tokenMintMs = tokenTiming?.tokenMintMs ?: transportTiming?.tokenMintMs,
+            serverAclMs = tokenTiming?.serverAclMs ?: transportTiming?.serverAclMs,
+            serverConflictMs = tokenTiming?.serverConflictMs ?: transportTiming?.serverConflictMs,
+            serverMintMs = tokenTiming?.serverMintMs ?: transportTiming?.serverMintMs,
+            audioPrepMs = transportTiming?.audioPrepMs ?: tokenTiming?.audioPrepMs,
+            roomConnectMs = transportTiming?.roomConnectMs ?: tokenTiming?.roomConnectMs,
+            audioSubscribeMs = transportTiming?.audioSubscribeMs ?: tokenTiming?.audioSubscribeMs,
+            micPublishMs = transportTiming?.micPublishMs ?: tokenTiming?.micPublishMs,
+            timeToEnterMs = fallbackTimeToEnterMs ?: transportTiming?.timeToEnterMs ?: tokenTiming?.timeToEnterMs,
+            totalReadyMs = transportTiming?.totalReadyMs ?: tokenTiming?.totalReadyMs,
+        )
 
         fun factory(
             voiceTransport: VoiceTransport,

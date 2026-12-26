@@ -23,6 +23,44 @@ enum class ChannelSwitchPhase(
 }
 
 /**
+ * Privacy-safe per-phase latency breakdown (in milliseconds) for server connect
+ * and channel join. [toString] emits numeric durations only — zero JWTs,
+ * identities, passwords, channel names, or URL query strings.
+ */
+data class JoinTimingDiagnostics(
+    val serverConnectMs: Double? = null,
+    val tokenMintMs: Double? = null,
+    val serverAclMs: Double? = null,
+    val serverConflictMs: Double? = null,
+    val serverMintMs: Double? = null,
+    val audioPrepMs: Double? = null,
+    val roomConnectMs: Double? = null,
+    val audioSubscribeMs: Double? = null,
+    val micPublishMs: Double? = null,
+    val timeToEnterMs: Double? = null,
+    val totalReadyMs: Double? = null,
+) {
+    override fun toString(): String =
+        "JoinTimingDiagnostics(" +
+            "serverConnectMs=${sanitizeDuration(serverConnectMs)}, " +
+            "tokenMintMs=${sanitizeDuration(tokenMintMs)}, " +
+            "serverAclMs=${sanitizeDuration(serverAclMs)}, " +
+            "serverConflictMs=${sanitizeDuration(serverConflictMs)}, " +
+            "serverMintMs=${sanitizeDuration(serverMintMs)}, " +
+            "audioPrepMs=${sanitizeDuration(audioPrepMs)}, " +
+            "roomConnectMs=${sanitizeDuration(roomConnectMs)}, " +
+            "audioSubscribeMs=${sanitizeDuration(audioSubscribeMs)}, " +
+            "micPublishMs=${sanitizeDuration(micPublishMs)}, " +
+            "timeToEnterMs=${sanitizeDuration(timeToEnterMs)}, " +
+            "totalReadyMs=${sanitizeDuration(totalReadyMs)})"
+
+    companion object {
+        internal fun sanitizeDuration(value: Double?): Double? =
+            value?.takeIf { it.isFinite() && it >= 0.0 }
+    }
+}
+
+/**
  * Monotonic-generation-guarded channel switch status model.
  * Secrets (JWTs, bearer tokens, E2EE keys, query strings) are strictly redacted in
  * [sanitizeErrorMessage] and [toString].
@@ -34,6 +72,7 @@ data class ChannelSwitchStatus(
     val phase: ChannelSwitchPhase = ChannelSwitchPhase.IDLE,
     val progress: Float = 0f,
     val errorMessage: String? = null,
+    val timing: JoinTimingDiagnostics? = null,
 ) {
     val isActive: Boolean
         get() = phase == ChannelSwitchPhase.REQUESTING_TOKEN ||
@@ -77,7 +116,8 @@ data class ChannelSwitchStatus(
         }
         return "ChannelSwitchStatus(generation=$generation, targetChannelId=$targetChannelId, " +
             "targetChannelName=$safeName, phase=$phase, " +
-            "progress=$clampedProgress, errorMessage=${if (errorMessage != null) "<redacted>" else "null"})"
+            "progress=$clampedProgress, errorMessage=${if (errorMessage != null) "<redacted>" else "null"}, " +
+            "timing=$timing)"
     }
 
     companion object {
@@ -439,6 +479,7 @@ data class VoiceSessionSnapshot(
     val screenSharePreset: ScreenSharePreset = ScreenSharePreset.P1080_60,
     val participants: List<VoiceParticipant> = emptyList(),
     val switchStatus: ChannelSwitchStatus = ChannelSwitchStatus(),
+    val micPublishError: String? = null,
     val localInputMonitorLevel: Float = 0f,
     val localInputMonitorDbfs: Float = -60f,
 )

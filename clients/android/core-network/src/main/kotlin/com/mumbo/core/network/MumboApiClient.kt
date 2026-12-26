@@ -1,13 +1,16 @@
 package com.mumbo.core.network
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerializationException
@@ -26,7 +29,13 @@ import okhttp3.Response
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URI
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -60,6 +69,28 @@ interface MumboControlPlaneClient {
     suspend fun createChannel(request: CreateChannelRequest): Channel
     suspend fun deleteChannel(id: String)
     suspend fun createChannelToken(channelId: String, request: CreateTokenRequest): JoinTokenResponse
+
+    /**
+     * Fetches a signed LiveKit join token paired with privacy-safe numeric `Server-Timing`
+     * durations (when emitted by the server) and client-measured round-trip latency.
+     */
+    suspend fun createChannelTokenWithTiming(
+        channelId: String,
+        request: CreateTokenRequest,
+    ): JoinTokenResult {
+        val startNs = System.nanoTime()
+        val token = createChannelToken(channelId, request)
+        val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000.0
+        return JoinTokenResult(token = token, serverTiming = null, tokenMintMs = elapsedMs)
+    }
+
+    /**
+     * Performs a bounded, best-effort DNS/TLS pre-warm toward the SFU host decoded from
+     * `ServerInfo.livekitUrl`. Implementations validate allowed schemes (`ws`/`wss`/`http`/`https`)
+     * without userinfo, send zero auth headers/tokens, and never throw non-cancellation errors.
+     */
+    suspend fun prewarmSfuHost(livekitUrl: String): Boolean = false
+
     suspend fun listPresence(): List<PresenceParticipant>
 
     /**
@@ -309,9 +340,15 @@ class MumboApiClient(
     override suspend fun createChannelToken(
         channelId: String,
         request: CreateTokenRequest,
-    ): JoinTokenResponse {
+    ): JoinTokenResponse = createChannelTokenWithTiming(channelId, request).token
+
+    override suspend fun createChannelTokenWithTiming(
+        channelId: String,
+        request: CreateTokenRequest,
+    ): JoinTokenResult {
         require(channelId.isNotBlank()) { "Channel id must not be blank" }
-        return post(
+        val startNs = System.nanoTime()
+        val (token, serverTiming) = postWithTiming(
             requestSerializer = CreateTokenRequest.serializer(),
             requestBody = request,
             responseSerializer = JoinTokenResponse.serializer(),
@@ -321,7 +358,16 @@ class MumboApiClient(
             channelId,
             "token",
         )
+        val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000.0
+        return JoinTokenResult(
+            token = token,
+            serverTiming = serverTiming,
+            tokenMintMs = elapsedMs,
+        )
     }
+
+    override suspend fun prewarmSfuHost(livekitUrl: String): Boolean =
+        prewarmSfuEndpoint(livekitUrl, timeoutMs = SFU_PREWARM_TIMEOUT_MS)
 
     override suspend fun listPresence(): List<PresenceParticipant> {
         return get(PresenceResponse.serializer(), "api", "v1", "presence").participants
@@ -916,6 +962,33 @@ class MumboApiClient(
         return decode(responseSerializer, body)
     }
 
+    private suspend fun <Req, Resp> postWithTiming(
+        requestSerializer: SerializationStrategy<Req>,
+        requestBody: Req,
+        responseSerializer: DeserializationStrategy<Resp>,
+        vararg segments: String,
+    ): Pair<Resp, TokenServerTiming?> {
+        val encoded = json.encodeToString(requestSerializer, requestBody)
+        val request = Request.Builder()
+            .url(buildUrl(*segments))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val call = client.newCall(request)
+        val response = call.await()
+        val (rawBody, serverTiming) = response.use { res ->
+            val bodyText = res.body?.string().orEmpty()
+            if (!res.isSuccessful) {
+                throw parseHttpError(res.code, res.message, bodyText)
+            }
+            val timingHeader = res.headers("Server-Timing")
+                .takeIf { it.isNotEmpty() }
+                ?.joinToString(", ")
+            bodyText to TokenServerTiming.parse(timingHeader)
+        }
+        return decode(responseSerializer, rawBody) to serverTiming
+    }
+
     private fun buildUrl(vararg segments: String): HttpUrl {
         val builder = parsedBaseUrl.newBuilder()
         for (segment in segments) {
@@ -1003,8 +1076,116 @@ class MumboApiClient(
         private const val INITIAL_SSE_BACKOFF_MS = 1_000L
         private const val MAX_SSE_BACKOFF_MS = 30_000L
         private const val MAX_ERROR_BODY_BYTES = 64 * 1024
+        internal const val SFU_PREWARM_TIMEOUT_MS = 2_000
         private val JSON_MEDIA_TYPE = JSON_MEDIA_TYPE_VALUE.toMediaType()
         private val JWT_TOKEN_REGEX = Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
+
+        /**
+         * Validated SFU endpoint coordinates with path, query, fragment, and userinfo stripped.
+         */
+        data class SfuPrewarmTarget(
+            val scheme: String,
+            val host: String,
+            val port: Int,
+            val useTls: Boolean,
+        )
+
+        /**
+         * Validates [rawUrl] for bounded DNS/TLS pre-warming. Accepts only `ws://`, `wss://`,
+         * `http://`, and `https://` without userinfo (`@`), backslashes, whitespace, control
+         * characters, or invalid ports.
+         */
+        fun parseSfuPrewarmTarget(rawUrl: String): SfuPrewarmTarget? {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty() || trimmed.contains('\\')) return null
+            if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return null
+            val schemeSep = trimmed.indexOf("://")
+            if (schemeSep <= 0) return null
+            val afterScheme = trimmed.substring(schemeSep + 3)
+            val authorityEnd = afterScheme.indexOfFirst { it == '/' || it == '?' || it == '#' }
+                .takeIf { it >= 0 } ?: afterScheme.length
+            val authority = afterScheme.substring(0, authorityEnd)
+            if (authority.isEmpty() || authority.contains('@')) return null
+            val uri = try {
+                URI(trimmed)
+            } catch (_: IllegalArgumentException) {
+                return null
+            } catch (_: java.net.URISyntaxException) {
+                return null
+            }
+            if (uri.rawUserInfo != null) return null
+            val scheme = uri.scheme?.lowercase(java.util.Locale.US) ?: return null
+            if (scheme != "ws" && scheme != "wss" && scheme != "http" && scheme != "https") {
+                return null
+            }
+            val host = uri.host?.lowercase(java.util.Locale.US)?.takeIf { it.isNotEmpty() }
+                ?: return null
+            val useTls = scheme == "wss" || scheme == "https"
+            val port = when (val explicitPort = uri.port) {
+                -1 -> if (useTls) 443 else 80
+                in 1..65535 -> explicitPort
+                else -> return null
+            }
+            return SfuPrewarmTarget(
+                scheme = scheme,
+                host = host,
+                port = port,
+                useTls = useTls,
+            )
+        }
+
+        /**
+         * Best-effort bounded DNS + TCP (and TLS handshake for `wss`/`https`) pre-warm.
+         * Never sends HTTP requests, query strings, or auth credentials, and returns `false`
+         * on invalid URLs or network errors while preserving coroutine cancellation.
+         */
+        suspend fun prewarmSfuEndpoint(
+            livekitUrl: String,
+            timeoutMs: Int = SFU_PREWARM_TIMEOUT_MS,
+        ): Boolean {
+            val target = parseSfuPrewarmTarget(livekitUrl) ?: return false
+            val boundedTimeout = timeoutMs.coerceIn(100, 10_000)
+            return withContext(Dispatchers.IO) {
+                var rawSocket: Socket? = null
+                var tlsSocket: SSLSocket? = null
+                try {
+                    currentCoroutineContext().ensureActive()
+                    val resolved = InetAddress.getByName(target.host)
+                    currentCoroutineContext().ensureActive()
+                    val socket = Socket()
+                    rawSocket = socket
+                    socket.soTimeout = boundedTimeout
+                    socket.connect(InetSocketAddress(resolved, target.port), boundedTimeout)
+                    if (target.useTls) {
+                        currentCoroutineContext().ensureActive()
+                        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                        val wrapped = sslFactory.createSocket(
+                            socket,
+                            target.host,
+                            target.port,
+                            true,
+                        ) as SSLSocket
+                        tlsSocket = wrapped
+                        wrapped.soTimeout = boundedTimeout
+                        wrapped.startHandshake()
+                    }
+                    true
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Throwable) {
+                    false
+                } finally {
+                    try {
+                        tlsSocket?.close()
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        rawSocket?.close()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
 
         private fun scrubSecrets(
             text: String,

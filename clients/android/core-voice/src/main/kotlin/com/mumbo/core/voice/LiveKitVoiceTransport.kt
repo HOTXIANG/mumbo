@@ -46,6 +46,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -170,6 +171,78 @@ private class AudioRecordLocalMicMonitor(
 }
 
 /**
+ * Track descriptor used for parallel initial remote subscription while keeping
+ * video strictly gated behind explicit user opt-in.
+ */
+internal data class TrackSubscriptionTarget(
+    val sid: String,
+    val isAudio: Boolean,
+)
+
+/**
+ * Subscribes all [targets] whose [TrackSubscriptionTarget.isAudio] is true or whose
+ * [TrackSubscriptionTarget.sid] is explicitly listed in [requestedVideoTrackSids]
+ * concurrently via [coroutineScope]. Video tracks not in [requestedVideoTrackSids]
+ * remain unsubscribed. Individual track failures are isolated from siblings while
+ * coroutine cancellation propagates.
+ */
+internal suspend fun subscribeRemoteTracksInParallel(
+    targets: List<TrackSubscriptionTarget>,
+    requestedVideoTrackSids: Set<String>,
+    subscribe: suspend (TrackSubscriptionTarget) -> Unit,
+) {
+    val toSubscribe = targets.filter { target ->
+        target.isAudio || target.sid in requestedVideoTrackSids
+    }
+    if (toSubscribe.isEmpty()) return
+    coroutineScope {
+        for (target in toSubscribe) {
+            launch {
+                try {
+                    subscribe(target)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Throwable) {
+                    // Isolate single-track subscription failures from sibling tracks.
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Executes asynchronous microphone publication under a generation guard so stale
+ * channel switches never mutate state or surface spurious errors over a newer switch.
+ * Returns sanitized failure message on non-cancellation error, or `null` on success/stale.
+ */
+internal suspend fun runGenerationGuardedMicPublish(
+    isCurrentGeneration: () -> Boolean,
+    publishMic: suspend () -> Unit,
+    onSuccess: (micPublishMs: Double) -> Unit,
+    onFailure: (micPublishMs: Double, sanitizedError: String) -> Unit,
+    explicitSecretForRedaction: String? = null,
+) {
+    if (!isCurrentGeneration()) return
+    val startNs = System.nanoTime()
+    try {
+        publishMic()
+        val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000.0
+        if (!isCurrentGeneration()) return
+        onSuccess(elapsedMs)
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (err: Throwable) {
+        val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000.0
+        if (!isCurrentGeneration()) return
+        val safeMsg = ChannelSwitchStatus.sanitizeErrorMessage(
+            err.message ?: "Microphone unavailable",
+            explicitSecretForRedaction,
+        )
+        onFailure(elapsedMs, safeMsg)
+    }
+}
+
+/**
  * [VoiceTransport] implementation backed by the LiveKit Android SDK (`io.livekit:livekit-android`).
  *
  * Audio lifecycle rule: the LiveKit [Room] and microphone capture are created only when
@@ -216,6 +289,7 @@ class LiveKitVoiceTransport(
     private var activeE2EEKeyIndex: Int = 0
     private var eventJob: Job? = null
     private var qosJob: Job? = null
+    private var micPublishJob: Job? = null
     private var activeChannelId: String = ""
     private var activeRoomName: String = ""
     private var lastConnectionQuality: MediaConnectionQuality = MediaConnectionQuality.UNKNOWN
@@ -229,8 +303,11 @@ class LiveKitVoiceTransport(
     private val videoStatsPrevBySid: MutableMap<String, Pair<Long, Long>> = linkedMapOf()
 
     override suspend fun connect(joinToken: JoinTokenResponse) {
+        val connectStartNs = System.nanoTime()
         switchGeneration += 1L
         val gen = switchGeneration
+        micPublishJob?.cancel()
+        micPublishJob = null
 
         val existingRoom = room
         val existingHandler = audioHandler
@@ -286,6 +363,7 @@ class LiveKitVoiceTransport(
                 connectionState = VoiceConnectionState.Connecting(joinToken.roomName),
                 liveVideoTracks = emptyList(),
                 videoQoSByTrackSid = emptyMap(),
+                micPublishError = null,
                 switchStatus = ChannelSwitchStatus(
                     generation = gen,
                     targetChannelId = joinToken.channelId,
@@ -295,6 +373,7 @@ class LiveKitVoiceTransport(
             )
         }
 
+        val audioPrepStartNs = System.nanoTime()
         val switchHandler = if (isWarmSameServerSwitch && existingHandler != null) {
             existingHandler.apply {
                 this.forceHandleAudioRouting = this@LiveKitVoiceTransport.forceHandleAudioRouting
@@ -342,6 +421,7 @@ class LiveKitVoiceTransport(
                 options = roomOptions,
                 overrides = overrides,
             )
+            val audioPrepMs = elapsedMsSince(audioPrepStartNs)
             newRoom = createdRoom
             if (gen != switchGeneration) {
                 detachAndDisconnectOldRoomAsync(createdRoom, oldEventJob = null, oldQosJob = null)
@@ -359,37 +439,96 @@ class LiveKitVoiceTransport(
 
             // On-demand video: disable autoSubscribe so remote video tracks are NOT subscribed until
             // the user explicitly taps Watch (or enables opt-in autoWatchLiveStreams). Remote audio
-            // tracks are auto-subscribed manually right below and in RoomEvent.TrackPublished.
+            // tracks are auto-subscribed in parallel right below and in RoomEvent.TrackPublished.
+            val roomConnectStartNs = System.nanoTime()
             createdRoom.connect(
                 url = joinToken.url,
                 token = joinToken.token,
                 options = ConnectOptions(autoSubscribe = false),
             )
+            val roomConnectMs = elapsedMsSince(roomConnectStartNs)
             if (gen != switchGeneration || room !== createdRoom) {
                 detachAndDisconnectOldRoomAsync(createdRoom, launchedEventJob, oldQosJob = null)
                 return
             }
+            val audioSubStartNs = System.nanoTime()
             subscribeExistingRemoteAudioOnly(createdRoom)
-            val shouldEnableMic = !_state.value.isMuted && !_state.value.isDeafened
-            createdRoom.localParticipant.setMicrophoneEnabled(shouldEnableMic)
+            val audioSubscribeMs = elapsedMsSince(audioSubStartNs)
+            if (gen != switchGeneration || room !== createdRoom) {
+                detachAndDisconnectOldRoomAsync(createdRoom, launchedEventJob, oldQosJob = null)
+                return
+            }
             applyRemoteAudioVolume(createdRoom, deafened = _state.value.isDeafened)
             updateAudioDevices(switchHandler.availableAudioDevices, switchHandler.selectedAudioDevice)
+            val timeToEnterMs = elapsedMsSince(connectStartNs)
+            val entryTiming = JoinTimingDiagnostics(
+                audioPrepMs = audioPrepMs,
+                roomConnectMs = roomConnectMs,
+                audioSubscribeMs = audioSubscribeMs,
+                timeToEnterMs = timeToEnterMs,
+            )
             _state.update {
                 it.copy(
                     connectionState = VoiceConnectionState.Connected(joinToken.roomName),
                     e2eeEnabled = e2eeOptions != null,
                     screenSharePreset = preferredScreenSharePreset,
+                    micPublishError = null,
                     switchStatus = ChannelSwitchStatus(
                         generation = gen,
                         targetChannelId = joinToken.channelId,
                         phase = ChannelSwitchPhase.READY,
                         progress = 1f,
+                        timing = entryTiming,
                     ),
                 )
             }
             rebuildParticipants(createdRoom)
             rebuildLiveVideoTracks(createdRoom)
             startQoSPolling(createdRoom)
+
+            val shouldEnableMic = !_state.value.isMuted && !_state.value.isDeafened
+            micPublishJob?.cancel()
+            micPublishJob = ensureScope().launch {
+                runGenerationGuardedMicPublish(
+                    isCurrentGeneration = { gen == switchGeneration && room === createdRoom },
+                    publishMic = {
+                        val effectiveEnable = shouldEnableMic && !_state.value.isMuted && !_state.value.isDeafened
+                        createdRoom.localParticipant.setMicrophoneEnabled(effectiveEnable)
+                    },
+                    onSuccess = { micPublishMs ->
+                        val totalReadyMs = elapsedMsSince(connectStartNs)
+                        _state.update { current ->
+                            if (gen != switchGeneration || room !== createdRoom) return@update current
+                            val updatedTiming = (current.switchStatus.timing ?: entryTiming).copy(
+                                micPublishMs = micPublishMs,
+                                totalReadyMs = totalReadyMs,
+                            )
+                            current.copy(
+                                micPublishError = null,
+                                switchStatus = current.switchStatus.copy(timing = updatedTiming),
+                            )
+                        }
+                        rebuildParticipants(createdRoom)
+                    },
+                    onFailure = { micPublishMs, safeMsg ->
+                        val totalReadyMs = elapsedMsSince(connectStartNs)
+                        _state.update { current ->
+                            if (gen != switchGeneration || room !== createdRoom) return@update current
+                            val updatedTiming = (current.switchStatus.timing ?: entryTiming).copy(
+                                micPublishMs = micPublishMs,
+                                totalReadyMs = totalReadyMs,
+                            )
+                            current.copy(
+                                isMuted = if (shouldEnableMic) true else current.isMuted,
+                                micPublishError = safeMsg,
+                                switchStatus = current.switchStatus.copy(timing = updatedTiming),
+                            )
+                        }
+                        rebuildParticipants(createdRoom)
+                    },
+                    explicitSecretForRedaction = joinToken.token,
+                )
+            }
         } catch (cancel: CancellationException) {
             val created = newRoom
             if (created != null && (gen != switchGeneration || room !== created)) {
@@ -462,6 +601,7 @@ class LiveKitVoiceTransport(
                 liveVideoTracks = emptyList(),
                 videoQoSByTrackSid = emptyMap(),
                 participants = emptyList(),
+                micPublishError = null,
                 switchStatus = ChannelSwitchStatus(generation = nextGen),
                 localInputMonitorLevel = 0f,
                 localInputMonitorDbfs = -60f,
@@ -473,6 +613,8 @@ class LiveKitVoiceTransport(
         if (generation != null && generation != switchGeneration) return
         switchGeneration += 1L
         val nextGen = switchGeneration
+        micPublishJob?.cancel()
+        micPublishJob = null
         _state.update { current ->
             if (current.switchStatus.isActive) {
                 current.copy(switchStatus = ChannelSwitchStatus(generation = nextGen))
@@ -484,7 +626,12 @@ class LiveKitVoiceTransport(
 
     override suspend fun setMuted(muted: Boolean) {
         val effectiveMuted = if (_state.value.isDeafened) true else muted
-        _state.update { it.copy(isMuted = effectiveMuted) }
+        _state.update {
+            it.copy(
+                isMuted = effectiveMuted,
+                micPublishError = if (!effectiveMuted) null else it.micPublishError,
+            )
+        }
         val activeRoom = room
         if (activeRoom != null) {
             activeRoom.localParticipant.setMicrophoneEnabled(!effectiveMuted)
@@ -992,6 +1139,8 @@ class LiveKitVoiceTransport(
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private fun teardownRoom(keepAudioHandler: Boolean = false) {
+        micPublishJob?.cancel()
+        micPublishJob = null
         qosJob?.cancel()
         qosJob = null
         eventJob?.cancel()
@@ -1139,6 +1288,8 @@ class LiveKitVoiceTransport(
             }
 
             is RoomEvent.Disconnected -> {
+                micPublishJob?.cancel()
+                micPublishJob = null
                 val message = event.error?.message?.let { ChannelSwitchStatus.sanitizeErrorMessage(it) }
                 val nextState = if (!message.isNullOrBlank()) {
                     VoiceConnectionState.Failed(message)
@@ -1163,6 +1314,7 @@ class LiveKitVoiceTransport(
                         liveVideoTracks = emptyList(),
                         videoQoSByTrackSid = emptyMap(),
                         participants = emptyList(),
+                        micPublishError = null,
                         switchStatus = ChannelSwitchStatus(generation = switchGeneration),
                         localInputMonitorLevel = 0f,
                         localInputMonitorDbfs = -60f,
@@ -1235,18 +1387,29 @@ class LiveKitVoiceTransport(
         }
     }
 
-    private fun subscribeExistingRemoteAudioOnly(targetRoom: Room) {
-        targetRoom.remoteParticipants.values.forEach { participant ->
-            participant.audioTrackPublications.forEach { (pub, _) ->
+    private suspend fun subscribeExistingRemoteAudioOnly(targetRoom: Room) {
+        val videoAllowlist = requestedVideoTrackSids.toSet()
+        val publicationsBySid = linkedMapOf<String, RemoteTrackPublication>()
+        val targets = mutableListOf<TrackSubscriptionTarget>()
+        for (participant in targetRoom.remoteParticipants.values) {
+            for ((pub, _) in participant.audioTrackPublications) {
                 if (pub is RemoteTrackPublication) {
-                    runCatching { pub.setSubscribed(true) }
+                    publicationsBySid[pub.sid] = pub
+                    targets.add(TrackSubscriptionTarget(sid = pub.sid, isAudio = true))
                 }
             }
-            participant.videoTrackPublications.forEach { (pub, _) ->
-                if (pub is RemoteTrackPublication && pub.sid in requestedVideoTrackSids) {
-                    runCatching { pub.setSubscribed(true) }
+            for ((pub, _) in participant.videoTrackPublications) {
+                if (pub is RemoteTrackPublication) {
+                    publicationsBySid[pub.sid] = pub
+                    targets.add(TrackSubscriptionTarget(sid = pub.sid, isAudio = false))
                 }
             }
+        }
+        subscribeRemoteTracksInParallel(
+            targets = targets,
+            requestedVideoTrackSids = videoAllowlist,
+        ) { target ->
+            publicationsBySid[target.sid]?.setSubscribed(true)
         }
     }
 
@@ -1446,5 +1609,8 @@ class LiveKitVoiceTransport(
 
     companion object {
         private const val QOS_POLL_INTERVAL_MS = 2_000L
+
+        private fun elapsedMsSince(startNs: Long): Double =
+            ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000.0
     }
 }
