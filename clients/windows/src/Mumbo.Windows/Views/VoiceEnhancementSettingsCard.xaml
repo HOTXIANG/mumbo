@@ -13,7 +13,7 @@
                     <SolidColorBrush x:Key="VaiCardBorderBrush" Color="#1A000000" />
                     <SolidColorBrush x:Key="VaiDividerBrush" Color="#14000000" />
                     <SolidColorBrush x:Key="VaiPrimaryTextBrush" Color="#FF1C1C1E" />
-                    <SolidColorBrush x:Key="VaiSecondaryTextBrush" Color="#993C3C43" />
+                    <SolidColorBrush x:Key="VaiSecondaryTextBrush" Color="#FF636369" />
                     <SolidColorBrush x:Key="VaiTierIdleBgBrush" Color="#08000000" />
                     <SolidColorBrush x:Key="VaiTierIdleBorderBrush" Color="#10000000" />
                     <SolidColorBrush x:Key="VaiTierSelectedBgBrush" Color="#14007AFF" />
@@ -29,11 +29,11 @@
                     <SolidColorBrush x:Key="VaiRedAccentBrush" Color="#FFFF3B30" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Dark">
-                    <SolidColorBrush x:Key="VaiCardBgBrush" Color="#B31E1E22" />
+                    <SolidColorBrush x:Key="VaiCardBgBrush" Color="#FF252526" />
                     <SolidColorBrush x:Key="VaiCardBorderBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="VaiDividerBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="VaiPrimaryTextBrush" Color="#FFF5F5F7" />
-                    <SolidColorBrush x:Key="VaiSecondaryTextBrush" Color="#A68E8E93" />
+                    <SolidColorBrush x:Key="VaiSecondaryTextBrush" Color="#FFA6A6AA" />
                     <SolidColorBrush x:Key="VaiTierIdleBgBrush" Color="#08FFFFFF" />
                     <SolidColorBrush x:Key="VaiTierIdleBorderBrush" Color="#10FFFFFF" />
                     <SolidColorBrush x:Key="VaiTierSelectedBgBrush" Color="#140A84FF" />
@@ -49,11 +49,11 @@
                     <SolidColorBrush x:Key="VaiRedAccentBrush" Color="#FFFF453A" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Default">
-                    <SolidColorBrush x:Key="VaiCardBgBrush" Color="#B31E1E22" />
+                    <SolidColorBrush x:Key="VaiCardBgBrush" Color="#FF252526" />
                     <SolidColorBrush x:Key="VaiCardBorderBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="VaiDividerBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="VaiPrimaryTextBrush" Color="#FFF5F5F7" />
-                    <SolidColorBrush x:Key="VaiSecondaryTextBrush" Color="#A68E8E93" />
+                    <SolidColorBrush x:Key="VaiSecondaryTextBrush" Color="#FFA6A6AA" />
                     <SolidColorBrush x:Key="VaiTierIdleBgBrush" Color="#08FFFFFF" />
                     <SolidColorBrush x:Key="VaiTierIdleBorderBrush" Color="#10FFFFFF" />
                     <SolidColorBrush x:Key="VaiTierSelectedBgBrush" Color="#140A84FF" />
@@ -188,7 +188,7 @@
                         <Ellipse x:Name="TierOffDot" Width="13" Height="13" StrokeThickness="1.5" VerticalAlignment="Top" Margin="0,2,0,0" />
                         <StackPanel Grid.Column="1" Spacing="1">
                             <TextBlock x:Name="TierOffTitle" Text="Off" FontSize="13" Foreground="{ThemeResource VaiPrimaryTextBrush}" />
-                            <TextBlock Text="Pass-through without neural suppression. Recommended for Music Hi-Fi and DAW racks." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
+                            <TextBlock Text="Pass-through without neural suppression. Recommended for Music Hi-Fi and DAW racks." FontSize="11.5" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
                         </StackPanel>
                         <Border x:Name="TierOffBadge" Grid.Column="2" CornerRadius="999" Padding="9,2" VerticalAlignment="Top">
                             <StackPanel Orientation="Horizontal" Spacing="6">
@@ -217,7 +217,7 @@
                         <Ellipse x:Name="TierStandardDot" Width="13" Height="13" StrokeThickness="1.5" VerticalAlignment="Top" Margin="0,2,0,0" />
                         <StackPanel Grid.Column="1" Spacing="1">
                             <TextBlock x:Name="TierStandardTitle" Text="Standard" FontSize="13" Foreground="{ThemeResource VaiPrimaryTextBrush}" />
-                            <TextBlock Text="Built-in linear AEC with lightweight WebRTC / RNNoise fallback. No downloads required." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
+                            <TextBlock Text="Built-in linear AEC with lightweight WebRTC / RNNoise fallback. No downloads required." FontSize="11.5" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
                         </StackPanel>
                         <Border x:Name="TierStandardBadge" Grid.Column="2" CornerRadius="999" Padding="9,2" VerticalAlignment="Top">
                             <StackPanel Orientation="Horizontal" Spacing="6">
@@ -246,7 +246,7 @@
                         <Ellipse x:Name="TierStudioAiDot" Width="13" Height="13" StrokeThickness="1.5" VerticalAlignment="Top" Margin="0,2,0,0" />
                         <StackPanel Grid.Column="1" Spacing="1">
                             <TextBlock x:Name="TierStudioAiTitle" Text="Studio AI" FontSize="13" Foreground="{ThemeResource VaiPrimaryTextBrush}" />
-                            <TextBlock Text="48 kHz DeepFilterNet3 neural noise suppression with optional L1 near-field voice gating." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
+                            <TextBlock Text="48 kHz DeepFilterNet3 neural noise suppression with optional L1 near-field voice gating." FontSize="11.5" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
                         </StackPanel>
                         <Border x:Name="TierStudioAiBadge" Grid.Column="2" CornerRadius="999" Padding="9,2" VerticalAlignment="Top">
                             <StackPanel Orientation="Horizontal" Spacing="6">
@@ -275,7 +275,7 @@
                         <Ellipse x:Name="TierVoiceLockDot" Width="13" Height="13" StrokeThickness="1.5" VerticalAlignment="Top" Margin="0,2,0,0" />
                         <StackPanel Grid.Column="1" Spacing="1">
                             <TextBlock x:Name="TierVoiceLockTitle" Text="Voice Lock BVC" FontSize="13" Foreground="{ThemeResource VaiPrimaryTextBrush}" />
-                            <TextBlock Text="Locks onto your locally enrolled voiceprint (L2a) to suppress nearby background speakers." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
+                            <TextBlock Text="Locks onto your locally enrolled voiceprint (L2a) to suppress nearby background speakers." FontSize="11.5" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
                         </StackPanel>
                         <Border x:Name="TierVoiceLockBadge" Grid.Column="2" CornerRadius="999" Padding="9,2" VerticalAlignment="Top">
                             <StackPanel Orientation="Horizontal" Spacing="6">
@@ -304,7 +304,7 @@
                         <Ellipse x:Name="TierVoiceProDot" Width="13" Height="13" StrokeThickness="1.5" VerticalAlignment="Top" Margin="0,2,0,0" />
                         <StackPanel Grid.Column="1" Spacing="1">
                             <TextBlock x:Name="TierVoiceProTitle" Text="Voice Isolation Pro TSE" FontSize="13" Foreground="{ThemeResource VaiPrimaryTextBrush}" />
-                            <TextBlock Text="Streaming Target Speaker Extraction (L2b) for overlapping speakers plus optional neural AES." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
+                            <TextBlock Text="Streaming Target Speaker Extraction (L2b) for overlapping speakers plus optional neural AES." FontSize="11.5" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
                         </StackPanel>
                         <Border x:Name="TierVoiceProBadge" Grid.Column="2" CornerRadius="999" Padding="9,2" VerticalAlignment="Top">
                             <StackPanel Orientation="Horizontal" Spacing="6">
@@ -346,10 +346,10 @@
                             Spacing="8"
                             VerticalAlignment="Center">
                     <Button x:Name="EnrollVoiceprintButton"
-                            Content="Enroll Voiceprint (5–10s)"
+                            Content="Enroll Voiceprint (5–10s)" Background="#007AFF" Foreground="White"
                             Style="{StaticResource AccentButtonStyle}"
-                            CornerRadius="8"
-                            Padding="12,6"
+                            CornerRadius="5"
+                            Padding="12,3"
                             FontSize="12"
                             Click="EnrollVoiceprintButton_Click" />
                     <Button x:Name="ClearVoiceprintButton"

@@ -48,6 +48,7 @@ public static class IMessageBubbleMetrics
     public const double GroupedCornerRadius = 5.0;
     public const double TailWidth = 7.0;
     public const double TailHeight = 11.0;
+    public const double SenderGroupSeconds = 300.0; // MumboMessageGrouper.defaultWindowSeconds
     public const double TimestampGapSeconds = 900.0; // 15 minutes
     public const double TypingDotDiameter = 6.5;
     public const double TypingDotSpacing = 4.0;
@@ -131,12 +132,12 @@ public static class BubbleGroupingHelper
 
     /// <summary>
     /// Returns whether two adjacent messages belong to the same consecutive sender group.
-    /// Groups break on system messages, sender changes, day changes, or gaps &gt;= 15 min.
+    /// Groups break on system messages, sender changes, day changes, or gaps over five minutes.
     /// </summary>
     public static bool ShouldJoinGroup(
         ChatMessage? previous,
         ChatMessage current,
-        double gapSeconds = IMessageBubbleMetrics.TimestampGapSeconds)
+        double gapSeconds = IMessageBubbleMetrics.SenderGroupSeconds)
     {
         ArgumentNullException.ThrowIfNull(current);
         if (previous is null || previous.IsSystem || current.IsSystem)
@@ -149,7 +150,8 @@ public static class BubbleGroupingHelper
             return false;
         }
 
-        return !ShouldShowTimeSeparator(previous, current, gapSeconds);
+        return previous.SentAt.ToLocalTime().Date == current.SentAt.ToLocalTime().Date
+            && Math.Abs((current.SentAt - previous.SentAt).TotalSeconds) <= gapSeconds;
     }
 
     /// <summary>
@@ -157,7 +159,7 @@ public static class BubbleGroupingHelper
     /// </summary>
     public static IReadOnlyList<BubbleGroupPosition> ComputeGroupPositions(
         IReadOnlyList<ChatMessage> messages,
-        double gapSeconds = IMessageBubbleMetrics.TimestampGapSeconds)
+        double gapSeconds = IMessageBubbleMetrics.SenderGroupSeconds)
     {
         ArgumentNullException.ThrowIfNull(messages);
         if (messages.Count == 0)

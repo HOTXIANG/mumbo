@@ -659,6 +659,7 @@ public sealed partial class MainWindow : Window
     {
         bool connected = _session.IsConnected;
 
+        WorkspaceToolbar.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
         WelcomeView.Visibility = !connected ? Visibility.Visible : Visibility.Collapsed;
         WelcomeView.SetBusy(_session.IsBusy);
         ConnectedWorkspaceGrid.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
@@ -726,6 +727,11 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        LayoutConnectedPanes();
+    }
+
+    private void LayoutConnectedPanes()
+    {
         bool split = !_isCompactLayout && !_session.IsSidebarCollapsed && !_isLiveStageFullscreen;
         double sidebarWidth = Math.Clamp(RootGrid.ActualWidth * 0.25, MinSidebarWidth, 340);
         SidebarHeader.Width = split ? sidebarWidth : double.NaN;
@@ -805,6 +811,8 @@ public sealed partial class MainWindow : Window
             ? WorkspaceFormatting.FormatLatencyLabel(_session.LatencyMs)
             : string.Empty;
 
+        var controlInk = NeoMumbleThemeHelper.CreateBrush(theme == ElementTheme.Light
+            ? Microsoft.UI.Colors.Black : Microsoft.UI.Colors.White);
         DeafenButton.IsChecked = deafened;
         DeafenButton.IsEnabled = !serverDeafened;
         DeafenIcon.Glyph = deafened ? "\uE74F" : "\uE767";
@@ -812,7 +820,7 @@ public sealed partial class MainWindow : Window
             ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticBlue(theme))
             : (deafened
                 ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticRed(theme))
-                : NeoMumbleThemeHelper.CreateVoiceStatusBrush(VoiceStatusVisualState.Idle, theme));
+                : controlInk);
         ToolTipService.SetToolTip(
             DeafenButton,
             serverDeafened ? "Server Deafened" : (deafened ? "Undeafen" : "Deafen"));
@@ -822,7 +830,9 @@ public sealed partial class MainWindow : Window
         MuteIcon.Glyph = muted ? "\uEC54" : "\uE720";
         MuteIcon.Foreground = (serverMuted || serverDeafened)
             ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticBlue(theme))
-            : NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetMuteIconColor(deafened, muted, theme));
+            : muted || deafened
+                ? NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetMuteIconColor(deafened, muted, theme))
+                : controlInk;
         ToolTipService.SetToolTip(
             MuteButton,
             (serverMuted || serverDeafened) ? "Server Muted" : (muted ? "Unmute microphone" : "Mute microphone"));
@@ -1050,11 +1060,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.SetLiveStreamState(
             _session.GetLiveStreamsForChannel(selected.Id).Count,
             _session.IsScreenShareEnabled);
-        MessagesPane.SetConnected(
-            isJoined,
-            isJoined
-                ? $"Message #{selected.Name}..."
-                : $"Join #{selected.Name} to send messages...");
+        MessagesPane.SetConnected(isJoined);
 
         IReadOnlyList<ChatMessage> messages = _session.GetChatMessages(selected.Id);
         string? latestId = messages.Count > 0 ? messages[^1].Id : null;
@@ -1122,22 +1128,8 @@ public sealed partial class MainWindow : Window
             _session.VoiceState,
             activeChannel?.Name ?? _session.ActiveChannelId);
 
-        bool canJoinSelected = selectedChannel is not null;
-        if (inVoice)
-        {
-            // Leave action lives strictly in the top titlebar capsule (#474).
-            JoinVoiceButton.Visibility = Visibility.Collapsed;
-        }
-        else
-        {
-            JoinVoiceButton.Visibility = Visibility.Visible;
-            JoinVoiceButton.IsEnabled = canJoinSelected && !_session.IsBusy;
-            JoinVoiceButton.Background = NeoMumbleThemeHelper.CreateBrush(
-                NeoMumbleThemeHelper.GetSemanticBlue(theme));
-            JoinVoiceIcon.Glyph = "\uE717";
-            JoinVoiceText.Text = "Join Voice";
-            ToolTipService.SetToolTip(JoinVoiceButton, "Join selected voice channel");
-        }
+        JoinVoiceButton.Visibility = inVoice ? Visibility.Collapsed : Visibility.Visible;
+        JoinVoiceButton.IsEnabled = selectedChannel is not null && !_session.IsBusy;
     }
 
     private void AudioMeterTimer_Tick(DispatcherQueueTimer sender, object args)
@@ -1342,6 +1334,21 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private readonly JsonBookmarkStore _recentStore = new(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Mumbo", "recent-servers.json"));
+
+    private void RecordRecent(ServerBookmark server, bool remove = false)
+    {
+        try
+        {
+            _recentStore.Save(RecentServers.Update(_recentStore.Load(), server, remove));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ToastBanner.Show(ToastKind.Error, "Could not update recent servers", ex.Message);
+        }
+    }
+
     private void SyncWelcomeServers()
     {
         var items = _session.Bookmarks
@@ -1355,14 +1362,7 @@ public sealed partial class MainWindow : Window
 
         WelcomeView.SetFavouriteServers(items);
 
-        if (_session.ActiveBookmark is ServerBookmark active)
-        {
-            WelcomeView.SetRecentServers([new WelcomeServerItem(active, _session.LatencyMs)]);
-        }
-        else
-        {
-            WelcomeView.SetRecentServers(Array.Empty<WelcomeServerItem>());
-        }
+        WelcomeView.SetRecentServers(_recentStore.Load());
     }
 
     private void SyncToastBanner()
@@ -1840,6 +1840,7 @@ public sealed partial class MainWindow : Window
         try
         {
             await _session.ConnectAsync(bookmark);
+            RecordRecent(bookmark);
         }
         catch (Exception ex)
         {
@@ -1865,11 +1866,11 @@ public sealed partial class MainWindow : Window
             BaseUrl: request.BaseUrl,
             Identity: request.Identity,
             DisplayName: request.DisplayName);
-        _session.AddOrUpdateBookmark(bookmark);
 
         try
         {
             await _session.ConnectAsync(bookmark);
+            RecordRecent(bookmark);
         }
         catch (Exception ex)
         {
@@ -1904,15 +1905,27 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void WelcomeView_DeleteFavouriteRequested(object? sender, ServerBookmark bookmark)
+    private async void WelcomeView_DeleteFavouriteRequested(object? sender, ServerBookmark bookmark)
     {
+        var confirm = new ContentDialog
+        {
+            Title = "Remove favourite?",
+            Content = $"Remove “{bookmark.Name}” from your favourite servers?",
+            PrimaryButtonText = "Remove",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        if (await ShowDialogSafeAsync(confirm) != ContentDialogResult.Primary)
+        {
+            return;
+        }
         _session.RemoveBookmark(bookmark.Id);
         SyncWelcomeServers();
     }
 
     private void WelcomeView_DeleteRecentRequested(object? sender, ServerBookmark bookmark)
     {
-        _session.RemoveBookmark(bookmark.Id);
+        RecordRecent(bookmark, remove: true);
         SyncWelcomeServers();
     }
 
@@ -1939,6 +1952,11 @@ public sealed partial class MainWindow : Window
     {
         _session.SelectedChannelId = channel.Id;
         await JoinChannelSafeAsync(channel.Id);
+        if (_isCompactLayout && _session.ActiveChannelId == channel.Id)
+        {
+            _compactShowingMessages = true;
+            ApplyWorkspaceSplitLayout();
+        }
     }
 
     private async void ChannelTreePane_ChannelInfoRequested(object? sender, Channel channel)

@@ -1938,7 +1938,7 @@ public sealed partial class PhotoStackControl : UserControl
         }
     }
 
-    private void ApplyTopCardDrag(double dx)
+    internal void ApplyTopCardDrag(double dx)
     {
         double tilt = _animationsEnabled ? PhotoStackMath.ComputeCardDragTiltDegrees(dx) : 0.0;
         if (_topCardTranslate is not null)

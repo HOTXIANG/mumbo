@@ -757,7 +757,6 @@ public sealed partial class MessagesPane : UserControl
 
     private void RebuildMessageList(bool animateLastMessage = false)
     {
-        _animationsEnabled = ReadOsAnimationsEnabled();
         DisposePhotoStacks();
         MessagesListPanel.Children.Clear();
 
@@ -919,7 +918,7 @@ public sealed partial class MessagesPane : UserControl
 
         bool tailOnRight = isRtl ? !isLocal : isLocal;
         double topMargin = position is BubbleGroupPosition.First or BubbleGroupPosition.Single ? 2.0 : 0.0;
-        double bottomMargin = position is BubbleGroupPosition.Last or BubbleGroupPosition.Single ? 4.0 : 0.0;
+        double bottomMargin = position is BubbleGroupPosition.Last or BubbleGroupPosition.Single ? 9.0 : 0.0;
 
         if (hasText)
         {
@@ -933,6 +932,11 @@ public sealed partial class MessagesPane : UserControl
                 tailOnRight,
                 isLocal,
                 isFailed);
+            if (isLocal && !showTail)
+            {
+                bubbleElement.Shadow = new ThemeShadow();
+                bubbleElement.Translation = new System.Numerics.Vector3(0, 0, 6);
+            }
             if (isSent)
             {
                 bubbleElement.ContextFlyout = BuildMessageContextMenu(message);
@@ -1090,22 +1094,32 @@ public sealed partial class MessagesPane : UserControl
         rowGrid.PointerEntered += (_, _) =>
         {
             hovering = true;
-            ResizeBubble(rowGrid.ActualWidth);
-            ScheduleHoverTimestampReveal(hoverTimestamp);
+            UpdateTimestampHover(contentStack, hoverTimestamp, rowGrid.ActualWidth, true);
         };
         rowGrid.PointerExited += (_, _) =>
         {
             hovering = false;
-            ResizeBubble(rowGrid.ActualWidth);
-            if (ReferenceEquals(_pendingHoverTimestamp, hoverTimestamp))
-            {
-                CancelPendingHoverTimestamp();
-            }
-
-            SetElementOpacity(hoverTimestamp, 0.0);
+            UpdateTimestampHover(contentStack, hoverTimestamp, rowGrid.ActualWidth, false);
         };
 
         return rowGrid;
+    }
+
+    internal void UpdateTimestampHover(StackPanel stack, TextBlock timestamp, double width, bool hovering)
+    {
+        stack.MaxWidth = HoverTimestampPolicy.ComputeMaxBubbleWidth(width, hovering);
+        if (hovering)
+        {
+            ScheduleHoverTimestampReveal(timestamp);
+            return;
+        }
+
+        if (ReferenceEquals(_pendingHoverTimestamp, timestamp))
+        {
+            CancelPendingHoverTimestamp();
+        }
+
+        SetElementOpacity(timestamp, 0.0);
     }
 
     private void ScheduleHoverTimestampReveal(TextBlock timestamp)
@@ -1285,7 +1299,11 @@ public sealed partial class MessagesPane : UserControl
         {
             HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
         };
-        container.Children.Add(tailPath);
+        // The path follows the measured text. Keeping it out of measure prevents its
+        // stroke from growing the grid on every SizeChanged and blocking reflow.
+        var tailLayer = new Canvas { IsHitTestVisible = false };
+        tailLayer.Children.Add(tailPath);
+        container.Children.Add(tailLayer);
         container.Children.Add(bodyPadding);
 
         double lastW = -1.0;
@@ -1322,7 +1340,7 @@ public sealed partial class MessagesPane : UserControl
             return new TextBlock
             {
                 Text = body,
-                FontSize = 13,
+                FontSize = 14,
                 Foreground = fgBrush,
                 TextWrapping = TextWrapping.Wrap,
                 IsTextSelectionEnabled = true,
@@ -1331,7 +1349,7 @@ public sealed partial class MessagesPane : UserControl
 
         var rich = new RichTextBlock
         {
-            FontSize = 13,
+            FontSize = 14,
             Foreground = fgBrush,
             TextWrapping = TextWrapping.Wrap,
             IsTextSelectionEnabled = true,
@@ -2511,7 +2529,7 @@ public sealed partial class MessagesPane : UserControl
         {
             ComposerTextBox.PlaceholderText = string.IsNullOrEmpty(_channelName)
                 ? "Type a message..."
-                : $"Message #{_channelName}...";
+                : $"Message #{_channelName} (Shift+Enter for newline)";
         }
         else
         {

@@ -116,6 +116,11 @@ public sealed partial class ChannelTreePane : UserControl
 
     private static readonly IReadOnlyList<ParticipantState> EmptyParticipants = [];
 
+    private readonly ChannelTapTracker _channelTaps = new();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDoubleClickTime();
+
     private readonly HashSet<string> _collapsedChannelIds = new(StringComparer.Ordinal);
     private readonly Dictionary<(string ChannelId, string Identity), ParticipantRowVisual> _participantVisuals = new();
     private readonly SidebarSearchState _searchState = new();
@@ -168,12 +173,6 @@ public sealed partial class ChannelTreePane : UserControl
     private SolidColorBrush GetSelfAccentBrush(bool isLight)
     {
         var rgb = MumboAccentPalette.GetSelfAccent(isLight);
-        return BrushFromArgb(0xFF, rgb.R, rgb.G, rgb.B);
-    }
-
-    private SolidColorBrush GetUnreadBadgeRedBrush(bool isLight)
-    {
-        var rgb = MumboAccentPalette.GetUnreadBadgeBackground(isLight);
         return BrushFromArgb(0xFF, rgb.R, rgb.G, rgb.B);
     }
 
@@ -908,7 +907,9 @@ public sealed partial class ChannelTreePane : UserControl
 
         var card = new Border
         {
-            Padding = new Thickness(8 + leftIndent, 4, 8, 4),
+            Padding = new Thickness(10 + leftIndent, 3, 8, 3),
+            IsTabStop = true,
+            UseSystemFocusVisuals = true,
             MinHeight = RowMinHeight,
             CornerRadius = new CornerRadius(RowCornerRadius),
             Background = normalBg,
@@ -1062,7 +1063,7 @@ public sealed partial class ChannelTreePane : UserControl
             Text = "#",
             Width = 14,
             TextAlignment = TextAlignment.Center,
-            FontSize = 12,
+            FontSize = 15,
             FontWeight = FontWeights.SemiBold,
             Foreground = isActive ? BrushGreen : (isSwitching ? BrushBlue : BrushMuted),
             VerticalAlignment = VerticalAlignment.Center,
@@ -1070,11 +1071,11 @@ public sealed partial class ChannelTreePane : UserControl
         Grid.SetColumn(hashText, 1);
         grid.Children.Add(hashText);
 
-        // Column 2: Channel name (13px desktop body)
+        // Column 2: Channel name (desktop body)
         var nameText = new TextBlock
         {
             Text = channel.Name,
-            FontSize = 13,
+            FontSize = 14,
             FontWeight = (isActive || isSwitching) ? FontWeights.SemiBold : FontWeights.Medium,
             Foreground = isActive ? BrushGreen : (isSwitching ? BrushBlue : BrushPrimaryText),
             TextTrimming = TextTrimming.CharacterEllipsis,
@@ -1207,7 +1208,7 @@ public sealed partial class ChannelTreePane : UserControl
         {
             string badgeText = UnreadBadgeFormatter.FormatBadgeText(unreadCount);
             (double badgePadX, double badgeMinSize) = MumboAccentPalette.GetUnreadBadgeMetrics(unreadCount);
-            SolidColorBrush badgeBg = GetUnreadBadgeRedBrush(ActualTheme == ElementTheme.Light);
+            SolidColorBrush badgeBg = BrushBlue;
             var unreadBadge = new Border
             {
                 Padding = new Thickness(badgePadX, 0, badgePadX, 0),
@@ -1260,6 +1261,14 @@ public sealed partial class ChannelTreePane : UserControl
 
         card.Child = grid;
         card.ContextFlyout = BuildChannelContextFlyout(channel, isActive, liveCount);
+        card.KeyDown += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Enter && ReferenceEquals(e.OriginalSource, card))
+            {
+                ChannelJoinRequested?.Invoke(this, channel);
+                e.Handled = true;
+            }
+        };
         card.Tapped += (_, _) =>
         {
             if (!string.Equals(SelectedChannelId, channel.Id, StringComparison.Ordinal))
@@ -1269,13 +1278,17 @@ public sealed partial class ChannelTreePane : UserControl
             }
 
             ChannelSelected?.Invoke(this, channel);
+            // Selecting can rebuild this card before the second tap arrives.
+            if (_channelTaps.ShouldJoin(channel.Id, Environment.TickCount64, GetDoubleClickTime()))
+            {
+                ChannelJoinRequested?.Invoke(this, channel);
+            }
         };
-        card.DoubleTapped += (_, _) => ChannelJoinRequested?.Invoke(this, channel);
 
         string tooltip = string.IsNullOrWhiteSpace(channel.Description)
             ? channel.Name
             : $"{channel.Name}\n{channel.Description}";
-        ToolTipService.SetToolTip(card, tooltip);
+        ToolTipService.SetToolTip(card, $"{tooltip}\nDouble-click or press Enter to join");
         AutomationProperties.SetName(card, $"Channel {channel.Name}");
 
         return card;
@@ -1525,7 +1538,7 @@ public sealed partial class ChannelTreePane : UserControl
         var nameText = new TextBlock
         {
             Text = resolvedDisplayName,
-            FontSize = 13,
+            FontSize = 14,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };

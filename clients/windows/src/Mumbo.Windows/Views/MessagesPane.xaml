@@ -321,7 +321,7 @@
                               VerticalAlignment="Bottom"
                               Width="34"
                               Height="34">
-                            <Button x:Name="ComposerPlusButton"
+                            <Button x:Name="ComposerPlusButton" Translation="0,0,6"
                                     Width="34"
                                     Height="34"
                                     Padding="0"
@@ -331,6 +331,7 @@
                                     BorderThickness="1"
                                     AutomationProperties.Name="More actions"
                                     ToolTipService.ToolTip="More actions">
+                                <Button.Shadow><ThemeShadow /></Button.Shadow>
                                 <Button.Flyout>
                                     <MenuFlyout x:Name="ComposerPlusFlyout">
                                         <MenuFlyoutItem x:Name="PlusGoLiveMenuItem"
@@ -395,7 +396,7 @@
                         </Grid>
 
                         <!-- Rounded Glass Capsule Text Field with Embedded Conditional 28x28 Send Button -->
-                        <Border x:Name="ComposerFieldBorder"
+                        <Border x:Name="ComposerFieldBorder" Translation="0,0,6"
                                 Grid.Column="1"
                                 CornerRadius="20"
                                 MinHeight="34"
@@ -403,6 +404,7 @@
                                 Background="{ThemeResource PaneComposerFieldBgBrush}"
                                 BorderBrush="{ThemeResource PaneComposerBorderBrush}"
                                 BorderThickness="1">
+                            <Border.Shadow><ThemeShadow /></Border.Shadow>
                             <Grid ColumnSpacing="6">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
@@ -415,7 +417,7 @@
                                          TextWrapping="Wrap"
                                          MaxHeight="120"
                                          MinHeight="30"
-                                         FontSize="13"
+                                         FontSize="14"
                                          Padding="0,5,0,5"
                                          BorderThickness="0"
                                          Background="Transparent"

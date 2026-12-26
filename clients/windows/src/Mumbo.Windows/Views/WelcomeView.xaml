@@ -5,167 +5,146 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:Mumbo.Windows.Controls">
 
-    <Grid>
-    <ScrollViewer
-        x:Name="RootScrollViewer"
-        VerticalScrollBarVisibility="Auto"
-        HorizontalScrollBarVisibility="Disabled">
-        <Grid
-            x:Name="RootLayoutGrid"
-            MaxWidth="1040"
-            HorizontalAlignment="Stretch"
-            Padding="24,20,24,28"
-            RowSpacing="20"
-            ColumnSpacing="24">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition x:Name="LeftColumn" Width="*" />
-                <ColumnDefinition x:Name="RightColumn" Width="0" />
-            </Grid.ColumnDefinitions>
+    <Grid Background="{ThemeResource LayerFillColorDefaultBrush}">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition x:Name="NavigationColumn" Width="240" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+        <Grid x:Name="NavigationPane" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+              BorderThickness="0,0,1,0" Padding="10,22,10,10">
             <Grid.RowDefinitions>
-                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
-
-            <!-- Primary Column: Brand Hero, Favourite CTA, Quick-Connect Card, Utility Actions -->
-            <StackPanel
-                x:Name="HeroAndQuickConnectPanel"
-                Grid.Row="0"
-                Grid.Column="0"
-                Spacing="16">
-
-                <!-- Brand Logo Area with Dual-Glow Glass Aura -->
-                <Grid
-                    x:Name="LogoContainer"
-                    Width="156"
-                    Height="156"
-                    HorizontalAlignment="Center"
-                    Margin="0,4,0,0">
-                    <!-- Dark-mode block shadow -->
-                    <Ellipse
-                        x:Name="LogoBlockShadow"
-                        Width="130"
-                        Height="110"
-                        HorizontalAlignment="Center"
-                        VerticalAlignment="Center"
-                        Margin="0,12,0,0"
-                        Fill="#38000000" />
-                    <!-- Outer glow layer -->
-                    <Ellipse
-                        x:Name="LogoOuterGlow"
-                        Width="148"
-                        Height="148"
-                        HorizontalAlignment="Center"
-                        VerticalAlignment="Center"
-                        Fill="#2EFFFFFF" />
-                    <!-- Inner glow layer -->
-                    <Ellipse
-                        x:Name="LogoInnerGlow"
-                        Width="136"
-                        Height="136"
-                        HorizontalAlignment="Center"
-                        VerticalAlignment="Center"
-                        Fill="#14FFFFFF" />
-
-                    <!-- Glass Fallback Emblem (shown if logo asset URI is not yet wired) -->
-                    <Border
-                        x:Name="LogoFallbackBadge"
-                        Width="122"
-                        Height="122"
-                        CornerRadius="27"
-                        HorizontalAlignment="Center"
-                        VerticalAlignment="Center"
-                        Background="#B31E1E22"
-                        BorderBrush="#2EFFFFFF"
-                        BorderThickness="1">
-                        <FontIcon
-                            x:Name="LogoFallbackIcon"
-                            Glyph="&#xE720;"
-                            FontSize="52"
-                            Foreground="#FF5E5CE6"
-                            HorizontalAlignment="Center"
-                            VerticalAlignment="Center" />
-                    </Border>
-
-                    <!-- Brand Logo Image (auto-hides fallback when loaded cleanly) -->
-                    <Image
-                        x:Name="LogoImage"
-                        Width="130"
-                        Height="130"
-                        Stretch="Uniform"
-                        HorizontalAlignment="Center"
-                        VerticalAlignment="Center"
-                        Visibility="Collapsed"
-                        ImageOpened="OnLogoImageOpened"
-                        ImageFailed="OnLogoImageFailed" />
-                </Grid>
-
-                <!-- Heading & Subtitle -->
-                <StackPanel Spacing="6" HorizontalAlignment="Center">
-                    <TextBlock
-                        Text="Join a Server"
-                        FontSize="22"
-                        FontWeight="SemiBold"
-                        HorizontalAlignment="Center"
-                        Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                    <TextBlock
-                        Text="Choose a favourite server to connect quickly"
-                        FontSize="13"
-                        HorizontalAlignment="Center"
-                        TextAlignment="Center"
-                        TextWrapping="Wrap"
-                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            <ScrollViewer HorizontalContentAlignment="Stretch">
+                <StackPanel Spacing="4">
+                    <TextBlock Text="Servers" Style="{StaticResource CaptionTextBlockStyle}" Margin="10,0,0,4"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <Button x:Name="FavouritesNav" Tag="0" Click="Navigate" CornerRadius="9" BorderThickness="0"
+                            HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="10,8">
+                        <Grid>
+                            <FontIcon Glyph="&#xE735;" FontSize="16" Foreground="#138BFF" HorizontalAlignment="Left" />
+                            <TextBlock Text="Favourites" Margin="26,0,0,0" FontSize="13" />
+                            <TextBlock x:Name="FavouritesCount" HorizontalAlignment="Right" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                    </Button>
+                    <Button x:Name="QuickNav" Tag="1" Click="Navigate" CornerRadius="9" BorderThickness="0"
+                            HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="10,8">
+                        <Grid>
+                            <FontIcon Glyph="&#xE945;" FontSize="16" Foreground="#138BFF" HorizontalAlignment="Left" />
+                            <TextBlock Text="Quick Connect" Margin="26,0,0,0" FontSize="13" />
+                        </Grid>
+                    </Button>
+                    <Button x:Name="RecentNav" Tag="2" Click="Navigate" CornerRadius="9" BorderThickness="0"
+                            HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="10,8">
+                        <Grid>
+                            <FontIcon Glyph="&#xE823;" FontSize="16" Foreground="#138BFF" HorizontalAlignment="Left" />
+                            <TextBlock Text="Recent" Margin="26,0,0,0" FontSize="13" />
+                            <TextBlock x:Name="RecentCount" HorizontalAlignment="Right" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                    </Button>
+                    <StackPanel x:Name="SavedGroup" Spacing="4">
+                        <TextBlock Text="Saved" FontSize="12" Margin="10,18,0,4" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <StackPanel x:Name="SavedServers" Spacing="2" />
+                    </StackPanel>
+                    <TextBlock Text="Setup" FontSize="12" Margin="10,18,0,4" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <Button x:Name="AudioNav" Tag="3" Click="Navigate" CornerRadius="9" BorderThickness="0"
+                            HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="10,8">
+                        <Grid>
+                            <FontIcon Glyph="&#xE720;" FontSize="16" Foreground="#138BFF" HorizontalAlignment="Left" />
+                            <TextBlock Text="Microphone &amp; Audio" Margin="26,0,0,0" FontSize="13" />
+                        </Grid>
+                    </Button>
                 </StackPanel>
-
-                <!-- NeoMumble "Favourite Servers" Glass CTA Card -->
-                <Button
-                    x:Name="FavouriteCtaButton"
-                    HorizontalAlignment="Stretch"
-                    HorizontalContentAlignment="Stretch"
-                    Padding="20,12"
-                    CornerRadius="20"
-                    Background="#14FFFFFF"
-                    BorderBrush="#1FFFFFFF"
-                    BorderThickness="1"
-                    Click="OnFavouriteCtaClicked">
-                    <Grid ColumnSpacing="14">
+            </ScrollViewer>
+            <Grid Grid.Row="1" Padding="8" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+                <Border x:Name="LogoFallbackBadge" HorizontalAlignment="Left"><FontIcon Glyph="&#xE720;" /></Border>
+                <Image x:Name="LogoImage" Width="28" Height="28" HorizontalAlignment="Left"
+                       ImageOpened="OnLogoImageOpened" ImageFailed="OnLogoImageFailed" Visibility="Collapsed" />
+                <TextBlock Text="Mumbo" Margin="36,0,0,0" VerticalAlignment="Center" FontWeight="SemiBold" />
+                <Button HorizontalAlignment="Right" Click="OnPreferencesClicked" Background="Transparent" BorderThickness="0"
+                        ToolTipService.ToolTip="Preferences" AutomationProperties.Name="Preferences">
+                    <FontIcon Glyph="&#xE713;" FontSize="16" />
+                </Button>
+            </Grid>
+        </Grid>
+        <ScrollViewer x:Name="DetailScroll" Grid.Column="1" HorizontalContentAlignment="Stretch"
+                      HorizontalScrollBarVisibility="Disabled" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+            <Grid>
+            <StackPanel x:Name="DetailPanel" MaxWidth="720" HorizontalAlignment="Stretch" Padding="28,24" Spacing="18">
+                <ComboBox x:Name="CompactNavigation" Visibility="Collapsed" HorizontalAlignment="Stretch"
+                          AutomationProperties.Name="Server sections" SelectionChanged="CompactNavigationChanged">
+                    <x:String>Favourites</x:String>
+                    <x:String>Quick Connect</x:String>
+                    <x:String>Recent</x:String>
+                    <x:String>Microphone &amp; Audio</x:String>
+                </ComboBox>
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Spacing="4">
+                        <TextBlock x:Name="SectionTitle" FontSize="24" FontWeight="Bold" TextWrapping="Wrap" />
+                        <TextBlock x:Name="SectionHint" FontSize="13" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                    <Button
+                        x:Name="AddFavouriteButton"
+                        Grid.Column="1"
+                        Padding="12,6"
+                        CornerRadius="12"
+                        Background="#14FFFFFF"
+                        BorderBrush="#1FFFFFFF"
+                        BorderThickness="1"
+                        Click="OnAddFavouriteClicked">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE710;" FontSize="12" Foreground="#FF0A84FF" />
+                            <TextBlock Text="Add" FontSize="12" FontWeight="SemiBold" />
+                        </StackPanel>
+                    </Button>
+                </Grid>
+                <!-- Inline Validation / Error Banner -->
+                <Border
+                    x:Name="ErrorBanner"
+                    Visibility="Collapsed"
+                    CornerRadius="12"
+                    Padding="12,10"
+                    Background="#24FF453A"
+                    BorderBrush="#80FF453A"
+                    BorderThickness="1">
+                    <Grid ColumnSpacing="10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-
                         <FontIcon
                             Grid.Column="0"
-                            Glyph="&#xE735;"
-                            FontSize="22"
-                            Foreground="#FFFFD60A"
-                            VerticalAlignment="Center" />
-
-                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                            <TextBlock
-                                Text="Favourite Servers"
-                                FontSize="15"
-                                FontWeight="SemiBold"
-                                Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                            <TextBlock
-                                x:Name="FavouriteCtaSubtitle"
-                                Text="Your saved servers"
-                                FontSize="12"
-                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        </StackPanel>
-
-                        <FontIcon
-                            x:Name="FavouriteCtaChevron"
-                            Grid.Column="2"
-                            Glyph="&#xE76C;"
+                            Glyph="&#xE7BA;"
+                            FontSize="14"
+                            Foreground="#FFFF453A"
+                            VerticalAlignment="Top"
+                            Margin="0,2,0,0" />
+                        <TextBlock
+                            x:Name="ErrorBannerText"
+                            Grid.Column="1"
                             FontSize="12"
-                            FontWeight="Bold"
-                            Foreground="#FF5E5CE6"
+                            TextWrapping="Wrap"
+                            Foreground="#FFFF6961"
                             VerticalAlignment="Center" />
+                        <Button
+                            Grid.Column="2"
+                            Padding="4"
+                            CornerRadius="8"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            ToolTipService.ToolTip="Dismiss"
+                            Click="OnDismissErrorClicked">
+                            <FontIcon Glyph="&#xE711;" FontSize="11" />
+                        </Button>
                     </Grid>
-                </Button>
-
-                <!-- Quick-Connect Glass Card -->
+                </Border>
                 <Border
                     x:Name="QuickConnectCard"
                     CornerRadius="27"
@@ -174,72 +153,6 @@
                     BorderBrush="#1FFFFFFF"
                     BorderThickness="1">
                     <StackPanel Spacing="12">
-                        <Grid ColumnSpacing="8">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <StackPanel Grid.Column="0" Spacing="2">
-                                <TextBlock
-                                    Text="Quick Connect"
-                                    FontSize="15"
-                                    FontWeight="SemiBold"
-                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                                <TextBlock
-                                    Text="Connect directly to any Mumbo server URL"
-                                    FontSize="12"
-                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            </StackPanel>
-                            <FontIcon
-                                Grid.Column="1"
-                                Glyph="&#xE968;"
-                                FontSize="18"
-                                Foreground="#FF0A84FF"
-                                VerticalAlignment="Center" />
-                        </Grid>
-
-                        <!-- Inline Validation / Error Banner -->
-                        <Border
-                            x:Name="ErrorBanner"
-                            Visibility="Collapsed"
-                            CornerRadius="12"
-                            Padding="12,10"
-                            Background="#24FF453A"
-                            BorderBrush="#80FF453A"
-                            BorderThickness="1">
-                            <Grid ColumnSpacing="10">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <FontIcon
-                                    Grid.Column="0"
-                                    Glyph="&#xE7BA;"
-                                    FontSize="14"
-                                    Foreground="#FFFF453A"
-                                    VerticalAlignment="Top"
-                                    Margin="0,2,0,0" />
-                                <TextBlock
-                                    x:Name="ErrorBannerText"
-                                    Grid.Column="1"
-                                    FontSize="12"
-                                    TextWrapping="Wrap"
-                                    Foreground="#FFFF6961"
-                                    VerticalAlignment="Center" />
-                                <Button
-                                    Grid.Column="2"
-                                    Padding="4"
-                                    CornerRadius="8"
-                                    Background="Transparent"
-                                    BorderThickness="0"
-                                    ToolTipService.ToolTip="Dismiss"
-                                    Click="OnDismissErrorClicked">
-                                    <FontIcon Glyph="&#xE711;" FontSize="11" />
-                                </Button>
-                            </Grid>
-                        </Border>
-
                         <StackPanel Spacing="4">
                             <TextBlock
                                 Text="Server URL"
@@ -300,9 +213,7 @@
                         </Button>
                     </StackPanel>
                 </Border>
-
-                <!-- Utility Actions: VAD Onboarding & Preferences -->
-                <Grid ColumnSpacing="10">
+                <Grid x:Name="AudioPanel" ColumnSpacing="10">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="*" />
@@ -352,51 +263,7 @@
                         </StackPanel>
                     </Button>
                 </Grid>
-            </StackPanel>
-
-            <!-- Secondary Column (or Stacked Row): Favourite Servers & Recent Connections -->
-            <StackPanel
-                x:Name="ServersColumnPanel"
-                Grid.Row="1"
-                Grid.Column="0"
-                Spacing="18">
-
-                <!-- Favourite Servers Section -->
-                <StackPanel Spacing="10">
-                    <Grid ColumnSpacing="8">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                            <FontIcon
-                                Glyph="&#xE735;"
-                                FontSize="14"
-                                Foreground="#FFFFD60A" />
-                            <TextBlock
-                                Text="Favourite Servers"
-                                FontSize="15"
-                                FontWeight="SemiBold"
-                                Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                        </StackPanel>
-
-                        <Button
-                            x:Name="AddFavouriteButton"
-                            Grid.Column="1"
-                            Padding="12,6"
-                            CornerRadius="12"
-                            Background="#14FFFFFF"
-                            BorderBrush="#1FFFFFFF"
-                            BorderThickness="1"
-                            Click="OnAddFavouriteClicked">
-                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                <FontIcon Glyph="&#xE710;" FontSize="12" Foreground="#FF0A84FF" />
-                                <TextBlock Text="Add" FontSize="12" FontWeight="SemiBold" />
-                            </StackPanel>
-                        </Button>
-                    </Grid>
-
+                <StackPanel x:Name="FavouritesPanel" Spacing="10">
                     <StackPanel x:Name="FavouritesListPanel" Spacing="8" />
 
                     <Border
@@ -427,21 +294,8 @@
                         </StackPanel>
                     </Border>
                 </StackPanel>
-
-                <!-- Recent Connections Section -->
-                <StackPanel Spacing="10">
-                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                        <FontIcon
-                            Glyph="&#xE823;"
-                            FontSize="14"
-                            Foreground="#FF0A84FF" />
-                        <TextBlock
-                            Text="Recent Connections"
-                            FontSize="15"
-                            FontWeight="SemiBold"
-                            Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                    </StackPanel>
-
+                <StackPanel x:Name="RecentPanel" Spacing="10">
+                    <TextBlock x:Name="RecentHeading" Text="Recent" FontWeight="SemiBold" />
                     <StackPanel x:Name="RecentsListPanel" Spacing="8" />
 
                     <TextBlock
@@ -452,10 +306,8 @@
                         Margin="0,4,0,8"
                         Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 </StackPanel>
-
             </StackPanel>
-        </Grid>
-    </ScrollViewer>
-    <controls:SoftScrollEdgeOverlay Axis="Vertical" EdgeSize="28" MaxOpacity="0.80" />
+            </Grid>
+        </ScrollViewer>
     </Grid>
 </UserControl>
