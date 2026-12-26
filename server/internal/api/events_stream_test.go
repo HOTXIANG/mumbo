@@ -21,6 +21,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/message"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	"github.com/HOTXIANG/mumbo/server/internal/profile"
 )
 
 type parsedSSEFrame struct {
@@ -847,6 +848,19 @@ func TestEventsSSE_ReadCursorUpdatedChannelAndPrivateDM(t *testing.T) {
 		t.Fatal(err)
 	}
 	msgStore := message.NewMemoryStore()
+	profStore := profile.NewMemoryProfileStore()
+	aliceDisplay := "Alice Wonderland"
+	if _, err := profStore.Patch(context.Background(), "alice", profile.PatchInput{DisplayName: &aliceDisplay}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := profStore.SetAvatarMeta(context.Background(), "alice", profile.AvatarMeta{
+		UserID:      "alice",
+		ContentType: "image/png",
+		ETag:        "sse-etag-alice",
+		SizeBytes:   16,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	hub := NewPublicEventHub(64)
 	evLog := events.NewLog(128)
 	var logBuf lockedBuffer
@@ -857,6 +871,7 @@ func TestEventsSSE_ReadCursorUpdatedChannelAndPrivateDM(t *testing.T) {
 	}
 	handler := NewHandlerWithOptions(cfg, store, minter, minter, logger,
 		WithMessageStore(msgStore),
+		WithProfileStore(profStore),
 		WithPublicEventHub(hub),
 		WithEventLog(evLog),
 		WithSSEHeartbeat(50*time.Millisecond),
@@ -923,6 +938,11 @@ func TestEventsSSE_ReadCursorUpdatedChannelAndPrivateDM(t *testing.T) {
 	if chFrame.id == "" || strings.Contains(chFrame.data, `"unread_count"`) {
 		t.Fatalf("unexpected channel read_cursor_updated frame: %+v", chFrame)
 	}
+	if !strings.Contains(chFrame.data, `"display_name":"Alice Wonderland"`) ||
+		!strings.Contains(chFrame.data, `"has_avatar":true`) ||
+		!strings.Contains(chFrame.data, `"avatar_etag":"sse-etag-alice"`) {
+		t.Fatalf("channel read_cursor_updated missing profile metadata: %s", chFrame.data)
+	}
 	firstPublicID := chFrame.id
 
 	// 2. Fail-closed guard: Publish() strictly refuses direct read_cursor_updated events.
@@ -962,6 +982,13 @@ func TestEventsSSE_ReadCursorUpdatedChannelAndPrivateDM(t *testing.T) {
 	}
 	if strings.Contains(aliceDMFrame.data, `"unread_count"`) || strings.Contains(bobDMFrame.data, `"unread_count"`) {
 		t.Fatalf("DM read_cursor_updated leaked unread_count: %s", aliceDMFrame.data)
+	}
+	for _, f := range []parsedSSEFrame{aliceDMFrame, bobDMFrame} {
+		if !strings.Contains(f.data, `"display_name":"Alice Wonderland"`) ||
+			!strings.Contains(f.data, `"has_avatar":true`) ||
+			!strings.Contains(f.data, `"avatar_etag":"sse-etag-alice"`) {
+			t.Fatalf("DM read_cursor_updated missing profile metadata: %s", f.data)
+		}
 	}
 
 	// Confirm unauth and charlie receive NO DM read_cursor_updated event.

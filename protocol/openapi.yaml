@@ -1064,11 +1064,14 @@ paths:
       description: |
         Persists a sanitized message (`<= 4096` UTF-8 bytes, NUL/control characters
         stripped, raw HTML and dangerous URI schemes rejected) and broadcasts a
-        `message_created` SSE event on `/api/v1/events`. Requires a valid
-        `Authorization: Bearer <join JWT>` token and enforces ban/allowlist policy.
-        Retrying with the same `client_msg_id` (UUID) for the same sender and
-        channel returns HTTP `200` with `deduplicated: true` without duplicating
-        storage or SSE emission.
+        `message_created` SSE event on `/api/v1/events`. On a newly created message
+        (HTTP `201`), best-effort monotonically auto-advances the sender's read
+        cursor for the channel and emits an enriched public `read_cursor_updated`
+        SSE event (omitting `unread_count`) when the cursor advances. Requires a
+        valid `Authorization: Bearer <join JWT>` token and enforces ban/allowlist
+        policy. Retrying with the same `client_msg_id` (UUID) for the same sender
+        and channel returns HTTP `200` with `deduplicated: true` without duplicating
+        storage, advancing the read cursor, or emitting SSE events.
       parameters:
         - name: id
           in: path
@@ -1401,6 +1404,12 @@ paths:
       description: |
         Strict bidirectional authorization: requires a valid
         `Authorization: Bearer <join JWT>` and enforces ban/allowlist policy.
+        On a newly created message (HTTP `201`), best-effort monotonically
+        auto-advances the sender's direct-message read cursor and, when advanced,
+        emits an ephemeral enriched `read_cursor_updated` SSE event with
+        `scope: "direct"` (omitting the SSE `id:` line and `unread_count`)
+        exclusively to authenticated SSE streams for the sender and peer.
+        Deduplicated HTTP `200` replays do not advance the cursor or emit SSE.
         Direct messages are persisted with `0600` file permissions and are never
         emitted to public SSE streams, diagnostic logs, or unprivileged MCP tools.
       parameters:
@@ -8978,6 +8987,15 @@ components:
         updated_at:
           type: string
           format: date-time
+        display_name:
+          type: string
+          description: Optional reader display name resolved from profile, presence, or registered user metadata.
+        has_avatar:
+          type: boolean
+          description: Optional flag indicating the reader has an uploaded profile avatar.
+        avatar_etag:
+          type: string
+          description: Optional SHA-256 hex avatar ETag when has_avatar is true.
 
     DirectReadCursor:
       type: object
@@ -9017,6 +9035,15 @@ components:
         updated_at:
           type: string
           format: date-time
+        display_name:
+          type: string
+          description: Optional peer display name resolved from profile, presence, or registered user metadata.
+        has_avatar:
+          type: boolean
+          description: Optional flag indicating the peer has an uploaded profile avatar.
+        avatar_etag:
+          type: string
+          description: Optional SHA-256 hex avatar ETag when has_avatar is true.
 
     ChannelReadCursorsResponse:
       type: object
@@ -9115,6 +9142,15 @@ components:
         updated_at:
           type: string
           format: date-time
+        display_name:
+          type: string
+          description: Optional reader display name resolved from profile, presence, or registered user metadata.
+        has_avatar:
+          type: boolean
+          description: Optional flag indicating the reader has an uploaded profile avatar.
+        avatar_etag:
+          type: string
+          description: Optional SHA-256 hex avatar ETag when has_avatar is true.
 
     ReadCursorUpdatedEvent:
       type: object

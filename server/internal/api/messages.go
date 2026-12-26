@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/netip"
@@ -90,15 +91,117 @@ type directMessageListResponse struct {
 	PeerCursor *message.PeerReadReceipt  `json:"peer_cursor,omitempty"`
 }
 
-func buildPeerReadReceipt(peerCur message.DirectReadCursor) *message.PeerReadReceipt {
+func (s *Server) presenceDisplayNameMap() map[string]string {
+	if s.presence == nil {
+		return nil
+	}
+	participants := s.presence.ListParticipants()
+	names := make(map[string]string, len(participants))
+	for _, p := range participants {
+		if name := strings.TrimSpace(p.DisplayName); name != "" && p.Identity != "" {
+			if _, exists := names[p.Identity]; !exists {
+				names[p.Identity] = name
+			}
+		}
+	}
+	return names
+}
+
+// resolveReaderProfile resolves display_name, has_avatar, and avatar_etag with
+// precedence: profiles -> presence -> users. All stores are nil-guarded so bare
+// &Server{} instances in tests never panic. Avatar fields come strictly from profiles.
+func (s *Server) resolveReaderProfile(ctx context.Context, identity string, presenceNames map[string]string) ReaderProfile {
+	id := strings.TrimSpace(identity)
+	if id == "" {
+		return ReaderProfile{}
+	}
+	var rp ReaderProfile
+	if s.profiles != nil {
+		if p, err := s.profiles.Get(ctx, id); err == nil {
+			rp.DisplayName = strings.TrimSpace(p.DisplayName)
+			if p.HasAvatar {
+				rp.HasAvatar = true
+				rp.AvatarETag = strings.TrimSpace(p.AvatarETag)
+			}
+		}
+	}
+	if rp.DisplayName == "" {
+		if presenceNames != nil {
+			rp.DisplayName = strings.TrimSpace(presenceNames[id])
+		} else if s.presence != nil {
+			for _, part := range s.presence.ListParticipants() {
+				if part.Identity == id {
+					if name := strings.TrimSpace(part.DisplayName); name != "" {
+						rp.DisplayName = name
+						break
+					}
+				}
+			}
+		}
+	}
+	if rp.DisplayName == "" && s.users != nil {
+		if u, err := s.users.GetByIdentity(ctx, id); err == nil {
+			rp.DisplayName = strings.TrimSpace(u.DisplayName)
+		}
+	}
+	return rp
+}
+
+func applyReaderProfileToCursor(cur *message.ReadCursor, rp ReaderProfile) {
+	if cur == nil {
+		return
+	}
+	cur.DisplayName = rp.DisplayName
+	cur.HasAvatar = rp.HasAvatar
+	if rp.HasAvatar {
+		cur.AvatarETag = rp.AvatarETag
+	} else {
+		cur.AvatarETag = ""
+	}
+}
+
+func (s *Server) enrichReadCursor(ctx context.Context, cur message.ReadCursor) message.ReadCursor {
+	rp := s.resolveReaderProfile(ctx, cur.Identity, nil)
+	applyReaderProfileToCursor(&cur, rp)
+	return cur
+}
+
+func (s *Server) enrichReadCursors(ctx context.Context, cursors []message.ReadCursor) []message.ReadCursor {
+	if len(cursors) == 0 {
+		return cursors
+	}
+	presenceNames := s.presenceDisplayNameMap()
+	cache := make(map[string]ReaderProfile, len(cursors))
+	out := make([]message.ReadCursor, len(cursors))
+	for i, cur := range cursors {
+		rp, ok := cache[cur.Identity]
+		if !ok {
+			rp = s.resolveReaderProfile(ctx, cur.Identity, presenceNames)
+			cache[cur.Identity] = rp
+		}
+		applyReaderProfileToCursor(&cur, rp)
+		out[i] = cur
+	}
+	return out
+}
+
+func (s *Server) buildPeerReadReceipt(ctx context.Context, peerCur message.DirectReadCursor) *message.PeerReadReceipt {
 	if peerCur.LastReadMessageID == "" {
 		return nil
+	}
+	rp := s.resolveReaderProfile(ctx, peerCur.Identity, nil)
+	avatarETag := ""
+	if rp.HasAvatar {
+		avatarETag = rp.AvatarETag
 	}
 	return &message.PeerReadReceipt{
 		Identity:          peerCur.Identity,
 		LastReadMessageID: peerCur.LastReadMessageID,
 		LastReadSeq:       peerCur.LastReadSeq,
 		UpdatedAt:         peerCur.UpdatedAt,
+		DisplayName:       rp.DisplayName,
+		HasAvatar:         rp.HasAvatar,
+		AvatarETag:        avatarETag,
 	}
 }
 
@@ -287,10 +390,11 @@ func (s *Server) handleListChannelMessages(w http.ResponseWriter, r *http.Reques
 	}
 	if hasCaller {
 		if cur, err := s.messages.GetReadCursor(callerID, channelID); err == nil {
+			cur = s.enrichReadCursor(r.Context(), cur)
 			resp.ReadCursor = &cur
 		}
 		if cursors, err := s.messages.ListChannelReadCursors(channelID); err == nil && len(cursors) > 0 {
-			resp.ReadCursors = cursors
+			resp.ReadCursors = s.enrichReadCursors(r.Context(), cursors)
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -361,6 +465,13 @@ func (s *Server) handleCreateChannelMessage(w http.ResponseWriter, r *http.Reque
 			}
 		}
 		s.publicEvents.PublishMessageCreated(msg, ch.RoomName())
+		prev, prevErr := s.messages.GetReadCursor(authIdentity, ch.ID)
+		if cur, curErr := s.messages.SetReadCursor(authIdentity, ch.ID, msg.ID); curErr != nil {
+			s.logger.Warn("failed to auto-advance sender channel read cursor", "channel_id", ch.ID, "message_id", msg.ID, "error", curErr)
+		} else if prevErr != nil || prev.LastReadMessageID == "" || cur.LastReadSeq > prev.LastReadSeq {
+			cur = s.enrichReadCursor(r.Context(), cur)
+			s.publicEvents.PublishChannelReadCursorUpdated(cur, ch.RoomName())
+		}
 		s.eventLog.Record("message_created", ch.ID, map[string]any{
 			"message_id":      msg.ID,
 			"channel_id":      ch.ID,
@@ -508,7 +619,7 @@ func (s *Server) handleListDirectMessages(w http.ResponseWriter, r *http.Request
 		resp.SelfCursor = &selfCur
 	}
 	if peerCur, err := s.messages.GetDirectReadCursor(peerIdentity, authIdentity); err == nil {
-		resp.PeerCursor = buildPeerReadReceipt(peerCur)
+		resp.PeerCursor = s.buildPeerReadReceipt(r.Context(), peerCur)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -569,6 +680,12 @@ func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Reques
 				s.logger.Warn("failed to bind direct message attachments", "message_id", msg.ID, "error", err)
 			}
 		}
+		// Best-effort sender DM cursor auto-advance and strictly private SSE fan-out;
+		// never log DM message IDs, peer identities, or errors to eventLog, auditStore, or slog.
+		if selfCur, advanced, curErr := s.messages.SetDirectReadCursor(authIdentity, peerIdentity, msg.ID); curErr == nil && advanced {
+			rp := s.resolveReaderProfile(r.Context(), authIdentity, nil)
+			s.publicEvents.PublishDirectReadCursorUpdatedWithProfile(authIdentity, peerIdentity, selfCur, rp)
+		}
 		writeJSON(w, http.StatusCreated, messageMutationResponse{Message: msg, Deduplicated: false})
 		return
 	}
@@ -601,6 +718,7 @@ func (s *Server) handleGetReadCursor(w http.ResponseWriter, r *http.Request) {
 		s.writeMessageError(w, err, "get read cursor")
 		return
 	}
+	cur = s.enrichReadCursor(r.Context(), cur)
 	writeJSON(w, http.StatusOK, cur)
 }
 
@@ -639,6 +757,7 @@ func (s *Server) handleSetReadCursor(w http.ResponseWriter, r *http.Request) {
 		s.writeMessageError(w, err, "set read cursor")
 		return
 	}
+	cur = s.enrichReadCursor(r.Context(), cur)
 	if prevErr != nil || prev.LastReadMessageID == "" || cur.LastReadSeq > prev.LastReadSeq {
 		s.publicEvents.PublishChannelReadCursorUpdated(cur, ch.RoomName())
 	}
@@ -673,6 +792,8 @@ func (s *Server) handleListChannelReadCursors(w http.ResponseWriter, r *http.Req
 	}
 	if cursors == nil {
 		cursors = []message.ReadCursor{}
+	} else {
+		cursors = s.enrichReadCursors(r.Context(), cursors)
 	}
 	writeJSON(w, http.StatusOK, channelReadCursorsResponse{
 		ChannelID:    channelID,
@@ -712,7 +833,7 @@ func (s *Server) handleGetDirectReadCursor(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, directReadCursorResponse{
 		PeerIdentity: peerIdentity,
 		SelfCursor:   selfCur,
-		PeerCursor:   buildPeerReadReceipt(peerCur),
+		PeerCursor:   s.buildPeerReadReceipt(r.Context(), peerCur),
 	})
 }
 
@@ -752,12 +873,13 @@ func (s *Server) handleSetDirectReadCursor(w http.ResponseWriter, r *http.Reques
 	}
 	// Strictly private SSE fan-out; never logged to eventLog, auditStore, or slog.
 	if advanced {
-		s.publicEvents.PublishDirectReadCursorUpdated(authIdentity, peerIdentity, selfCur)
+		rp := s.resolveReaderProfile(r.Context(), authIdentity, nil)
+		s.publicEvents.PublishDirectReadCursorUpdatedWithProfile(authIdentity, peerIdentity, selfCur, rp)
 	}
 	writeJSON(w, http.StatusOK, directReadCursorResponse{
 		PeerIdentity: peerIdentity,
 		SelfCursor:   selfCur,
-		PeerCursor:   buildPeerReadReceipt(peerCur),
+		PeerCursor:   s.buildPeerReadReceipt(r.Context(), peerCur),
 	})
 }
 

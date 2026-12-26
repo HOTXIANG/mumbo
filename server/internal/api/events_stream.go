@@ -37,6 +37,14 @@ const (
 	PublicEventReadCursorUpdated = "read_cursor_updated"
 )
 
+// ReaderProfile holds optional API-resolved reader profile metadata attached to
+// read_cursor_updated SSE payloads without coupling PublicEventHub to server stores.
+type ReaderProfile struct {
+	DisplayName string
+	HasAvatar   bool
+	AvatarETag  string
+}
+
 // ReadCursorUpdatedPayload is emitted inside read_cursor_updated SSE events.
 // It intentionally omits unread_count so private badge counts are never broadcast.
 type ReadCursorUpdatedPayload struct {
@@ -47,6 +55,9 @@ type ReadCursorUpdatedPayload struct {
 	LastReadMessageID string    `json:"last_read_message_id"`
 	LastReadSeq       uint64    `json:"last_read_seq,omitempty"`
 	UpdatedAt         time.Time `json:"updated_at"`
+	DisplayName       string    `json:"display_name,omitempty"`
+	HasAvatar         bool      `json:"has_avatar,omitempty"`
+	AvatarETag        string    `json:"avatar_etag,omitempty"`
 }
 
 // PublicEvent is the JSON payload emitted for each Server-Sent Event frame on
@@ -331,6 +342,10 @@ func (h *PublicEventHub) PublishChannelReadCursorUpdated(cur message.ReadCursor,
 	if updatedAt.IsZero() {
 		updatedAt = h.now()
 	}
+	avatarETag := ""
+	if cur.HasAvatar {
+		avatarETag = cur.AvatarETag
+	}
 	h.Publish(PublicEvent{
 		Type:      PublicEventReadCursorUpdated,
 		ChannelID: cur.ChannelID,
@@ -343,6 +358,9 @@ func (h *PublicEventHub) PublishChannelReadCursorUpdated(cur message.ReadCursor,
 			LastReadMessageID: cur.LastReadMessageID,
 			LastReadSeq:       cur.LastReadSeq,
 			UpdatedAt:         updatedAt.UTC(),
+			DisplayName:       cur.DisplayName,
+			HasAvatar:         cur.HasAvatar,
+			AvatarETag:        avatarETag,
 		},
 	})
 }
@@ -351,12 +369,24 @@ func (h *PublicEventHub) PublishChannelReadCursorUpdated(cur message.ReadCursor,
 // exclusively to authenticated SSE subscribers of readerIdentity and peerIdentity.
 // It never writes to the ring buffer, never increments nextID, and never logs.
 func (h *PublicEventHub) PublishDirectReadCursorUpdated(readerIdentity, peerIdentity string, cur message.DirectReadCursor) {
+	h.PublishDirectReadCursorUpdatedWithProfile(readerIdentity, peerIdentity, cur, ReaderProfile{})
+}
+
+// PublishDirectReadCursorUpdatedWithProfile delivers an ephemeral read_cursor_updated
+// event with pre-resolved reader profile metadata exclusively to authenticated SSE
+// subscribers of readerIdentity and peerIdentity. It never writes to the ring buffer,
+// never increments nextID, and never logs.
+func (h *PublicEventHub) PublishDirectReadCursorUpdatedWithProfile(readerIdentity, peerIdentity string, cur message.DirectReadCursor, profile ReaderProfile) {
 	if h == nil || readerIdentity == "" || peerIdentity == "" || cur.LastReadMessageID == "" {
 		return
 	}
 	updatedAt := cur.UpdatedAt
 	if updatedAt.IsZero() {
 		updatedAt = h.now()
+	}
+	avatarETag := ""
+	if profile.HasAvatar {
+		avatarETag = profile.AvatarETag
 	}
 	ev := PublicEvent{
 		ID:        0,
@@ -370,6 +400,9 @@ func (h *PublicEventHub) PublishDirectReadCursorUpdated(readerIdentity, peerIden
 			LastReadMessageID: cur.LastReadMessageID,
 			LastReadSeq:       cur.LastReadSeq,
 			UpdatedAt:         updatedAt.UTC(),
+			DisplayName:       profile.DisplayName,
+			HasAvatar:         profile.HasAvatar,
+			AvatarETag:        avatarETag,
 		},
 	}
 

@@ -12,12 +12,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/message"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
+	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	"github.com/HOTXIANG/mumbo/server/internal/profile"
+	"github.com/HOTXIANG/mumbo/server/internal/users"
 )
 
 func newMessageTestEnv(t *testing.T, msgRateLimit, treeRateLimit int) (http.Handler, *channel.Store, *livekit.Minter, *PublicEventHub, *events.Log, policy.Store, *bytes.Buffer) {
@@ -81,12 +85,15 @@ func TestChannelMessagesPaginationDedupSSEAndValidation(t *testing.T) {
 	h, chStore, minter, hub, evLog, polStore, _ := newMessageTestEnv(t, 60, 6)
 	_, _, sub := hub.subscribeWithReplay(0, 16, []string{PublicEventMessageCreated})
 	defer sub.close()
+	_, _, cursorSub := hub.subscribeWithReplay(0, 16, []string{PublicEventReadCursorUpdated})
+	defer cursorSub.close()
 
 	child, err := chStore.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "Lobby"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	aliceAuth := mintBearerForTest(t, minter, "alice", child.RoomName())
+	bobAuth := mintBearerForTest(t, minter, "bob", child.RoomName())
 
 	// Missing auth -> 401.
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+child.ID+"/messages", strings.NewReader(`{"client_msg_id":"`+uuidForTest(1)+`","body":"hi"}`))
@@ -152,6 +159,17 @@ func TestChannelMessagesPaginationDedupSSEAndValidation(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for message_created SSE event")
 	}
+	select {
+	case ev := <-cursorSub.events:
+		if ev.Type != PublicEventReadCursorUpdated || ev.ReadCursor == nil ||
+			ev.ReadCursor.Scope != "channel" ||
+			ev.ReadCursor.Identity != "alice" ||
+			ev.ReadCursor.LastReadMessageID != mut.Message.ID {
+			t.Fatalf("unexpected auto-advance read_cursor_updated SSE event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for auto-advance read_cursor_updated SSE event")
+	}
 
 	// Retry with same client_msg_id -> 200 deduplicated, no second SSE event.
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+child.ID+"/messages", strings.NewReader(body1))
@@ -171,6 +189,11 @@ func TestChannelMessagesPaginationDedupSSEAndValidation(t *testing.T) {
 		t.Fatalf("unexpected duplicate SSE event: %+v", ev)
 	default:
 	}
+	select {
+	case ev := <-cursorSub.events:
+		t.Fatalf("unexpected duplicate read_cursor_updated SSE event: %+v", ev)
+	default:
+	}
 
 	// Verify eventLog did NOT store raw message body.
 	for _, entry := range evLog.List("message_created", 10) {
@@ -180,7 +203,7 @@ func TestChannelMessagesPaginationDedupSSEAndValidation(t *testing.T) {
 		}
 	}
 
-	// Post second message and test read cursor + unread calculation.
+	// Post second message -> alice's cursor auto-advances monotonically to the second message.
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+child.ID+"/messages", strings.NewReader(`{"client_msg_id":"`+uuidForTest(11)+`","body":"second message"}`))
 	req.Header.Set("Authorization", aliceAuth)
 	w = httptest.NewRecorder()
@@ -188,23 +211,53 @@ func TestChannelMessagesPaginationDedupSSEAndValidation(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201 for second msg, got %d", w.Code)
 	}
+	var mutSecond messageMutationResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &mutSecond)
+	select {
+	case ev := <-cursorSub.events:
+		if ev.ReadCursor == nil || ev.ReadCursor.LastReadMessageID != mutSecond.Message.ID {
+			t.Fatalf("expected auto-advance cursor to second message, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for second auto-advance read_cursor_updated SSE event")
+	}
 
+	// Attempting to rewind alice's cursor to mut.Message.ID keeps it at mutSecond.Message.ID (monotonic) and emits no SSE.
 	req = httptest.NewRequest(http.MethodPut, "/api/v1/channels/"+child.ID+"/read-cursor", strings.NewReader(`{"last_read_message_id":"`+mut.Message.ID+`"}`))
 	req.Header.Set("Authorization", aliceAuth)
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
-		t.Fatalf("PUT read-cursor: got %d: %s", w.Code, w.Body.String())
+		t.Fatalf("PUT read-cursor (alice rewind): got %d: %s", w.Code, w.Body.String())
+	}
+	var aliceCur message.ReadCursor
+	_ = json.Unmarshal(w.Body.Bytes(), &aliceCur)
+	if aliceCur.UnreadCount != 0 || aliceCur.LastReadMessageID != mutSecond.Message.ID {
+		t.Fatalf("expected alice cursor not to rewind, got %+v", aliceCur)
+	}
+	select {
+	case ev := <-cursorSub.events:
+		t.Fatalf("unexpected SSE event on non-advancing cursor PUT: %+v", ev)
+	default:
+	}
+
+	// Second reader bob sets cursor to first message -> unread_count == 1.
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/channels/"+child.ID+"/read-cursor", strings.NewReader(`{"last_read_message_id":"`+mut.Message.ID+`"}`))
+	req.Header.Set("Authorization", bobAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT read-cursor (bob): got %d: %s", w.Code, w.Body.String())
 	}
 	var cur message.ReadCursor
 	_ = json.Unmarshal(w.Body.Bytes(), &cur)
 	if cur.UnreadCount != 1 || cur.LastReadMessageID != mut.Message.ID {
-		t.Fatalf("unexpected cursor: %+v", cur)
+		t.Fatalf("unexpected bob cursor: %+v", cur)
 	}
 
 	// GET history with pagination + bearer token returns read_cursor.
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/channels/"+child.ID+"/messages?limit=1", nil)
-	req.Header.Set("Authorization", aliceAuth)
+	req.Header.Set("Authorization", bobAuth)
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -410,11 +463,11 @@ func TestChannelReadCursorsListAndUnreadBadgesOnChannels(t *testing.T) {
 		return mut.Message
 	}
 	m1 := postMsg(aliceAuth, uuidForTest(201), "first")
-	postMsg(aliceAuth, uuidForTest(202), "second")
+	m2 := postMsg(aliceAuth, uuidForTest(202), "second")
 
-	// Set alice cursor to m1.
+	// Alice's cursor auto-advanced to m2; set bob's cursor to m1 (unread_count == 1).
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/channels/"+ch.ID+"/read-cursor", strings.NewReader(`{"last_read_message_id":"`+m1.ID+`"}`))
-	req.Header.Set("Authorization", aliceAuth)
+	req.Header.Set("Authorization", bobAuth)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -438,7 +491,33 @@ func TestChannelReadCursorsListAndUnreadBadgesOnChannels(t *testing.T) {
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
-		t.Fatalf("GET /channels auth: got %d %s", w.Code, w.Body.String())
+		t.Fatalf("GET /channels auth (alice): got %d %s", w.Code, w.Body.String())
+	}
+	var aliceChResp struct {
+		Channels []channelWithPermissions `json:"channels"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &aliceChResp); err != nil {
+		t.Fatalf("decode channels: %v", err)
+	}
+	var found bool
+	for _, c := range aliceChResp.Channels {
+		if c.ID == ch.ID {
+			found = true
+			if c.UnreadCount == nil || *c.UnreadCount != 0 || c.LastReadMessageID != m2.ID {
+				t.Fatalf("unexpected alice channel unread metadata: %+v", c)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("channel %s missing from list", ch.ID)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/channels", nil)
+	req.Header.Set("Authorization", bobAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /channels auth (bob): got %d %s", w.Code, w.Body.String())
 	}
 	var chResp struct {
 		Channels []channelWithPermissions `json:"channels"`
@@ -446,12 +525,12 @@ func TestChannelReadCursorsListAndUnreadBadgesOnChannels(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &chResp); err != nil {
 		t.Fatalf("decode channels: %v", err)
 	}
-	var found bool
+	found = false
 	for _, c := range chResp.Channels {
 		if c.ID == ch.ID {
 			found = true
 			if c.UnreadCount == nil || *c.UnreadCount != 1 || c.LastReadMessageID != m1.ID {
-				t.Fatalf("unexpected channel unread metadata: %+v", c)
+				t.Fatalf("unexpected bob channel unread metadata: %+v", c)
 			}
 		}
 	}
@@ -477,8 +556,18 @@ func TestChannelReadCursorsListAndUnreadBadgesOnChannels(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &cursorsResp); err != nil {
 		t.Fatalf("decode read-cursors: %v", err)
 	}
-	if cursorsResp.ChannelID != ch.ID || cursorsResp.TotalReaders != 1 || len(cursorsResp.ReadCursors) != 1 || cursorsResp.ReadCursors[0].Identity != "alice" {
+	if cursorsResp.ChannelID != ch.ID || cursorsResp.TotalReaders != 2 || len(cursorsResp.ReadCursors) != 2 {
 		t.Fatalf("unexpected read-cursors response: %+v", cursorsResp)
+	}
+	byID := map[string]message.ReadCursor{}
+	for _, cur := range cursorsResp.ReadCursors {
+		byID[cur.Identity] = cur
+	}
+	if byID["alice"].LastReadMessageID != m2.ID || byID["alice"].UnreadCount != 0 {
+		t.Fatalf("unexpected alice cursor in list: %+v", byID["alice"])
+	}
+	if byID["bob"].LastReadMessageID != m1.ID || byID["bob"].UnreadCount != 1 {
+		t.Fatalf("unexpected bob cursor in list: %+v", byID["bob"])
 	}
 
 	// Authenticated GET /api/v1/channels/{id}/messages includes read_cursors in one round trip.
@@ -493,8 +582,8 @@ func TestChannelReadCursorsListAndUnreadBadgesOnChannels(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &msgResp); err != nil {
 		t.Fatalf("decode messages: %v", err)
 	}
-	if len(msgResp.ReadCursors) != 1 || msgResp.ReadCursors[0].Identity != "alice" || msgResp.ReadCursors[0].LastReadMessageID != m1.ID {
-		t.Fatalf("expected read_cursors hydrated in messages response, got %+v", msgResp.ReadCursors)
+	if len(msgResp.ReadCursors) != 2 {
+		t.Fatalf("expected 2 read_cursors hydrated in messages response, got %+v", msgResp.ReadCursors)
 	}
 }
 
@@ -551,8 +640,20 @@ func TestDirectMessageReadCursorEndpointsAndPrivacy(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &bobResp); err != nil {
 		t.Fatalf("decode bob DM cursor: %v", err)
 	}
-	if bobResp.SelfCursor.UnreadCount != 1 || bobResp.SelfCursor.LastReadMessageID != dm1.ID || bobResp.PeerCursor != nil {
-		t.Fatalf("unexpected bob DM cursor resp: %+v", bobResp)
+	if bobResp.SelfCursor.UnreadCount != 1 || bobResp.SelfCursor.LastReadMessageID != dm1.ID {
+		t.Fatalf("unexpected bob DM self cursor resp: %+v", bobResp)
+	}
+	if bobResp.PeerCursor == nil || bobResp.PeerCursor.Identity != "alice" || bobResp.PeerCursor.LastReadMessageID != dm2.ID {
+		t.Fatalf("expected alice peer_cursor auto-advanced to dm2 (%s), got %+v", dm2.ID, bobResp.PeerCursor)
+	}
+	var bobRawMap map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &bobRawMap); err != nil {
+		t.Fatal(err)
+	}
+	if bobPeerObj, ok := bobRawMap["peer_cursor"].(map[string]any); ok {
+		if _, leaked := bobPeerObj["unread_count"]; leaked {
+			t.Fatalf("bob peer_cursor leaked unread_count: %v", bobPeerObj)
+		}
 	}
 
 	// Alice fetches GET /api/v1/direct-messages/bob/read-cursor -> sees peer_cursor WITHOUT unread_count.
@@ -624,6 +725,388 @@ func TestDirectMessageReadCursorEndpointsAndPrivacy(t *testing.T) {
 		raw, _ := json.Marshal(entry)
 		if strings.Contains(string(raw), dm1.ID) || strings.Contains(string(raw), dm2.ID) || strings.Contains(string(raw), "read_cursor") {
 			t.Fatalf("eventLog leaked DM read cursor: %s", raw)
+		}
+	}
+}
+
+func TestResolveReaderProfilePrecedenceAndNilStores(t *testing.T) {
+	ctx := context.Background()
+
+	// Bare &Server{} with nil profiles, presence, and users must never panic.
+	bare := &Server{}
+	if got := bare.resolveReaderProfile(ctx, "alice", nil); got != (ReaderProfile{}) {
+		t.Fatalf("expected empty profile from bare Server, got %+v", got)
+	}
+	if got := bare.enrichReadCursors(ctx, []message.ReadCursor{{Identity: "alice"}}); len(got) != 1 || got[0].DisplayName != "" {
+		t.Fatalf("unexpected enrichReadCursors on bare Server: %+v", got)
+	}
+	if got := bare.buildPeerReadReceipt(ctx, message.DirectReadCursor{Identity: "alice", LastReadMessageID: "msg-1"}); got == nil || got.DisplayName != "" || got.HasAvatar {
+		t.Fatalf("unexpected buildPeerReadReceipt on bare Server: %+v", got)
+	}
+
+	profStore := profile.NewMemoryProfileStore()
+	tracker := presence.NewTracker()
+	userStore := users.NewMemoryStore()
+
+	// alice: present in all three stores -> profiles wins (plus avatar metadata).
+	aliceProfName := "Alice Profile"
+	if _, err := profStore.Patch(ctx, "alice", profile.PatchInput{DisplayName: &aliceProfName}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := profStore.SetAvatarMeta(ctx, "alice", profile.AvatarMeta{
+		UserID:      "alice",
+		ContentType: "image/png",
+		ETag:        "deadbeef1234",
+		SizeBytes:   42,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tracker.HandleWebhookEvent(presence.WebhookEvent{
+		Event:       "participant_joined",
+		Room:        presence.WebhookRoom{Name: "mumbo-general"},
+		Participant: presence.WebhookParticipant{Identity: "alice", Name: "Alice Presence"},
+	}, func(string) string { return "general" })
+	if _, err := userStore.Create(ctx, users.CreateInput{Identity: "alice", DisplayName: "Alice User"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// bob: empty profile display_name with avatar -> keeps avatar from profiles, falls back to presence display_name.
+	if _, err := profStore.SetAvatarMeta(ctx, "bob", profile.AvatarMeta{
+		UserID:      "bob",
+		ContentType: "image/png",
+		ETag:        "cafebabe5678",
+		SizeBytes:   64,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tracker.HandleWebhookEvent(presence.WebhookEvent{
+		Event:       "participant_joined",
+		Room:        presence.WebhookRoom{Name: "mumbo-general"},
+		Participant: presence.WebhookParticipant{Identity: "bob", Name: "Bob Presence"},
+	}, func(string) string { return "general" })
+	if _, err := userStore.Create(ctx, users.CreateInput{Identity: "bob", DisplayName: "Bob User"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// carol: not in profiles or presence -> falls back to users (case-insensitive lookup).
+	if _, err := userStore.Create(ctx, users.CreateInput{Identity: "Carol", DisplayName: "Carol User"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// bad/id: rejected by profile.ValidateUserID -> gracefully falls through to users.
+	if _, err := userStore.Create(ctx, users.CreateInput{Identity: "bad/id", DisplayName: "Slash User"}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &Server{
+		profiles: profStore,
+		presence: tracker,
+		users:    userStore,
+	}
+
+	gotAlice := srv.resolveReaderProfile(ctx, "alice", nil)
+	if gotAlice.DisplayName != "Alice Profile" || !gotAlice.HasAvatar || gotAlice.AvatarETag != "deadbeef1234" {
+		t.Fatalf("expected profiles precedence for alice, got %+v", gotAlice)
+	}
+	gotBob := srv.resolveReaderProfile(ctx, "bob", nil)
+	if gotBob.DisplayName != "Bob Presence" || !gotBob.HasAvatar || gotBob.AvatarETag != "cafebabe5678" {
+		t.Fatalf("expected avatar+presence fallback for bob, got %+v", gotBob)
+	}
+	gotCarol := srv.resolveReaderProfile(ctx, "carol", nil)
+	if gotCarol.DisplayName != "Carol User" || gotCarol.HasAvatar || gotCarol.AvatarETag != "" {
+		t.Fatalf("expected users fallback for carol, got %+v", gotCarol)
+	}
+	gotSlash := srv.resolveReaderProfile(ctx, "bad/id", nil)
+	if gotSlash.DisplayName != "Slash User" || gotSlash.HasAvatar || gotSlash.AvatarETag != "" {
+		t.Fatalf("expected ValidateUserID fallthrough for bad/id, got %+v", gotSlash)
+	}
+	gotUnknown := srv.resolveReaderProfile(ctx, "nobody", nil)
+	if gotUnknown != (ReaderProfile{}) {
+		t.Fatalf("expected empty profile for nobody, got %+v", gotUnknown)
+	}
+
+	// Stray AvatarETag without HasAvatar must be stripped.
+	cur := message.ReadCursor{Identity: "nobody"}
+	applyReaderProfileToCursor(&cur, ReaderProfile{DisplayName: "No Avatar", HasAvatar: false, AvatarETag: "stale"})
+	if cur.HasAvatar || cur.AvatarETag != "" || cur.DisplayName != "No Avatar" {
+		t.Fatalf("expected stray avatar_etag stripped, got %+v", cur)
+	}
+}
+
+func TestReadCursorProfileEnrichmentAndAutoAdvancePrivacy(t *testing.T) {
+	ctx := context.Background()
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	cfg := config.Config{
+		ListenAddr:             ":0",
+		LiveKitURL:             "ws://localhost:7880",
+		LiveKitAPIKey:          "devkey",
+		LiveKitAPISecret:       "secret-test-key",
+		ServerName:             "Mumbo",
+		ServerVersion:          "0.1.0",
+		ProtocolVersion:        "1",
+		TokenTTL:               time.Hour,
+		MessageRateLimitPerMin: 60,
+	}
+	chStore := channel.NewStore()
+	ch, err := chStore.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "Receipts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewPublicEventHub(64)
+	evLog := events.NewLog(128)
+	auditStore := audit.NewMemoryStore()
+	msgStore := message.NewMemoryStore()
+	profStore := profile.NewMemoryProfileStore()
+	tracker := presence.NewTracker()
+	userStore := users.NewMemoryStore()
+
+	aliceName := "Alice Display"
+	if _, err := profStore.Patch(ctx, "alice", profile.PatchInput{DisplayName: &aliceName}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := profStore.SetAvatarMeta(ctx, "alice", profile.AvatarMeta{
+		UserID:      "alice",
+		ContentType: "image/png",
+		ETag:        "etag-alice-001",
+		SizeBytes:   12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tracker.HandleWebhookEvent(presence.WebhookEvent{
+		Event:       "participant_joined",
+		Room:        presence.WebhookRoom{Name: ch.RoomName()},
+		Participant: presence.WebhookParticipant{Identity: "bob", Name: "Bob Live"},
+	}, func(string) string { return ch.ID })
+	if _, err := userStore.Create(ctx, users.CreateInput{Identity: "dave", DisplayName: "Dave Registered"}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandlerWithOptions(
+		cfg, chStore, minter, minter, logger,
+		WithPublicEventHub(hub),
+		WithEventLog(evLog),
+		WithAuditStore(auditStore),
+		WithMessageStore(msgStore),
+		WithProfileStore(profStore),
+		WithPresenceTracker(tracker),
+		WithUserStore(userStore),
+	)
+
+	aliceAuth := mintBearerForTest(t, minter, "alice", ch.RoomName())
+	bobAuth := mintBearerForTest(t, minter, "bob", ch.RoomName())
+	charlieAuth := mintBearerForTest(t, minter, "charlie", ch.RoomName())
+
+	// Subscribe SSE streams for alice, bob, and charlie.
+	_, _, aliceSub := hub.subscribeWithReplayForIdentity(0, 16, []string{PublicEventReadCursorUpdated}, "alice")
+	defer aliceSub.close()
+	_, _, bobSub := hub.subscribeWithReplayForIdentity(0, 16, []string{PublicEventReadCursorUpdated}, "bob")
+	defer bobSub.close()
+	_, _, charlieSub := hub.subscribeWithReplayForIdentity(0, 16, []string{PublicEventReadCursorUpdated}, "charlie")
+	defer charlieSub.close()
+
+	// 1. Alice sends channel message -> auto-advance cursor + enriched public SSE.
+	chBody := `{"client_msg_id":"` + uuidForTest(401) + `","body":"hi receipts"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+ch.ID+"/messages", strings.NewReader(chBody))
+	req.Header.Set("Authorization", aliceAuth)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("channel POST: got %d %s", w.Code, w.Body.String())
+	}
+	var chMut messageMutationResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &chMut)
+
+	select {
+	case ev := <-aliceSub.events:
+		if ev.ID == 0 || ev.ReadCursor == nil || ev.ReadCursor.Scope != "channel" ||
+			ev.ReadCursor.DisplayName != "Alice Display" || !ev.ReadCursor.HasAvatar || ev.ReadCursor.AvatarETag != "etag-alice-001" {
+			t.Fatalf("unexpected enriched channel SSE: %+v", ev)
+		}
+		raw, _ := json.Marshal(ev.ReadCursor)
+		if strings.Contains(string(raw), `"unread_count"`) {
+			t.Fatalf("channel SSE leaked unread_count: %s", raw)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for enriched channel read_cursor_updated SSE")
+	}
+	// Drain bob and charlie channel events.
+	for _, sub := range []*publicEventSub{bobSub, charlieSub} {
+		select {
+		case <-sub.events:
+		case <-time.After(time.Second):
+			t.Fatal("timed out draining channel SSE")
+		}
+	}
+
+	// GET /read-cursor returns enriched metadata for alice; omits avatar fields for charlie.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/channels/"+ch.ID+"/read-cursor", nil)
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	var aliceCursor message.ReadCursor
+	_ = json.Unmarshal(w.Body.Bytes(), &aliceCursor)
+	if aliceCursor.DisplayName != "Alice Display" || !aliceCursor.HasAvatar || aliceCursor.AvatarETag != "etag-alice-001" {
+		t.Fatalf("unexpected enriched GET read-cursor: %+v", aliceCursor)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/channels/"+ch.ID+"/read-cursor", nil)
+	req.Header.Set("Authorization", charlieAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if strings.Contains(w.Body.String(), `"has_avatar"`) || strings.Contains(w.Body.String(), `"avatar_etag"`) || strings.Contains(w.Body.String(), `"display_name"`) {
+		t.Fatalf("expected optional profile fields omitted for charlie, got %s", w.Body.String())
+	}
+
+	// Bob (presence fallback) and dave (users fallback) set read cursors -> GET read-cursors returns all 3 enriched.
+	daveAuth := mintBearerForTest(t, minter, "dave", ch.RoomName())
+	for _, auth := range []string{bobAuth, daveAuth} {
+		req = httptest.NewRequest(http.MethodPut, "/api/v1/channels/"+ch.ID+"/read-cursor", strings.NewReader(`{"last_read_message_id":"`+chMut.Message.ID+`"}`))
+		req.Header.Set("Authorization", auth)
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("PUT read-cursor: got %d %s", w.Code, w.Body.String())
+		}
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/channels/"+ch.ID+"/read-cursors", nil)
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	var listResp channelReadCursorsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	gotByID := map[string]message.ReadCursor{}
+	for _, c := range listResp.ReadCursors {
+		gotByID[c.Identity] = c
+	}
+	if gotByID["alice"].DisplayName != "Alice Display" || !gotByID["alice"].HasAvatar || gotByID["alice"].AvatarETag != "etag-alice-001" {
+		t.Fatalf("alice cursor missing enrichment: %+v", gotByID["alice"])
+	}
+	if gotByID["bob"].DisplayName != "Bob Live" || gotByID["bob"].HasAvatar || gotByID["bob"].AvatarETag != "" {
+		t.Fatalf("bob cursor unexpected enrichment: %+v", gotByID["bob"])
+	}
+	if gotByID["dave"].DisplayName != "Dave Registered" || gotByID["dave"].HasAvatar || gotByID["dave"].AvatarETag != "" {
+		t.Fatalf("dave cursor unexpected enrichment: %+v", gotByID["dave"])
+	}
+
+	// Drain bob and dave channel SSE frames before testing DM privacy.
+	drain := func(sub *publicEventSub) {
+		for {
+			select {
+			case <-sub.events:
+			default:
+				return
+			}
+		}
+	}
+	drain(aliceSub)
+	drain(bobSub)
+	drain(charlieSub)
+
+	// 2. Alice sends DM to Bob -> auto-advances sender DM cursor, emits enriched strictly private DM SSE only to alice & bob.
+	beforeNextID := hub.nextID
+	beforeItems := len(hub.items)
+	dmBody := `{"client_msg_id":"` + uuidForTest(402) + `","body":"secret dm"}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/direct-messages/bob", strings.NewReader(dmBody))
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("DM POST: got %d %s", w.Code, w.Body.String())
+	}
+	var dmMut messageMutationResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &dmMut)
+
+	for name, sub := range map[string]*publicEventSub{"alice": aliceSub, "bob": bobSub} {
+		select {
+		case ev := <-sub.events:
+			if ev.ID != 0 || ev.ReadCursor == nil || ev.ReadCursor.Scope != "direct" ||
+				ev.ReadCursor.Identity != "alice" || ev.ReadCursor.PeerIdentity != "bob" ||
+				ev.ReadCursor.LastReadMessageID != dmMut.Message.ID ||
+				ev.ReadCursor.DisplayName != "Alice Display" || !ev.ReadCursor.HasAvatar || ev.ReadCursor.AvatarETag != "etag-alice-001" {
+				t.Fatalf("unexpected %s private DM SSE: %+v", name, ev)
+			}
+			raw, _ := json.Marshal(ev.ReadCursor)
+			if strings.Contains(string(raw), `"unread_count"`) {
+				t.Fatalf("%s private DM SSE leaked unread_count: %s", name, raw)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for %s private DM SSE", name)
+		}
+	}
+	select {
+	case ev := <-charlieSub.events:
+		t.Fatalf("charlie received leaked private DM SSE: %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Dedup DM replay -> 200 OK, NO second private DM SSE event.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/direct-messages/bob", strings.NewReader(dmBody))
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("DM dedup POST: got %d %s", w.Code, w.Body.String())
+	}
+	select {
+	case ev := <-aliceSub.events:
+		t.Fatalf("unexpected DM SSE on dedup replay: %+v", ev)
+	default:
+	}
+
+	// Public hub state unchanged.
+	if hub.nextID != beforeNextID || len(hub.items) != beforeItems {
+		t.Fatalf("DM auto-advance mutated public hub: nextID %d->%d items %d->%d", beforeNextID, hub.nextID, beforeItems, len(hub.items))
+	}
+
+	// Bob fetches GET /direct-messages/alice/read-cursor -> enriched peer_cursor without unread_count.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/direct-messages/alice/read-cursor", nil)
+	req.Header.Set("Authorization", bobAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("bob GET DM cursor: got %d %s", w.Code, w.Body.String())
+	}
+	var bobCursorResp directReadCursorResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &bobCursorResp)
+	if bobCursorResp.PeerCursor == nil || bobCursorResp.PeerCursor.DisplayName != "Alice Display" ||
+		!bobCursorResp.PeerCursor.HasAvatar || bobCursorResp.PeerCursor.AvatarETag != "etag-alice-001" {
+		t.Fatalf("unexpected enriched peer_cursor: %+v", bobCursorResp.PeerCursor)
+	}
+	if strings.Contains(w.Body.String(), `"peer_cursor":{`) {
+		var rawResp map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &rawResp)
+		if pObj, ok := rawResp["peer_cursor"].(map[string]any); ok {
+			if _, leaked := pObj["unread_count"]; leaked {
+				t.Fatalf("peer_cursor leaked unread_count: %v", pObj)
+			}
+		}
+	}
+
+	// Zero DM leakage in eventLog, auditStore, or slog.
+	if strings.Contains(logBuf.String(), dmMut.Message.ID) || strings.Contains(logBuf.String(), "secret dm") {
+		t.Fatalf("slog leaked DM metadata: %s", logBuf.String())
+	}
+	for _, entry := range evLog.List("", 200) {
+		raw, _ := json.Marshal(entry)
+		if strings.Contains(string(raw), dmMut.Message.ID) || strings.Contains(string(raw), "read_cursor") {
+			t.Fatalf("eventLog leaked DM read cursor: %s", raw)
+		}
+	}
+	auditPage, err := auditStore.Query(ctx, audit.Query{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range auditPage.Entries {
+		raw, _ := json.Marshal(entry)
+		if strings.Contains(string(raw), dmMut.Message.ID) || strings.Contains(string(raw), "read_cursor") {
+			t.Fatalf("auditStore leaked DM read cursor: %s", raw)
 		}
 	}
 }
