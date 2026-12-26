@@ -933,6 +933,11 @@ public sealed partial class MessagesPane : UserControl
                 tailOnRight,
                 isLocal,
                 isFailed);
+            if (isLocal)
+            {
+                bubbleElement.Shadow = new ThemeShadow();
+                bubbleElement.Translation = new System.Numerics.Vector3(0, 0, 6);
+            }
             if (isSent)
             {
                 bubbleElement.ContextFlyout = BuildMessageContextMenu(message);
@@ -1322,7 +1327,7 @@ public sealed partial class MessagesPane : UserControl
             return new TextBlock
             {
                 Text = body,
-                FontSize = 13,
+                FontSize = 14,
                 Foreground = fgBrush,
                 TextWrapping = TextWrapping.Wrap,
                 IsTextSelectionEnabled = true,
@@ -1331,7 +1336,7 @@ public sealed partial class MessagesPane : UserControl
 
         var rich = new RichTextBlock
         {
-            FontSize = 13,
+            FontSize = 14,
             Foreground = fgBrush,
             TextWrapping = TextWrapping.Wrap,
             IsTextSelectionEnabled = true,
@@ -2511,7 +2516,7 @@ public sealed partial class MessagesPane : UserControl
         {
             ComposerTextBox.PlaceholderText = string.IsNullOrEmpty(_channelName)
                 ? "Type a message..."
-                : $"Message #{_channelName}...";
+                : $"Message #{_channelName} (Shift+Enter for newline)";
         }
         else
         {

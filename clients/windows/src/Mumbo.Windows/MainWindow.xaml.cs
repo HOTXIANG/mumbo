@@ -659,6 +659,7 @@ public sealed partial class MainWindow : Window
     {
         bool connected = _session.IsConnected;
 
+        WorkspaceToolbar.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
         WelcomeView.Visibility = !connected ? Visibility.Visible : Visibility.Collapsed;
         WelcomeView.SetBusy(_session.IsBusy);
         ConnectedWorkspaceGrid.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
@@ -726,6 +727,11 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        LayoutConnectedPanes();
+    }
+
+    private void LayoutConnectedPanes()
+    {
         bool split = !_isCompactLayout && !_session.IsSidebarCollapsed && !_isLiveStageFullscreen;
         double sidebarWidth = Math.Clamp(RootGrid.ActualWidth * 0.25, MinSidebarWidth, 340);
         SidebarHeader.Width = split ? sidebarWidth : double.NaN;
@@ -1050,11 +1056,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.SetLiveStreamState(
             _session.GetLiveStreamsForChannel(selected.Id).Count,
             _session.IsScreenShareEnabled);
-        MessagesPane.SetConnected(
-            isJoined,
-            isJoined
-                ? $"Message #{selected.Name}..."
-                : $"Join #{selected.Name} to send messages...");
+        MessagesPane.SetConnected(isJoined);
 
         IReadOnlyList<ChatMessage> messages = _session.GetChatMessages(selected.Id);
         string? latestId = messages.Count > 0 ? messages[^1].Id : null;
@@ -1122,22 +1124,8 @@ public sealed partial class MainWindow : Window
             _session.VoiceState,
             activeChannel?.Name ?? _session.ActiveChannelId);
 
-        bool canJoinSelected = selectedChannel is not null;
-        if (inVoice)
-        {
-            // Leave action lives strictly in the top titlebar capsule (#474).
-            JoinVoiceButton.Visibility = Visibility.Collapsed;
-        }
-        else
-        {
-            JoinVoiceButton.Visibility = Visibility.Visible;
-            JoinVoiceButton.IsEnabled = canJoinSelected && !_session.IsBusy;
-            JoinVoiceButton.Background = NeoMumbleThemeHelper.CreateBrush(
-                NeoMumbleThemeHelper.GetSemanticBlue(theme));
-            JoinVoiceIcon.Glyph = "\uE717";
-            JoinVoiceText.Text = "Join Voice";
-            ToolTipService.SetToolTip(JoinVoiceButton, "Join selected voice channel");
-        }
+        JoinVoiceButton.Visibility = inVoice ? Visibility.Collapsed : Visibility.Visible;
+        JoinVoiceButton.IsEnabled = selectedChannel is not null && !_session.IsBusy;
     }
 
     private void AudioMeterTimer_Tick(DispatcherQueueTimer sender, object args)
@@ -1939,6 +1927,11 @@ public sealed partial class MainWindow : Window
     {
         _session.SelectedChannelId = channel.Id;
         await JoinChannelSafeAsync(channel.Id);
+        if (_isCompactLayout && _session.ActiveChannelId == channel.Id)
+        {
+            _compactShowingMessages = true;
+            ApplyWorkspaceSplitLayout();
+        }
     }
 
     private async void ChannelTreePane_ChannelInfoRequested(object? sender, Channel channel)

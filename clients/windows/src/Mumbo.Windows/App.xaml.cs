@@ -54,6 +54,9 @@ public partial class App : Application
     {
         _mainWindow = new MainWindow(Session, _audioDeviceService);
         _mainWindow.Activate();
+#if VISUAL_REVIEW
+        ((MainWindow)_mainWindow).RunVisualReview();
+#endif
     }
 
     private static WindowsAudioDeviceService CreateAudioDeviceService()
