@@ -1,12 +1,16 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { Component } from "preact";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ChannelNode, PresenceParticipant } from "../index.ts";
 import {
   DIRECT_MESSAGE_UI_STYLE,
   INITIAL_SIDEBAR_SEARCH_STATE,
+  PASSIVE_SCROLL_LISTENER_OPTIONS,
   SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX,
   SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX,
   SIDEBAR_SEARCH_WHEEL_IDLE_RESET_MS,
   SIDEBAR_SEARCH_WHEEL_REVEAL_THRESHOLD_PX,
+  areChannelRowPropsEqual,
+  areParticipantRowPropsEqual,
   buildFilteredChannelTree,
   buildParticipantMapByChannel,
   canMoveParticipant,
@@ -16,13 +20,18 @@ import {
   getActiveLiveStreams,
   getDirectMessageLabels,
   getMentionLabels,
-  isChannelFull,
   reduceSidebarSearchState,
   resolveParticipantDragMove,
   sanitizeAvatarUrl,
   sumDirectUnreadCount,
 } from "./state.ts";
-import type { SidebarSearchState, WebAppViewState } from "./state.ts";
+import type {
+  ChannelRowComparable,
+  ParticipantRowComparable,
+  SidebarSearchState,
+  SpeakingStateSnapshot,
+  WebAppViewState,
+} from "./state.ts";
 import {
   formatUnreadBadgeCount,
   isBlankAreaDomTarget,
@@ -57,8 +66,263 @@ interface DraggedParticipant {
   isSelf: boolean;
 }
 
+interface ChannelRowProps extends ChannelRowComparable {
+  unreadMentionsAria: string;
+  onSelect: () => void;
+  onJoin: () => void;
+  onToggleCollapse: () => void;
+  onContextMenu: (e: MouseEvent) => void;
+  onDragOver: (e: DragEvent) => void;
+  onDragLeave: (e: DragEvent) => void;
+  onDrop: (e: DragEvent) => void;
+}
+
+class ChannelRow extends Component<ChannelRowProps> {
+  shouldComponentUpdate(nextProps: Readonly<ChannelRowProps>): boolean {
+    return !areChannelRowPropsEqual(this.props, nextProps);
+  }
+
+  render() {
+    const {
+      name,
+      description,
+      maxUsers,
+      memberCount,
+      e2eeEnabled,
+      e2eeMode,
+      audioProfile,
+      depth,
+      hasChildren,
+      isExpanded,
+      isSelected,
+      isCurrent,
+      isSwitching,
+      liveCount,
+      unreadCount,
+      mentionUnreadCount,
+      isDropTarget,
+      isDropDenied,
+      unreadMentionsAria,
+      onSelect,
+      onJoin,
+      onToggleCollapse,
+      onContextMenu,
+      onDragOver,
+      onDragLeave,
+      onDrop,
+    } = this.props;
+    const full = maxUsers > 0 && memberCount >= maxUsers;
+    const profileBadge = formatAudioProfileBadge(audioProfile);
+    const unreadBadge = formatUnreadBadgeCount(unreadCount);
+    const countLabel = maxUsers > 0 ? `${memberCount}/${maxUsers}` : `${memberCount}`;
+
+    return (
+      <div
+        class={`channel-row${isCurrent ? " current" : isSelected ? " selected" : ""}${isSwitching ? " switching" : ""}${isDropTarget ? " drop-target" : isDropDenied ? " drop-denied" : ""}`}
+        style={{ paddingLeft: `calc(var(--row-pad-h) + ${depth} * var(--indent-unit))` }}
+        onClick={onSelect}
+        onDblClick={onJoin}
+        onContextMenu={onContextMenu}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+        role="treeitem"
+        aria-expanded={hasChildren ? isExpanded : undefined}
+        aria-selected={isSelected}
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            onJoin();
+          } else if (e.key === " ") {
+            e.preventDefault();
+            onSelect();
+          } else if (e.key === "ArrowLeft" && hasChildren && isExpanded) {
+            e.preventDefault();
+            onToggleCollapse();
+          } else if (e.key === "ArrowRight" && hasChildren && !isExpanded) {
+            e.preventDefault();
+            onToggleCollapse();
+          }
+        }}
+      >
+        <button
+          type="button"
+          class={`chevron-btn${hasChildren ? "" : " hidden"}`}
+          aria-label={isExpanded ? `Collapse ${name}` : `Expand ${name}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleCollapse();
+          }}
+        >
+          {isExpanded ? <IconChevronDown /> : <IconChevronRight />}
+        </button>
+
+        <IconHash size={12} />
+        <span class="channel-name" title={description || name}>
+          {name}
+        </span>
+
+        {isSwitching && (
+          <span class="channel-row-spinner" aria-hidden="true" />
+        )}
+
+        {e2eeEnabled && (
+          <span class="channel-badge e2ee" title={`E2EE: ${e2eeMode ?? "enabled"}`}>
+            <IconLock />
+          </span>
+        )}
+        {liveCount > 0 && (
+          <span
+            class="live-badge-pill channel-live-badge"
+            aria-label={liveCount === 1 ? "1 live stream active" : `${liveCount} live streams active`}
+            title={liveCount === 1 ? "1 live stream active" : `${liveCount} live streams active`}
+          >
+            <span class="live-badge-dot" aria-hidden="true" />
+            {liveCount > 1 ? `LIVE ${liveCount}` : "LIVE"}
+          </span>
+        )}
+        {profileBadge && <span class="channel-badge">{profileBadge}</span>}
+
+        {mentionUnreadCount > 0 && (
+          <span
+            class="channel-mention-badge"
+            aria-label={unreadMentionsAria}
+            title={unreadMentionsAria}
+          >
+            @
+          </span>
+        )}
+
+        {unreadBadge && (
+          <span
+            class="channel-unread-badge"
+            aria-label={`${unreadCount} unread messages`}
+            title={`${unreadCount} unread messages`}
+          >
+            {unreadBadge}
+          </span>
+        )}
+
+        <span class={`channel-count${full ? " full" : ""}`}>{countLabel}</span>
+
+        {isSelected && !isCurrent && !isSwitching && (
+          <button
+            type="button"
+            class="channel-join-btn"
+            disabled={full && !isCurrent}
+            onClick={(e) => {
+              e.stopPropagation();
+              onJoin();
+            }}
+          >
+            Join
+          </button>
+        )}
+      </div>
+    );
+  }
+}
+
+interface ParticipantRowProps extends ParticipantRowComparable {
+  onDragStart: (e: DragEvent) => void;
+  onDragEnd: () => void;
+  onClick: () => void;
+  onContextMenu: (e: MouseEvent) => void;
+  onAvatarError: (avatarKey: string) => void;
+}
+
+class ParticipantRow extends Component<ParticipantRowProps> {
+  shouldComponentUpdate(nextProps: Readonly<ParticipantRowProps>): boolean {
+    return !areParticipantRowPropsEqual(this.props, nextProps);
+  }
+
+  render() {
+    const {
+      identity,
+      displayName,
+      isSelf,
+      isMuted,
+      avatarUrl,
+      isTalking,
+      audioPref,
+      canDragMove,
+      hasFailedAvatar,
+      isDraggingThis,
+      depth,
+      onDragStart,
+      onDragEnd,
+      onClick,
+      onContextMenu,
+      onAvatarError,
+    } = this.props;
+    const gainPct = Math.round((audioPref?.gain ?? 1) * 100);
+    const showGain = !isSelf && gainPct !== 100;
+    const isLocalMuted = !isSelf && audioPref?.muted === true;
+    const safeAvatarUrl = sanitizeAvatarUrl(avatarUrl);
+    const avatarKey = safeAvatarUrl ? `${identity}:${safeAvatarUrl}` : "";
+    const hasRenderableAvatar = Boolean(safeAvatarUrl && !hasFailedAvatar);
+
+    return (
+      <div
+        class={`participant-row${isDraggingThis ? " dragging" : ""}`}
+        style={{
+          marginLeft: `calc(${depth + 1} * var(--indent-unit) + 6px)`,
+        }}
+        draggable={canDragMove}
+        onDragStart={onDragStart}
+        onDragEnd={onDragEnd}
+        onClick={onClick}
+        onContextMenu={onContextMenu}
+        role="treeitem"
+        aria-label={`${displayName}${isTalking ? ", speaking" : ""}${isMuted ? ", muted" : ""}${canDragMove ? ", draggable to move channel" : ""}`}
+      >
+        {hasRenderableAvatar && safeAvatarUrl ? (
+          <span
+            class={`participant-avatar has-image${isTalking ? " talking" : ""}`}
+            aria-hidden="true"
+          >
+            <img
+              src={safeAvatarUrl}
+              alt=""
+              draggable={false}
+              onError={() => onAvatarError(avatarKey)}
+            />
+          </span>
+        ) : (
+          <span
+            class={`participant-avatar bare${isTalking ? " talking" : ""}`}
+            aria-hidden="true"
+          >
+            <IconUser size={15} />
+          </span>
+        )}
+        <span class={`participant-name${isTalking ? " talking" : ""}`}>
+          {displayName}
+          {isSelf ? " (you)" : ""}
+        </span>
+        <span class="participant-flags">
+          {showGain && <span class="gain-pill">{gainPct}%</span>}
+          {isLocalMuted && (
+            <span class="tone-bad" title="Locally muted">
+              <IconSpeakerOff size={11} />
+            </span>
+          )}
+          {isMuted && (
+            <span class="tone-orange" title="Muted">
+              <IconMicOff size={11} />
+            </span>
+          )}
+          {!isSelf && <IconSliders size={11} />}
+        </span>
+      </div>
+    );
+  }
+}
+
 interface ChannelTreePaneProps {
   state: WebAppViewState;
+  getSpeakingState?: () => SpeakingStateSnapshot;
+  subscribeSpeakingState?: (listener: (speaking: SpeakingStateSnapshot) => void) => () => void;
   searchRevealSignal?: number;
   onQueryChange: (query: string) => void;
   onToggleCollapse: (channelId: string) => void;
@@ -83,6 +347,8 @@ interface ChannelTreePaneProps {
 
 export function ChannelTreePane({
   state,
+  getSpeakingState,
+  subscribeSpeakingState,
   searchRevealSignal = 0,
   onQueryChange,
   onToggleCollapse,
@@ -100,6 +366,28 @@ export function ChannelTreePane({
   getCachedUserAvatarUrl,
   onLoadUserAvatarUrl,
 }: ChannelTreePaneProps) {
+  const [liveSpeakingState, setLiveSpeakingState] = useState<SpeakingStateSnapshot>(() =>
+    getSpeakingState
+      ? getSpeakingState()
+      : {
+          activeSpeakerIds: state.activeSpeakerIds,
+          isLocalSpeaking: state.isLocalSpeaking,
+          localGateOpen: state.localGateOpen,
+        },
+  );
+  const activeSpeaking: SpeakingStateSnapshot = subscribeSpeakingState
+    ? liveSpeakingState
+    : {
+        activeSpeakerIds: state.activeSpeakerIds,
+        isLocalSpeaking: state.isLocalSpeaking,
+        localGateOpen: state.localGateOpen,
+      };
+
+  useEffect(() => {
+    if (!subscribeSpeakingState) return;
+    return subscribeSpeakingState(setLiveSpeakingState);
+  }, [subscribeSpeakingState]);
+
   const [contextMenu, setContextMenu] = useState<
     | { kind: "channel"; channelId: string; x: number; y: number }
     | { kind: "participant"; participant: PresenceParticipant; x: number; y: number }
@@ -209,86 +497,101 @@ export function ChannelTreePane({
     setDropHover(null);
   };
 
-  const handleWheelReveal = (e: WheelEvent) => {
+  useEffect(() => {
     const listEl = channelListRef.current;
-    if (!listEl || listEl.scrollTop > 0) {
-      wheelPullAccumRef.current = 0;
-      return;
-    }
-    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
-    if (e.deltaY === 0) return;
+    if (!listEl) return;
 
-    const resetTimer = () => {
-      if (wheelPullResetTimerRef.current !== null) {
-        clearTimeout(wheelPullResetTimerRef.current);
-      }
-      wheelPullResetTimerRef.current = setTimeout(() => {
+    const handleWheelReveal = (e: WheelEvent) => {
+      if (listEl.scrollTop > 0) {
         wheelPullAccumRef.current = 0;
-        wheelPullResetTimerRef.current = null;
-      }, SIDEBAR_SEARCH_WHEEL_IDLE_RESET_MS);
+        return;
+      }
+      const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (e.deltaY === 0) return;
+
+      const resetTimer = () => {
+        if (wheelPullResetTimerRef.current !== null) {
+          clearTimeout(wheelPullResetTimerRef.current);
+        }
+        wheelPullResetTimerRef.current = setTimeout(() => {
+          wheelPullAccumRef.current = 0;
+          wheelPullResetTimerRef.current = null;
+        }, SIDEBAR_SEARCH_WHEEL_IDLE_RESET_MS);
+      };
+
+      if (e.deltaY < 0) {
+        // Direction reversal resets accumulator before accumulating pull-down reveal.
+        if (wheelPullAccumRef.current < 0) wheelPullAccumRef.current = 0;
+        wheelPullAccumRef.current += Math.abs(e.deltaY);
+        resetTimer();
+        if (wheelPullAccumRef.current >= SIDEBAR_SEARCH_WHEEL_REVEAL_THRESHOLD_PX) {
+          const offset = Math.max(wheelPullAccumRef.current, SIDEBAR_SEARCH_WHEEL_REVEAL_THRESHOLD_PX);
+          wheelPullAccumRef.current = 0;
+          setSearchState((prev) =>
+            reduceSidebarSearchState(prev, { type: "pull", offsetPx: offset, nowMs }),
+          );
+        }
+      } else if (e.deltaY > 0) {
+        // Pull-up-to-hide when search bar is revealed and query is empty.
+        if (wheelPullAccumRef.current > 0) wheelPullAccumRef.current = 0;
+        wheelPullAccumRef.current -= Math.abs(e.deltaY);
+        resetTimer();
+        if (Math.abs(wheelPullAccumRef.current) >= SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX) {
+          const offset = wheelPullAccumRef.current;
+          wheelPullAccumRef.current = 0;
+          setSearchState((prev) =>
+            reduceSidebarSearchState(prev, { type: "pull_dismiss", offsetPx: offset, nowMs }),
+          );
+        }
+      }
     };
 
-    if (e.deltaY < 0) {
-      // Direction reversal resets accumulator before accumulating pull-down reveal.
-      if (wheelPullAccumRef.current < 0) wheelPullAccumRef.current = 0;
-      wheelPullAccumRef.current += Math.abs(e.deltaY);
-      resetTimer();
-      if (wheelPullAccumRef.current >= SIDEBAR_SEARCH_WHEEL_REVEAL_THRESHOLD_PX) {
-        const offset = Math.max(wheelPullAccumRef.current, SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX);
-        wheelPullAccumRef.current = 0;
+    const handleTouchStart = (e: TouchEvent) => {
+      if (listEl.scrollTop > 0 || e.touches.length !== 1) {
+        touchStartYRef.current = null;
+        return;
+      }
+      touchStartYRef.current = e.touches[0].clientY;
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      if (touchStartYRef.current === null || e.touches.length !== 1) return;
+      if (listEl.scrollTop > 0) {
+        touchStartYRef.current = null;
+        return;
+      }
+      const deltaY = e.touches[0].clientY - touchStartYRef.current;
+      const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (deltaY >= SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX) {
+        touchStartYRef.current = null;
         setSearchState((prev) =>
-          reduceSidebarSearchState(prev, { type: "pull", offsetPx: offset, nowMs }),
+          reduceSidebarSearchState(prev, { type: "pull", offsetPx: deltaY, nowMs }),
+        );
+      } else if (deltaY <= -SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX) {
+        touchStartYRef.current = null;
+        setSearchState((prev) =>
+          reduceSidebarSearchState(prev, { type: "pull_dismiss", offsetPx: deltaY, nowMs }),
         );
       }
-    } else if (e.deltaY > 0) {
-      // Pull-up-to-hide when search bar is revealed and query is empty.
-      if (wheelPullAccumRef.current > 0) wheelPullAccumRef.current = 0;
-      wheelPullAccumRef.current -= Math.abs(e.deltaY);
-      resetTimer();
-      if (Math.abs(wheelPullAccumRef.current) >= SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX) {
-        const offset = wheelPullAccumRef.current;
-        wheelPullAccumRef.current = 0;
-        setSearchState((prev) =>
-          reduceSidebarSearchState(prev, { type: "pull_dismiss", offsetPx: offset, nowMs }),
-        );
-      }
-    }
-  };
+    };
 
-  const handleTouchStart = (e: TouchEvent) => {
-    const listEl = channelListRef.current;
-    if (!listEl || listEl.scrollTop > 0 || e.touches.length !== 1) {
+    const handleTouchEnd = () => {
       touchStartYRef.current = null;
-      return;
-    }
-    touchStartYRef.current = e.touches[0].clientY;
-  };
+    };
 
-  const handleTouchMove = (e: TouchEvent) => {
-    if (touchStartYRef.current === null || e.touches.length !== 1) return;
-    const listEl = channelListRef.current;
-    if (!listEl || listEl.scrollTop > 0) {
-      touchStartYRef.current = null;
-      return;
-    }
-    const deltaY = e.touches[0].clientY - touchStartYRef.current;
-    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
-    if (deltaY >= SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX) {
-      touchStartYRef.current = null;
-      setSearchState((prev) =>
-        reduceSidebarSearchState(prev, { type: "pull", offsetPx: deltaY, nowMs }),
-      );
-    } else if (deltaY <= -SIDEBAR_SEARCH_DISMISS_THRESHOLD_PX) {
-      touchStartYRef.current = null;
-      setSearchState((prev) =>
-        reduceSidebarSearchState(prev, { type: "pull_dismiss", offsetPx: deltaY, nowMs }),
-      );
-    }
-  };
-
-  const handleTouchEnd = () => {
-    touchStartYRef.current = null;
-  };
+    listEl.addEventListener("wheel", handleWheelReveal, PASSIVE_SCROLL_LISTENER_OPTIONS);
+    listEl.addEventListener("touchstart", handleTouchStart, PASSIVE_SCROLL_LISTENER_OPTIONS);
+    listEl.addEventListener("touchmove", handleTouchMove, PASSIVE_SCROLL_LISTENER_OPTIONS);
+    listEl.addEventListener("touchend", handleTouchEnd, PASSIVE_SCROLL_LISTENER_OPTIONS);
+    listEl.addEventListener("touchcancel", handleTouchEnd, PASSIVE_SCROLL_LISTENER_OPTIONS);
+    return () => {
+      listEl.removeEventListener("wheel", handleWheelReveal);
+      listEl.removeEventListener("touchstart", handleTouchStart);
+      listEl.removeEventListener("touchmove", handleTouchMove);
+      listEl.removeEventListener("touchend", handleTouchEnd);
+      listEl.removeEventListener("touchcancel", handleTouchEnd);
+    };
+  }, []);
 
   const readActiveDrag = (e: DragEvent): DraggedParticipant | null => {
     if (draggingRef.current) return draggingRef.current;
@@ -316,28 +619,42 @@ export function ChannelTreePane({
   };
 
   const locale = detectPreferredLocale();
-  const mentionLabels = getMentionLabels(locale);
-  const dmLabels = getDirectMessageLabels(locale);
-  const participantMap = buildParticipantMapByChannel(state.participants);
-  const onlineParticipantById = new Map<string, PresenceParticipant>();
-  for (const p of state.participants) {
-    onlineParticipantById.set(p.identity, p);
-  }
-  const ignoredSet = new Set(state.ignoredIdentities);
-  const tree = buildFilteredChannelTree(
-    state.channels,
-    state.participants,
-    state.channelQuery,
+  const mentionLabels = useMemo(() => getMentionLabels(locale), [locale]);
+  const dmLabels = useMemo(() => getDirectMessageLabels(locale), [locale]);
+  const participantMap = useMemo(
+    () => buildParticipantMapByChannel(state.participants),
+    [state.participants],
   );
-  const collapsed = new Set(state.collapsedChannelIds);
-  const speaking = new Set(state.activeSpeakerIds);
+  const onlineParticipantById = useMemo(() => {
+    const map = new Map<string, PresenceParticipant>();
+    for (const p of state.participants) {
+      map.set(p.identity, p);
+    }
+    return map;
+  }, [state.participants]);
+  const ignoredSet = useMemo(() => new Set(state.ignoredIdentities), [state.ignoredIdentities]);
+  const tree = useMemo(
+    () => buildFilteredChannelTree(state.channels, state.participants, state.channelQuery),
+    [state.channels, state.participants, state.channelQuery],
+  );
+  const collapsed = useMemo(
+    () => new Set(state.collapsedChannelIds),
+    [state.collapsedChannelIds],
+  );
+  const speaking = useMemo(
+    () => new Set(activeSpeaking.activeSpeakerIds),
+    [activeSpeaking.activeSpeakerIds],
+  );
   const hasQuery = state.channelQuery.trim().length > 0;
   const isSwitchActive =
     state.channelSwitch.phase === "requesting_token" ||
     state.channelSwitch.phase === "connecting_media" ||
     state.channelSwitch.phase === "finalizing";
   const switchingTargetId = isSwitchActive ? state.channelSwitch.targetChannelId : null;
-  const totalDmUnread = sumDirectUnreadCount(state.directConversations, state.unreadCountByPeer);
+  const totalDmUnread = useMemo(
+    () => sumDirectUnreadCount(state.directConversations, state.unreadCountByPeer),
+    [state.directConversations, state.unreadCountByPeer],
+  );
   const totalDmUnreadBadge = formatUnreadBadgeCount(totalDmUnread);
   const { edges: channelListEdges } = useScrollEdges(channelListRef, {
     hasContent: tree.length > 0 || state.directConversations.length > 0,
@@ -345,7 +662,7 @@ export function ChannelTreePane({
   });
 
   // Build searchable candidate list for "+ New Direct Message" picker (excluding self).
-  const pickerUsers = (() => {
+  const pickerUsers = useMemo(() => {
     const seen = new Map<
       string,
       {
@@ -404,7 +721,7 @@ export function ChannelTreePane({
         if (an !== bn) return an < bn ? -1 : 1;
         return a.identity < b.identity ? -1 : 1;
       });
-  })();
+  }, [state.identity, state.participants, state.directConversations, ignoredSet, onlineParticipantById, dmPickerQuery]);
 
   const renderNode = (node: ChannelNode, depth: number) => {
     const ch = node.channel;
@@ -414,24 +731,39 @@ export function ChannelTreePane({
     const isSelected = state.activeDirectPeer === null && state.selectedChannelId === ch.id;
     const isCurrent = state.joinedChannelId === ch.id;
     const isSwitching = switchingTargetId === ch.id;
-    const full = isChannelFull(ch, members.length);
-    const profileBadge = formatAudioProfileBadge(ch.audio_profile);
     const activeStreams = getActiveLiveStreams(state.liveStreamsByChannel[ch.id]);
     const liveCount = activeStreams.length;
     const unreadCount = state.unreadCountByChannel[ch.id] ?? 0;
-    const unreadBadge = formatUnreadBadgeCount(unreadCount);
     const mentionUnreadCount = state.mentionUnreadCountByChannel[ch.id] ?? 0;
-    const countLabel = ch.max_users > 0 ? `${members.length}/${ch.max_users}` : `${members.length}`;
     const isDropTarget = dropHover?.channelId === ch.id && dropHover.allowed;
     const isDropDenied = dropHover?.channelId === ch.id && !dropHover.allowed;
 
     return (
       <div key={ch.id} class="channel-branch">
-        <div
-          class={`channel-row${isCurrent ? " current" : isSelected ? " selected" : ""}${isSwitching ? " switching" : ""}${isDropTarget ? " drop-target" : isDropDenied ? " drop-denied" : ""}`}
-          style={{ paddingLeft: `calc(var(--row-pad-h) + ${depth} * var(--indent-unit))` }}
-          onClick={() => onSelectChannel(ch.id)}
-          onDblClick={() => onJoinChannel(ch.id)}
+        <ChannelRow
+          channelId={ch.id}
+          name={ch.name}
+          description={ch.description}
+          maxUsers={ch.max_users}
+          memberCount={members.length}
+          e2eeEnabled={Boolean(ch.e2ee_enabled)}
+          e2eeMode={ch.e2ee_mode}
+          audioProfile={ch.audio_profile}
+          depth={depth}
+          hasChildren={hasChildren}
+          isExpanded={isExpanded}
+          isSelected={isSelected}
+          isCurrent={isCurrent}
+          isSwitching={isSwitching}
+          liveCount={liveCount}
+          unreadCount={unreadCount}
+          mentionUnreadCount={mentionUnreadCount}
+          isDropTarget={isDropTarget}
+          isDropDenied={isDropDenied}
+          unreadMentionsAria={mentionLabels.unreadMentionsAria(mentionUnreadCount)}
+          onSelect={() => onSelectChannel(ch.id)}
+          onJoin={() => onJoinChannel(ch.id)}
+          onToggleCollapse={() => onToggleCollapse(ch.id)}
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -462,7 +794,7 @@ export function ChannelTreePane({
           }}
           onDragLeave={(e) => {
             const related = e.relatedTarget;
-            if (related instanceof Node && e.currentTarget.contains(related)) return;
+            if (related instanceof Node && (e.currentTarget as HTMLElement).contains(related)) return;
             if (dropHover?.channelId === ch.id) {
               setDropHover(null);
             }
@@ -483,111 +815,16 @@ export function ChannelTreePane({
             if (!resolution.allowed) return;
             onMoveParticipant?.(drag.sourceChannelId, ch.id, drag.identity);
           }}
-          role="treeitem"
-          aria-expanded={hasChildren ? isExpanded : undefined}
-          aria-selected={isSelected}
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              onJoinChannel(ch.id);
-            } else if (e.key === " ") {
-              e.preventDefault();
-              onSelectChannel(ch.id);
-            } else if (e.key === "ArrowLeft" && hasChildren && isExpanded) {
-              e.preventDefault();
-              onToggleCollapse(ch.id);
-            } else if (e.key === "ArrowRight" && hasChildren && !isExpanded) {
-              e.preventDefault();
-              onToggleCollapse(ch.id);
-            }
-          }}
-        >
-          <button
-            type="button"
-            class={`chevron-btn${hasChildren ? "" : " hidden"}`}
-            aria-label={isExpanded ? `Collapse ${ch.name}` : `Expand ${ch.name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleCollapse(ch.id);
-            }}
-          >
-            {isExpanded ? <IconChevronDown /> : <IconChevronRight />}
-          </button>
-
-          <IconHash size={12} />
-          <span class="channel-name" title={ch.description || ch.name}>
-            {ch.name}
-          </span>
-
-          {isSwitching && (
-            <span class="channel-row-spinner" aria-hidden="true" />
-          )}
-
-          {ch.e2ee_enabled && (
-            <span class="channel-badge e2ee" title={`E2EE: ${ch.e2ee_mode ?? "enabled"}`}>
-              <IconLock />
-            </span>
-          )}
-          {liveCount > 0 && (
-            <span
-              class="live-badge-pill channel-live-badge"
-              aria-label={liveCount === 1 ? "1 live stream active" : `${liveCount} live streams active`}
-              title={liveCount === 1 ? "1 live stream active" : `${liveCount} live streams active`}
-            >
-              <span class="live-badge-dot" aria-hidden="true" />
-              {liveCount > 1 ? `LIVE ${liveCount}` : "LIVE"}
-            </span>
-          )}
-          {profileBadge && <span class="channel-badge">{profileBadge}</span>}
-
-          {mentionUnreadCount > 0 && (
-            <span
-              class="channel-mention-badge"
-              aria-label={mentionLabels.unreadMentionsAria(mentionUnreadCount)}
-              title={mentionLabels.unreadMentionsAria(mentionUnreadCount)}
-            >
-              @
-            </span>
-          )}
-
-          {unreadBadge && (
-            <span
-              class="channel-unread-badge"
-              aria-label={`${unreadCount} unread messages`}
-              title={`${unreadCount} unread messages`}
-            >
-              {unreadBadge}
-            </span>
-          )}
-
-          <span class={`channel-count${full ? " full" : ""}`}>{countLabel}</span>
-
-          {isSelected && !isCurrent && !isSwitching && (
-            <button
-              type="button"
-              class="channel-join-btn"
-              disabled={full && !isCurrent}
-              onClick={(e) => {
-                e.stopPropagation();
-                onJoinChannel(ch.id);
-              }}
-            >
-              Join
-            </button>
-          )}
-        </div>
+        />
 
         {isExpanded && members.length > 0 && (
           <div class="channel-members">
             {members.map((member) => {
               const isSelf = member.identity === state.identity;
               const isTalking = isSelf
-                ? state.isLocalSpeaking
+                ? activeSpeaking.isLocalSpeaking
                 : speaking.has(member.identity);
               const localMix = state.participantAudio[member.identity];
-              const gainPct = Math.round((localMix?.gain ?? 1) * 100);
-              const showGain = !isSelf && gainPct !== 100;
-              const isLocalMuted = !isSelf && localMix?.muted === true;
               const canDragMove = canMoveParticipant({
                 participantIdentity: member.identity,
                 selfIdentity: state.identity,
@@ -597,19 +834,26 @@ export function ChannelTreePane({
               });
               const safeAvatarUrl = sanitizeAvatarUrl(member.avatar_url);
               const avatarKey = safeAvatarUrl ? `${member.identity}:${safeAvatarUrl}` : "";
-              const hasRenderableAvatar = Boolean(safeAvatarUrl && !failedAvatars[avatarKey]);
+              const hasFailedAvatar = Boolean(avatarKey && failedAvatars[avatarKey]);
               const isDraggingThis =
                 draggingParticipant?.identity === member.identity &&
                 draggingParticipant?.sourceChannelId === ch.id;
 
               return (
-                <div
+                <ParticipantRow
                   key={`${ch.id}:${member.identity}`}
-                  class={`participant-row${isDraggingThis ? " dragging" : ""}`}
-                  style={{
-                    marginLeft: `calc(${depth + 1} * var(--indent-unit) + 6px)`,
-                  }}
-                  draggable={canDragMove}
+                  channelId={ch.id}
+                  identity={member.identity}
+                  displayName={member.display_name || member.identity}
+                  isSelf={isSelf}
+                  isMuted={Boolean(member.is_muted)}
+                  avatarUrl={member.avatar_url}
+                  isTalking={isTalking}
+                  audioPref={localMix}
+                  canDragMove={canDragMove}
+                  hasFailedAvatar={hasFailedAvatar}
+                  isDraggingThis={isDraggingThis}
+                  depth={depth}
                   onDragStart={(e) => {
                     if (!canDragMove) {
                       e.preventDefault();
@@ -643,50 +887,10 @@ export function ChannelTreePane({
                       y: e.clientY,
                     });
                   }}
-                  role="treeitem"
-                  aria-label={`${member.display_name || member.identity}${isTalking ? ", speaking" : ""}${member.is_muted ? ", muted" : ""}${canDragMove ? ", draggable to move channel" : ""}`}
-                >
-                  {hasRenderableAvatar && safeAvatarUrl ? (
-                    <span
-                      class={`participant-avatar has-image${isTalking ? " talking" : ""}`}
-                      aria-hidden="true"
-                    >
-                      <img
-                        src={safeAvatarUrl}
-                        alt=""
-                        draggable={false}
-                        onError={() => {
-                          setFailedAvatars((prev) => ({ ...prev, [avatarKey]: true }));
-                        }}
-                      />
-                    </span>
-                  ) : (
-                    <span
-                      class={`participant-avatar bare${isTalking ? " talking" : ""}`}
-                      aria-hidden="true"
-                    >
-                      <IconUser size={15} />
-                    </span>
-                  )}
-                  <span class={`participant-name${isTalking ? " talking" : ""}`}>
-                    {member.display_name || member.identity}
-                    {isSelf ? " (you)" : ""}
-                  </span>
-                  <span class="participant-flags">
-                    {showGain && <span class="gain-pill">{gainPct}%</span>}
-                    {isLocalMuted && (
-                      <span class="tone-bad" title="Locally muted">
-                        <IconSpeakerOff size={11} />
-                      </span>
-                    )}
-                    {member.is_muted && (
-                      <span class="tone-orange" title="Muted">
-                        <IconMicOff size={11} />
-                      </span>
-                    )}
-                    {!isSelf && <IconSliders size={11} />}
-                  </span>
-                </div>
+                  onAvatarError={(key) => {
+                    setFailedAvatars((prev) => ({ ...prev, [key]: true }));
+                  }}
+                />
               );
             })}
           </div>
@@ -780,11 +984,6 @@ export function ChannelTreePane({
           class="channel-list"
           role="tree"
           aria-label="Channel tree"
-          onWheel={handleWheelReveal}
-          onTouchStart={handleTouchStart}
-          onTouchMove={handleTouchMove}
-          onTouchEnd={handleTouchEnd}
-          onTouchCancel={handleTouchEnd}
         >
         {tree.length === 0 ? (
           <div class="chat-empty">

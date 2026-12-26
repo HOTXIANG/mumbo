@@ -89,11 +89,11 @@
   --bubble-self-border: rgba(255, 255, 255, 0.28);
   --bubble-self-shadow: 0 2px 7px rgba(5, 112, 245, 0.26);
   --bubble-self-code-bg: rgba(255, 255, 255, 0.22);
-  --bubble-peer-bg: rgba(255, 255, 255, 0.82);
-  --bubble-peer-tail-color: rgba(255, 255, 255, 0.82);
+  --bubble-peer-bg: rgba(255, 255, 255, 0.90);
+  --bubble-peer-tail-color: rgba(255, 255, 255, 0.90);
   --bubble-peer-text: #1c1c1e;
-  --bubble-peer-border: rgba(0, 0, 0, 0.07);
-  --bubble-peer-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+  --bubble-peer-border: rgba(0, 0, 0, 0.08);
+  --bubble-peer-shadow: 0 1px 4px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72);
   --bubble-friend-bg: rgba(255, 45, 85, 0.13);
   --bubble-friend-border: rgba(255, 45, 85, 0.36);
   --bubble-pm-bg: rgba(175, 82, 222, 0.14);
@@ -101,17 +101,17 @@
   --bubble-failed-bg: rgba(255, 59, 48, 0.12);
   --bubble-failed-border: rgba(255, 59, 48, 0.48);
   --bubble-failed-text: #1c1c1e;
-  --bubble-sys-bg: rgba(255, 255, 255, 0.72);
+  --bubble-sys-bg: rgba(255, 255, 255, 0.86);
   --photo-stack-shadow: 0 4px 10px rgba(0, 0, 0, 0.14);
   --photo-inner-stroke: rgba(0, 0, 0, 0.08);
   --typing-dot-color: rgba(60, 60, 67, 0.55);
-  --chat-pill-bg: rgba(255, 255, 255, 0.76);
-  --chat-pill-border: rgba(0, 0, 0, 0.08);
-  --chat-pill-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+  --chat-pill-bg: rgba(255, 255, 255, 0.88);
+  --chat-pill-border: rgba(0, 0, 0, 0.09);
+  --chat-pill-shadow: 0 1px 4px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.68);
   --chat-control-bg: rgba(255, 255, 255, 0.80);
   --chat-composer-fade-mid: rgba(255, 255, 255, 0.78);
   --chat-composer-fade-end: rgba(255, 255, 255, 0.94);
-  --chat-attachment-bg: rgba(255, 255, 255, 0.72);
+  --chat-attachment-bg: rgba(255, 255, 255, 0.86);
   --chat-attachment-border: rgba(0, 0, 0, 0.10);
   --chat-attachment-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
   --chat-media-badge-bg: rgba(0, 0, 0, 0.56);
@@ -183,11 +183,11 @@
     --bubble-self-border: rgba(255, 255, 255, 0.24);
     --bubble-self-shadow: 0 2px 7px rgba(5, 112, 245, 0.22);
     --bubble-self-code-bg: rgba(255, 255, 255, 0.22);
-    --bubble-peer-bg: rgba(44, 44, 46, 0.84);
-    --bubble-peer-tail-color: rgba(44, 44, 46, 0.84);
+    --bubble-peer-bg: rgba(44, 44, 46, 0.92);
+    --bubble-peer-tail-color: rgba(44, 44, 46, 0.92);
     --bubble-peer-text: #f5f5f7;
-    --bubble-peer-border: rgba(255, 255, 255, 0.12);
-    --bubble-peer-shadow: none;
+    --bubble-peer-border: rgba(255, 255, 255, 0.14);
+    --bubble-peer-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
     --bubble-friend-bg: rgba(255, 55, 95, 0.21);
     --bubble-friend-border: rgba(255, 55, 95, 0.36);
     --bubble-pm-bg: rgba(191, 90, 242, 0.22);
@@ -195,17 +195,17 @@
     --bubble-failed-bg: rgba(255, 69, 58, 0.20);
     --bubble-failed-border: rgba(255, 69, 58, 0.48);
     --bubble-failed-text: #f5f5f7;
-    --bubble-sys-bg: rgba(44, 44, 46, 0.76);
+    --bubble-sys-bg: rgba(44, 44, 46, 0.88);
     --photo-stack-shadow: 0 4px 10px rgba(0, 0, 0, 0.35);
     --photo-inner-stroke: rgba(255, 255, 255, 0.14);
     --typing-dot-color: rgba(235, 235, 245, 0.62);
-    --chat-pill-bg: rgba(44, 44, 46, 0.76);
-    --chat-pill-border: rgba(255, 255, 255, 0.12);
-    --chat-pill-shadow: none;
+    --chat-pill-bg: rgba(44, 44, 46, 0.88);
+    --chat-pill-border: rgba(255, 255, 255, 0.14);
+    --chat-pill-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
     --chat-control-bg: rgba(44, 44, 46, 0.80);
     --chat-composer-fade-mid: rgba(30, 30, 32, 0.78);
     --chat-composer-fade-end: rgba(30, 30, 32, 0.94);
-    --chat-attachment-bg: rgba(44, 44, 46, 0.72);
+    --chat-attachment-bg: rgba(44, 44, 46, 0.86);
     --chat-attachment-border: rgba(255, 255, 255, 0.12);
     --chat-attachment-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
     --chat-media-badge-bg: rgba(0, 0, 0, 0.56);
@@ -275,11 +275,11 @@
   --bubble-self-border: rgba(255, 255, 255, 0.24);
   --bubble-self-shadow: 0 2px 7px rgba(5, 112, 245, 0.22);
   --bubble-self-code-bg: rgba(255, 255, 255, 0.22);
-  --bubble-peer-bg: rgba(44, 44, 46, 0.84);
-  --bubble-peer-tail-color: rgba(44, 44, 46, 0.84);
+  --bubble-peer-bg: rgba(44, 44, 46, 0.92);
+  --bubble-peer-tail-color: rgba(44, 44, 46, 0.92);
   --bubble-peer-text: #f5f5f7;
-  --bubble-peer-border: rgba(255, 255, 255, 0.12);
-  --bubble-peer-shadow: none;
+  --bubble-peer-border: rgba(255, 255, 255, 0.14);
+  --bubble-peer-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   --bubble-friend-bg: rgba(255, 55, 95, 0.21);
   --bubble-friend-border: rgba(255, 55, 95, 0.36);
   --bubble-pm-bg: rgba(191, 90, 242, 0.22);
@@ -287,17 +287,17 @@
   --bubble-failed-bg: rgba(255, 69, 58, 0.20);
   --bubble-failed-border: rgba(255, 69, 58, 0.48);
   --bubble-failed-text: #f5f5f7;
-  --bubble-sys-bg: rgba(44, 44, 46, 0.76);
+  --bubble-sys-bg: rgba(44, 44, 46, 0.88);
   --photo-stack-shadow: 0 4px 10px rgba(0, 0, 0, 0.35);
   --photo-inner-stroke: rgba(255, 255, 255, 0.14);
   --typing-dot-color: rgba(235, 235, 245, 0.62);
-  --chat-pill-bg: rgba(44, 44, 46, 0.76);
-  --chat-pill-border: rgba(255, 255, 255, 0.12);
-  --chat-pill-shadow: none;
+  --chat-pill-bg: rgba(44, 44, 46, 0.88);
+  --chat-pill-border: rgba(255, 255, 255, 0.14);
+  --chat-pill-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   --chat-control-bg: rgba(44, 44, 46, 0.80);
   --chat-composer-fade-mid: rgba(30, 30, 32, 0.78);
   --chat-composer-fade-end: rgba(30, 30, 32, 0.94);
-  --chat-attachment-bg: rgba(44, 44, 46, 0.72);
+  --chat-attachment-bg: rgba(44, 44, 46, 0.86);
   --chat-attachment-border: rgba(255, 255, 255, 0.12);
   --chat-attachment-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
   --chat-media-badge-bg: rgba(0, 0, 0, 0.56);
@@ -1317,6 +1317,8 @@ textarea:focus-visible {
 .chat-scroll {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
   padding: 12px 16px 76px;
   display: flex;
   flex-direction: column;
@@ -1352,8 +1354,6 @@ textarea:focus-visible {
   border-radius: 999px;
   background: var(--bubble-sys-bg);
   border: 1px solid var(--chat-pill-border);
-  -webkit-backdrop-filter: var(--chat-glass-blur);
-  backdrop-filter: var(--chat-glass-blur);
   box-shadow: var(--chat-pill-shadow);
   color: var(--text-secondary);
   font-size: 11.5px;
@@ -1390,8 +1390,6 @@ textarea:focus-visible {
   border-radius: var(--radius-capsule);
   background: var(--chat-pill-bg);
   border: 1px solid var(--chat-pill-border);
-  -webkit-backdrop-filter: var(--chat-glass-blur);
-  backdrop-filter: var(--chat-glass-blur);
   box-shadow: var(--chat-pill-shadow);
   font-size: 11px;
   font-weight: 600;
@@ -1478,8 +1476,6 @@ textarea:focus-visible {
   -webkit-user-select: text;
   max-width: 100%;
   transition: max-width 0.16s ease 80ms;
-  -webkit-backdrop-filter: var(--chat-glass-blur);
-  backdrop-filter: var(--chat-glass-blur);
 }
 
 .chat-group.peer .chat-bubble {
@@ -3283,8 +3279,6 @@ textarea:focus-visible {
   overflow: hidden;
   border: 1px solid var(--chat-attachment-border);
   background: var(--chat-attachment-bg);
-  -webkit-backdrop-filter: var(--chat-glass-blur);
-  backdrop-filter: var(--chat-glass-blur);
   box-shadow: var(--chat-attachment-shadow);
   flex-shrink: 0;
 }
@@ -4704,6 +4698,9 @@ textarea:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
+  contain: layout style;
 }
 
 .chat-time-separator {
@@ -4725,6 +4722,7 @@ textarea:focus-visible {
 
 .chat-scroll.revealing-timestamps .chat-group {
   transition: none;
+  transform: translate3d(var(--swipe-offset-x, 0px), 0, 0);
 }
 
 .chat-item {
@@ -4928,8 +4926,6 @@ textarea:focus-visible {
   background: var(--bubble-peer-bg);
   border: 1px solid var(--bubble-peer-border);
   box-shadow: var(--bubble-peer-shadow);
-  -webkit-backdrop-filter: var(--chat-glass-blur);
-  backdrop-filter: var(--chat-glass-blur);
 }
 
 .chat-typing-dots {
@@ -5334,9 +5330,7 @@ textarea:focus-visible {
   pointer-events: auto;
   padding: 3px 9px;
   border-radius: var(--radius-capsule);
-  background: rgba(0, 0, 0, 0.48);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
-  backdrop-filter: blur(12px) saturate(140%);
+  background: rgba(0, 0, 0, 0.62);
   border: 0.75px solid rgba(255, 255, 255, 0.24);
   color: #ffffff;
   font-family: var(--font-mono);
@@ -5351,9 +5345,7 @@ textarea:focus-visible {
   height: 28px;
   border-radius: 50%;
   border: 0.75px solid rgba(255, 255, 255, 0.24);
-  background: rgba(0, 0, 0, 0.48);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
-  backdrop-filter: blur(12px) saturate(140%);
+  background: rgba(0, 0, 0, 0.62);
   color: #ffffff;
   display: inline-flex;
   align-items: center;
@@ -5363,7 +5355,7 @@ textarea:focus-visible {
 }
 
 .chat-stack-grid-btn:hover {
-  background: rgba(0, 0, 0, 0.68);
+  background: rgba(0, 0, 0, 0.76);
   transform: scale(1.06);
 }
 
@@ -5376,9 +5368,7 @@ textarea:focus-visible {
   height: 28px;
   border-radius: 50%;
   border: 0.75px solid rgba(255, 255, 255, 0.24);
-  background: rgba(0, 0, 0, 0.50);
-  -webkit-backdrop-filter: blur(12px);
-  backdrop-filter: blur(12px);
+  background: rgba(0, 0, 0, 0.62);
   color: #ffffff;
   display: inline-flex;
   align-items: center;
@@ -5415,8 +5405,6 @@ textarea:focus-visible {
   align-items: center;
   gap: 5px;
   border-radius: var(--radius-capsule);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
-  backdrop-filter: blur(12px) saturate(140%);
   color: #ffffff;
   font-size: 11px;
   font-weight: 600;
@@ -5434,7 +5422,7 @@ textarea:focus-visible {
 .chat-original-badge.downloading {
   pointer-events: none;
   padding: 4px 8px;
-  background: rgba(0, 0, 0, 0.46);
+  background: rgba(0, 0, 0, 0.62);
   border: 0.75px solid rgba(255, 255, 255, 0.24);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
 }

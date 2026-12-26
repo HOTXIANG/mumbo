@@ -77,6 +77,8 @@ import {
   clampSilenceHoldMs,
   clampVadThresholds,
   clearTypingForMessage,
+  areSpeakingStatesEqual,
+  clearMessageTokenCache,
   dedupeAndMergeMessages,
   describeMoveError,
   dtoToChatMessageEntry,
@@ -85,6 +87,7 @@ import {
   getChannelMaxConcurrentStreams,
   getUploadedAttachmentIds,
   hasInFlightPendingAttachments,
+  isLocalMicPreviewStructuralChange,
   isSystemDefaultDeviceId,
   loadAudioPreferences,
   mergeChannelReadCursors,
@@ -116,10 +119,12 @@ import type {
   EphemeralWhipSession,
   GoLiveTab,
   LiveChannelConfig,
+  LocalMicPreviewState,
   MixerTrackId,
   MixerTrackState,
   PendingAttachmentState,
   PreferencesTab,
+  SpeakingStateSnapshot,
   StorageLike,
   ThemePreference,
   ToastNotice,
@@ -203,6 +208,13 @@ export class MumboWebClientController {
   private readonly localMicPreview: LocalMicPreviewController;
   private readonly storage: StorageLike | null | undefined;
   private readonly listeners = new Set<(state: WebAppViewState) => void>();
+  private readonly micPreviewListeners = new Set<(preview: LocalMicPreviewState) => void>();
+  private readonly speakingListeners = new Set<(speaking: SpeakingStateSnapshot) => void>();
+  private lastEmittedSpeakingState: SpeakingStateSnapshot = {
+    activeSpeakerIds: [],
+    isLocalSpeaking: false,
+    localGateOpen: false,
+  };
   private readonly toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingChatTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly unregisterStreamHandlers: Array<() => void> = [];
@@ -453,6 +465,7 @@ export class MumboWebClientController {
       });
     }
     this.unsubMicPreview = this.localMicPreview.subscribe((preview) => {
+      const prevPreview = this.state.localMicPreview;
       let nextAudioPrefs = this.state.audioPrefs;
       let prefsChanged = false;
       if (
@@ -472,17 +485,62 @@ export class MumboWebClientController {
         nextAudioPrefs = { ...nextAudioPrefs, outputDeviceId: null };
         prefsChanged = true;
       }
-      if (prefsChanged) {
-        saveAudioPreferences(nextAudioPrefs, this.storage);
-        this.patch({ localMicPreview: preview, audioPrefs: nextAudioPrefs });
+
+      const structuralChanged =
+        prefsChanged || isLocalMicPreviewStructuralChange(prevPreview, preview);
+      if (structuralChanged) {
+        if (prefsChanged) {
+          saveAudioPreferences(nextAudioPrefs, this.storage);
+          this.patch({ localMicPreview: preview, audioPrefs: nextAudioPrefs });
+        } else {
+          this.patch({ localMicPreview: preview });
+        }
       } else {
-        this.patch({ localMicPreview: preview });
+        // High-frequency rms/peak/level tick: keep controller.getState() fresh
+        // without notifying App root / ChatPane subscribers.
+        this.state = { ...this.state, localMicPreview: preview };
+      }
+
+      for (const listener of this.micPreviewListeners) {
+        listener(preview);
       }
     });
   }
 
   getState(): WebAppViewState {
     return this.state;
+  }
+
+  getSessionScopeGeneration(): number {
+    return this.sessionScopeGeneration;
+  }
+
+  getLocalMicPreviewState(): LocalMicPreviewState {
+    return this.state.localMicPreview;
+  }
+
+  subscribeLocalMicPreview(listener: (preview: LocalMicPreviewState) => void): () => void {
+    this.micPreviewListeners.add(listener);
+    listener(this.state.localMicPreview);
+    return () => {
+      this.micPreviewListeners.delete(listener);
+    };
+  }
+
+  getSpeakingState(): SpeakingStateSnapshot {
+    return {
+      activeSpeakerIds: this.state.activeSpeakerIds,
+      isLocalSpeaking: this.state.isLocalSpeaking,
+      localGateOpen: this.state.localGateOpen,
+    };
+  }
+
+  subscribeSpeakingState(listener: (speaking: SpeakingStateSnapshot) => void): () => void {
+    this.speakingListeners.add(listener);
+    listener(this.getSpeakingState());
+    return () => {
+      this.speakingListeners.delete(listener);
+    };
   }
 
   get lastJoinTiming(): JoinTimingDiagnostics | null {
@@ -751,6 +809,7 @@ export class MumboWebClientController {
       this.adminBearerToken = null;
       this.clearReadReceiptAndSyncState(true);
       this.clearAttachmentSessionState(true);
+      clearMessageTokenCache();
       if (this.activeEventStreamToken !== null) {
         this.stopEventStream();
       }
@@ -963,6 +1022,7 @@ export class MumboWebClientController {
     this.adminBearerToken = null;
     this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
+    clearMessageTokenCache();
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
     if (this.state.joinedChannelId !== null) {
       try {
@@ -1462,6 +1522,7 @@ export class MumboWebClientController {
     this.clearAllTyping(true);
     this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
+    clearMessageTokenCache();
     try {
       await this.session.disconnect();
     } catch {
@@ -4313,6 +4374,7 @@ export class MumboWebClientController {
     this.clearAllTyping(false);
     this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
+    clearMessageTokenCache();
     this.unsubOriginalDownloads();
     this.unsubSession?.();
     this.unsubExtended?.();
@@ -4325,6 +4387,8 @@ export class MumboWebClientController {
     for (const timer of this.pendingChatTimers.values()) clearTimeout(timer);
     this.pendingChatTimers.clear();
     this.listeners.clear();
+    this.micPreviewListeners.clear();
+    this.speakingListeners.clear();
   }
 
   private pickInitialChannel(channels: readonly Channel[]): string | null {
@@ -5386,9 +5450,42 @@ export class MumboWebClientController {
   }
 
   private patch(partial: Partial<WebAppViewState>): void {
-    this.state = { ...this.state, ...partial };
-    for (const listener of this.listeners) {
-      listener(this.state);
+    const prevState = this.state;
+    const nextState = { ...prevState, ...partial };
+    this.state = nextState;
+
+    const nextSpeaking: SpeakingStateSnapshot = {
+      activeSpeakerIds: nextState.activeSpeakerIds,
+      isLocalSpeaking: nextState.isLocalSpeaking,
+      localGateOpen: nextState.localGateOpen,
+    };
+    const speakingChanged = !areSpeakingStatesEqual(this.lastEmittedSpeakingState, nextSpeaking);
+    if (speakingChanged) {
+      this.lastEmittedSpeakingState = nextSpeaking;
+      for (const listener of this.speakingListeners) {
+        listener(nextSpeaking);
+      }
+    }
+
+    let hasNonSpeakingChange = false;
+    for (const key of Object.keys(partial) as Array<keyof WebAppViewState>) {
+      if (
+        key === "activeSpeakerIds" ||
+        key === "isLocalSpeaking" ||
+        key === "localGateOpen"
+      ) {
+        continue;
+      }
+      if (!Object.is(prevState[key], partial[key])) {
+        hasNonSpeakingChange = true;
+        break;
+      }
+    }
+
+    if (hasNonSpeakingChange) {
+      for (const listener of this.listeners) {
+        listener(this.state);
+      }
     }
   }
 }
