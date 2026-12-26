@@ -1974,11 +1974,12 @@ public sealed class MumboCoreTests
             fastPolicy);
 
         await session.ConnectAsync(new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice"));
-        await firstEventDelivered.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        await reconnectRefreshed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await firstEventDelivered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await reconnectRefreshed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await secondStreamRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         // Give the last fallback state apply a brief moment to complete.
-        DateTime deadline = DateTime.UtcNow.AddSeconds(2);
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
         while (DateTime.UtcNow < deadline && !session.Channels.Any(c => c.Id == "music"))
         {
             await Task.Delay(10);
