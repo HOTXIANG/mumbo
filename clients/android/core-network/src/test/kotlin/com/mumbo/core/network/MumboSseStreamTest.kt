@@ -200,4 +200,94 @@ class MumboSseStreamTest {
             assertTrue(err.detailMessage.contains("<redacted>"))
         }
     }
+
+    @Test
+    fun `isEphemeralPrivateEvent returns true for channel and direct typing_updated and preserves cursor`() = runTest {
+        val channelTypingEvent = PublicEvent(
+            id = 0L,
+            timestamp = "2026-12-26T09:00:00Z",
+            type = PublicEvent.TYPE_TYPING_UPDATED,
+            channelId = "lobby",
+            typing = TypingUpdatedPayload(
+                scope = "channel",
+                identity = "alice",
+                channelId = "lobby",
+                isTyping = true,
+                expiresAt = "2026-12-26T09:00:06Z",
+                updatedAt = "2026-12-26T09:00:00Z",
+            ),
+        )
+        val directTypingEvent = PublicEvent(
+            id = 0L,
+            timestamp = "2026-12-26T09:00:01Z",
+            type = PublicEvent.TYPE_TYPING_UPDATED,
+            typing = TypingUpdatedPayload(
+                scope = "direct",
+                identity = "alice",
+                peerIdentity = "bob",
+                isTyping = true,
+                expiresAt = "2026-12-26T09:00:07Z",
+                updatedAt = "2026-12-26T09:00:01Z",
+            ),
+        )
+        assertTrue(MumboApiClient.isEphemeralPrivateEvent(channelTypingEvent))
+        assertTrue(MumboApiClient.isEphemeralPrivateEvent(directTypingEvent))
+
+        val token = "eyJhbGciOiJIUzI1NiJ9.typingjwt.sig"
+        val firstBatch = buildString {
+            append("id: 77\n")
+            append("event: message_created\n")
+            append(
+                """data: {"id":77,"timestamp":"2026-12-26T09:00:00Z","type":"message_created","channel_id":"lobby","message":{"id":"msg_77","seq":7,"client_msg_id":"cid-77","scope":"channel","channel_id":"lobby","sender_identity":"maya","sender_display_name":"Maya","body":"Hello","attachment_ids":[],"created_at":"2026-12-26T09:00:00Z"}}"""
+            )
+            append("\n\n")
+            // Channel typing_updated with id: 0 and omitted SSE id: line.
+            append("event: typing_updated\n")
+            append(
+                """data: {"type":"typing_updated","channel_id":"lobby","identity":"maya","typing":{"scope":"channel","identity":"maya","channel_id":"lobby","is_typing":true,"expires_at":"2026-12-26T09:00:06Z","updated_at":"2026-12-26T09:00:01Z","display_name":"Maya","has_avatar":false}}"""
+            )
+            append("\n\n")
+            // Direct typing_updated with spoofed non-zero id should still NEVER advance cursor.
+            append("id: 999\n")
+            append("event: typing_updated\n")
+            append(
+                """data: {"id":999,"timestamp":"2026-12-26T09:00:02Z","type":"typing_updated","identity":"maya","typing":{"scope":"direct","identity":"maya","peer_identity":"alex","is_typing":true,"expires_at":"2026-12-26T09:00:08Z","updated_at":"2026-12-26T09:00:02Z"}}"""
+            )
+            append("\n\n")
+        }
+        val secondBatch = buildString {
+            append("id: 78\n")
+            append("event: message_created\n")
+            append(
+                """data: {"id":78,"timestamp":"2026-12-26T09:00:03Z","type":"message_created","channel_id":"lobby","message":{"id":"msg_78","seq":8,"client_msg_id":"cid-78","scope":"channel","channel_id":"lobby","sender_identity":"maya","sender_display_name":"Maya","body":"After","attachment_ids":[],"created_at":"2026-12-26T09:00:03Z"}}"""
+            )
+            append("\n\n")
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(firstBatch),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(secondBatch),
+        )
+
+        val events = client.streamEvents(lastEventId = "76", bearerToken = token).take(4).toList()
+        assertEquals(4, events.size)
+        assertEquals(0L, events[1].id)
+        assertEquals("channel", events[1].typing?.scope)
+        assertEquals(false, events[1].typing?.hasAvatar)
+        assertEquals("direct", events[2].typing?.scope)
+        assertTrue(events[2].typing.toString().contains("<redacted>"))
+
+        val req1 = server.takeRequest()
+        assertEquals("76", req1.getHeader("Last-Event-ID"))
+        val req2 = server.takeRequest()
+        // MUST stay at 77 (never overwritten by typing_updated).
+        assertEquals("77", req2.getHeader("Last-Event-ID"))
+    }
 }

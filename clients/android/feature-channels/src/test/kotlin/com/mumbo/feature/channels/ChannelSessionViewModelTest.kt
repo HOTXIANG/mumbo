@@ -28,6 +28,8 @@ import com.mumbo.core.network.PublicEvent
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.network.TokenServerTiming
+import com.mumbo.core.network.TypingStatusResponse
+import com.mumbo.core.network.TypingUpdatedPayload
 import com.mumbo.core.voice.AudioDeviceKind
 import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.E2EEConfig
@@ -952,6 +954,135 @@ class ChannelSessionViewModelTest {
         assertEquals("", s.query)
     }
 
+    @Test
+    fun `typing indicators track channel and DM ignore unauthorized auto-clear expire and wipe on disconnect`() = runTest {
+        val nowMs = System.currentTimeMillis()
+        val futureIso = java.time.Instant.ofEpochMilli(nowMs + 5_000L).toString()
+        val updatedIso = java.time.Instant.ofEpochMilli(nowMs).toString()
+
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        viewModel.selectChannel("general")
+        advanceUntilIdle()
+
+        // Channel typing_updated appears.
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 0L,
+                timestamp = updatedIso,
+                type = PublicEvent.TYPE_TYPING_UPDATED,
+                channelId = "general",
+                typing = TypingUpdatedPayload(
+                    scope = "channel",
+                    identity = "alice",
+                    channelId = "general",
+                    isTyping = true,
+                    expiresAt = futureIso,
+                    updatedAt = updatedIso,
+                    displayName = "Alice",
+                ),
+            ),
+        )
+        // Unauthorized third-party DM typing_updated is silently dropped.
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 0L,
+                timestamp = updatedIso,
+                type = PublicEvent.TYPE_TYPING_UPDATED,
+                typing = TypingUpdatedPayload(
+                    scope = "direct",
+                    identity = "alice",
+                    peerIdentity = "bob",
+                    isTyping = true,
+                    expiresAt = futureIso,
+                    updatedAt = updatedIso,
+                ),
+            ),
+        )
+        // Authorized DM typing_updated for self ("mumbo-android") is tracked.
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 0L,
+                timestamp = updatedIso,
+                type = PublicEvent.TYPE_TYPING_UPDATED,
+                typing = TypingUpdatedPayload(
+                    scope = "direct",
+                    identity = "alice",
+                    peerIdentity = "mumbo-android",
+                    isTyping = true,
+                    expiresAt = futureIso,
+                    updatedAt = updatedIso,
+                    displayName = "Alice",
+                ),
+            ),
+        )
+        testScheduler.runCurrent()
+
+        val state = viewModel.uiState.value
+        assertEquals(1, state.activeTypingEntries(channelId = "general").size)
+        assertEquals("Alice", state.activeTypingEntries(channelId = "general")[0].displayName)
+        assertEquals(1, state.activeTypingEntries(directPeerIdentity = "alice").size)
+        assertTrue(state.typingByDirectPeer.keys.none { it == "bob" })
+
+        // Auto-clear on incoming channel message.
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 50L,
+                timestamp = updatedIso,
+                type = PublicEvent.TYPE_MESSAGE_CREATED,
+                channelId = "general",
+                message = MessageDto(
+                    id = "m_50",
+                    seq = 50L,
+                    channelId = "general",
+                    senderIdentity = "alice",
+                    senderDisplayName = "Alice",
+                    body = "done",
+                    createdAt = updatedIso,
+                ),
+            ),
+        )
+        testScheduler.runCurrent()
+        assertTrue(viewModel.uiState.value.activeTypingEntries(channelId = "general").isEmpty())
+
+        // Disconnect wipes DM typing state immediately.
+        viewModel.disconnectFromServer()
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.typingByChannel.isEmpty())
+        assertTrue(viewModel.uiState.value.typingByDirectPeer.isEmpty())
+    }
+
+    @Test
+    fun `composer typing callbacks emit channel and DM typing updates and stop on switch`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        val general = viewModel.uiState.value.channels.first { it.id == "general" }
+        viewModel.joinChannel(general)
+        advanceUntilIdle()
+
+        viewModel.onComposerTypingChanged("hello", isDirect = false, targetId = "general", isFocused = true)
+        testScheduler.runCurrent()
+        assertEquals(listOf("general" to true), fakeApi.channelTypingCalls)
+
+        viewModel.openDirectConversation("alice", "Alice")
+        testScheduler.runCurrent()
+        assertEquals(listOf("general" to true, "general" to false), fakeApi.channelTypingCalls)
+
+        viewModel.onComposerTypingChanged("secret", isDirect = true, targetId = "alice", isFocused = true)
+        testScheduler.runCurrent()
+        assertEquals(listOf(Triple("alice", true, "mumbo-android")), fakeApi.directTypingCalls)
+
+        viewModel.closeDirectConversation()
+        testScheduler.runCurrent()
+        assertEquals(
+            listOf(
+                Triple("alice", true, "mumbo-android"),
+                Triple("alice", false, "mumbo-android"),
+            ),
+            fakeApi.directTypingCalls,
+        )
+    }
+
     private class FakeMumboApiClient : MumboControlPlaneClient {
         val sseEvents = MutableSharedFlow<PublicEvent>(extraBufferCapacity = 16)
         var failSseWith: Throwable? = null
@@ -979,6 +1110,8 @@ class ChannelSessionViewModelTest {
         var lastMoveJoinToken: String? = null
         var lastAdminMoveRoomName: String? = null
         var lastAdminMoveIdentity: String? = null
+        val channelTypingCalls = mutableListOf<Pair<String, Boolean>>()
+        val directTypingCalls = mutableListOf<Triple<String, Boolean, String?>>()
         val tokenGates = mutableMapOf<String, CompletableDeferred<Unit>>()
         var tokenOverride: String? = null
         private val testAttachmentId = "att_0123456789abcdef0123456789abcdef"
@@ -1222,6 +1355,35 @@ class ChannelSessionViewModelTest {
                 targetChannelId = request.targetChannelId,
                 destinationRoom = "mumbo-${request.targetChannelId}",
                 moveMode = "sfu_move",
+            )
+        }
+
+        override suspend fun setChannelTyping(
+            channelId: String,
+            isTyping: Boolean,
+            bearerToken: String,
+        ): TypingStatusResponse {
+            channelTypingCalls.add(channelId to isTyping)
+            return TypingStatusResponse(
+                scope = "channel",
+                channelId = channelId,
+                identity = "mumbo-android",
+                isTyping = isTyping,
+            )
+        }
+
+        override suspend fun setDirectTyping(
+            peerIdentity: String,
+            isTyping: Boolean,
+            bearerToken: String,
+            selfIdentity: String?,
+        ): TypingStatusResponse {
+            directTypingCalls.add(Triple(peerIdentity, isTyping, selfIdentity))
+            return TypingStatusResponse(
+                scope = "direct",
+                peerIdentity = peerIdentity,
+                identity = selfIdentity ?: "mumbo-android",
+                isTyping = isTyping,
             )
         }
     }

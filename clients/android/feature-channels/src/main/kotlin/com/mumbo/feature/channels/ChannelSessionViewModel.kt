@@ -31,6 +31,7 @@ import com.mumbo.core.network.ReadCursorDto
 import com.mumbo.core.network.ReadCursorUpdatedPayload
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.SetReadCursorRequest
+import com.mumbo.core.network.TypingUpdatedPayload
 import com.mumbo.core.network.isValidAttachmentId
 import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.ChannelSwitchStatus
@@ -81,6 +82,7 @@ class ChannelSessionViewModel(
         )
     },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val typingClockMs: () -> Long = { System.currentTimeMillis() },
 ) : ViewModel() {
 
     private data class SpeculativeTokenEntry(
@@ -122,6 +124,15 @@ class ChannelSessionViewModel(
     private val directReadCursorJobs = mutableMapOf<String, Job>()
     private val lastReportedChannelCursorByChannel = mutableMapOf<String, Pair<String, Long?>>()
     private val lastReportedDirectCursorByPeer = mutableMapOf<String, Pair<String, Long?>>()
+    private val typingTracker = TypingIndicatorTracker(nowMs = typingClockMs)
+    private var typingExpiryJob: Job? = null
+    private val typingComposerEmitter: TypingComposerEmitter by lazy {
+        TypingComposerEmitter(
+            scope = viewModelScope,
+            nowMs = typingClockMs,
+            sendTyping = { target, isTyping -> sendComposerTyping(target, isTyping) },
+        )
+    }
     private val pendingUploadSources = mutableMapOf<String, PendingUploadSource>()
     private val attachmentUploadJobs = mutableMapOf<String, Job>()
     private var sseJob: Job? = null
@@ -218,6 +229,8 @@ class ChannelSessionViewModel(
                         activeDirectPeer = if (disconnectedFromActive) null else current.activeDirectPeer,
                         activeDirectPeerDisplayName = if (disconnectedFromActive) null else current.activeDirectPeerDisplayName,
                         mentionUnreadCountsByChannel = if (disconnectedFromActive) emptyMap() else current.mentionUnreadCountsByChannel,
+                        typingByChannel = if (disconnectedFromActive) emptyMap() else current.typingByChannel,
+                        typingByDirectPeer = if (disconnectedFromActive) emptyMap() else current.typingByDirectPeer,
                     )
                 }
                 val incomingMicError = snapshot.micPublishError
@@ -235,6 +248,7 @@ class ChannelSessionViewModel(
                     unsubscribeStreams(previousSubscribed)
                     cancelAllAttachmentUploads()
                     clearDirectReadState()
+                    clearAllTypingState(emitStop = false)
                     clearSensitiveAttachmentState()
                     // Restart SSE without stale Bearer join token so DM receipts stop immediately.
                     apiClient?.let { startEventSync(it) }
@@ -289,6 +303,7 @@ class ChannelSessionViewModel(
         adminBearerToken = null
         clearLiveStageState(clearCatalog = true)
         clearAllReadReceiptState()
+        clearAllTypingState(emitStop = false)
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         val connectGen = sessionScopeGeneration
@@ -318,6 +333,8 @@ class ChannelSessionViewModel(
                     activeDirectPeer = null,
                     activeDirectPeerDisplayName = null,
                     mentionUnreadCountsByChannel = emptyMap(),
+                    typingByChannel = emptyMap(),
+                    typingByDirectPeer = emptyMap(),
                     switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     feedback = null,
                 )
@@ -476,6 +493,36 @@ class ChannelSessionViewModel(
     }
 
     fun disconnectFromServer() {
+        val stopTarget = typingComposerEmitter.currentActiveTarget
+        val stopClient = apiClient
+        val stopScope = captureScope()
+        val stopToken = stopScope?.joinToken?.takeIf { it.isNotBlank() }
+        val stopSelf = stopScope?.identity
+        clearAllTypingState(emitStop = false)
+        if (stopTarget != null && stopClient != null && stopToken != null) {
+            viewModelScope.launch {
+                try {
+                    if (stopTarget.isDirect) {
+                        stopClient.setDirectTyping(
+                            peerIdentity = stopTarget.targetId,
+                            isTyping = false,
+                            bearerToken = stopToken,
+                            selfIdentity = stopSelf,
+                        )
+                    } else {
+                        stopClient.setChannelTyping(
+                            channelId = stopTarget.targetId,
+                            isTyping = false,
+                            bearerToken = stopToken,
+                        )
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Throwable) {
+                    // Best-effort stop on disconnect; never log DM typing state.
+                }
+            }
+        }
         advanceSessionScope()
         cancelActiveSwitch(resetStatus = true)
         stopEventSync()
@@ -515,6 +562,8 @@ class ChannelSessionViewModel(
                     activeDirectPeer = null,
                     activeDirectPeerDisplayName = null,
                     mentionUnreadCountsByChannel = emptyMap(),
+                    typingByChannel = emptyMap(),
+                    typingByDirectPeer = emptyMap(),
                     localInputMonitorLevel = 0f,
                     localInputMonitorDbfs = -60f,
                     activeTab = ChannelTab.CHANNELS,
@@ -583,6 +632,9 @@ class ChannelSessionViewModel(
 
     fun selectChannel(channelId: String) {
         val previous = _uiState.value.selectedChannelId
+        if (channelId != previous || _uiState.value.isViewingDirectMessage) {
+            typingComposerEmitter.stop()
+        }
         _uiState.update { current ->
             val clearMentions = current.activeTab == ChannelTab.MESSAGES && !current.isViewingDirectMessage
             current.copy(
@@ -1130,6 +1182,8 @@ class ChannelSessionViewModel(
                     activeDirectPeer = null,
                     activeDirectPeerDisplayName = null,
                     mentionUnreadCountsByChannel = emptyMap(),
+                    typingByChannel = emptyMap(),
+                    typingByDirectPeer = emptyMap(),
                     switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     chatMessagesByChannel = nextMsgs,
                 )
@@ -1321,6 +1375,7 @@ class ChannelSessionViewModel(
         if (cleanPeer.isEmpty()) return
         val self = _uiState.value.activeBookmark?.identity?.trim().orEmpty()
         if (self.isNotEmpty() && cleanPeer == self) return
+        typingComposerEmitter.stop()
         val resolvedName = displayName?.trim()?.takeIf { it.isNotEmpty() }
             ?: _uiState.value.resolvedDirectPeerDisplayName(cleanPeer)
         _uiState.update { current ->
@@ -1338,6 +1393,7 @@ class ChannelSessionViewModel(
      * LiveKit voice transport.
      */
     fun closeDirectConversation() {
+        typingComposerEmitter.stop()
         _uiState.update { current ->
             val chId = current.currentChatChannelId
             current.copy(
@@ -2112,6 +2168,7 @@ class ChannelSessionViewModel(
             .mapNotNull { it.attachmentId }
             .take(AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE)
         if (body.isEmpty() && attachmentIds.isEmpty()) return
+        typingComposerEmitter.stop()
 
         // Strictly forbid mention_all on direct messages.
         val (safeMentions, _) = MentionsAndDmPolicy.extractSubmittedMentions(
@@ -2264,6 +2321,7 @@ class ChannelSessionViewModel(
             .mapNotNull { it.attachmentId }
             .take(AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE)
         if (body.isEmpty() && attachmentIds.isEmpty()) return
+        typingComposerEmitter.stop()
 
         val channelId = state.currentChatChannelId ?: return
         val senderId = state.activeBookmark?.identity ?: "local"
@@ -2835,6 +2893,7 @@ class ChannelSessionViewModel(
         voiceTransport.setLocalInputMonitorEnabled(false)
         clearLiveStageState(clearCatalog = true)
         clearAllReadReceiptState()
+        clearAllTypingState(emitStop = false)
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         super.onCleared()
@@ -3231,6 +3290,9 @@ class ChannelSessionViewModel(
                 if (converted.attachmentIds.isNotEmpty()) {
                     enqueueEagerOriginals(converted.attachmentIds)
                 }
+                if (typingTracker.clearSenderOnChannelMessage(targetChannelId, dto.senderIdentity)) {
+                    syncTypingState()
+                }
                 if (isCurrentlyViewed && !isFromSelf && !activeJoinToken.isNullOrBlank()) {
                     scheduleChannelReadCursor(targetChannelId, converted.id, converted.seq)
                 }
@@ -3310,6 +3372,9 @@ class ChannelSessionViewModel(
                         directUnreadCountsByPeer = nextUnreadMap,
                     )
                 }
+                if (typingTracker.clearSenderOnDirectMessage(peerIdentity, dto.senderIdentity)) {
+                    syncTypingState()
+                }
                 if (isCurrentlyViewed && !isFromSelf && !isIgnoredSender && !activeJoinToken.isNullOrBlank()) {
                     scheduleDirectReadCursor(peerIdentity, converted.id, converted.seq.takeIf { it > 0L })
                 }
@@ -3319,6 +3384,12 @@ class ChannelSessionViewModel(
                 val payload = event.readCursor ?: return
                 eventSequenceApplied += 1L
                 applyReadCursorUpdatedEvent(event, payload)
+            }
+
+            PublicEvent.TYPE_TYPING_UPDATED -> {
+                val payload = event.typing ?: return
+                // Never advance eventSequenceApplied or lastEventId for ephemeral typing events.
+                applyTypingUpdatedEvent(event, payload)
             }
 
             PublicEvent.TYPE_LIVE_STREAM_STARTED,
@@ -3469,6 +3540,129 @@ class ChannelSessionViewModel(
         channelReadCursorJobs.clear()
         lastReportedChannelCursorByChannel.clear()
         clearDirectReadState()
+    }
+
+    /**
+     * Reports composer draft typing changes to [TypingComposerEmitter].
+     * Emits immediate `true` on first non-empty edit, `3s` heartbeat while actively edited,
+     * and immediate `false` on empty, blur, switch, or `4s` idle.
+     */
+    fun onComposerTypingChanged(
+        text: String,
+        isDirect: Boolean,
+        targetId: String?,
+        isFocused: Boolean = true,
+    ) {
+        typingComposerEmitter.onTextChanged(
+            text = text,
+            isDirect = isDirect,
+            targetId = targetId,
+            isFocused = isFocused,
+        )
+    }
+
+    /** Immediately stops any active composer typing indicator (no-op if inactive). */
+    fun onComposerTypingStopped() {
+        typingComposerEmitter.stop()
+    }
+
+    private suspend fun sendComposerTyping(target: TypingTarget, isTyping: Boolean) {
+        val client = apiClient ?: return
+        val scope = captureScope() ?: return
+        val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
+        if (target.isDirect) {
+            if (target.targetId == scope.identity) return
+            client.setDirectTyping(
+                peerIdentity = target.targetId,
+                isTyping = isTyping,
+                bearerToken = token,
+                selfIdentity = scope.identity,
+            )
+        } else {
+            client.setChannelTyping(
+                channelId = target.targetId,
+                isTyping = isTyping,
+                bearerToken = token,
+            )
+        }
+    }
+
+    private fun applyTypingUpdatedEvent(event: PublicEvent, payload: TypingUpdatedPayload) {
+        val state = _uiState.value
+        val selfIdentity = state.activeBookmark?.identity
+        val channelId = (payload.channelId ?: event.channelId).orEmpty().trim()
+        val directPeerKey = if (payload.scope == "direct") {
+            TypingIndicatorPolicy.resolveDirectPeerIdentity(payload, selfIdentity) ?: return
+        } else {
+            null
+        }
+        val historyNames = when {
+            directPeerKey != null -> ReadReceiptPolicy.historySenderNames(
+                state.directMessagesByPeer[directPeerKey].orEmpty(),
+            )
+            channelId.isNotEmpty() -> state.historySenderNamesForChannel(channelId)
+            else -> emptyMap()
+        }
+        val channelMembers = if (directPeerKey == null && channelId.isNotEmpty()) {
+            state.channelParticipantsForReadReceipts(channelId)
+        } else {
+            emptyList()
+        }
+        val changed = typingTracker.applyEvent(
+            eventChannelId = event.channelId,
+            payload = payload,
+            selfIdentity = selfIdentity,
+            ignoredIdentities = state.ignoredIdentities,
+            socialAliases = emptyMap(),
+            presenceParticipants = state.presenceParticipants,
+            channelParticipants = channelMembers,
+            historySenderNames = historyNames,
+        )
+        if (changed) {
+            syncTypingState()
+        }
+    }
+
+    private fun syncTypingState() {
+        val ignored = _uiState.value.ignoredIdentities
+        val nextChannels = typingTracker.allChannelSnapshots(ignoredIdentities = ignored)
+        val nextDirect = typingTracker.allDirectSnapshots(ignoredIdentities = ignored)
+        _uiState.update { current ->
+            if (current.typingByChannel == nextChannels && current.typingByDirectPeer == nextDirect) {
+                current
+            } else {
+                current.copy(
+                    typingByChannel = nextChannels,
+                    typingByDirectPeer = nextDirect,
+                )
+            }
+        }
+        rescheduleTypingExpiryJob()
+    }
+
+    private fun rescheduleTypingExpiryJob() {
+        typingExpiryJob?.cancel()
+        typingExpiryJob = null
+        val earliest = typingTracker.earliestExpiryMs() ?: return
+        val delayMs = (earliest - typingClockMs()).coerceAtLeast(0L)
+        typingExpiryJob = viewModelScope.launch {
+            delay(delayMs)
+            val pruned = typingTracker.pruneExpired(typingClockMs())
+            if (pruned || typingTracker.earliestExpiryMs() != null) {
+                syncTypingState()
+            }
+        }
+    }
+
+    private fun clearAllTypingState(emitStop: Boolean) {
+        if (emitStop) {
+            typingComposerEmitter.stop()
+        } else {
+            typingComposerEmitter.cancel()
+        }
+        typingExpiryJob?.cancel()
+        typingExpiryJob = null
+        typingTracker.clearAll()
     }
 
     private fun mergeAuthoritativeChannelUnread(

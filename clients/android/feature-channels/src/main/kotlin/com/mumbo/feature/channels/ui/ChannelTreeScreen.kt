@@ -236,6 +236,8 @@ fun ChannelTreeScreen(
     onToggleDmSectionExpanded: (() -> Unit)? = null,
     onSetNotifyChatMention: ((Boolean) -> Unit)? = null,
     onToggleIgnoreUser: ((String) -> Unit)? = null,
+    onComposerTypingChanged: ((text: String, isDirect: Boolean, targetId: String?, isFocused: Boolean) -> Unit)? = null,
+    onComposerTypingStopped: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -491,6 +493,13 @@ fun ChannelTreeScreen(
                         RoomChatPane(
                             channelName = if (isViewingDm) (activeDirectPeerName ?: activeDirectPeerId.orEmpty()) else chatChannelName,
                             messages = dmMessages,
+                            typingEntries = state.activeTypingEntries(
+                                channelId = activeChatChannelId,
+                                directPeerIdentity = activeDirectPeerId,
+                            ),
+                            typingTargetId = if (isViewingDm) activeDirectPeerId else activeChatChannelId,
+                            onComposerTypingChanged = onComposerTypingChanged,
+                            onComposerTypingStopped = onComposerTypingStopped,
                             onSendMessage = { body ->
                                 if (isViewingDm) {
                                     onSendDirectMessage?.invoke(body, emptyList())
@@ -658,6 +667,13 @@ fun ChannelTreeScreen(
                                 RoomChatPane(
                                     channelName = if (isViewingDm) (activeDirectPeerName ?: activeDirectPeerId.orEmpty()) else chatChannelName,
                                     messages = dmMessages,
+                                    typingEntries = state.activeTypingEntries(
+                                        channelId = activeChatChannelId,
+                                        directPeerIdentity = activeDirectPeerId,
+                                    ),
+                                    typingTargetId = if (isViewingDm) activeDirectPeerId else activeChatChannelId,
+                                    onComposerTypingChanged = onComposerTypingChanged,
+                                    onComposerTypingStopped = onComposerTypingStopped,
                                     onSendMessage = { body ->
                                         if (isViewingDm) {
                                             onSendDirectMessage?.invoke(body, emptyList())

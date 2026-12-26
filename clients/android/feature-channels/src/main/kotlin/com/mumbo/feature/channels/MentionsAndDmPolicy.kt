@@ -99,6 +99,7 @@ object MentionsAndDmPolicy {
         eventId: Long = 0L,
     ): Boolean {
         if (eventType == PublicEvent.TYPE_DIRECT_MESSAGE_CREATED) return false
+        if (eventType == PublicEvent.TYPE_TYPING_UPDATED) return false
         if (eventType == PublicEvent.TYPE_READ_CURSOR_UPDATED && readCursorScope == "direct") {
             return false
         }

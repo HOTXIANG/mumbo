@@ -279,6 +279,10 @@ class MainActivity : ComponentActivity() {
                         onToggleDmSectionExpanded = viewModel::toggleDmSectionExpanded,
                         onSetNotifyChatMention = viewModel::setNotifyChatMention,
                         onToggleIgnoreUser = viewModel::toggleIgnoreUser,
+                        onComposerTypingChanged = { text, isDirect, targetId, isFocused ->
+                            viewModel.onComposerTypingChanged(text, isDirect, targetId, isFocused)
+                        },
+                        onComposerTypingStopped = viewModel::onComposerTypingStopped,
                         onPickImages = {
                             pickImagesLauncher.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),

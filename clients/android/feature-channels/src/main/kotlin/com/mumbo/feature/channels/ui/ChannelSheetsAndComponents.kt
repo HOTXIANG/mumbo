@@ -231,6 +231,8 @@ import com.mumbo.feature.channels.PendingAttachment
 import com.mumbo.feature.channels.PendingAttachmentStatus
 import com.mumbo.feature.channels.ReaderInspectorModel
 import com.mumbo.feature.channels.TransmitMode
+import com.mumbo.feature.channels.TypingIndicatorEntry
+import com.mumbo.feature.channels.TypingIndicatorPolicy
 import com.mumbo.feature.channels.UnreadMember
 import com.mumbo.feature.channels.UserAudioOverride
 import com.mumbo.feature.channels.VadDetectionMode
@@ -838,6 +840,10 @@ fun RoomChatPane(
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)? = null,
     reducedMotion: Boolean = false,
     typingUsers: List<String> = emptyList(),
+    typingEntries: List<TypingIndicatorEntry> = emptyList(),
+    typingTargetId: String? = null,
+    onComposerTypingChanged: ((text: String, isDirect: Boolean, targetId: String?, isFocused: Boolean) -> Unit)? = null,
+    onComposerTypingStopped: (() -> Unit)? = null,
     onPasteImage: ((Uri) -> Unit)? = null,
     onPasteError: ((String) -> Unit)? = null,
     onSendMessageWithMentions: ((body: String, mentionIdentities: List<String>, mentionAll: Boolean) -> Unit)? = null,
@@ -894,10 +900,40 @@ fun RoomChatPane(
     val currentOnPasteImage by rememberUpdatedState(onPasteImage)
     val currentOnEnqueueEagerOriginals by rememberUpdatedState(onEnqueueEagerOriginals)
     val currentOnReportLatestRead by rememberUpdatedState(onReportLatestRead)
+    val currentOnComposerTypingChanged by rememberUpdatedState(onComposerTypingChanged)
+    val currentOnComposerTypingStopped by rememberUpdatedState(onComposerTypingStopped)
     var wasJoined by remember { mutableStateOf(isJoined) }
+
+    val resolvedTypingTargetId = typingTargetId?.trim()?.takeIf { it.isNotEmpty() }
+        ?: if (isDirectChat) {
+            directPeerIdentity?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            channelName.trim().takeIf { it.isNotEmpty() }
+        }
+    var lastObservedTypingDraft by remember(isDirectChat, resolvedTypingTargetId) { mutableStateOf("") }
 
     val draftText = textFieldState.text.toString()
     val draftCaretIndex = textFieldState.selection.end
+
+    LaunchedEffect(draftText, isComposerFocused, isDirectChat, resolvedTypingTargetId) {
+        val handler = currentOnComposerTypingChanged ?: return@LaunchedEffect
+        val targetId = resolvedTypingTargetId ?: return@LaunchedEffect
+        if (!isComposerFocused || draftText.isBlank()) {
+            if (lastObservedTypingDraft.isNotEmpty()) {
+                lastObservedTypingDraft = ""
+                currentOnComposerTypingStopped?.invoke()
+            }
+            return@LaunchedEffect
+        }
+        lastObservedTypingDraft = draftText
+        handler(draftText, isDirectChat, targetId, true)
+    }
+
+    DisposableEffect(isDirectChat, resolvedTypingTargetId) {
+        onDispose {
+            currentOnComposerTypingStopped?.invoke()
+        }
+    }
     val activeMentionQuery = remember(draftText, draftCaretIndex, mentionDismissedAtStart) {
         val parsed = MentionsAndDmPolicy.extractActiveMentionQuery(draftText, draftCaretIndex)
         if (parsed != null && parsed.startIndex == mentionDismissedAtStart) null else parsed
@@ -1080,6 +1116,8 @@ fun RoomChatPane(
                 onSendMessage(trimmed)
             }
             textFieldState.clearText()
+            lastObservedTypingDraft = ""
+            currentOnComposerTypingStopped?.invoke()
             selectedMentionIdentities = emptyList()
             mentionDismissedAtStart = -1
             mentionHighlightIndex = 0
@@ -1375,13 +1413,25 @@ fun RoomChatPane(
                     }
                 }
 
-                if (typingUsers.isNotEmpty()) {
+                val hasTypingIndicator = typingEntries.isNotEmpty() || typingUsers.isNotEmpty()
+                if (hasTypingIndicator) {
                     item(key = "imessage-typing-indicator") {
-                        IMessageTypingIndicatorBubble(
-                            typingUsers = typingUsers,
-                            reducedMotion = reducedMotion,
-                            modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
-                        )
+                        if (typingEntries.isNotEmpty()) {
+                            IMessageTypingIndicatorBubble(
+                                typingEntries = typingEntries,
+                                reducedMotion = reducedMotion,
+                                ringColor = palette.chatBubbleIncomingGlass,
+                                loadAvatar = loadAvatar,
+                                isChinese = isChinese,
+                                modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
+                            )
+                        } else {
+                            IMessageTypingIndicatorBubble(
+                                typingUsers = typingUsers,
+                                reducedMotion = reducedMotion,
+                                modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -1417,7 +1467,7 @@ fun RoomChatPane(
             FloatingScrollToBottomButton(
                 unreadCount = unseenBelowCount,
                 onClick = {
-                    val targetIndex = if (typingUsers.isNotEmpty()) {
+                    val targetIndex = if (typingEntries.isNotEmpty() || typingUsers.isNotEmpty()) {
                         messages.size
                     } else {
                         (messages.size - 1).coerceAtLeast(0)
@@ -1763,7 +1813,12 @@ fun RoomChatPane(
                                     }
                                 }
                                 .contentReceiver(receiveContentListener)
-                                .onFocusChanged { isComposerFocused = it.isFocused },
+                                .onFocusChanged { focusState ->
+                                    isComposerFocused = focusState.isFocused
+                                    if (!focusState.isFocused) {
+                                        currentOnComposerTypingStopped?.invoke()
+                                    }
+                                },
                         )
 
                         AnimatedVisibility(
@@ -1885,6 +1940,109 @@ private fun TimeSeparatorHeader(label: String) {
     }
 }
 
+/**
+ * Rich typing indicator bubble showing overlapping circular mini-avatars (`18.dp`, `-4.dp` overlap,
+ * `1.5.dp` ring, max `3`), 3-dot wave (`0.45f` static under `reducedMotion`), and localized
+ * who-is-typing caption alongside the capsule.
+ */
+@Composable
+fun IMessageTypingIndicatorBubble(
+    typingEntries: List<TypingIndicatorEntry>,
+    reducedMotion: Boolean,
+    ringColor: Color = rememberNeoMumblePalette().chatBubbleIncomingGlass,
+    loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
+    isChinese: Boolean = ReadReceiptPolicy.isChineseLocale(),
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberNeoMumblePalette()
+    val bubbleShape = remember {
+        IMessageBubbleShape(
+            position = IMessageBubblePosition.SINGLE,
+            isOutgoing = false,
+            showsTail = true,
+        )
+    }
+    val wavePhase = rememberTypingWavePhase(reducedMotion = reducedMotion)
+    val avatarSlice = remember(typingEntries) {
+        TypingIndicatorPolicy.sliceAvatarStack(
+            entries = typingEntries,
+            maxVisible = NeoMumbleTokens.IMessageTypingMaxVisibleAvatars,
+        )
+    }
+    val caption = remember(typingEntries, isChinese) {
+        TypingIndicatorPolicy.formatTypingSummaryForEntries(typingEntries, isChinese = isChinese)
+    }
+    val accessibilityLabel = caption.ifEmpty { if (isChinese) "正在输入…" else "Typing…" }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics { contentDescription = accessibilityLabel },
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .neoGlassShadow(palette, bubbleShape, elevation = 2.dp)
+                .clip(bubbleShape)
+                .background(palette.chatBubbleIncomingGlass)
+                .border(
+                    width = 1.dp,
+                    color = palette.chatBubbleIncomingBorder,
+                    shape = bubbleShape,
+                )
+                .padding(
+                    start = NeoMumbleTokens.IMessageTailWidth + 10.dp,
+                    end = 12.dp,
+                    top = 8.dp,
+                    bottom = 8.dp,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (avatarSlice.visible.isNotEmpty()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(NeoMumbleTokens.IMessageTypingMiniAvatarOverlap),
+                    ) {
+                        avatarSlice.visible.forEachIndexed { index, entry ->
+                            ReaderInitialAvatar(
+                                identity = entry.identity,
+                                displayName = entry.displayName,
+                                size = NeoMumbleTokens.IMessageTypingMiniAvatarSize,
+                                ringColor = ringColor,
+                                ringWidth = NeoMumbleTokens.IMessageTypingMiniAvatarRingWidth,
+                                hasAvatar = entry.hasAvatar,
+                                avatarEtag = entry.avatarEtag,
+                                loadAvatar = loadAvatar,
+                                modifier = Modifier.zIndex((avatarSlice.visible.size - index).toFloat()),
+                            )
+                        }
+                    }
+                }
+                TypingIndicatorDotsRow(
+                    wavePhase = wavePhase,
+                    reducedMotion = reducedMotion,
+                )
+            }
+        }
+
+        if (caption.isNotEmpty()) {
+            Text(
+                text = caption,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color = palette.labelSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
 @Composable
 private fun IMessageTypingIndicatorBubble(
     typingUsers: List<String>,
@@ -1899,20 +2057,7 @@ private fun IMessageTypingIndicatorBubble(
             showsTail = true,
         )
     }
-    val wavePhase = if (reducedMotion) {
-        0f
-    } else {
-        val transition = rememberInfiniteTransition(label = "imessageTypingWave")
-        transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 960, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "typingPhase",
-        ).value
-    }
+    val wavePhase = rememberTypingWavePhase(reducedMotion = reducedMotion)
 
     val description = when (typingUsers.size) {
         0 -> "Typing"
@@ -1949,26 +2094,10 @@ private fun IMessageTypingIndicatorBubble(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(NeoMumbleTokens.IMessageTypingDotSpacing),
             ) {
-                repeat(3) { dotIndex ->
-                    val dotOffsetY: Dp
-                    val dotAlpha: Float
-                    if (reducedMotion) {
-                        dotOffsetY = 0.dp
-                        dotAlpha = 0.45f
-                    } else {
-                        val staggered = (wavePhase - dotIndex * (0.16f / 0.96f) + 1f) % 1f
-                        val pulse = (sin(staggered * 2.0 * PI) * 0.5 + 0.5).toFloat()
-                        dotOffsetY = NeoMumbleTokens.IMessageTypingDotWaveOffset * pulse
-                        dotAlpha = 0.36f + (0.90f - 0.36f) * pulse
-                    }
-                    Box(
-                        modifier = Modifier
-                            .offset(y = dotOffsetY)
-                            .size(NeoMumbleTokens.IMessageTypingDotDiameter)
-                            .clip(CircleShape)
-                            .background(palette.labelSecondary.copy(alpha = dotAlpha)),
-                    )
-                }
+                TypingIndicatorDotsRow(
+                    wavePhase = wavePhase,
+                    reducedMotion = reducedMotion,
+                )
                 if (reducedMotion) {
                     Text(
                         text = "Typing…",
@@ -1978,6 +2107,55 @@ private fun IMessageTypingIndicatorBubble(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun rememberTypingWavePhase(reducedMotion: Boolean): Float = if (reducedMotion) {
+    0f
+} else {
+    val transition = rememberInfiniteTransition(label = "imessageTypingWave")
+    transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 960, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "typingPhase",
+    ).value
+}
+
+@Composable
+private fun TypingIndicatorDotsRow(
+    wavePhase: Float,
+    reducedMotion: Boolean,
+) {
+    val palette = rememberNeoMumblePalette()
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(NeoMumbleTokens.IMessageTypingDotSpacing),
+    ) {
+        repeat(3) { dotIndex ->
+            val dotOffsetY: Dp
+            val dotAlpha: Float
+            if (reducedMotion) {
+                dotOffsetY = 0.dp
+                dotAlpha = 0.45f
+            } else {
+                val staggered = (wavePhase - dotIndex * (0.16f / 0.96f) + 1f) % 1f
+                val pulse = (sin(staggered * 2.0 * PI) * 0.5 + 0.5).toFloat()
+                dotOffsetY = NeoMumbleTokens.IMessageTypingDotWaveOffset * pulse
+                dotAlpha = 0.36f + (0.90f - 0.36f) * pulse
+            }
+            Box(
+                modifier = Modifier
+                    .offset(y = dotOffsetY)
+                    .size(NeoMumbleTokens.IMessageTypingDotDiameter)
+                    .clip(CircleShape)
+                    .background(palette.labelSecondary.copy(alpha = dotAlpha)),
+            )
         }
     }
 }
