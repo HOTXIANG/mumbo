@@ -73,6 +73,7 @@ public sealed partial class MainWindow : Window
     private string? _lastMessagesChannelId;
     private int _lastMessagesCount = -1;
     private string? _lastMessageId;
+    private bool _wasMessagesJoined;
     private ToastMessage? _lastShownToast;
     private string _coreVersionDisplay = "0.1.0";
 
@@ -233,6 +234,19 @@ public sealed partial class MainWindow : Window
             int readers = _session.GetChannelReadReceiptCount(msg.ChannelId, msg.Id, msg.Seq);
             return ReadReceiptCaptionFormatter.FormatChannelCaption(readers);
         };
+        MessagesPane.WatermarkReadersMapProvider = msgs =>
+        {
+            string? channelId = _session.SelectedChannel?.Id;
+            return string.IsNullOrWhiteSpace(channelId)
+                ? new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal)
+                : _session.GetWatermarkReadersByMessage(channelId, msgs);
+        };
+        MessagesPane.MessageReadersProvider = msg =>
+            _session.GetChannelReadersForMessage(msg.ChannelId, msg.Id, msg.Seq, msg.SenderIdentity);
+        MessagesPane.ReaderInspectorModelProvider = msg =>
+            _session.BuildReaderInspectorModel(msg, isDirectMessage: false);
+        MessagesPane.LoadUserAvatarBytesAsync = (userId, knownETag, ct) =>
+            _session.LoadUserAvatarBytesAsync(userId, knownETag, ct);
         MessagesPane.MessageWithAttachmentsSubmitted += MessagesPane_MessageWithAttachmentsSubmitted;
         MessagesPane.AttachmentGalleryRequested += MessagesPane_AttachmentGalleryRequested;
         MessagesPane.FeedbackRequested += MessagesPane_FeedbackRequested;
@@ -291,6 +305,12 @@ public sealed partial class MainWindow : Window
         MessagesPane.AttachmentMetadataProvider = null;
         MessagesPane.OriginalDownloadStateProvider = null;
         MessagesPane.ReadReceiptCaptionProvider = null;
+        MessagesPane.WatermarkReadersMapProvider = null;
+        MessagesPane.MessageReadersProvider = null;
+        MessagesPane.ReaderInspectorModelProvider = null;
+        MessagesPane.DirectPeerReceiptProvider = null;
+        MessagesPane.DirectPeerDisplayNameProvider = null;
+        MessagesPane.LoadUserAvatarBytesAsync = null;
         MessagesPane.CancelPendingLoads();
 
         ToastBanner.Dismissed -= ToastBanner_Dismissed;
@@ -966,6 +986,7 @@ public sealed partial class MainWindow : Window
         Channel? selected = _session.SelectedChannel;
         if (selected is null)
         {
+            _wasMessagesJoined = false;
             MessagesPane.SetHeader(string.Empty, null);
             MessagesPane.SetConnected(false, "Select a channel to chat...");
             if (_lastMessagesChannelId is not null || _lastMessagesCount != 0)
@@ -982,8 +1003,12 @@ public sealed partial class MainWindow : Window
 
         bool isJoined = _session.VoiceState == VoiceConnectionState.Connected
             && string.Equals(_session.ActiveChannelId, selected.Id, StringComparison.Ordinal);
+        bool joinedJustBecameTrue = isJoined && !_wasMessagesJoined;
+        _wasMessagesJoined = isJoined;
 
         MessagesPane.LocalIdentity = _session.ActiveBookmark?.Identity;
+        MessagesPane.IsDirectConversation = false;
+        MessagesPane.DirectPeerIdentity = null;
         MessagesPane.SetHeader(selected.Name, selected.Description);
         MessagesPane.SetLiveStreamState(
             _session.GetLiveStreamsForChannel(selected.Id).Count,
@@ -999,6 +1024,11 @@ public sealed partial class MainWindow : Window
         if (isJoined && messages.Count > 0 && !string.IsNullOrEmpty(latestId))
         {
             _session.MarkChannelMessageRead(selected.Id, latestId, messages[^1].Seq);
+        }
+
+        if (joinedJustBecameTrue)
+        {
+            _ = RefreshChannelReadCursorsSafeAsync(selected.Id);
         }
         bool channelChanged = !string.Equals(_lastMessagesChannelId, selected.Id, StringComparison.Ordinal);
         if (channelChanged
@@ -2759,6 +2789,18 @@ public sealed partial class MainWindow : Window
         _audioMixerWindow?.View.SetMicPermissionWarning(null);
         _audioMixerWindow?.View.UpdateTrackLevel(AudioMixerView.InputTrackKey, 0f);
         UpdateAudioMeterTimerState();
+    }
+
+    private async Task RefreshChannelReadCursorsSafeAsync(string channelId)
+    {
+        try
+        {
+            await _session.RefreshChannelReadCursorsAsync(channelId);
+        }
+        catch
+        {
+            // Best-effort read-cursor hydration on join transition.
+        }
     }
 
     private async Task JoinChannelSafeAsync(string channelId)

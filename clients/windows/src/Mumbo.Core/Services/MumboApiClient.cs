@@ -593,6 +593,93 @@ public sealed class MumboApiClient
         return payload.Messages is null ? payload with { Messages = [] } : payload;
     }
 
+    /// <summary>
+    /// Downloads a user's avatar via <c>GET /api/v1/users/{id}/avatar</c> using header-only bearer auth
+    /// and optional <c>If-None-Match</c> ETag revalidation.
+    /// Returns <see langword="null"/> when the user has no uploaded avatar (<c>404 Not Found</c>).
+    /// </summary>
+    public async Task<AttachmentDownloadResult?> DownloadUserAvatarAsync(
+        string userId,
+        string bearerToken,
+        string? ifNoneMatch = null,
+        int maxResponseBytes = 2 * 1024 * 1024,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            throw new ArgumentException("User ID must not be empty.", nameof(userId));
+        }
+
+        if (maxResponseBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxResponseBytes), "Maximum response bytes must be positive.");
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedId = Uri.EscapeDataString(userId.Trim());
+        Uri targetUri = BuildUri($"api/v1/users/{encodedId}/avatar");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+        if (!string.IsNullOrWhiteSpace(ifNoneMatch))
+        {
+            string sanitizedEtag = SanitizeHeaderValue(ifNoneMatch);
+            if (sanitizedEtag.Length > 0)
+            {
+                if (!sanitizedEtag.StartsWith('"') && !sanitizedEtag.StartsWith("W/\"", StringComparison.Ordinal))
+                {
+                    sanitizedEtag = $"\"{sanitizedEtag}\"";
+                }
+
+                request.Headers.TryAddWithoutValidation("If-None-Match", sanitizedEtag);
+            }
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(
+            request,
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken).ConfigureAwait(false);
+
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        string? eTag = ReadETag(response);
+        if (response.StatusCode == HttpStatusCode.NotModified)
+        {
+            return AttachmentDownloadResult.NotModified(eTag);
+        }
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await BuildApiExceptionAsync(response, cancellationToken, rawToken).ConfigureAwait(false);
+        }
+
+        string normalizedMime = AttachmentUploadLimits.NormalizeMimeType(
+            response.Content.Headers.ContentType?.MediaType);
+        if (!AttachmentUploadLimits.IsAllowedMimeType(normalizedMime))
+        {
+            throw new MumboApiException(
+                HttpStatusCode.UnsupportedMediaType,
+                "unsupported_media_type",
+                "Server returned a disallowed avatar content type.");
+        }
+
+        if (response.Content.Headers.ContentLength is long contentLength && contentLength > maxResponseBytes)
+        {
+            throw new MumboApiException(
+                HttpStatusCode.RequestEntityTooLarge,
+                "payload_too_large",
+                "Avatar response exceeds maximum allowed size.");
+        }
+
+        byte[] bytes = await ReadBoundedBytesAsync(response.Content, maxResponseBytes, cancellationToken)
+            .ConfigureAwait(false);
+        return AttachmentDownloadResult.FromData(bytes, normalizedMime, eTag);
+    }
+
     /// <summary>Fetches caller's read cursor and unread count for a channel (<c>GET /api/v1/channels/{id}/read-cursor</c>).</summary>
     public async Task<ReadCursor> GetChannelReadCursorAsync(
         string channelId,
