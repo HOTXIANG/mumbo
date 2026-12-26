@@ -127,6 +127,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import com.mumbo.feature.channels.ReadReceiptPolicy
+import java.io.File
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -823,6 +824,10 @@ fun RoomChatPane(
     onEnqueueEagerOriginals: ((List<String>) -> Unit)? = null,
     onEnqueueOriginal: ((String) -> Unit)? = null,
     onRetryOriginal: ((String) -> Unit)? = null,
+    loadLiveVideoFile: (suspend (attachmentId: String) -> File?)? = null,
+    isDeafened: Boolean = false,
+    attachmentRetentionSeconds: Long? = null,
+    onAttachmentExpired: ((String) -> Unit)? = null,
     onRemovePendingAttachment: (String) -> Unit = {},
     onRetryPendingAttachment: (String) -> Unit = {},
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)? = null,
@@ -1315,6 +1320,11 @@ fun RoomChatPane(
                                 originalStatesById = originalStatesById,
                                 onEnqueueOriginal = onEnqueueOriginal,
                                 onRetryOriginal = onRetryOriginal,
+                                loadLiveVideoFile = loadLiveVideoFile,
+                                isInVoiceCall = isInVoiceChannel,
+                                isDeafened = isDeafened,
+                                attachmentRetentionSeconds = attachmentRetentionSeconds,
+                                onAttachmentExpired = onAttachmentExpired,
                                 onOpenGallery = { ids, initialIndex, originBounds ->
                                     if (loadAttachmentBytes != null && ids.isNotEmpty()) {
                                         gallerySelection = GallerySelection(ids, initialIndex, originBounds)
@@ -1795,6 +1805,12 @@ fun RoomChatPane(
             originBounds = activeGallery.originBounds,
             reducedMotion = reducedMotion,
             readyOriginalFilesById = readyOriginalFilesById,
+            originalStatesById = originalStatesById,
+            loadLiveVideoFile = loadLiveVideoFile,
+            isInVoiceCall = isInVoiceChannel,
+            isDeafened = isDeafened,
+            attachmentRetentionSeconds = attachmentRetentionSeconds,
+            onAttachmentExpired = onAttachmentExpired,
             onDismiss = { gallerySelection = null },
         )
     }
@@ -2176,6 +2192,11 @@ private fun ChatBubbleGroupItem(
     originalStatesById: Map<String, OriginalDownloadState> = emptyMap(),
     onEnqueueOriginal: ((String) -> Unit)? = null,
     onRetryOriginal: ((String) -> Unit)? = null,
+    loadLiveVideoFile: (suspend (attachmentId: String) -> File?)? = null,
+    isInVoiceCall: Boolean = false,
+    isDeafened: Boolean = false,
+    attachmentRetentionSeconds: Long? = null,
+    onAttachmentExpired: ((String) -> Unit)? = null,
     onOpenGallery: (attachmentIds: List<String>, initialIndex: Int, originBounds: Rect?) -> Unit,
     modifier: Modifier = Modifier,
     tone: ChatBubbleTone = when {
@@ -2692,6 +2713,11 @@ private fun ChatBubbleGroupItem(
                     originalStatesById = originalStatesById,
                     onEnqueueOriginal = onEnqueueOriginal,
                     onRetryOriginal = onRetryOriginal,
+                    loadLiveVideoFile = loadLiveVideoFile,
+                    isInVoiceCall = isInVoiceCall,
+                    isDeafened = isDeafened,
+                    attachmentRetentionSeconds = attachmentRetentionSeconds,
+                    onAttachmentExpired = onAttachmentExpired,
                     modifier = Modifier.padding(
                         top = if (message.body.isNotBlank()) 6.dp else 0.dp,
                         start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,

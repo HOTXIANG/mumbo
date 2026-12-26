@@ -56,6 +56,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -1535,8 +1536,106 @@ class ChannelSessionViewModel(
             }
         } catch (cancel: CancellationException) {
             throw cancel
+        } catch (httpErr: MumboApiException.HttpError) {
+            if (httpErr.isAttachmentExpired) {
+                // Terminal 410 Gone: evict stale caches and never emit an error toast.
+                attachmentCache.markExpired(attachmentId, serverUrl, identity)
+            }
+            throw httpErr
         } catch (netErr: MumboApiException.NetworkError) {
             cached?.bytes ?: throw netErr
+        }
+    }
+
+    /**
+     * Marks [attachmentId] as terminally expired (`410 Gone` / `attachment_expired`), evicting all
+     * cached variants from memory and `0700`/`0600` disk cache without emitting error toasts.
+     */
+    fun markAttachmentExpired(attachmentId: String) {
+        if (!isValidAttachmentId(attachmentId)) return
+        val bookmark = _uiState.value.activeBookmark
+        attachmentCache.markExpired(
+            attachmentId = attachmentId,
+            serverUrl = bookmark?.baseUrl.orEmpty(),
+            identity = bookmark?.identity.orEmpty(),
+        )
+    }
+
+    /**
+     * Downloads (or returns cached `0600`) Live Photo companion video via `variant=live_video`.
+     * Fails closed for encrypted/E2EE attachments and returns `null` on `410 Gone` (`attachment_expired`)
+     * without logging DM attachment IDs, peer identities, URLs, or bearer tokens.
+     */
+    suspend fun loadLiveVideoFile(attachmentId: String): File? {
+        if (!isValidAttachmentId(attachmentId)) return null
+        if (_uiState.value.isCurrentChannelE2EE) return null
+        if (_uiState.value.attachmentMetadataById[attachmentId]?.encrypted == true) return null
+        if (attachmentCache.originalState(attachmentId) is OriginalDownloadState.Expired) return null
+
+        val scope = captureScope() ?: return null
+        attachmentCache.cachedLiveVideoFile(attachmentId, scope.serverKey, scope.identity)?.let {
+            return it
+        }
+        val bytes = loadLiveVideoBytes(attachmentId, rangeHeader = null) ?: return null
+        if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return null
+        val mimeType = _uiState.value.attachmentMetadataById[attachmentId]?.liveVideoMimeType
+            ?.takeIf { it in AttachmentUploadLimits.ALLOWED_LIVE_VIDEO_MIME_TYPES }
+            ?: "video/mp4"
+        return withContext(Dispatchers.IO) {
+            attachmentCache.storeLiveVideoFile(
+                attachmentId = attachmentId,
+                bytes = bytes,
+                mimeType = mimeType,
+                eTag = null,
+                serverUrl = scope.serverKey,
+                identity = scope.identity,
+            )
+        }
+    }
+
+    /**
+     * Fetches Live Photo companion video bytes for `variant=live_video` with optional HTTP `Range`
+     * header support (`206 Partial Content`). Returns `null` on E2EE/encrypted media, `410 Gone`
+     * (transitioning cache state to terminal `Expired`), or non-cancellation errors without logging.
+     */
+    suspend fun loadLiveVideoBytes(
+        attachmentId: String,
+        rangeHeader: String? = null,
+    ): ByteArray? {
+        if (!isValidAttachmentId(attachmentId)) return null
+        if (_uiState.value.isCurrentChannelE2EE) return null
+        if (_uiState.value.attachmentMetadataById[attachmentId]?.encrypted == true) return null
+        if (attachmentCache.originalState(attachmentId) is OriginalDownloadState.Expired) return null
+
+        val scope = captureScope() ?: return null
+        val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return null
+        val client = apiClient ?: return null
+        return try {
+            when (
+                val result = client.downloadAttachment(
+                    joinToken = token,
+                    attachmentId = attachmentId,
+                    variant = AttachmentVariant.LIVE_VIDEO,
+                    ifNoneMatch = null,
+                    rangeHeader = rangeHeader,
+                )
+            ) {
+                is AttachmentDownloadResult.Data -> {
+                    if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) null
+                    else result.bytes
+                }
+
+                is AttachmentDownloadResult.NotModified -> null
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (httpErr: MumboApiException.HttpError) {
+            if (httpErr.isAttachmentExpired) {
+                attachmentCache.markExpired(attachmentId, scope.serverKey, scope.identity)
+            }
+            null
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -1555,7 +1654,10 @@ class ChannelSessionViewModel(
         val scope = captureScope() ?: return
         val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
         val client = apiClient ?: return
-        val validIds = attachmentIds.filter { isValidAttachmentId(it) }
+        val validIds = attachmentIds.filter {
+            isValidAttachmentId(it) &&
+                attachmentCache.originalState(it) !is OriginalDownloadState.Expired
+        }
         if (validIds.isEmpty()) return
         attachmentCache.enqueueEagerOriginals(
             attachmentIds = validIds,
@@ -1575,6 +1677,7 @@ class ChannelSessionViewModel(
     /** Explicitly retries a failed (or idle) `.original` download at the front of the queue. */
     fun retryOriginalDownload(attachmentId: String) {
         if (!isValidAttachmentId(attachmentId)) return
+        if (attachmentCache.originalState(attachmentId) is OriginalDownloadState.Expired) return
         val scope = captureScope() ?: return
         val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
         val client = apiClient ?: return
@@ -1596,22 +1699,29 @@ class ChannelSessionViewModel(
         if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) {
             throw CancellationException("Session scope invalidated")
         }
-        return when (
-            val result = client.downloadAttachment(
-                joinToken = token,
-                attachmentId = attachmentId,
-                variant = AttachmentVariant.ORIGINAL,
-                ifNoneMatch = null,
-            )
-        ) {
-            is AttachmentDownloadResult.Data -> {
-                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) {
-                    throw CancellationException("Session scope invalidated")
+        return try {
+            when (
+                val result = client.downloadAttachment(
+                    joinToken = token,
+                    attachmentId = attachmentId,
+                    variant = AttachmentVariant.ORIGINAL,
+                    ifNoneMatch = null,
+                )
+            ) {
+                is AttachmentDownloadResult.Data -> {
+                    if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) {
+                        throw CancellationException("Session scope invalidated")
+                    }
+                    AttachmentCache.CacheEntry(result.bytes, result.mimeType, result.eTag)
                 }
-                AttachmentCache.CacheEntry(result.bytes, result.mimeType, result.eTag)
-            }
 
-            is AttachmentDownloadResult.NotModified -> null
+                is AttachmentDownloadResult.NotModified -> null
+            }
+        } catch (httpErr: MumboApiException.HttpError) {
+            if (httpErr.isAttachmentExpired) {
+                attachmentCache.markExpired(attachmentId, scope.serverKey, scope.identity)
+            }
+            throw httpErr
         }
     }
 
@@ -1657,6 +1767,11 @@ class ChannelSessionViewModel(
             if (!isScopeValid(scope, requireJoinToken = true)) null else entry?.bytes
         } catch (cancel: CancellationException) {
             throw cancel
+        } catch (httpErr: MumboApiException.HttpError) {
+            if (httpErr.isAttachmentExpired) {
+                attachmentCache.markExpired(attachmentId, scope.serverKey, scope.identity)
+            }
+            null
         } catch (_: Throwable) {
             null
         }

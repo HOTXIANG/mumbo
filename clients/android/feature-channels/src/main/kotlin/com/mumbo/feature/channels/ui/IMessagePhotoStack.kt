@@ -21,6 +21,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -81,6 +82,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.AttachmentVariant
+import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.feature.channels.PhotoStackGestureAxis
 import com.mumbo.feature.channels.ReadReceiptPolicy
@@ -121,10 +123,16 @@ fun IMessagePhotoStack(
     originalStatesById: Map<String, OriginalDownloadState> = emptyMap(),
     onEnqueueOriginal: ((attachmentId: String) -> Unit)? = null,
     onRetryOriginal: ((attachmentId: String) -> Unit)? = null,
+    loadLiveVideoFile: (suspend (attachmentId: String) -> File?)? = null,
+    isInVoiceCall: Boolean = false,
+    isDeafened: Boolean = false,
+    attachmentRetentionSeconds: Long? = null,
+    onAttachmentExpired: ((attachmentId: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     if (attachmentIds.isEmpty()) return
 
+    val isChinese = remember { ReadReceiptPolicy.isChineseLocale() }
     val enforceOriginalReadyGate = onEnqueueOriginal != null ||
         onRetryOriginal != null ||
         originalStatesById.isNotEmpty()
@@ -133,7 +141,10 @@ fun IMessagePhotoStack(
         val safeIdx = IMessageChatPresentation.clampStackIndex(idx, attachmentIds.size)
         val id = attachmentIds[safeIdx]
         if (!enforceOriginalReadyGate) {
-            onOpenGallery(attachmentIds, safeIdx, bounds)
+            val st = originalStatesById[id] ?: OriginalDownloadState.Idle
+            if (st !is OriginalDownloadState.Expired) {
+                onOpenGallery(attachmentIds, safeIdx, bounds)
+            }
         } else {
             val st = originalStatesById[id] ?: OriginalDownloadState.Idle
             when (IMessageChatPresentation.resolveOriginalTapAction(st)) {
@@ -149,6 +160,7 @@ fun IMessagePhotoStack(
                 }
 
                 OriginalActionDecision.IGNORE_DOWNLOADING -> Unit
+                OriginalActionDecision.BLOCKED_EXPIRED -> Unit
                 OriginalActionDecision.ENQUEUE_ORIGINAL -> onEnqueueOriginal?.invoke(id)
                 OriginalActionDecision.RETRY_ORIGINAL -> onRetryOriginal?.invoke(id)
             }
@@ -162,11 +174,17 @@ fun IMessagePhotoStack(
             attachmentId = singleId,
             metadata = metadataById[singleId],
             loadAttachmentBytes = loadAttachmentBytes,
+            loadLiveVideoFile = loadLiveVideoFile,
+            isInVoiceCall = isInVoiceCall,
+            isDeafened = isDeafened,
+            attachmentRetentionSeconds = attachmentRetentionSeconds,
+            isChinese = isChinese,
             originalState = singleState,
             enforceOriginalReadyGate = enforceOriginalReadyGate,
             reducedMotion = reducedMotion,
             onEnqueueOriginal = { onEnqueueOriginal?.invoke(singleId) },
             onRetryOriginal = { onRetryOriginal?.invoke(singleId) },
+            onAttachmentExpired = { onAttachmentExpired?.invoke(singleId) },
             onOpen = { bounds -> openOrGateAt(0, bounds) },
             modifier = modifier,
         )
@@ -182,7 +200,62 @@ fun IMessagePhotoStack(
     var activeIndex by remember { mutableIntStateOf(0) }
     val safeIndex = IMessageChatPresentation.clampStackIndex(activeIndex, attachmentIds.size)
     val activeAttachmentId = attachmentIds[safeIndex]
+    val activeMeta = metadataById[activeAttachmentId]
     val activeOriginalState = originalStatesById[activeAttachmentId] ?: OriginalDownloadState.Idle
+    val isActiveExpired = activeOriginalState is OriginalDownloadState.Expired
+    val activeIsLivePhoto = IMessageChatPresentation.shouldShowLiveBadge(activeMeta, isActiveExpired)
+    val activeIsHdr = IMessageChatPresentation.shouldShowHdrBadge(activeMeta, isActiveExpired)
+
+    var stackLivePlaying by remember(activeAttachmentId) { mutableStateOf(false) }
+    var stackLiveVideoFile by remember(activeAttachmentId) { mutableStateOf<File?>(null) }
+    var stackHasExplicitAudioOverride by remember(activeAttachmentId) { mutableStateOf(false) }
+    var stackExplicitMuted by remember(activeAttachmentId) { mutableStateOf(true) }
+    val currentLoadLiveVideo by rememberUpdatedState(loadLiveVideoFile)
+    val stackEffectiveMuted = LivePhotoAudioPolicy.resolveEffectiveMuted(
+        isInVoiceCall = isInVoiceCall,
+        isDeafened = isDeafened,
+        hasExplicitUserOverride = stackHasExplicitAudioOverride,
+        explicitMutedValue = stackExplicitMuted,
+        isPreview = false,
+    )
+
+    val stopStackLivePlayback: () -> Unit = {
+        stackLivePlaying = false
+        stackHasExplicitAudioOverride = false
+        stackExplicitMuted = true
+    }
+
+    val startStackLivePlayback: () -> Unit = {
+        val loader = currentLoadLiveVideo
+        if (loader != null && activeIsLivePhoto && !isActiveExpired) {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            if (stackLivePlaying) {
+                stopStackLivePlayback()
+            } else {
+                stackHasExplicitAudioOverride = false
+                stackExplicitMuted = LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall, isDeafened)
+                coroutineScope.launch {
+                    val file = runCatching { loader(activeAttachmentId) }.getOrNull()
+                    if (file != null && file.isFile) {
+                        stackLiveVideoFile = file
+                        stackLivePlaying = true
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(mode) {
+        if (mode != PhotoStackDisplayMode.STACK) {
+            stopStackLivePlayback()
+        }
+    }
+
+    DisposableEffect(activeAttachmentId) {
+        onDispose {
+            stopStackLivePlayback()
+        }
+    }
 
     // Guard against shrinking attachment lists after composition.
     LaunchedEffect(attachmentIds.size) {
@@ -280,6 +353,7 @@ fun IMessagePhotoStack(
                 )
 
                 OriginalActionDecision.IGNORE_DOWNLOADING -> Unit
+                OriginalActionDecision.BLOCKED_EXPIRED -> Unit
             }
         }
     }
@@ -416,9 +490,10 @@ fun IMessagePhotoStack(
                                     )
                                     .then(
                                         if (isFront) {
-                                            val canTapFront = !enforceOriginalReadyGate ||
+                                            val isFrontExpired = layerState is OriginalDownloadState.Expired
+                                            val canTapFront = !isFrontExpired && (!enforceOriginalReadyGate ||
                                                 IMessageChatPresentation.resolveOriginalTapAction(layerState) !=
-                                                OriginalActionDecision.IGNORE_DOWNLOADING
+                                                OriginalActionDecision.IGNORE_DOWNLOADING)
                                             Modifier
                                                 .pointerInput(attachmentIds.size, safeIndex, reducedMotion) {
                                                     val touchSlop = viewConfiguration.touchSlop
@@ -492,9 +567,26 @@ fun IMessagePhotoStack(
                                                         }
                                                     }
                                                 }
-                                                .clickable(enabled = canTapFront) {
-                                                    openOrGateAt(safeIndex, frontCardBounds)
-                                                }
+                                                .then(
+                                                    if (activeIsLivePhoto && loadLiveVideoFile != null && !isFrontExpired) {
+                                                        Modifier.pointerInput(activeAttachmentId, canTapFront) {
+                                                            detectTapGestures(
+                                                                onTap = {
+                                                                    if (canTapFront) {
+                                                                        openOrGateAt(safeIndex, frontCardBounds)
+                                                                    }
+                                                                },
+                                                                onLongPress = {
+                                                                    startStackLivePlayback()
+                                                                },
+                                                            )
+                                                        }
+                                                    } else {
+                                                        Modifier.clickable(enabled = canTapFront) {
+                                                            openOrGateAt(safeIndex, frontCardBounds)
+                                                        }
+                                                    },
+                                                )
                                         } else {
                                             // Background cards remain responsive to tap-to-cycle even while downloading.
                                             Modifier.clickable {
@@ -503,72 +595,134 @@ fun IMessagePhotoStack(
                                         },
                                     ),
                             ) {
-                                AttachmentThumbnailImage(
-                                    attachmentId = id,
-                                    loadAttachmentBytes = loadAttachmentBytes,
-                                    readyOriginalFile = layerReadyFile,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
+                                if (layerState is OriginalDownloadState.Expired) {
+                                    ExpiredMediaPlaceholderCard(
+                                        compact = false,
+                                        retentionSeconds = attachmentRetentionSeconds,
+                                        isChinese = isChinese,
+                                        cornerRadius = NeoMumbleTokens.IMessageStackCornerRadius,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else {
+                                    AttachmentThumbnailImage(
+                                        attachmentId = id,
+                                        loadAttachmentBytes = loadAttachmentBytes,
+                                        readyOriginalFile = layerReadyFile,
+                                        contentScale = ContentScale.Crop,
+                                        retentionSeconds = attachmentRetentionSeconds,
+                                        isChinese = isChinese,
+                                        cornerRadius = NeoMumbleTokens.IMessageStackCornerRadius,
+                                        onExpired = { onAttachmentExpired?.invoke(id) },
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                    val liveFile = stackLiveVideoFile
+                                    if (isFront && stackLivePlaying && liveFile != null) {
+                                        LivePhotoVideoSurface(
+                                            videoFile = liveFile,
+                                            muted = stackEffectiveMuted,
+                                            centerCrop = true,
+                                            loop = false,
+                                            onCompleted = stopStackLivePlayback,
+                                            onError = stopStackLivePlayback,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
 
-                    // Sibling overlay outside card click targets: `1 / N`, Grid toggle, and
-                    // bottom-trailing Downloading / non-nested Retry pill (`README.md` §6).
+                    // Sibling overlay outside card click targets: `1 / N` + LIVE, HDR + Grid toggle,
+                    // bottom-leading audio toggle (playing only), and bottom-trailing Downloading /
+                    // non-nested Retry pill (`docs/ui-reference/hdr-and-live-photos/README.md`).
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .zIndex(NeoMumbleTokens.IMessageStackMaxLayers + 2f),
                     ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = palette.imessagePhotoBadgeBg,
-                            border = BorderStroke(
-                                width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
-                                color = palette.imessagePhotoBadgeBorder,
-                            ),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                             modifier = Modifier
                                 .align(Alignment.TopStart)
                                 .padding(10.dp),
                         ) {
-                            Text(
-                                text = "${safeIndex + 1} / ${attachmentIds.size}",
-                                color = Color.White,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFeatureSettings = "tnum",
+                            Surface(
+                                shape = CircleShape,
+                                color = palette.imessagePhotoBadgeBg,
+                                border = BorderStroke(
+                                    width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                    color = palette.imessagePhotoBadgeBorder,
                                 ),
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                            )
-                        }
-
-                        Surface(
-                            shape = CircleShape,
-                            color = palette.imessagePhotoBadgeBg,
-                            border = BorderStroke(
-                                width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
-                                color = palette.imessagePhotoBadgeBorder,
-                            ),
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(10.dp)
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = toggleMode)
-                                .semantics {
-                                    contentDescription = "Switch to grid view"
-                                },
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.GridView,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(16.dp),
+                            ) {
+                                Text(
+                                    text = "${safeIndex + 1} / ${attachmentIds.size}",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                                 )
                             }
+                            if (activeIsLivePhoto) {
+                                LivePhotoBadgePill(
+                                    isPlaying = stackLivePlaying,
+                                    compact = true,
+                                )
+                            }
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp),
+                        ) {
+                            if (activeIsHdr) {
+                                HdrBadgePill(compact = true)
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = palette.imessagePhotoBadgeBg,
+                                border = BorderStroke(
+                                    width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                    color = palette.imessagePhotoBadgeBorder,
+                                ),
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .clickable(onClick = toggleMode)
+                                    .semantics {
+                                        contentDescription = "Switch to grid view"
+                                    },
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.GridView,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        if (stackLivePlaying && stackLiveVideoFile != null) {
+                            LivePhotoAudioToggleButton(
+                                isMuted = stackEffectiveMuted,
+                                isChinese = isChinese,
+                                compact = true,
+                                onToggle = {
+                                    stackHasExplicitAudioOverride = true
+                                    stackExplicitMuted = !stackEffectiveMuted
+                                },
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(8.dp),
+                            )
                         }
 
                         if (enforceOriginalReadyGate) {
@@ -636,11 +790,15 @@ fun IMessagePhotoStack(
                             Row(horizontalArrangement = Arrangement.spacedBy(NeoMumbleTokens.IMessageGridSpacing)) {
                                 rowIds.forEachIndexed { colIdx, id ->
                                     val globalIdx = rowIdx * 2 + colIdx
+                                    val tileMeta = metadataById[id]
                                     val tileState = originalStatesById[id] ?: OriginalDownloadState.Idle
+                                    val tileExpired = tileState is OriginalDownloadState.Expired
                                     val tileReadyFile = tileState.readyFileOrNull
-                                    val canTapTile = !enforceOriginalReadyGate ||
+                                    val tileShowLive = IMessageChatPresentation.shouldShowLiveBadge(tileMeta, tileExpired)
+                                    val tileShowHdr = IMessageChatPresentation.shouldShowHdrBadge(tileMeta, tileExpired)
+                                    val canTapTile = !tileExpired && (!enforceOriginalReadyGate ||
                                         IMessageChatPresentation.resolveOriginalTapAction(tileState) !=
-                                        OriginalActionDecision.IGNORE_DOWNLOADING
+                                        OriginalActionDecision.IGNORE_DOWNLOADING)
                                     var tileBounds by remember(id) { mutableStateOf<Rect?>(null) }
                                     val tileA11ySuffix = if (enforceOriginalReadyGate) {
                                         ". ${IMessageChatPresentation.originalAccessibilitySuffix(tileState)}"
@@ -660,43 +818,74 @@ fun IMessagePhotoStack(
                                                 }
                                             },
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .clip(tileShape)
-                                                .background(palette.clearGlassSurface)
-                                                .border(
-                                                    width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
-                                                    color = palette.imessageSingleImageBorder,
-                                                    shape = tileShape,
-                                                )
-                                                .clickable(enabled = canTapTile) {
-                                                    activeIndex = globalIdx
-                                                    openOrGateAt(globalIdx, tileBounds)
-                                                }
-                                                .semantics {
-                                                    contentDescription = "Photo ${globalIdx + 1} of ${attachmentIds.size}$tileA11ySuffix"
-                                                },
-                                        ) {
-                                            AttachmentThumbnailImage(
-                                                attachmentId = id,
-                                                loadAttachmentBytes = loadAttachmentBytes,
-                                                readyOriginalFile = tileReadyFile,
-                                                contentScale = ContentScale.Crop,
+                                        if (tileExpired) {
+                                            ExpiredMediaPlaceholderCard(
+                                                compact = true,
+                                                retentionSeconds = attachmentRetentionSeconds,
+                                                isChinese = isChinese,
+                                                cornerRadius = NeoMumbleTokens.IMessageGridCornerRadius,
                                                 modifier = Modifier.fillMaxSize(),
                                             )
-                                        }
-
-                                        if (enforceOriginalReadyGate) {
-                                            OriginalDownloadBadgeOverlay(
-                                                state = tileState,
-                                                compact = true,
-                                                reducedMotion = reducedMotion,
-                                                onRetry = { onRetryOriginal?.invoke(id) },
+                                        } else {
+                                            Box(
                                                 modifier = Modifier
-                                                    .align(Alignment.BottomEnd)
-                                                    .padding(6.dp),
-                                            )
+                                                    .fillMaxSize()
+                                                    .clip(tileShape)
+                                                    .background(palette.clearGlassSurface)
+                                                    .border(
+                                                        width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                                        color = palette.imessageSingleImageBorder,
+                                                        shape = tileShape,
+                                                    )
+                                                    .clickable(enabled = canTapTile) {
+                                                        activeIndex = globalIdx
+                                                        openOrGateAt(globalIdx, tileBounds)
+                                                    }
+                                                    .semantics {
+                                                        contentDescription = "Photo ${globalIdx + 1} of ${attachmentIds.size}$tileA11ySuffix"
+                                                    },
+                                            ) {
+                                                AttachmentThumbnailImage(
+                                                    attachmentId = id,
+                                                    loadAttachmentBytes = loadAttachmentBytes,
+                                                    readyOriginalFile = tileReadyFile,
+                                                    contentScale = ContentScale.Crop,
+                                                    retentionSeconds = attachmentRetentionSeconds,
+                                                    isChinese = isChinese,
+                                                    cornerRadius = NeoMumbleTokens.IMessageGridCornerRadius,
+                                                    onExpired = { onAttachmentExpired?.invoke(id) },
+                                                    modifier = Modifier.fillMaxSize(),
+                                                )
+                                            }
+
+                                            if (tileShowLive) {
+                                                LivePhotoBadgePill(
+                                                    isPlaying = false,
+                                                    compact = true,
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopStart)
+                                                        .padding(6.dp),
+                                                )
+                                            }
+                                            if (tileShowHdr) {
+                                                HdrBadgePill(
+                                                    compact = true,
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(6.dp),
+                                                )
+                                            }
+                                            if (enforceOriginalReadyGate) {
+                                                OriginalDownloadBadgeOverlay(
+                                                    state = tileState,
+                                                    compact = true,
+                                                    reducedMotion = reducedMotion,
+                                                    onRetry = { onRetryOriginal?.invoke(id) },
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomEnd)
+                                                        .padding(6.dp),
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -714,18 +903,74 @@ private fun SingleFramelessPhotoCard(
     attachmentId: String,
     metadata: AttachmentResponse?,
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)?,
+    loadLiveVideoFile: (suspend (attachmentId: String) -> File?)?,
+    isInVoiceCall: Boolean,
+    isDeafened: Boolean,
+    attachmentRetentionSeconds: Long?,
+    isChinese: Boolean,
     originalState: OriginalDownloadState,
     enforceOriginalReadyGate: Boolean,
     reducedMotion: Boolean,
     onEnqueueOriginal: () -> Unit,
     onRetryOriginal: () -> Unit,
+    onAttachmentExpired: () -> Unit,
     onOpen: (originBounds: Rect?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
+    val haptics = LocalHapticFeedback.current
+    val coroutineScope = rememberCoroutineScope()
     val shape = RoundedCornerShape(NeoMumbleTokens.ChatImageCornerRadius)
     var decodedSize by remember(attachmentId) { mutableStateOf<Pair<Float, Float>?>(null) }
     var cardBounds by remember(attachmentId) { mutableStateOf<Rect?>(null) }
+    var isLivePlaying by remember(attachmentId) { mutableStateOf(false) }
+    var liveVideoFile by remember(attachmentId) { mutableStateOf<File?>(null) }
+    var hasExplicitAudioOverride by remember(attachmentId) { mutableStateOf(false) }
+    var explicitMuted by remember(attachmentId) { mutableStateOf(true) }
+    val currentLoadLiveVideo by rememberUpdatedState(loadLiveVideoFile)
+
+    val isExpired = originalState is OriginalDownloadState.Expired
+    val showHdrBadge = IMessageChatPresentation.shouldShowHdrBadge(metadata, isExpired)
+    val showLiveBadge = IMessageChatPresentation.shouldShowLiveBadge(metadata, isExpired)
+    val effectiveMuted = LivePhotoAudioPolicy.resolveEffectiveMuted(
+        isInVoiceCall = isInVoiceCall,
+        isDeafened = isDeafened,
+        hasExplicitUserOverride = hasExplicitAudioOverride,
+        explicitMutedValue = explicitMuted,
+        isPreview = false,
+    )
+
+    val stopLivePlayback: () -> Unit = {
+        isLivePlaying = false
+        hasExplicitAudioOverride = false
+        explicitMuted = true
+    }
+
+    val toggleLivePlayback: () -> Unit = {
+        val loader = currentLoadLiveVideo
+        if (loader != null && showLiveBadge && !isExpired) {
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            if (isLivePlaying) {
+                stopLivePlayback()
+            } else {
+                hasExplicitAudioOverride = false
+                explicitMuted = LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall, isDeafened)
+                coroutineScope.launch {
+                    val file = runCatching { loader(attachmentId) }.getOrNull()
+                    if (file != null && file.isFile) {
+                        liveVideoFile = file
+                        isLivePlaying = true
+                    }
+                }
+            }
+        }
+    }
+
+    DisposableEffect(attachmentId) {
+        onDispose {
+            stopLivePlayback()
+        }
+    }
 
     val meta = metadata
     val decoded = decodedSize
@@ -755,16 +1000,20 @@ private fun SingleFramelessPhotoCard(
         NeoMumbleTokens.MinTouchTarget,
         NeoMumbleTokens.ChatImageMaxHeight,
     )
-    val canTapCard = !enforceOriginalReadyGate ||
+    val canTapCard = !isExpired && (!enforceOriginalReadyGate ||
         IMessageChatPresentation.resolveOriginalTapAction(originalState) !=
-        OriginalActionDecision.IGNORE_DOWNLOADING
+        OriginalActionDecision.IGNORE_DOWNLOADING)
     val readyFile = originalState.readyFileOrNull
-    val a11yDescription = if (enforceOriginalReadyGate) {
-        "Image attachment. ${IMessageChatPresentation.originalAccessibilitySuffix(originalState)}"
-    } else {
-        "Image attachment, tap to open fullscreen viewer"
+    val a11yDescription = when {
+        isExpired -> IMessageChatPresentation.expiredMediaTitle(isChinese)
+        enforceOriginalReadyGate ->
+            "Image attachment. ${IMessageChatPresentation.originalAccessibilitySuffix(originalState)}"
+        showLiveBadge -> "Live Photo, tap to open fullscreen viewer, long press to play"
+        else -> "Image attachment, tap to open fullscreen viewer"
     }
-    val cardCustomActions = if (enforceOriginalReadyGate) {
+    val cardCustomActions = if (isExpired) {
+        emptyList()
+    } else if (enforceOriginalReadyGate) {
         when (IMessageChatPresentation.resolveOriginalTapAction(originalState)) {
             OriginalActionDecision.RETRY_ORIGINAL -> listOf(
                 CustomAccessibilityAction("Retry download") {
@@ -788,12 +1037,13 @@ private fun SingleFramelessPhotoCard(
             )
 
             OriginalActionDecision.IGNORE_DOWNLOADING -> emptyList()
+            OriginalActionDecision.BLOCKED_EXPIRED -> emptyList()
         }
     } else {
         emptyList()
     }
 
-    // Outer Box has NO .clickable so the Retry pill is a true non-nested clickable sibling!
+    // Outer Box has NO .clickable so the Retry pill and audio toggle are true non-nested siblings!
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
@@ -804,6 +1054,17 @@ private fun SingleFramelessPhotoCard(
                 }
             },
     ) {
+        if (isExpired) {
+            ExpiredMediaPlaceholderCard(
+                compact = false,
+                retentionSeconds = attachmentRetentionSeconds,
+                isChinese = isChinese,
+                cornerRadius = NeoMumbleTokens.ChatImageCornerRadius,
+                modifier = Modifier.fillMaxSize(),
+            )
+            return@Box
+        }
+
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
@@ -816,9 +1077,26 @@ private fun SingleFramelessPhotoCard(
                     color = palette.imessageSingleImageBorder,
                     shape = shape,
                 )
-                .clickable(enabled = canTapCard) {
-                    onOpen(cardBounds)
-                }
+                .then(
+                    if (showLiveBadge && loadLiveVideoFile != null) {
+                        Modifier.pointerInput(attachmentId, canTapCard) {
+                            detectTapGestures(
+                                onTap = {
+                                    if (canTapCard) {
+                                        onOpen(cardBounds)
+                                    }
+                                },
+                                onLongPress = {
+                                    toggleLivePlayback()
+                                },
+                            )
+                        }
+                    } else {
+                        Modifier.clickable(enabled = canTapCard) {
+                            onOpen(cardBounds)
+                        }
+                    },
+                )
                 .semantics {
                     contentDescription = a11yDescription
                     if (cardCustomActions.isNotEmpty()) {
@@ -831,8 +1109,58 @@ private fun SingleFramelessPhotoCard(
                 loadAttachmentBytes = loadAttachmentBytes,
                 readyOriginalFile = readyFile,
                 contentScale = ContentScale.Fit,
+                retentionSeconds = attachmentRetentionSeconds,
+                isChinese = isChinese,
+                cornerRadius = NeoMumbleTokens.ChatImageCornerRadius,
+                onExpired = onAttachmentExpired,
                 onDecoded = { w, h -> decodedSize = w.toFloat() to h.toFloat() },
                 modifier = Modifier.fillMaxSize(),
+            )
+            val activeLiveFile = liveVideoFile
+            if (isLivePlaying && activeLiveFile != null) {
+                LivePhotoVideoSurface(
+                    videoFile = activeLiveFile,
+                    muted = effectiveMuted,
+                    centerCrop = false,
+                    loop = false,
+                    onCompleted = stopLivePlayback,
+                    onError = stopLivePlayback,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+
+        if (showLiveBadge) {
+            LivePhotoBadgePill(
+                isPlaying = isLivePlaying,
+                compact = false,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp),
+            )
+        }
+
+        if (showHdrBadge) {
+            HdrBadgePill(
+                compact = false,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp),
+            )
+        }
+
+        if (isLivePlaying && liveVideoFile != null) {
+            LivePhotoAudioToggleButton(
+                isMuted = effectiveMuted,
+                isChinese = isChinese,
+                compact = false,
+                onToggle = {
+                    hasExplicitAudioOverride = true
+                    explicitMuted = !effectiveMuted
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp),
             )
         }
 
@@ -971,6 +1299,10 @@ private fun AttachmentThumbnailImage(
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)?,
     readyOriginalFile: File? = null,
     contentScale: ContentScale,
+    retentionSeconds: Long? = null,
+    isChinese: Boolean = false,
+    cornerRadius: Dp = NeoMumbleTokens.ChatImageCornerRadius,
+    onExpired: (() -> Unit)? = null,
     onDecoded: ((width: Int, height: Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -978,8 +1310,10 @@ private fun AttachmentThumbnailImage(
     var bitmap by remember(attachmentId) { mutableStateOf<ImageBitmap?>(null) }
     var isLoading by remember(attachmentId) { mutableStateOf(false) }
     var didFail by remember(attachmentId) { mutableStateOf(false) }
+    var isExpired by remember(attachmentId) { mutableStateOf(false) }
     var reloadNonce by remember(attachmentId) { mutableIntStateOf(0) }
     val currentOnDecoded by rememberUpdatedState(onDecoded)
+    val currentOnExpired by rememberUpdatedState(onExpired)
 
     DisposableEffect(attachmentId) {
         onDispose {
@@ -1010,6 +1344,14 @@ private fun AttachmentThumbnailImage(
             }
         } catch (cancel: CancellationException) {
             throw cancel
+        } catch (httpErr: MumboApiException.HttpError) {
+            if (httpErr.isAttachmentExpired) {
+                isExpired = true
+                didFail = false
+                currentOnExpired?.invoke()
+            } else {
+                didFail = true
+            }
         } catch (_: Throwable) {
             didFail = true
         } finally {
@@ -1039,6 +1381,16 @@ private fun AttachmentThumbnailImage(
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
         val loaded = bitmap
         when {
+            isExpired -> {
+                ExpiredMediaPlaceholderCard(
+                    compact = cornerRadius <= NeoMumbleTokens.IMessageGridCornerRadius,
+                    retentionSeconds = retentionSeconds,
+                    isChinese = isChinese,
+                    cornerRadius = cornerRadius,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+
             loaded != null -> {
                 Image(
                     bitmap = loaded,

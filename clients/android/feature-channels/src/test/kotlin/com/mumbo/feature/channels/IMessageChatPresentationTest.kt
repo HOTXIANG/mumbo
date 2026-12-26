@@ -1,11 +1,13 @@
 package com.mumbo.feature.channels
 
+import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.feature.channels.ui.BubbleCornerRadii
 import com.mumbo.feature.channels.ui.ChatGroupingEntry
 import com.mumbo.feature.channels.ui.GalleryOpenPayload
 import com.mumbo.feature.channels.ui.IMessageBubblePosition
 import com.mumbo.feature.channels.ui.IMessageChatPresentation
+import com.mumbo.feature.channels.ui.LivePhotoAudioPolicy
 import com.mumbo.feature.channels.ui.OriginalActionDecision
 import com.mumbo.feature.channels.ui.OriginalBadgeKind
 import com.mumbo.feature.channels.ui.PasteClassification
@@ -313,6 +315,188 @@ class IMessageChatPresentationTest {
             "Retry pill contrast over black must be >= 4.5:1, was ${contrastRatio(fgLum, overBlack)}",
             contrastRatio(fgLum, overBlack) >= 4.5,
         )
+    }
+
+    @Test
+    fun hdrAndLiveBadgesShowOnlyWhenPresentAndNotExpired() {
+        val plain = AttachmentResponse(
+            id = "att_0123456789abcdef0123456789abcdef",
+            mimeType = "image/jpeg",
+            width = 1280,
+            height = 960,
+            sizeBytes = 1024L,
+            url = "/api/v1/attachments/att_0123456789abcdef0123456789abcdef?variant=original",
+            thumbUrl = "/api/v1/attachments/att_0123456789abcdef0123456789abcdef?variant=thumb",
+            createdAt = "2026-12-25T00:00:00Z",
+        )
+        val hdrLive = plain.copy(
+            isHdr = true,
+            hdrFormat = "gain_map_jpeg",
+            mediaKind = "live_photo",
+            liveVideoUrl = "/api/v1/attachments/att_0123456789abcdef0123456789abcdef?variant=live_video",
+        )
+
+        assertFalse(IMessageChatPresentation.shouldShowHdrBadge(null, isExpired = false))
+        assertFalse(IMessageChatPresentation.shouldShowHdrBadge(plain, isExpired = false))
+        assertTrue(IMessageChatPresentation.shouldShowHdrBadge(hdrLive, isExpired = false))
+        assertFalse(IMessageChatPresentation.shouldShowHdrBadge(hdrLive, isExpired = true))
+
+        assertFalse(IMessageChatPresentation.shouldShowLiveBadge(null, isExpired = false))
+        assertFalse(IMessageChatPresentation.shouldShowLiveBadge(plain, isExpired = false))
+        assertTrue(IMessageChatPresentation.shouldShowLiveBadge(hdrLive, isExpired = false))
+        assertFalse(IMessageChatPresentation.shouldShowLiveBadge(hdrLive, isExpired = true))
+    }
+
+    @Test
+    fun livePhotoAudioPolicyStartsMutedDuringVoiceCallDeafenOrPreviewWithExplicitOverride() {
+        // Not in call, not deafened, not preview -> default unmuted.
+        assertFalse(LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall = false, isDeafened = false))
+        // Active voice call -> muted.
+        assertTrue(LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall = true, isDeafened = false))
+        // Deafened -> muted.
+        assertTrue(LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall = false, isDeafened = true))
+        // Preview -> muted.
+        assertTrue(LivePhotoAudioPolicy.shouldStartMuted(isInVoiceCall = false, isDeafened = false, isPreview = true))
+
+        // Explicit user override wins for current playback session.
+        assertFalse(
+            LivePhotoAudioPolicy.resolveEffectiveMuted(
+                isInVoiceCall = true,
+                isDeafened = true,
+                hasExplicitUserOverride = true,
+                explicitMutedValue = false,
+            ),
+        )
+        assertTrue(
+            LivePhotoAudioPolicy.resolveEffectiveMuted(
+                isInVoiceCall = false,
+                isDeafened = false,
+                hasExplicitUserOverride = true,
+                explicitMutedValue = true,
+            ),
+        )
+
+        assertEquals(
+            "Unmute Live Photo",
+            IMessageChatPresentation.liveAudioToggleContentDescription(isMuted = true, isChinese = false),
+        )
+        assertEquals(
+            "Mute Live Photo",
+            IMessageChatPresentation.liveAudioToggleContentDescription(isMuted = false, isChinese = false),
+        )
+        assertEquals(
+            "取消静音实况照片",
+            IMessageChatPresentation.liveAudioToggleContentDescription(isMuted = true, isChinese = true),
+        )
+        assertEquals(
+            "静音实况照片",
+            IMessageChatPresentation.liveAudioToggleContentDescription(isMuted = false, isChinese = true),
+        )
+    }
+
+    @Test
+    fun expiredMediaStateBlocksOpenHidesRetryAndLocalizesLabels() {
+        assertEquals(OriginalBadgeKind.NONE, IMessageChatPresentation.resolveOriginalBadge(OriginalDownloadState.Expired))
+        assertEquals(
+            OriginalActionDecision.BLOCKED_EXPIRED,
+            IMessageChatPresentation.resolveOriginalTapAction(OriginalDownloadState.Expired),
+        )
+        assertFalse(IMessageChatPresentation.canOpenOriginalViewer(OriginalDownloadState.Expired))
+        assertEquals("Media expired", IMessageChatPresentation.originalAccessibilitySuffix(OriginalDownloadState.Expired))
+        assertEquals("Media expired", IMessageChatPresentation.expiredMediaTitle(isChinese = false))
+        assertEquals("图片已过期", IMessageChatPresentation.expiredMediaTitle(isChinese = true))
+        assertEquals("Retention: 7d", IMessageChatPresentation.formatRetentionLabel(604_800L, isChinese = false))
+        assertEquals("保留期：7 天", IMessageChatPresentation.formatRetentionLabel(604_800L, isChinese = true))
+        assertEquals("Retention: 12h", IMessageChatPresentation.formatRetentionLabel(43_200L, isChinese = false))
+        assertNull(IMessageChatPresentation.formatRetentionLabel(null, isChinese = false))
+
+        val readyFile = File("/tmp/ready.jpg")
+        val ids = listOf("a", "expired", "c")
+        val states = mapOf(
+            "a" to OriginalDownloadState.Ready(readyFile),
+            "expired" to OriginalDownloadState.Expired,
+            "c" to OriginalDownloadState.Ready(readyFile),
+        )
+        assertNull(IMessageChatPresentation.resolveGalleryOpenPayload(ids, activeIndex = 1, statesById = states))
+        val payload = IMessageChatPresentation.resolveGalleryOpenPayload(ids, activeIndex = 2, statesById = states)
+        assertEquals(listOf("a", "c"), payload?.attachmentIds)
+        assertEquals(1, payload?.initialIndex)
+    }
+
+    @Test
+    fun hdrDisplayGatingFallsBackToSdrBelowApi34OrWithoutGainmap() {
+        assertFalse(
+            IMessageChatPresentation.shouldEnableHdrDisplay(
+                sdkInt = 33,
+                isHdrAttachment = true,
+                hasGainmap = true,
+                displaySupportsHdr = true,
+            ),
+        )
+        assertFalse(
+            IMessageChatPresentation.shouldEnableHdrDisplay(
+                sdkInt = 24,
+                isHdrAttachment = true,
+                hasGainmap = true,
+                displaySupportsHdr = true,
+            ),
+        )
+        assertFalse(
+            IMessageChatPresentation.shouldEnableHdrDisplay(
+                sdkInt = 34,
+                isHdrAttachment = true,
+                hasGainmap = false,
+                displaySupportsHdr = true,
+            ),
+        )
+        assertFalse(
+            IMessageChatPresentation.shouldEnableHdrDisplay(
+                sdkInt = 34,
+                isHdrAttachment = false,
+                hasGainmap = true,
+                displaySupportsHdr = true,
+            ),
+        )
+        assertFalse(
+            IMessageChatPresentation.shouldEnableHdrDisplay(
+                sdkInt = 34,
+                isHdrAttachment = true,
+                hasGainmap = true,
+                displaySupportsHdr = false,
+            ),
+        )
+        assertTrue(
+            IMessageChatPresentation.shouldEnableHdrDisplay(
+                sdkInt = 34,
+                isHdrAttachment = true,
+                hasGainmap = true,
+                displaySupportsHdr = true,
+            ),
+        )
+    }
+
+    @Test
+    fun expiredAndHdrLiveBadgeTokensMeetWcagAaContrast() {
+        val whiteLum = relativeLuminance(255.0, 255.0, 255.0)
+        // LIVE/HDR scrim: black @ 0.56 over #FFFFFF => #707070
+        val badgeBg = compositeOver(0, 0, 0, alpha = 0.56, bgR = 255, bgG = 255, bgB = 255)
+        assertTrue(contrastRatio(whiteLum, badgeBg) >= 4.5)
+
+        // Audio toggle scrim: black @ 0.58 over #FFFFFF => #6B6B6B
+        val toggleBg = compositeOver(0, 0, 0, alpha = 0.58, bgR = 255, bgG = 255, bgB = 255)
+        assertTrue(contrastRatio(whiteLum, toggleBg) >= 4.5)
+
+        // Expired card Light: #383D47 title / #5C616E caption / #575C69 icon on #F0F2F5
+        val lightBg = relativeLuminance(0xF0 / 255.0, 0xF2 / 255.0, 0xF5 / 255.0)
+        assertTrue(contrastRatio(relativeLuminance(0x38 / 255.0, 0x3D / 255.0, 0x47 / 255.0), lightBg) >= 4.5)
+        assertTrue(contrastRatio(relativeLuminance(0x5C / 255.0, 0x61 / 255.0, 0x6E / 255.0), lightBg) >= 4.5)
+        assertTrue(contrastRatio(relativeLuminance(0x57 / 255.0, 0x5C / 255.0, 0x69 / 255.0), lightBg) >= 4.5)
+
+        // Expired card Dark: #DBE0EB title / #ADB5C4 caption / #BDC4D1 icon on #292B30
+        val darkBg = relativeLuminance(0x29 / 255.0, 0x2B / 255.0, 0x30 / 255.0)
+        assertTrue(contrastRatio(relativeLuminance(0xDB / 255.0, 0xE0 / 255.0, 0xEB / 255.0), darkBg) >= 4.5)
+        assertTrue(contrastRatio(relativeLuminance(0xAD / 255.0, 0xB5 / 255.0, 0xC4 / 255.0), darkBg) >= 4.5)
+        assertTrue(contrastRatio(relativeLuminance(0xBD / 255.0, 0xC4 / 255.0, 0xD1 / 255.0), darkBg) >= 4.5)
     }
 
     private fun srgbChannelToLinear(channel: Double): Double {

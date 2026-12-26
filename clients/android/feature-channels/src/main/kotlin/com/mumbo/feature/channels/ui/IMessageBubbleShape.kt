@@ -10,6 +10,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.OriginalDownloadState
 import java.io.File
 import java.text.SimpleDateFormat
@@ -80,6 +81,35 @@ enum class OriginalActionDecision {
     ENQUEUE_ORIGINAL,
     RETRY_ORIGINAL,
     IGNORE_DOWNLOADING,
+    BLOCKED_EXPIRED,
+}
+
+/**
+ * Pure JVM audio mute-by-default policy for Live Photo companion video playback.
+ * Always starts muted during an active voice call, when output is deafened, or during previews.
+ */
+object LivePhotoAudioPolicy {
+    fun shouldStartMuted(
+        isInVoiceCall: Boolean,
+        isDeafened: Boolean,
+        isPreview: Boolean = false,
+    ): Boolean = isInVoiceCall || isDeafened || isPreview
+
+    fun resolveEffectiveMuted(
+        isInVoiceCall: Boolean,
+        isDeafened: Boolean,
+        hasExplicitUserOverride: Boolean,
+        explicitMutedValue: Boolean,
+        isPreview: Boolean = false,
+    ): Boolean = if (hasExplicitUserOverride) {
+        explicitMutedValue
+    } else {
+        shouldStartMuted(
+            isInVoiceCall = isInVoiceCall,
+            isDeafened = isDeafened,
+            isPreview = isPreview,
+        )
+    }
 }
 
 /**
@@ -341,14 +371,16 @@ object IMessageChatPresentation {
 
     /**
      * Maps [OriginalDownloadState] to its visual overlay badge.
-     * Critically, [OriginalDownloadState.Idle] (including LRU eviction) returns [OriginalBadgeKind.NONE]
-     * so evicted thumbnails never display a perpetual spinner.
+     * Critically, [OriginalDownloadState.Idle] (including LRU eviction) and
+     * [OriginalDownloadState.Expired] return [OriginalBadgeKind.NONE] so evicted thumbnails never
+     * spin and expired cards never display a Retry pill.
      */
     fun resolveOriginalBadge(state: OriginalDownloadState): OriginalBadgeKind = when (state) {
         is OriginalDownloadState.Idle -> OriginalBadgeKind.NONE
         is OriginalDownloadState.Ready -> OriginalBadgeKind.NONE
         is OriginalDownloadState.Downloading -> OriginalBadgeKind.DOWNLOADING
         is OriginalDownloadState.Failed -> OriginalBadgeKind.RETRY
+        is OriginalDownloadState.Expired -> OriginalBadgeKind.NONE
     }
 
     /**
@@ -359,6 +391,7 @@ object IMessageChatPresentation {
         is OriginalDownloadState.Downloading -> OriginalActionDecision.IGNORE_DOWNLOADING
         is OriginalDownloadState.Idle -> OriginalActionDecision.ENQUEUE_ORIGINAL
         is OriginalDownloadState.Failed -> OriginalActionDecision.RETRY_ORIGINAL
+        is OriginalDownloadState.Expired -> OriginalActionDecision.BLOCKED_EXPIRED
     }
 
     fun canOpenOriginalViewer(state: OriginalDownloadState): Boolean =
@@ -432,6 +465,51 @@ object IMessageChatPresentation {
         is OriginalDownloadState.Failed -> "Full-resolution download failed. Activate to retry download"
         is OriginalDownloadState.Idle -> "Full-resolution image not yet downloaded. Activate to download"
         is OriginalDownloadState.Ready -> "Double-tap to open fullscreen viewer"
+        is OriginalDownloadState.Expired -> "Media expired"
+    }
+
+    fun shouldShowHdrBadge(
+        metadata: AttachmentResponse?,
+        isExpired: Boolean,
+    ): Boolean = !isExpired && metadata?.isHdrImage == true
+
+    fun shouldShowLiveBadge(
+        metadata: AttachmentResponse?,
+        isExpired: Boolean,
+    ): Boolean = !isExpired && metadata?.isLivePhoto == true
+
+    fun shouldEnableHdrDisplay(
+        sdkInt: Int,
+        isHdrAttachment: Boolean,
+        hasGainmap: Boolean,
+        displaySupportsHdr: Boolean = true,
+    ): Boolean = sdkInt >= 34 && isHdrAttachment && hasGainmap && displaySupportsHdr
+
+    fun expiredMediaTitle(isChinese: Boolean): String =
+        if (isChinese) "图片已过期" else "Media expired"
+
+    fun formatRetentionLabel(
+        attachmentRetentionSeconds: Long?,
+        isChinese: Boolean,
+    ): String? {
+        val seconds = attachmentRetentionSeconds?.takeIf { it >= 3_600L } ?: return null
+        val days = seconds / 86_400L
+        return if (days >= 1L) {
+            if (isChinese) "保留期：$days 天" else "Retention: ${days}d"
+        } else {
+            val hours = seconds / 3_600L
+            if (isChinese) "保留期：$hours 小时" else "Retention: ${hours}h"
+        }
+    }
+
+    fun liveAudioToggleContentDescription(
+        isMuted: Boolean,
+        isChinese: Boolean,
+    ): String = when {
+        isMuted && isChinese -> "取消静音实况照片"
+        isMuted -> "Unmute Live Photo"
+        isChinese -> "静音实况照片"
+        else -> "Mute Live Photo"
     }
 }
 

@@ -898,4 +898,360 @@ class AttachmentApiAndCacheTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `ServerInfo retention_policy and HDR Live Photo AttachmentResponse decode with backward compatibility`() {
+        val json = MumboApiClient.defaultJson()
+
+        val legacyServerInfo = """
+            {
+              "name": "Mumbo",
+              "version": "1.0.0",
+              "protocol_version": "1",
+              "livekit_url": "wss://livekit.example",
+              "root_channel_id": "root",
+              "channel_count": 3
+            }
+        """.trimIndent()
+        val decodedLegacyServer = json.decodeFromString(ServerInfo.serializer(), legacyServerInfo)
+        assertNull(decodedLegacyServer.retentionPolicy)
+
+        val retentionServerInfo = """
+            {
+              "name": "Mumbo",
+              "version": "1.2.0",
+              "protocol_version": "1",
+              "livekit_url": "wss://livekit.example",
+              "root_channel_id": "root",
+              "channel_count": 3,
+              "retention_policy": {
+                "message_retention_seconds": 2592000,
+                "attachment_retention_seconds": 604800,
+                "max_retention_seconds": 7776000
+              }
+            }
+        """.trimIndent()
+        val decodedRetentionServer = json.decodeFromString(ServerInfo.serializer(), retentionServerInfo)
+        assertNotNull(decodedRetentionServer.retentionPolicy)
+        assertEquals(2_592_000L, decodedRetentionServer.retentionPolicy?.messageRetentionSeconds)
+        assertEquals(604_800L, decodedRetentionServer.retentionPolicy?.attachmentRetentionSeconds)
+        assertEquals(7_776_000L, decodedRetentionServer.retentionPolicy?.maxRetentionSeconds)
+
+        val legacyAttachment = """
+            {
+              "id": "$validId1",
+              "mime_type": "image/jpeg",
+              "width": 800,
+              "height": 600,
+              "size_bytes": 12345,
+              "url": "/api/v1/attachments/$validId1?variant=original",
+              "thumb_url": "/api/v1/attachments/$validId1?variant=thumb",
+              "created_at": "2026-12-25T00:00:00Z"
+            }
+        """.trimIndent()
+        val decodedLegacyAtt = json.decodeFromString(AttachmentResponse.serializer(), legacyAttachment)
+        assertFalse(decodedLegacyAtt.isHdrImage)
+        assertFalse(decodedLegacyAtt.isLivePhoto)
+        assertFalse(decodedLegacyAtt.encrypted)
+        assertNull(decodedLegacyAtt.hdrFormat)
+        assertNull(decodedLegacyAtt.liveVideoUrl)
+
+        val hdrLiveAttachment = """
+            {
+              "id": "$validId1",
+              "mime_type": "image/jpeg",
+              "width": 1280,
+              "height": 960,
+              "size_bytes": 98765,
+              "url": "/api/v1/attachments/$validId1?variant=original",
+              "thumb_url": "/api/v1/attachments/$validId1?variant=thumb",
+              "encrypted": false,
+              "is_hdr": true,
+              "hdr_format": "gain_map_jpeg",
+              "media_kind": "live_photo",
+              "live_video_mime_type": "video/mp4",
+              "live_video_size_bytes": 45678,
+              "live_video_etag": "\"live-etag-1\"",
+              "live_video_duration_ms": 2800,
+              "live_video_url": "/api/v1/attachments/$validId1?variant=live_video",
+              "created_at": "2026-12-25T00:00:00Z"
+            }
+        """.trimIndent()
+        val decodedHdrLive = json.decodeFromString(AttachmentResponse.serializer(), hdrLiveAttachment)
+        assertTrue(decodedHdrLive.isHdrImage)
+        assertEquals("gain_map_jpeg", decodedHdrLive.hdrFormat)
+        assertTrue(decodedHdrLive.isLivePhoto)
+        assertEquals("live_photo", decodedHdrLive.mediaKind)
+        assertEquals("video/mp4", decodedHdrLive.liveVideoMimeType)
+        assertEquals(45_678L, decodedHdrLive.liveVideoSizeBytes)
+        assertEquals("\"live-etag-1\"", decodedHdrLive.liveVideoEtag)
+        assertEquals(2_800L, decodedHdrLive.liveVideoDurationMs)
+        assertEquals("/api/v1/attachments/$validId1?variant=live_video", decodedHdrLive.liveVideoUrl)
+    }
+
+    @Test
+    fun `downloadAttachment LIVE_VIDEO supports Range 206 Partial Content and strict MIME allowlist`() = runTest {
+        val partialBytes = byteArrayOf(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70)
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(206)
+                .setHeader("Content-Type", "video/mp4")
+                .setHeader("Content-Range", "bytes 0-7/1024")
+                .setHeader("Accept-Ranges", "bytes")
+                .setHeader("ETag", "\"live-1\"")
+                .setBody(Buffer().write(partialBytes)),
+        )
+
+        val result = client.downloadAttachment(
+            joinToken = sampleToken,
+            attachmentId = validId1,
+            variant = AttachmentVariant.LIVE_VIDEO,
+            rangeHeader = "bytes=0-7",
+        )
+        val req = server.takeRequest()
+        assertEquals("GET /api/v1/attachments/$validId1?variant=live_video HTTP/1.1", req.requestLine)
+        assertEquals("Bearer $sampleToken", req.getHeader("Authorization"))
+        assertEquals("bytes=0-7", req.getHeader("Range"))
+
+        assertTrue(result is AttachmentDownloadResult.Data)
+        val data = result as AttachmentDownloadResult.Data
+        assertArrayEquals(partialBytes, data.bytes)
+        assertEquals("video/mp4", data.mimeType)
+        assertEquals("\"live-1\"", data.eTag)
+        assertEquals("bytes 0-7/1024", data.contentRange)
+        assertEquals("bytes", data.acceptRanges)
+        assertTrue(data.isPartial)
+
+        // video/quicktime is allowed for LIVE_VIDEO.
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "video/quicktime")
+                .setBody(Buffer().write(partialBytes)),
+        )
+        val movResult = client.downloadAttachment(
+            joinToken = sampleToken,
+            attachmentId = validId1,
+            variant = AttachmentVariant.LIVE_VIDEO,
+        )
+        assertTrue(movResult is AttachmentDownloadResult.Data)
+        assertFalse((movResult as AttachmentDownloadResult.Data).isPartial)
+
+        // video/mp4 must be rejected for ORIGINAL / THUMB image variants.
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "video/mp4")
+                .setBody(Buffer().write(partialBytes)),
+        )
+        try {
+            client.downloadAttachment(
+                joinToken = sampleToken,
+                attachmentId = validId1,
+                variant = AttachmentVariant.ORIGINAL,
+            )
+            fail("Expected DecodingError for video/mp4 on ORIGINAL variant")
+        } catch (_: MumboApiException.DecodingError) {
+            // expected
+        }
+
+        // SVG and HTML must remain rejected for LIVE_VIDEO.
+        for (badMime in listOf("image/svg+xml", "text/html")) {
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", badMime)
+                    .setBody("bad"),
+            )
+            try {
+                client.downloadAttachment(
+                    joinToken = sampleToken,
+                    attachmentId = validId1,
+                    variant = AttachmentVariant.LIVE_VIDEO,
+                )
+                fail("Expected DecodingError for $badMime on LIVE_VIDEO variant")
+            } catch (_: MumboApiException.DecodingError) {
+                // expected
+            }
+        }
+    }
+
+    @Test
+    fun `downloadAttachment maps 410 Gone attachment_expired with secret redaction`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(410)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "error": {
+                        "code": "attachment_expired",
+                        "message": "Attachment expired; token $sampleToken rejected"
+                      }
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        try {
+            client.downloadAttachment(
+                joinToken = sampleToken,
+                attachmentId = validId1,
+                variant = AttachmentVariant.ORIGINAL,
+            )
+            fail("Expected HttpError 410")
+        } catch (err: MumboApiException.HttpError) {
+            assertEquals(410, err.statusCode)
+            assertEquals("attachment_expired", err.code)
+            assertTrue(err.isAttachmentExpired)
+            assertFalse(err.detailMessage.contains(sampleToken))
+            assertTrue(err.detailMessage.contains("<redacted>"))
+        }
+    }
+
+    @Test
+    fun `uploadAttachmentLiveVideo sends PUT multipart and validates MIME and size cap`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "id": "$validId1",
+                      "mime_type": "image/jpeg",
+                      "width": 1280,
+                      "height": 960,
+                      "size_bytes": 1000,
+                      "url": "/api/v1/attachments/$validId1?variant=original",
+                      "thumb_url": "/api/v1/attachments/$validId1?variant=thumb",
+                      "media_kind": "live_photo",
+                      "live_video_mime_type": "video/quicktime",
+                      "live_video_size_bytes": 8,
+                      "live_video_duration_ms": 2100,
+                      "live_video_url": "/api/v1/attachments/$validId1?variant=live_video",
+                      "created_at": "2026-12-25T00:00:00Z"
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        val response = client.uploadAttachmentLiveVideo(
+            joinToken = sampleToken,
+            attachmentId = validId1,
+            bytes = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8),
+            filename = "../dir/sample.mov",
+            mimeType = "video/quicktime",
+        )
+        val req = server.takeRequest()
+        assertEquals("PUT /api/v1/attachments/$validId1/live-video HTTP/1.1", req.requestLine)
+        assertEquals("Bearer $sampleToken", req.getHeader("Authorization"))
+        assertTrue(req.body.readUtf8().contains("filename=\"sample.mov\""))
+        assertTrue(response.isLivePhoto)
+        assertEquals("video/quicktime", response.liveVideoMimeType)
+
+        try {
+            client.uploadAttachmentLiveVideo(
+                joinToken = sampleToken,
+                attachmentId = validId1,
+                bytes = byteArrayOf(1, 2, 3),
+                filename = "bad.svg",
+                mimeType = "image/svg+xml",
+            )
+            fail("Expected IllegalArgumentException for invalid MIME")
+        } catch (_: IllegalArgumentException) {
+            assertEquals(0, server.requestCount - 1)
+        }
+    }
+
+    @Test
+    fun `AttachmentCache Expired is terminal evicts all variants and isolates LIVE_VIDEO disk cache`() = runTest {
+        val tempDir = Files.createTempDirectory("mumbo-live-cache-test-").toFile()
+        val cache = AttachmentCache(
+            maxBytes = 1024L,
+            maxEntries = 16,
+            maxDiskBytes = 1024L,
+            maxDiskEntries = 16,
+            diskBaseDir = tempDir,
+            dispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            val serverA = "https://a.example"
+            val userAlice = "alice"
+            cache.put(validId1, AttachmentVariant.THUMB, byteArrayOf(1, 2, 3), "image/jpeg", "\"t1\"", serverA, userAlice)
+            val origFile = cache.storeOriginalFile(validId1, byteArrayOf(4, 5, 6), "image/jpeg", "\"o1\"", serverA, userAlice)
+            val liveFile = cache.storeLiveVideoFile(validId1, byteArrayOf(7, 8, 9, 10), "video/mp4", "\"v1\"", serverA, userAlice)
+            assertNotNull(origFile)
+            assertNotNull(liveFile)
+            assertTrue(origFile!!.exists())
+            assertTrue(liveFile!!.exists())
+
+            // Variant & scope isolation for LIVE_VIDEO disk cache.
+            assertEquals(liveFile, cache.cachedLiveVideoFile(validId1, serverA, userAlice))
+            assertNull(cache.cachedLiveVideoFile(validId1, "https://b.example", userAlice))
+            assertNull(cache.cachedLiveVideoFile(validId1, serverA, "bob"))
+
+            // Verify POSIX 0700 dir and 0600 live video file permissions when supported.
+            val dir = cache.currentDiskDirectory!!
+            val dirPerms = runCatching { Files.getPosixFilePermissions(dir.toPath()) }.getOrNull()
+            if (dirPerms != null) {
+                assertEquals(
+                    setOf(
+                        PosixFilePermission.OWNER_READ,
+                        PosixFilePermission.OWNER_WRITE,
+                        PosixFilePermission.OWNER_EXECUTE,
+                    ),
+                    dirPerms,
+                )
+                assertEquals(
+                    setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                    Files.getPosixFilePermissions(liveFile.toPath()),
+                )
+            }
+
+            // markExpired evicts memory + original + live_video disk files and is terminal.
+            cache.markExpired(validId1, serverA, userAlice)
+            assertEquals(OriginalDownloadState.Expired, cache.originalState(validId1))
+            assertEquals(OriginalOpenGate.BlockedExpired, cache.evaluateOpenGate(validId1))
+            assertNull(cache.get(validId1, AttachmentVariant.THUMB, serverA, userAlice))
+            assertNull(cache.cachedOriginalFile(validId1))
+            assertNull(cache.cachedLiveVideoFile(validId1, serverA, userAlice))
+            assertFalse(origFile.exists())
+            assertFalse(liveFile.exists())
+
+            // enqueueEagerOriginals and retryOriginal must never re-enqueue Expired entries.
+            val loaderCalls = AtomicInteger(0)
+            cache.enqueueEagerOriginals(listOf(validId1), serverA, userAlice) {
+                loaderCalls.incrementAndGet()
+                AttachmentCache.CacheEntry(byteArrayOf(1), "image/jpeg", null)
+            }
+            cache.retryOriginal(validId1, serverA, userAlice) {
+                loaderCalls.incrementAndGet()
+                AttachmentCache.CacheEntry(byteArrayOf(1), "image/jpeg", null)
+            }
+            assertEquals(0, loaderCalls.get())
+            assertEquals(OriginalDownloadState.Expired, cache.originalState(validId1))
+
+            // 410 Gone inside eager loader transitions directly to Expired (not Failed).
+            cache.enqueueEagerOriginals(listOf(validId2), serverA, userAlice) {
+                throw MumboApiException.HttpError(410, "attachment_expired", "expired")
+            }
+            assertEquals(OriginalDownloadState.Expired, cache.originalState(validId2))
+            assertEquals(OriginalOpenGate.BlockedExpired, cache.evaluateOpenGate(validId2))
+
+            // Channel/server switch clears live video files and resets state.
+            val liveAfter = cache.storeLiveVideoFile(validId1, byteArrayOf(1, 2), "video/mp4", null, serverA, userAlice)
+            assertNull(liveAfter) // still blocked while Expired in same room
+            cache.clearForChannelSwitch()
+            assertEquals(OriginalDownloadState.Idle, cache.originalState(validId1))
+            val liveNewRoom = cache.storeLiveVideoFile(validId1, byteArrayOf(1, 2), "video/mp4", null, serverA, userAlice)
+            assertNotNull(liveNewRoom)
+            cache.clearForServerSwitch()
+            assertFalse(liveNewRoom!!.exists())
+        } finally {
+            cache.clear()
+            tempDir.deleteRecursively()
+        }
+    }
 }
