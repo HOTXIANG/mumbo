@@ -9,6 +9,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.SystemClock
 import android.view.View
 import androidx.core.content.ContextCompat
 import com.mumbo.core.mcp.ClientMcpBridge
@@ -32,6 +33,7 @@ import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.renderer.TextureViewRenderer
 import io.livekit.android.room.Room
+import io.livekit.android.room.participant.AudioTrackPublishOptions
 import io.livekit.android.room.participant.ConnectionQuality
 import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.RemoteAudioTrack
@@ -289,6 +291,8 @@ class LiveKitVoiceTransport(
     private var activeE2EEKeyIndex: Int = 0
     private var eventJob: Job? = null
     private var qosJob: Job? = null
+    private var microphoneUplink: MicrophoneUplink? = null
+    private var micRevision = 0L
     private var micPublishJob: Job? = null
     private var activeChannelId: String = ""
     private var activeRoomName: String = ""
@@ -394,8 +398,10 @@ class LiveKitVoiceTransport(
         sharedAudioHandler = wrappedHandler
 
         val e2eeOptions = buildE2EEOptions()
+        val uplink = MicrophoneUplink(joinToken)
         val roomOptions = RoomOptions(
             e2eeOptions = e2eeOptions,
+            audioTrackPublishDefaults = uplink.defaults,
             screenShareTrackCaptureDefaults = LocalVideoTrackOptions(
                 isScreencast = true,
                 captureParams = VideoCaptureParameter(
@@ -428,6 +434,7 @@ class LiveKitVoiceTransport(
                 return
             }
             room = createdRoom
+            microphoneUplink = uplink
             registerChannelSwitchRpc(createdRoom)
             val launchedEventJob = ensureScope().launch {
                 createdRoom.events.collect { event ->
@@ -624,7 +631,49 @@ class LiveKitVoiceTransport(
         }
     }
 
+    override suspend fun setUserMuted(muted: Boolean) {
+        val active = room
+        val policy = microphoneUplink
+        val state = _state.value
+        if (muted || active == null || policy == null || !state.isMuted || state.isDeafened ||
+            state.connectionState !is VoiceConnectionState.Connected ||
+            voiceProcessingPipeline?.fallbackReason == VoiceFallbackReason.HIRES_OR_MUSIC_BYPASS
+        ) return setMuted(muted)
+
+        val local = active.localParticipant
+        val pub = local.getTrackPublication(Track.Source.MICROPHONE)
+        val track = pub?.track
+        val bitrate = (pub?.options as? AudioTrackPublishOptions)?.audioBitrate
+        if (pub?.source != Track.Source.MICROPHONE || !pub.muted || track == null || bitrate == null) {
+            return setMuted(false)
+        }
+        val replacement = policy.replacementForMutedMic(pub.sid, bitrate, SystemClock.elapsedRealtime())
+            ?: return setMuted(false)
+
+        // LiveKit 2.32 only unmutes an existing publication. Apply a changed
+        // limit on a manual unmute while the old microphone is still silent.
+        // PTT, deafen, reconnect and the QoS loop never unpublish a track.
+        local.unpublishTrack(track)
+        policy.reset()
+        val previous = local.audioTrackPublishDefaults
+        local.audioTrackPublishDefaults = replacement
+        try {
+            setMuted(false)
+            if (room === active && _state.value.connectionState is VoiceConnectionState.Connected) {
+                val current = local.getTrackPublication(Track.Source.MICROPHONE)
+                val bps = (current?.options as? AudioTrackPublishOptions)?.audioBitrate
+                if (current?.source == Track.Source.MICROPHONE && bps != null) {
+                    policy.published(current.sid, bps, SystemClock.elapsedRealtime())
+                }
+            }
+        } finally {
+            if (room === active) local.audioTrackPublishDefaults = previous
+        }
+    }
+
     override suspend fun setMuted(muted: Boolean) {
+        val revision = ++micRevision
+        microphoneUplink?.pause()
         val effectiveMuted = if (_state.value.isDeafened) true else muted
         _state.update {
             it.copy(
@@ -636,12 +685,22 @@ class LiveKitVoiceTransport(
         if (activeRoom != null) {
             micPublishJob?.cancel()
             micPublishJob = null
-            activeRoom.localParticipant.setMicrophoneEnabled(!effectiveMuted)
-            rebuildParticipants(activeRoom)
+            var success = false
+            try {
+                success = activeRoom.localParticipant.setMicrophoneEnabled(!effectiveMuted)
+            } finally {
+                // An unsuccessful fresh publish must stay visibly muted and retryable.
+                if (!success && !effectiveMuted && revision == micRevision && room === activeRoom) {
+                    _state.update { it.copy(isMuted = true, micPublishError = "Microphone publication failed") }
+                }
+            }
+            if (revision == micRevision && room === activeRoom) rebuildParticipants(activeRoom)
         }
     }
 
     override suspend fun setDeafened(deafened: Boolean) {
+        ++micRevision
+        microphoneUplink?.pause()
         val nextMuted = if (deafened) true else _state.value.isMuted
         _state.update { it.copy(isDeafened = deafened, isMuted = nextMuted) }
         val activeRoom = room
@@ -955,7 +1014,11 @@ class LiveKitVoiceTransport(
     }
 
     private suspend fun collectQoSSnapshot(targetRoom: Room): MediaQoSSnapshot? {
-        val localAudioTrack: Track? = targetRoom.localParticipant.audioTrackPublications
+        val revision = micRevision
+        val local = targetRoom.localParticipant
+        val mic = local.getTrackPublication(Track.Source.MICROPHONE)
+            ?.takeIf { it.source == Track.Source.MICROPHONE }
+        val localAudioTrack: Track? = mic?.track ?: local.audioTrackPublications
             .firstOrNull { (_, track) -> track != null }?.second
         val remoteAudioTrack: Track? = targetRoom.remoteParticipants.values
             .asSequence()
@@ -963,7 +1026,21 @@ class LiveKitVoiceTransport(
             .firstOrNull { (_, track) -> track != null }?.second
 
         val track = localAudioTrack ?: remoteAudioTrack ?: return null
-        val report = runCatching { track.getRTCStats() }.getOrNull() ?: return null
+        val report = runCatching { track.getRTCStats() }.getOrNull()
+        if (targetRoom !== room) return null
+        val bitrate = (mic?.options as? AudioTrackPublishOptions)?.audioBitrate
+        val state = _state.value
+        if (revision == micRevision && mic != null && bitrate != null && !mic.muted &&
+            mic.track === track && local.getTrackPublication(Track.Source.MICROPHONE) === mic &&
+            state.connectionState is VoiceConnectionState.Connected && !state.isMuted && !state.isDeafened
+        ) {
+            if (voiceProcessingPipeline?.fallbackReason == VoiceFallbackReason.HIRES_OR_MUSIC_BYPASS) {
+                microphoneUplink?.reset()
+            } else {
+                microphoneUplink?.observe(mic.sid, bitrate, report, SystemClock.elapsedRealtime())
+            }
+        }
+        if (report == null) return null
 
         var rttMs: Double? = null
         var jitterMs: Double? = null
@@ -1141,6 +1218,7 @@ class LiveKitVoiceTransport(
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private fun teardownRoom(keepAudioHandler: Boolean = false) {
+        microphoneUplink = null
         micPublishJob?.cancel()
         micPublishJob = null
         qosJob?.cancel()
@@ -1251,6 +1329,8 @@ class LiveKitVoiceTransport(
             }
 
             is RoomEvent.Reconnecting -> {
+                ++micRevision
+                microphoneUplink?.reset()
                 _state.update {
                     it.copy(connectionState = VoiceConnectionState.Connecting(activeRoomName))
                 }
@@ -1290,6 +1370,7 @@ class LiveKitVoiceTransport(
             }
 
             is RoomEvent.Disconnected -> {
+                microphoneUplink?.reset()
                 micPublishJob?.cancel()
                 micPublishJob = null
                 val message = event.error?.message?.let { ChannelSwitchStatus.sanitizeErrorMessage(it) }

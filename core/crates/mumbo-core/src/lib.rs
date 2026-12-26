@@ -176,6 +176,18 @@ pub struct JoinTokenRequest {
     pub passphrase: Option<String>,
 }
 
+/// Encoding policy delivered alongside a join token. Capture preferences stay local.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinAudioPreset {
+    pub profile: String,
+    pub max_bitrate_bps: u64,
+    pub stereo: bool,
+    pub dtx: bool,
+    pub red: bool,
+    pub in_band_fec: bool,
+    pub sample_rate_hz: u32,
+}
+
 /// Response payload from `POST /api/v1/channels/{id}/token`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinTokenResponse {
@@ -185,6 +197,10 @@ pub struct JoinTokenResponse {
     pub room_name: String,
     pub identity: String,
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_preset: Option<JoinAudioPreset>,
     #[serde(default)]
     pub allow_screen_share: bool,
     #[serde(default)]

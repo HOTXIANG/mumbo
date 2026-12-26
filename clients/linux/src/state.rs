@@ -5406,6 +5406,21 @@ impl MumboSessionState {
             let _ = self.force_release_ptt(PttReleaseReason::MutedOrDeafened);
         }
         self.voice.set_muted(next)?;
+        // Muting stopped transmission. Resume only on the current ready
+        // voice-activity session; PTT still requires another key press.
+        if !next
+            && !self.voice.is_muted()
+            && !self.voice.is_deafened()
+            && self.transmit_mode == TransmitMode::VoiceActivity
+            && self.switch_status.phase == ChannelSwitchPhase::Ready
+            && matches!(
+                self.voice.connection_state(),
+                VoiceConnectionState::Connected { .. }
+            )
+        {
+            self.voice.set_transmitting(true)?;
+            self.sync_local_speaking_context();
+        }
         Ok(self.voice.is_muted())
     }
 
@@ -6541,6 +6556,7 @@ mod tests {
         assert!(session.toggle_mute().expect("mute"));
         assert!(!session.is_transmitting());
         assert!(!session.toggle_mute().expect("unmute"));
+        assert!(!session.is_transmitting());
 
         // Disconnect forces PTT release.
         session
@@ -6727,6 +6743,8 @@ mod tests {
             room_name: "mumbo-ch-1".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
             allow_screen_share: true,
             allow_video: true,
             e2ee_enabled: false,
@@ -6846,6 +6864,8 @@ mod tests {
             room_name: room.to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
             allow_screen_share: true,
             allow_video: true,
             e2ee_enabled: false,
@@ -6965,6 +6985,8 @@ mod tests {
             room_name: "mumbo-studio-a".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
             allow_screen_share: true,
             allow_video: true,
             e2ee_enabled: false,
@@ -7052,6 +7074,8 @@ mod tests {
             room_name: "mumbo-studio".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
             allow_screen_share: true,
             allow_video: true,
             e2ee_enabled: false,
@@ -8606,6 +8630,8 @@ mod join_latency_tests {
             room_name: "mumbo-ch-1".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
             allow_screen_share: true,
             allow_video: true,
             e2ee_enabled: false,
@@ -8653,6 +8679,10 @@ mod join_latency_tests {
             .expect("voice activity enables transmit"));
         assert!(session.snapshot().is_transmitting);
         assert!(session.last_join_timing().mic_publish_ms.is_some());
+        assert!(session.toggle_mute().expect("mute"));
+        assert!(!session.snapshot().is_transmitting);
+        assert!(!session.toggle_mute().expect("unmute"));
+        assert!(session.snapshot().is_transmitting);
     }
 
     #[test]
@@ -8727,6 +8757,8 @@ mod join_latency_tests {
             room_name: "mumbo-ch-1".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
             allow_screen_share: true,
             allow_video: true,
             e2ee_enabled: false,

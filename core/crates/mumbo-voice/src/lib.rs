@@ -25,6 +25,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 pub mod channel_switch;
+#[cfg(any(feature = "livekit", test))]
+mod uplink;
 
 pub use mumbo_core::channel_switch::{
     ChannelSwitchAck, ChannelSwitchError, ChannelSwitchPayload, ChannelSwitchValidator,
@@ -174,9 +176,9 @@ impl AudioProfilePreset {
     /// the profile default; otherwise allows adjustment up to `510_000` bps.
     pub fn policy_max_bitrate_bps(&self) -> u64 {
         let clamped = self.clamped_bitrate_bps();
-        if self.profile == AudioProfile::LowBandwidth
-            || clamped < self.profile.preset().max_bitrate_bps
-        {
+        if self.profile == AudioProfile::LowBandwidth {
+            MIN_OPUS_BITRATE_BPS
+        } else if clamped < self.profile.preset().max_bitrate_bps {
             clamped
         } else {
             MAX_OPUS_BITRATE_BPS

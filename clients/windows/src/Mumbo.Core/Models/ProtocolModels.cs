@@ -110,6 +110,20 @@ public sealed record JoinTokenRequest(
     [property: JsonPropertyName("display_name")] string DisplayName = "",
     [property: JsonPropertyName("metadata")] string Metadata = "");
 
+/// <summary>Room audio policy as received from the control plane and passed to mumbo-voice.</summary>
+public sealed record AudioProfilePreset(
+    [property: JsonPropertyName("profile")] string Profile,
+    [property: JsonPropertyName("max_bitrate_bps")] uint MaxBitrateBps,
+    [property: JsonPropertyName("stereo")] bool Stereo,
+    [property: JsonPropertyName("dtx")] bool Dtx,
+    [property: JsonPropertyName("red")] bool Red,
+    [property: JsonPropertyName("in_band_fec")] bool InBandFec = true,
+    [property: JsonPropertyName("sample_rate_hz")] uint SampleRateHz = 48_000,
+    [property: JsonPropertyName("recommended_aec")] bool RecommendedAec = false,
+    [property: JsonPropertyName("recommended_ns")] bool RecommendedNs = false,
+    [property: JsonPropertyName("recommended_agc")] bool RecommendedAgc = false,
+    [property: JsonPropertyName("noise_cancellation_mode")] string NoiseCancellationMode = "");
+
 /// <summary>Response payload from POST /api/v1/channels/{id}/token.</summary>
 public sealed record JoinTokenResponse(
     [property: JsonPropertyName("url")] string Url,
@@ -122,7 +136,9 @@ public sealed record JoinTokenResponse(
     [property: JsonPropertyName("e2ee_enabled")] bool E2eeEnabled = false,
     [property: JsonPropertyName("e2ee_mode")] string E2eeMode = "none",
     [property: JsonPropertyName("allow_screen_share")] bool AllowScreenShare = false,
-    [property: JsonPropertyName("allow_video")] bool AllowVideo = false);
+    [property: JsonPropertyName("allow_video")] bool AllowVideo = false,
+    [property: JsonPropertyName("audio_profile")] string? AudioProfile = null,
+    [property: JsonPropertyName("audio_preset")] AudioProfilePreset? AudioPreset = null);
 
 /// <summary>Error detail inside <see cref="ApiErrorEnvelope"/>.</summary>
 public sealed record ApiErrorDetail(
