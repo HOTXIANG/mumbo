@@ -205,6 +205,15 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Optional callback returning already-cached <c>.original</c> bytes for Copy Image menu actions.</summary>
     public Func<string, byte[]?>? OriginalAttachmentBytesProvider { get; set; }
 
+    /// <summary>Optional callback downloading/caching Live Photo companion video (<c>variant=live_video</c>).</summary>
+    public Func<string, CancellationToken, Task<string?>>? LoadLiveVideoFileAsync { get; set; }
+
+    /// <summary>Optional callback computing mute-by-default policy for Live Photo playback.</summary>
+    public Func<bool, bool>? ShouldMuteLivePhotoByDefault { get; set; }
+
+    /// <summary>Optional callback returning the server's parsed retention policy for expired-media captions.</summary>
+    public Func<RetentionPolicyInfo?>? RetentionPolicyProvider { get; set; }
+
     /// <summary>Optional callback returning the current <c>.original</c> download state for an attachment ID.</summary>
     public Func<string, OriginalDownloadState>? OriginalDownloadStateProvider { get; set; }
 
@@ -949,7 +958,10 @@ public sealed partial class MessagesPane : UserControl
                     AttachmentMetadataProvider,
                     _animationsEnabled,
                     OriginalDownloadStateProvider,
-                    OriginalAttachmentBytesProvider);
+                    OriginalAttachmentBytesProvider,
+                    LoadLiveVideoFileAsync,
+                    ShouldMuteLivePhotoByDefault,
+                    RetentionPolicyProvider);
                 bool showSingleImageTail = attachmentIds!.Count == 1
                     && string.IsNullOrEmpty(message.Body)
                     && position is BubbleGroupPosition.Single or BubbleGroupPosition.Last;

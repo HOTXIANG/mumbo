@@ -11,6 +11,21 @@ namespace Mumbo.Core.Models;
 public sealed record HealthResponse(
     [property: JsonPropertyName("status")] string Status);
 
+/// <summary>Server retention policy metadata from GET /api/v1/server.</summary>
+public sealed record RetentionPolicyInfo(
+    [property: JsonPropertyName("message_retention_seconds")] long MessageRetentionSeconds,
+    [property: JsonPropertyName("attachment_retention_seconds")] long AttachmentRetentionSeconds,
+    [property: JsonPropertyName("max_retention_seconds")] long MaxRetentionSeconds)
+{
+    [JsonIgnore]
+    public int AttachmentRetentionDays =>
+        (int)Math.Max(1, Math.Round(Math.Max(0, AttachmentRetentionSeconds) / 86400.0));
+
+    [JsonIgnore]
+    public int MessageRetentionDays =>
+        (int)Math.Max(1, Math.Round(Math.Max(0, MessageRetentionSeconds) / 86400.0));
+}
+
 /// <summary>Response payload from GET /api/v1/server.</summary>
 public sealed record ServerInfo(
     [property: JsonPropertyName("name")] string Name,
@@ -19,7 +34,8 @@ public sealed record ServerInfo(
     [property: JsonPropertyName("livekit_url")] string LiveKitUrl,
     [property: JsonPropertyName("root_channel_id")] string RootChannelId,
     [property: JsonPropertyName("channel_count")] int ChannelCount,
-    [property: JsonPropertyName("server_loopback_enabled")] bool? ServerLoopbackEnabled = null);
+    [property: JsonPropertyName("server_loopback_enabled")] bool? ServerLoopbackEnabled = null,
+    [property: JsonPropertyName("retention_policy")] RetentionPolicyInfo? RetentionPolicy = null);
 
 /// <summary>Channel model matching protocol/openapi.yaml and core/mumbo-core.</summary>
 public sealed record Channel(
@@ -215,17 +231,20 @@ public sealed record ChatMessage(
     string? ClientMsgId = null,
     long? Seq = null);
 
-/// <summary>Image attachment download variant matching <c>protocol/openapi.yaml</c>.</summary>
+/// <summary>Image/Live Photo attachment download variant matching <c>protocol/openapi.yaml</c>.</summary>
 public enum AttachmentVariant
 {
     Original = 0,
     Thumb = 1,
+    LiveVideo = 2,
 }
 
 /// <summary>Upload limits, MIME allowlist, and ID validation helpers matching <c>protocol/openapi.yaml</c>.</summary>
 public static class AttachmentUploadLimits
 {
     public const int MaxUploadBytes = 10 * 1024 * 1024; // 10 MiB
+    public const int MaxLiveVideoBytes = 15 * 1024 * 1024; // 15 MiB
+    public const int MaxLiveVideoDurationMs = 6000;
     public const int MaxImageDimension = 2048;
     public const double DefaultJpegQuality = 0.82;
     public const int MaxAttachmentsPerMessage = 10;
@@ -240,9 +259,17 @@ public static class AttachmentUploadLimits
             "image/webp",
         };
 
+    public static IReadOnlySet<string> AllowedLiveVideoMimeTypes { get; } =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "video/mp4",
+            "video/quicktime",
+        };
+
     public static string ToWireName(this AttachmentVariant variant) => variant switch
     {
         AttachmentVariant.Thumb => "thumb",
+        AttachmentVariant.LiveVideo => "live_video",
         _ => "original",
     };
 
@@ -264,6 +291,23 @@ public static class AttachmentUploadLimits
         string normalized = NormalizeMimeType(mimeType);
         return normalized.Length > 0 && AllowedMimeTypes.Contains(normalized);
     }
+
+    public static bool IsAllowedLiveVideoMimeType(string? mimeType)
+    {
+        string normalized = NormalizeMimeType(mimeType);
+        return normalized.Length > 0 && AllowedLiveVideoMimeTypes.Contains(normalized);
+    }
+
+    /// <summary>
+    /// Validates MIME type strictly for the requested variant:
+    /// <see cref="AttachmentVariant.LiveVideo"/> accepts only <c>video/mp4</c> and <c>video/quicktime</c>;
+    /// image variants accept only <c>image/jpeg</c>, <c>image/png</c>, <c>image/gif</c>, and <c>image/webp</c>.
+    /// SVG and HTML are always rejected.
+    /// </summary>
+    public static bool IsAllowedMimeType(string? mimeType, AttachmentVariant variant) =>
+        variant == AttachmentVariant.LiveVideo
+            ? IsAllowedLiveVideoMimeType(mimeType)
+            : IsAllowedMimeType(mimeType);
 
     /// <summary>Strictly validates an attachment ID matches <c>^att_[0-9a-f]{32}$</c> (no trailing newline).</summary>
     public static bool IsValidAttachmentId(string? id)
@@ -304,7 +348,7 @@ public static class AttachmentUploadLimits
     }
 }
 
-/// <summary>Response payload from POST /api/v1/attachments.</summary>
+/// <summary>Response payload from POST /api/v1/attachments and PUT /api/v1/attachments/{id}/live-video.</summary>
 public sealed record AttachmentResponse(
     [property: JsonPropertyName("id")] string Id,
     [property: JsonPropertyName("mime_type")] string MimeType,
@@ -314,20 +358,74 @@ public sealed record AttachmentResponse(
     [property: JsonPropertyName("url")] string Url,
     [property: JsonPropertyName("thumb_url")] string ThumbUrl,
     [property: JsonPropertyName("created_at")] string CreatedAt,
-    [property: JsonPropertyName("expires_at")] string? ExpiresAt = null);
+    [property: JsonPropertyName("expires_at")] string? ExpiresAt = null,
+    [property: JsonPropertyName("encrypted")] bool Encrypted = false,
+    [property: JsonPropertyName("is_hdr")] bool IsHdr = false,
+    [property: JsonPropertyName("hdr_format")] string? HdrFormat = null,
+    [property: JsonPropertyName("media_kind")] string? MediaKind = null,
+    [property: JsonPropertyName("live_video_mime_type")] string? LiveVideoMimeType = null,
+    [property: JsonPropertyName("live_video_size_bytes")] long? LiveVideoSizeBytes = null,
+    [property: JsonPropertyName("live_video_etag")] string? LiveVideoETag = null,
+    [property: JsonPropertyName("live_video_duration_ms")] long? LiveVideoDurationMs = null,
+    [property: JsonPropertyName("live_video_url")] string? LiveVideoUrl = null)
+{
+    [JsonIgnore]
+    public bool IsHdrEnabled => !Encrypted && IsHdr;
+
+    [JsonIgnore]
+    public bool IsLivePhoto =>
+        !Encrypted
+        && (string.Equals(MediaKind, "live_photo", StringComparison.OrdinalIgnoreCase)
+            || !string.IsNullOrWhiteSpace(LiveVideoUrl));
+}
 
 /// <summary>Result returned from GET /api/v1/attachments/{id}.</summary>
 public sealed record AttachmentDownloadResult(
     bool IsNotModified,
     byte[]? Data = null,
     string? MimeType = null,
-    string? ETag = null)
+    string? ETag = null,
+    bool IsPartialContent = false,
+    string? ContentRange = null,
+    string? AcceptRanges = null,
+    long? TotalLength = null,
+    bool IsExpired = false)
 {
     public static AttachmentDownloadResult NotModified(string? eTag = null) =>
         new(IsNotModified: true, Data: null, MimeType: null, ETag: eTag);
 
-    public static AttachmentDownloadResult FromData(byte[] data, string mimeType, string? eTag = null) =>
-        new(IsNotModified: false, Data: data, MimeType: mimeType, ETag: eTag);
+    public static AttachmentDownloadResult FromData(
+        byte[] data,
+        string mimeType,
+        string? eTag = null,
+        string? acceptRanges = null) =>
+        new(
+            IsNotModified: false,
+            Data: data,
+            MimeType: mimeType,
+            ETag: eTag,
+            IsPartialContent: false,
+            AcceptRanges: acceptRanges);
+
+    public static AttachmentDownloadResult Partial(
+        byte[] data,
+        string mimeType,
+        string? eTag = null,
+        string? contentRange = null,
+        string? acceptRanges = null,
+        long? totalLength = null) =>
+        new(
+            IsNotModified: false,
+            Data: data,
+            MimeType: mimeType,
+            ETag: eTag,
+            IsPartialContent: true,
+            ContentRange: contentRange,
+            AcceptRanges: acceptRanges,
+            TotalLength: totalLength);
+
+    public static AttachmentDownloadResult Expired() =>
+        new(IsNotModified: false, Data: null, MimeType: null, ETag: null, IsExpired: true);
 }
 
 /// <summary>Request payload for POST /api/v1/channels/{id}/messages.</summary>

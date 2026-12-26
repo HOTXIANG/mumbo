@@ -232,6 +232,11 @@ public sealed partial class MainWindow : Window
         MessagesPane.OriginalDownloadStateProvider = _session.GetOriginalDownloadState;
         MessagesPane.OriginalAttachmentBytesProvider = id =>
             _session.TryGetCachedAttachmentOriginal(id, out byte[]? data) ? data : null;
+        MessagesPane.LoadLiveVideoFileAsync = (id, ct) =>
+            _session.LoadLiveVideoFileAsync(id, ct);
+        MessagesPane.ShouldMuteLivePhotoByDefault = isHover =>
+            _session.ShouldMuteLivePhotoByDefault(isHover);
+        MessagesPane.RetentionPolicyProvider = () => _session.ServerInfo?.RetentionPolicy;
         MessagesPane.ReadReceiptCaptionProvider = msg =>
         {
             int readers = _session.GetChannelReadReceiptCount(msg.ChannelId, msg.Id, msg.Seq);
@@ -306,6 +311,9 @@ public sealed partial class MainWindow : Window
         MessagesPane.EnqueueAttachmentOriginalRequested -= MessagesPane_EnqueueAttachmentOriginalRequested;
         MessagesPane.SenderProfileRequested -= MessagesPane_SenderProfileRequested;
         MessagesPane.OriginalAttachmentBytesProvider = null;
+        MessagesPane.LoadLiveVideoFileAsync = null;
+        MessagesPane.ShouldMuteLivePhotoByDefault = null;
+        MessagesPane.RetentionPolicyProvider = null;
         MessagesPane.WindowHandleProvider = null;
         MessagesPane.UploadAttachmentAsync = null;
         MessagesPane.LoadAttachmentBytesAsync = null;
@@ -2117,6 +2125,7 @@ public sealed partial class MainWindow : Window
 
         switch (QuickLookOpenGate.Evaluate(initialState))
         {
+            case QuickLookOpenGateDecision.BlockedExpired:
             case QuickLookOpenGateDecision.BlockedDownloading:
                 return;
 
@@ -2164,7 +2173,11 @@ public sealed partial class MainWindow : Window
                 originBounds: request.OriginBounds,
                 preloadedBytesProvider: id => _session.TryGetCachedAttachmentOriginal(id, out byte[]? data) ? data : null,
                 dimensionsProvider: _session.ResolveAttachmentDimensions,
-                preloadedFilePathProvider: id => _session.TryGetCachedAttachmentOriginalPath(id, out string? path) ? path : null);
+                preloadedFilePathProvider: id => _session.TryGetCachedAttachmentOriginalPath(id, out string? path) ? path : null,
+                loadLiveVideoFileAsync: (id, ct) => _session.LoadLiveVideoFileAsync(id, ct),
+                shouldMuteLivePhotoByDefault: () => _session.ShouldMuteLivePhotoByDefault(isHoverTriggered: false),
+                retentionPolicyProvider: () => _session.ServerInfo?.RetentionPolicy,
+                originalStateProvider: _session.GetOriginalDownloadState);
             await ShowDialogSafeAsync(dialog);
         }
         finally

@@ -2992,9 +2992,184 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         return uploaded;
     }
 
+    /// <summary>Gets whether a voice call session is currently active or connecting.</summary>
+    public bool IsVoiceCallActive =>
+        VoiceState is VoiceConnectionState.Connected
+            or VoiceConnectionState.Connecting
+            or VoiceConnectionState.Reconnecting;
+
     /// <summary>
-    /// Downloads an authenticated attachment variant (<c>thumb</c> or <c>original</c>),
+    /// Computes whether Live Photo playback should start muted by default
+    /// (always muted during an active voice call, when deafened, or on hover preview).
+    /// </summary>
+    public bool ShouldMuteLivePhotoByDefault(bool isHoverTriggered = true) =>
+        LivePhotoPlaybackAudioPolicy.ShouldDefaultMuted(IsVoiceCallActive, IsDeafened, isHoverTriggered);
+
+    /// <summary>
+    /// Uploads a Live Photo companion video (<c>video/mp4</c> or <c>video/quicktime</c>) for an existing
+    /// attachment using the in-memory channel join JWT without logging IDs, peer identities, URLs, or tokens.
+    /// </summary>
+    public async Task<AttachmentResponse> UploadPendingLiveVideoAsync(
+        string attachmentId,
+        byte[] data,
+        string mimeType,
+        CancellationToken cancellationToken = default)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
+        }
+
+        MumboApiClient client = RequireClient();
+        string token = RequireJoinToken();
+        string serverKey = client.BaseUri.AbsoluteUri;
+        string identity = _activeBookmark?.Identity ?? string.Empty;
+
+        try
+        {
+            AttachmentResponse updated = await client.UploadAttachmentLiveVideoAsync(
+                attachmentId: attachmentId,
+                data: data,
+                mimeType: mimeType,
+                bearerToken: token,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            RememberAttachmentMetadata(updated);
+            return updated;
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Downloads a Live Photo companion video (<c>variant=live_video</c>) into the bounded
+    /// <c>0700</c>/<c>0600</c> temp-disk cache (cleared on channel/server/identity switch &amp; dispose).
+    /// Transitions <c>410 Gone</c> to terminal expired state without logging or toasts.
+    /// </summary>
+    public async Task<string?> LoadLiveVideoFileAsync(
+        string attachmentId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
+        }
+
+        long epoch = Volatile.Read(ref _attachmentSessionEpoch);
+        MumboApiClient? client = _apiClient;
+        string? token = GetActiveJoinToken();
+        string serverKey = client?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+        string identity = _activeBookmark?.Identity ?? string.Empty;
+
+        if (_attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity).IsExpired)
+        {
+            throw new MumboApiException(
+                System.Net.HttpStatusCode.Gone,
+                "attachment_expired",
+                ExpiredMediaLabel.EnglishTitle);
+        }
+
+        string? cachedPath = _attachmentCache.GetCachedLiveVideoFilePath(attachmentId, serverKey, identity);
+        if (!string.IsNullOrEmpty(cachedPath))
+        {
+            return cachedPath;
+        }
+
+        if (client is null || string.IsNullOrEmpty(token))
+        {
+            throw new InvalidOperationException("Join a channel to load Live Photo video.");
+        }
+
+        AttachmentDownloadResult result;
+        try
+        {
+            result = await client.DownloadAttachmentAsync(
+                attachmentId: attachmentId,
+                bearerToken: token,
+                variant: AttachmentVariant.LiveVideo,
+                ifNoneMatch: null,
+                maxResponseBytes: AttachmentUploadLimits.MaxLiveVideoBytes,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            throw;
+        }
+
+        if (result.Data is null || result.Data.Length == 0 || string.IsNullOrWhiteSpace(result.MimeType))
+        {
+            throw new InvalidDataException("Live Photo video download returned empty data.");
+        }
+
+        if (Volatile.Read(ref _attachmentSessionEpoch) != epoch)
+        {
+            return null;
+        }
+
+        return _attachmentCache.StoreLiveVideoFile(
+            attachmentId,
+            result.Data,
+            result.MimeType,
+            serverUrl: serverKey,
+            identity: identity);
+    }
+
+    /// <summary>
+    /// Downloads a byte range of a Live Photo companion video (<c>variant=live_video</c>)
+    /// preserving HTTP <c>206 Partial Content</c> metadata and handling <c>410 Gone</c> cleanly.
+    /// </summary>
+    public async Task<AttachmentDownloadResult> LoadLiveVideoRangeAsync(
+        string attachmentId,
+        string? rangeHeader = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
+        }
+
+        MumboApiClient? client = _apiClient;
+        string? token = GetActiveJoinToken();
+        string serverKey = client?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+        string identity = _activeBookmark?.Identity ?? string.Empty;
+
+        if (_attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity).IsExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            return AttachmentDownloadResult.Expired();
+        }
+
+        if (client is null || string.IsNullOrEmpty(token))
+        {
+            throw new InvalidOperationException("Join a channel to load Live Photo video.");
+        }
+
+        try
+        {
+            return await client.DownloadAttachmentAsync(
+                attachmentId: attachmentId,
+                bearerToken: token,
+                variant: AttachmentVariant.LiveVideo,
+                ifNoneMatch: null,
+                maxResponseBytes: AttachmentUploadLimits.MaxLiveVideoBytes,
+                cancellationToken: cancellationToken,
+                rangeHeader: rangeHeader).ConfigureAwait(false);
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            return AttachmentDownloadResult.Expired();
+        }
+    }
+
+    /// <summary>
+    /// Downloads an authenticated attachment variant (<c>thumb</c>, <c>original</c>, or <c>live_video</c>),
     /// reusing <see cref="MumboAttachmentCache"/> with <c>If-None-Match</c> ETag revalidation.
+    /// Maps <c>410 Gone</c> (<c>attachment_expired</c>) to terminal expired state without toast spam or secret logging.
     /// </summary>
     public async Task<byte[]> LoadAttachmentBytesAsync(
         string attachmentId,
@@ -3012,12 +3187,22 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         string serverKey = client?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
         string identity = _activeBookmark?.Identity ?? string.Empty;
 
-        bool hasCached = _attachmentCache.TryGet(
-            attachmentId,
-            variant,
-            out CachedAttachmentEntry? cached,
-            serverUrl: serverKey,
-            identity: identity);
+        if (_attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity).IsExpired)
+        {
+            throw new MumboApiException(
+                System.Net.HttpStatusCode.Gone,
+                "attachment_expired",
+                ExpiredMediaLabel.EnglishTitle);
+        }
+
+        CachedAttachmentEntry? cached = null;
+        bool hasCached = variant != AttachmentVariant.LiveVideo
+            && _attachmentCache.TryGet(
+                attachmentId,
+                variant,
+                out cached,
+                serverUrl: serverKey,
+                identity: identity);
 
         if (client is null || string.IsNullOrEmpty(token))
         {
@@ -3029,27 +3214,36 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             throw new InvalidOperationException("Join a channel to load image attachments.");
         }
 
-        AttachmentDownloadResult result = await client.DownloadAttachmentAsync(
-            attachmentId: attachmentId,
-            bearerToken: token,
-            variant: variant,
-            ifNoneMatch: hasCached ? cached?.ETag : null,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
-
-        if (result.IsNotModified)
+        AttachmentDownloadResult result;
+        try
         {
-            if (hasCached && cached is not null)
-            {
-                return cached.Data;
-            }
-
-            // Server returned 304 without a local entry; refetch unconditionally once.
             result = await client.DownloadAttachmentAsync(
                 attachmentId: attachmentId,
                 bearerToken: token,
                 variant: variant,
-                ifNoneMatch: null,
+                ifNoneMatch: hasCached ? cached?.ETag : null,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (result.IsNotModified)
+            {
+                if (hasCached && cached is not null)
+                {
+                    return cached.Data;
+                }
+
+                // Server returned 304 without a local entry; refetch unconditionally once.
+                result = await client.DownloadAttachmentAsync(
+                    attachmentId: attachmentId,
+                    bearerToken: token,
+                    variant: variant,
+                    ifNoneMatch: null,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            _attachmentCache.MarkExpired(attachmentId, serverKey, identity);
+            throw;
         }
 
         if (result.Data is null || string.IsNullOrWhiteSpace(result.MimeType))
@@ -3057,7 +3251,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             throw new InvalidDataException("Attachment download returned empty data.");
         }
 
-        if (Volatile.Read(ref _attachmentSessionEpoch) == epoch)
+        if (variant != AttachmentVariant.LiveVideo && Volatile.Read(ref _attachmentSessionEpoch) == epoch)
         {
             _attachmentCache.Set(
                 attachmentId,

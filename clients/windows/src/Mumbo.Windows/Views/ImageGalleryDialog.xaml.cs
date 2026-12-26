@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Models;
+using Mumbo.Core.Services;
 using Mumbo.Windows.Services;
 
 namespace Mumbo.Windows.Views;
@@ -25,13 +26,22 @@ public sealed partial class ImageGalleryDialog : ContentDialog
     private readonly Func<string, byte[]?>? _preloadedBytesProvider;
     private readonly Func<string, string?>? _preloadedFilePathProvider;
     private readonly Func<string, (int Width, int Height)?>? _dimensionsProvider;
+    private readonly Func<string, CancellationToken, Task<string?>>? _loadLiveVideoFileAsync;
+    private readonly Func<bool>? _shouldMuteLivePhotoByDefault;
+    private readonly Func<RetentionPolicyInfo?>? _retentionPolicyProvider;
+    private readonly Func<string, OriginalDownloadState>? _originalStateProvider;
     private readonly global::Windows.Foundation.Rect? _originBounds;
     private readonly Action? _onCleanup;
     private readonly Dictionary<string, BitmapImage> _loadedImages = new(StringComparer.Ordinal);
     private readonly HashSet<string> _failedIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _expiredIds = new(StringComparer.Ordinal);
     private readonly List<byte[]> _ephemeralBuffers = new();
 
     private CancellationTokenSource? _loadCts;
+    private CancellationTokenSource? _liveVideoCts;
+    private global::Windows.Media.Playback.MediaPlayer? _liveMediaPlayer;
+    private global::Windows.Media.Core.MediaSource? _liveMediaSource;
+    private LivePhotoPlaybackState _livePlaybackState;
     private int _currentIndex;
     private bool _cleanedUp;
     private bool _isClosing;
@@ -46,7 +56,11 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         global::Windows.Foundation.Rect? originBounds = null,
         Func<string, byte[]?>? preloadedBytesProvider = null,
         Func<string, (int Width, int Height)?>? dimensionsProvider = null,
-        Func<string, string?>? preloadedFilePathProvider = null)
+        Func<string, string?>? preloadedFilePathProvider = null,
+        Func<string, CancellationToken, Task<string?>>? loadLiveVideoFileAsync = null,
+        Func<bool>? shouldMuteLivePhotoByDefault = null,
+        Func<RetentionPolicyInfo?>? retentionPolicyProvider = null,
+        Func<string, OriginalDownloadState>? originalStateProvider = null)
     {
         ArgumentNullException.ThrowIfNull(attachmentIds);
         ArgumentNullException.ThrowIfNull(metadataProvider);
@@ -59,6 +73,10 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         _preloadedBytesProvider = preloadedBytesProvider;
         _preloadedFilePathProvider = preloadedFilePathProvider;
         _dimensionsProvider = dimensionsProvider;
+        _loadLiveVideoFileAsync = loadLiveVideoFileAsync;
+        _shouldMuteLivePhotoByDefault = shouldMuteLivePhotoByDefault;
+        _retentionPolicyProvider = retentionPolicyProvider;
+        _originalStateProvider = originalStateProvider;
         _onCleanup = onCleanup;
         _originBounds = originBounds;
 
@@ -165,11 +183,53 @@ public sealed partial class ImageGalleryDialog : ContentDialog
 
     private async void RetryButton_Click(object sender, RoutedEventArgs e)
     {
-        if (CurrentAttachmentId is string id)
+        if (CurrentAttachmentId is string id && !_expiredIds.Contains(id))
         {
             _failedIds.Remove(id);
             await LoadCurrentImageAsync(id);
         }
+    }
+
+    private void LiveReplayButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (CurrentAttachmentId is not string id || _expiredIds.Contains(id))
+        {
+            return;
+        }
+
+        if (_liveMediaPlayer is not null)
+        {
+            try
+            {
+                _liveMediaPlayer.PlaybackSession.Position = TimeSpan.Zero;
+                _liveMediaPlayer.Play();
+                return;
+            }
+            catch
+            {
+            }
+        }
+
+        StartLiveVideoPlaybackIfApplicable(id);
+    }
+
+    private void LiveAudioToggleButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_livePlaybackState.IsPlaying || _liveMediaPlayer is null)
+        {
+            return;
+        }
+
+        _livePlaybackState.ToggleAudio();
+        try
+        {
+            _liveMediaPlayer.IsMuted = _livePlaybackState.IsMuted;
+        }
+        catch
+        {
+        }
+
+        UpdateLiveControlsVisual();
     }
 
     private void ImageStage_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
@@ -274,6 +334,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
             return;
         }
 
+        StopLiveVideoPlayback();
         _currentIndex = PhotoStackMath.ClampIndex(next, _attachmentIds.Count);
         ZoomScrollViewer.ChangeView(0.0, 0.0, 1.0f, disableAnimation: true);
         ApplyStableDimensionsForCurrentImage();
@@ -299,12 +360,30 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         NextButton.IsEnabled = _currentIndex < _attachmentIds.Count - 1;
         NextButton.Opacity = _currentIndex < _attachmentIds.Count - 1 ? 0.9 : 0.25;
 
-        if (CurrentAttachmentId is string id && _metadataProvider(id) is AttachmentResponse meta)
+        if (CurrentAttachmentId is string id)
         {
-            MetadataText.Text = $"{meta.Width} × {meta.Height} · {AttachmentUploadLimits.FormatFileSize(meta.SizeBytes)}";
+            bool isExpired = _expiredIds.Contains(id) || (_originalStateProvider?.Invoke(id).IsExpired ?? false);
+            AttachmentResponse? meta = _metadataProvider(id);
+            MediaBadgeVisibility badges = MediaBadgeVisibility.Compute(meta, isExpired);
+            GalleryLiveBadge.Visibility = badges.ShowLiveBadge ? Visibility.Visible : Visibility.Collapsed;
+            GalleryHdrBadge.Visibility = badges.ShowHdrBadge ? Visibility.Visible : Visibility.Collapsed;
+            LiveReplayButton.Visibility = badges.ShowLiveBadge && _loadLiveVideoFileAsync is not null
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+            LiveAudioToggleButton.Visibility = badges.ShowLiveBadge && _livePlaybackState.IsPlaying
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+
+            MetadataText.Text = meta is not null
+                ? $"{meta.Width} × {meta.Height} · {AttachmentUploadLimits.FormatFileSize(meta.SizeBytes)}"
+                : string.Empty;
         }
         else
         {
+            GalleryLiveBadge.Visibility = Visibility.Collapsed;
+            GalleryHdrBadge.Visibility = Visibility.Collapsed;
+            LiveReplayButton.Visibility = Visibility.Collapsed;
+            LiveAudioToggleButton.Visibility = Visibility.Collapsed;
             MetadataText.Text = string.Empty;
         }
     }
@@ -342,19 +421,29 @@ public sealed partial class ImageGalleryDialog : ContentDialog
 
     private async Task LoadCurrentImageAsync(string attachmentId)
     {
+        if (_expiredIds.Contains(attachmentId) || (_originalStateProvider?.Invoke(attachmentId).IsExpired ?? false))
+        {
+            _expiredIds.Add(attachmentId);
+            ShowExpiredPlaceholder();
+            return;
+        }
+
         if (_loadedImages.TryGetValue(attachmentId, out BitmapImage? cached))
         {
             ShowImage(cached);
+            StartLiveVideoPlaybackIfApplicable(attachmentId);
             return;
         }
 
         CancelActiveLoad();
+        StopLiveVideoPlayback();
         var cts = new CancellationTokenSource();
         _loadCts = cts;
 
         _failedIds.Remove(attachmentId);
         GalleryImage.Source = null;
         ErrorPanel.Visibility = Visibility.Collapsed;
+        ExpiredPlaceholderPanel.Visibility = Visibility.Collapsed;
 
         byte[]? preloaded = _preloadedBytesProvider?.Invoke(attachmentId);
         if (preloaded is { Length: > 0 })
@@ -368,6 +457,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
                     if (string.Equals(CurrentAttachmentId, attachmentId, StringComparison.Ordinal))
                     {
                         ShowImage(preBitmap);
+                        StartLiveVideoPlaybackIfApplicable(attachmentId);
                     }
                 }
 
@@ -398,6 +488,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
                         if (string.Equals(CurrentAttachmentId, attachmentId, StringComparison.Ordinal))
                         {
                             ShowImage(diskBitmap);
+                            StartLiveVideoPlaybackIfApplicable(attachmentId);
                         }
 
                         return;
@@ -436,11 +527,23 @@ public sealed partial class ImageGalleryDialog : ContentDialog
             if (string.Equals(CurrentAttachmentId, attachmentId, StringComparison.Ordinal))
             {
                 ShowImage(bitmap);
+                StartLiveVideoPlaybackIfApplicable(attachmentId);
             }
         }
         catch (OperationCanceledException)
         {
             // Superseded by image switch or dialog close.
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            if (!cts.IsCancellationRequested && !_cleanedUp)
+            {
+                _expiredIds.Add(attachmentId);
+                if (string.Equals(CurrentAttachmentId, attachmentId, StringComparison.Ordinal))
+                {
+                    ShowExpiredPlaceholder();
+                }
+            }
         }
         catch (Exception)
         {
@@ -469,19 +572,261 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         LoadingRing.IsActive = false;
         LoadingRing.Visibility = Visibility.Collapsed;
         ErrorPanel.Visibility = Visibility.Collapsed;
+        ExpiredPlaceholderPanel.Visibility = Visibility.Collapsed;
         GalleryImage.Source = bitmap;
         ZoomEdgeOverlay.HasContent = true;
         ZoomEdgeOverlay.Refresh();
+    }
+
+    private void ShowExpiredPlaceholder()
+    {
+        StopLiveVideoPlayback();
+        LoadingRing.IsActive = false;
+        LoadingRing.Visibility = Visibility.Collapsed;
+        ErrorPanel.Visibility = Visibility.Collapsed;
+        GalleryImage.Source = null;
+        ZoomEdgeOverlay.HasContent = false;
+        GalleryLiveBadge.Visibility = Visibility.Collapsed;
+        GalleryHdrBadge.Visibility = Visibility.Collapsed;
+        LiveReplayButton.Visibility = Visibility.Collapsed;
+        LiveAudioToggleButton.Visibility = Visibility.Collapsed;
+
+        string title = ExpiredMediaLabel.FormatTitle();
+        ExpiredPlaceholderTitle.Text = title;
+        string? retentionCaption = ExpiredMediaLabel.FormatRetentionCaption(_retentionPolicyProvider?.Invoke());
+        if (!string.IsNullOrEmpty(retentionCaption))
+        {
+            ExpiredPlaceholderCaption.Text = retentionCaption;
+            ExpiredPlaceholderCaption.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            ExpiredPlaceholderCaption.Visibility = Visibility.Collapsed;
+        }
+
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ExpiredPlaceholderPanel, title);
+        ExpiredPlaceholderPanel.Visibility = Visibility.Visible;
     }
 
     private void ShowError(string message)
     {
         LoadingRing.IsActive = false;
         LoadingRing.Visibility = Visibility.Collapsed;
+        ExpiredPlaceholderPanel.Visibility = Visibility.Collapsed;
         GalleryImage.Source = null;
         ZoomEdgeOverlay.HasContent = false;
         ErrorText.Text = message;
         ErrorPanel.Visibility = Visibility.Visible;
+    }
+
+    private void StartLiveVideoPlaybackIfApplicable(string attachmentId)
+    {
+        if (_cleanedUp
+            || _isClosing
+            || _loadLiveVideoFileAsync is null
+            || _expiredIds.Contains(attachmentId))
+        {
+            return;
+        }
+
+        MediaBadgeVisibility badges = MediaBadgeVisibility.Compute(_metadataProvider(attachmentId), isExpired: false);
+        if (!badges.ShowLiveBadge)
+        {
+            return;
+        }
+
+        StopLiveVideoPlayback();
+        var cts = new CancellationTokenSource();
+        _liveVideoCts = cts;
+        _ = LoadAndPlayLiveVideoAsync(attachmentId, cts);
+    }
+
+    private async Task LoadAndPlayLiveVideoAsync(string attachmentId, CancellationTokenSource cts)
+    {
+        try
+        {
+            Func<string, CancellationToken, Task<string?>>? loader = _loadLiveVideoFileAsync;
+            if (loader is null)
+            {
+                return;
+            }
+
+            string? filePath = await loader(attachmentId, cts.Token);
+            if (cts.IsCancellationRequested
+                || _cleanedUp
+                || _isClosing
+                || string.IsNullOrEmpty(filePath)
+                || !File.Exists(filePath)
+                || !ReferenceEquals(_liveVideoCts, cts)
+                || !string.Equals(CurrentAttachmentId, attachmentId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            bool defaultMuted = _shouldMuteLivePhotoByDefault?.Invoke() ?? true;
+            _livePlaybackState.BeginPlayback(
+                isVoiceCallActive: defaultMuted,
+                isDeafened: false,
+                isHoverTriggered: false);
+
+            global::Windows.Media.Core.MediaSource? mediaSource = null;
+            global::Windows.Media.Playback.MediaPlayer? player = null;
+            try
+            {
+                mediaSource = global::Windows.Media.Core.MediaSource.CreateFromUri(
+                    MediaFileUriHelper.FromLocalPath(filePath));
+                player = new global::Windows.Media.Playback.MediaPlayer
+                {
+                    Source = mediaSource,
+                    IsLoopingEnabled = true,
+                    IsMuted = _livePlaybackState.IsMuted,
+                    AutoPlay = true,
+                };
+                GalleryLiveVideoPlayer.SetMediaPlayer(player);
+                GalleryLiveVideoPlayer.Visibility = Visibility.Visible;
+            }
+            catch
+            {
+                try
+                {
+                    GalleryLiveVideoPlayer.SetMediaPlayer(null);
+                    GalleryLiveVideoPlayer.Visibility = Visibility.Collapsed;
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    player?.Pause();
+                    if (player is not null)
+                    {
+                        player.Source = null;
+                    }
+
+                    player?.Dispose();
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    mediaSource?.Dispose();
+                }
+                catch
+                {
+                }
+
+                throw;
+            }
+
+            _liveMediaSource = mediaSource;
+            _liveMediaPlayer = player;
+            player.Play();
+            UpdateLiveControlsVisual();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (MumboApiException ex) when (ex.IsAttachmentExpired)
+        {
+            if (!_cleanedUp && !cts.IsCancellationRequested)
+            {
+                _expiredIds.Add(attachmentId);
+                if (string.Equals(CurrentAttachmentId, attachmentId, StringComparison.Ordinal))
+                {
+                    ShowExpiredPlaceholder();
+                }
+            }
+        }
+        catch
+        {
+            // Gracefully remain on HDR/SDR still image if codec or playback pipeline fails.
+            if (ReferenceEquals(_liveVideoCts, cts))
+            {
+                StopLiveVideoPlayback();
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_liveVideoCts, cts))
+            {
+                _liveVideoCts = null;
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private void UpdateLiveControlsVisual()
+    {
+        bool isPlaying = _livePlaybackState.IsPlaying;
+        bool isMuted = _livePlaybackState.IsMuted;
+        LiveAudioToggleIcon.Glyph = isMuted ? "\uE74F" : "\uE767";
+        string label = isMuted ? "Unmute Live Photo" : "Mute Live Photo";
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(LiveAudioToggleButton, label);
+        ToolTipService.SetToolTip(LiveAudioToggleButton, label);
+        LiveAudioToggleButton.Visibility = isPlaying ? Visibility.Visible : Visibility.Collapsed;
+        GalleryLiveBadgeIcon.Glyph = isPlaying ? "\uE768" : "\uE91F";
+    }
+
+    private void StopLiveVideoPlayback()
+    {
+        CancellationTokenSource? cts = _liveVideoCts;
+        _liveVideoCts = null;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        global::Windows.Media.Playback.MediaPlayer? player = _liveMediaPlayer;
+        global::Windows.Media.Core.MediaSource? source = _liveMediaSource;
+        _liveMediaPlayer = null;
+        _liveMediaSource = null;
+        _livePlaybackState.EndPlayback();
+
+        try
+        {
+            GalleryLiveVideoPlayer.Visibility = Visibility.Collapsed;
+            GalleryLiveVideoPlayer.SetMediaPlayer(null);
+        }
+        catch
+        {
+        }
+
+        if (player is not null)
+        {
+            try
+            {
+                player.Pause();
+                player.Source = null;
+                player.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        if (source is not null)
+        {
+            try
+            {
+                source.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        LiveAudioToggleButton.Visibility = Visibility.Collapsed;
+        GalleryLiveBadgeIcon.Glyph = "\uE91F";
     }
 
     private void CloseGallery()
@@ -575,11 +920,14 @@ public sealed partial class ImageGalleryDialog : ContentDialog
 
         _cleanedUp = true;
         CancelActiveLoad();
+        StopLiveVideoPlayback();
         LoadingRing.IsActive = false;
         LoadingRing.Visibility = Visibility.Collapsed;
+        ExpiredPlaceholderPanel.Visibility = Visibility.Collapsed;
         GalleryImage.Source = null;
         _loadedImages.Clear();
         _failedIds.Clear();
+        _expiredIds.Clear();
         foreach (byte[] buf in _ephemeralBuffers)
         {
             Array.Clear(buf, 0, buf.Length);
