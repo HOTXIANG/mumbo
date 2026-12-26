@@ -200,7 +200,16 @@ public sealed class SocialListPreferences
             }
 
             SocialEntry normalized = SocialEntry.Normalize(key, rawEntry);
-            if (!normalized.IsDefault)
+            if (normalized.IsDefault)
+            {
+                continue;
+            }
+
+            if (cleaned.TryGetValue(key, out SocialEntry? existing))
+            {
+                cleaned[key] = PreferEntry(existing, normalized);
+            }
+            else
             {
                 cleaned[key] = normalized;
             }
@@ -208,6 +217,22 @@ public sealed class SocialListPreferences
 
         _entries = cleaned;
         _schemaVersion = CurrentSchemaVersion;
+    }
+
+    private static SocialEntry PreferEntry(SocialEntry existing, SocialEntry candidate)
+    {
+        if (existing.UpdatedAtUtc.HasValue && candidate.UpdatedAtUtc.HasValue)
+        {
+            return candidate.UpdatedAtUtc.Value > existing.UpdatedAtUtc.Value ? candidate : existing;
+        }
+
+        if (candidate.UpdatedAtUtc.HasValue && !existing.UpdatedAtUtc.HasValue)
+        {
+            return candidate;
+        }
+
+        // Preserve the earlier entry deterministically when timestamps tie or are absent.
+        return existing;
     }
 
     public SocialEntry? GetEntry(string? userId)
@@ -469,10 +494,65 @@ public static class SocialListSerializer
 
         try
         {
-            SocialListPreferences? parsed = JsonSerializer.Deserialize<SocialListPreferences>(json, JsonOptions);
-            if (parsed is null)
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
             {
                 return SocialListPreferences.CreateEmpty();
+            }
+
+            var parsed = new SocialListPreferences();
+            if (TryGetPropertyAny(root, out JsonElement schemaEl, "schema_version", "schemaVersion")
+                && schemaEl.ValueKind == JsonValueKind.Number
+                && schemaEl.TryGetInt32(out int schemaVersion))
+            {
+                parsed.SchemaVersion = schemaVersion;
+            }
+
+            if (TryGetPropertyAny(root, out JsonElement entriesEl, "entries")
+                && entriesEl.ValueKind == JsonValueKind.Object)
+            {
+                var entries = new Dictionary<string, SocialEntry>(StringComparer.Ordinal);
+                foreach (JsonProperty prop in entriesEl.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    JsonElement obj = prop.Value;
+                    string? rawUserId = GetString(obj, "user_id", "userId");
+                    string? key = SocialEntry.NormalizeUserId(prop.Name) ?? SocialEntry.NormalizeUserId(rawUserId);
+                    if (key is null)
+                    {
+                        continue;
+                    }
+
+                    var rawEntry = new SocialEntry(
+                        UserId: rawUserId ?? key,
+                        IsFriend: GetBool(obj, "is_friend", "isFriend"),
+                        IsIgnored: GetBool(obj, "is_ignored", "isIgnored"),
+                        IgnoreVoiceUnmuteOverride: GetBool(obj, "ignore_voice_unmute_override", "ignoreVoiceUnmuteOverride"),
+                        Alias: GetString(obj, "alias"),
+                        Note: GetString(obj, "note"),
+                        LastKnownDisplayName: GetString(obj, "last_known_display_name", "lastKnownDisplayName"),
+                        UpdatedAtUtc: GetDateTimeOffset(obj, "updated_at_utc", "updatedAtUtc"));
+
+                    SocialEntry normalized = SocialEntry.Normalize(key, rawEntry);
+                    if (normalized.IsDefault)
+                    {
+                        continue;
+                    }
+
+                    if (!entries.TryGetValue(key, out SocialEntry? existing)
+                        || (normalized.UpdatedAtUtc.HasValue
+                            && (!existing.UpdatedAtUtc.HasValue || normalized.UpdatedAtUtc.Value > existing.UpdatedAtUtc.Value)))
+                    {
+                        entries[key] = normalized;
+                    }
+                }
+
+                parsed.Entries = entries;
             }
 
             parsed.Prune();
@@ -483,4 +563,38 @@ public static class SocialListSerializer
             return SocialListPreferences.CreateEmpty();
         }
     }
+
+    private static bool TryGetPropertyAny(JsonElement obj, out JsonElement value, params string[] names)
+    {
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            foreach (string name in names)
+            {
+                if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = prop.Value;
+                    return true;
+                }
+            }
+        }
+
+        value = default;
+        return false;
+    }
+
+    private static bool GetBool(JsonElement obj, params string[] names) =>
+        TryGetPropertyAny(obj, out JsonElement el, names)
+        && el.ValueKind == JsonValueKind.True;
+
+    private static string? GetString(JsonElement obj, params string[] names) =>
+        TryGetPropertyAny(obj, out JsonElement el, names) && el.ValueKind == JsonValueKind.String
+            ? el.GetString()
+            : null;
+
+    private static DateTimeOffset? GetDateTimeOffset(JsonElement obj, params string[] names) =>
+        TryGetPropertyAny(obj, out JsonElement el, names)
+        && el.ValueKind == JsonValueKind.String
+        && el.TryGetDateTimeOffset(out DateTimeOffset dto)
+            ? dto
+            : null;
 }

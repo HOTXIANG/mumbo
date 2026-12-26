@@ -2507,7 +2507,7 @@ public sealed partial class MainWindow : Window
 
         await OpenSocialEditAliasDialogAsync(
             entry.UserId,
-            entry.LastKnownDisplayName ?? entry.UserId,
+            entry.LastKnownDisplayName,
             preferredXamlRoot: _preferencesWindow?.View.XamlRoot);
     }
 

@@ -207,6 +207,27 @@ public sealed class SocialListsTests
         Assert.Empty(SocialListSerializer.DeserializeOrDefault("{ not valid json").Entries);
         Assert.Empty(SocialListSerializer.DeserializeOrDefault("null").Entries);
         Assert.Empty(SocialListSerializer.DeserializeOrDefault("[]").Entries);
+
+        // Whitespace-trimmed duplicate keys preserve the first / newer entry deterministically.
+        const string dupJson = """
+            {
+              "entries": {
+                "dup-user": {
+                  "is_friend": true,
+                  "alias": "First",
+                  "updated_at_utc": "2026-01-02T00:00:00Z"
+                },
+                " dup-user ": {
+                  "is_friend": true,
+                  "alias": "Older",
+                  "updated_at_utc": "2026-01-01T00:00:00Z"
+                }
+              }
+            }
+            """;
+        SocialListPreferences deduped = SocialListSerializer.DeserializeOrDefault(dupJson);
+        Assert.Single(deduped.Entries);
+        Assert.Equal("First", deduped.GetAlias("dup-user"));
     }
 
     [Fact]
