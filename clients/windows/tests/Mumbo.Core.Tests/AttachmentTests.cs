@@ -1247,4 +1247,116 @@ public sealed class AttachmentTests
             Assert.DoesNotContain(TestJwt, msg);
         }
     }
+
+    [Fact]
+    public void QuickLookSizing_ClampsBetween360x280And78PercentViewportWithoutUpscaling()
+    {
+        // Tiny image clamps up to 360x280 minimum
+        (double tinyW, double tinyH) = PhotoStackMath.ComputeQuickLookSize(120, 80, backingScale: 1.0, viewportWidth: 1440, viewportHeight: 900);
+        Assert.Equal(360.0, tinyW);
+        Assert.Equal(280.0, tinyH);
+
+        // 100%-scale cap: 800x600 at 2x = 400x300 logical (no upscale to 78% viewport)
+        (double midW, double midH) = PhotoStackMath.ComputeQuickLookSize(800, 600, backingScale: 2.0, viewportWidth: 1440, viewportHeight: 900);
+        Assert.Equal(400.0, midW);
+        Assert.Equal(300.0, midH);
+
+        // Large 4K image clamps to <= 78% of viewport preserving aspect ratio
+        (double bigW, double bigH) = PhotoStackMath.ComputeQuickLookSize(3840, 2160, backingScale: 1.0, viewportWidth: 1280, viewportHeight: 800);
+        Assert.True(bigW <= Math.Floor(1280 * 0.78));
+        Assert.True(bigH <= Math.Floor(800 * 0.78));
+        Assert.InRange(bigW / bigH, 1.75, 1.80);
+
+        // Unknown dimensions fall back to min(640, maxW) x min(480, maxH)
+        (double fbW, double fbH) = PhotoStackMath.ComputeQuickLookSize(0, 0, backingScale: 1.0, viewportWidth: 1440, viewportHeight: 900);
+        Assert.Equal(640.0, fbW);
+        Assert.Equal(480.0, fbH);
+    }
+
+    [Fact]
+    public void OriginZoomTransform_ComputesExactThumbnailCenterDeltasAndScale()
+    {
+        (double scale, double dx, double dy) = PhotoStackMath.ComputeOriginZoomTransform(
+            originX: 100.0,
+            originY: 200.0,
+            originWidth: 200.0,
+            originHeight: 150.0,
+            targetX: 300.0,
+            targetY: 150.0,
+            targetWidth: 800.0,
+            targetHeight: 600.0);
+
+        Assert.Equal(0.25, scale, precision: 6);
+        Assert.Equal(-500.0, dx, precision: 6); // (100+100) - (300+400)
+        Assert.Equal(-175.0, dy, precision: 6); // (200+75) - (150+300)
+
+        (double fbScale, double fbX, double fbY) = PhotoStackMath.ComputeOriginZoomTransform(0, 0, 0, 0, 100, 100, 400, 300);
+        Assert.Equal(0.92, fbScale);
+        Assert.Equal(0.0, fbX);
+        Assert.Equal(12.0, fbY);
+    }
+
+    [Fact]
+    public void PhotoStackMath_WheelAccumulationDebounceAndDragTilt()
+    {
+        // Partial vertical/horizontal ticks accumulate before committing a single card flip
+        WheelStepResult r1 = PhotoStackMath.ConsumeWheelStep(0.0, -40.0);
+        Assert.Equal(0, r1.StepDelta);
+        Assert.Equal(-40.0, r1.Remainder);
+
+        WheelStepResult r2 = PhotoStackMath.ConsumeWheelStep(r1.Remainder, -65.0);
+        Assert.Equal(1, r2.StepDelta);
+        Assert.Equal(0.0, r2.Remainder);
+
+        // Direction reversal resets stale accumulator immediately
+        WheelStepResult rev = PhotoStackMath.ConsumeWheelStep(-60.0, 120.0);
+        Assert.Equal(-1, rev.StepDelta);
+        Assert.Equal(0.0, rev.Remainder);
+
+        // Debounce gate prevents multi-card overskip
+        Assert.True(PhotoStackMath.ShouldCycleOnWheel(0, 1000));
+        Assert.False(PhotoStackMath.ShouldCycleOnWheel(1000, 1050, debounceMs: 90));
+        Assert.True(PhotoStackMath.ShouldCycleOnWheel(1000, 1090, debounceMs: 90));
+
+        // Card drag tilt is symmetric and clamped to [-7, +7] degrees
+        Assert.Equal(0.0, PhotoStackMath.ComputeCardDragTiltDegrees(0.0));
+        Assert.Equal(7.0, PhotoStackMath.ComputeCardDragTiltDegrees(500.0), precision: 6);
+        Assert.Equal(-7.0, PhotoStackMath.ComputeCardDragTiltDegrees(-500.0), precision: 6);
+        Assert.True(PhotoStackMath.ComputeCardDragTiltDegrees(48.0) > 0.0);
+    }
+
+    [Fact]
+    public void PhotoStackCornerColorMath_SamplesBottomLeftAndRightHalves()
+    {
+        const int w = 4;
+        const int h = 4;
+        byte[] bgra = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                int idx = ((y * w) + x) * 4;
+                bool rightHalf = x >= 2;
+                bool topHalf = y < 2;
+                // Left side: red/blue; Right side: green/yellow (BGRA order)
+                byte r = rightHalf ? (topHalf ? (byte)10 : (byte)200) : (topHalf ? (byte)220 : (byte)20);
+                byte g = rightHalf ? (topHalf ? (byte)180 : (byte)210) : (topHalf ? (byte)30 : (byte)40);
+                byte b = rightHalf ? (topHalf ? (byte)40 : (byte)50) : (topHalf ? (byte)50 : (byte)230);
+                bgra[idx] = b;
+                bgra[idx + 1] = g;
+                bgra[idx + 2] = r;
+                bgra[idx + 3] = 255;
+            }
+        }
+
+        Assert.True(PhotoStackCornerColorMath.TrySampleBottomCornerBgra8(bgra, w, h, isPhysicalRight: true, out var rTop, out var rBot, sampleSize: 2));
+        Assert.Equal((200, 210, 50), rTop);
+        Assert.Equal((200, 210, 50), rBot);
+
+        Assert.True(PhotoStackCornerColorMath.TrySampleBottomCornerBgra8(bgra, w, h, isPhysicalRight: false, out var lTop, out var lBot, sampleSize: 2));
+        Assert.Equal((20, 40, 230), lTop);
+        Assert.Equal((20, 40, 230), lBot);
+
+        Assert.False(PhotoStackCornerColorMath.TrySampleBottomCornerBgra8([], 4, 4, true, out _, out _));
+    }
 }

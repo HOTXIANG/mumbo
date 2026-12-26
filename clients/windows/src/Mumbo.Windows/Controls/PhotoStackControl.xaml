@@ -17,6 +17,11 @@
         <!-- Sibling container ensures Retry pill Button is NOT nested inside SingleImageButton. -->
         <Grid x:Name="SingleImageContainer"
               Visibility="Collapsed">
+            <Path x:Name="SingleImageTailPath"
+                  HorizontalAlignment="Right"
+                  VerticalAlignment="Bottom"
+                  IsHitTestVisible="False"
+                  Visibility="Collapsed" />
             <Button x:Name="SingleImageButton"
                     Padding="0"
                     BorderThickness="0"
@@ -144,10 +149,16 @@
               Width="284"
               Height="232"
               Visibility="Collapsed"
+              Background="Transparent"
               ManipulationMode="TranslateX, System"
               ManipulationStarted="StackModeRoot_ManipulationStarted"
               ManipulationDelta="StackModeRoot_ManipulationDelta"
               ManipulationCompleted="StackModeRoot_ManipulationCompleted"
+              PointerPressed="StackModeRoot_PointerPressed"
+              PointerMoved="StackModeRoot_PointerMoved"
+              PointerReleased="StackModeRoot_PointerReleased"
+              PointerCanceled="StackModeRoot_PointerCanceled"
+              PointerCaptureLost="StackModeRoot_PointerCaptureLost"
               Tapped="StackModeRoot_Tapped">
             <Grid x:Name="StackDeckCanvas"
                   HorizontalAlignment="Center"

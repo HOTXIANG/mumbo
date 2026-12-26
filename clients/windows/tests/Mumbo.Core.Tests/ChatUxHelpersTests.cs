@@ -560,4 +560,159 @@ public sealed class ChatUxHelpersTests
         Assert.True(lightRatio >= WcagContrastHelper.MinimumNormalTextRatio, $"Light ratio {lightRatio:F2}");
         Assert.True(darkRatio >= WcagContrastHelper.MinimumNormalTextRatio, $"Dark ratio {darkRatio:F2}");
     }
+
+    // -------------------------------------------------------------------------
+    // Issue #615: Apple-Native Soft Scroll-Edge, Quick Look, Search Cooldown & Accents
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void SidebarSearchState_PullUpHideAndTransitionCooldown()
+    {
+        var state = new SidebarSearchState();
+
+        // Pull down reveals at t = 1.00s
+        Assert.True(state.OnPullOffsetChanged(SidebarSearchState.RevealThreshold, nowSeconds: 1.00));
+        Assert.True(state.ShouldShowBar);
+        Assert.True(state.IsCooldownActive(1.10));
+
+        // Immediate pull-up inside 0.28s cooldown is ignored (prevents bounce)
+        Assert.False(state.OnPullOffsetChanged(-SidebarSearchState.DismissThreshold, nowSeconds: 1.20));
+        Assert.True(state.ShouldShowBar);
+
+        // Pull-up after cooldown hides when query empty and unfocused
+        Assert.False(state.IsCooldownActive(1.30));
+        Assert.True(state.OnPullOffsetChanged(-SidebarSearchState.DismissThreshold, nowSeconds: 1.30));
+        Assert.False(state.ShouldShowBar);
+
+        // Immediate pull-down inside cooldown after hide is ignored
+        Assert.False(state.OnPullOffsetChanged(SidebarSearchState.RevealThreshold, nowSeconds: 1.45));
+        Assert.False(state.ShouldShowBar);
+
+        // Pull-down after cooldown reveals again
+        Assert.True(state.OnPullOffsetChanged(SidebarSearchState.RevealThreshold, nowSeconds: 1.65));
+        Assert.True(state.ShouldShowBar);
+
+        // Query pins bar open even against pull-up after cooldown
+        state.OnQueryChanged("general");
+        Assert.False(state.OnPullOffsetChanged(-40.0, nowSeconds: 2.50));
+        Assert.True(state.ShouldShowBar);
+
+        // Focus pins bar open even when query is empty
+        state.OnQueryChanged(string.Empty);
+        state.OnFocusChanged(true);
+        Assert.False(state.OnPullOffsetChanged(-40.0, nowSeconds: 3.50));
+        Assert.True(state.ShouldShowBar);
+
+        Assert.Equal(280, SidebarSearchState.GetTransitionDurationMs(animationsEnabled: true));
+    }
+
+    [Fact]
+    public void HoverTimestampPolicy_Enforces80msDwellAnd90PercentWidthCap()
+    {
+        Assert.Equal(80, HoverTimestampPolicy.DwellMilliseconds);
+        Assert.Equal(0.90, HoverTimestampPolicy.MaxBubbleWidthFactor);
+
+        Assert.False(HoverTimestampPolicy.ShouldReveal(isPointerOver: false, elapsedMs: 500));
+        Assert.False(HoverTimestampPolicy.ShouldReveal(isPointerOver: true, elapsedMs: 0));
+        Assert.False(HoverTimestampPolicy.ShouldReveal(isPointerOver: true, elapsedMs: 79.9));
+        Assert.True(HoverTimestampPolicy.ShouldReveal(isPointerOver: true, elapsedMs: 80.0));
+        Assert.True(HoverTimestampPolicy.ShouldReveal(isPointerOver: true, elapsedMs: 250.0));
+        Assert.False(HoverTimestampPolicy.ShouldReveal(isPointerOver: true, elapsedMs: double.NaN));
+
+        Assert.Equal(360.0, HoverTimestampPolicy.ComputeMaxBubbleWidth(400.0, hardCap: 520.0), precision: 4);
+        Assert.Equal(520.0, HoverTimestampPolicy.ComputeMaxBubbleWidth(900.0, hardCap: 520.0), precision: 4);
+        Assert.Equal(520.0, HoverTimestampPolicy.ComputeMaxBubbleWidth(double.NaN, hardCap: 520.0), precision: 4);
+    }
+
+    [Fact]
+    public void PhotoStackGestureArbiter_LatchesStartPointAndBlocksTextSelection()
+    {
+        Assert.True(PhotoStackGestureArbiter.ShouldSuppressTimelineSwipe(false, false, false, isTextSelectionActive: true));
+
+        // Latch stays false if drag started over selectable text even after pointer leaves text.
+        bool latchedBlocked = PhotoStackGestureArbiter.LatchStartPointSwipeAllowed(
+            existingLatch: null,
+            isPointerInsidePhotoStack: false,
+            isDraggingPhotoStack: false,
+            isStartLocationInsidePhotoStack: false,
+            isTextSelectionActive: true);
+        Assert.False(latchedBlocked);
+        Assert.False(PhotoStackGestureArbiter.LatchStartPointSwipeAllowed(
+            existingLatch: latchedBlocked,
+            isPointerInsidePhotoStack: false,
+            isDraggingPhotoStack: false,
+            isStartLocationInsidePhotoStack: false,
+            isTextSelectionActive: false));
+
+        // Latch stays true if drag started in empty gutter even if later hovering Photo Stack.
+        bool latchedAllowed = PhotoStackGestureArbiter.LatchStartPointSwipeAllowed(
+            existingLatch: null,
+            isPointerInsidePhotoStack: false,
+            isDraggingPhotoStack: false,
+            isStartLocationInsidePhotoStack: false,
+            isTextSelectionActive: false);
+        Assert.True(latchedAllowed);
+        Assert.True(PhotoStackGestureArbiter.LatchStartPointSwipeAllowed(
+            existingLatch: latchedAllowed,
+            isPointerInsidePhotoStack: true,
+            isDraggingPhotoStack: true,
+            isStartLocationInsidePhotoStack: true,
+            isTextSelectionActive: true));
+    }
+
+    [Fact]
+    public void SoftScrollEdgeMath_IsZeroAtExactEdgesAndHiddenWhenEmpty()
+    {
+        // Empty content always hides both edges
+        Assert.Equal((0.0, 0.0), SoftScrollEdgeMath.ComputeEdgeOpacities(100.0, 500.0, hasContent: false));
+        // Non-scrollable content hides both edges
+        Assert.Equal((0.0, 0.0), SoftScrollEdgeMath.ComputeEdgeOpacities(0.0, 0.0, hasContent: true));
+        Assert.Equal((0.0, 0.0), SoftScrollEdgeMath.ComputeEdgeOpacities(0.0, 0.25, hasContent: true));
+
+        // At exact top: start = 0.0, end = max
+        (double topStart, double topEnd) = SoftScrollEdgeMath.ComputeEdgeOpacities(0.0, 400.0, hasContent: true, fadeDistance: 40.0, maxOpacity: 0.85);
+        Assert.Equal(0.0, topStart, precision: 6);
+        Assert.Equal(0.85, topEnd, precision: 6);
+
+        // Mid-scroll fade ramp at 20px of 40px fade distance
+        (double midStart, double midEnd) = SoftScrollEdgeMath.ComputeEdgeOpacities(20.0, 400.0, hasContent: true, fadeDistance: 40.0, maxOpacity: 0.80);
+        Assert.Equal(0.40, midStart, precision: 6);
+        Assert.Equal(0.80, midEnd, precision: 6);
+
+        // At exact bottom: start = max, end = 0.0
+        (double botStart, double botEnd) = SoftScrollEdgeMath.ComputeEdgeOpacities(400.0, 400.0, hasContent: true, fadeDistance: 40.0, maxOpacity: 0.85);
+        Assert.Equal(0.85, botStart, precision: 6);
+        Assert.Equal(0.0, botEnd, precision: 6);
+    }
+
+    [Fact]
+    public void MumboAccentPalette_RedUnreadBadgeAndSelfAccentsMeetWcagContrast()
+    {
+        double lightBadgeRatio = WcagContrastHelper.ComputeContrastRatio((0xFF, 0xFF, 0xFF), MumboAccentPalette.GetUnreadBadgeBackground(isLightTheme: true));
+        double darkBadgeRatio = WcagContrastHelper.ComputeContrastRatio((0xFF, 0xFF, 0xFF), MumboAccentPalette.GetUnreadBadgeBackground(isLightTheme: false));
+        Assert.True(lightBadgeRatio >= WcagContrastHelper.MinimumNormalTextRatio, $"Light red badge ratio {lightBadgeRatio:F2}");
+        Assert.True(darkBadgeRatio >= WcagContrastHelper.MinimumNormalTextRatio, $"Dark red badge ratio {darkBadgeRatio:F2}");
+
+        // Verify red dominance (semantic red unread badge, not blue)
+        var lightRed = MumboAccentPalette.GetUnreadBadgeBackground(isLightTheme: true);
+        Assert.True(lightRed.R > lightRed.B && lightRed.R > lightRed.G);
+
+        // Single-digit badge is circle (0px horizontal pad), 2+ digits expand capsule (5px pad)
+        Assert.Equal((0.0, 18.0), MumboAccentPalette.GetUnreadBadgeMetrics(5));
+        Assert.Equal((5.0, 18.0), MumboAccentPalette.GetUnreadBadgeMetrics(10));
+        Assert.Equal((5.0, 18.0), MumboAccentPalette.GetUnreadBadgeMetrics(120));
+
+        // Self-ID accent: Light #0070B8 vs #F5F5F7/#FFFFFF, Dark #64D2FF vs #1E1E22/#161618
+        var lightSelf = MumboAccentPalette.GetSelfAccent(isLightTheme: true);
+        var darkSelf = MumboAccentPalette.GetSelfAccent(isLightTheme: false);
+        Assert.Equal((0x00, 0x70, 0xB8), lightSelf);
+        Assert.Equal((0x64, 0xD2, 0xFF), darkSelf);
+        Assert.True(WcagContrastHelper.ComputeContrastRatio(lightSelf, (0xF5, 0xF5, 0xF7)) >= WcagContrastHelper.MinimumNormalTextRatio);
+        Assert.True(WcagContrastHelper.ComputeContrastRatio(darkSelf, (0x1E, 0x1E, 0x22)) >= WcagContrastHelper.MinimumNormalTextRatio);
+
+        // Toolbar concentric pill metrics match Apple #610
+        Assert.Equal(36.0, ToolbarPillMetrics.PillHeight);
+        Assert.Equal(18.0, ToolbarPillMetrics.PillRadius);
+        Assert.Equal(36.0, ToolbarPillMetrics.ButtonSlotWidth);
+    }
 }

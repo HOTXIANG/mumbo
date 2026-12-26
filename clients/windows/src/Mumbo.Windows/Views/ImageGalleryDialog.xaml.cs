@@ -63,6 +63,8 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         _originBounds = originBounds;
 
         InitializeComponent();
+        ZoomEdgeOverlay.EdgeColor = global::Windows.UI.Color.FromArgb(0xFF, 0x00, 0x00, 0x00);
+        GalleryRootGrid.Opacity = 0.0;
         ApplyStableDimensionsForCurrentImage();
         UpdateChrome();
     }
@@ -234,13 +236,29 @@ public sealed partial class ImageGalleryDialog : ContentDialog
 
         double viewW = Math.Max(1.0, XamlRoot.Size.Width);
         double viewH = Math.Max(1.0, XamlRoot.Size.Height);
-        double originCx = origin.X + origin.Width * 0.5;
-        double originCy = origin.Y + origin.Height * 0.5;
-        double dx = Math.Clamp((originCx - viewW * 0.5) * 0.45, -240.0, 240.0);
-        double dy = Math.Clamp((originCy - viewH * 0.5) * 0.45, -180.0, 180.0);
-        double approxDialogW = Math.Max(GalleryRootGrid.ActualWidth, GalleryRootGrid.MinWidth);
-        double scale = Math.Clamp(origin.Width / approxDialogW, 0.45, 0.94);
-        return (scale, dx, dy);
+        double targetW = GalleryRootGrid.ActualWidth > 0 ? GalleryRootGrid.ActualWidth : GalleryRootGrid.Width;
+        double targetH = GalleryRootGrid.ActualHeight > 0 ? GalleryRootGrid.ActualHeight : GalleryRootGrid.Height;
+        if (!double.IsFinite(targetW) || targetW <= 0.0)
+        {
+            targetW = PhotoStackMetrics.QuickLookDefaultFallbackWidth;
+        }
+
+        if (!double.IsFinite(targetH) || targetH <= 0.0)
+        {
+            targetH = PhotoStackMetrics.QuickLookDefaultFallbackHeight;
+        }
+
+        double targetX = (viewW - targetW) * 0.5;
+        double targetY = (viewH - targetH) * 0.5;
+        return PhotoStackMath.ComputeOriginZoomTransform(
+            origin.X,
+            origin.Y,
+            origin.Width,
+            origin.Height,
+            targetX,
+            targetY,
+            targetW,
+            targetH);
     }
 
     private async void StepImage(int delta)
@@ -258,6 +276,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
 
         _currentIndex = PhotoStackMath.ClampIndex(next, _attachmentIds.Count);
         ZoomScrollViewer.ChangeView(0.0, 0.0, 1.0f, disableAnimation: true);
+        ApplyStableDimensionsForCurrentImage();
         UpdateChrome();
 
         if (CurrentAttachmentId is string id)
@@ -303,14 +322,22 @@ public sealed partial class ImageGalleryDialog : ContentDialog
             dims = (meta.Width, meta.Height);
         }
 
-        if (dims is { Width: > 0, Height: > 0 } resolved)
-        {
-            const double maxStageW = 1080.0;
-            const double maxStageH = 720.0;
-            double scale = Math.Min(1.0, Math.Min(maxStageW / resolved.Width, maxStageH / resolved.Height));
-            GalleryImage.MaxWidth = Math.Max(320.0, Math.Round(resolved.Width * scale));
-            GalleryImage.MaxHeight = Math.Max(220.0, Math.Round(resolved.Height * scale));
-        }
+        double viewportW = XamlRoot is { Size.Width: > 0 } ? XamlRoot.Size.Width : 1440.0;
+        double viewportH = XamlRoot is { Size.Height: > 0 } ? XamlRoot.Size.Height : 900.0;
+        double backingScale = XamlRoot is { RasterizationScale: > 0 } ? XamlRoot.RasterizationScale : 1.0;
+
+        (double panelW, double panelH) = PhotoStackMath.ComputeQuickLookSize(
+            dims?.Width ?? 0.0,
+            dims?.Height ?? 0.0,
+            backingScale,
+            viewportW,
+            viewportH);
+
+        GalleryRootGrid.Width = panelW;
+        GalleryRootGrid.Height = panelH;
+        // Reserve chrome height (~104px top/bottom bars) and horizontal margin (24px) for the image stage.
+        GalleryImage.MaxWidth = Math.Max(PhotoStackMetrics.QuickLookMinWidth - 24.0, panelW - 24.0);
+        GalleryImage.MaxHeight = Math.Max(PhotoStackMetrics.QuickLookMinHeight - 104.0, panelH - 104.0);
     }
 
     private async Task LoadCurrentImageAsync(string attachmentId)
@@ -443,6 +470,8 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         LoadingRing.Visibility = Visibility.Collapsed;
         ErrorPanel.Visibility = Visibility.Collapsed;
         GalleryImage.Source = bitmap;
+        ZoomEdgeOverlay.HasContent = true;
+        ZoomEdgeOverlay.Refresh();
     }
 
     private void ShowError(string message)
@@ -450,6 +479,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         LoadingRing.IsActive = false;
         LoadingRing.Visibility = Visibility.Collapsed;
         GalleryImage.Source = null;
+        ZoomEdgeOverlay.HasContent = false;
         ErrorText.Text = message;
         ErrorPanel.Visibility = Visibility.Visible;
     }

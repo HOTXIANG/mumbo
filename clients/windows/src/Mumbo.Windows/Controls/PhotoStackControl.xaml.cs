@@ -39,6 +39,9 @@ public sealed partial class PhotoStackControl : UserControl
 
     private readonly List<string> _attachmentIds = new();
     private readonly Dictionary<string, BitmapImage> _bitmapCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, byte[]> _thumbBytesCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (global::Windows.UI.Color Top, global::Windows.UI.Color Bottom)> _cornerColorCache =
+        new(StringComparer.Ordinal);
     private readonly Dictionary<string, OriginalDownloadState> _originalStates = new(StringComparer.Ordinal);
     private readonly Dictionary<string, GridTileOverlayRefs> _gridTileOverlays = new(StringComparer.Ordinal);
     private readonly HashSet<string> _failedIds = new(StringComparer.Ordinal);
@@ -47,6 +50,7 @@ public sealed partial class PhotoStackControl : UserControl
     private Func<string, AttachmentVariant, CancellationToken, Task<byte[]>>? _loadBytesAsync;
     private Func<string, AttachmentResponse?>? _metadataProvider;
     private Func<string, OriginalDownloadState>? _originalStateProvider;
+    private Func<string, byte[]?>? _originalBytesProvider;
     private int _currentIndex;
     private bool _isGridMode;
     private bool _animationsEnabled = true;
@@ -54,9 +58,24 @@ public sealed partial class PhotoStackControl : UserControl
     private bool _isPointerOver;
     private bool _isDisposed;
     private bool _isDragActive;
+    private bool _showSingleImageTail;
+    private bool _singleTailOnRight = true;
+    private bool _suppressNextTap;
+    private bool _isPointerDragging;
+    private uint? _capturedPointerId;
+    private global::Windows.Foundation.Point _pointerDragStart;
     private PhotoStackDragAxis _lockedDragAxis = PhotoStackDragAxis.Undecided;
     private double _cumulativeSwipeX;
     private double _cumulativeSwipeY;
+    private double _wheelAccumulatedDelta;
+    private long _lastWheelEventMs;
+    private long _lastWheelStepMs;
+    private TranslateTransform? _topCardTranslate;
+    private RotateTransform? _topCardRotate;
+    private TranslateTransform? _topShadowTranslate;
+    private RotateTransform? _topShadowRotate;
+    private Microsoft.UI.Xaml.Media.Animation.Storyboard? _chevronStoryboard;
+    private Microsoft.UI.Xaml.Media.Animation.Storyboard? _snapBackStoryboard;
 
     // Theme-aware brushes (refreshed on ActualThemeChanged)
     private SolidColorBrush _placeholderBg = null!;
@@ -111,7 +130,8 @@ public sealed partial class PhotoStackControl : UserControl
         Func<string, AttachmentVariant, CancellationToken, Task<byte[]>>? loadBytesAsync,
         Func<string, AttachmentResponse?>? metadataProvider,
         bool animationsEnabled = true,
-        Func<string, OriginalDownloadState>? originalStateProvider = null)
+        Func<string, OriginalDownloadState>? originalStateProvider = null,
+        Func<string, byte[]?>? originalBytesProvider = null)
     {
         ArgumentNullException.ThrowIfNull(attachmentIds);
         CancelPendingLoads();
@@ -122,6 +142,7 @@ public sealed partial class PhotoStackControl : UserControl
         _loadBytesAsync = loadBytesAsync;
         _metadataProvider = metadataProvider;
         _originalStateProvider = originalStateProvider;
+        _originalBytesProvider = originalBytesProvider;
         _animationsEnabled = animationsEnabled;
         _currentIndex = PhotoStackMath.ClampIndex(_currentIndex, _attachmentIds.Count);
 
@@ -136,6 +157,17 @@ public sealed partial class PhotoStackControl : UserControl
 
         RenderCurrentMode();
         UpdateAccessibilityName();
+    }
+
+    /// <summary>Configures whether a single-image card renders the curved iMessage tail with corner color sampling.</summary>
+    public void SetShowSingleImageTail(bool showTail, bool isPhysicalRight)
+    {
+        _showSingleImageTail = showTail;
+        _singleTailOnRight = isPhysicalRight;
+        if (!_isDisposed && _attachmentIds.Count == 1)
+        {
+            UpdateSingleImageTail(_attachmentIds[0]);
+        }
     }
 
     /// <summary>
@@ -267,10 +299,19 @@ public sealed partial class PhotoStackControl : UserControl
             }
         }
 
+        _chevronStoryboard?.Stop();
+        _chevronStoryboard = null;
+        _snapBackStoryboard?.Stop();
+        _snapBackStoryboard = null;
+        _topCardTranslate = null;
+        _topCardRotate = null;
+        _topShadowTranslate = null;
+        _topShadowRotate = null;
         _activeLoads.Clear();
         SingleDownloadingRing.IsActive = false;
         SingleDownloadingBadge.Visibility = Visibility.Collapsed;
         SingleRetryButton.Visibility = Visibility.Collapsed;
+        SingleImageTailPath.Visibility = Visibility.Collapsed;
         StackDownloadingRing.IsActive = false;
         StackDownloadingBadge.Visibility = Visibility.Collapsed;
         StackRetryButton.Visibility = Visibility.Collapsed;
@@ -281,6 +322,8 @@ public sealed partial class PhotoStackControl : UserControl
         _gridTileOverlays.Clear();
         _originalStates.Clear();
         _bitmapCache.Clear();
+        _thumbBytesCache.Clear();
+        _cornerColorCache.Clear();
         _failedIds.Clear();
     }
 
@@ -388,6 +431,8 @@ public sealed partial class PhotoStackControl : UserControl
         SingleImageStage.Height = height;
         SingleImageView.Width = width;
         SingleImageView.Height = height;
+        SingleImageButton.ContextFlyout = BuildPhotoContextFlyout(0, SingleImageButton, includeLayoutToggle: false);
+        UpdateSingleImageTail(attachmentId);
 
         OriginalDownloadState origState = GetOriginalState(attachmentId);
         ApplyBadgeVisual(SingleDownloadingBadge, SingleDownloadingRing, SingleRetryButton, origState);
@@ -400,6 +445,7 @@ public sealed partial class PhotoStackControl : UserControl
             SingleLoadingRing.IsActive = false;
             SingleLoadingRing.Visibility = Visibility.Collapsed;
             SingleFailurePanel.Visibility = Visibility.Collapsed;
+            UpdateSingleImageTail(attachmentId);
             return;
         }
 
@@ -409,6 +455,7 @@ public sealed partial class PhotoStackControl : UserControl
             SingleLoadingRing.IsActive = false;
             SingleLoadingRing.Visibility = Visibility.Collapsed;
             SingleFailurePanel.Visibility = Visibility.Visible;
+            SingleImageTailPath.Visibility = Visibility.Collapsed;
             return;
         }
 
@@ -438,16 +485,249 @@ public sealed partial class PhotoStackControl : UserControl
             SingleImageView.Visibility = Visibility.Visible;
             SingleLoadingRing.IsActive = false;
             SingleLoadingRing.Visibility = Visibility.Collapsed;
+            UpdateSingleImageTail(attachmentId);
         }, () =>
         {
             SingleLoadingRing.IsActive = false;
             SingleLoadingRing.Visibility = Visibility.Collapsed;
             SingleFailurePanel.Visibility = Visibility.Visible;
+            SingleImageTailPath.Visibility = Visibility.Collapsed;
         });
+    }
+
+    private void UpdateSingleImageTail(string attachmentId)
+    {
+        if (!_showSingleImageTail || _attachmentIds.Count != 1 || _failedIds.Contains(attachmentId))
+        {
+            SingleImageTailPath.Visibility = Visibility.Collapsed;
+            SingleImageButton.Margin = new Thickness(0);
+            return;
+        }
+
+        double tailW = IMessageBubbleMetrics.TailWidth;
+        double tailH = IMessageBubbleMetrics.TailHeight;
+        SingleImageButton.Margin = _singleTailOnRight
+            ? new Thickness(0, 0, tailW - 1.0, 0)
+            : new Thickness(tailW - 1.0, 0, 0, 0);
+
+        SingleImageTailPath.HorizontalAlignment = _singleTailOnRight
+            ? HorizontalAlignment.Right
+            : HorizontalAlignment.Left;
+        SingleImageTailPath.VerticalAlignment = VerticalAlignment.Bottom;
+        SingleImageTailPath.Width = tailW + 6.0;
+        SingleImageTailPath.Height = tailH + 2.0;
+        SingleImageTailPath.Data = BuildSingleImageTailGeometry(tailW, tailH, _singleTailOnRight);
+
+        string cacheKey = $"{attachmentId}-{(_singleTailOnRight ? "R" : "L")}";
+        if (_cornerColorCache.TryGetValue(cacheKey, out var cachedColors))
+        {
+            ApplySingleTailGradient(cachedColors.Top, cachedColors.Bottom);
+            SingleImageTailPath.Visibility = Visibility.Visible;
+            return;
+        }
+
+        ApplySingleTailGradient(
+            global::Windows.UI.Color.FromArgb(0x47, 0x8E, 0x8E, 0x93),
+            global::Windows.UI.Color.FromArgb(0x61, 0x8E, 0x8E, 0x93));
+        SingleImageTailPath.Visibility = Visibility.Visible;
+
+        if (_thumbBytesCache.TryGetValue(attachmentId, out byte[]? bytes))
+        {
+            _ = SampleCornerColorsAsync(attachmentId, bytes, _singleTailOnRight, cacheKey);
+        }
+    }
+
+    private void ApplySingleTailGradient(global::Windows.UI.Color topColor, global::Windows.UI.Color bottomColor)
+    {
+        var brush = new LinearGradientBrush
+        {
+            StartPoint = new global::Windows.Foundation.Point(0.5, 0.0),
+            EndPoint = new global::Windows.Foundation.Point(0.5, 1.0),
+        };
+        brush.GradientStops.Add(new GradientStop { Color = topColor, Offset = 0.0 });
+        brush.GradientStops.Add(new GradientStop { Color = bottomColor, Offset = 1.0 });
+        SingleImageTailPath.Fill = brush;
+    }
+
+    private async Task SampleCornerColorsAsync(
+        string attachmentId,
+        byte[] imageBytes,
+        bool isPhysicalRight,
+        string cacheKey)
+    {
+        try
+        {
+            using var mem = new global::Windows.Storage.Streams.InMemoryRandomAccessStream();
+            using (var writer = new global::Windows.Storage.Streams.DataWriter(mem.GetOutputStreamAt(0)))
+            {
+                writer.WriteBytes(imageBytes);
+                await writer.StoreAsync();
+                await writer.FlushAsync();
+                writer.DetachStream();
+            }
+
+            mem.Seek(0);
+            global::Windows.Graphics.Imaging.BitmapDecoder decoder =
+                await global::Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(mem);
+            global::Windows.Graphics.Imaging.PixelDataProvider pixelProvider =
+                await decoder.GetPixelDataAsync(
+                    global::Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8,
+                    global::Windows.Graphics.Imaging.BitmapAlphaMode.Premultiplied,
+                    new global::Windows.Graphics.Imaging.BitmapTransform(),
+                    global::Windows.Graphics.Imaging.ExifOrientationMode.RespectExifOrientation,
+                    global::Windows.Graphics.Imaging.ColorManagementMode.DoNotColorManage);
+            byte[] pixels = pixelProvider.DetachPixelData();
+            int w = (int)decoder.OrientedPixelWidth;
+            int h = (int)decoder.OrientedPixelHeight;
+
+            if (PhotoStackCornerColorMath.TrySampleBottomCornerBgra8(
+                    pixels,
+                    w,
+                    h,
+                    isPhysicalRight,
+                    out var topRgb,
+                    out var bottomRgb,
+                    PhotoStackCornerColorMath.DefaultSampleSize))
+            {
+                var topColor = global::Windows.UI.Color.FromArgb(0xFF, topRgb.R, topRgb.G, topRgb.B);
+                var bottomColor = global::Windows.UI.Color.FromArgb(0xFF, bottomRgb.R, bottomRgb.G, bottomRgb.B);
+                _cornerColorCache[cacheKey] = (topColor, bottomColor);
+                if (!_isDisposed && _attachmentIds.Count == 1
+                    && string.Equals(_attachmentIds[0], attachmentId, StringComparison.Ordinal)
+                    && _singleTailOnRight == isPhysicalRight)
+                {
+                    ApplySingleTailGradient(topColor, bottomColor);
+                }
+            }
+        }
+        catch
+        {
+            // Keep neutral fallback tail gradient if image corner sampling fails.
+        }
+    }
+
+    private static PathGeometry BuildSingleImageTailGeometry(double tailW, double tailH, bool tailOnRight)
+    {
+        double totalW = tailW + 6.0;
+        double h = tailH + 2.0;
+        global::Windows.Foundation.Point Pt(double x, double y) =>
+            new(tailOnRight ? x : totalW - x, y);
+
+        var fig = new PathFigure
+        {
+            StartPoint = Pt(0.0, 0.0),
+            IsClosed = true,
+            IsFilled = true,
+        };
+        fig.Segments.Add(new LineSegment { Point = Pt(6.0, 0.0) });
+        fig.Segments.Add(new BezierSegment
+        {
+            Point1 = Pt(6.0, h * 0.45),
+            Point2 = Pt(6.0 + tailW * 0.52, h * 0.78),
+            Point3 = Pt(totalW, h - 0.5),
+        });
+        fig.Segments.Add(new BezierSegment
+        {
+            Point1 = Pt(6.0 + tailW * 0.45, h + 0.25),
+            Point2 = Pt(5.2, h - 1.0),
+            Point3 = Pt(2.5, h - 1.5),
+        });
+        fig.Segments.Add(new LineSegment { Point = Pt(0.0, h - 1.5) });
+
+        var geom = new PathGeometry();
+        geom.Figures.Add(fig);
+        return geom;
+    }
+
+    private MenuFlyout BuildPhotoContextFlyout(int index, Control originControl, bool includeLayoutToggle)
+    {
+        var menu = new MenuFlyout();
+        var copyItem = new MenuFlyoutItem
+        {
+            Text = "Copy Image",
+            Icon = new FontIcon { Glyph = "\uE8C8" },
+        };
+        copyItem.Click += (_, _) => _ = CopyImageAtIndexAsync(index);
+        menu.Items.Add(copyItem);
+
+        var quickLookItem = new MenuFlyoutItem
+        {
+            Text = "Open in Quick Look",
+            Icon = new FontIcon { Glyph = "\uE8A7" },
+        };
+        quickLookItem.Click += (_, _) => RaiseGalleryRequest(index, originControl);
+        menu.Items.Add(quickLookItem);
+
+        if (includeLayoutToggle && _attachmentIds.Count >= 2)
+        {
+            menu.Items.Add(new MenuFlyoutSeparator());
+            var toggleItem = new MenuFlyoutItem
+            {
+                Text = _isGridMode ? "Show as Stack" : "Show as Grid",
+                Icon = new FontIcon { Glyph = _isGridMode ? "\uE8F1" : "\uE80A" },
+            };
+            toggleItem.Click += (_, _) =>
+            {
+                _isGridMode = !_isGridMode;
+                RenderCurrentMode();
+            };
+            menu.Items.Add(toggleItem);
+        }
+
+        return menu;
+    }
+
+    private async Task CopyImageAtIndexAsync(int index)
+    {
+        if (_attachmentIds.Count == 0)
+        {
+            return;
+        }
+
+        int safeIndex = PhotoStackMath.ClampIndex(index, _attachmentIds.Count);
+        string attachmentId = _attachmentIds[safeIndex];
+        byte[]? bytes = _originalBytesProvider?.Invoke(attachmentId);
+        if (bytes is not { Length: > 0 } && _thumbBytesCache.TryGetValue(attachmentId, out byte[]? thumbBytes))
+        {
+            bytes = thumbBytes;
+        }
+
+        if (bytes is not { Length: > 0 })
+        {
+            return;
+        }
+
+        try
+        {
+            var stream = new global::Windows.Storage.Streams.InMemoryRandomAccessStream();
+            using (var writer = new global::Windows.Storage.Streams.DataWriter(stream.GetOutputStreamAt(0)))
+            {
+                writer.WriteBytes(bytes);
+                await writer.StoreAsync();
+                await writer.FlushAsync();
+                writer.DetachStream();
+            }
+
+            stream.Seek(0);
+            var package = new global::Windows.ApplicationModel.DataTransfer.DataPackage();
+            package.SetBitmap(global::Windows.Storage.Streams.RandomAccessStreamReference.CreateFromStream(stream));
+            global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
+        }
+        catch
+        {
+            // Clipboard access may be unavailable in restricted/headless sessions.
+        }
     }
 
     private void RenderStackDeck()
     {
+        _snapBackStoryboard?.Stop();
+        _snapBackStoryboard = null;
+        _topCardTranslate = null;
+        _topCardRotate = null;
+        _topShadowTranslate = null;
+        _topShadowRotate = null;
+
         StackDeckCanvas.Children.Clear();
         int count = _attachmentIds.Count;
         if (count == 0)
@@ -457,6 +737,7 @@ public sealed partial class PhotoStackControl : UserControl
 
         _currentIndex = PhotoStackMath.ClampIndex(_currentIndex, count);
         StackCounterText.Text = PhotoStackMath.FormatCounterBadge(_currentIndex, count);
+        StackModeRoot.ContextFlyout = BuildPhotoContextFlyout(_currentIndex, this, includeLayoutToggle: true);
         UpdateHoverChevrons();
         if (CurrentAttachmentId is string activeTopId)
         {
@@ -473,11 +754,15 @@ public sealed partial class PhotoStackControl : UserControl
             (double offsetX, double offsetY) = PhotoStackMath.GetLayerOffset(depth, _animationsEnabled);
             double scale = PhotoStackMath.GetLayerScale(depth);
 
+            var rotateTransform = new RotateTransform { Angle = angle };
+            var translateTransform = new TranslateTransform { X = offsetX, Y = offsetY };
             var transformGroup = new TransformGroup();
             transformGroup.Children.Add(new ScaleTransform { ScaleX = scale, ScaleY = scale });
-            transformGroup.Children.Add(new RotateTransform { Angle = angle });
-            transformGroup.Children.Add(new TranslateTransform { X = offsetX, Y = offsetY });
+            transformGroup.Children.Add(rotateTransform);
+            transformGroup.Children.Add(translateTransform);
 
+            var shadowRotate = new RotateTransform { Angle = angle };
+            var shadowTranslate = new TranslateTransform { X = offsetX, Y = offsetY + 4.0 };
             var shadowBorder = new Border
             {
                 Width = PhotoStackMetrics.StackCardMaxWidth,
@@ -491,13 +776,21 @@ public sealed partial class PhotoStackControl : UserControl
                     Children =
                     {
                         new ScaleTransform { ScaleX = scale, ScaleY = scale },
-                        new RotateTransform { Angle = angle },
-                        new TranslateTransform { X = offsetX, Y = offsetY + 4.0 },
+                        shadowRotate,
+                        shadowTranslate,
                     },
                 },
                 Opacity = depth == 0 ? 0.55 : 0.30,
             };
             StackDeckCanvas.Children.Add(shadowBorder);
+
+            if (depth == 0)
+            {
+                _topCardRotate = rotateTransform;
+                _topCardTranslate = translateTransform;
+                _topShadowRotate = shadowRotate;
+                _topShadowTranslate = shadowTranslate;
+            }
 
             var cardGrid = new Grid
             {
@@ -659,6 +952,7 @@ public sealed partial class PhotoStackControl : UserControl
                 CornerRadius = new CornerRadius(PhotoStackMetrics.GridCornerRadius),
                 Content = tileBorder,
             };
+            tileButton.ContextFlyout = BuildPhotoContextFlyout(capturedIndex, tileButton, includeLayoutToggle: true);
             tileButton.Click += (_, _) => RaiseGalleryRequest(capturedIndex, tileButton);
 
             // Sibling overlay container so Retry pill Button is NEVER nested inside tileButton.
@@ -842,6 +1136,7 @@ public sealed partial class PhotoStackControl : UserControl
                 return;
             }
 
+            _thumbBytesCache[attachmentId] = bytes;
             _bitmapCache[attachmentId] = bitmap;
             onSuccess(bitmap);
         }
@@ -879,10 +1174,35 @@ public sealed partial class PhotoStackControl : UserControl
     {
         bool show = _attachmentIds.Count >= 2 && !_isGridMode && (_isPointerOver || IsMediaFocused);
         double targetOpacity = show ? 1.0 : 0.0;
-        StackPrevButton.Opacity = targetOpacity;
-        StackNextButton.Opacity = targetOpacity;
         StackPrevButton.IsHitTestVisible = show;
         StackNextButton.IsHitTestVisible = show;
+
+        _chevronStoryboard?.Stop();
+        _chevronStoryboard = null;
+
+        if (!_animationsEnabled)
+        {
+            StackPrevButton.Opacity = targetOpacity;
+            StackNextButton.Opacity = targetOpacity;
+            return;
+        }
+
+        var duration = new Duration(TimeSpan.FromMilliseconds(140));
+        var ease = new Microsoft.UI.Xaml.Media.Animation.CubicEase { EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut };
+
+        var prevAnim = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation { To = targetOpacity, Duration = duration, EasingFunction = ease };
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(prevAnim, StackPrevButton);
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(prevAnim, "Opacity");
+
+        var nextAnim = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation { To = targetOpacity, Duration = duration, EasingFunction = ease };
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(nextAnim, StackNextButton);
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(nextAnim, "Opacity");
+
+        var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+        sb.Children.Add(prevAnim);
+        sb.Children.Add(nextAnim);
+        _chevronStoryboard = sb;
+        sb.Begin();
     }
 
     private void UpdateAccessibilityName()
@@ -943,7 +1263,7 @@ public sealed partial class PhotoStackControl : UserControl
                 "Activate to download full-resolution image"),
         };
 
-    private void RaiseGalleryRequest(int index, Control originControl)
+    private void RaiseGalleryRequest(int index, Control originControl, UIElement? originBoundsElement = null)
     {
         if (_attachmentIds.Count == 0)
         {
@@ -969,7 +1289,7 @@ public sealed partial class PhotoStackControl : UserControl
                 return;
 
             case QuickLookOpenGateDecision.Allowed:
-                global::Windows.Foundation.Rect? bounds = TryComputeOriginBounds(originControl);
+                global::Windows.Foundation.Rect? bounds = TryComputeOriginBounds(originBoundsElement ?? originControl);
                 GalleryRequested?.Invoke(
                     this,
                     new PhotoStackGalleryEventArgs(_attachmentIds.ToArray(), safeIndex, bounds, originControl));
@@ -1020,6 +1340,12 @@ public sealed partial class PhotoStackControl : UserControl
 
     private void StackModeRoot_Tapped(object sender, TappedRoutedEventArgs e)
     {
+        if (_suppressNextTap)
+        {
+            _suppressNextTap = false;
+            return;
+        }
+
         // Avoid double-opening when tapping overlay buttons.
         if (IsDescendantOfButton(e.OriginalSource as DependencyObject))
         {
@@ -1027,7 +1353,7 @@ public sealed partial class PhotoStackControl : UserControl
         }
 
         Focus(FocusState.Programmatic);
-        RaiseGalleryRequest(CurrentIndex, this);
+        RaiseGalleryRequest(CurrentIndex, this, StackDeckCanvas);
     }
 
     private void SwitchToGridButton_Click(object sender, RoutedEventArgs e)
@@ -1048,15 +1374,33 @@ public sealed partial class PhotoStackControl : UserControl
 
     private void StackModeRoot_ManipulationStarted(object sender, ManipulationStartedRoutedEventArgs e)
     {
+        if (_isPointerDragging)
+        {
+            return;
+        }
+
+        _snapBackStoryboard?.Stop();
+        _snapBackStoryboard = null;
         _cumulativeSwipeX = 0.0;
         _cumulativeSwipeY = 0.0;
         _lockedDragAxis = PhotoStackDragAxis.Undecided;
+        _suppressNextTap = false;
         SetDragActive(false);
         InteractionLockChanged?.Invoke(this, true);
     }
 
     private void StackModeRoot_ManipulationDelta(object sender, ManipulationDeltaRoutedEventArgs e)
     {
+        if (_isPointerDragging)
+        {
+            if (_lockedDragAxis == PhotoStackDragAxis.Horizontal)
+            {
+                e.Handled = true;
+            }
+
+            return;
+        }
+
         _cumulativeSwipeX += e.Delta.Translation.X;
         _cumulativeSwipeY += e.Delta.Translation.Y;
 
@@ -1071,12 +1415,121 @@ public sealed partial class PhotoStackControl : UserControl
 
         if (_lockedDragAxis == PhotoStackDragAxis.Horizontal)
         {
+            ApplyTopCardDrag(_cumulativeSwipeX);
             // Explicitly consume horizontal Photo Stack drags so timeline timestamp peek never shifts.
             e.Handled = true;
         }
     }
 
     private void StackModeRoot_ManipulationCompleted(object sender, ManipulationCompletedRoutedEventArgs e)
+    {
+        if (_isPointerDragging)
+        {
+            return;
+        }
+
+        CompleteCardDrag(out bool handled);
+        if (handled)
+        {
+            e.Handled = true;
+        }
+    }
+
+    private void StackModeRoot_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (_attachmentIds.Count < 2 || _isGridMode || IsDescendantOfButton(e.OriginalSource as DependencyObject))
+        {
+            return;
+        }
+
+        PointerPoint pt = e.GetCurrentPoint(StackModeRoot);
+        if (pt.PointerDeviceType != PointerDeviceType.Mouse || !pt.Properties.IsLeftButtonPressed)
+        {
+            return;
+        }
+
+        _snapBackStoryboard?.Stop();
+        _snapBackStoryboard = null;
+        _isPointerDragging = true;
+        _capturedPointerId = e.Pointer.PointerId;
+        _pointerDragStart = pt.Position;
+        _cumulativeSwipeX = 0.0;
+        _cumulativeSwipeY = 0.0;
+        _lockedDragAxis = PhotoStackDragAxis.Undecided;
+        _suppressNextTap = false;
+        StackModeRoot.CapturePointer(e.Pointer);
+        InteractionLockChanged?.Invoke(this, true);
+    }
+
+    private void StackModeRoot_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_isPointerDragging || _capturedPointerId != e.Pointer.PointerId)
+        {
+            return;
+        }
+
+        global::Windows.Foundation.Point pos = e.GetCurrentPoint(StackModeRoot).Position;
+        _cumulativeSwipeX = pos.X - _pointerDragStart.X;
+        _cumulativeSwipeY = pos.Y - _pointerDragStart.Y;
+
+        if (_lockedDragAxis == PhotoStackDragAxis.Undecided)
+        {
+            _lockedDragAxis = PhotoStackGestureArbiter.LockAxis(_cumulativeSwipeX, _cumulativeSwipeY);
+            if (_lockedDragAxis == PhotoStackDragAxis.Horizontal)
+            {
+                SetDragActive(true);
+            }
+        }
+
+        if (_lockedDragAxis == PhotoStackDragAxis.Horizontal)
+        {
+            ApplyTopCardDrag(_cumulativeSwipeX);
+            e.Handled = true;
+        }
+    }
+
+    private void StackModeRoot_PointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_isPointerDragging || _capturedPointerId != e.Pointer.PointerId)
+        {
+            return;
+        }
+
+        StackModeRoot.ReleasePointerCapture(e.Pointer);
+        _isPointerDragging = false;
+        _capturedPointerId = null;
+        CompleteCardDrag(out bool handled);
+        if (handled)
+        {
+            e.Handled = true;
+        }
+    }
+
+    private void StackModeRoot_PointerCanceled(object sender, PointerRoutedEventArgs e) => ResetPointerDragState();
+
+    private void StackModeRoot_PointerCaptureLost(object sender, PointerRoutedEventArgs e) => ResetPointerDragState();
+
+    private void ResetPointerDragState()
+    {
+        if (!_isPointerDragging && _lockedDragAxis == PhotoStackDragAxis.Undecided)
+        {
+            return;
+        }
+
+        _isPointerDragging = false;
+        _capturedPointerId = null;
+        _cumulativeSwipeX = 0.0;
+        _cumulativeSwipeY = 0.0;
+        _lockedDragAxis = PhotoStackDragAxis.Undecided;
+        SetDragActive(false);
+        SnapTopCardBack();
+        if (!_isPointerOver)
+        {
+            InteractionLockChanged?.Invoke(this, false);
+        }
+    }
+
+    private void CompleteCardDrag(out bool handled)
     {
         bool wasHorizontal = _lockedDragAxis == PhotoStackDragAxis.Horizontal;
         double finalX = _cumulativeSwipeX;
@@ -1089,15 +1542,103 @@ public sealed partial class PhotoStackControl : UserControl
             InteractionLockChanged?.Invoke(this, false);
         }
 
-        if (wasHorizontal)
+        handled = wasHorizontal;
+        if (!wasHorizontal)
         {
-            e.Handled = true;
-            int delta = PhotoStackMath.GetSwipeDirectionDelta(finalX);
-            if (delta != 0)
-            {
-                StepCard(delta);
-            }
+            return;
         }
+
+        _suppressNextTap = true;
+        int delta = PhotoStackMath.GetSwipeDirectionDelta(finalX);
+        if (delta != 0)
+        {
+            StepCard(delta);
+        }
+        else
+        {
+            SnapTopCardBack();
+        }
+    }
+
+    private void ApplyTopCardDrag(double dx)
+    {
+        double tilt = _animationsEnabled ? PhotoStackMath.ComputeCardDragTiltDegrees(dx) : 0.0;
+        if (_topCardTranslate is not null)
+        {
+            _topCardTranslate.X = dx;
+        }
+
+        if (_topCardRotate is not null)
+        {
+            _topCardRotate.Angle = tilt;
+        }
+
+        if (_topShadowTranslate is not null)
+        {
+            _topShadowTranslate.X = dx;
+        }
+
+        if (_topShadowRotate is not null)
+        {
+            _topShadowRotate.Angle = tilt;
+        }
+    }
+
+    private void SnapTopCardBack()
+    {
+        if (_topCardTranslate is null)
+        {
+            return;
+        }
+
+        _snapBackStoryboard?.Stop();
+        _snapBackStoryboard = null;
+
+        if (!_animationsEnabled)
+        {
+            ApplyTopCardDrag(0.0);
+            return;
+        }
+
+        var duration = new Duration(TimeSpan.FromMilliseconds(240));
+        var ease = new Microsoft.UI.Xaml.Media.Animation.BackEase
+        {
+            EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut,
+            Amplitude = 0.35,
+        };
+        var sb = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+
+        void AddAnim(DependencyObject target, string property)
+        {
+            var anim = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+            {
+                To = 0.0,
+                Duration = duration,
+                EasingFunction = ease,
+            };
+            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(anim, target);
+            Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(anim, property);
+            sb.Children.Add(anim);
+        }
+
+        AddAnim(_topCardTranslate, "X");
+        if (_topCardRotate is not null)
+        {
+            AddAnim(_topCardRotate, "Angle");
+        }
+
+        if (_topShadowTranslate is not null)
+        {
+            AddAnim(_topShadowTranslate, "X");
+        }
+
+        if (_topShadowRotate is not null)
+        {
+            AddAnim(_topShadowRotate, "Angle");
+        }
+
+        _snapBackStoryboard = sb;
+        sb.Begin();
     }
 
     private void SetDragActive(bool active)
@@ -1153,17 +1694,34 @@ public sealed partial class PhotoStackControl : UserControl
             (shiftState & global::Windows.UI.Core.CoreVirtualKeyStates.Down) ==
             global::Windows.UI.Core.CoreVirtualKeyStates.Down;
 
-        if (!isHorizontalWheel && !isShiftDown)
+        if (!isHorizontalWheel && !isShiftDown && !_isPointerOver)
         {
             return;
         }
 
         int wheelDelta = props.MouseWheelDelta;
-        if (wheelDelta != 0)
+        if (wheelDelta == 0)
         {
-            StepCard(wheelDelta < 0 ? 1 : -1);
-            e.Handled = true;
+            return;
         }
+
+        long nowMs = Environment.TickCount64;
+        if (_lastWheelEventMs > 0 && (nowMs - _lastWheelEventMs) > SidebarSearchState.DesktopWheelIdleResetMs)
+        {
+            _wheelAccumulatedDelta = 0.0;
+        }
+
+        _lastWheelEventMs = nowMs;
+        WheelStepResult result = PhotoStackMath.ConsumeWheelStep(_wheelAccumulatedDelta, wheelDelta);
+        _wheelAccumulatedDelta = result.Remainder;
+
+        if (result.StepDelta != 0 && PhotoStackMath.ShouldCycleOnWheel(_lastWheelStepMs, nowMs))
+        {
+            _lastWheelStepMs = nowMs;
+            StepCard(result.StepDelta);
+        }
+
+        e.Handled = true;
     }
 
     private void PhotoStackControl_GotFocus(object sender, RoutedEventArgs e)
@@ -1191,7 +1749,10 @@ public sealed partial class PhotoStackControl : UserControl
                 isDialogOpen: false,
                 hasModifiers: hasModifiers))
         {
-            RaiseGalleryRequest(CurrentIndex, this);
+            RaiseGalleryRequest(
+                CurrentIndex,
+                this,
+                _attachmentIds.Count == 1 ? SingleImageButton : (_isGridMode ? this : StackDeckCanvas));
             e.Handled = true;
             return;
         }
