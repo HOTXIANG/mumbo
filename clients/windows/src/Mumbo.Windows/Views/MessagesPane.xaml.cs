@@ -1094,22 +1094,32 @@ public sealed partial class MessagesPane : UserControl
         rowGrid.PointerEntered += (_, _) =>
         {
             hovering = true;
-            ResizeBubble(rowGrid.ActualWidth);
-            ScheduleHoverTimestampReveal(hoverTimestamp);
+            UpdateTimestampHover(contentStack, hoverTimestamp, rowGrid.ActualWidth, true);
         };
         rowGrid.PointerExited += (_, _) =>
         {
             hovering = false;
-            ResizeBubble(rowGrid.ActualWidth);
-            if (ReferenceEquals(_pendingHoverTimestamp, hoverTimestamp))
-            {
-                CancelPendingHoverTimestamp();
-            }
-
-            SetElementOpacity(hoverTimestamp, 0.0);
+            UpdateTimestampHover(contentStack, hoverTimestamp, rowGrid.ActualWidth, false);
         };
 
         return rowGrid;
+    }
+
+    internal void UpdateTimestampHover(StackPanel stack, TextBlock timestamp, double width, bool hovering)
+    {
+        stack.MaxWidth = HoverTimestampPolicy.ComputeMaxBubbleWidth(width, hovering);
+        if (hovering)
+        {
+            ScheduleHoverTimestampReveal(timestamp);
+            return;
+        }
+
+        if (ReferenceEquals(_pendingHoverTimestamp, timestamp))
+        {
+            CancelPendingHoverTimestamp();
+        }
+
+        SetElementOpacity(timestamp, 0.0);
     }
 
     private void ScheduleHoverTimestampReveal(TextBlock timestamp)

@@ -101,6 +101,15 @@ public sealed partial class MainWindow
                 await Frame($"chat-{theme}");
             }
 
+            var timeline = (StackPanel)MessagesPane.FindName("MessagesListPanel");
+            var row = timeline.Children.OfType<Grid>().First();
+            var bubble = row.Children.OfType<StackPanel>().Single();
+            var timestamp = row.Children.OfType<TextBlock>().Single();
+            MessagesPane.UpdateTimestampHover(bubble, timestamp, row.ActualWidth, true);
+            await Frame("hover");
+            if (timestamp.Opacity < 0.9) throw new InvalidOperationException("Hover timestamp missing");
+            MessagesPane.UpdateTimestampHover(bubble, timestamp, row.ActualWidth, false);
+
             const string light = "att_00000000000000000000000000000001";
             const string dark = "att_00000000000000000000000000000002";
             MessagesPane.SetAnimationsEnabled(true);
@@ -110,7 +119,7 @@ public sealed partial class MainWindow
             await Task.Delay(700);
             var stack = Descendant<PhotoStackControl>(MessagesPane) ?? throw new InvalidOperationException("Missing photo stack");
             stack.Focus(FocusState.Programmatic);
-            var deck = (Canvas)stack.FindName("StackDeckCanvas");
+            var deck = (Grid)stack.FindName("StackDeckCanvas");
             var cards = deck.Children.OfType<Border>().Where(b => b.Child is Grid).ToArray();
             if (cards.Length != 2 || cards.Any(b => Descendant<Image>(b)?.Source is not BitmapImage))
                 throw new InvalidOperationException("Missing decoded photo");
@@ -123,6 +132,8 @@ public sealed partial class MainWindow
                 throw new InvalidOperationException("Photo did not advance");
             Invoke((Button)stack.FindName("SwitchToGridButton"));
             await Frame("grid");
+            if (((Grid)stack.FindName("StackModeRoot")).Visibility == Visibility.Visible)
+                throw new InvalidOperationException("Stack did not switch to grid");
 
             var prefs = new PreferencesView { RequestedTheme = ElementTheme.Dark };
             Content = prefs;
