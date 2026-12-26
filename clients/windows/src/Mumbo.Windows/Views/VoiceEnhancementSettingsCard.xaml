@@ -73,23 +73,11 @@
     </UserControl.Resources>
 
     <Border CornerRadius="12"
-            Padding="20,16"
+            Padding="10,8"
             Background="{ThemeResource VaiCardBgBrush}"
             BorderBrush="{ThemeResource VaiCardBorderBrush}"
             BorderThickness="1">
         <StackPanel Spacing="14">
-
-            <!-- Section Header -->
-            <StackPanel Spacing="3">
-                <TextBlock Text="Voice AI &amp; Background Voice Cancellation"
-                           FontSize="14"
-                           FontWeight="SemiBold"
-                           Foreground="{ThemeResource VaiPrimaryTextBrush}" />
-                <TextBlock Text="On-device neural 3A and Background Voice Cancellation (BVC). All models and voiceprints run strictly locally on this device."
-                           FontSize="11.5"
-                           TextWrapping="Wrap"
-                           Foreground="{ThemeResource VaiSecondaryTextBrush}" />
-            </StackPanel>
 
             <!-- 1. Conditional Hi-Res / Music Hi-Fi Auto-Bypass Banner -->
             <Border x:Name="HiResBypassBanner"
@@ -172,13 +160,23 @@
 
             <!-- 3. 5-Tier Selector + Status Cards -->
             <StackPanel x:Name="TierSelectorPanel" Spacing="6">
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="Voice Enhancement Tier" FontSize="14" VerticalAlignment="Center" TextWrapping="Wrap" />
+                    <ComboBox x:Name="TierPicker" Grid.Column="1" Background="Transparent" BorderThickness="0"
+                              HorizontalContentAlignment="Right" AutomationProperties.Name="Voice Enhancement Tier"
+                              SelectionChanged="TierPicker_SelectionChanged" />
+                </Grid>
                 <!-- Tier 0: Off -->
                 <Button x:Name="TierOffButton"
                         Tag="off"
                         HorizontalAlignment="Stretch"
                         HorizontalContentAlignment="Stretch"
                         CornerRadius="12"
-                        Padding="12,10"
+                        Padding="10,8"
                         BorderThickness="1"
                         Click="TierButton_Click">
                     <Grid ColumnSpacing="10">
@@ -187,13 +185,16 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <Ellipse x:Name="TierOffDot" Width="10" Height="10" VerticalAlignment="Center" />
+                        <Ellipse x:Name="TierOffDot" Width="13" Height="13" StrokeThickness="1.5" VerticalAlignment="Top" Margin="0,2,0,0" />
                         <StackPanel Grid.Column="1" Spacing="1">
                             <TextBlock x:Name="TierOffTitle" Text="Off" FontSize="13" Foreground="{ThemeResource VaiPrimaryTextBrush}" />
-                            <TextBlock Text="Bypass all neural 3A and background voice cancellation." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
+                            <TextBlock Text="Pass-through without neural suppression. Recommended for Music Hi-Fi and DAW racks." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
                         </StackPanel>
-                        <Border x:Name="TierOffBadge" Grid.Column="2" CornerRadius="999" Padding="8,3" VerticalAlignment="Center">
-                            <TextBlock x:Name="TierOffBadgeText" Text="Built-in" FontSize="11" FontWeight="Medium" />
+                        <Border x:Name="TierOffBadge" Grid.Column="2" CornerRadius="999" Padding="9,2" VerticalAlignment="Top">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon FontSize="10" />
+                                <TextBlock x:Name="TierOffBadgeText" Text="Built-in" FontSize="11" FontWeight="Medium" />
+                            </StackPanel>
                         </Border>
                     </Grid>
                 </Button>
@@ -204,7 +205,7 @@
                         HorizontalAlignment="Stretch"
                         HorizontalContentAlignment="Stretch"
                         CornerRadius="12"
-                        Padding="12,10"
+                        Padding="10,8"
                         BorderThickness="1"
                         Click="TierButton_Click">
                     <Grid ColumnSpacing="10">
@@ -213,13 +214,16 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <Ellipse x:Name="TierStandardDot" Width="10" Height="10" VerticalAlignment="Center" />
+                        <Ellipse x:Name="TierStandardDot" Width="13" Height="13" StrokeThickness="1.5" VerticalAlignment="Top" Margin="0,2,0,0" />
                         <StackPanel Grid.Column="1" Spacing="1">
                             <TextBlock x:Name="TierStandardTitle" Text="Standard" FontSize="13" Foreground="{ThemeResource VaiPrimaryTextBrush}" />
-                            <TextBlock Text="Linear AEC + built-in RNNoise fallback with minimal CPU usage." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
+                            <TextBlock Text="Built-in linear AEC with lightweight WebRTC / RNNoise fallback. No downloads required." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
                         </StackPanel>
-                        <Border x:Name="TierStandardBadge" Grid.Column="2" CornerRadius="999" Padding="8,3" VerticalAlignment="Center">
-                            <TextBlock x:Name="TierStandardBadgeText" Text="Built-in" FontSize="11" FontWeight="Medium" />
+                        <Border x:Name="TierStandardBadge" Grid.Column="2" CornerRadius="999" Padding="9,2" VerticalAlignment="Top">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon FontSize="10" />
+                                <TextBlock x:Name="TierStandardBadgeText" Text="Built-in" FontSize="11" FontWeight="Medium" />
+                            </StackPanel>
                         </Border>
                     </Grid>
                 </Button>
@@ -230,7 +234,7 @@
                         HorizontalAlignment="Stretch"
                         HorizontalContentAlignment="Stretch"
                         CornerRadius="12"
-                        Padding="12,10"
+                        Padding="10,8"
                         BorderThickness="1"
                         Click="TierButton_Click">
                     <Grid ColumnSpacing="10">
@@ -239,13 +243,16 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <Ellipse x:Name="TierStudioAiDot" Width="10" Height="10" VerticalAlignment="Center" />
+                        <Ellipse x:Name="TierStudioAiDot" Width="13" Height="13" StrokeThickness="1.5" VerticalAlignment="Top" Margin="0,2,0,0" />
                         <StackPanel Grid.Column="1" Spacing="1">
                             <TextBlock x:Name="TierStudioAiTitle" Text="Studio AI" FontSize="13" Foreground="{ThemeResource VaiPrimaryTextBrush}" />
-                            <TextBlock Text="DeepFilterNet3 48 kHz neural denoise with L1 near-field voice focus." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
+                            <TextBlock Text="48 kHz DeepFilterNet3 neural noise suppression with optional L1 near-field voice gating." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
                         </StackPanel>
-                        <Border x:Name="TierStudioAiBadge" Grid.Column="2" CornerRadius="999" Padding="8,3" VerticalAlignment="Center">
-                            <TextBlock x:Name="TierStudioAiBadgeText" Text="Not Downloaded" FontSize="11" FontWeight="Medium" />
+                        <Border x:Name="TierStudioAiBadge" Grid.Column="2" CornerRadius="999" Padding="9,2" VerticalAlignment="Top">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon FontSize="10" />
+                                <TextBlock x:Name="TierStudioAiBadgeText" Text="Not Downloaded" FontSize="11" FontWeight="Medium" />
+                            </StackPanel>
                         </Border>
                     </Grid>
                 </Button>
@@ -256,7 +263,7 @@
                         HorizontalAlignment="Stretch"
                         HorizontalContentAlignment="Stretch"
                         CornerRadius="12"
-                        Padding="12,10"
+                        Padding="10,8"
                         BorderThickness="1"
                         Click="TierButton_Click">
                     <Grid ColumnSpacing="10">
@@ -265,13 +272,16 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <Ellipse x:Name="TierVoiceLockDot" Width="10" Height="10" VerticalAlignment="Center" />
+                        <Ellipse x:Name="TierVoiceLockDot" Width="13" Height="13" StrokeThickness="1.5" VerticalAlignment="Top" Margin="0,2,0,0" />
                         <StackPanel Grid.Column="1" Spacing="1">
                             <TextBlock x:Name="TierVoiceLockTitle" Text="Voice Lock BVC" FontSize="13" Foreground="{ThemeResource VaiPrimaryTextBrush}" />
-                            <TextBlock Text="L2a speaker verification suppresses nearby voices using your local voiceprint." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
+                            <TextBlock Text="Locks onto your locally enrolled voiceprint (L2a) to suppress nearby background speakers." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
                         </StackPanel>
-                        <Border x:Name="TierVoiceLockBadge" Grid.Column="2" CornerRadius="999" Padding="8,3" VerticalAlignment="Center">
-                            <TextBlock x:Name="TierVoiceLockBadgeText" Text="Not Downloaded" FontSize="11" FontWeight="Medium" />
+                        <Border x:Name="TierVoiceLockBadge" Grid.Column="2" CornerRadius="999" Padding="9,2" VerticalAlignment="Top">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon FontSize="10" />
+                                <TextBlock x:Name="TierVoiceLockBadgeText" Text="Not Downloaded" FontSize="11" FontWeight="Medium" />
+                            </StackPanel>
                         </Border>
                     </Grid>
                 </Button>
@@ -282,7 +292,7 @@
                         HorizontalAlignment="Stretch"
                         HorizontalContentAlignment="Stretch"
                         CornerRadius="12"
-                        Padding="12,10"
+                        Padding="10,8"
                         BorderThickness="1"
                         Click="TierButton_Click">
                     <Grid ColumnSpacing="10">
@@ -291,13 +301,16 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <Ellipse x:Name="TierVoiceProDot" Width="10" Height="10" VerticalAlignment="Center" />
+                        <Ellipse x:Name="TierVoiceProDot" Width="13" Height="13" StrokeThickness="1.5" VerticalAlignment="Top" Margin="0,2,0,0" />
                         <StackPanel Grid.Column="1" Spacing="1">
                             <TextBlock x:Name="TierVoiceProTitle" Text="Voice Isolation Pro TSE" FontSize="13" Foreground="{ThemeResource VaiPrimaryTextBrush}" />
-                            <TextBlock Text="L2b streaming Target Speaker Extraction isolates your voice even during overlapping speech." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
+                            <TextBlock Text="Streaming Target Speaker Extraction (L2b) for overlapping speakers plus optional neural AES." FontSize="11" TextWrapping="Wrap" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
                         </StackPanel>
-                        <Border x:Name="TierVoiceProBadge" Grid.Column="2" CornerRadius="999" Padding="8,3" VerticalAlignment="Center">
-                            <TextBlock x:Name="TierVoiceProBadgeText" Text="Not Downloaded" FontSize="11" FontWeight="Medium" />
+                        <Border x:Name="TierVoiceProBadge" Grid.Column="2" CornerRadius="999" Padding="9,2" VerticalAlignment="Top">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon FontSize="10" />
+                                <TextBlock x:Name="TierVoiceProBadgeText" Text="Not Downloaded" FontSize="11" FontWeight="Medium" />
+                            </StackPanel>
                         </Border>
                     </Grid>
                 </Button>
@@ -306,25 +319,29 @@
             <Border Height="1" Background="{ThemeResource VaiDividerBrush}" />
 
             <!-- 4. Local Voiceprint Management Row -->
-            <Grid ColumnSpacing="12" RowSpacing="8">
+            <Grid ColumnSpacing="8" RowSpacing="8">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
-
-                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-                    <TextBlock Text="Local Voiceprint"
+                <FontIcon Glyph="&#xE77B;" FontSize="16" Foreground="{ThemeResource VaiSecondaryTextBrush}" />
+                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock Text="Local Voiceprint (BVC L2a / L2b)"
                                FontSize="13"
                                FontWeight="SemiBold"
                                Foreground="{ThemeResource VaiPrimaryTextBrush}" />
                     <TextBlock x:Name="VoiceprintSummaryText"
-                               Text="Not enrolled. Required for Voice Lock BVC (L2a) and Voice Isolation Pro TSE (L2b). Stored on this device only."
+                               Text="Not enrolled · Stored on this device only, never uploaded"
                                FontSize="11.5"
                                TextWrapping="Wrap"
                                Foreground="{ThemeResource VaiSecondaryTextBrush}" />
                 </StackPanel>
 
-                <StackPanel Grid.Column="1"
+                <StackPanel Grid.Row="1" Grid.ColumnSpan="2"
                             Orientation="Horizontal"
                             Spacing="8"
                             VerticalAlignment="Center">

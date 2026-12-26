@@ -10,7 +10,6 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Interop;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
@@ -117,7 +116,7 @@ public sealed partial class MainWindow : Window
         RegisterDefaultPttHotKey();
 
         Activated += MainWindow_Activated;
-        SizeChanged += MainWindow_SizeChanged;
+        RootGrid.SizeChanged += RootGrid_SizeChanged;
         RootGrid.ActualThemeChanged += RootGrid_ActualThemeChanged;
         _session.PropertyChanged += OnSessionPropertyChanged;
         Closed += MainWindow_Closed;
@@ -184,24 +183,16 @@ public sealed partial class MainWindow : Window
         {
             string version = MumboCoreNative.GetVersion();
             _coreVersionDisplay = string.IsNullOrWhiteSpace(version) ? "0.1.0" : version;
-            CoreVersionText.Text = $"v{_coreVersionDisplay}";
         }
         catch (DllNotFoundException)
         {
             _coreVersionDisplay = "native missing";
-            CoreVersionText.Text = "core DLL missing";
         }
     }
 
     private void ApplyBrandLogos()
     {
         ElementTheme theme = RootGrid.ActualTheme;
-        string headerLogoUri = NeoMumbleThemeHelper.GetHeaderLogoUri(theme);
-        if (Uri.TryCreate(headerLogoUri, UriKind.Absolute, out Uri? uri))
-        {
-            HeaderLogoImage.Source = new BitmapImage(uri);
-        }
-
         WelcomeView.TrySetLogoUri(NeoMumbleThemeHelper.GetWelcomeLogoUri(theme));
     }
 
@@ -383,7 +374,7 @@ public sealed partial class MainWindow : Window
 
         _session.PropertyChanged -= OnSessionPropertyChanged;
         Activated -= MainWindow_Activated;
-        SizeChanged -= MainWindow_SizeChanged;
+        RootGrid.SizeChanged -= RootGrid_SizeChanged;
         RootGrid.ActualThemeChanged -= RootGrid_ActualThemeChanged;
         try
         {
@@ -469,17 +460,15 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void MainWindow_SizeChanged(object sender, WindowSizeChangedEventArgs args)
+    private void RootGrid_SizeChanged(object sender, SizeChangedEventArgs args)
     {
         if (_isClosed)
         {
             return;
         }
 
-        if (UpdateCompactLayoutState(args.Size.Width))
-        {
-            ApplyWorkspaceSplitLayout();
-        }
+        UpdateCompactLayoutState(args.NewSize.Width);
+        ApplyWorkspaceSplitLayout();
     }
 
     private void RootGrid_ActualThemeChanged(FrameworkElement sender, object args)
@@ -674,7 +663,11 @@ public sealed partial class MainWindow : Window
         WelcomeView.SetBusy(_session.IsBusy);
         ConnectedWorkspaceGrid.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
 
-        BottomVoiceStrip.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
+        if (!connected)
+        {
+            SidebarHeader.Width = double.NaN;
+            JoinVoiceButton.Visibility = Visibility.Collapsed;
+        }
         SidebarToggleButton.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
         MoreGoLiveMenuItem.IsEnabled = connected && _session.VoiceState == VoiceConnectionState.Connected;
         MoreAudioMixerMenuItem.IsEnabled = true;
@@ -684,8 +677,6 @@ public sealed partial class MainWindow : Window
         MoreRefreshMenuItem.IsEnabled = connected && !_session.IsBusy;
         MoreNewChannelMenuItem.IsEnabled = connected && !_session.IsBusy;
         MoreDisconnectMenuItem.IsEnabled = connected;
-        RefreshButton.IsEnabled = connected && !_session.IsBusy;
-        NewChannelButton.IsEnabled = connected && !_session.IsBusy;
 
         UpdateToolbarState(connected);
         UpdateChannelSwitchUi(connected);
@@ -735,9 +726,13 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        bool split = !_isCompactLayout && !_session.IsSidebarCollapsed && !_isLiveStageFullscreen;
+        double sidebarWidth = Math.Clamp(RootGrid.ActualWidth * 0.25, MinSidebarWidth, 340);
+        SidebarHeader.Width = split ? sidebarWidth : double.NaN;
+
         if (_isLiveStageFullscreen)
         {
-            ChannelTreePane.Visibility = Visibility.Collapsed;
+            SidebarPane.Visibility = Visibility.Collapsed;
             SplitDivider.Visibility = Visibility.Collapsed;
             DetailPaneGrid.Visibility = Visibility.Visible;
             MessagesPane.Visibility = Visibility.Collapsed;
@@ -755,7 +750,7 @@ public sealed partial class MainWindow : Window
 
             if (_compactShowingMessages)
             {
-                ChannelTreePane.Visibility = Visibility.Collapsed;
+                SidebarPane.Visibility = Visibility.Collapsed;
                 DetailPaneGrid.Visibility = Visibility.Visible;
                 MessagesPane.Visibility = Visibility.Visible;
                 SidebarColumn.MinWidth = 0;
@@ -766,7 +761,7 @@ public sealed partial class MainWindow : Window
             }
             else
             {
-                ChannelTreePane.Visibility = Visibility.Visible;
+                SidebarPane.Visibility = Visibility.Visible;
                 DetailPaneGrid.Visibility = Visibility.Collapsed;
                 MessagesPane.Visibility = Visibility.Collapsed;
                 SidebarColumn.MinWidth = MinSidebarWidth;
@@ -780,15 +775,15 @@ public sealed partial class MainWindow : Window
         }
 
         bool collapsed = _session.IsSidebarCollapsed;
-        ChannelTreePane.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
+        SidebarPane.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
         SplitDivider.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
         DetailPaneGrid.Visibility = Visibility.Visible;
         MessagesPane.Visibility = Visibility.Visible;
         SidebarColumn.MinWidth = collapsed ? 0 : MinSidebarWidth;
-        SidebarColumn.Width = new GridLength(collapsed ? 0 : 300, GridUnitType.Pixel);
+        SidebarColumn.Width = new GridLength(collapsed ? 0 : sidebarWidth, GridUnitType.Pixel);
         DividerColumn.Width = new GridLength(collapsed ? 0 : 1, GridUnitType.Pixel);
         MessagesColumn.Width = new GridLength(1, GridUnitType.Star);
-        SidebarToggleIcon.Glyph = "\uE700";
+        SidebarToggleIcon.Glyph = "\uE8A0";
         ToolTipService.SetToolTip(SidebarToggleButton, collapsed ? "Show channel sidebar" : "Hide channel sidebar");
     }
 
@@ -804,7 +799,7 @@ public sealed partial class MainWindow : Window
             ? NeoMumbleThemeHelper.CreateLatencyBrush(_session.ActiveLatencyTier, theme)
             : NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetNeutralGray(1));
         ConnectionStatusText.Text = connected && _session.ServerInfo is not null
-            ? _session.ServerInfo.Name
+            ? $"{_session.ActiveBookmark?.DisplayName} · {_session.ServerInfo.Name}"
             : "Disconnected";
         HeaderLatencyText.Text = connected
             ? WorkspaceFormatting.FormatLatencyLabel(_session.LatencyMs)
@@ -1126,7 +1121,6 @@ public sealed partial class MainWindow : Window
         BottomChannelNameText.Text = WorkspaceFormatting.GetChannelJoinStateLabel(
             _session.VoiceState,
             activeChannel?.Name ?? _session.ActiveChannelId);
-        VoiceStateText.Text = inVoice ? _session.VoiceState.ToString() : string.Empty;
 
         bool canJoinSelected = selectedChannel is not null;
         if (inVoice)
@@ -3448,7 +3442,7 @@ public sealed partial class MainWindow : Window
 
     private void RootGrid_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (!_session.IsConnected || ChannelTreePane.Visibility != Visibility.Visible)
+        if (!_session.IsConnected || SidebarPane.Visibility != Visibility.Visible)
         {
             return;
         }

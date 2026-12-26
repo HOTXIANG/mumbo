@@ -81,152 +81,156 @@
                 BorderBrush="{ThemeResource PrefDividerBrush}"
                 BorderThickness="0,0,0,1"
                 Padding="16,10">
-            <Grid>
-            <ScrollViewer HorizontalScrollMode="Auto"
-                          HorizontalScrollBarVisibility="Hidden"
-                          VerticalScrollMode="Disabled"
-                          VerticalScrollBarVisibility="Disabled">
-                <StackPanel Orientation="Horizontal"
-                            HorizontalAlignment="Center"
-                            Spacing="4">
-                    <Button x:Name="ProfileTabButton"
-                            Tag="Profile"
-                            Click="TabButton_Click"
-                            MinWidth="68"
-                            Padding="8,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="ProfileTabIcon" Glyph="&#xE77B;" FontSize="17" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="ProfileTabLabel" Text="Profile" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+            <StackPanel Spacing="7">
+                <TextBlock x:Name="PreferencesTitle" FontWeight="SemiBold" FontSize="14"
+                           HorizontalAlignment="Center" Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                <Grid>
+                    <ScrollViewer HorizontalContentAlignment="Center" HorizontalScrollMode="Auto"
+                                  HorizontalScrollBarVisibility="Hidden"
+                                  VerticalScrollMode="Disabled"
+                                  VerticalScrollBarVisibility="Disabled">
+                        <StackPanel Orientation="Horizontal"
+                                    HorizontalAlignment="Center"
+                                    Spacing="4">
+                            <Button x:Name="ProfileTabButton"
+                                    Tag="Profile"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="ProfileTabIcon" Glyph="&#xE77B;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="ProfileTabLabel" Text="Profile" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
 
-                    <Button x:Name="AudioTabButton"
-                            Tag="Audio"
-                            Click="TabButton_Click"
-                            MinWidth="68"
-                            Padding="8,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="AudioTabIcon" Glyph="&#xE720;" FontSize="17" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="AudioTabLabel" Text="Audio" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+                            <Button x:Name="AudioTabButton"
+                                    Tag="Audio"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="AudioTabIcon" Glyph="&#xE9D9;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AudioTabLabel" Text="Audio" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
 
-                    <Button x:Name="RackTabButton"
-                            Tag="Rack"
-                            Click="TabButton_Click"
-                            MinWidth="68"
-                            Padding="8,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="RackTabIcon" Glyph="&#xE9E9;" FontSize="17" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="RackTabLabel" Text="Rack" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+                            <Button x:Name="RackTabButton"
+                                    Tag="Rack"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="RackTabIcon" Glyph="&#xE9E9;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="RackTabLabel" Text="Audio Rack" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
 
-                    <Button x:Name="AccountTabButton"
-                            Tag="Account"
-                            Click="TabButton_Click"
-                            MinWidth="68"
-                            Padding="8,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="AccountTabIcon" Glyph="&#xE8D7;" FontSize="17" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="AccountTabLabel" Text="Account" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+                            <Button x:Name="AccountTabButton"
+                                    Tag="Account"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="AccountTabIcon" Glyph="&#xE8D7;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AccountTabLabel" Text="Account" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
 
-                    <Button x:Name="AppearanceTabButton"
-                            Tag="Appearance"
-                            Click="TabButton_Click"
-                            MinWidth="68"
-                            Padding="8,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="AppearanceTabIcon" Glyph="&#xE790;" FontSize="17" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="AppearanceTabLabel" Text="Appearance" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+                            <Button x:Name="AppearanceTabButton"
+                                    Tag="Appearance"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="AppearanceTabIcon" Glyph="&#xE790;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AppearanceTabLabel" Text="Appearance" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
 
-                    <Button x:Name="NotificationsTabButton"
-                            Tag="Notifications"
-                            Click="TabButton_Click"
-                            MinWidth="68"
-                            Padding="8,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="NotificationsTabIcon" Glyph="&#xEA8F;" FontSize="17" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="NotificationsTabLabel" Text="Notifications" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+                            <Button x:Name="NotificationsTabButton"
+                                    Tag="Notifications"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="NotificationsTabIcon" Glyph="&#xEA8F;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="NotificationsTabLabel" Text="Notifications" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
 
-                    <Button x:Name="LoggingTabButton"
-                            Tag="Logging"
-                            Click="TabButton_Click"
-                            MinWidth="68"
-                            Padding="8,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="LoggingTabIcon" Glyph="&#xEBE8;" FontSize="17" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="LoggingTabLabel" Text="Logging" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+                            <Button x:Name="LoggingTabButton"
+                                    Tag="Logging"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="LoggingTabIcon" Glyph="&#xEBE8;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="LoggingTabLabel" Text="Logging" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
 
-                    <Button x:Name="AdvancedTabButton"
-                            Tag="Advanced"
-                            Click="TabButton_Click"
-                            MinWidth="68"
-                            Padding="8,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="AdvancedTabIcon" Glyph="&#xE713;" FontSize="17" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="AdvancedTabLabel" Text="Advanced" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
+                            <Button x:Name="AdvancedTabButton"
+                                    Tag="Advanced"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="AdvancedTabIcon" Glyph="&#xE713;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AdvancedTabLabel" Text="Advanced" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
 
-                    <Button x:Name="AboutTabButton"
-                            Tag="About"
-                            Click="TabButton_Click"
-                            MinWidth="68"
-                            Padding="8,7"
-                            CornerRadius="10"
-                            BorderThickness="1"
-                            Background="Transparent"
-                            BorderBrush="Transparent">
-                        <StackPanel Spacing="4" HorizontalAlignment="Center">
-                            <FontIcon x:Name="AboutTabIcon" Glyph="&#xE946;" FontSize="17" HorizontalAlignment="Center" />
-                            <TextBlock x:Name="AboutTabLabel" Text="About" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                            <Button x:Name="AboutTabButton"
+                                    Tag="About"
+                                    Click="TabButton_Click"
+                                    MinWidth="55"
+                                    Padding="6,5"
+                                    CornerRadius="10"
+                                    BorderThickness="1"
+                                    Background="Transparent"
+                                    BorderBrush="Transparent">
+                                <StackPanel Spacing="4" HorizontalAlignment="Center">
+                                    <FontIcon x:Name="AboutTabIcon" Glyph="&#xE946;" FontSize="20" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="AboutTabLabel" Text="About" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
                         </StackPanel>
-                    </Button>
-                </StackPanel>
-            </ScrollViewer>
-            <controls:SoftScrollEdgeOverlay Axis="Horizontal" EdgeSize="20" MaxOpacity="0.72" />
-            </Grid>
+                    </ScrollViewer>
+                    <controls:SoftScrollEdgeOverlay Axis="Horizontal" EdgeSize="20" MaxOpacity="0.72" />
+                </Grid>
+            </StackPanel>
         </Border>
 
         <!-- Centered Scrollable Tab Content -->
@@ -1406,7 +1410,11 @@
                     </Border>
 
                     <!-- Voice AI 3A & BVC Settings (Apple #428 parity) -->
-                    <views:VoiceEnhancementSettingsCard x:Name="VoiceEnhancementCard" />
+                    <StackPanel Spacing="9">
+                        <TextBlock Text="Voice AI &amp; Background Voice Cancellation"
+                                   FontSize="14" FontWeight="SemiBold" Margin="10,0,0,0" TextWrapping="Wrap" />
+                        <views:VoiceEnhancementSettingsCard x:Name="VoiceEnhancementCard" />
+                    </StackPanel>
 
                     <!-- Audio Loopback Test (consolidated from MainWindow overlay per #377) -->
                     <Border x:Name="LoopbackTestCard"

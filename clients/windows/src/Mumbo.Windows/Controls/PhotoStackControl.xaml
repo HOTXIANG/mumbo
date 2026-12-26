@@ -290,12 +290,12 @@
                         Spacing="4"
                         HorizontalAlignment="Left"
                         VerticalAlignment="Top"
-                        Margin="22,16,0,0">
+                        Margin="26,18,0,0">
                 <Border x:Name="StackCounterBadge"
-                        Padding="9,3"
+                        Padding="8,2"
                         CornerRadius="12"
-                        Background="#A6000000"
-                        BorderBrush="#40FFFFFF"
+                        Background="#99000000"
+                        BorderBrush="#55FFFFFF"
                         BorderThickness="1"
                         IsHitTestVisible="False">
                     <TextBlock x:Name="StackCounterText"
@@ -339,7 +339,7 @@
                         Spacing="4"
                         HorizontalAlignment="Right"
                         VerticalAlignment="Top"
-                        Margin="0,14,22,0">
+                        Margin="0,18,26,0">
                 <Border x:Name="StackHdrBadge"
                         Padding="5.5,2.5"
                         CornerRadius="11"
@@ -359,14 +359,14 @@
                 </Border>
 
                 <Button x:Name="SwitchToGridButton"
-                        Width="28"
-                        Height="28"
-                        MinWidth="28"
-                        MinHeight="28"
+                        Width="26"
+                        Height="24"
+                        MinWidth="26"
+                        MinHeight="24"
                         Padding="0"
-                        CornerRadius="14"
-                        Background="#A6000000"
-                        BorderBrush="#40FFFFFF"
+                        CornerRadius="13"
+                        Background="#99000000"
+                        BorderBrush="#55FFFFFF"
                         BorderThickness="1"
                         Foreground="#FFFFFFFF"
                         AutomationProperties.Name="Switch to grid view"
@@ -378,11 +378,12 @@
                         <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FFFFFFFF" />
                         <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#FFFFFFFF" />
                     </Button.Resources>
-                    <FontIcon Glyph="&#xE80A;"
-                              FontSize="12"
-                              Foreground="#FFFFFFFF"
-                              HorizontalAlignment="Center"
-                              VerticalAlignment="Center" />
+                    <Grid Width="10" Height="10">
+                        <Border HorizontalAlignment="Left" VerticalAlignment="Top" Width="4.5" Height="4.5" CornerRadius="1.5" BorderBrush="White" BorderThickness="1" />
+                        <Border HorizontalAlignment="Right" VerticalAlignment="Top" Width="4.5" Height="4.5" CornerRadius="1.5" BorderBrush="White" BorderThickness="1" />
+                        <Border HorizontalAlignment="Left" VerticalAlignment="Bottom" Width="4.5" Height="4.5" CornerRadius="1.5" BorderBrush="White" BorderThickness="1" />
+                        <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Width="4.5" Height="4.5" CornerRadius="1.5" BorderBrush="White" BorderThickness="1" />
+                    </Grid>
                 </Button>
             </StackPanel>
 
@@ -421,17 +422,17 @@
 
             <!-- Hover prev/next chevrons -->
             <Button x:Name="StackPrevButton"
-                    Width="28"
-                    Height="28"
-                    MinWidth="28"
-                    MinHeight="28"
+                    Width="26"
+                    Height="26"
+                    MinWidth="26"
+                    MinHeight="26"
                     Padding="0"
-                    CornerRadius="14"
-                    Margin="20,0,0,0"
+                    CornerRadius="13"
+                    Margin="24,0,0,0"
                     HorizontalAlignment="Left"
                     VerticalAlignment="Center"
-                    Background="#A6000000"
-                    BorderBrush="#40FFFFFF"
+                    Background="#99000000"
+                    BorderBrush="#55FFFFFF"
                     BorderThickness="1"
                     Opacity="0"
                     AutomationProperties.Name="Previous photo"
@@ -451,17 +452,17 @@
             </Button>
 
             <Button x:Name="StackNextButton"
-                    Width="28"
-                    Height="28"
-                    MinWidth="28"
-                    MinHeight="28"
+                    Width="26"
+                    Height="26"
+                    MinWidth="26"
+                    MinHeight="26"
                     Padding="0"
-                    CornerRadius="14"
-                    Margin="0,0,20,0"
+                    CornerRadius="13"
+                    Margin="0,0,24,0"
                     HorizontalAlignment="Right"
                     VerticalAlignment="Center"
-                    Background="#A6000000"
-                    BorderBrush="#40FFFFFF"
+                    Background="#99000000"
+                    BorderBrush="#55FFFFFF"
                     BorderThickness="1"
                     Opacity="0"
                     AutomationProperties.Name="Next photo"
