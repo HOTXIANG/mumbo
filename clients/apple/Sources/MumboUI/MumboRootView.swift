@@ -1479,6 +1479,12 @@ public struct MumboWorkspaceView: View {
                     directMessageTarget: directMessageTarget,
                     channelReadCursors: store.channelReadCursors(for: channel.id),
                     directPeerReceipt: directMessageTarget.flatMap { store.directPeerReceipt(for: $0.identity) },
+                    channelParticipants: store.participantsByChannel[channel.id] ?? [],
+                    presenceParticipants: store.serverParticipants,
+                    avatarServerKey: store.currentServerKey ?? "",
+                    avatarIdentity: store.activeBookmark?.identity ?? "",
+                    sessionScopeGeneration: store.sessionScopeGeneration,
+                    avatarVersionsByID: store.avatarVersionsByID,
                     prefetchCache: AttachmentPrefetchCache.shared,
                     canShareScreen: canShareScreen,
                     canUseCamera: canUseCamera,
@@ -1554,6 +1560,9 @@ public struct MumboWorkspaceView: View {
                     },
                     onLoadAttachmentData: { id, variant in
                         try await store.loadAttachmentData(id: id, variant: variant)
+                    },
+                    onLoadUserAvatar: { userID, knownETag in
+                        try await store.loadUserAvatarData(userID: userID, knownETag: knownETag)
                     },
                     onCleanupGalleryPreviews: {
                         store.cleanupAttachmentPreviews()

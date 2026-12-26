@@ -1387,7 +1387,10 @@ public final class MumboSessionStore: ObservableObject {
 
     /// Hydrates authoritative reader cursors for `channelID` via `GET /api/v1/channels/{id}/read-cursors`.
     @discardableResult
-    public func refreshChannelReadCursors(channelID: String) async -> Bool {
+    public func refreshChannelReadCursors(
+        channelID: String,
+        expectedSwitchGeneration: UInt64? = nil
+    ) async -> Bool {
         guard let apiClient, let token = activeJoinToken else { return false }
         let expectedScope = sessionScopeGeneration
         let expectedServerKey = currentServerKey
@@ -1403,16 +1406,28 @@ public final class MumboSessionStore: ObservableObject {
                   activeJoinToken == token else {
                 return false
             }
+            if let expectedSwitchGeneration, channelSwitchGeneration != expectedSwitchGeneration {
+                return false
+            }
             mergeChannelReadCursors(response.readCursors, for: channelID)
             return true
         } catch {
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
             return false
         }
     }
 
     /// Hydrates authoritative self & peer DM read cursors via `GET /api/v1/direct-messages/{identity}/read-cursor`.
     @discardableResult
-    public func refreshDirectReadCursor(peerIdentity: String) async -> Bool {
+    public func refreshDirectReadCursor(
+        peerIdentity: String,
+        expectedSwitchGeneration: UInt64? = nil
+    ) async -> Bool {
         let peer = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !peer.isEmpty, let apiClient, let token = activeJoinToken else { return false }
         let expectedScope = sessionScopeGeneration
@@ -1429,6 +1444,9 @@ public final class MumboSessionStore: ObservableObject {
                   activeJoinToken == token else {
                 return false
             }
+            if let expectedSwitchGeneration, channelSwitchGeneration != expectedSwitchGeneration {
+                return false
+            }
             applyDirectCursorUpdate(
                 peerIdentity: peer,
                 selfCursor: response.selfCursor,
@@ -1436,6 +1454,12 @@ public final class MumboSessionStore: ObservableObject {
             )
             return true
         } catch {
+            guard sessionScopeGeneration == expectedScope,
+                  currentServerKey == expectedServerKey,
+                  activeBookmark?.identity == expectedIdentity,
+                  activeJoinToken == token else {
+                return false
+            }
             return false
         }
     }
@@ -1674,28 +1698,90 @@ public final class MumboSessionStore: ObservableObject {
         guard !incoming.isEmpty else { return }
         var map = [String: MumboReadCursor]()
         for existing in channelReadCursorsByChannel[channelID] ?? [] {
-            map[existing.identity] = existing
+            let key = existing.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            map[key] = existing
         }
+        var didChange = false
         for cursor in incoming {
             let reader = cursor.identity.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !reader.isEmpty, !cursor.lastReadMessageID.isEmpty else { continue }
             if let existing = map[reader] {
-                let shouldReplace = MumboReadReceiptPolicy.shouldAdvance(
+                let mergedMeta = MumboReadReceiptPolicy.mergedMetadata(
+                    existingDisplayName: existing.displayName,
+                    existingHasAvatar: existing.hasAvatar,
+                    existingAvatarETag: existing.avatarETag,
+                    incomingDisplayName: cursor.displayName,
+                    incomingHasAvatar: cursor.hasAvatar,
+                    incomingAvatarETag: cursor.avatarETag
+                )
+                let shouldAdvance = MumboReadReceiptPolicy.shouldAdvance(
                     currentMessageID: existing.lastReadMessageID,
                     currentSeq: existing.lastReadSeq,
                     candidateMessageID: cursor.lastReadMessageID,
                     candidateSeq: cursor.lastReadSeq
                 )
-                if shouldReplace || (cursor.lastReadMessageID == existing.lastReadMessageID && cursor.unreadCount != existing.unreadCount) {
-                    map[reader] = cursor
+                if shouldAdvance {
+                    let merged = MumboReadCursor(
+                        identity: reader,
+                        channelID: cursor.channelID,
+                        lastReadMessageID: cursor.lastReadMessageID,
+                        lastReadSeq: cursor.lastReadSeq ?? existing.lastReadSeq,
+                        unreadCount: cursor.unreadCount,
+                        updatedAt: MumboReadReceiptPolicy.isNewerTimestamp(cursor.updatedAt, than: existing.updatedAt)
+                            ? cursor.updatedAt
+                            : existing.updatedAt,
+                        displayName: mergedMeta.displayName,
+                        hasAvatar: mergedMeta.hasAvatar,
+                        avatarETag: mergedMeta.avatarETag
+                    )
+                    if merged != existing {
+                        map[reader] = merged
+                        didChange = true
+                    }
+                } else if cursor.lastReadMessageID == existing.lastReadMessageID {
+                    let mergedSeq: UInt64? = {
+                        switch (existing.lastReadSeq, cursor.lastReadSeq) {
+                        case let (l?, r?): return max(l, r)
+                        case let (l?, nil): return l
+                        case let (nil, r?): return r
+                        case (nil, nil): return nil
+                        }
+                    }()
+                    let mergedUpdatedAt = MumboReadReceiptPolicy.isNewerTimestamp(cursor.updatedAt, than: existing.updatedAt)
+                        ? cursor.updatedAt
+                        : existing.updatedAt
+                    let merged = MumboReadCursor(
+                        identity: reader,
+                        channelID: existing.channelID,
+                        lastReadMessageID: existing.lastReadMessageID,
+                        lastReadSeq: mergedSeq,
+                        unreadCount: cursor.unreadCount,
+                        updatedAt: mergedUpdatedAt,
+                        displayName: mergedMeta.displayName,
+                        hasAvatar: mergedMeta.hasAvatar,
+                        avatarETag: mergedMeta.avatarETag
+                    )
+                    if merged != existing {
+                        map[reader] = merged
+                        didChange = true
+                    }
                 }
             } else {
                 map[reader] = cursor
+                didChange = true
             }
         }
-        channelReadCursorsByChannel[channelID] = map.values.sorted { lhs, rhs in
-            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-            return lhs.identity < rhs.identity
+        if didChange {
+            channelReadCursorsByChannel[channelID] = map.values.sorted { lhs, rhs in
+                if MumboReadReceiptPolicy.isNewerTimestamp(lhs.updatedAt, than: rhs.updatedAt) {
+                    return true
+                }
+                if MumboReadReceiptPolicy.isNewerTimestamp(rhs.updatedAt, than: lhs.updatedAt) {
+                    return false
+                }
+                return lhs.identity < rhs.identity
+            }
         }
         if let localID = activeBookmark?.identity, let selfCursor = map[localID] {
             let cur = lastReportedChannelCursorByChannel[channelID]
@@ -1747,13 +1833,60 @@ public final class MumboSessionStore: ObservableObject {
             }
         }
         if let peerCursor, !peerCursor.lastReadMessageID.isEmpty {
-            let existing = directPeerReceiptsByPeer[peerIdentity]
-            if existing == nil || MumboReadReceiptPolicy.shouldAdvance(
-                currentMessageID: existing?.lastReadMessageID,
-                currentSeq: existing?.lastReadSeq,
-                candidateMessageID: peerCursor.lastReadMessageID,
-                candidateSeq: peerCursor.lastReadSeq
-            ) {
+            if let existing = directPeerReceiptsByPeer[peerIdentity] {
+                let mergedMeta = MumboReadReceiptPolicy.mergedMetadata(
+                    existingDisplayName: existing.displayName,
+                    existingHasAvatar: existing.hasAvatar,
+                    existingAvatarETag: existing.avatarETag,
+                    incomingDisplayName: peerCursor.displayName,
+                    incomingHasAvatar: peerCursor.hasAvatar,
+                    incomingAvatarETag: peerCursor.avatarETag
+                )
+                let shouldAdvance = MumboReadReceiptPolicy.shouldAdvance(
+                    currentMessageID: existing.lastReadMessageID,
+                    currentSeq: existing.lastReadSeq,
+                    candidateMessageID: peerCursor.lastReadMessageID,
+                    candidateSeq: peerCursor.lastReadSeq
+                )
+                let mergedUpdatedAt = MumboReadReceiptPolicy.isNewerTimestamp(peerCursor.updatedAt, than: existing.updatedAt)
+                    ? peerCursor.updatedAt
+                    : existing.updatedAt
+                if shouldAdvance {
+                    let merged = MumboPeerReadReceipt(
+                        identity: peerCursor.identity,
+                        lastReadMessageID: peerCursor.lastReadMessageID,
+                        lastReadSeq: peerCursor.lastReadSeq ?? existing.lastReadSeq,
+                        updatedAt: mergedUpdatedAt,
+                        displayName: mergedMeta.displayName,
+                        hasAvatar: mergedMeta.hasAvatar,
+                        avatarETag: mergedMeta.avatarETag
+                    )
+                    if merged != existing {
+                        directPeerReceiptsByPeer[peerIdentity] = merged
+                    }
+                } else if peerCursor.lastReadMessageID == existing.lastReadMessageID {
+                    let mergedSeq: UInt64? = {
+                        switch (existing.lastReadSeq, peerCursor.lastReadSeq) {
+                        case let (l?, r?): return max(l, r)
+                        case let (l?, nil): return l
+                        case let (nil, r?): return r
+                        case (nil, nil): return nil
+                        }
+                    }()
+                    let merged = MumboPeerReadReceipt(
+                        identity: existing.identity,
+                        lastReadMessageID: existing.lastReadMessageID,
+                        lastReadSeq: mergedSeq,
+                        updatedAt: mergedUpdatedAt,
+                        displayName: mergedMeta.displayName,
+                        hasAvatar: mergedMeta.hasAvatar,
+                        avatarETag: mergedMeta.avatarETag
+                    )
+                    if merged != existing {
+                        directPeerReceiptsByPeer[peerIdentity] = merged
+                    }
+                }
+            } else {
                 directPeerReceiptsByPeer[peerIdentity] = peerCursor
             }
         }
@@ -2618,6 +2751,17 @@ public final class MumboSessionStore: ObservableObject {
                     await self.refreshChannelsAndPresence(silent: true, expectedSwitchGeneration: generation)
                     guard !Task.isCancelled, self.channelSwitchGeneration == generation else { return }
                     await self.refreshChannelLiveStreams(channelID: channel.id, expectedSwitchGeneration: generation)
+                    guard !Task.isCancelled, self.channelSwitchGeneration == generation else { return }
+                    await self.refreshChannelReadCursors(channelID: channel.id, expectedSwitchGeneration: generation)
+                    guard !Task.isCancelled, self.channelSwitchGeneration == generation else { return }
+                    if let focusedChannel = self.focusedChannelID, focusedChannel != channel.id {
+                        await self.refreshChannelReadCursors(channelID: focusedChannel, expectedSwitchGeneration: generation)
+                        guard !Task.isCancelled, self.channelSwitchGeneration == generation else { return }
+                    }
+                    if let focusedPeer = self.focusedDirectPeerID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !focusedPeer.isEmpty {
+                        await self.refreshDirectReadCursor(peerIdentity: focusedPeer, expectedSwitchGeneration: generation)
+                    }
                 }
 
                 self.ttsAnnouncer.announce(.channelJoined, text: "Joined \(channel.name)")
@@ -5999,7 +6143,10 @@ public final class MumboSessionStore: ObservableObject {
                 lastReadMessageID: payload.lastReadMessageID,
                 lastReadSeq: payload.lastReadSeq,
                 unreadCount: existingUnread,
-                updatedAt: payload.updatedAt
+                updatedAt: payload.updatedAt,
+                displayName: payload.displayName,
+                hasAvatar: payload.hasAvatar,
+                avatarETag: payload.avatarETag
             )
             mergeChannelReadCursors([cursor], for: channelID)
         } else if payload.scope == "direct" {
@@ -6029,7 +6176,10 @@ public final class MumboSessionStore: ObservableObject {
                     identity: payload.identity,
                     lastReadMessageID: payload.lastReadMessageID,
                     lastReadSeq: payload.lastReadSeq,
-                    updatedAt: payload.updatedAt
+                    updatedAt: payload.updatedAt,
+                    displayName: payload.displayName,
+                    hasAvatar: payload.hasAvatar,
+                    avatarETag: payload.avatarETag
                 )
                 applyDirectCursorUpdate(peerIdentity: payload.identity, selfCursor: nil, peerCursor: receipt)
             }

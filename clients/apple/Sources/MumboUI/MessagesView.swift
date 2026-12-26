@@ -138,8 +138,12 @@ public enum MumboComposerLayout {
         switch caption {
         case .read:
             return String(localized: "Read")
+        case let .readAt(timeText):
+            return String(localized: "Read · \(timeText)")
         case let .readBy(count):
             return String(localized: "Read by \(count)")
+        case let .readSummary(text, _):
+            return text
         case .delivered:
             return String(localized: "Delivered")
         case .sending:
@@ -149,6 +153,15 @@ public enum MumboComposerLayout {
         case .none:
             return nil
         }
+    }
+
+    /// Formats a localized compact inline reader summary for `MessagesView`,
+    /// using idiomatic EN (`Read by Alice, Bob +2`) and ZH (`Alice、Bob 等 4 人已读`).
+    public static func localizedReaderSummary(
+        readers: [MumboMessageReader],
+        locale: Locale = .current
+    ) -> String {
+        MumboReadReceiptPolicy.formatReaderSummary(readers: readers, locale: locale)
     }
 }
 
@@ -179,6 +192,12 @@ public struct MessagesView: View {
     public let typingParticipants: [String]
     public let channelReadCursors: [MumboReadCursor]
     public let directPeerReceipt: MumboPeerReadReceipt?
+    public let channelParticipants: [MumboParticipant]
+    public let presenceParticipants: [PresenceParticipant]
+    public let avatarServerKey: String
+    public let avatarIdentity: String
+    public let sessionScopeGeneration: UInt64
+    public let avatarVersionsByID: [String: String]
     public let prefetchCache: AttachmentPrefetchCache?
     public let canShareScreen: Bool
     public let canUseCamera: Bool
@@ -200,6 +219,7 @@ public struct MessagesView: View {
     public let onRetryMessage: ((MumboChatMessage) async -> Bool)?
     public let onUploadImage: ((Data, String, String, String?) async throws -> MumboAttachment)?
     public let onLoadAttachmentData: ((String, MumboAttachmentVariant) async throws -> Data)?
+    public let onLoadUserAvatar: ((String, String?) async throws -> Data?)?
     public let onCleanupGalleryPreviews: (() -> Void)?
 
     @State private var draftText: String = ""
@@ -209,6 +229,7 @@ public struct MessagesView: View {
     @State private var unseenCount: Int = 0
     @State private var scrollViewportHeight: CGFloat = 0
     @State private var hoveredMessageID: UUID?
+    @State private var inspectedMessageID: UUID?
     @State private var swipeRevealOffset: CGFloat = 0
     @State private var isDraggingPhotoStack: Bool = false
     @State private var hoveredPhotoStackIDs: Set<String> = []
@@ -239,6 +260,9 @@ public struct MessagesView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.scenePhase) private var scenePhase
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @ScaledMetric(relativeTo: .caption) private var scaledHeaderAvatarInset: CGFloat = MumboChatHeaderMetrics.defaultAvatarInset
     @ScaledMetric(relativeTo: .caption) private var scaledHeaderCapsuleHeight: CGFloat = MumboChatHeaderMetrics.defaultCapsuleHeight
 
@@ -261,6 +285,12 @@ public struct MessagesView: View {
         typingParticipants: [String] = [],
         channelReadCursors: [MumboReadCursor] = [],
         directPeerReceipt: MumboPeerReadReceipt? = nil,
+        channelParticipants: [MumboParticipant] = [],
+        presenceParticipants: [PresenceParticipant] = [],
+        avatarServerKey: String = "",
+        avatarIdentity: String = "",
+        sessionScopeGeneration: UInt64 = 0,
+        avatarVersionsByID: [String: String] = [:],
         prefetchCache: AttachmentPrefetchCache? = nil,
         canShareScreen: Bool = false,
         canUseCamera: Bool = false,
@@ -282,6 +312,7 @@ public struct MessagesView: View {
         onRetryMessage: ((MumboChatMessage) async -> Bool)? = nil,
         onUploadImage: ((Data, String, String, String?) async throws -> MumboAttachment)? = nil,
         onLoadAttachmentData: ((String, MumboAttachmentVariant) async throws -> Data)? = nil,
+        onLoadUserAvatar: ((String, String?) async throws -> Data?)? = nil,
         onCleanupGalleryPreviews: (() -> Void)? = nil
     ) {
         self.channel = channel
@@ -296,6 +327,12 @@ public struct MessagesView: View {
         self.typingParticipants = typingParticipants
         self.channelReadCursors = channelReadCursors
         self.directPeerReceipt = directPeerReceipt
+        self.channelParticipants = channelParticipants
+        self.presenceParticipants = presenceParticipants
+        self.avatarServerKey = avatarServerKey
+        self.avatarIdentity = avatarIdentity
+        self.sessionScopeGeneration = sessionScopeGeneration
+        self.avatarVersionsByID = avatarVersionsByID
         self.prefetchCache = prefetchCache
         self.canShareScreen = canShareScreen
         self.canUseCamera = canUseCamera
@@ -317,6 +354,7 @@ public struct MessagesView: View {
         self.onRetryMessage = onRetryMessage
         self.onUploadImage = onUploadImage
         self.onLoadAttachmentData = onLoadAttachmentData
+        self.onLoadUserAvatar = onLoadUserAvatar
         self.onCleanupGalleryPreviews = onCleanupGalleryPreviews
         #if os(macOS)
         self._macQuickLookController = StateObject(
@@ -392,21 +430,15 @@ public struct MessagesView: View {
         })?.id
     }
 
-    private var latestReadOutgoingMessageID: UUID? {
+    private var latestReadChannelOutgoingMessageID: UUID? {
         visibleMessages.last(where: { message in
             guard message.senderID == localIdentity,
                   message.kind != .systemEvent,
+                  message.kind != .directMessage,
                   message.deliveryState == .sent,
                   let serverMsgID = message.serverMessageID,
                   !serverMsgID.isEmpty else {
                 return false
-            }
-            if message.kind == .directMessage {
-                return MumboReadReceiptPolicy.isMessageReadByPeer(
-                    receipt: directPeerReceipt,
-                    messageID: serverMsgID,
-                    messageSeq: message.seq
-                )
             }
             return MumboReadReceiptPolicy.channelReaderCount(
                 cursors: channelReadCursors,
@@ -414,6 +446,23 @@ public struct MessagesView: View {
                 messageSeq: message.seq,
                 excludingIdentity: localIdentity ?? message.senderID
             ) > 0
+        })?.id
+    }
+
+    private var latestReadDMOutgoingMessageID: UUID? {
+        visibleMessages.last(where: { message in
+            guard message.senderID == localIdentity,
+                  message.kind == .directMessage,
+                  message.deliveryState == .sent,
+                  let serverMsgID = message.serverMessageID,
+                  !serverMsgID.isEmpty else {
+                return false
+            }
+            return MumboReadReceiptPolicy.isMessageReadByPeer(
+                receipt: directPeerReceipt,
+                messageID: serverMsgID,
+                messageSeq: message.seq
+            )
         })?.id
     }
 
@@ -437,11 +486,84 @@ public struct MessagesView: View {
         onMarkConversationRead?(serverID, msg.seq)
     }
 
+    private var usesCompactReaderSheet: Bool {
+        #if os(iOS)
+        return horizontalSizeClass == .compact
+        #else
+        return false
+        #endif
+    }
+
+    private var effectiveAvatarLocalIdentity: String {
+        avatarIdentity.isEmpty ? (localIdentity ?? "") : avatarIdentity
+    }
+
+    private var effectiveReaderLocale: Locale {
+        if let preferred = Bundle.main.preferredLocalizations.first, !preferred.isEmpty {
+            return Locale(identifier: preferred)
+        }
+        return .current
+    }
+
+    private func popoverInspectorBinding(for messageID: UUID) -> Binding<Bool> {
+        Binding(
+            get: { !usesCompactReaderSheet && inspectedMessageID == messageID },
+            set: { isPresented in
+                if !isPresented && inspectedMessageID == messageID {
+                    inspectedMessageID = nil
+                }
+            }
+        )
+    }
+
+    private var compactSheetMessageBinding: Binding<MumboChatMessage?> {
+        Binding(
+            get: {
+                guard usesCompactReaderSheet, let id = inspectedMessageID else { return nil }
+                return visibleMessages.first(where: { $0.id == id })
+            },
+            set: { next in
+                if next == nil {
+                    inspectedMessageID = nil
+                }
+            }
+        )
+    }
+
+    private func makeInspectorModel(
+        for message: MumboChatMessage,
+        historySenderNames: [String: String]
+    ) -> MumboReaderInspectorModel {
+        MumboReaderInspectorModel.build(
+            for: message,
+            channelReadCursors: channelReadCursors,
+            directPeerReceipt: directPeerReceipt,
+            directPeerDisplayName: directMessageTarget?.displayName,
+            channelParticipants: channelParticipants,
+            presenceParticipants: presenceParticipants,
+            localIdentity: localIdentity,
+            socialPreferences: socialPreferences,
+            historySenderNames: historySenderNames
+        )
+    }
+
     public var body: some View {
-        let timeline = MumboMessageGrouper.group(visibleMessages)
+        let currentVisible = visibleMessages
+        let timeline = MumboMessageGrouper.group(currentVisible)
         let separatorIDs = computeTimeSeparatorIDs(for: timeline)
         let latestSentMineID = latestSentOutgoingMessageID
-        let latestReadMineID = latestReadOutgoingMessageID
+        let latestReadChannelMineID = latestReadChannelOutgoingMessageID
+        let latestReadDMMineID = latestReadDMOutgoingMessageID
+        let historySenderNames = MumboReadReceiptPolicy.historySenderNames(from: currentVisible)
+        let watermarksByMessageID = MumboReadReceiptPolicy.watermarkReadersByMessage(
+            messages: currentVisible,
+            cursors: channelReadCursors,
+            excludingIdentity: localIdentity,
+            socialPreferences: socialPreferences,
+            presenceParticipants: presenceParticipants,
+            channelParticipants: channelParticipants,
+            historySenderNames: historySenderNames
+        )
 
         VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
@@ -480,11 +602,16 @@ public struct MessagesView: View {
                                                 ForEach(Array(group.messages.enumerated()), id: \.element.id) { idx, message in
                                                     let pos = positions.indices.contains(idx) ? positions[idx] : .single
                                                     let isNewArrival = hasSeededInitialMessages && !knownMessageIDs.contains(message.id)
+                                                    let scopedLatestReadID = (message.kind == .directMessage)
+                                                        ? latestReadDMMineID
+                                                        : latestReadChannelMineID
                                                     messageRow(
                                                         message,
                                                         position: pos,
                                                         latestSentOutgoingMessageID: latestSentMineID,
-                                                        latestReadOutgoingMessageID: latestReadMineID
+                                                        latestReadOutgoingMessageID: scopedLatestReadID,
+                                                        historySenderNames: historySenderNames,
+                                                        watermarkReaders: message.serverMessageID.flatMap { watermarksByMessageID[$0] } ?? []
                                                     )
                                                     .modifier(
                                                         IMessageEntranceModifier(
@@ -607,10 +734,17 @@ public struct MessagesView: View {
                         }
                     }
                     .onChange(of: channel.id) { _, _ in
+                        inspectedMessageID = nil
                         reportLatestReadIfVisible()
                     }
                     .onChange(of: directMessageTarget?.identity) { _, _ in
+                        inspectedMessageID = nil
                         reportLatestReadIfVisible()
+                    }
+                    .onChange(of: isJoined) { wasJoined, nowJoined in
+                        if !wasJoined && nowJoined {
+                            reportLatestReadIfVisible()
+                        }
                     }
                     .onPreferenceChange(BottomAnchorOffsetKey.self) { bottomMaxY in
                         guard scrollViewportHeight > 0 else { return }
@@ -787,6 +921,23 @@ public struct MessagesView: View {
             matching: .images,
             photoLibrary: .shared()
         )
+        #endif
+        #if os(iOS)
+        .sheet(item: compactSheetMessageBinding) { targetMessage in
+            let model = makeInspectorModel(for: targetMessage, historySenderNames: historySenderNames)
+            MumboMessageReaderInspectorView(
+                model: model,
+                serverKey: avatarServerKey,
+                localIdentity: effectiveAvatarLocalIdentity,
+                sessionScopeGeneration: sessionScopeGeneration,
+                avatarVersionsByID: avatarVersionsByID,
+                loadAvatar: onLoadUserAvatar,
+                showsHeaderChrome: true,
+                onClose: { inspectedMessageID = nil }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
         #endif
         .onDisappear {
             #if os(iOS)
@@ -1050,7 +1201,9 @@ public struct MessagesView: View {
         _ message: MumboChatMessage,
         position: IMessageBubblePosition = .single,
         latestSentOutgoingMessageID: UUID? = nil,
-        latestReadOutgoingMessageID: UUID? = nil
+        latestReadOutgoingMessageID: UUID? = nil,
+        historySenderNames: [String: String] = [:],
+        watermarkReaders: [MumboMessageReader] = []
     ) -> some View {
         let isMine = (message.senderID == localIdentity)
         let isPM = (message.kind == .directMessage)
@@ -1071,6 +1224,36 @@ public struct MessagesView: View {
             if isMine { return .outgoing }
             return .incoming
         }()
+        let readerSummary: String? = {
+            guard isMine, !isPM,
+                  let serverMsgID = message.serverMessageID,
+                  !serverMsgID.isEmpty,
+                  latestReadOutgoingMessageID == nil || message.id == latestReadOutgoingMessageID else {
+                return nil
+            }
+            let readers = MumboReadReceiptPolicy.readersForMessage(
+                cursors: channelReadCursors,
+                messageID: serverMsgID,
+                messageSeq: message.seq,
+                excludingIdentity: localIdentity ?? message.senderID,
+                socialPreferences: socialPreferences,
+                presenceParticipants: presenceParticipants,
+                channelParticipants: channelParticipants,
+                historySenderNames: historySenderNames
+            )
+            let formatted = MumboComposerLayout.localizedReaderSummary(
+                readers: readers,
+                locale: effectiveReaderLocale
+            )
+            return formatted.isEmpty ? nil : formatted
+        }()
+        let dmReadTimestamp: String? = {
+            guard isMine, isPM else { return nil }
+            return MumboReadReceiptPolicy.formatReadTimestamp(
+                directPeerReceipt?.updatedAt,
+                locale: effectiveReaderLocale
+            )
+        }()
         let deliveryCaption = IMessageDeliveryCaption.resolve(
             for: message,
             isMine: isMine,
@@ -1078,7 +1261,9 @@ public struct MessagesView: View {
             directPeerReceipt: directPeerReceipt,
             channelReadCursors: channelReadCursors,
             localIdentity: localIdentity,
-            latestReadOutgoingMessageID: latestReadOutgoingMessageID
+            latestReadOutgoingMessageID: latestReadOutgoingMessageID,
+            readerSummary: readerSummary,
+            dmReadTimestamp: dmReadTimestamp
         )
         let isHoveringRow = (hoveredMessageID == message.id)
         let swipeRevealProgress = min(1.0, max(0.0, abs(swipeRevealOffset) / IMessageBubbleMetrics.swipeTimestampRevealMax))
@@ -1190,11 +1375,45 @@ public struct MessagesView: View {
                         )
                     }
 
-                    deliveryStatusRow(for: message, caption: deliveryCaption)
-                        .padding(
-                            side == .trailing ? .trailing : .leading,
-                            IMessageBubbleMetrics.tailWidth
-                        )
+                    deliveryStatusRow(
+                        for: message,
+                        caption: deliveryCaption,
+                        watermarkReaders: isPM ? [] : watermarkReaders,
+                        historySenderNames: historySenderNames
+                    )
+                    .padding(
+                        side == .trailing ? .trailing : .leading,
+                        IMessageBubbleMetrics.tailWidth
+                    )
+                }
+                .contextMenu {
+                    if message.kind != .systemEvent && message.deliveryState == .sent {
+                        Button {
+                            let targetID = message.id
+                            DispatchQueue.main.async {
+                                inspectedMessageID = targetID
+                            }
+                        } label: {
+                            Label(String(localized: "Read by…"), systemImage: "eye")
+                        }
+                    }
+                }
+                .popover(
+                    isPresented: popoverInspectorBinding(for: message.id),
+                    attachmentAnchor: .rect(.bounds),
+                    arrowEdge: .bottom
+                ) {
+                    let model = makeInspectorModel(for: message, historySenderNames: historySenderNames)
+                    MumboMessageReaderInspectorView(
+                        model: model,
+                        serverKey: avatarServerKey,
+                        localIdentity: effectiveAvatarLocalIdentity,
+                        sessionScopeGeneration: sessionScopeGeneration,
+                        avatarVersionsByID: avatarVersionsByID,
+                        loadAvatar: onLoadUserAvatar
+                    )
+                    .frame(width: MumboReadReceiptUIStyle.popoverWidth)
+                    .frame(maxHeight: MumboReadReceiptUIStyle.popoverMaxHeight)
                 }
 
                 #if os(macOS)
@@ -1246,11 +1465,15 @@ public struct MessagesView: View {
     @ViewBuilder
     private func deliveryStatusRow(
         for message: MumboChatMessage,
-        caption: IMessageDeliveryCaption
+        caption: IMessageDeliveryCaption,
+        watermarkReaders: [MumboMessageReader] = [],
+        historySenderNames: [String: String] = [:]
     ) -> some View {
         switch caption {
         case .none:
-            EmptyView()
+            if !watermarkReaders.isEmpty {
+                watermarkAvatarButton(for: message, readers: watermarkReaders)
+            }
         case .sending:
             HStack(spacing: 4) {
                 ProgressView()
@@ -1260,23 +1483,58 @@ public struct MessagesView: View {
                     .foregroundStyle(.secondary)
             }
         case .delivered:
-            Text("Delivered")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
-                .padding(.top, 1)
-                .accessibilityLabel(Text("Delivered"))
+            HStack(spacing: 6) {
+                if !watermarkReaders.isEmpty {
+                    watermarkAvatarButton(for: message, readers: watermarkReaders)
+                }
+                Text("Delivered")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 1)
+                    .accessibilityLabel(Text("Delivered"))
+            }
         case .read:
-            Text("Read")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
-                .padding(.top, 1)
-                .accessibilityLabel(Text("Read"))
+            dmReadReceiptButton(for: message, timeText: nil, historySenderNames: historySenderNames)
+        case let .readAt(timeText):
+            dmReadReceiptButton(for: message, timeText: timeText, historySenderNames: historySenderNames)
         case let .readBy(count):
-            Text("Read by \(count)")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
-                .padding(.top, 1)
-                .accessibilityLabel(Text("Read by \(count)"))
+            Button {
+                inspectedMessageID = message.id
+            } label: {
+                HStack(spacing: 6) {
+                    if !watermarkReaders.isEmpty {
+                        readerAvatarStack(readers: watermarkReaders)
+                    }
+                    Text("Read by \(count)")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 1)
+            .accessibilityLabel(Text("Read by \(count)"))
+            .accessibilityHint(Text(String(localized: "Shows who has read this message")))
+        case let .readSummary(text, _):
+            Button {
+                inspectedMessageID = message.id
+            } label: {
+                HStack(spacing: 6) {
+                    if !watermarkReaders.isEmpty {
+                        readerAvatarStack(readers: watermarkReaders)
+                    }
+                    Text(text)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 1)
+            .accessibilityLabel(Text(text))
+            .accessibilityHint(Text(String(localized: "Shows who has read this message")))
         case let .failed(reason):
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.circle.fill")
@@ -1295,6 +1553,93 @@ public struct MessagesView: View {
                 }
             }
         }
+    }
+
+    private func readerAvatarStack(readers: [MumboMessageReader]) -> some View {
+        MumboReaderAvatarStackView(
+            readers: readers,
+            ringColor: .secondarySystemBackground,
+            serverKey: avatarServerKey,
+            localIdentity: effectiveAvatarLocalIdentity,
+            sessionScopeGeneration: sessionScopeGeneration,
+            avatarVersionsByID: avatarVersionsByID,
+            locale: effectiveReaderLocale,
+            loadAvatar: onLoadUserAvatar
+        )
+    }
+
+    private func watermarkAvatarButton(
+        for message: MumboChatMessage,
+        readers: [MumboMessageReader]
+    ) -> some View {
+        Button {
+            inspectedMessageID = message.id
+        } label: {
+            readerAvatarStack(readers: readers)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 2)
+        .accessibilityHint(Text(String(localized: "Shows who has read this message")))
+    }
+
+    private func dmReadReceiptButton(
+        for message: MumboChatMessage,
+        timeText: String?,
+        historySenderNames: [String: String]
+    ) -> some View {
+        let peerID = directPeerReceipt?.identity ?? message.recipientID ?? ""
+        let peerDisplayName = MumboReadReceiptPolicy.resolveReaderDisplayName(
+            identity: peerID,
+            cursorDisplayName: directPeerReceipt?.displayName ?? directMessageTarget?.displayName,
+            socialPreferences: socialPreferences,
+            presenceParticipants: presenceParticipants,
+            channelParticipants: channelParticipants,
+            historySenderNames: historySenderNames
+        )
+        let avatarLoader: ((String, String?) async throws -> Data?)? =
+            (directPeerReceipt?.hasAvatar == false) ? nil : onLoadUserAvatar
+        let captionText: String = {
+            if let timeText, !timeText.isEmpty {
+                return String(localized: "Read · \(timeText)")
+            }
+            return String(localized: "Read")
+        }()
+        return Button {
+            inspectedMessageID = message.id
+        } label: {
+            HStack(spacing: 5) {
+                if !peerID.isEmpty {
+                    MumboAvatarView(
+                        userID: peerID,
+                        displayName: peerDisplayName,
+                        size: MumboReadReceiptUIStyle.miniAvatarSize,
+                        serverKey: avatarServerKey,
+                        identity: effectiveAvatarLocalIdentity,
+                        sessionScopeGeneration: sessionScopeGeneration,
+                        versionKey: avatarVersionsByID[peerID] ?? directPeerReceipt?.avatarETag,
+                        usesInitialFallback: true,
+                        loadAvatar: avatarLoader
+                    )
+                    .overlay {
+                        Circle()
+                            .strokeBorder(
+                                Color.secondarySystemBackground,
+                                lineWidth: MumboReadReceiptUIStyle.miniAvatarRingWidth
+                            )
+                    }
+                    .accessibilityHidden(true)
+                }
+                Text(captionText)
+                    .font(.caption2.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 1)
+        .accessibilityLabel(Text("\(peerDisplayName), \(captionText)"))
+        .accessibilityHint(Text(String(localized: "Shows who has read this message")))
     }
 
     // MARK: - Composer & Image Intake

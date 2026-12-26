@@ -600,4 +600,133 @@ final class IMessageChatAndStackTests: XCTestCase {
         XCTAssertTrue(stack.applySwipe(translationWidth: -52))
         XCTAssertEqual(stack.activeIndex, 2)
     }
+
+    func testWhoReadDeliveryCaptionsStackOverflowAndInspectorModel() {
+        let now = Date(timeIntervalSince1970: 1_766_714_400)
+        let chMsg = MumboChatMessage(
+            clientMsgID: "c-10",
+            serverMessageID: "srv-10",
+            seq: 10,
+            senderID: "me",
+            senderName: "Me",
+            channelID: "ch-1",
+            body: "Shipped!",
+            deliveryState: .sent,
+            kind: .channel,
+            sentAt: now
+        )
+        let cursors = [
+            MumboReadCursor(identity: "alice", channelID: "ch-1", lastReadMessageID: "srv-10", lastReadSeq: 10, unreadCount: 0, updatedAt: "2026-12-26T02:05:00Z", displayName: "Alice"),
+            MumboReadCursor(identity: "bob", channelID: "ch-1", lastReadMessageID: "srv-10", lastReadSeq: 10, unreadCount: 0, updatedAt: "2026-12-26T02:04:00Z", displayName: "Bob"),
+            MumboReadCursor(identity: "carol", channelID: "ch-1", lastReadMessageID: "srv-10", lastReadSeq: 10, unreadCount: 0, updatedAt: "2026-12-26T02:03:00Z", displayName: "Carol"),
+            MumboReadCursor(identity: "dave", channelID: "ch-1", lastReadMessageID: "srv-10", lastReadSeq: 10, unreadCount: 0, updatedAt: "2026-12-26T02:02:00Z", displayName: "Dave"),
+            MumboReadCursor(identity: "eve", channelID: "ch-1", lastReadMessageID: "srv-10", lastReadSeq: 10, unreadCount: 0, updatedAt: "2026-12-26T02:01:00Z", displayName: "Eve"),
+            MumboReadCursor(identity: "frank", channelID: "ch-1", lastReadMessageID: "srv-10", lastReadSeq: 10, unreadCount: 0, updatedAt: "2026-12-26T02:00:00Z", displayName: "Frank"),
+            MumboReadCursor(identity: "grace", channelID: "ch-1", lastReadMessageID: "srv-10", lastReadSeq: 10, unreadCount: 0, updatedAt: "2026-12-26T01:59:00Z", displayName: "Grace")
+        ]
+
+        XCTAssertEqual(
+            IMessageDeliveryCaption.resolve(
+                for: chMsg,
+                isMine: true,
+                latestSentOutgoingMessageID: chMsg.id,
+                channelReadCursors: cursors,
+                localIdentity: "me",
+                latestReadOutgoingMessageID: chMsg.id,
+                readerSummary: "Read by Alice, Bob +5"
+            ),
+            .readSummary(text: "Read by Alice, Bob +5", count: 7)
+        )
+
+        let dmMsg = MumboChatMessage(
+            clientMsgID: "dm-10",
+            serverMessageID: "dm-srv-10",
+            seq: 10,
+            senderID: "me",
+            senderName: "Me",
+            recipientID: "alice",
+            channelID: "ch-1",
+            body: "Hey Alice",
+            deliveryState: .sent,
+            kind: .directMessage,
+            sentAt: now
+        )
+        let peerReceipt = MumboPeerReadReceipt(
+            identity: "alice",
+            lastReadMessageID: "dm-srv-10",
+            lastReadSeq: 10,
+            updatedAt: "2026-12-26T09:42:00Z",
+            displayName: "Alice"
+        )
+        XCTAssertEqual(
+            IMessageDeliveryCaption.resolve(
+                for: dmMsg,
+                isMine: true,
+                latestSentOutgoingMessageID: dmMsg.id,
+                directPeerReceipt: peerReceipt,
+                localIdentity: "me",
+                latestReadOutgoingMessageID: dmMsg.id,
+                dmReadTimestamp: "09:42"
+            ),
+            .readAt(timeText: "09:42")
+        )
+
+        // Stack overflow math: max 5 visible avatars + overflow capsule
+        let readers = MumboReadReceiptPolicy.readersForMessage(
+            cursors: cursors,
+            messageID: "srv-10",
+            messageSeq: 10,
+            excludingIdentity: "me"
+        )
+        let sliced7 = MumboReaderAvatarStackMetrics.slice(readers: readers)
+        XCTAssertEqual(sliced7.visible.count, 5)
+        XCTAssertEqual(sliced7.overflowCount, 2)
+        let sliced4 = MumboReaderAvatarStackMetrics.slice(readers: Array(readers.prefix(4)))
+        XCTAssertEqual(sliced4.visible.count, 4)
+        XCTAssertEqual(sliced4.overflowCount, 0)
+
+        // Reader Inspector empty / populated / unread-in-channel derivation
+        let emptyModel = MumboReaderInspectorModel.build(
+            for: chMsg,
+            channelReadCursors: [],
+            channelParticipants: [
+                MumboParticipant(id: "me", displayName: "Me", channelID: "ch-1", isSelf: true),
+                MumboParticipant(id: "zoe", displayName: "Zoe", channelID: "ch-1")
+            ],
+            localIdentity: "me"
+        )
+        XCTAssertTrue(emptyModel.isEmpty)
+        XCTAssertEqual(emptyModel.unreadParticipants.map(\.identity), ["zoe"])
+
+        let populatedModel = MumboReaderInspectorModel.build(
+            for: chMsg,
+            channelReadCursors: Array(cursors.prefix(2)),
+            channelParticipants: [
+                MumboParticipant(id: "me", displayName: "Me", channelID: "ch-1", isSelf: true),
+                MumboParticipant(id: "alice", displayName: "Alice", channelID: "ch-1"),
+                MumboParticipant(id: "bob", displayName: "Bob", channelID: "ch-1"),
+                MumboParticipant(id: "zoe", displayName: "Zoe", channelID: "ch-1")
+            ],
+            localIdentity: "me"
+        )
+        XCTAssertEqual(populatedModel.readers.map(\.identity), ["alice", "bob"])
+        XCTAssertEqual(populatedModel.unreadParticipants.map(\.identity), ["zoe"])
+
+        let dmModel = MumboReaderInspectorModel.build(
+            for: dmMsg,
+            directPeerReceipt: peerReceipt,
+            channelParticipants: [
+                MumboParticipant(id: "zoe", displayName: "Zoe", channelID: "ch-1")
+            ],
+            localIdentity: "me"
+        )
+        XCTAssertTrue(dmModel.isDirectMessage)
+        XCTAssertEqual(dmModel.readers.map(\.identity), ["alice"])
+        XCTAssertTrue(dmModel.unreadParticipants.isEmpty)
+
+        // Avatar initial helper
+        XCTAssertEqual(MumboAvatarView.initialCharacter(from: "alice"), "A")
+        XCTAssertEqual(MumboAvatarView.initialCharacter(from: "  ", fallback: "bob"), "B")
+        XCTAssertEqual(MumboAvatarView.initialCharacter(from: "", fallback: ""), "?")
+    }
 }
