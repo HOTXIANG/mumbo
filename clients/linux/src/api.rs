@@ -19,14 +19,24 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::attachments::{
-    build_multipart_upload_body, generate_multipart_boundary, is_valid_attachment_id,
-    normalize_image_mime_type, AttachmentDownloadResult, AttachmentResponse, AttachmentVariant,
-    CreateMessageRequest, MessageDto, MessageListResponse, MessageMutationResponse,
-    MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_DOWNLOAD_BYTES, MAX_UPLOAD_BYTES,
+    build_multipart_upload_body, generate_multipart_boundary, is_iso_bmff_video,
+    is_valid_attachment_id, normalize_image_mime_type, normalize_live_video_mime_type,
+    AttachmentDownloadResult, AttachmentResponse, AttachmentVariant, CreateMessageRequest,
+    MessageDto, MessageListResponse, MessageMutationResponse, MAX_ATTACHMENTS_PER_MESSAGE,
+    MAX_ATTACHMENT_DOWNLOAD_BYTES, MAX_LIVE_VIDEO_BYTES, MAX_LIVE_VIDEO_DOWNLOAD_BYTES,
+    MAX_UPLOAD_BYTES,
 };
 
 fn default_true() -> bool {
     true
+}
+
+/// Optional server retention policy advertised on `GET /api/v1/server`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPolicyInfo {
+    pub message_retention_seconds: i64,
+    pub attachment_retention_seconds: i64,
+    pub max_retention_seconds: i64,
 }
 
 /// Optional server-level capability metadata parsed alongside [`ServerInfo`]
@@ -35,6 +45,8 @@ fn default_true() -> bool {
 pub struct ServerCapabilities {
     #[serde(default)]
     pub server_loopback_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_policy: Option<RetentionPolicyInfo>,
 }
 
 /// Request payload for `POST /api/v1/loopback/session`.
@@ -203,6 +215,18 @@ pub fn is_move_permission_denied(err: &ApiError) -> bool {
             code,
             ..
         } if code == "move_permission_denied"
+    )
+}
+
+/// Returns `true` when `err` indicates an expired attachment (`410 Gone` / `attachment_expired`).
+pub fn is_attachment_expired_error(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::Http {
+            status: 410,
+            code,
+            ..
+        } if code.is_empty() || code == "http_error" || code == "attachment_expired"
     )
 }
 
@@ -1579,7 +1603,7 @@ impl HttpTransport for StdHttpTransport {
         let max_bytes = request
             .max_response_bytes
             .unwrap_or(MAX_RESPONSE_BYTES)
-            .min(MAX_ATTACHMENT_DOWNLOAD_BYTES);
+            .min(MAX_LIVE_VIDEO_DOWNLOAD_BYTES);
         let mut buf = Vec::new();
         stream
             .take((max_bytes + 1) as u64)
@@ -1895,8 +1919,13 @@ impl MumboApiClient {
         }
         let info: ServerInfo = serde_json::from_value(raw.clone())
             .map_err(|err| ApiError::Json(format!("decode server info: {err}")))?;
+        let retention_policy = raw
+            .get("retention_policy")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value::<RetentionPolicyInfo>(v.clone()).ok());
         let caps = ServerCapabilities {
             server_loopback_enabled: raw.get("server_loopback_enabled").and_then(|v| v.as_bool()),
+            retention_policy,
         };
         Ok((info, caps))
     }
@@ -2368,13 +2397,87 @@ impl MumboApiClient {
         decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
     }
 
-    /// `GET /api/v1/attachments/{id}?variant=original|thumb` with `ETag` / `304` support.
+    /// `PUT /api/v1/attachments/{id}/live-video` (requires uploader bearer join JWT).
+    /// Validates `video/mp4` / `video/quicktime`, ISO BMFF `ftyp`, and `15 MiB` cap.
+    pub fn upload_attachment_live_video(
+        &self,
+        bearer_token: &str,
+        attachment_id: &str,
+        bytes: &[u8],
+        mime_type: &str,
+    ) -> Result<AttachmentResponse, ApiError> {
+        let auth_header = build_bearer_header(bearer_token)?;
+        let trimmed_id = attachment_id.trim();
+        if !is_valid_attachment_id(trimmed_id) {
+            return Err(ApiError::InvalidArgument(
+                "invalid attachment id format".to_string(),
+            ));
+        }
+        let canonical_mime = normalize_live_video_mime_type(mime_type).ok_or_else(|| {
+            ApiError::InvalidArgument(
+                "unsupported Live Photo video MIME type (expected video/mp4 or video/quicktime)"
+                    .to_string(),
+            )
+        })?;
+        if bytes.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "Live Photo video payload must not be empty".to_string(),
+            ));
+        }
+        if bytes.len() > MAX_LIVE_VIDEO_BYTES {
+            return Err(ApiError::InvalidArgument(
+                "Live Photo video exceeds 15 MiB upload limit".to_string(),
+            ));
+        }
+        if !is_iso_bmff_video(bytes) {
+            return Err(ApiError::InvalidArgument(
+                "Live Photo video payload is not a valid ISO BMFF container".to_string(),
+            ));
+        }
+
+        let resp = self.transport.send(&HttpRequest {
+            method: "PUT".to_string(),
+            url: format!(
+                "{}/api/v1/attachments/{trimmed_id}/live-video",
+                self.base_url
+            ),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Content-Type".to_string(), canonical_mime.to_string()),
+                ("Accept".to_string(), "application/json".to_string()),
+            ],
+            body: Some(bytes.to_vec()),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `GET /api/v1/attachments/{id}?variant=original|thumb|live_video` with `ETag` / `304` support.
     pub fn download_attachment(
         &self,
         bearer_token: &str,
         attachment_id: &str,
         variant: AttachmentVariant,
         if_none_match: Option<&str>,
+    ) -> Result<AttachmentDownloadResult, ApiError> {
+        self.download_attachment_with_range(
+            bearer_token,
+            attachment_id,
+            variant,
+            if_none_match,
+            None,
+        )
+    }
+
+    /// `GET /api/v1/attachments/{id}?variant=original|thumb|live_video` with optional
+    /// HTTP `Range` (`206 Partial Content`) support for `variant=live_video`.
+    pub fn download_attachment_with_range(
+        &self,
+        bearer_token: &str,
+        attachment_id: &str,
+        variant: AttachmentVariant,
+        if_none_match: Option<&str>,
+        range: Option<&str>,
     ) -> Result<AttachmentDownloadResult, ApiError> {
         let auth_header = build_bearer_header(bearer_token)?;
         let trimmed_id = attachment_id.trim();
@@ -2384,12 +2487,21 @@ impl MumboApiClient {
             ));
         }
 
+        let is_live_video = variant == AttachmentVariant::LiveVideo;
+        let accept = if is_live_video {
+            "video/mp4, video/quicktime"
+        } else {
+            "image/png, image/jpeg, image/webp, image/gif"
+        };
+        let max_bytes = if is_live_video {
+            MAX_LIVE_VIDEO_DOWNLOAD_BYTES
+        } else {
+            MAX_ATTACHMENT_DOWNLOAD_BYTES
+        };
+
         let mut headers = vec![
             ("Authorization".to_string(), auth_header),
-            (
-                "Accept".to_string(),
-                "image/png, image/jpeg, image/webp, image/gif".to_string(),
-            ),
+            ("Accept".to_string(), accept.to_string()),
         ];
         if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
             if has_ctl_char(etag) {
@@ -2398,6 +2510,22 @@ impl MumboApiClient {
                 ));
             }
             headers.push(("If-None-Match".to_string(), etag.to_string()));
+        }
+        if let Some(range_val) = range.map(str::trim).filter(|s| !s.is_empty()) {
+            if has_ctl_char(range_val) {
+                return Err(ApiError::InvalidArgument(
+                    "Range header must not contain control characters".to_string(),
+                ));
+            }
+            if !range_val
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bytes="))
+            {
+                return Err(ApiError::InvalidArgument(
+                    "Range header must use bytes= unit".to_string(),
+                ));
+            }
+            headers.push(("Range".to_string(), range_val.to_string()));
         }
 
         let url = format!(
@@ -2411,17 +2539,34 @@ impl MumboApiClient {
             url,
             headers,
             body: None,
-            max_response_bytes: Some(MAX_ATTACHMENT_DOWNLOAD_BYTES),
+            max_response_bytes: Some(max_bytes),
         })?;
 
         if resp.status == 304 {
             return Ok(AttachmentDownloadResult::NotModified);
         }
         ensure_success_with_secret(&resp, Some(bearer_token.trim()))?;
+        if resp.status != 200 && resp.status != 206 {
+            return Err(ApiError::Transport(format!(
+                "unexpected attachment HTTP status {}",
+                resp.status
+            )));
+        }
+        if resp.body.len() > max_bytes {
+            return Err(ApiError::Transport(
+                "attachment response exceeded maximum download size".to_string(),
+            ));
+        }
 
         let mime_type = resp
             .header("content-type")
-            .and_then(normalize_image_mime_type)
+            .and_then(|raw| {
+                if is_live_video {
+                    normalize_live_video_mime_type(raw)
+                } else {
+                    normalize_image_mime_type(raw)
+                }
+            })
             .ok_or_else(|| {
                 ApiError::Transport(
                     "attachment response returned unsupported MIME type".to_string(),
@@ -5151,5 +5296,204 @@ mod tests {
             Some("42"),
             "direct_message_created must never advance public Last-Event-ID even if id is non-zero"
         );
+    }
+
+    #[test]
+    fn server_capabilities_parses_optional_retention_policy() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{
+                    "name":"Studio",
+                    "version":"1.0.0",
+                    "protocol_version":"1",
+                    "livekit_url":"wss://live.example.com",
+                    "root_channel_id":"root",
+                    "channel_count":2,
+                    "server_loopback_enabled":true,
+                    "retention_policy":{
+                        "message_retention_seconds":2592000,
+                        "attachment_retention_seconds":604800,
+                        "max_retention_seconds":7776000
+                    }
+                }"#,
+            ),
+            json_response(
+                200,
+                r#"{
+                    "name":"Legacy",
+                    "version":"0.9.0",
+                    "protocol_version":"1",
+                    "root_channel_id":"root",
+                    "channel_count":1
+                }"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock).unwrap();
+        let (_info, caps) = client.server_info_with_capabilities().expect("with policy");
+        assert_eq!(
+            caps.retention_policy,
+            Some(RetentionPolicyInfo {
+                message_retention_seconds: 2_592_000,
+                attachment_retention_seconds: 604_800,
+                max_retention_seconds: 7_776_000,
+            })
+        );
+        let (_info2, legacy_caps) = client
+            .server_info_with_capabilities()
+            .expect("without policy");
+        assert_eq!(legacy_caps.retention_policy, None);
+    }
+
+    #[test]
+    fn live_video_download_range_mime_upload_and_410_expired_redaction() {
+        let att_id = "att_0123456789abcdef0123456789abcdef";
+        let ftyp = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+        let secret = "live-video-secret-jwt-value";
+
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            // 206 Partial Content for video/mp4
+            HttpResponse {
+                status: 206,
+                headers: vec![
+                    ("Content-Type".to_string(), "video/mp4".to_string()),
+                    ("ETag".to_string(), "\"lv-1\"".to_string()),
+                ],
+                body: ftyp.clone(),
+            },
+            // Reject SVG on live_video variant
+            HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".to_string(), "image/svg+xml".to_string())],
+                body: b"<svg/>".to_vec(),
+            },
+            // 410 Gone attachment_expired echoing secret token
+            HttpResponse {
+                status: 410,
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: format!(
+                    r#"{{"error":{{"code":"attachment_expired","message":"expired for {secret}"}}}}"#
+                )
+                .into_bytes(),
+            },
+            // PUT live-video 200 OK
+            json_response(
+                200,
+                &format!(
+                    r#"{{
+                        "id":"{att_id}",
+                        "mime_type":"image/jpeg",
+                        "width":1200,
+                        "height":900,
+                        "size_bytes":100000,
+                        "url":"/api/v1/attachments/{att_id}?variant=original",
+                        "thumb_url":"/api/v1/attachments/{att_id}?variant=thumb",
+                        "media_kind":"live_photo",
+                        "live_video_mime_type":"video/mp4",
+                        "live_video_size_bytes":24,
+                        "live_video_duration_ms":2000,
+                        "live_video_url":"/api/v1/attachments/{att_id}?variant=live_video",
+                        "created_at":"2026-12-26T00:00:00Z"
+                    }}"#
+                ),
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock.clone()).unwrap();
+
+        match client
+            .download_attachment_with_range(
+                secret,
+                att_id,
+                AttachmentVariant::LiveVideo,
+                None,
+                Some("bytes=0-23"),
+            )
+            .expect("206 live video")
+        {
+            AttachmentDownloadResult::Data {
+                bytes,
+                mime_type,
+                etag,
+            } => {
+                assert_eq!(bytes, ftyp);
+                assert_eq!(mime_type, "video/mp4");
+                assert_eq!(etag.as_deref(), Some("\"lv-1\""));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let svg_err = client
+            .download_attachment_with_range(
+                secret,
+                att_id,
+                AttachmentVariant::LiveVideo,
+                None,
+                None,
+            )
+            .expect_err("must reject svg");
+        assert!(svg_err.to_string().contains("unsupported MIME type"));
+
+        let expired_err = client
+            .download_attachment_with_range(
+                secret,
+                att_id,
+                AttachmentVariant::LiveVideo,
+                None,
+                None,
+            )
+            .expect_err("must return 410");
+        assert!(is_attachment_expired_error(&expired_err));
+        assert!(!expired_err.to_string().contains(secret));
+
+        // Reject control chars in Range header and non-bytes unit.
+        assert!(client
+            .download_attachment_with_range(
+                secret,
+                att_id,
+                AttachmentVariant::LiveVideo,
+                None,
+                Some("bytes=0-1\r\nX-Bad: 1"),
+            )
+            .is_err());
+        assert!(client
+            .download_attachment_with_range(
+                secret,
+                att_id,
+                AttachmentVariant::LiveVideo,
+                None,
+                Some("items=0-1"),
+            )
+            .is_err());
+
+        // Reject unsupported MIME and non-BMFF payload on upload.
+        assert!(client
+            .upload_attachment_live_video(secret, att_id, &ftyp, "text/html")
+            .is_err());
+        assert!(client
+            .upload_attachment_live_video(secret, att_id, b"<svg/>", "video/mp4")
+            .is_err());
+
+        let uploaded = client
+            .upload_attachment_live_video(secret, att_id, &ftyp, "video/mp4")
+            .expect("upload live video");
+        assert!(uploaded.is_live_photo());
+        assert_eq!(uploaded.live_video_duration_ms, Some(2_000));
+
+        let recorded = mock.recorded();
+        assert!(recorded[0]
+            .url
+            .ends_with(&format!("/api/v1/attachments/{att_id}?variant=live_video")));
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Range" && v == "bytes=0-23"));
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Accept" && v == "video/mp4, video/quicktime"));
+        assert_eq!(recorded[3].method, "PUT");
+        assert!(recorded[3]
+            .url
+            .ends_with(&format!("/api/v1/attachments/{att_id}/live-video")));
     }
 }

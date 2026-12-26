@@ -16,6 +16,16 @@ use serde::{Deserialize, Serialize};
 pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum binary download cap for attachment payloads (`12 MiB`).
 pub const MAX_ATTACHMENT_DOWNLOAD_BYTES: usize = 12 * 1024 * 1024;
+/// Maximum Live Photo companion video size enforced by the server (`15 MiB`).
+pub const MAX_LIVE_VIDEO_BYTES: usize = 15 * 1024 * 1024;
+/// Maximum binary download cap for Live Photo companion video (`15 MiB` + safety cap).
+pub const MAX_LIVE_VIDEO_DOWNLOAD_BYTES: usize = MAX_LIVE_VIDEO_BYTES + 64 * 1024;
+/// Maximum Live Photo companion video duration in milliseconds (`6000 ms`).
+pub const MAX_LIVE_VIDEO_DURATION_MS: u64 = 6_000;
+/// Sentinel token preserved across downloader error boundaries so
+/// `AttachmentCache` transitions `410 Gone` (`attachment_expired`) to terminal
+/// [`OriginalDownloadState::Expired`].
+pub const ATTACHMENT_EXPIRED_SENTINEL: &str = "attachment_expired";
 /// Maximum width or height (px) after client-side downscaling.
 pub const MAX_IMAGE_DIMENSION: u32 = 2048;
 /// Default JPEG quality for client-side re-encoding / metadata stripping.
@@ -51,6 +61,9 @@ pub const IMAGE_MIN_TAP_SIZE: u32 = 44;
 pub const ALLOWED_IMAGE_MIME_TYPES: &[&str] =
     &["image/png", "image/jpeg", "image/webp", "image/gif"];
 
+/// Allowlisted plaintext Live Photo companion video MIME types.
+pub const ALLOWED_LIVE_VIDEO_MIME_TYPES: &[&str] = &["video/mp4", "video/quicktime"];
+
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 static CACHE_INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -62,6 +75,7 @@ pub enum OriginalDownloadState {
     Downloading,
     Ready(PathBuf),
     Failed(String),
+    Expired,
 }
 
 impl OriginalDownloadState {
@@ -83,6 +97,11 @@ impl OriginalDownloadState {
     /// Returns `true` when in [`Self::Failed`].
     pub fn is_failed(&self) -> bool {
         matches!(self, Self::Failed(_))
+    }
+
+    /// Returns `true` when in terminal [`Self::Expired`] (`410 Gone`).
+    pub fn is_expired(&self) -> bool {
+        matches!(self, Self::Expired)
     }
 
     /// Returns the local `0600` disk file path when [`Self::Ready`].
@@ -120,6 +139,7 @@ pub enum QuickLookOpenGate {
     Allowed(PathBuf),
     BlockedDownloading,
     BlockedNotReady,
+    BlockedExpired,
     RetryRequired(String),
 }
 
@@ -135,6 +155,7 @@ impl QuickLookOpenGate {
             OriginalDownloadState::Ready(path) => Self::Allowed(path.clone()),
             OriginalDownloadState::Downloading => Self::BlockedDownloading,
             OriginalDownloadState::Idle => Self::BlockedNotReady,
+            OriginalDownloadState::Expired => Self::BlockedExpired,
             OriginalDownloadState::Failed(reason) => Self::RetryRequired(reason.clone()),
         }
     }
@@ -148,9 +169,20 @@ pub type OriginalDownloaderFn =
 /// Observer callback invoked strictly **outside** [`AttachmentCache`] mutex locks.
 pub type OriginalStateObserver = Arc<dyn Fn(&OriginalDownloadStateChange) + Send + Sync>;
 
+/// Returns `true` when `raw` signals an expired attachment (`410 Gone` / `attachment_expired`).
+pub fn is_attachment_expired_message(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains(ATTACHMENT_EXPIRED_SENTINEL)
+        || lower.contains("410 gone")
+        || lower.contains("media expired")
+}
+
 /// Maps raw download errors to concise, secret-free user-facing messages.
 /// Never echoes raw URLs, bearer tokens, JWTs, headers, or server bodies.
 pub fn sanitize_original_download_error(raw: &str) -> String {
+    if is_attachment_expired_message(raw) {
+        return "Media expired".to_string();
+    }
     let lower = raw.to_ascii_lowercase();
     if lower.contains("timeout") || lower.contains("timed out") {
         return "Request timed out".to_string();
@@ -198,6 +230,8 @@ pub fn sanitize_original_download_error(raw: &str) -> String {
 pub enum AttachmentVariant {
     Original,
     Thumb,
+    #[serde(rename = "live_video")]
+    LiveVideo,
 }
 
 impl AttachmentVariant {
@@ -206,11 +240,13 @@ impl AttachmentVariant {
         match self {
             Self::Original => "original",
             Self::Thumb => "thumb",
+            Self::LiveVideo => "live_video",
         }
     }
 }
 
-/// Response payload returned by `POST /api/v1/attachments` (`201 Created`).
+/// Response payload returned by `POST /api/v1/attachments` (`201 Created`) and
+/// `PUT /api/v1/attachments/{id}/live-video` (`200 OK`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentResponse {
     pub id: String,
@@ -220,9 +256,203 @@ pub struct AttachmentResponse {
     pub size_bytes: u64,
     pub url: String,
     pub thumb_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_hdr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_video_mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_video_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_video_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_video_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_video_url: Option<String>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+}
+
+impl AttachmentResponse {
+    /// Returns `true` when the server flagged this attachment as preserving HDR gain-map data.
+    pub fn is_hdr_image(&self) -> bool {
+        self.is_hdr.unwrap_or(false)
+    }
+
+    /// Returns `true` when this attachment carries a Live Photo companion video.
+    pub fn is_live_photo(&self) -> bool {
+        self.media_kind
+            .as_deref()
+            .is_some_and(|k| k.eq_ignore_ascii_case("live_photo"))
+    }
+}
+
+/// Pure headless visibility flags for `HDR` and `LIVE` badges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachmentBadgeVisibility {
+    pub show_hdr: bool,
+    pub show_live: bool,
+}
+
+/// Computes `HDR` / `LIVE` badge visibility matching `docs/ui-reference/hdr-and-live-photos/`.
+/// Expired media hides both badges so only the calm placeholder renders.
+pub fn attachment_badge_visibility(
+    meta: Option<&AttachmentResponse>,
+    is_expired: bool,
+) -> AttachmentBadgeVisibility {
+    if is_expired {
+        return AttachmentBadgeVisibility {
+            show_hdr: false,
+            show_live: false,
+        };
+    }
+    match meta {
+        Some(m) => AttachmentBadgeVisibility {
+            show_hdr: m.is_hdr_image(),
+            show_live: m.is_live_photo(),
+        },
+        None => AttachmentBadgeVisibility {
+            show_hdr: false,
+            show_live: false,
+        },
+    }
+}
+
+/// Returns `true` when Live Photo video fetch/playback is allowed for this attachment.
+/// E2EE channels never fetch or render plaintext companion video blobs.
+pub fn is_live_photo_playback_allowed(
+    is_e2ee: bool,
+    is_expired: bool,
+    meta: Option<&AttachmentResponse>,
+) -> bool {
+    !is_e2ee && !is_expired && meta.is_some_and(AttachmentResponse::is_live_photo)
+}
+
+/// Pure headless mute-by-default policy for Live Photo playback.
+///
+/// Matches `docs/ui-reference/hdr-and-live-photos/README.md` §3:
+/// - Playback during an active voice call or while deafened **always** starts muted.
+/// - Hover-triggered inline previews also start muted by default.
+/// - Explicit user toggle overrides mute only for the current playback session and
+///   resets deterministically on `end_playback()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePhotoAudioPolicy {
+    pub is_voice_connected: bool,
+    pub is_deafened: bool,
+    pub is_playing: bool,
+    pub has_explicit_user_unmute: bool,
+}
+
+impl LivePhotoAudioPolicy {
+    pub const fn new(is_voice_connected: bool, is_deafened: bool) -> Self {
+        Self {
+            is_voice_connected,
+            is_deafened,
+            is_playing: false,
+            has_explicit_user_unmute: false,
+        }
+    }
+
+    /// Returns `true` when environment state (voice call or deafened) forces muted default.
+    pub const fn default_muted(&self) -> bool {
+        self.is_voice_connected || self.is_deafened
+    }
+
+    /// Starts a playback session, defaulting to muted for hover previews, active voice
+    /// calls, or deafened output.
+    pub fn begin_playback(&mut self, is_hover_triggered: bool) {
+        self.is_playing = true;
+        self.has_explicit_user_unmute = !(is_hover_triggered || self.default_muted());
+    }
+
+    /// Toggles audio for the current playback session only.
+    pub fn toggle_audio(&mut self) -> bool {
+        if self.is_playing {
+            self.has_explicit_user_unmute = !self.has_explicit_user_unmute;
+        }
+        self.is_effective_muted()
+    }
+
+    /// Ends playback and resets any per-session unmute override.
+    pub fn end_playback(&mut self) {
+        self.is_playing = false;
+        self.has_explicit_user_unmute = false;
+    }
+
+    /// Returns `true` when playback audio should currently be muted.
+    pub const fn is_effective_muted(&self) -> bool {
+        !self.has_explicit_user_unmute
+    }
+
+    /// Localized accessibility label for the Live Photo audio toggle button.
+    pub const fn toggle_label(&self, is_zh_hans: bool) -> &'static str {
+        if self.is_effective_muted() {
+            if is_zh_hans {
+                "取消静音实况照片"
+            } else {
+                "Unmute Live Photo"
+            }
+        } else if is_zh_hans {
+            "静音实况照片"
+        } else {
+            "Mute Live Photo"
+        }
+    }
+}
+
+/// Localized copy for expired-media placeholders (`410 Gone`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredMediaCopy {
+    pub title: &'static str,
+    pub retention_line: Option<String>,
+}
+
+/// Formats a retention duration in seconds for expired placeholder captions.
+pub fn format_retention_duration(seconds: i64, is_zh_hans: bool) -> Option<String> {
+    if seconds <= 0 {
+        return None;
+    }
+    if seconds % 86_400 == 0 {
+        let days = seconds / 86_400;
+        return Some(if is_zh_hans {
+            format!("保留期：{days} 天")
+        } else {
+            format!("Retention: {days}d")
+        });
+    }
+    let hours = (seconds / 3_600).max(1);
+    Some(if is_zh_hans {
+        format!("保留期：{hours} 小时")
+    } else {
+        format!("Retention: {hours}h")
+    })
+}
+
+/// Returns calm localized expired-media copy (`"Media expired"` / `"图片已过期"`).
+/// Compact grid tiles omit the retention line to avoid visual clutter.
+pub fn expired_media_copy(
+    is_zh_hans: bool,
+    attachment_retention_seconds: Option<i64>,
+    compact: bool,
+) -> ExpiredMediaCopy {
+    let title = if is_zh_hans {
+        "图片已过期"
+    } else {
+        "Media expired"
+    };
+    let retention_line = if compact {
+        None
+    } else {
+        attachment_retention_seconds.and_then(|secs| format_retention_duration(secs, is_zh_hans))
+    };
+    ExpiredMediaCopy {
+        title,
+        retention_line,
+    }
 }
 
 /// Result returned by `GET /api/v1/attachments/{id}`.
@@ -505,6 +735,27 @@ pub fn normalize_image_mime_type(raw: &str) -> Option<&'static str> {
 /// Returns `true` if `raw` matches an allowlisted image MIME type.
 pub fn is_allowed_image_mime_type(raw: &str) -> bool {
     normalize_image_mime_type(raw).is_some()
+}
+
+/// Normalizes a `Content-Type` header value to one of the allowed plaintext
+/// Live Photo companion video MIME types (`video/mp4`, `video/quicktime`).
+/// Strictly rejects SVG, HTML, images, and unsupported types.
+pub fn normalize_live_video_mime_type(raw: &str) -> Option<&'static str> {
+    let media_type = raw.split(';').next().unwrap_or(raw).trim();
+    ALLOWED_LIVE_VIDEO_MIME_TYPES
+        .iter()
+        .copied()
+        .find(|allowed| media_type.eq_ignore_ascii_case(allowed))
+}
+
+/// Returns `true` if `raw` matches an allowlisted Live Photo video MIME type.
+pub fn is_allowed_live_video_mime_type(raw: &str) -> bool {
+    normalize_live_video_mime_type(raw).is_some()
+}
+
+/// Returns `true` when `bytes` begins with an ISO BMFF `ftyp` box header.
+pub fn is_iso_bmff_video(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
 }
 
 /// Sniffs the raster image MIME type strictly from leading magic bytes.
@@ -1068,6 +1319,8 @@ struct CacheInner {
     disk_entries: HashMap<CacheKey, DiskEntry>,
     disk_id_to_key: HashMap<String, CacheKey>,
     disk_order: VecDeque<CacheKey>,
+    live_disk_entries: HashMap<CacheKey, DiskEntry>,
+    live_disk_order: VecDeque<CacheKey>,
     disk_total_bytes: usize,
     disk_max_bytes: usize,
     disk_max_entries: usize,
@@ -1126,6 +1379,83 @@ impl CacheInner {
         Some(removed)
     }
 
+    fn touch_live_disk(&mut self, key: &CacheKey) {
+        if let Some(pos) = self.live_disk_order.iter().position(|k| k == key) {
+            self.live_disk_order.remove(pos);
+        }
+        self.live_disk_order.push_back(key.clone());
+    }
+
+    fn remove_live_disk_key(&mut self, key: &CacheKey, delete_file: bool) -> Option<DiskEntry> {
+        let removed = self.live_disk_entries.remove(key)?;
+        self.disk_total_bytes = self.disk_total_bytes.saturating_sub(removed.byte_len);
+        if let Some(pos) = self.live_disk_order.iter().position(|k| k == key) {
+            self.live_disk_order.remove(pos);
+        }
+        if delete_file {
+            let _ = std::fs::remove_file(&removed.path);
+        }
+        Some(removed)
+    }
+
+    fn remove_all_entries_for_id(&mut self, attachment_id: &str) -> Vec<PathBuf> {
+        let mut paths_to_delete = Vec::new();
+        let mem_keys: Vec<CacheKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.attachment_id == attachment_id)
+            .cloned()
+            .collect();
+        for key in mem_keys {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            }
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            if let Some(path) = self.temp_files.remove(&key) {
+                self.tracked_temp_paths.remove(&path);
+                paths_to_delete.push(path);
+            }
+        }
+        let temp_keys: Vec<CacheKey> = self
+            .temp_files
+            .keys()
+            .filter(|k| k.attachment_id == attachment_id)
+            .cloned()
+            .collect();
+        for key in temp_keys {
+            if let Some(path) = self.temp_files.remove(&key) {
+                self.tracked_temp_paths.remove(&path);
+                paths_to_delete.push(path);
+            }
+        }
+        let orig_disk_keys: Vec<CacheKey> = self
+            .disk_entries
+            .keys()
+            .filter(|k| k.attachment_id == attachment_id)
+            .cloned()
+            .collect();
+        for key in orig_disk_keys {
+            if let Some(entry) = self.remove_disk_key(&key, false) {
+                paths_to_delete.push(entry.path);
+            }
+        }
+        self.disk_id_to_key.remove(attachment_id);
+        let live_disk_keys: Vec<CacheKey> = self
+            .live_disk_entries
+            .keys()
+            .filter(|k| k.attachment_id == attachment_id)
+            .cloned()
+            .collect();
+        for key in live_disk_keys {
+            if let Some(entry) = self.remove_live_disk_key(&key, false) {
+                paths_to_delete.push(entry.path);
+            }
+        }
+        paths_to_delete
+    }
+
     fn evict_to_budget(&mut self) {
         while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
             let Some(oldest) = self.order.pop_front() else {
@@ -1144,19 +1474,38 @@ impl CacheInner {
     fn evict_disk_to_budget(&mut self) -> Vec<String> {
         let mut evicted_ids = Vec::new();
         while self.disk_entries.len() > self.disk_max_entries
+            || self.live_disk_entries.len() > self.disk_max_entries
             || self.disk_total_bytes > self.disk_max_bytes
         {
-            let Some(oldest) = self.disk_order.pop_front() else {
-                break;
-            };
-            if let Some(entry) = self.disk_entries.remove(&oldest) {
-                self.disk_total_bytes = self.disk_total_bytes.saturating_sub(entry.byte_len);
-                if self.disk_id_to_key.get(&oldest.attachment_id) == Some(&oldest) {
-                    self.disk_id_to_key.remove(&oldest.attachment_id);
+            if self.live_disk_entries.len() > self.disk_max_entries {
+                let Some(oldest) = self.live_disk_order.pop_front() else {
+                    break;
+                };
+                if let Some(entry) = self.live_disk_entries.remove(&oldest) {
+                    self.disk_total_bytes = self.disk_total_bytes.saturating_sub(entry.byte_len);
+                    let _ = std::fs::remove_file(&entry.path);
                 }
-                let _ = std::fs::remove_file(&entry.path);
-                evicted_ids.push(oldest.attachment_id);
+                continue;
             }
+            if let Some(oldest) = self.disk_order.pop_front() {
+                if let Some(entry) = self.disk_entries.remove(&oldest) {
+                    self.disk_total_bytes = self.disk_total_bytes.saturating_sub(entry.byte_len);
+                    if self.disk_id_to_key.get(&oldest.attachment_id) == Some(&oldest) {
+                        self.disk_id_to_key.remove(&oldest.attachment_id);
+                    }
+                    let _ = std::fs::remove_file(&entry.path);
+                    evicted_ids.push(oldest.attachment_id);
+                }
+                continue;
+            }
+            if let Some(oldest) = self.live_disk_order.pop_front() {
+                if let Some(entry) = self.live_disk_entries.remove(&oldest) {
+                    self.disk_total_bytes = self.disk_total_bytes.saturating_sub(entry.byte_len);
+                    let _ = std::fs::remove_file(&entry.path);
+                }
+                continue;
+            }
+            break;
         }
         evicted_ids
     }
@@ -1197,6 +1546,11 @@ impl CacheInner {
                 continue;
             }
             if self.active_eager.contains_key(&item.attachment_id) {
+                continue;
+            }
+            if self.original_states.get(&item.attachment_id)
+                == Some(&OriginalDownloadState::Expired)
+            {
                 continue;
             }
 
@@ -1299,11 +1653,18 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn ext_for_mime(mime_type: &str) -> &'static str {
-    match normalize_image_mime_type(mime_type) {
-        Some("image/png") => "png",
-        Some("image/jpeg") => "jpg",
-        Some("image/webp") => "webp",
-        Some("image/gif") => "gif",
+    if let Some(img) = normalize_image_mime_type(mime_type) {
+        return match img {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "bin",
+        };
+    }
+    match normalize_live_video_mime_type(mime_type) {
+        Some("video/mp4") => "mp4",
+        Some("video/quicktime") => "mov",
         _ => "bin",
     }
 }
@@ -1342,8 +1703,11 @@ impl Drop for AttachmentCache {
             inner.original_states.clear();
             inner.temp_files.clear();
             let t_paths: Vec<PathBuf> = inner.tracked_temp_paths.drain().collect();
-            let d_paths: Vec<PathBuf> = inner.disk_entries.drain().map(|(_, e)| e.path).collect();
+            let mut d_paths: Vec<PathBuf> =
+                inner.disk_entries.drain().map(|(_, e)| e.path).collect();
+            d_paths.extend(inner.live_disk_entries.drain().map(|(_, e)| e.path));
             inner.disk_order.clear();
+            inner.live_disk_order.clear();
             inner.disk_id_to_key.clear();
             inner.disk_total_bytes = 0;
             let dir = inner.disk_dir.take();
@@ -1409,6 +1773,8 @@ impl AttachmentCache {
                 disk_entries: HashMap::new(),
                 disk_id_to_key: HashMap::new(),
                 disk_order: VecDeque::new(),
+                live_disk_entries: HashMap::new(),
+                live_disk_order: VecDeque::new(),
                 disk_total_bytes: 0,
                 disk_max_bytes: disk_max_bytes.max(1),
                 disk_max_entries: disk_max_entries.max(1),
@@ -1480,6 +1846,9 @@ impl AttachmentCache {
             let Ok(mut inner) = self.inner.lock() else {
                 return OriginalDownloadState::Idle;
             };
+            if inner.original_states.get(attachment_id) == Some(&OriginalDownloadState::Expired) {
+                return OriginalDownloadState::Expired;
+            }
             if let Some((path, _mime)) = inner.valid_disk_entry_for_id(attachment_id) {
                 let ready = OriginalDownloadState::Ready(path);
                 if inner.original_states.get(attachment_id) != Some(&ready) {
@@ -1543,8 +1912,197 @@ impl AttachmentCache {
             return None;
         }
         let mut inner = self.inner.lock().ok()?;
+        if inner.original_states.get(attachment_id) == Some(&OriginalDownloadState::Expired) {
+            return None;
+        }
         let (path, _mime) = inner.valid_disk_entry_for_id(attachment_id)?;
         Some(path)
+    }
+
+    /// Returns the cached `0600` Live Photo companion video file path if present
+    /// for `(server_url, identity, attachment_id)` and inside the active `0700` dir.
+    pub fn cached_live_video_file_path(
+        &self,
+        server_url: &str,
+        identity: &str,
+        attachment_id: &str,
+    ) -> Option<PathBuf> {
+        if !is_valid_attachment_id(attachment_id) {
+            return None;
+        }
+        let key = CacheKey::new(
+            server_url,
+            identity,
+            attachment_id,
+            AttachmentVariant::LiveVideo,
+        );
+        let mut inner = self.inner.lock().ok()?;
+        if inner.original_states.get(attachment_id) == Some(&OriginalDownloadState::Expired) {
+            return None;
+        }
+        let dir = inner.disk_dir.clone();
+        let path = inner.live_disk_entries.get(&key)?.path.clone();
+        let inside_dir = dir.as_ref().is_some_and(|d| is_path_inside_dir(&path, d));
+        if inside_dir && path.exists() {
+            inner.touch_live_disk(&key);
+            return Some(path);
+        }
+        let _ = inner.remove_live_disk_key(&key, false);
+        None
+    }
+
+    /// Writes validated Live Photo companion video bytes into the bounded `0700`/`0600`
+    /// temp-disk cache scoped by `(server_url, identity, attachment_id, LiveVideo)`.
+    pub fn store_live_video_file(
+        &self,
+        server_url: &str,
+        identity: &str,
+        attachment_id: &str,
+        bytes: &[u8],
+        mime_type: &str,
+        expected_epoch: u64,
+    ) -> std::io::Result<Option<PathBuf>> {
+        if !is_valid_attachment_id(attachment_id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid attachment id",
+            ));
+        }
+        let Some(canonical_mime) = normalize_live_video_mime_type(mime_type) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsupported live video mime type",
+            ));
+        };
+        if bytes.is_empty() || bytes.len() > MAX_LIVE_VIDEO_DOWNLOAD_BYTES {
+            return Ok(None);
+        }
+        let (tracker_token, disk_max_bytes, is_stale_or_expired) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| std::io::Error::other("attachment cache lock poisoned"))?;
+            let expired =
+                inner.original_states.get(attachment_id) == Some(&OriginalDownloadState::Expired);
+            (
+                inner.alloc_tracker_token(),
+                inner.disk_max_bytes,
+                inner.generation != expected_epoch || expired,
+            )
+        };
+        if is_stale_or_expired || bytes.len() > disk_max_bytes {
+            return Ok(None);
+        }
+        let dir = self.epoch_disk_dir(expected_epoch);
+        create_private_dir(&dir)?;
+        let ext = ext_for_mime(canonical_mime);
+        let file_path = dir.join(format!(
+            "live-e{expected_epoch}-t{tracker_token}-{attachment_id}.{ext}"
+        ));
+        if !is_path_inside_dir(&file_path, &dir) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path traversal rejected",
+            ));
+        }
+        write_private_file(&file_path, bytes)?;
+
+        let key = CacheKey::new(
+            server_url,
+            identity,
+            attachment_id,
+            AttachmentVariant::LiveVideo,
+        );
+        let mut evicted_changes = Vec::new();
+        let stored_path = {
+            let mut inner = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&file_path);
+                    return Err(std::io::Error::other("attachment cache lock poisoned"));
+                }
+            };
+            if inner.generation != expected_epoch
+                || inner.original_states.get(attachment_id) == Some(&OriginalDownloadState::Expired)
+            {
+                drop(inner);
+                let _ = std::fs::remove_file(&file_path);
+                return Ok(None);
+            }
+            inner.disk_dir = Some(dir);
+            if inner.live_disk_entries.contains_key(&key) {
+                let _ = inner.remove_live_disk_key(&key, true);
+            }
+            inner.disk_total_bytes = inner.disk_total_bytes.saturating_add(bytes.len());
+            inner.live_disk_entries.insert(
+                key.clone(),
+                DiskEntry {
+                    path: file_path.clone(),
+                    byte_len: bytes.len(),
+                    mime_type: canonical_mime.to_string(),
+                },
+            );
+            inner.touch_live_disk(&key);
+            let evicted_ids = inner.evict_disk_to_budget();
+            for evicted_id in evicted_ids {
+                if inner.original_states.get(&evicted_id) != Some(&OriginalDownloadState::Expired)
+                    && inner.original_states.remove(&evicted_id).is_some()
+                {
+                    evicted_changes.push(OriginalDownloadStateChange {
+                        attachment_id: evicted_id,
+                        state: OriginalDownloadState::Idle,
+                    });
+                }
+            }
+            inner.live_disk_entries.get(&key).map(|e| e.path.clone())
+        };
+        self.notify_observers(&evicted_changes);
+        Ok(stored_path)
+    }
+
+    /// Marks `attachment_id` as terminally expired (`410 Gone`), canceling any
+    /// active/queued work, evicting memory and disk entries across all variants
+    /// (`original`, `thumb`, `live_video`), and emitting `Expired` outside the lock.
+    pub fn mark_expired(&self, attachment_id: &str) {
+        let att_id = attachment_id.trim();
+        if !is_valid_attachment_id(att_id) {
+            return;
+        }
+        let (cancelled_flags, paths_to_delete, changed) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            let mut flags = Vec::new();
+            if let Some(active) = inner.active_eager.remove(att_id) {
+                flags.push(active.cancelled);
+            }
+            if let Some(hover) = inner.hover_only_in_flight.remove(att_id) {
+                flags.push(hover);
+            }
+            inner.queued_eager_ids.remove(att_id);
+            inner
+                .eager_queue
+                .retain(|item| item.attachment_id != att_id);
+            let paths = inner.remove_all_entries_for_id(att_id);
+            let state_changed =
+                inner.original_states.get(att_id) != Some(&OriginalDownloadState::Expired);
+            inner
+                .original_states
+                .insert(att_id.to_string(), OriginalDownloadState::Expired);
+            (flags, paths, state_changed)
+        };
+        for flag in cancelled_flags {
+            flag.store(true, Ordering::Release);
+        }
+        for path in paths_to_delete {
+            let _ = std::fs::remove_file(path);
+        }
+        if changed {
+            self.notify_observers(&[OriginalDownloadStateChange {
+                attachment_id: att_id.to_string(),
+                state: OriginalDownloadState::Expired,
+            }]);
+        }
     }
 
     /// Writes `.original` image bytes directly into the bounded `0700`/`0600` disk LRU.
@@ -1649,7 +2207,10 @@ impl AttachmentCache {
             } else {
                 true
             };
-            if inner.generation != expected_epoch || !tracker_ok {
+            if inner.generation != expected_epoch
+                || !tracker_ok
+                || inner.original_states.get(attachment_id) == Some(&OriginalDownloadState::Expired)
+            {
                 drop(inner);
                 let _ = std::fs::remove_file(&file_path);
                 return Ok(None);
@@ -1759,10 +2320,10 @@ impl AttachmentCache {
                 {
                     continue;
                 }
-                // Do not auto-retry failed entries on passive timeline re-renders.
+                // Do not auto-retry failed or terminally expired entries on passive re-renders.
                 if matches!(
                     inner.original_states.get(att_id),
-                    Some(OriginalDownloadState::Failed(_))
+                    Some(OriginalDownloadState::Failed(_) | OriginalDownloadState::Expired)
                 ) {
                     continue;
                 }
@@ -1811,6 +2372,10 @@ impl AttachmentCache {
                 return;
             };
             let current_epoch = inner.generation;
+            // Expired attachments are terminal (`410 Gone`) and must never retry.
+            if inner.original_states.get(att_id) == Some(&OriginalDownloadState::Expired) {
+                return;
+            }
             if let Some((path, _mime)) = inner.valid_disk_entry_for_id(att_id) {
                 let ready = OriginalDownloadState::Ready(path);
                 if inner.original_states.get(att_id) != Some(&ready) {
@@ -1948,11 +2513,23 @@ impl AttachmentCache {
                                 Ok(AttachmentDownloadResult::NotModified) => {
                                     Err("Download failed".to_string())
                                 }
-                                Err(err) => Err(sanitize_original_download_error(&err)),
+                                Err(err) => {
+                                    if is_attachment_expired_message(&err) {
+                                        Err(ATTACHMENT_EXPIRED_SENTINEL.to_string())
+                                    } else {
+                                        Err(sanitize_original_download_error(&err))
+                                    }
+                                }
                             }
                         }
                     }
-                    Err(err) => Err(sanitize_original_download_error(&err)),
+                    Err(err) => {
+                        if is_attachment_expired_message(&err) {
+                            Err(ATTACHMENT_EXPIRED_SENTINEL.to_string())
+                        } else {
+                            Err(sanitize_original_download_error(&err))
+                        }
+                    }
                 };
 
                 if job.cancelled.load(Ordering::Acquire) || cache.generation() != job.epoch {
@@ -2037,12 +2614,20 @@ impl AttachmentCache {
                         );
                     }
                     Err(msg) => {
-                        cache.complete_eager_failed(
-                            &job.attachment_id,
-                            job.epoch,
-                            job.tracker_token,
-                            msg,
-                        );
+                        if is_attachment_expired_message(&msg) {
+                            cache.complete_eager_expired(
+                                &job.attachment_id,
+                                job.epoch,
+                                job.tracker_token,
+                            );
+                        } else {
+                            cache.complete_eager_failed(
+                                &job.attachment_id,
+                                job.epoch,
+                                job.tracker_token,
+                                msg,
+                            );
+                        }
                     }
                 }
             });
@@ -2078,6 +2663,8 @@ impl AttachmentCache {
                 return;
             };
             let matches = inner.generation == expected_epoch
+                && inner.original_states.get(attachment_id)
+                    != Some(&OriginalDownloadState::Expired)
                 && inner
                     .active_eager
                     .get(attachment_id)
@@ -2176,6 +2763,8 @@ impl AttachmentCache {
                 return;
             };
             let matches = inner.generation == expected_epoch
+                && inner.original_states.get(attachment_id)
+                    != Some(&OriginalDownloadState::Expired)
                 && inner
                     .active_eager
                     .get(attachment_id)
@@ -2200,6 +2789,51 @@ impl AttachmentCache {
         self.notify_observers(&changes);
     }
 
+    fn complete_eager_expired(
+        self: &Arc<Self>,
+        attachment_id: &str,
+        expected_epoch: u64,
+        tracker_token: u64,
+    ) {
+        let mut changes = Vec::new();
+        let mut jobs = Vec::new();
+        let paths_to_delete;
+        {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            let matches = inner.generation == expected_epoch
+                && inner
+                    .active_eager
+                    .get(attachment_id)
+                    .is_some_and(|e| e.epoch == expected_epoch && e.tracker_token == tracker_token);
+            if !matches {
+                return;
+            }
+            inner.active_eager.remove(attachment_id);
+            inner.queued_eager_ids.remove(attachment_id);
+            inner
+                .eager_queue
+                .retain(|item| item.attachment_id != attachment_id);
+            paths_to_delete = inner.remove_all_entries_for_id(attachment_id);
+            if inner.original_states.get(attachment_id) != Some(&OriginalDownloadState::Expired) {
+                inner
+                    .original_states
+                    .insert(attachment_id.to_string(), OriginalDownloadState::Expired);
+                changes.push(OriginalDownloadStateChange {
+                    attachment_id: attachment_id.to_string(),
+                    state: OriginalDownloadState::Expired,
+                });
+            }
+            inner.pump_eager_queue(&mut changes, &mut jobs);
+        }
+        for path in paths_to_delete {
+            let _ = std::fs::remove_file(path);
+        }
+        self.spawn_eager_jobs(jobs);
+        self.notify_observers(&changes);
+    }
+
     fn complete_eager_cancelled(
         self: &Arc<Self>,
         attachment_id: &str,
@@ -2213,6 +2847,8 @@ impl AttachmentCache {
                 return;
             };
             let matches = inner.generation == expected_epoch
+                && inner.original_states.get(attachment_id)
+                    != Some(&OriginalDownloadState::Expired)
                 && inner
                     .active_eager
                     .get(attachment_id)
@@ -2272,13 +2908,7 @@ impl AttachmentCache {
                 "invalid attachment id",
             ));
         }
-        let ext = match normalize_image_mime_type(mime_type) {
-            Some("image/png") => "png",
-            Some("image/jpeg") => "jpg",
-            Some("image/webp") => "webp",
-            Some("image/gif") => "gif",
-            _ => "bin",
-        };
+        let ext = ext_for_mime(mime_type);
         let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join("mumbo-linux-previews");
         std::fs::create_dir_all(&dir)?;
@@ -2509,8 +3139,11 @@ impl AttachmentCache {
 
             inner.temp_files.clear();
             let t_paths: Vec<PathBuf> = inner.tracked_temp_paths.drain().collect();
-            let d_paths: Vec<PathBuf> = inner.disk_entries.drain().map(|(_, e)| e.path).collect();
+            let mut d_paths: Vec<PathBuf> =
+                inner.disk_entries.drain().map(|(_, e)| e.path).collect();
+            d_paths.extend(inner.live_disk_entries.drain().map(|(_, e)| e.path));
             inner.disk_order.clear();
+            inner.live_disk_order.clear();
             inner.disk_id_to_key.clear();
             inner.disk_total_bytes = 0;
             let dir = inner.disk_dir.take();
@@ -2582,7 +3215,17 @@ where
     }
 
     let existing_etag = cache.etag(server_url, identity, attachment_id, variant);
-    match downloader(existing_etag.as_deref())? {
+    let result = match downloader(existing_etag.as_deref()) {
+        Ok(res) => res,
+        Err(err) => {
+            if is_attachment_expired_message(&err) {
+                cache.mark_expired(attachment_id);
+                return Err("Media expired".to_string());
+            }
+            return Err(err);
+        }
+    };
+    match result {
         AttachmentDownloadResult::Data {
             bytes,
             mime_type,
@@ -2611,7 +3254,17 @@ where
                 return Err("Connection changed while loading attachment.".to_string());
             }
             // Retry once unconditionally without If-None-Match after in-flight eviction.
-            match downloader(None)? {
+            let retry_res = match downloader(None) {
+                Ok(res) => res,
+                Err(err) => {
+                    if is_attachment_expired_message(&err) {
+                        cache.mark_expired(attachment_id);
+                        return Err("Media expired".to_string());
+                    }
+                    return Err(err);
+                }
+            };
+            match retry_res {
                 AttachmentDownloadResult::Data {
                     bytes,
                     mime_type,
@@ -3694,6 +4347,235 @@ mod tests {
         cache.unsubscribe_original_state(ready_obs);
         cache.clear_for_disconnect();
         assert_eq!(cache.disk_item_count(), 0);
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn hdr_live_photo_metadata_and_variant_query_backward_compat() {
+        assert_eq!(AttachmentVariant::LiveVideo.as_query_value(), "live_video");
+        let encoded_variant = serde_json::to_string(&AttachmentVariant::LiveVideo).unwrap();
+        assert_eq!(encoded_variant, "\"live_video\"");
+        let decoded_variant: AttachmentVariant = serde_json::from_str(&encoded_variant).unwrap();
+        assert_eq!(decoded_variant, AttachmentVariant::LiveVideo);
+
+        let live_json = format!(
+            r#"{{
+                "id":"{VALID_ID_1}",
+                "mime_type":"image/jpeg",
+                "width":2048,
+                "height":1365,
+                "size_bytes":1024000,
+                "url":"/api/v1/attachments/{VALID_ID_1}?variant=original",
+                "thumb_url":"/api/v1/attachments/{VALID_ID_1}?variant=thumb",
+                "is_hdr":true,
+                "hdr_format":"gain_map_jpeg",
+                "media_kind":"live_photo",
+                "live_video_mime_type":"video/mp4",
+                "live_video_size_bytes":524288,
+                "live_video_etag":"\"lv1\"",
+                "live_video_duration_ms":2400,
+                "live_video_url":"/api/v1/attachments/{VALID_ID_1}?variant=live_video",
+                "created_at":"2026-12-26T00:00:00Z"
+            }}"#
+        );
+        let meta: AttachmentResponse = serde_json::from_str(&live_json).expect("decode live hdr");
+        assert!(meta.is_hdr_image());
+        assert!(meta.is_live_photo());
+        assert_eq!(meta.hdr_format.as_deref(), Some("gain_map_jpeg"));
+        assert_eq!(meta.live_video_mime_type.as_deref(), Some("video/mp4"));
+        assert_eq!(meta.live_video_size_bytes, Some(524_288));
+        assert_eq!(meta.live_video_etag.as_deref(), Some("\"lv1\""));
+        assert_eq!(meta.live_video_duration_ms, Some(2_400));
+
+        let vis = attachment_badge_visibility(Some(&meta), false);
+        assert!(vis.show_hdr && vis.show_live);
+        let vis_expired = attachment_badge_visibility(Some(&meta), true);
+        assert!(!vis_expired.show_hdr && !vis_expired.show_live);
+
+        assert!(is_live_photo_playback_allowed(false, false, Some(&meta)));
+        assert!(!is_live_photo_playback_allowed(true, false, Some(&meta)));
+        assert!(!is_live_photo_playback_allowed(false, true, Some(&meta)));
+
+        // Legacy response omitting HDR / Live Photo fields decodes cleanly.
+        let legacy_json = format!(
+            r#"{{
+                "id":"{VALID_ID_2}",
+                "mime_type":"image/png",
+                "width":800,
+                "height":600,
+                "size_bytes":4096,
+                "url":"/api/v1/attachments/{VALID_ID_2}?variant=original",
+                "thumb_url":"/api/v1/attachments/{VALID_ID_2}?variant=thumb",
+                "created_at":"2026-12-26T00:00:00Z"
+            }}"#
+        );
+        let legacy: AttachmentResponse = serde_json::from_str(&legacy_json).expect("decode legacy");
+        assert!(!legacy.is_hdr_image());
+        assert!(!legacy.is_live_photo());
+        assert_eq!(legacy.live_video_url, None);
+    }
+
+    #[test]
+    fn live_video_mime_allowlist_and_audio_policy_and_expired_copy() {
+        assert_eq!(
+            normalize_live_video_mime_type("video/mp4; codecs=avc1"),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            normalize_live_video_mime_type("VIDEO/QUICKTIME"),
+            Some("video/quicktime")
+        );
+        assert_eq!(normalize_live_video_mime_type("image/svg+xml"), None);
+        assert_eq!(normalize_live_video_mime_type("text/html"), None);
+        assert_eq!(normalize_live_video_mime_type("image/jpeg"), None);
+
+        assert!(is_iso_bmff_video(
+            b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00"
+        ));
+        assert!(!is_iso_bmff_video(
+            b"<svg xmlns='http://www.w3.org/2000/svg'/>"
+        ));
+
+        // Active voice call or deafened forces muted default; toggle overrides per session.
+        let mut policy = LivePhotoAudioPolicy::new(true, false);
+        assert!(policy.default_muted());
+        policy.begin_playback(false);
+        assert!(policy.is_effective_muted());
+        assert_eq!(policy.toggle_label(false), "Unmute Live Photo");
+        assert_eq!(policy.toggle_label(true), "取消静音实况照片");
+        assert!(!policy.toggle_audio());
+        assert_eq!(policy.toggle_label(false), "Mute Live Photo");
+        assert_eq!(policy.toggle_label(true), "静音实况照片");
+        policy.end_playback();
+        assert!(policy.is_effective_muted());
+
+        // Hover preview starts muted even outside voice call.
+        let mut idle_policy = LivePhotoAudioPolicy::new(false, false);
+        assert!(!idle_policy.default_muted());
+        idle_policy.begin_playback(true);
+        assert!(idle_policy.is_effective_muted());
+        // Modal explicit playback outside voice call starts unmuted.
+        idle_policy.begin_playback(false);
+        assert!(!idle_policy.is_effective_muted());
+
+        let en = expired_media_copy(false, Some(604_800), false);
+        assert_eq!(en.title, "Media expired");
+        assert_eq!(en.retention_line.as_deref(), Some("Retention: 7d"));
+        let zh = expired_media_copy(true, Some(604_800), false);
+        assert_eq!(zh.title, "图片已过期");
+        assert_eq!(zh.retention_line.as_deref(), Some("保留期：7 天"));
+        let compact = expired_media_copy(false, Some(604_800), true);
+        assert_eq!(compact.retention_line, None);
+    }
+
+    #[test]
+    fn expired_state_is_terminal_evicts_all_variants_and_blocks_retry() {
+        let temp = std::env::temp_dir().join(format!(
+            "mumbo-linux-expired-test-{}",
+            ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cache = Arc::new(AttachmentCache::with_limits(
+            temp.clone(),
+            1024 * 1024,
+            16,
+            1024 * 1024,
+            16,
+            2,
+        ));
+        let srv = "http://127.0.0.1:8080";
+        let user = "alice";
+        let epoch = cache.generation();
+
+        cache.insert(
+            srv,
+            user,
+            VALID_ID_1,
+            AttachmentVariant::Thumb,
+            vec![1, 2, 3],
+            "image/jpeg".to_string(),
+            None,
+        );
+        let orig_path = cache
+            .store_original_data(srv, user, VALID_ID_1, &[4, 5, 6], "image/jpeg")
+            .unwrap()
+            .unwrap();
+        let live_path = cache
+            .store_live_video_file(
+                srv,
+                user,
+                VALID_ID_1,
+                b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00",
+                "video/mp4",
+                epoch,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(orig_path.exists() && live_path.exists());
+        assert_eq!(
+            cache.cached_live_video_file_path(srv, user, VALID_ID_1),
+            Some(live_path.clone())
+        );
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let obs_id = cache.subscribe_original_state(Arc::new(move |change| {
+            seen_cb
+                .lock()
+                .unwrap()
+                .push((change.attachment_id.clone(), change.state.clone()));
+        }));
+
+        // Eager download returning attachment_expired transitions to Expired and evicts files.
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let dl: OriginalDownloaderFn = Arc::new(move |_, _| {
+            calls_cb.fetch_add(1, Ordering::Relaxed);
+            Err(ATTACHMENT_EXPIRED_SENTINEL.to_string())
+        });
+        cache.enqueue_eager_original_downloads(
+            srv,
+            user,
+            &[VALID_ID_2.to_string()],
+            Arc::clone(&dl),
+        );
+        assert!(wait_until(std::time::Duration::from_secs(2), || {
+            cache.original_download_state(VALID_ID_2).is_expired()
+        }));
+        assert_eq!(
+            QuickLookOpenGate::evaluate(&cache.original_download_state(VALID_ID_2)),
+            QuickLookOpenGate::BlockedExpired
+        );
+        // Re-enqueue and explicit retry must NOT invoke downloader again.
+        cache.enqueue_eager_original_downloads(
+            srv,
+            user,
+            &[VALID_ID_2.to_string()],
+            Arc::clone(&dl),
+        );
+        cache.retry_original_download(srv, user, VALID_ID_2, dl);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Explicit mark_expired evicts thumb, original, and live_video files immediately.
+        cache.mark_expired(VALID_ID_1);
+        assert!(cache.original_download_state(VALID_ID_1).is_expired());
+        assert!(!orig_path.exists());
+        assert!(!live_path.exists());
+        assert!(cache
+            .get(srv, user, VALID_ID_1, AttachmentVariant::Thumb)
+            .is_none());
+        assert!(cache
+            .cached_live_video_file_path(srv, user, VALID_ID_1)
+            .is_none());
+        let events = seen.lock().unwrap().clone();
+        assert!(events
+            .iter()
+            .any(|(id, st)| id == VALID_ID_1 && st.is_expired()));
+        assert!(events
+            .iter()
+            .any(|(id, st)| id == VALID_ID_2 && st.is_expired()));
+
+        cache.unsubscribe_original_state(obs_id);
+        cache.clear_for_disconnect();
         let _ = std::fs::remove_dir_all(&temp);
     }
 }

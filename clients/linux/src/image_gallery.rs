@@ -19,18 +19,25 @@ use gtk4 as gtk;
 use gtk4::prelude::*;
 use gtk4::{gdk, gdk_pixbuf, glib};
 
-use crate::api::MumboApiClient;
+use crate::api::{is_attachment_expired_error, MumboApiClient};
 use crate::attachments::{
-    compute_gallery_window_size, compute_scaled_dimensions, fetch_attachment_with_cache,
-    format_byte_size, is_animated_gif, is_valid_attachment_id, normalize_image_mime_type,
+    attachment_badge_visibility, compute_gallery_window_size, compute_scaled_dimensions,
+    fetch_attachment_with_cache, format_byte_size, is_animated_gif, is_attachment_expired_message,
+    is_live_photo_playback_allowed, is_valid_attachment_id, normalize_image_mime_type,
     resolve_image_dimensions_from_bytes, sanitize_filename_with_ext,
-    sanitize_original_download_error, sniff_image_mime, AttachmentCache, AttachmentResponse,
-    AttachmentVariant, CompressedImage, OriginalDownloadState, DEFAULT_JPEG_QUALITY,
-    MAX_IMAGE_DIMENSION, MAX_UPLOAD_BYTES, MIN_JPEG_QUALITY,
+    sanitize_original_download_error, sniff_image_mime, AttachmentCache, AttachmentDownloadResult,
+    AttachmentResponse, AttachmentVariant, CompressedImage, LivePhotoAudioPolicy,
+    OriginalDownloadState, ATTACHMENT_EXPIRED_SENTINEL, DEFAULT_JPEG_QUALITY, MAX_IMAGE_DIMENSION,
+    MAX_UPLOAD_BYTES, MIN_JPEG_QUALITY,
 };
 use crate::chat_presentation::{
     decide_quick_look_key_action, gallery_transition_frame, QuickLookKeyAction,
     GALLERY_TRANSITION_DURATION_MS, REDUCED_MOTION_FADE_DURATION_MS,
+};
+use crate::photo_stack::{
+    apply_live_audio_button_state, build_expired_media_placeholder, build_hdr_badge_pill,
+    build_live_audio_toggle_button, build_live_badge_pill, set_live_badge_playing,
+    start_media_file_playback, stop_media_file,
 };
 
 static GALLERY_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -46,8 +53,9 @@ const DOUBLE_CLICK_ZOOM: f64 = 2.0;
 /// Compresses, EXIF-orients, downscales (`<= 2048 px`), and strips metadata
 /// from raw raster image bytes using `gdk-pixbuf`.
 ///
-/// Animated GIFs within [`MAX_UPLOAD_BYTES`] pass through untouched. SVG, HTML,
-/// and non-image payloads are strictly rejected.
+/// Gain-Map JPEG inputs decode gracefully to their primary SDR image and
+/// re-encode without panicking. Animated GIFs within [`MAX_UPLOAD_BYTES`] pass
+/// through untouched. SVG, HTML, and non-image payloads are strictly rejected.
 pub fn compress_image_bytes(bytes: &[u8], filename: &str) -> Result<CompressedImage, String> {
     if bytes.is_empty() {
         return Err("Selected image file is empty.".to_string());
@@ -222,9 +230,101 @@ pub fn fetch_attachment_async<F>(
                 |if_none_match| {
                     client
                         .download_attachment(token, &attachment_id, variant, if_none_match)
-                        .map_err(|err| sanitize_original_download_error(&err.to_string()))
+                        .map_err(|err| {
+                            if is_attachment_expired_error(&err) {
+                                ATTACHMENT_EXPIRED_SENTINEL.to_string()
+                            } else {
+                                sanitize_original_download_error(&err.to_string())
+                            }
+                        })
                 },
             )
+        })();
+        let _ = tx.send(res);
+    });
+
+    let mut callback = Some(on_done);
+    glib::timeout_add_local(Duration::from_millis(16), move || match rx.try_recv() {
+        Ok(res) => {
+            if let Some(cb) = callback.take() {
+                cb(res);
+            }
+            glib::ControlFlow::Break
+        }
+        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+        Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+    });
+}
+
+/// Fetches a Live Photo companion video (`variant=live_video`) off the main thread
+/// into the `0700`/`0600` temp-disk cache scoped by `(server_url, identity, attachment_id)`.
+/// Marks `attachment_id` terminally expired on HTTP `410 Gone`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fetch_live_video_async<F>(
+    server_url: String,
+    identity: String,
+    attachment_id: String,
+    cache: Arc<AttachmentCache>,
+    api_client: Option<MumboApiClient>,
+    bearer_token: Option<String>,
+    on_done: F,
+) where
+    F: FnOnce(Result<std::path::PathBuf, String>) + 'static,
+{
+    if !is_valid_attachment_id(&attachment_id) {
+        on_done(Err("Invalid attachment identifier.".to_string()));
+        return;
+    }
+    if cache.original_download_state(&attachment_id).is_expired() {
+        on_done(Err("Media expired".to_string()));
+        return;
+    }
+    if let Some(path) = cache.cached_live_video_file_path(&server_url, &identity, &attachment_id) {
+        on_done(Ok(path));
+        return;
+    }
+    let expected_gen = cache.generation();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = (|| -> Result<std::path::PathBuf, String> {
+            let client = api_client
+                .as_ref()
+                .ok_or_else(|| "Not connected to a server.".to_string())?;
+            let token = bearer_token
+                .as_deref()
+                .ok_or_else(|| "Join a channel to view authenticated media.".to_string())?;
+            match client.download_attachment_with_range(
+                token,
+                &attachment_id,
+                AttachmentVariant::LiveVideo,
+                None,
+                None,
+            ) {
+                Ok(AttachmentDownloadResult::Data {
+                    bytes, mime_type, ..
+                }) => cache
+                    .store_live_video_file(
+                        &server_url,
+                        &identity,
+                        &attachment_id,
+                        &bytes,
+                        &mime_type,
+                        expected_gen,
+                    )
+                    .map_err(|_| "Could not cache Live Photo video locally.".to_string())?
+                    .ok_or_else(|| "Live Photo video unavailable.".to_string()),
+                Ok(AttachmentDownloadResult::NotModified) => cache
+                    .cached_live_video_file_path(&server_url, &identity, &attachment_id)
+                    .ok_or_else(|| "Live Photo video unavailable.".to_string()),
+                Err(err) => {
+                    if is_attachment_expired_error(&err) {
+                        cache.mark_expired(&attachment_id);
+                        Err("Media expired".to_string())
+                    } else {
+                        Err(sanitize_original_download_error(&err.to_string()))
+                    }
+                }
+            }
         })();
         let _ = tx.send(res);
     });
@@ -254,6 +354,11 @@ pub struct GalleryOptions {
     pub bearer_token: Option<String>,
     pub origin_rect: Option<(i32, i32, i32, i32)>,
     pub reduced_motion: bool,
+    pub is_voice_active: bool,
+    pub is_deafened: bool,
+    pub is_e2ee: bool,
+    pub is_zh_hans: bool,
+    pub attachment_retention_seconds: Option<i64>,
     pub return_focus_widget: Option<glib::WeakRef<gtk::Widget>>,
 }
 
@@ -269,12 +374,16 @@ struct GalleryState {
     textures: RefCell<HashMap<String, gdk::Texture>>,
     failed_ids: RefCell<HashSet<String>>,
     loading_ids: RefCell<HashSet<String>>,
+    active_media: Rc<RefCell<Option<gtk::MediaFile>>>,
+    audio_policy: Rc<RefCell<LivePhotoAudioPolicy>>,
     closed: Cell<bool>,
     closing: Cell<bool>,
     transition_gen: Cell<u64>,
     transition_tick_id: RefCell<Option<gtk::TickCallbackId>>,
     origin_rect: Option<(i32, i32, i32, i32)>,
     reduced_motion: bool,
+    is_e2ee: bool,
+    is_zh_hans: bool,
     return_focus_widget: Option<glib::WeakRef<gtk::Widget>>,
     anim_class: String,
     anim_provider: RefCell<Option<gtk::CssProvider>>,
@@ -285,11 +394,18 @@ struct GalleryState {
     root: gtk::Box,
     stage_overlay: gtk::Overlay,
     counter_label: gtk::Label,
+    hdr_pill: gtk::Label,
+    live_pill: gtk::Box,
+    live_icon: gtk::Image,
+    replay_button: gtk::Button,
+    audio_button: gtk::Button,
+    audio_icon: gtk::Image,
     meta_label: gtk::Label,
     picture: gtk::Picture,
     scroller: gtk::ScrolledWindow,
     spinner: gtk::Spinner,
     error_box: gtk::Box,
+    expired_box: gtk::Box,
     prev_button: gtk::Button,
     next_button: gtk::Button,
 }
@@ -375,6 +491,11 @@ where
     let initial_id = valid_ids[start_index].clone();
 
     // Prefer ready eager local disk cache for zero-wait instant open.
+    if opts.is_e2ee || opts.cache.original_download_state(&initial_id).is_expired() {
+        let parent_win = parent.clone().upcast::<gtk::Window>();
+        present_gallery_with_preloaded(&parent_win, opts, None, on_cleanup);
+        return;
+    }
     if let Some((bytes, mime)) =
         load_cached_original_from_disk(&opts.cache, &initial_id, &opts.metadata)
     {
@@ -470,10 +591,27 @@ fn present_gallery_with_preloaded<F>(
     window.set_size_request(MIN_GALLERY_WIDTH, MIN_GALLERY_HEIGHT);
     window.add_css_class("mumbo-gallery-backdrop");
 
-    // Top bar: `N / M` capsule pill + `32×32` circular close button.
+    // Top bar: `N / M` capsule pill + `LIVE` / `HDR` badges + replay / audio + `32×32` close button.
     let counter_label = gtk::Label::new(None);
     counter_label.add_css_class("mumbo-gallery-pill");
     counter_label.set_halign(gtk::Align::Start);
+
+    let (live_pill, live_icon) = build_live_badge_pill(false);
+    let hdr_pill = build_hdr_badge_pill(false);
+
+    let replay_button = gtk::Button::from_icon_name("view-refresh-symbolic");
+    replay_button.add_css_class("mumbo-gallery-close-btn");
+    replay_button.add_css_class("flat");
+    replay_button.set_size_request(32, 32);
+    replay_button.set_tooltip_text(Some(if opts.is_zh_hans {
+        "重播实况照片"
+    } else {
+        "Replay Live Photo"
+    }));
+    replay_button.set_visible(false);
+
+    let (audio_button, audio_icon) = build_live_audio_toggle_button(false, opts.is_zh_hans);
+    audio_button.set_valign(gtk::Align::Center);
 
     let close_button = gtk::Button::from_icon_name("window-close-symbolic");
     close_button.add_css_class("mumbo-gallery-close-btn");
@@ -490,7 +628,11 @@ fn present_gallery_with_preloaded<F>(
     top_bar.set_margin_top(16);
     top_bar.set_margin_bottom(8);
     top_bar.append(&counter_label);
+    top_bar.append(&live_pill);
+    top_bar.append(&hdr_pill);
     top_bar.append(&top_spacer);
+    top_bar.append(&replay_button);
+    top_bar.append(&audio_button);
     top_bar.append(&close_button);
 
     // Center stage: scrollable zoomable image + spinner + error/retry + prev/next pills.
@@ -533,6 +675,12 @@ fn present_gallery_with_preloaded<F>(
     error_box.append(&err_label);
     error_box.append(&retry_button);
 
+    let expired_box =
+        build_expired_media_placeholder(opts.is_zh_hans, opts.attachment_retention_seconds, false);
+    expired_box.set_halign(gtk::Align::Center);
+    expired_box.set_valign(gtk::Align::Center);
+    expired_box.set_size_request(280, 220);
+
     let prev_button = gtk::Button::from_icon_name("go-previous-symbolic");
     prev_button.add_css_class("mumbo-gallery-nav-btn");
     prev_button.set_size_request(40, 40);
@@ -559,6 +707,7 @@ fn present_gallery_with_preloaded<F>(
     stage_overlay.set_child(Some(&scroller));
     stage_overlay.add_overlay(&spinner);
     stage_overlay.add_overlay(&error_box);
+    stage_overlay.add_overlay(&expired_box);
     stage_overlay.add_overlay(&prev_button);
     stage_overlay.add_overlay(&next_button);
 
@@ -622,12 +771,19 @@ fn present_gallery_with_preloaded<F>(
         textures: RefCell::new(HashMap::new()),
         failed_ids: RefCell::new(HashSet::new()),
         loading_ids: RefCell::new(HashSet::new()),
+        active_media: Rc::new(RefCell::new(None)),
+        audio_policy: Rc::new(RefCell::new(LivePhotoAudioPolicy::new(
+            opts.is_voice_active,
+            opts.is_deafened,
+        ))),
         closed: Cell::new(false),
         closing: Cell::new(false),
         transition_gen: Cell::new(0),
         transition_tick_id: RefCell::new(None),
         origin_rect: opts.origin_rect,
         reduced_motion: opts.reduced_motion,
+        is_e2ee: opts.is_e2ee,
+        is_zh_hans: opts.is_zh_hans,
         return_focus_widget: opts.return_focus_widget,
         anim_class,
         anim_provider: RefCell::new(anim_provider),
@@ -638,11 +794,18 @@ fn present_gallery_with_preloaded<F>(
         root: root.clone(),
         stage_overlay: stage_overlay.clone(),
         counter_label,
+        hdr_pill,
+        live_pill,
+        live_icon,
+        replay_button: replay_button.clone(),
+        audio_button: audio_button.clone(),
+        audio_icon,
         meta_label,
         picture: picture.clone(),
         scroller: scroller.clone(),
         spinner,
         error_box,
+        expired_box,
         prev_button: prev_button.clone(),
         next_button: next_button.clone(),
     });
@@ -678,9 +841,27 @@ fn present_gallery_with_preloaded<F>(
     let st_retry = Rc::clone(&state);
     retry_button.connect_clicked(move |_| {
         if let Some(id) = current_id(&st_retry) {
+            if st_retry.cache.original_download_state(&id).is_expired() {
+                refresh_gallery_view(&st_retry);
+                return;
+            }
             st_retry.failed_ids.borrow_mut().remove(&id);
             ensure_current_loaded(&st_retry);
         }
+    });
+
+    // Live Photo replay & audio toggle buttons (audio isolated from voice transport).
+    let st_replay = Rc::clone(&state);
+    replay_button.connect_clicked(move |_| {
+        start_gallery_live_playback(&st_replay);
+    });
+    let st_audio = Rc::clone(&state);
+    audio_button.connect_clicked(move |btn| {
+        let muted = st_audio.audio_policy.borrow_mut().toggle_audio();
+        if let Some(media) = st_audio.active_media.borrow().as_ref() {
+            media.set_muted(muted);
+        }
+        apply_live_audio_button_state(btn, &st_audio.audio_icon, muted, st_audio.is_zh_hans);
     });
 
     // Double-click toggles 1× / 2× zoom.
@@ -808,12 +989,97 @@ fn present_gallery_with_preloaded<F>(
     };
     if !initial_settled {
         ensure_current_loaded(&state);
+    } else {
+        start_gallery_live_playback(&state);
     }
     window.present();
     run_gallery_transition(&state, false);
 }
 
+fn stop_gallery_live_playback(state: &GalleryState) {
+    state.audio_policy.borrow_mut().end_playback();
+    let still = current_id(state).and_then(|id| state.textures.borrow().get(&id).cloned());
+    stop_media_file(&state.active_media, Some(&state.picture), still.as_ref());
+    state.audio_button.set_visible(false);
+    set_live_badge_playing(&state.live_icon, false);
+}
+
+fn start_gallery_live_playback(state: &Rc<GalleryState>) {
+    if state.closed.get() {
+        return;
+    }
+    let Some(id) = current_id(state) else {
+        return;
+    };
+    let is_expired = state.cache.original_download_state(&id).is_expired();
+    if !is_live_photo_playback_allowed(state.is_e2ee, is_expired, state.metadata.get(&id)) {
+        return;
+    }
+    let st_weak = Rc::downgrade(state);
+    let play_id = id.clone();
+    fetch_live_video_async(
+        state.server_url.clone(),
+        state.identity.clone(),
+        id,
+        Arc::clone(&state.cache),
+        state.api_client.clone(),
+        state.bearer_token.clone(),
+        move |res| {
+            let Some(st) = st_weak.upgrade() else {
+                return;
+            };
+            if st.closed.get() || current_id(&st).as_deref() != Some(play_id.as_str()) {
+                return;
+            }
+            match res {
+                Ok(path) => {
+                    if st.cache.original_download_state(&play_id).is_expired() {
+                        refresh_gallery_view(&st);
+                        return;
+                    }
+                    st.audio_policy.borrow_mut().begin_playback(false);
+                    let muted = st.audio_policy.borrow().is_effective_muted();
+                    apply_live_audio_button_state(
+                        &st.audio_button,
+                        &st.audio_icon,
+                        muted,
+                        st.is_zh_hans,
+                    );
+                    st.audio_button.set_visible(true);
+                    set_live_badge_playing(&st.live_icon, true);
+                    let pic_weak = st.picture.downgrade();
+                    let st_still = Rc::downgrade(&st);
+                    let id_still = play_id.clone();
+                    let st_err = Rc::downgrade(&st);
+                    start_media_file_playback(
+                        &st.active_media,
+                        &path,
+                        muted,
+                        &pic_weak,
+                        move || {
+                            st_still
+                                .upgrade()
+                                .and_then(|s| s.textures.borrow().get(&id_still).cloned())
+                        },
+                        move || {
+                            if let Some(s) = st_err.upgrade() {
+                                stop_gallery_live_playback(&s);
+                            }
+                        },
+                    );
+                }
+                Err(err) => {
+                    if is_attachment_expired_message(&err) {
+                        refresh_gallery_view(&st);
+                    }
+                }
+            }
+        },
+    );
+}
+
 fn cleanup_gallery_resources(state: &GalleryState) {
+    stop_gallery_live_playback(state);
     state
         .transition_gen
         .set(state.transition_gen.get().wrapping_add(1));
@@ -937,10 +1203,12 @@ fn step_gallery(state: &Rc<GalleryState>, delta: isize) {
     if next < 0 || next >= len {
         return;
     }
+    stop_gallery_live_playback(state);
     state.current_index.set(next as usize);
     state.zoom.set(MIN_ZOOM);
     refresh_gallery_view(state);
     ensure_current_loaded(state);
+    start_gallery_live_playback(state);
 }
 
 fn apply_zoom(state: &GalleryState, zoom: f64) {
@@ -996,8 +1264,30 @@ fn refresh_gallery_view(state: &GalleryState) {
     let Some(id) = current_id(state) else {
         return;
     };
+    let is_expired = state.cache.original_download_state(&id).is_expired();
+    let meta = state.metadata.get(&id);
+    let badge_vis = attachment_badge_visibility(meta, is_expired);
+    state.hdr_pill.set_visible(badge_vis.show_hdr);
+    state.live_pill.set_visible(badge_vis.show_live);
+    let can_play_live = is_live_photo_playback_allowed(state.is_e2ee, is_expired, meta);
+    state.replay_button.set_visible(can_play_live);
+    if !can_play_live {
+        state.audio_button.set_visible(false);
+    }
 
-    if let Some(meta) = state.metadata.get(&id) {
+    if is_expired {
+        state.meta_label.set_text("");
+        state.picture.set_paintable(None::<&gdk::Texture>);
+        state.picture.set_visible(false);
+        state.spinner.stop();
+        state.spinner.set_visible(false);
+        state.error_box.set_visible(false);
+        state.expired_box.set_visible(true);
+        return;
+    }
+    state.expired_box.set_visible(false);
+
+    if let Some(meta) = meta {
         state.meta_label.set_text(&format!(
             "{} × {} · {}",
             meta.width,
@@ -1046,6 +1336,15 @@ fn ensure_current_loaded(state: &Rc<GalleryState>) {
     if state.closed.get() {
         return;
     }
+    if state.cache.original_download_state(&id).is_expired() {
+        refresh_gallery_view(state);
+        return;
+    }
+    if state.is_e2ee {
+        state.failed_ids.borrow_mut().insert(id);
+        refresh_gallery_view(state);
+        return;
+    }
     if !state.textures.borrow().contains_key(&id) {
         if let Some((bytes, mime)) =
             load_cached_original_from_disk(&state.cache, &id, &state.metadata)
@@ -1091,8 +1390,10 @@ fn ensure_current_loaded(state: &Rc<GalleryState>) {
                         st_done.failed_ids.borrow_mut().insert(loaded_id.clone());
                     }
                 }
-                Err(_) => {
-                    st_done.failed_ids.borrow_mut().insert(loaded_id.clone());
+                Err(err) => {
+                    if !is_attachment_expired_message(&err) {
+                        st_done.failed_ids.borrow_mut().insert(loaded_id.clone());
+                    }
                 }
             }
             if current_id(&st_done).as_deref() == Some(loaded_id.as_str()) {

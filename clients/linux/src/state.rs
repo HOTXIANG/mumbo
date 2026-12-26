@@ -1847,6 +1847,19 @@ impl SessionSnapshot {
                 .is_some_and(|c| c.e2ee_enabled)
     }
 
+    /// Returns `true` when voice transport is actively connected or connecting.
+    pub fn is_voice_connected(&self) -> bool {
+        matches!(self.voice_state, VoiceConnectionState::Connected { .. })
+    }
+
+    /// Returns optional server-advertised attachment retention period (seconds).
+    pub fn attachment_retention_seconds(&self) -> Option<i64> {
+        self.server_capabilities
+            .retention_policy
+            .as_ref()
+            .map(|p| p.attachment_retention_seconds)
+    }
+
     /// Returns `true` when WHIP ingress creation is available and allowed on `channel_id`.
     pub fn channel_whip_available(&self, channel_id: &str) -> bool {
         if self.channel_is_e2ee(channel_id) {
@@ -2183,6 +2196,24 @@ impl MumboSessionState {
 
     pub fn voice_state(&self) -> &VoiceConnectionState {
         self.voice.connection_state()
+    }
+
+    pub fn is_voice_connected(&self) -> bool {
+        matches!(
+            self.voice.connection_state(),
+            VoiceConnectionState::Connected { .. }
+        )
+    }
+
+    pub fn server_capabilities(&self) -> &ServerCapabilities {
+        &self.server_capabilities
+    }
+
+    pub fn attachment_retention_seconds(&self) -> Option<i64> {
+        self.server_capabilities
+            .retention_policy
+            .as_ref()
+            .map(|p| p.attachment_retention_seconds)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -6783,6 +6814,14 @@ mod tests {
             size_bytes: 54321,
             url: format!("/api/v1/attachments/{valid_id}?variant=original"),
             thumb_url: format!("/api/v1/attachments/{valid_id}?variant=thumb"),
+            is_hdr: Some(true),
+            hdr_format: Some("gain_map_jpeg".to_string()),
+            media_kind: Some("live_photo".to_string()),
+            live_video_mime_type: Some("video/mp4".to_string()),
+            live_video_size_bytes: Some(12345),
+            live_video_etag: Some("\"lv1\"".to_string()),
+            live_video_duration_ms: Some(1800),
+            live_video_url: Some(format!("/api/v1/attachments/{valid_id}?variant=live_video")),
             created_at: "2026-12-25T00:00:00Z".to_string(),
             expires_at: None,
         });
@@ -9050,5 +9089,92 @@ mod join_latency_tests {
         // Viewing channel clears mention badge.
         session.set_selected_channel_id(Some("studio".to_string()));
         assert_eq!(session.channel_mention_count("studio"), 0);
+    }
+
+    #[test]
+    fn retention_policy_and_dm_attachment_metadata_clear_on_disconnect() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let bookmark = ServerBookmark {
+            id: "studio".to_string(),
+            name: "Studio".to_string(),
+            base_url: "http://127.0.0.1:8080".to_string(),
+            identity: "jordan".to_string(),
+            display_name: "Jordan".to_string(),
+        };
+        let info = ServerInfo {
+            name: "Studio".to_string(),
+            version: "1.0.0".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "wss://live.example.com".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 1,
+            mcp_endpoint: None,
+        };
+        let ch = Channel {
+            id: "root".to_string(),
+            parent_id: None,
+            name: "Lobby".to_string(),
+            description: String::new(),
+            position: 0,
+            max_users: 0,
+            temporary: false,
+            has_password: false,
+            allow_screen_share: true,
+            allow_video: true,
+            room_name: "mumbo-root".to_string(),
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+            my_permissions: None,
+        };
+        let client = MumboApiClient::new("http://127.0.0.1:8080").unwrap();
+        session
+            .apply_connected(client, bookmark, info, vec![ch], Vec::new(), 12)
+            .expect("connected");
+        session.set_server_capabilities(ServerCapabilities {
+            server_loopback_enabled: Some(true),
+            retention_policy: Some(crate::api::RetentionPolicyInfo {
+                message_retention_seconds: 2_592_000,
+                attachment_retention_seconds: 604_800,
+                max_retention_seconds: 7_776_000,
+            }),
+        });
+
+        assert_eq!(session.attachment_retention_seconds(), Some(604_800));
+        assert_eq!(
+            session.snapshot().attachment_retention_seconds(),
+            Some(604_800)
+        );
+
+        let dm_att_id = "att_fedcba9876543210fedcba9876543210";
+        session.record_attachment_metadata(AttachmentResponse {
+            id: dm_att_id.to_string(),
+            mime_type: "image/jpeg".to_string(),
+            width: 800,
+            height: 600,
+            size_bytes: 2048,
+            url: format!("/api/v1/attachments/{dm_att_id}?variant=original"),
+            thumb_url: format!("/api/v1/attachments/{dm_att_id}?variant=thumb"),
+            is_hdr: Some(true),
+            hdr_format: Some("gain_map_jpeg".to_string()),
+            media_kind: Some("live_photo".to_string()),
+            live_video_mime_type: Some("video/mp4".to_string()),
+            live_video_size_bytes: Some(512),
+            live_video_etag: None,
+            live_video_duration_ms: Some(1200),
+            live_video_url: Some(format!(
+                "/api/v1/attachments/{dm_att_id}?variant=live_video"
+            )),
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+            expires_at: None,
+        });
+        assert!(session
+            .attachment_metadata(dm_att_id)
+            .is_some_and(AttachmentResponse::is_live_photo));
+
+        session.disconnect().expect("disconnect");
+        assert_eq!(session.attachment_retention_seconds(), None);
+        assert!(session.attachment_metadata(dm_att_id).is_none());
+        assert!(!session.is_voice_connected());
     }
 }

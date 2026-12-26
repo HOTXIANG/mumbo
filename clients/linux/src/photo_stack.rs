@@ -20,13 +20,15 @@ use std::time::Duration;
 
 use gtk4 as gtk;
 use gtk4::prelude::*;
-use gtk4::{gdk, glib, graphene, gsk};
+use gtk4::{gdk, gio, glib, graphene, gsk};
 
-use crate::api::MumboApiClient;
+use crate::api::{is_attachment_expired_error, MumboApiClient};
 use crate::attachments::{
-    compute_aspect_fit_dimensions, sanitize_original_download_error, AttachmentCache,
-    AttachmentResponse, AttachmentVariant, OriginalDownloadState, OriginalDownloadStateChange,
-    OriginalDownloaderFn, QuickLookOpenGate, IMAGE_MIN_TAP_SIZE, INLINE_IMAGE_MAX_HEIGHT,
+    attachment_badge_visibility, compute_aspect_fit_dimensions, expired_media_copy,
+    is_attachment_expired_message, is_live_photo_playback_allowed,
+    sanitize_original_download_error, AttachmentCache, AttachmentResponse, AttachmentVariant,
+    LivePhotoAudioPolicy, OriginalDownloadState, OriginalDownloadStateChange, OriginalDownloaderFn,
+    QuickLookOpenGate, ATTACHMENT_EXPIRED_SENTINEL, IMAGE_MIN_TAP_SIZE, INLINE_IMAGE_MAX_HEIGHT,
     INLINE_IMAGE_MAX_WIDTH,
 };
 use crate::chat_presentation::{
@@ -36,9 +38,11 @@ use crate::chat_presentation::{
     PHOTO_STACK_H_MARGIN, PHOTO_STACK_MAX_VISIBLE_LAYERS, PHOTO_STACK_SWIPE_THRESHOLD_PX,
     PHOTO_STACK_V_MARGIN,
 };
-use crate::image_gallery::{fetch_attachment_async, texture_from_bytes};
+use crate::image_gallery::{fetch_attachment_async, fetch_live_video_async, texture_from_bytes};
 
 /// Builds a shared, zero-secret [`OriginalDownloaderFn`] backed by `MumboApiClient`.
+/// Preserves [`ATTACHMENT_EXPIRED_SENTINEL`] on HTTP `410 Gone` so `AttachmentCache`
+/// transitions expired attachments to terminal [`OriginalDownloadState::Expired`].
 pub fn make_original_downloader(
     api_client: Option<MumboApiClient>,
     bearer_token: Option<String>,
@@ -57,8 +61,224 @@ pub fn make_original_downloader(
                 AttachmentVariant::Original,
                 if_none_match,
             )
-            .map_err(|err| sanitize_original_download_error(&err.to_string()))
+            .map_err(|err| {
+                if is_attachment_expired_error(&err) {
+                    ATTACHMENT_EXPIRED_SENTINEL.to_string()
+                } else {
+                    sanitize_original_download_error(&err.to_string())
+                }
+            })
     })
+}
+
+/// Builds a subtle frosted `HDR` capsule pill matching `docs/ui-reference/hdr-and-live-photos/`.
+pub(crate) fn build_hdr_badge_pill(compact: bool) -> gtk::Label {
+    let label = gtk::Label::new(Some("HDR"));
+    label.add_css_class("mumbo-hdr-badge-pill");
+    if compact {
+        label.add_css_class("mumbo-hdr-badge-pill-compact");
+    }
+    label.set_can_target(false);
+    label.set_single_line_mode(true);
+    label.set_valign(gtk::Align::Center);
+    label.set_visible(false);
+    label
+}
+
+/// Builds a subtle frosted `LIVE` capsule pill matching `docs/ui-reference/hdr-and-live-photos/`.
+pub(crate) fn build_live_badge_pill(compact: bool) -> (gtk::Box, gtk::Image) {
+    let pill = gtk::Box::new(gtk::Orientation::Horizontal, if compact { 3 } else { 4 });
+    pill.add_css_class("mumbo-live-badge-pill");
+    if compact {
+        pill.add_css_class("mumbo-live-badge-pill-compact");
+    }
+    pill.set_can_target(false);
+    pill.set_valign(gtk::Align::Center);
+    pill.set_visible(false);
+
+    let icon = gtk::Image::from_icon_name("media-record-symbolic");
+    icon.set_pixel_size(if compact { 9 } else { 10 });
+    icon.set_valign(gtk::Align::Center);
+
+    let text = gtk::Label::new(Some("LIVE"));
+    text.set_single_line_mode(true);
+    text.set_valign(gtk::Align::Center);
+
+    pill.append(&icon);
+    pill.append(&text);
+    (pill, icon)
+}
+
+pub(crate) fn set_live_badge_playing(icon: &gtk::Image, playing: bool) {
+    icon.set_icon_name(Some(if playing {
+        "media-playback-start-symbolic"
+    } else {
+        "media-record-symbolic"
+    }));
+}
+
+/// Builds a non-nested circular Live Photo audio toggle button.
+pub(crate) fn build_live_audio_toggle_button(
+    compact: bool,
+    is_zh_hans: bool,
+) -> (gtk::Button, gtk::Image) {
+    let btn = gtk::Button::new();
+    btn.add_css_class("mumbo-live-audio-btn");
+    if compact {
+        btn.add_css_class("mumbo-live-audio-btn-compact");
+    }
+    btn.add_css_class("flat");
+    let size = if compact { 22 } else { 26 };
+    btn.set_size_request(size, size);
+    btn.set_focusable(true);
+    btn.set_visible(false);
+
+    let icon = gtk::Image::from_icon_name("audio-volume-muted-symbolic");
+    icon.set_pixel_size(if compact { 10 } else { 12 });
+    btn.set_child(Some(&icon));
+
+    let label = if is_zh_hans {
+        "取消静音实况照片"
+    } else {
+        "Unmute Live Photo"
+    };
+    btn.set_tooltip_text(Some(label));
+    btn.update_property(&[gtk::accessible::Property::Label(label)]);
+    (btn, icon)
+}
+
+pub(crate) fn apply_live_audio_button_state(
+    btn: &gtk::Button,
+    icon: &gtk::Image,
+    muted: bool,
+    is_zh_hans: bool,
+) {
+    icon.set_icon_name(Some(if muted {
+        "audio-volume-muted-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    }));
+    let label = if muted {
+        if is_zh_hans {
+            "取消静音实况照片"
+        } else {
+            "Unmute Live Photo"
+        }
+    } else if is_zh_hans {
+        "静音实况照片"
+    } else {
+        "Mute Live Photo"
+    };
+    btn.set_tooltip_text(Some(label));
+    btn.update_property(&[gtk::accessible::Property::Label(label)]);
+}
+
+/// Builds a calm, high-contrast expired-media placeholder matching
+/// `docs/ui-reference/hdr-and-live-photos/` (`410 Gone` — zero broken icon,
+/// zero spinner, zero Retry button).
+pub(crate) fn build_expired_media_placeholder(
+    is_zh_hans: bool,
+    retention_seconds: Option<i64>,
+    compact: bool,
+) -> gtk::Box {
+    let copy = expired_media_copy(is_zh_hans, retention_seconds, compact);
+    let card = gtk::Box::new(gtk::Orientation::Vertical, if compact { 4 } else { 6 });
+    card.add_css_class("mumbo-expired-media-card");
+    if compact {
+        card.add_css_class("mumbo-expired-media-card-compact");
+    }
+    card.set_halign(gtk::Align::Fill);
+    card.set_valign(gtk::Align::Fill);
+    card.set_hexpand(true);
+    card.set_vexpand(true);
+    card.set_visible(false);
+
+    let center = gtk::Box::new(gtk::Orientation::Vertical, if compact { 3 } else { 5 });
+    center.set_halign(gtk::Align::Center);
+    center.set_valign(gtk::Align::Center);
+    center.set_vexpand(true);
+
+    let icon = gtk::Image::from_icon_name("document-open-recent-symbolic");
+    icon.add_css_class("mumbo-expired-media-icon");
+    icon.set_pixel_size(if compact { 18 } else { 22 });
+
+    let title = gtk::Label::new(Some(copy.title));
+    title.add_css_class("mumbo-expired-media-title");
+    title.set_single_line_mode(true);
+    center.append(&icon);
+    center.append(&title);
+
+    if let Some(retention) = copy.retention_line {
+        let cap = gtk::Label::new(Some(&retention));
+        cap.add_css_class("mumbo-expired-media-caption");
+        cap.set_single_line_mode(true);
+        center.append(&cap);
+    }
+
+    card.update_property(&[gtk::accessible::Property::Label(copy.title)]);
+    card.append(&center);
+    card
+}
+
+/// Releases an active `gtk::MediaFile` and restores the still `gdk::Texture` if available.
+pub(crate) fn stop_media_file(
+    media_slot: &RefCell<Option<gtk::MediaFile>>,
+    picture: Option<&gtk::Picture>,
+    still_texture: Option<&gdk::Texture>,
+) {
+    if let Some(media) = media_slot.borrow_mut().take() {
+        media.pause();
+        media.clear();
+    }
+    if let Some(pic) = picture {
+        if let Some(tex) = still_texture {
+            pic.set_paintable(Some(tex));
+            pic.set_visible(true);
+        }
+    }
+}
+
+/// Starts muted/policy-gated playback of a cached `0600` Live Photo companion video
+/// via `gtk::MediaFile::for_file`, falling back cleanly to the still image if
+/// GStreamer codecs are absent or emit an error.
+pub(crate) fn start_media_file_playback(
+    media_slot: &Rc<RefCell<Option<gtk::MediaFile>>>,
+    path: &std::path::Path,
+    muted: bool,
+    picture_weak: &glib::WeakRef<gtk::Picture>,
+    still_fallback: impl Fn() -> Option<gdk::Texture> + 'static,
+    on_error: impl Fn() + 'static,
+) -> bool {
+    let file = gio::File::for_path(path);
+    let media = gtk::MediaFile::for_file(&file);
+    media.set_loop(true);
+    media.set_muted(muted);
+
+    if let Some(prev) = media_slot.borrow_mut().replace(media.clone()) {
+        prev.pause();
+        prev.clear();
+    }
+
+    let pic_err = picture_weak.clone();
+    let slot_err = Rc::clone(media_slot);
+    media.connect_notify_local(Some("error"), move |stream, _| {
+        if stream.error().is_some() {
+            let still = still_fallback();
+            if let Some(pic) = pic_err.upgrade() {
+                stop_media_file(&slot_err, Some(&pic), still.as_ref());
+            } else {
+                stop_media_file(&slot_err, None, None);
+            }
+            on_error();
+        }
+    });
+
+    if let Some(pic) = picture_weak.upgrade() {
+        pic.set_paintable(Some(&media));
+        pic.set_visible(true);
+    }
+    media.play();
+    true
 }
 
 #[derive(Clone)]
@@ -176,7 +396,9 @@ fn apply_original_badge_state(badge: &OriginalBadgeWeak, state: &OriginalDownloa
                 btn.set_visible(true);
             }
         }
-        OriginalDownloadState::Idle | OriginalDownloadState::Ready(_) => {
+        OriginalDownloadState::Idle
+        | OriginalDownloadState::Ready(_)
+        | OriginalDownloadState::Expired => {
             if let Some(spin) = badge.downloading_spinner.upgrade() {
                 spin.stop();
             }
@@ -194,8 +416,18 @@ fn apply_card_a11y_for_state(
     widget: &gtk::Button,
     base_label: &str,
     state: &OriginalDownloadState,
+    is_zh_hans: bool,
 ) {
     match state {
+        OriginalDownloadState::Expired => {
+            let label = if is_zh_hans {
+                "图片已过期"
+            } else {
+                "Media expired"
+            };
+            widget.update_property(&[gtk::accessible::Property::Label(label)]);
+            widget.set_tooltip_text(Some(label));
+        }
         OriginalDownloadState::Downloading => {
             let label = format!("{base_label}. Downloading full-resolution image");
             widget.update_property(&[gtk::accessible::Property::Label(&label)]);
@@ -256,8 +488,8 @@ fn handle_card_activate(
         QuickLookOpenGate::Allowed(_) => {
             on_open(attachment_ids.to_vec(), active_index, bounds, focus_ref);
         }
-        QuickLookOpenGate::BlockedDownloading => {
-            // Stay blocked while downloading `.original`.
+        QuickLookOpenGate::BlockedDownloading | QuickLookOpenGate::BlockedExpired => {
+            // Stay blocked while downloading `.original` or when terminally expired (`410 Gone`).
         }
         QuickLookOpenGate::BlockedNotReady | QuickLookOpenGate::RetryRequired(_) => {
             trigger_retry_original(
@@ -283,6 +515,11 @@ pub struct PhotoStackOptions {
     pub bearer_token: Option<String>,
     pub is_outgoing: bool,
     pub reduced_motion: bool,
+    pub is_voice_active: bool,
+    pub is_deafened: bool,
+    pub is_e2ee: bool,
+    pub is_zh_hans: bool,
+    pub attachment_retention_seconds: Option<i64>,
     /// Notified (`true` / `false`) during pointer hover or horizontal deck drag
     /// so the parent timeline suppresses swipe-for-timestamp reveal.
     pub on_drag_active: Option<Rc<dyn Fn(bool)>>,
@@ -391,8 +628,34 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
 
     let fail_box = build_load_error_placeholder();
     inner_overlay.add_overlay(&fail_box);
+
+    let expired_box =
+        build_expired_media_placeholder(opts.is_zh_hans, opts.attachment_retention_seconds, false);
+    inner_overlay.add_overlay(&expired_box);
     button.set_child(Some(&inner_overlay));
     outer_overlay.set_child(Some(&button));
+
+    let meta_opt = opts.metadata.get(&att_id);
+    let hdr_pill = build_hdr_badge_pill(false);
+    hdr_pill.set_halign(gtk::Align::End);
+    hdr_pill.set_valign(gtk::Align::Start);
+    hdr_pill.set_margin_end(8);
+    hdr_pill.set_margin_top(8);
+    outer_overlay.add_overlay(&hdr_pill);
+
+    let (live_pill, live_icon) = build_live_badge_pill(false);
+    live_pill.set_halign(gtk::Align::Start);
+    live_pill.set_valign(gtk::Align::Start);
+    live_pill.set_margin_start(8);
+    live_pill.set_margin_top(8);
+    outer_overlay.add_overlay(&live_pill);
+
+    let (audio_btn, audio_icon) = build_live_audio_toggle_button(false, opts.is_zh_hans);
+    audio_btn.set_halign(gtk::Align::Start);
+    audio_btn.set_valign(gtk::Align::End);
+    audio_btn.set_margin_start(8);
+    audio_btn.set_margin_bottom(8);
+    outer_overlay.add_overlay(&audio_btn);
 
     let badges = build_original_status_badges(false, 8, 8);
     outer_overlay.add_overlay(&badges.downloading_pill);
@@ -400,8 +663,38 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     let badges_weak = badges.downgrade();
 
     let init_state = opts.cache.original_download_state(&att_id);
+    let init_expired = init_state.is_expired();
+    let badge_vis = attachment_badge_visibility(meta_opt, init_expired);
+    hdr_pill.set_visible(badge_vis.show_hdr);
+    live_pill.set_visible(badge_vis.show_live);
+    let can_play_live = is_live_photo_playback_allowed(opts.is_e2ee, init_expired, meta_opt);
+    let is_hdr_meta = meta_opt.is_some_and(AttachmentResponse::is_hdr_image);
+    let is_live_meta = meta_opt.is_some_and(AttachmentResponse::is_live_photo);
+    let base_a11y = match (is_live_meta, is_hdr_meta) {
+        (true, true) => "Live Photo, HDR",
+        (true, false) => "Live Photo",
+        (false, true) => "HDR image attachment",
+        (false, false) => "Image attachment",
+    };
+
+    if init_expired {
+        spinner.stop();
+        spinner.set_visible(false);
+        fail_box.set_visible(false);
+        picture.set_visible(false);
+        expired_box.set_visible(true);
+    }
+
     apply_original_badge_state(&badges_weak, &init_state);
-    apply_card_a11y_for_state(&button, "Image attachment", &init_state);
+    apply_card_a11y_for_state(&button, base_a11y, &init_state, opts.is_zh_hans);
+
+    let still_tex: Rc<RefCell<Option<gdk::Texture>>> = Rc::new(RefCell::new(None));
+    let active_media: Rc<RefCell<Option<gtk::MediaFile>>> = Rc::new(RefCell::new(None));
+    let audio_policy: Rc<RefCell<LivePhotoAudioPolicy>> = Rc::new(RefCell::new(
+        LivePhotoAudioPolicy::new(opts.is_voice_active, opts.is_deafened),
+    ));
+    let hover_active: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let is_zh_hans = opts.is_zh_hans;
 
     let expected_cache_gen = opts.cache.generation();
     let cache_cb = Arc::clone(&opts.cache);
@@ -411,62 +704,102 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     let pic_weak = picture.downgrade();
     let spin_weak = spinner.downgrade();
     let fail_weak = fail_box.downgrade();
-    fetch_attachment_async(
-        opts.server_url.clone(),
-        opts.identity.clone(),
-        att_id.clone(),
-        AttachmentVariant::Thumb,
-        Arc::clone(&opts.cache),
-        opts.api_client.clone(),
-        opts.bearer_token.clone(),
-        move |res| {
-            if cache_cb.generation() != expected_cache_gen {
-                return;
-            }
-            let (Some(pic), Some(spin), Some(fail)) =
-                (pic_weak.upgrade(), spin_weak.upgrade(), fail_weak.upgrade())
-            else {
-                return;
-            };
-            spin.stop();
-            spin.set_visible(false);
-            match res {
-                Ok((bytes, mime)) => {
-                    if let Some(tex) = texture_from_bytes(&bytes, Some(&mime)) {
-                        if !has_known_dims {
-                            if let Some((fit_w, fit_h)) = compute_aspect_fit_dimensions(
-                                tex.width().max(0) as u32,
-                                tex.height().max(0) as u32,
-                                INLINE_IMAGE_MAX_WIDTH,
-                                INLINE_IMAGE_MAX_HEIGHT,
-                            ) {
-                                pic.set_size_request(fit_w as i32, fit_h as i32);
-                                if let Some(ov) = overlay_weak.upgrade() {
-                                    ov.set_size_request(fit_w as i32, fit_h as i32);
-                                }
-                                let tap_w = fit_w.max(IMAGE_MIN_TAP_SIZE) as i32;
-                                let tap_h = fit_h.max(IMAGE_MIN_TAP_SIZE) as i32;
-                                if let Some(btn) = btn_weak.upgrade() {
-                                    btn.set_size_request(tap_w, tap_h);
-                                }
-                                if let Some(outer) = outer_weak_sz.upgrade() {
-                                    outer.set_size_request(tap_w, tap_h);
+    let exp_weak_thumb = expired_box.downgrade();
+    let hdr_weak_thumb = hdr_pill.downgrade();
+    let live_weak_thumb = live_pill.downgrade();
+    let still_thumb = Rc::clone(&still_tex);
+    let att_id_thumb = att_id.clone();
+    if !init_expired && !opts.is_e2ee {
+        fetch_attachment_async(
+            opts.server_url.clone(),
+            opts.identity.clone(),
+            att_id.clone(),
+            AttachmentVariant::Thumb,
+            Arc::clone(&opts.cache),
+            opts.api_client.clone(),
+            opts.bearer_token.clone(),
+            move |res| {
+                if cache_cb.generation() != expected_cache_gen {
+                    return;
+                }
+                let (Some(pic), Some(spin), Some(fail)) =
+                    (pic_weak.upgrade(), spin_weak.upgrade(), fail_weak.upgrade())
+                else {
+                    return;
+                };
+                spin.stop();
+                spin.set_visible(false);
+                if cache_cb.original_download_state(&att_id_thumb).is_expired() {
+                    fail.set_visible(false);
+                    pic.set_visible(false);
+                    if let Some(exp) = exp_weak_thumb.upgrade() {
+                        exp.set_visible(true);
+                    }
+                    if let Some(h) = hdr_weak_thumb.upgrade() {
+                        h.set_visible(false);
+                    }
+                    if let Some(l) = live_weak_thumb.upgrade() {
+                        l.set_visible(false);
+                    }
+                    return;
+                }
+                match res {
+                    Ok((bytes, mime)) => {
+                        if let Some(tex) = texture_from_bytes(&bytes, Some(&mime)) {
+                            if !has_known_dims {
+                                if let Some((fit_w, fit_h)) = compute_aspect_fit_dimensions(
+                                    tex.width().max(0) as u32,
+                                    tex.height().max(0) as u32,
+                                    INLINE_IMAGE_MAX_WIDTH,
+                                    INLINE_IMAGE_MAX_HEIGHT,
+                                ) {
+                                    pic.set_size_request(fit_w as i32, fit_h as i32);
+                                    if let Some(ov) = overlay_weak.upgrade() {
+                                        ov.set_size_request(fit_w as i32, fit_h as i32);
+                                    }
+                                    let tap_w = fit_w.max(IMAGE_MIN_TAP_SIZE) as i32;
+                                    let tap_h = fit_h.max(IMAGE_MIN_TAP_SIZE) as i32;
+                                    if let Some(btn) = btn_weak.upgrade() {
+                                        btn.set_size_request(tap_w, tap_h);
+                                    }
+                                    if let Some(outer) = outer_weak_sz.upgrade() {
+                                        outer.set_size_request(tap_w, tap_h);
+                                    }
                                 }
                             }
+                            *still_thumb.borrow_mut() = Some(tex.clone());
+                            pic.set_paintable(Some(&tex));
+                            pic.set_visible(true);
+                            fail.set_visible(false);
+                        } else {
+                            fail.set_visible(true);
                         }
-                        pic.set_paintable(Some(&tex));
-                        pic.set_visible(true);
-                        fail.set_visible(false);
-                    } else {
-                        fail.set_visible(true);
+                    }
+                    Err(err) => {
+                        if is_attachment_expired_message(&err) {
+                            fail.set_visible(false);
+                            pic.set_visible(false);
+                            if let Some(exp) = exp_weak_thumb.upgrade() {
+                                exp.set_visible(true);
+                            }
+                            if let Some(h) = hdr_weak_thumb.upgrade() {
+                                h.set_visible(false);
+                            }
+                            if let Some(l) = live_weak_thumb.upgrade() {
+                                l.set_visible(false);
+                            }
+                        } else {
+                            fail.set_visible(true);
+                        }
                     }
                 }
-                Err(_) => {
-                    fail.set_visible(true);
-                }
-            }
-        },
-    );
+            },
+        );
+    } else if opts.is_e2ee && !init_expired {
+        spinner.stop();
+        spinner.set_visible(false);
+        fail_box.set_visible(true);
+    }
 
     // Subscribe to `.original` state updates outside lock and apply on GTK main loop.
     let (obs_tx, obs_rx) = mpsc::channel::<OriginalDownloadStateChange>();
@@ -482,6 +815,15 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     let obs_cache = Arc::clone(&opts.cache);
     let obs_btn_weak = button.downgrade();
     let obs_badges_weak = badges_weak.clone();
+    let obs_exp_weak = expired_box.downgrade();
+    let obs_pic_weak = picture.downgrade();
+    let obs_spin_weak = spinner.downgrade();
+    let obs_fail_weak = fail_box.downgrade();
+    let obs_hdr_weak = hdr_pill.downgrade();
+    let obs_live_weak = live_pill.downgrade();
+    let obs_audio_weak = audio_btn.downgrade();
+    let obs_media = Rc::clone(&active_media);
+    let obs_policy = Rc::clone(&audio_policy);
     glib::timeout_add_local(Duration::from_millis(32), move || {
         let Some(btn) = obs_btn_weak.upgrade() else {
             obs_cache.unsubscribe_original_state(observer_id);
@@ -491,7 +833,34 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
             match obs_rx.try_recv() {
                 Ok(change) => {
                     apply_original_badge_state(&obs_badges_weak, &change.state);
-                    apply_card_a11y_for_state(&btn, "Image attachment", &change.state);
+                    apply_card_a11y_for_state(&btn, base_a11y, &change.state, is_zh_hans);
+                    if change.state.is_expired() {
+                        stop_media_file(&obs_media, None, None);
+                        obs_policy.borrow_mut().end_playback();
+                        if let Some(sp) = obs_spin_weak.upgrade() {
+                            sp.stop();
+                            sp.set_visible(false);
+                        }
+                        if let Some(f) = obs_fail_weak.upgrade() {
+                            f.set_visible(false);
+                        }
+                        if let Some(p) = obs_pic_weak.upgrade() {
+                            p.set_paintable(None::<&gdk::Texture>);
+                            p.set_visible(false);
+                        }
+                        if let Some(h) = obs_hdr_weak.upgrade() {
+                            h.set_visible(false);
+                        }
+                        if let Some(l) = obs_live_weak.upgrade() {
+                            l.set_visible(false);
+                        }
+                        if let Some(a) = obs_audio_weak.upgrade() {
+                            a.set_visible(false);
+                        }
+                        if let Some(exp) = obs_exp_weak.upgrade() {
+                            exp.set_visible(true);
+                        }
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -501,6 +870,20 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
             }
         }
         glib::ControlFlow::Continue
+    });
+
+    // Non-nested audio toggle button (controls Live Photo media stream only; zero voice interaction).
+    let audio_policy_click = Rc::clone(&audio_policy);
+    let audio_media_click = Rc::clone(&active_media);
+    let audio_icon_weak = audio_icon.downgrade();
+    audio_btn.connect_clicked(move |btn| {
+        let muted = audio_policy_click.borrow_mut().toggle_audio();
+        if let Some(media) = audio_media_click.borrow().as_ref() {
+            media.set_muted(muted);
+        }
+        if let Some(icon) = audio_icon_weak.upgrade() {
+            apply_live_audio_button_state(btn, &icon, muted, is_zh_hans);
+        }
     });
 
     // Non-nested Retry button handler: re-enqueues `.original` at front of queue.
@@ -594,21 +977,132 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     });
     button.add_controller(key_ctrl);
 
-    // Propagate hover interaction lock to timeline; leaving NEVER cancels eager downloads.
+    // Propagate hover interaction lock to timeline; leaving NEVER cancels eager downloads,
+    // and cleanly stops any active Live Photo preview.
     let single_motion = gtk::EventControllerMotion::new();
     let lock_enter = opts.on_drag_active.clone();
+    let hover_enter_flag = Rc::clone(&hover_active);
+    let media_enter = Rc::clone(&active_media);
+    let policy_enter = Rc::clone(&audio_policy);
+    let still_enter = Rc::clone(&still_tex);
+    let pic_enter_weak = picture.downgrade();
+    let audio_enter_weak = audio_btn.downgrade();
+    let audio_icon_enter_weak = audio_icon.downgrade();
+    let live_icon_enter_weak = live_icon.downgrade();
+    let cache_enter = Arc::clone(&opts.cache);
+    let url_enter = opts.server_url.clone();
+    let id_enter = opts.identity.clone();
+    let att_enter = att_id.clone();
+    let api_enter = opts.api_client.clone();
+    let tok_enter = opts.bearer_token.clone();
     single_motion.connect_enter(move |_, _, _| {
         if let Some(ref cb) = lock_enter {
             cb(true);
         }
+        hover_enter_flag.set(true);
+        if !can_play_live || cache_enter.original_download_state(&att_enter).is_expired() {
+            return;
+        }
+        let pic_play = pic_enter_weak.clone();
+        let media_play = Rc::clone(&media_enter);
+        let policy_play = Rc::clone(&policy_enter);
+        let still_play = Rc::clone(&still_enter);
+        let hover_check = Rc::clone(&hover_enter_flag);
+        let audio_btn_play = audio_enter_weak.clone();
+        let audio_icon_play = audio_icon_enter_weak.clone();
+        let live_icon_play = live_icon_enter_weak.clone();
+        let cache_play = Arc::clone(&cache_enter);
+        let att_play = att_enter.clone();
+        let start_with_path = move |path: std::path::PathBuf| {
+            if !hover_check.get() || cache_play.original_download_state(&att_play).is_expired() {
+                return;
+            }
+            policy_play.borrow_mut().begin_playback(true);
+            let muted = policy_play.borrow().is_effective_muted();
+            if let (Some(abtn), Some(aicon)) = (audio_btn_play.upgrade(), audio_icon_play.upgrade())
+            {
+                apply_live_audio_button_state(&abtn, &aicon, muted, is_zh_hans);
+                abtn.set_visible(true);
+            }
+            if let Some(licon) = live_icon_play.upgrade() {
+                set_live_badge_playing(&licon, true);
+            }
+            let still_err = Rc::clone(&still_play);
+            let audio_btn_err = audio_btn_play.clone();
+            let live_icon_err = live_icon_play.clone();
+            let policy_err = Rc::clone(&policy_play);
+            start_media_file_playback(
+                &media_play,
+                &path,
+                muted,
+                &pic_play,
+                move || still_err.borrow().clone(),
+                move || {
+                    policy_err.borrow_mut().end_playback();
+                    if let Some(abtn) = audio_btn_err.upgrade() {
+                        abtn.set_visible(false);
+                    }
+                    if let Some(licon) = live_icon_err.upgrade() {
+                        set_live_badge_playing(&licon, false);
+                    }
+                },
+            );
+        };
+        if let Some(path) =
+            cache_enter.cached_live_video_file_path(&url_enter, &id_enter, &att_enter)
+        {
+            start_with_path(path);
+        } else {
+            fetch_live_video_async(
+                url_enter.clone(),
+                id_enter.clone(),
+                att_enter.clone(),
+                Arc::clone(&cache_enter),
+                api_enter.clone(),
+                tok_enter.clone(),
+                move |res| {
+                    if let Ok(path) = res {
+                        start_with_path(path);
+                    }
+                },
+            );
+        }
     });
     let lock_leave = opts.on_drag_active.clone();
+    let hover_leave_flag = Rc::clone(&hover_active);
+    let media_leave = Rc::clone(&active_media);
+    let policy_leave = Rc::clone(&audio_policy);
+    let still_leave = Rc::clone(&still_tex);
+    let pic_leave_weak = picture.downgrade();
+    let audio_leave_weak = audio_btn.downgrade();
+    let live_icon_leave_weak = live_icon.downgrade();
     single_motion.connect_leave(move |_| {
         if let Some(ref cb) = lock_leave {
             cb(false);
         }
+        hover_leave_flag.set(false);
+        policy_leave.borrow_mut().end_playback();
+        let still = still_leave.borrow().clone();
+        if let Some(pic) = pic_leave_weak.upgrade() {
+            stop_media_file(&media_leave, Some(&pic), still.as_ref());
+        } else {
+            stop_media_file(&media_leave, None, None);
+        }
+        if let Some(abtn) = audio_leave_weak.upgrade() {
+            abtn.set_visible(false);
+        }
+        if let Some(licon) = live_icon_leave_weak.upgrade() {
+            set_live_badge_playing(&licon, false);
+        }
     });
     outer_overlay.add_controller(single_motion);
+
+    let media_destroy = Rc::clone(&active_media);
+    let policy_destroy = Rc::clone(&audio_policy);
+    outer_overlay.connect_unmap(move |_| {
+        policy_destroy.borrow_mut().end_playback();
+        stop_media_file(&media_destroy, None, None);
+    });
 
     outer_overlay
 }
@@ -619,15 +1113,27 @@ struct LayerCardWeak {
     picture: glib::WeakRef<gtk::Picture>,
     spinner: glib::WeakRef<gtk::Spinner>,
     fail_box: glib::WeakRef<gtk::Box>,
+    expired_box: glib::WeakRef<gtk::Box>,
+}
+
+struct GridTileVisuals {
+    live_pill: glib::WeakRef<gtk::Box>,
+    hdr_pill: glib::WeakRef<gtk::Label>,
+    expired_box: glib::WeakRef<gtk::Box>,
+    picture: glib::WeakRef<gtk::Picture>,
+    spinner: glib::WeakRef<gtk::Spinner>,
+    fail_box: glib::WeakRef<gtk::Box>,
 }
 
 type GridTileButtonMap = HashMap<String, Vec<(glib::WeakRef<gtk::Button>, String)>>;
+type GridTileVisualsMap = HashMap<String, Vec<GridTileVisuals>>;
 
 /// Holds only weak references to GTK widgets so signal closures never form an
 /// `Rc` reference cycle that leaks decoded textures after a message rebuild.
 struct DeckRuntime {
     state: RefCell<PhotoStackState>,
     attachment_ids: Vec<String>,
+    metadata: HashMap<String, AttachmentResponse>,
     textures: RefCell<HashMap<String, gdk::Texture>>,
     failed_ids: RefCell<HashMap<String, bool>>,
     drag_dx: Cell<f64>,
@@ -635,6 +1141,8 @@ struct DeckRuntime {
     card_w: i32,
     card_h: i32,
     reduced_motion: bool,
+    is_e2ee: bool,
+    is_zh_hans: bool,
     server_url: String,
     identity: String,
     cache: Arc<AttachmentCache>,
@@ -643,11 +1151,21 @@ struct DeckRuntime {
     on_drag_active: Option<Rc<dyn Fn(bool)>>,
     deck_fixed_weak: glib::WeakRef<gtk::Fixed>,
     badge_label_weak: glib::WeakRef<gtk::Label>,
+    stack_hdr_pill_weak: glib::WeakRef<gtk::Label>,
+    stack_live_pill_weak: glib::WeakRef<gtk::Box>,
+    stack_live_icon_weak: glib::WeakRef<gtk::Image>,
+    stack_audio_btn_weak: glib::WeakRef<gtk::Button>,
+    stack_audio_icon_weak: glib::WeakRef<gtk::Image>,
+    active_media: Rc<RefCell<Option<gtk::MediaFile>>>,
+    audio_policy: Rc<RefCell<LivePhotoAudioPolicy>>,
+    hover_active: Cell<bool>,
+    playing_att_id: RefCell<Option<String>>,
     mode_stack_weak: glib::WeakRef<gtk::Stack>,
     stack_root_weak: glib::WeakRef<gtk::Overlay>,
     stack_orig_badge: OriginalBadgeWeak,
     grid_orig_badges: RefCell<HashMap<String, Vec<OriginalBadgeWeak>>>,
     grid_tile_buttons: RefCell<GridTileButtonMap>,
+    grid_tile_visuals: RefCell<GridTileVisualsMap>,
     window_weak: glib::WeakRef<gtk::Widget>,
     on_open: OpenGalleryFn,
     layer_cards: RefCell<Vec<LayerCardWeak>>,
@@ -690,28 +1208,50 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     stack_overlay.set_focusable(true);
     stack_overlay.set_child(Some(&deck_fixed));
 
+    // Top-leading cluster: `1 / N` badge + compact `LIVE` pill (zero collision).
+    let top_leading = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    top_leading.set_can_target(false);
+    top_leading.set_halign(gtk::Align::Start);
+    top_leading.set_valign(gtk::Align::Start);
+    top_leading.set_margin_start(PHOTO_STACK_H_MARGIN + 8);
+    top_leading.set_margin_top(PHOTO_STACK_V_MARGIN + 8);
+
     let badge_label = gtk::Label::new(Some(&format!("1 / {count}")));
     badge_label.add_css_class("mumbo-stack-glass-pill");
     badge_label.set_can_target(false);
-    badge_label.set_halign(gtk::Align::Start);
-    badge_label.set_valign(gtk::Align::Start);
-    badge_label.set_margin_start(PHOTO_STACK_H_MARGIN + 8);
-    badge_label.set_margin_top(PHOTO_STACK_V_MARGIN + 8);
-    stack_overlay.add_overlay(&badge_label);
-    stack_overlay.set_clip_overlay(&badge_label, false);
+    let (stack_live_pill, stack_live_icon) = build_live_badge_pill(true);
+    top_leading.append(&badge_label);
+    top_leading.append(&stack_live_pill);
+    stack_overlay.add_overlay(&top_leading);
+    stack_overlay.set_clip_overlay(&top_leading, false);
 
+    // Top-trailing cluster: compact `HDR` pill + grid toggle button (zero collision).
+    let top_trailing = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    top_trailing.set_halign(gtk::Align::End);
+    top_trailing.set_valign(gtk::Align::Start);
+    top_trailing.set_margin_end(PHOTO_STACK_H_MARGIN + 8);
+    top_trailing.set_margin_top(PHOTO_STACK_V_MARGIN + 8);
+
+    let stack_hdr_pill = build_hdr_badge_pill(true);
     let to_grid_btn = gtk::Button::from_icon_name("view-grid-symbolic");
     to_grid_btn.add_css_class("mumbo-stack-glass-pill");
     to_grid_btn.add_css_class("mumbo-stack-icon-btn");
     to_grid_btn.add_css_class("flat");
     to_grid_btn.set_tooltip_text(Some("Show as grid"));
     to_grid_btn.update_property(&[gtk::accessible::Property::Label("Switch to grid view")]);
-    to_grid_btn.set_halign(gtk::Align::End);
-    to_grid_btn.set_valign(gtk::Align::Start);
-    to_grid_btn.set_margin_end(PHOTO_STACK_H_MARGIN + 8);
-    to_grid_btn.set_margin_top(PHOTO_STACK_V_MARGIN + 8);
-    stack_overlay.add_overlay(&to_grid_btn);
-    stack_overlay.set_clip_overlay(&to_grid_btn, false);
+    top_trailing.append(&stack_hdr_pill);
+    top_trailing.append(&to_grid_btn);
+    stack_overlay.add_overlay(&top_trailing);
+    stack_overlay.set_clip_overlay(&top_trailing, false);
+
+    // Bottom-leading compact audio toggle (visible only while top Live Photo plays).
+    let (stack_audio_btn, stack_audio_icon) = build_live_audio_toggle_button(true, opts.is_zh_hans);
+    stack_audio_btn.set_halign(gtk::Align::Start);
+    stack_audio_btn.set_valign(gtk::Align::End);
+    stack_audio_btn.set_margin_start(PHOTO_STACK_H_MARGIN + 8);
+    stack_audio_btn.set_margin_bottom(PHOTO_STACK_V_MARGIN + 8);
+    stack_overlay.add_overlay(&stack_audio_btn);
+    stack_overlay.set_clip_overlay(&stack_audio_btn, false);
 
     let prev_chevron = gtk::Button::from_icon_name("go-previous-symbolic");
     prev_chevron.add_css_class("mumbo-stack-chevron-btn");
@@ -747,6 +1287,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     let runtime = Rc::new(DeckRuntime {
         state: RefCell::new(PhotoStackState::new(count, 0, PhotoStackMode::Stack)),
         attachment_ids: ids.clone(),
+        metadata: opts.metadata.clone(),
         textures: RefCell::new(HashMap::new()),
         failed_ids: RefCell::new(HashMap::new()),
         drag_dx: Cell::new(0.0),
@@ -754,6 +1295,8 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         card_w,
         card_h,
         reduced_motion,
+        is_e2ee: opts.is_e2ee,
+        is_zh_hans: opts.is_zh_hans,
         server_url: opts.server_url.clone(),
         identity: opts.identity.clone(),
         cache: Arc::clone(&opts.cache),
@@ -762,11 +1305,24 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         on_drag_active: opts.on_drag_active.clone(),
         deck_fixed_weak: deck_fixed.downgrade(),
         badge_label_weak: badge_label.downgrade(),
+        stack_hdr_pill_weak: stack_hdr_pill.downgrade(),
+        stack_live_pill_weak: stack_live_pill.downgrade(),
+        stack_live_icon_weak: stack_live_icon.downgrade(),
+        stack_audio_btn_weak: stack_audio_btn.downgrade(),
+        stack_audio_icon_weak: stack_audio_icon.downgrade(),
+        active_media: Rc::new(RefCell::new(None)),
+        audio_policy: Rc::new(RefCell::new(LivePhotoAudioPolicy::new(
+            opts.is_voice_active,
+            opts.is_deafened,
+        ))),
+        hover_active: Cell::new(false),
+        playing_att_id: RefCell::new(None),
         mode_stack_weak: mode_stack.downgrade(),
         stack_root_weak: stack_overlay.downgrade(),
         stack_orig_badge: stack_orig_badges.downgrade(),
         grid_orig_badges: RefCell::new(HashMap::new()),
         grid_tile_buttons: RefCell::new(HashMap::new()),
+        grid_tile_visuals: RefCell::new(HashMap::new()),
         window_weak: window.upcast_ref::<gtk::Widget>().downgrade(),
         on_open: Rc::clone(&on_open),
         layer_cards: RefCell::new(Vec::with_capacity(layer_count)),
@@ -777,7 +1333,14 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     let mut created_cards = Vec::with_capacity(layer_count);
     for layer in (0..layer_count).rev() {
         let is_top = layer == 0;
-        let (button, card_weak) = build_stack_card_button(card_w, card_h, is_top, &runtime);
+        let (button, card_weak) = build_stack_card_button(
+            card_w,
+            card_h,
+            is_top,
+            opts.is_zh_hans,
+            opts.attachment_retention_seconds,
+            &runtime,
+        );
         deck_fixed.put(
             &button,
             f64::from(PHOTO_STACK_H_MARGIN),
@@ -829,10 +1392,12 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
 
     let mut grid_badges_map: HashMap<String, Vec<OriginalBadgeWeak>> = HashMap::new();
     let mut grid_buttons_map: GridTileButtonMap = HashMap::new();
+    let mut grid_visuals_map: GridTileVisualsMap = HashMap::new();
 
     for (idx, att_id) in ids.iter().enumerate() {
         let base_tile_label = format!("Photo {} of {count}", idx + 1);
-        // Outer overlay keeps downloading pill & Retry button strictly outside `tile` button.
+        // Outer overlay keeps downloading pill, Retry button, and HDR/LIVE badges
+        // strictly outside the clickable `tile` button.
         let tile_outer = gtk::Overlay::new();
         tile_outer.set_size_request(PHOTO_STACK_GRID_TILE_WIDTH, PHOTO_STACK_GRID_TILE_HEIGHT);
 
@@ -860,8 +1425,25 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
 
         let fail = build_load_error_placeholder();
         tile_overlay.add_overlay(&fail);
+
+        let tile_expired = build_expired_media_placeholder(opts.is_zh_hans, None, true);
+        tile_overlay.add_overlay(&tile_expired);
         tile.set_child(Some(&tile_overlay));
         tile_outer.set_child(Some(&tile));
+
+        let (tile_live, _tile_live_icon) = build_live_badge_pill(true);
+        tile_live.set_halign(gtk::Align::Start);
+        tile_live.set_valign(gtk::Align::Start);
+        tile_live.set_margin_start(6);
+        tile_live.set_margin_top(6);
+        tile_outer.add_overlay(&tile_live);
+
+        let tile_hdr = build_hdr_badge_pill(true);
+        tile_hdr.set_halign(gtk::Align::End);
+        tile_hdr.set_valign(gtk::Align::Start);
+        tile_hdr.set_margin_end(6);
+        tile_hdr.set_margin_top(6);
+        tile_outer.add_overlay(&tile_hdr);
 
         let tile_badges = build_original_status_badges(true, 6, 6);
         tile_outer.add_overlay(&tile_badges.downloading_pill);
@@ -869,8 +1451,19 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         let tile_badges_weak = tile_badges.downgrade();
 
         let init_tile_state = opts.cache.original_download_state(att_id);
+        let tile_vis =
+            attachment_badge_visibility(opts.metadata.get(att_id), init_tile_state.is_expired());
+        tile_live.set_visible(tile_vis.show_live);
+        tile_hdr.set_visible(tile_vis.show_hdr);
+        if init_tile_state.is_expired() {
+            sp.stop();
+            sp.set_visible(false);
+            fail.set_visible(false);
+            pic.set_visible(false);
+            tile_expired.set_visible(true);
+        }
         apply_original_badge_state(&tile_badges_weak, &init_tile_state);
-        apply_card_a11y_for_state(&tile, &base_tile_label, &init_tile_state);
+        apply_card_a11y_for_state(&tile, &base_tile_label, &init_tile_state, opts.is_zh_hans);
 
         let retry_cache_t = Arc::clone(&opts.cache);
         let retry_url_t = opts.server_url.clone();
@@ -897,6 +1490,17 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
             .entry(att_id.clone())
             .or_default()
             .push((tile.downgrade(), base_tile_label));
+        grid_visuals_map
+            .entry(att_id.clone())
+            .or_default()
+            .push(GridTileVisuals {
+                live_pill: tile_live.downgrade(),
+                hdr_pill: tile_hdr.downgrade(),
+                expired_box: tile_expired.downgrade(),
+                picture: pic.downgrade(),
+                spinner: sp.downgrade(),
+                fail_box: fail.downgrade(),
+            });
         grid_pictures
             .entry(att_id.clone())
             .or_default()
@@ -989,6 +1593,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     }
     *runtime.grid_orig_badges.borrow_mut() = grid_badges_map;
     *runtime.grid_tile_buttons.borrow_mut() = grid_buttons_map;
+    *runtime.grid_tile_visuals.borrow_mut() = grid_visuals_map;
     grid_page.append(&grid);
 
     mode_stack.add_named(&stack_overlay, Some("stack"));
@@ -1015,6 +1620,17 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     let rt_next = Rc::clone(&runtime);
     next_chevron.connect_clicked(move |_| {
         step_deck(&rt_next, 1);
+    });
+
+    let rt_audio = Rc::clone(&runtime);
+    stack_audio_btn.connect_clicked(move |btn| {
+        let muted = rt_audio.audio_policy.borrow_mut().toggle_audio();
+        if let Some(media) = rt_audio.active_media.borrow().as_ref() {
+            media.set_muted(muted);
+        }
+        if let Some(icon) = rt_audio.stack_audio_icon_weak.upgrade() {
+            apply_live_audio_button_state(btn, &icon, muted, rt_audio.is_zh_hans);
+        }
     });
 
     // Non-nested stack Retry button retries the currently active top card at front of queue.
@@ -1081,7 +1697,48 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                     if let Some(btns) = buttons_for_id {
                         for (btn_weak, base_label) in &btns {
                             if let Some(btn) = btn_weak.upgrade() {
-                                apply_card_a11y_for_state(&btn, base_label, &change.state);
+                                apply_card_a11y_for_state(
+                                    &btn,
+                                    base_label,
+                                    &change.state,
+                                    rt.is_zh_hans,
+                                );
+                            }
+                        }
+                    }
+                    if change.state.is_expired() {
+                        if rt.playing_att_id.borrow().as_deref()
+                            == Some(change.attachment_id.as_str())
+                        {
+                            stop_deck_live_playback(&rt);
+                        }
+                        if let Some(vis_list) = rt
+                            .grid_tile_visuals
+                            .borrow()
+                            .get(&change.attachment_id)
+                            .cloned()
+                        {
+                            for vis in vis_list {
+                                if let Some(w) = vis.live_pill.upgrade() {
+                                    w.set_visible(false);
+                                }
+                                if let Some(w) = vis.hdr_pill.upgrade() {
+                                    w.set_visible(false);
+                                }
+                                if let Some(w) = vis.spinner.upgrade() {
+                                    w.stop();
+                                    w.set_visible(false);
+                                }
+                                if let Some(w) = vis.fail_box.upgrade() {
+                                    w.set_visible(false);
+                                }
+                                if let Some(w) = vis.picture.upgrade() {
+                                    w.set_paintable(None::<&gdk::Texture>);
+                                    w.set_visible(false);
+                                }
+                                if let Some(w) = vis.expired_box.upgrade() {
+                                    w.set_visible(true);
+                                }
                             }
                         }
                     }
@@ -1116,6 +1773,8 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         if let Some(ref cb) = rt_enter.on_drag_active {
             cb(true);
         }
+        rt_enter.hover_active.set(true);
+        maybe_start_deck_live_playback(&rt_enter);
     });
     let prev_leave = prev_chevron.downgrade();
     let next_leave = next_chevron.downgrade();
@@ -1130,8 +1789,16 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         if let Some(ref cb) = rt_leave.on_drag_active {
             cb(false);
         }
+        rt_leave.hover_active.set(false);
+        stop_deck_live_playback(&rt_leave);
     });
     stack_overlay.add_controller(motion);
+
+    let rt_destroy = Rc::clone(&runtime);
+    mode_stack.connect_unmap(move |_| {
+        rt_destroy.hover_active.set(false);
+        stop_deck_live_playback(&rt_destroy);
+    });
 
     // Drag-to-cycle gesture on the fanned deck with direction lock and timeline
     // swipe-for-timestamp deconfliction.
@@ -1237,6 +1904,25 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         if !fetched.insert(att_id.clone()) {
             continue;
         }
+        if opts.is_e2ee || opts.cache.original_download_state(att_id).is_expired() {
+            let spins = grid_spinners.remove(att_id).unwrap_or_default();
+            let fails = grid_fails.remove(att_id).unwrap_or_default();
+            for sw in &spins {
+                if let Some(s) = sw.upgrade() {
+                    s.stop();
+                    s.set_visible(false);
+                }
+            }
+            if opts.is_e2ee && !opts.cache.original_download_state(att_id).is_expired() {
+                runtime.failed_ids.borrow_mut().insert(att_id.clone(), true);
+                for fw in &fails {
+                    if let Some(f) = fw.upgrade() {
+                        f.set_visible(true);
+                    }
+                }
+            }
+            continue;
+        }
         let rt_done = Rc::downgrade(&runtime);
         let cache_cb = Arc::clone(&opts.cache);
         let id_done = att_id.clone();
@@ -1288,13 +1974,15 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                             }
                         }
                     }
-                    Err(_) => {
-                        if let Some(ref rt) = rt_opt {
-                            rt.failed_ids.borrow_mut().insert(id_done.clone(), true);
-                        }
-                        for fw in &fails {
-                            if let Some(f) = fw.upgrade() {
-                                f.set_visible(true);
+                    Err(err) => {
+                        if !is_attachment_expired_message(&err) {
+                            if let Some(ref rt) = rt_opt {
+                                rt.failed_ids.borrow_mut().insert(id_done.clone(), true);
+                            }
+                            for fw in &fails {
+                                if let Some(f) = fw.upgrade() {
+                                    f.set_visible(true);
+                                }
                             }
                         }
                     }
@@ -1313,6 +2001,8 @@ fn build_stack_card_button(
     card_w: i32,
     card_h: i32,
     is_top: bool,
+    is_zh_hans: bool,
+    retention_seconds: Option<i64>,
     runtime: &Rc<DeckRuntime>,
 ) -> (gtk::Button, LayerCardWeak) {
     let button = gtk::Button::new();
@@ -1340,6 +2030,9 @@ fn build_stack_card_button(
 
     let fail_box = build_load_error_placeholder();
     overlay.add_overlay(&fail_box);
+
+    let expired_box = build_expired_media_placeholder(is_zh_hans, retention_seconds, false);
+    overlay.add_overlay(&expired_box);
     button.set_child(Some(&overlay));
 
     let rt_weak = Rc::downgrade(runtime);
@@ -1359,8 +2052,125 @@ fn build_stack_card_button(
         picture: picture.downgrade(),
         spinner: spinner.downgrade(),
         fail_box: fail_box.downgrade(),
+        expired_box: expired_box.downgrade(),
     };
     (button, weak)
+}
+
+fn stop_deck_live_playback(runtime: &Rc<DeckRuntime>) {
+    runtime.audio_policy.borrow_mut().end_playback();
+    let prev_att = runtime.playing_att_id.borrow_mut().take();
+    let still = prev_att
+        .as_deref()
+        .and_then(|id| runtime.textures.borrow().get(id).cloned());
+    let top_pic = runtime
+        .layer_cards
+        .borrow()
+        .first()
+        .and_then(|c| c.picture.upgrade());
+    stop_media_file(&runtime.active_media, top_pic.as_ref(), still.as_ref());
+    if let Some(btn) = runtime.stack_audio_btn_weak.upgrade() {
+        btn.set_visible(false);
+    }
+    if let Some(icon) = runtime.stack_live_icon_weak.upgrade() {
+        set_live_badge_playing(&icon, false);
+    }
+}
+
+fn maybe_start_deck_live_playback(runtime: &Rc<DeckRuntime>) {
+    if !runtime.hover_active.get() {
+        return;
+    }
+    let active_att = {
+        let mut st = runtime.state.borrow_mut();
+        st.clamp_to(runtime.attachment_ids.len());
+        runtime.attachment_ids.get(st.active_index()).cloned()
+    };
+    let Some(att_id) = active_att else {
+        return;
+    };
+    let is_expired = runtime.cache.original_download_state(&att_id).is_expired();
+    if !is_live_photo_playback_allowed(runtime.is_e2ee, is_expired, runtime.metadata.get(&att_id)) {
+        return;
+    }
+    let Some(top_pic_weak) = runtime
+        .layer_cards
+        .borrow()
+        .first()
+        .map(|c| c.picture.clone())
+    else {
+        return;
+    };
+    let rt_play = Rc::downgrade(runtime);
+    let att_play = att_id.clone();
+    let start_with_path = move |path: std::path::PathBuf| {
+        let Some(rt) = rt_play.upgrade() else {
+            return;
+        };
+        if !rt.hover_active.get() || rt.cache.original_download_state(&att_play).is_expired() {
+            return;
+        }
+        let cur_top = {
+            let st = rt.state.borrow();
+            rt.attachment_ids.get(st.active_index()).cloned()
+        };
+        if cur_top.as_deref() != Some(att_play.as_str()) {
+            return;
+        }
+        rt.audio_policy.borrow_mut().begin_playback(true);
+        let muted = rt.audio_policy.borrow().is_effective_muted();
+        *rt.playing_att_id.borrow_mut() = Some(att_play.clone());
+        if let (Some(btn), Some(icon)) = (
+            rt.stack_audio_btn_weak.upgrade(),
+            rt.stack_audio_icon_weak.upgrade(),
+        ) {
+            apply_live_audio_button_state(&btn, &icon, muted, rt.is_zh_hans);
+            btn.set_visible(true);
+        }
+        if let Some(icon) = rt.stack_live_icon_weak.upgrade() {
+            set_live_badge_playing(&icon, true);
+        }
+        let rt_still = Rc::downgrade(&rt);
+        let att_still = att_play.clone();
+        let rt_err = Rc::downgrade(&rt);
+        start_media_file_playback(
+            &rt.active_media,
+            &path,
+            muted,
+            &top_pic_weak,
+            move || {
+                rt_still
+                    .upgrade()
+                    .and_then(|r| r.textures.borrow().get(&att_still).cloned())
+            },
+            move || {
+                if let Some(r) = rt_err.upgrade() {
+                    stop_deck_live_playback(&r);
+                }
+            },
+        );
+    };
+    if let Some(path) =
+        runtime
+            .cache
+            .cached_live_video_file_path(&runtime.server_url, &runtime.identity, &att_id)
+    {
+        start_with_path(path);
+    } else {
+        fetch_live_video_async(
+            runtime.server_url.clone(),
+            runtime.identity.clone(),
+            att_id,
+            Arc::clone(&runtime.cache),
+            runtime.api_client.clone(),
+            runtime.bearer_token.clone(),
+            move |res| {
+                if let Ok(path) = res {
+                    start_with_path(path);
+                }
+            },
+        );
+    }
 }
 
 fn build_load_error_placeholder() -> gtk::Box {
@@ -1380,6 +2190,7 @@ fn build_load_error_placeholder() -> gtk::Box {
 }
 
 fn toggle_stack_mode(runtime: &Rc<DeckRuntime>) {
+    stop_deck_live_playback(runtime);
     let next_mode = {
         let mut st = runtime.state.borrow_mut();
         st.clamp_to(runtime.attachment_ids.len());
@@ -1397,6 +2208,7 @@ fn toggle_stack_mode(runtime: &Rc<DeckRuntime>) {
 }
 
 fn step_deck(runtime: &Rc<DeckRuntime>, delta: isize) {
+    stop_deck_live_playback(runtime);
     {
         let mut st = runtime.state.borrow_mut();
         st.clamp_to(runtime.attachment_ids.len());
@@ -1407,6 +2219,9 @@ fn step_deck(runtime: &Rc<DeckRuntime>, delta: isize) {
         }
     }
     render_deck(runtime);
+    if runtime.hover_active.get() {
+        maybe_start_deck_live_playback(runtime);
+    }
 }
 
 fn open_active_card_gallery(runtime: &Rc<DeckRuntime>) {
@@ -1460,7 +2275,25 @@ fn render_deck(runtime: &Rc<DeckRuntime>) {
         .unwrap_or(OriginalDownloadState::Idle);
     apply_original_badge_state(&runtime.stack_orig_badge, &active_orig_state);
 
+    let active_meta = active_att_id
+        .as_deref()
+        .and_then(|id| runtime.metadata.get(id));
+    let active_vis = attachment_badge_visibility(active_meta, active_orig_state.is_expired());
+    if let Some(hdr) = runtime.stack_hdr_pill_weak.upgrade() {
+        hdr.set_visible(active_vis.show_hdr);
+    }
+    if let Some(live) = runtime.stack_live_pill_weak.upgrade() {
+        live.set_visible(active_vis.show_live);
+    }
+
     let full_a11y = match &active_orig_state {
+        OriginalDownloadState::Expired => {
+            if runtime.is_zh_hans {
+                format!("{a11y}. 图片已过期")
+            } else {
+                format!("{a11y}. Media expired")
+            }
+        }
         OriginalDownloadState::Downloading => {
             format!("{a11y}. Downloading full-resolution image")
         }
@@ -1523,24 +2356,46 @@ fn render_deck(runtime: &Rc<DeckRuntime>) {
             .copied()
             .unwrap_or(false);
 
-        if let (Some(pic), Some(spin), Some(fail)) = (
+        let is_expired = runtime.cache.original_download_state(att_id).is_expired();
+        let is_playing_this = is_top
+            && runtime.active_media.borrow().is_some()
+            && runtime.playing_att_id.borrow().as_deref() == Some(att_id.as_str());
+
+        if let (Some(pic), Some(spin), Some(fail), Some(exp)) = (
             card.picture.upgrade(),
             card.spinner.upgrade(),
             card.fail_box.upgrade(),
+            card.expired_box.upgrade(),
         ) {
-            if let Some(tex) = maybe_tex {
+            if is_expired {
+                pic.set_paintable(None::<&gdk::Texture>);
+                pic.set_visible(false);
+                spin.stop();
+                spin.set_visible(false);
+                fail.set_visible(false);
+                exp.set_visible(true);
+            } else if is_playing_this {
+                exp.set_visible(false);
+                spin.stop();
+                spin.set_visible(false);
+                fail.set_visible(false);
+                pic.set_visible(true);
+            } else if let Some(tex) = maybe_tex {
+                exp.set_visible(false);
                 pic.set_paintable(Some(&tex));
                 pic.set_visible(true);
                 spin.stop();
                 spin.set_visible(false);
                 fail.set_visible(false);
             } else if is_failed {
+                exp.set_visible(false);
                 pic.set_paintable(None::<&gdk::Texture>);
                 pic.set_visible(false);
                 spin.stop();
                 spin.set_visible(false);
                 fail.set_visible(true);
             } else {
+                exp.set_visible(false);
                 pic.set_paintable(None::<&gdk::Texture>);
                 pic.set_visible(false);
                 fail.set_visible(false);
