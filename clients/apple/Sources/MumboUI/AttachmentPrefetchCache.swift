@@ -150,22 +150,66 @@ public enum MumboImageIODecoder {
         return nil
     }
 
+    /// Returns `true` when the raw image data contains an embedded Apple HDR Gain Map
+    /// or (on macOS 15+ / iOS 18+) an ISO 21496-1 Gain Map.
+    public static func hasHDRGainMap(from data: Data, mimeType: String? = nil) -> Bool {
+        guard !data.isEmpty else { return false }
+        if let source = makeImageSource(from: data, mimeType: mimeType),
+           hasHDRGainMap(fromSource: source) {
+            return true
+        }
+        if mimeType != nil,
+           let source = makeImageSource(from: data, mimeType: nil),
+           hasHDRGainMap(fromSource: source) {
+            return true
+        }
+        return false
+    }
+
+    /// Returns `true` when the local file URL contains an embedded HDR Gain Map.
+    public static func hasHDRGainMap(at fileURL: URL, mimeType: String? = nil) -> Bool {
+        guard fileURL.isFileURL else { return false }
+        if let source = makeImageSource(at: fileURL, mimeType: mimeType),
+           hasHDRGainMap(fromSource: source) {
+            return true
+        }
+        if mimeType != nil,
+           let source = makeImageSource(at: fileURL, mimeType: nil),
+           hasHDRGainMap(fromSource: source) {
+            return true
+        }
+        return false
+    }
+
+    private static func hasHDRGainMap(fromSource source: CGImageSource) -> Bool {
+        if CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil {
+            return true
+        }
+        if #available(macOS 15.0, iOS 18.0, *) {
+            if CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Decodes a point-for-point Retina `PlatformImage` bounded by `maxPixelSize` using
     /// `CGImageSourceCreateThumbnailAtIndex` with EXIF orientation transforms applied.
     public static func decodeThumbnail(
         from data: Data,
         maxPixelSize: Int,
         displayScale: CGFloat = 1.0,
-        mimeType: String? = nil
+        mimeType: String? = nil,
+        decodeHDR: Bool = false
     ) -> PlatformImage? {
         guard !data.isEmpty else { return nil }
         if let source = makeImageSource(from: data, mimeType: mimeType),
-           let image = decodeThumbnail(fromSource: source, maxPixelSize: maxPixelSize, displayScale: displayScale) {
+           let image = decodeThumbnail(fromSource: source, maxPixelSize: maxPixelSize, displayScale: displayScale, decodeHDR: decodeHDR) {
             return image
         }
         if mimeType != nil,
            let source = makeImageSource(from: data, mimeType: nil),
-           let image = decodeThumbnail(fromSource: source, maxPixelSize: maxPixelSize, displayScale: displayScale) {
+           let image = decodeThumbnail(fromSource: source, maxPixelSize: maxPixelSize, displayScale: displayScale, decodeHDR: decodeHDR) {
             return image
         }
         return nil
@@ -176,16 +220,17 @@ public enum MumboImageIODecoder {
         at fileURL: URL,
         maxPixelSize: Int,
         displayScale: CGFloat = 1.0,
-        mimeType: String? = nil
+        mimeType: String? = nil,
+        decodeHDR: Bool = false
     ) -> PlatformImage? {
         guard fileURL.isFileURL else { return nil }
         if let source = makeImageSource(at: fileURL, mimeType: mimeType),
-           let image = decodeThumbnail(fromSource: source, maxPixelSize: maxPixelSize, displayScale: displayScale) {
+           let image = decodeThumbnail(fromSource: source, maxPixelSize: maxPixelSize, displayScale: displayScale, decodeHDR: decodeHDR) {
             return image
         }
         if mimeType != nil,
            let source = makeImageSource(at: fileURL, mimeType: nil),
-           let image = decodeThumbnail(fromSource: source, maxPixelSize: maxPixelSize, displayScale: displayScale) {
+           let image = decodeThumbnail(fromSource: source, maxPixelSize: maxPixelSize, displayScale: displayScale, decodeHDR: decodeHDR) {
             return image
         }
         return nil
@@ -243,19 +288,35 @@ public enum MumboImageIODecoder {
     private static func decodeThumbnail(
         fromSource source: CGImageSource,
         maxPixelSize: Int,
-        displayScale: CGFloat
+        displayScale: CGFloat,
+        decodeHDR: Bool
     ) -> PlatformImage? {
         let boundedMax = max(1, maxPixelSize)
         let scale = MumboRetinaDecodeTarget.normalizedScale(displayScale)
-        let options: [CFString: Any] = [
+        var options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: boundedMax,
             kCGImageSourceShouldCacheImmediately: true
         ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-              cgImage.width > 0,
-              cgImage.height > 0 else {
+        if decodeHDR {
+            options[kCGImageSourceDecodeRequest] = kCGImageSourceDecodeToHDR
+        }
+        let cgImage: CGImage
+        if let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+           decoded.width > 0,
+           decoded.height > 0 {
+            cgImage = decoded
+        } else if decodeHDR {
+            // Safe fallback to standard SDR decode if ImageIO returns nil for an HDR request.
+            options.removeValue(forKey: kCGImageSourceDecodeRequest)
+            guard let fallback = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+                  fallback.width > 0,
+                  fallback.height > 0 else {
+                return nil
+            }
+            cgImage = fallback
+        } else {
             return nil
         }
         #if canImport(UIKit)
@@ -286,6 +347,7 @@ public enum MumboOriginalDownloadState: Equatable, Sendable {
     case downloading
     case ready(URL)
     case failed(String)
+    case expired
 
     public var isDownloading: Bool {
         if case .downloading = self { return true }
@@ -299,6 +361,11 @@ public enum MumboOriginalDownloadState: Equatable, Sendable {
 
     public var isFailed: Bool {
         if case .failed = self { return true }
+        return false
+    }
+
+    public var isExpired: Bool {
+        if case .expired = self { return true }
         return false
     }
 
@@ -334,6 +401,7 @@ public enum MumboQuickLookOpenGate: Equatable, Sendable {
     case blockedDownloading
     case blockedNotReady
     case retryRequired(String)
+    case blockedExpired
 
     public var isAllowed: Bool {
         if case .allowed = self { return true }
@@ -350,6 +418,8 @@ public enum MumboQuickLookOpenGate: Equatable, Sendable {
             return .blockedNotReady
         case let .failed(reason):
             return .retryRequired(reason)
+        case .expired:
+            return .blockedExpired
         }
     }
 }
@@ -612,6 +682,9 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
         let state: MumboOriginalDownloadState = {
             lock.lock()
             defer { lock.unlock() }
+            if originalStates[attachmentID] == .expired {
+                return .expired
+            }
             if let dir = directoryURL, let entry = diskEntries[attachmentID] {
                 if MumboPreviewFileExporter.isURLInsideDirectory(entry.fileURL, directory: dir),
                    FileManager.default.fileExists(atPath: entry.fileURL.path) {
@@ -1024,8 +1097,11 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
                 continue
             }
 
-            // Do not auto-retry failed entries on passive timeline re-renders.
+            // Do not auto-retry failed or expired entries on passive timeline re-renders.
             if case .failed = originalStates[attID] {
+                continue
+            }
+            if case .expired = originalStates[attID] {
                 continue
             }
 
@@ -1079,6 +1155,11 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
 
         lock.lock()
         let currentEpoch = epoch
+        // Never retry an expired attachment (HTTP 410 Gone).
+        if case .expired = originalStates[attID] {
+            lock.unlock()
+            return
+        }
         if let dir = directoryURL,
            let entry = diskEntries[attID],
            MumboPreviewFileExporter.isURLInsideDirectory(entry.fileURL, directory: dir),
@@ -1399,6 +1480,9 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
                 }
             } catch is CancellationError {
                 resultState = .idle
+            } catch let apiError as MumboAPIError where apiError.isAttachmentExpired {
+                self?.markExpired(attachmentID: attachmentID, expectedEpoch: expectedEpoch)
+                resultState = .expired
             } catch {
                 resultState = .failed(Self.sanitizedFailureMessage(for: error))
             }
@@ -1454,6 +1538,43 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
 
         if !changesToEmit.isEmpty {
             notifyObservers(changesToEmit)
+        }
+    }
+
+    /// Transitions `attachmentID` permanently (until cache clear) to `.expired`, deletes any
+    /// stale cached disk/memory entries across all variants, cancels pending eager trackers,
+    /// and notifies observers without triggering retries.
+    public func markExpired(attachmentID: String, expectedEpoch: UInt64? = nil) {
+        let attID = attachmentID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !attID.isEmpty else { return }
+        var taskToCancel: Task<OriginalLoadResult, Error>?
+        var shouldNotify = false
+        lock.lock()
+        if let expectedEpoch, epoch != expectedEpoch {
+            lock.unlock()
+            return
+        }
+        removeDiskEntryLocked(for: attID, deleteFile: true)
+        let memoryKeysToRemove = memoryEntries.keys.filter { $0.attachmentID == attID }
+        for key in memoryKeysToRemove {
+            if let removed = memoryEntries.removeValue(forKey: key) {
+                currentMemoryBytes = max(0, currentMemoryBytes - removed.byteCount)
+            }
+        }
+        let reqKey = RequestKey(attachmentID: attID, variant: .original)
+        if let req = inFlightRequests.removeValue(forKey: reqKey) {
+            taskToCancel = req.task
+        }
+        queuedEagerIDs.remove(attID)
+        eagerQueue.removeAll { $0.attachmentID == attID }
+        if originalStates[attID] != .expired {
+            originalStates[attID] = .expired
+            shouldNotify = true
+        }
+        lock.unlock()
+        taskToCancel?.cancel()
+        if shouldNotify {
+            notifyObservers([MumboOriginalDownloadStateChange(attachmentID: attID, state: .expired)])
         }
     }
 

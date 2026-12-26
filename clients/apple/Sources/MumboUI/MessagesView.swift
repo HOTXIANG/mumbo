@@ -2,6 +2,7 @@ import MumboCore
 import SwiftUI
 import UniformTypeIdentifiers
 #if os(iOS)
+import Photos
 import PhotosUI
 #endif
 #if canImport(AppKit)
@@ -114,6 +115,9 @@ public enum MumboComposerLayout {
     }
 
     public static func isSupportedRasterImageURL(_ url: URL) -> Bool {
+        if MumboLivePhotoPairing.isLivePhotoBundleURL(url) {
+            return true
+        }
         guard MumboPasteInspector.isImageFileURL(url) else { return false }
         let ext = url.pathExtension
         guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return false }
@@ -121,10 +125,20 @@ public enum MumboComposerLayout {
     }
 
     public static func partitionFileSelection(_ urls: [URL]) -> (supported: [URL], unsupported: [URL]) {
+        let paired = MumboLivePhotoPairing.partitionSelections(urls)
+        let pairedVideoSet = Set(paired.unpairedVideoURLs)
         var supported: [URL] = []
         var unsupported: [URL] = []
         for url in urls {
-            if isSupportedRasterImageURL(url) {
+            if MumboLivePhotoPairing.isLivePhotoBundleURL(url) {
+                supported.append(url)
+            } else if MumboLivePhotoPairing.isCompanionVideoURL(url) {
+                if pairedVideoSet.contains(url) {
+                    unsupported.append(url)
+                } else {
+                    supported.append(url)
+                }
+            } else if isSupportedRasterImageURL(url) {
                 supported.append(url)
             } else {
                 unsupported.append(url)
@@ -231,7 +245,13 @@ public struct MessagesView: View {
     public let onStartDirectMessage: ((DirectMessageTarget) -> Void)?
     public let onRetryMessage: ((MumboChatMessage) async -> Bool)?
     public let onUploadImage: ((Data, String, String, String?) async throws -> MumboAttachment)?
+    public let onUploadLivePhotoVideo: ((String, Data, String) async throws -> MumboAttachment)?
     public let onLoadAttachmentData: ((String, MumboAttachmentVariant) async throws -> Data)?
+    public let onLoadLivePhotoVideo: ((String) async throws -> Data)?
+    public let isVoiceCallActive: Bool
+    public let isAudioOutputMuted: Bool
+    public let isChannelE2EE: Bool
+    public let retentionPolicy: MumboRetentionPolicy?
     public let onLoadUserAvatar: ((String, String?) async throws -> Data?)?
     public let onCleanupGalleryPreviews: (() -> Void)?
 
@@ -278,6 +298,7 @@ public struct MessagesView: View {
     @State private var isMacQuickLookOpen: Bool = false
     #endif
     @State private var previewNotice: String?
+    @State private var fullscreenLivePhotoAttachment: MumboAttachment?
     @State private var isDropTargeted: Bool = false
     @State private var isComposerFocused: Bool = false
     @StateObject private var quickLookFrameStore = MumboQuickLookFrameStore()
@@ -345,7 +366,13 @@ public struct MessagesView: View {
         onStartDirectMessage: ((DirectMessageTarget) -> Void)? = nil,
         onRetryMessage: ((MumboChatMessage) async -> Bool)? = nil,
         onUploadImage: ((Data, String, String, String?) async throws -> MumboAttachment)? = nil,
+        onUploadLivePhotoVideo: ((String, Data, String) async throws -> MumboAttachment)? = nil,
         onLoadAttachmentData: ((String, MumboAttachmentVariant) async throws -> Data)? = nil,
+        onLoadLivePhotoVideo: ((String) async throws -> Data)? = nil,
+        isVoiceCallActive: Bool = false,
+        isAudioOutputMuted: Bool = false,
+        isChannelE2EE: Bool = false,
+        retentionPolicy: MumboRetentionPolicy? = nil,
         onLoadUserAvatar: ((String, String?) async throws -> Data?)? = nil,
         onCleanupGalleryPreviews: (() -> Void)? = nil
     ) {
@@ -396,7 +423,13 @@ public struct MessagesView: View {
         self.onStartDirectMessage = onStartDirectMessage
         self.onRetryMessage = onRetryMessage
         self.onUploadImage = onUploadImage
+        self.onUploadLivePhotoVideo = onUploadLivePhotoVideo
         self.onLoadAttachmentData = onLoadAttachmentData
+        self.onLoadLivePhotoVideo = onLoadLivePhotoVideo
+        self.isVoiceCallActive = isVoiceCallActive
+        self.isAudioOutputMuted = isAudioOutputMuted
+        self.isChannelE2EE = isChannelE2EE
+        self.retentionPolicy = retentionPolicy
         self.onLoadUserAvatar = onLoadUserAvatar
         self.onCleanupGalleryPreviews = onCleanupGalleryPreviews
         #if os(macOS)
@@ -1125,7 +1158,7 @@ public struct MessagesView: View {
         #endif
         .fileImporter(
             isPresented: $showingImageImporter,
-            allowedContentTypes: [.image],
+            allowedContentTypes: Self.imageAndLivePhotoImporterTypes,
             allowsMultipleSelection: true
         ) { result in
             if case let .success(urls) = result {
@@ -1146,9 +1179,35 @@ public struct MessagesView: View {
             isPresented: $showingIOSPhotosPicker,
             selection: $selectedPhotoItems,
             maxSelectionCount: max(1, attachmentQueue.remainingCapacity),
-            matching: .images,
+            matching: .any(of: [.images, .livePhotos]),
+            preferredItemEncoding: .current,
             photoLibrary: .shared()
         )
+        .fullScreenCover(item: $fullscreenLivePhotoAttachment) { att in
+            MumboLivePhotoFullscreenOverlay(
+                attachment: att,
+                stillImage: quickLookFrameStore.image(for: att.id),
+                isVoiceCallActive: isVoiceCallActive,
+                isAudioOutputMuted: isAudioOutputMuted,
+                loadLiveVideo: onLoadLivePhotoVideo.map { loader in
+                    { try await loader(att.id) }
+                },
+                onDismiss: { fullscreenLivePhotoAttachment = nil }
+            )
+        }
+        #elseif os(macOS)
+        .sheet(item: $fullscreenLivePhotoAttachment) { att in
+            MumboLivePhotoFullscreenOverlay(
+                attachment: att,
+                stillImage: quickLookFrameStore.image(for: att.id),
+                isVoiceCallActive: isVoiceCallActive,
+                isAudioOutputMuted: isAudioOutputMuted,
+                loadLiveVideo: onLoadLivePhotoVideo.map { loader in
+                    { try await loader(att.id) }
+                },
+                onDismiss: { fullscreenLivePhotoAttachment = nil }
+            )
+        }
         #endif
         #if os(iOS)
         .sheet(item: compactSheetMessageBinding) { targetMessage in
@@ -1660,6 +1719,10 @@ public struct MessagesView: View {
                                 interactionStore.setPhotoStackHovered(message.id, locked)
                             },
                             loadData: onLoadAttachmentData,
+                            onLoadLivePhotoVideo: onLoadLivePhotoVideo,
+                            isVoiceCallActive: isVoiceCallActive,
+                            isAudioOutputMuted: isAudioOutputMuted,
+                            retentionPolicy: retentionPolicy,
                             onOpenQuickLook: { groupIDs, tappedIndex in
                                 if groupIDs.indices.contains(tappedIndex) {
                                     let selectedID = groupIDs[tappedIndex]
@@ -2492,7 +2555,7 @@ public struct MessagesView: View {
             switch MumboQuickLookOpenGate.evaluate(state: prefetchCache.originalDownloadState(for: attachmentID)) {
             case .allowed:
                 break
-            case .blockedDownloading, .retryRequired:
+            case .blockedDownloading, .retryRequired, .blockedExpired:
                 return
             case .blockedNotReady:
                 if let onLoadAttachmentData {
@@ -2552,7 +2615,7 @@ public struct MessagesView: View {
             switch MumboQuickLookOpenGate.evaluate(state: prefetchCache.originalDownloadState(for: targetID)) {
             case .allowed:
                 break
-            case .blockedDownloading, .retryRequired:
+            case .blockedDownloading, .retryRequired, .blockedExpired:
                 return
             case .blockedNotReady:
                 prefetchCache.enqueueEagerOriginalDownloads(
@@ -2564,6 +2627,11 @@ public struct MessagesView: View {
             }
         }
         previewNotice = nil
+
+        if let targetMeta = attachmentsByID[targetID], targetMeta.isLivePhoto, onLoadLivePhotoVideo != nil {
+            fullscreenLivePhotoAttachment = targetMeta
+            return
+        }
 
         #if os(macOS)
         macQuickLookController.prefetchCache = prefetchCache
@@ -2953,6 +3021,14 @@ public struct MessagesView: View {
         }
     }
 
+    private static var imageAndLivePhotoImporterTypes: [UTType] {
+        var types: [UTType] = [.image, .quickTimeMovie, .mpeg4Movie]
+        if let pvt = UTType(filenameExtension: MumboLivePhotoPairing.pvtExtension) {
+            types.append(pvt)
+        }
+        return types
+    }
+
     private func enqueueFileURLs(_ urls: [URL]) {
         guard onUploadImage != nil else { return }
         let remaining = attachmentQueue.remainingCapacity
@@ -2960,11 +3036,50 @@ public struct MessagesView: View {
             uploadNotice = maxAttachmentNotice
             return
         }
-        if urls.count > remaining {
+        let partitioned = MumboLivePhotoPairing.partitionSelections(urls)
+        let totalIncoming = partitioned.livePhotos.count + partitioned.stillURLs.count
+        if totalIncoming > remaining {
             uploadNotice = maxAttachmentNotice
         }
+        var budget = remaining
         let targetChannelID = channel.id
-        for url in urls.prefix(remaining) {
+
+        for liveSelection in partitioned.livePhotos {
+            guard budget > 0, let stillURL = liveSelection.stillURL else { continue }
+            budget -= 1
+            let companionVideoURL = liveSelection.videoURL
+            let companionMIME = liveSelection.videoMIMEType
+            let filename = liveSelection.filename
+            Task { @MainActor in
+                let result: (still: Data?, video: Data?) = await Task.detached(priority: .userInitiated) {
+                    let didAccessStill = stillURL.startAccessingSecurityScopedResource()
+                    defer { if didAccessStill { stillURL.stopAccessingSecurityScopedResource() } }
+                    let stillData = try? Data(contentsOf: stillURL)
+                    var videoData: Data?
+                    if let companionVideoURL {
+                        let didAccessVideo = companionVideoURL.startAccessingSecurityScopedResource()
+                        defer { if didAccessVideo { companionVideoURL.stopAccessingSecurityScopedResource() } }
+                        videoData = try? Data(contentsOf: companionVideoURL)
+                    }
+                    return (stillData, videoData)
+                }.value
+                guard channel.id == targetChannelID else { return }
+                guard let stillData = result.still else {
+                    uploadNotice = "Could not read image file."
+                    return
+                }
+                enqueueAndUploadImage(
+                    data: stillData,
+                    filename: filename,
+                    liveVideoData: result.video,
+                    liveVideoMIMEType: companionMIME
+                )
+            }
+        }
+
+        for url in partitioned.stillURLs {
+            guard budget > 0 else { break }
+            budget -= 1
             Task { @MainActor in
                 let data: Data? = await Task.detached(priority: .userInitiated) {
                     let didAccess = url.startAccessingSecurityScopedResource()
@@ -2994,9 +3109,23 @@ public struct MessagesView: View {
         }
         let targetChannelID = channel.id
         for item in items.prefix(remaining) {
+            let isLive = item.supportedContentTypes.contains { $0.conforms(to: .livePhoto) }
             let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
             let filename = "photo.\(ext)"
             Task { @MainActor in
+                if isLive, let livePhoto = try? await item.loadTransferable(type: PHLivePhoto.self) {
+                    let extracted = await Self.extractLivePhotoResources(livePhoto)
+                    guard channel.id == targetChannelID else { return }
+                    if let stillData = extracted.stillData {
+                        enqueueAndUploadImage(
+                            data: stillData,
+                            filename: extracted.stillFilename ?? "live-photo.heic",
+                            liveVideoData: extracted.videoData,
+                            liveVideoMIMEType: extracted.videoMIMEType
+                        )
+                        return
+                    }
+                }
                 do {
                     guard let data = try await item.loadTransferable(type: Data.self) else {
                         if channel.id == targetChannelID {
@@ -3014,9 +3143,57 @@ public struct MessagesView: View {
             }
         }
     }
+
+    private static func extractLivePhotoResources(
+        _ livePhoto: PHLivePhoto
+    ) async -> (stillData: Data?, stillFilename: String?, videoData: Data?, videoMIMEType: String) {
+        let resources = PHAssetResource.assetResources(for: livePhoto)
+        let stillResource = resources.first { $0.type == .photo || $0.type == .fullSizePhoto }
+        let videoResource = resources.first { $0.type == .pairedVideo || $0.type == .fullSizePairedVideo }
+        let manager = PHAssetResourceManager.default()
+
+        func loadData(for resource: PHAssetResource?) async -> Data? {
+            guard let resource else { return nil }
+            let options = PHAssetResourceRequestOptions()
+            options.isNetworkAccessAllowed = true
+            return await withCheckedContinuation { continuation in
+                var buffer = Data()
+                manager.requestData(
+                    for: resource,
+                    options: options,
+                    dataReceivedHandler: { chunk in
+                        buffer.append(chunk)
+                    },
+                    completionHandler: { error in
+                        if error != nil || buffer.isEmpty {
+                            continuation.resume(returning: nil)
+                        } else {
+                            continuation.resume(returning: buffer)
+                        }
+                    }
+                )
+            }
+        }
+
+        async let stillTask = loadData(for: stillResource)
+        async let videoTask = loadData(for: videoResource)
+        let (stillData, videoData) = await (stillTask, videoTask)
+        let videoMIME: String
+        if let orig = videoResource?.originalFilename.lowercased(), orig.hasSuffix(".mp4") {
+            videoMIME = "video/mp4"
+        } else {
+            videoMIME = "video/quicktime"
+        }
+        return (stillData, stillResource?.originalFilename, videoData, videoMIME)
+    }
     #endif
 
-    private func enqueueAndUploadImage(data: Data, filename: String) {
+    private func enqueueAndUploadImage(
+        data: Data,
+        filename: String,
+        liveVideoData: Data? = nil,
+        liveVideoMIMEType: String = "video/quicktime"
+    ) {
         guard onUploadImage != nil else { return }
         guard let item = attachmentQueue.enqueue(
             channelID: channel.id,
@@ -3029,7 +3206,12 @@ public struct MessagesView: View {
         if uploadNotice == "No image in clipboard." || uploadNotice == "Could not read image file." {
             uploadNotice = nil
         }
-        startUploadTask(for: item, data: data)
+        startUploadTask(
+            for: item,
+            data: data,
+            liveVideoData: liveVideoData,
+            liveVideoMIMEType: liveVideoMIMEType
+        )
     }
 
     private func retryAttachment(localID: UUID) {
@@ -3050,20 +3232,28 @@ public struct MessagesView: View {
         }
     }
 
-    private func startUploadTask(for item: PendingAttachmentQueueItem, data: Data) {
+    private func startUploadTask(
+        for item: PendingAttachmentQueueItem,
+        data: Data,
+        liveVideoData: Data? = nil,
+        liveVideoMIMEType: String = "video/quicktime"
+    ) {
         guard let onUploadImage else { return }
         activeUploadTasks[item.localID]?.cancel()
         let localID = item.localID
         let targetChannelID = item.channelID
         let filename = item.filename
         let recipientID = directMessageTarget?.identity
+        let channelIsE2EE = isChannelE2EE
+        let liveVideoUploader = onUploadLivePhotoVideo
 
         let task = Task { @MainActor in
             defer { activeUploadTasks.removeValue(forKey: localID) }
             do {
                 let compressed = try await MumboImageCompressor.compressOffMainThread(
                     data: data,
-                    filename: filename
+                    filename: filename,
+                    preserveHDRGainMap: !channelIsE2EE
                 )
                 guard !Task.isCancelled else { return }
                 let preview = MumboImageCompressor.decodePlatformImage(from: compressed.data)
@@ -3075,12 +3265,41 @@ public struct MessagesView: View {
                 ) else {
                     return
                 }
-                let uploaded = try await onUploadImage(
+                var uploaded = try await onUploadImage(
                     compressed.data,
                     compressed.mimeType,
                     compressed.filename,
                     recipientID
                 )
+                guard !Task.isCancelled else { return }
+
+                if let liveVideoData, !liveVideoData.isEmpty {
+                    if channelIsE2EE {
+                        if channel.id == targetChannelID {
+                            uploadNotice = String(localized: "Live Photo video skipped in end-to-end encrypted channel; still image uploaded.")
+                        }
+                    } else if let liveVideoUploader {
+                        do {
+                            let sanitized = try await MumboLivePhotoVideoSanitizer.sanitizeOffMainThread(
+                                data: liveVideoData,
+                                mimeType: liveVideoMIMEType
+                            )
+                            guard !Task.isCancelled else { return }
+                            uploaded = try await liveVideoUploader(
+                                uploaded.id,
+                                sanitized.data,
+                                sanitized.mimeType
+                            )
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            if channel.id == targetChannelID {
+                                uploadNotice = String(localized: "Could not upload Live Photo video; still image uploaded.")
+                            }
+                        }
+                    }
+                }
+
                 guard !Task.isCancelled else { return }
                 attachmentQueue.markUploaded(
                     localID: localID,
@@ -3207,7 +3426,10 @@ public struct MessagesView: View {
                     } else {
                         url = item as? URL
                     }
-                    guard let url, MumboPasteInspector.isImageFileURL(url) else { return }
+                    guard let url,
+                          MumboPasteInspector.isImageFileURL(url)
+                            || MumboLivePhotoPairing.isLivePhotoBundleURL(url)
+                            || MumboLivePhotoPairing.isCompanionVideoURL(url) else { return }
                     Task { @MainActor in
                         guard channel.id == targetChannelID else { return }
                         enqueueFileURLs([url])

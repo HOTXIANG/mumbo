@@ -1801,9 +1801,24 @@ public struct MumboWorkspaceView: View {
                             recipientIdentity: recipientIdentity
                         )
                     },
+                    onUploadLivePhotoVideo: { attachmentID, data, mimeType in
+                        try await store.uploadLivePhotoVideo(
+                            attachmentID: attachmentID,
+                            data: data,
+                            mimeType: mimeType,
+                            channelID: channel.id
+                        )
+                    },
                     onLoadAttachmentData: { id, variant in
                         try await store.loadAttachmentData(id: id, variant: variant)
                     },
+                    onLoadLivePhotoVideo: { id in
+                        try await store.loadAttachmentData(id: id, variant: .liveVideo)
+                    },
+                    isVoiceCallActive: store.isVoiceActive,
+                    isAudioOutputMuted: store.isLoopbackOutputMuted,
+                    isChannelE2EE: store.isChannelE2EEEnabled(channelID: channel.id),
+                    retentionPolicy: store.serverInfo?.retentionPolicy,
                     onLoadUserAvatar: { userID, knownETag in
                         try await store.loadUserAvatarData(userID: userID, knownETag: knownETag)
                     },
