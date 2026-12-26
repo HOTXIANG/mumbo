@@ -21,6 +21,53 @@ These rules are **mandatory** for every AI coding agent and human contributor wo
   - **坚持原生 SDK 技术边界（[ADR-0002](adr/0002-native-client-sdks.md)）**：复刻 Apple 视觉效果属于**设计与体验要求**，不代表放宽原生技术栈约束——禁止引入 Electron、Flutter、React Native 或 WebView 套壳，各平台仍须使用官方原生 UI SDK 与 LiveKit SDK 渲染统一体验。
   - **适用范围**：适用于全部终端用户客户端（`clients/*`）；`admin/` 为内部服务端运维后台，不强制复刻 Apple 客户端视觉，但仍鼓励保持整洁美观。
 
+### Apple-Native Capability Replication Mandate / Apple 原生能力跨端强制复刻规则
+
+Canonical tokens, verified metrics, and platform-by-platform native implementation primitives are maintained in [`docs/ui-reference/apple-native-parity/README.md`](ui-reference/apple-native-parity/README.md).
+
+- **EN:**
+  - **Zero "OS-only" excuses:** Windows (`clients/windows/`), Linux (`clients/linux/`), Web (`clients/web/`), and Android (`clients/android/`) **MUST** custom-build Apple system/HIG capabilities using their native UI SDKs. Skipping, downgrading, or omitting a capability under an *"OS-only"* or *"this platform lacks a built-in control"* excuse is **NOT permitted**.
+  - **Mandatory replicated capabilities:**
+    1. **Interactive iMessage Photo Stack & Single-Image Tail:** Card-by-card flipping (drag/swipe, wheel/trackpad cycling on desktop/web, hover chevrons, `←`/`→` keyboard arrows, `1 / N` counter badge, `Stack ↔ Grid` toggle), single-image bubble tail with bottom-corner-color-sampled gradient fill, and context menu (`Copy Image`, `Open in Quick Look`, `Show as Grid` / `Show as Stack`).
+    2. **Spacebar Quick Look Preview:** Keyboard Spacebar open/close toggle (plus `Esc` close and `←`/`→` sibling navigation), proportional 100%-scale sizing clamped between `360 × 280` logical units and `78%` of visible viewport (`maxPanelScreenFraction = 0.78`), and zero-flicker exact-thumbnail zoom transition (order out / animate back before tearing down source frame references).
+    3. **Liquid Glass Soft Scroll-Edge Blur/Fade:** `scrollEdgeEffectStyle(.soft)` parity (`MumboScrollEdgeEffectModifier` / `View.mumboScrollEdgeEffect`) across scrollable chat timelines, channel sidebar, and sheets/dialogs (plus horizontal strips where applicable), gated by `hasContent` so empty states stay clean.
+    4. **Live Photo Inline Playback & HDR Fallback (target parity, `#590`–`#594`):** Inline hover (desktop/web) or long-press (touch) Live Photo motion playback and graceful SDR tone-mapped fallback when HDR display or decoding is unavailable.
+    5. **Chrome, Gestures, Badges & Contrast Tokens:**
+       - Pull-down-to-reveal / pull-up-to-hide sidebar search with transition cooldown (`0.28s`), pull reveal/dismiss thresholds (`28.0pt` / `18.0pt`), and suppressed/overlay scrollers so scrollbars never flash or compress channel rows during animation.
+       - Concentric 3-button toolbar pill (`Deafen | Mute | Leave` when in voice; `pillHeight = 36pt`, `pillRadius = 18pt`, `buttonSlotWidth = 36pt`, icon-only red `phone.down.fill` hangup).
+       - Start-point-latched horizontal timestamp swipe deconflicted from both Photo Stack interactions and full-bubble selectable text / hyperlinks.
+       - Red circular unread count badges (`minWidth/minHeight = 18pt`, `0pt` horizontal padding for `< 10`, `5pt` for `>= 10`, capped at `99+`).
+       - Clickable sender header pills opening the user profile inspector popover/sheet.
+       - Light/Dark contrast-safe self-ID accent color (Dark: cyan; Light: deeper blue `rgb(0.0, 0.44, 0.72)` / `#0070B8`).
+  - **Only 5 narrow OS-level chrome exceptions are permitted:**
+    1. OS window titlebar / min-max-close controls
+    2. System tray / menu bar host
+    3. Android Foreground Service ongoing notification
+    4. OS runtime permission dialogs
+    5. Standard OS shortcut modifiers (`Ctrl` vs `Cmd`)
+  - **Native-First SDK boundary ([ADR-0002](adr/0002-native-client-sdks.md)) remains strictly enforced:** Replicating these capabilities never permits Electron, Flutter, React Native, or WebView shells.
+- **ZH:**
+  - **禁止以“OS 专属”为借口跳过复刻**：Windows（`clients/windows/`）、Linux（`clients/linux/`）、Web（`clients/web/`）与 Android（`clients/android/`）**必须**使用各自原生 UI SDK 自研复刻 Apple 系统/HIG 能力。禁止以“仅限 macOS/iOS”或“平台没有内置控件”为由省略或降级。
+  - **强制跨端复刻能力清单**：
+    1. **交互式 iMessage 照片堆叠与单图尾标**：逐张翻页（拖拽/滑动、桌面与 Web 端滚轮/触控板切换、悬停箭头、键盘 `←`/`→` 方向键、`1 / N` 计数徽章、`Stack ↔ Grid` 切换）、单图气泡底部取色渐变尾标，以及右键/长按菜单（`Copy Image`、`Open in Quick Look`、`Show as Grid` / `Show as Stack`）。
+    2. **空格键 Quick Look 预览**：键盘 Spacebar 开关预览（并支持 `Esc` 关闭、`←`/`→` 切换同消息/上下文图片）、按 100% 等比尺寸计算并限制在 `360 × 280` 逻辑单位至可见视口 `78%`（`maxPanelScreenFraction = 0.78`）之间，以及零闪烁精确缩略图缩放转场（关闭时先退场/回缩，再销毁源帧引用）。
+    3. **Liquid Glass 柔和滚动边缘模糊/渐隐**：在可滚动聊天时间线、频道侧边栏、弹窗/抽屉及横向滚动条带上对齐 `scrollEdgeEffectStyle(.soft)`（`MumboScrollEdgeEffectModifier` / `View.mumboScrollEdgeEffect`），并通过 `hasContent` 门控确保空态保持干净。
+    4. **Live Photo 内联播放与 HDR 回退（目标对齐项，`#590`–`#594`）**：桌面/Web 悬停或移动端长按内联播放 Live Photo 动态画面，在硬件或解码不支持 HDR 时平滑回退为 SDR 色调映射渲染。
+    5. **外壳交互、手势、徽章与对比度令牌**：
+       - 侧边栏下拉显示 / 上推隐藏搜索框，带 `0.28s` 切换冷却、拉动显示/收起阈值（`28.0pt` / `18.0pt`），并隐藏或使用覆盖式滚动条，避免动画期间闪烁或挤压频道行。
+       - 同心三键工具栏胶囊（通话中顺序为 `Deafen | Mute | Leave`；`pillHeight = 36pt`、`pillRadius = 18pt`、`buttonSlotWidth = 36pt`，挂断键为无底色纯红 `phone.down.fill` 图标）。
+       - 起点锁存（start-point-latched）的横向滑动时间戳，与照片堆叠交互及整泡可选文本/超链接彻底解冲突。
+       - 红色圆形未读数徽章（`minWidth/minHeight = 18pt`，`< 10` 水平内边距 `0pt`，`>= 10` 为 `5pt`，上限 `99+`）。
+       - 可点击发送者头部胶囊打开用户资料检视器 popover/sheet。
+       - 浅/深色高对比度自身标识强调色（Dark：青色 cyan；Light：深蓝 `rgb(0.0, 0.44, 0.72)` / `#0070B8`）。
+  - **仅允许以下 5 项狭义系统壳层例外**：
+    1. 系统窗口标题栏与最小化/最大化/关闭按钮
+    2. 系统托盘 / 菜单栏宿主
+    3. Android Foreground Service 持续通知
+    4. 系统运行时权限弹窗
+    5. 系统标准快捷键修饰键（`Ctrl` vs `Cmd`）
+  - **继续严守原生 SDK 边界（[ADR-0002](adr/0002-native-client-sdks.md)）**：复刻上述能力不放宽技术栈限制，严禁引入 Electron、Flutter、React Native 或 WebView 套壳。
+
 ---
 
 ## 2. Mandatory 3-Stage UI Development Workflow / 强制三阶段 UI 开发流程
@@ -101,4 +148,6 @@ These rules are **mandatory** for every AI coding agent and human contributor wo
 - [ ] New/changed UI was designed and built on Apple (`clients/apple/`) first per Apple HIG, aesthetics, and ergonomics (unless a documented narrow exception applies).
 - [ ] Light/Dark screenshots (synthetic data only, optimized PNGs) plus layout tokens and interaction logic are recorded under `docs/ui-reference/`.
 - [ ] Non-Apple implementation faithfully replicates the Apple reference using the platform's native UI SDK (no Electron/Flutter/React Native/WebView).
-- [ ] Any OS-level chrome deviation is limited to system integration boundaries and explicitly documented in the PR.
+- [ ] Apple-native interactive capabilities required by the mandate are replicated natively (no skipped `"OS-only"` features, or linked tracking Issue if intentionally out of scope for a single PR).
+- [ ] Scroll-edge soft blur/fade, Spacebar Quick Look sizing/zoom, Photo Stack flipping/context menu, Live Photo/HDR fallback, pull-to-reveal sidebar search, and contrast-safe self-ID accent match [`docs/ui-reference/apple-native-parity/README.md`](ui-reference/apple-native-parity/README.md).
+- [ ] Only the 5 narrow OS-level chrome exceptions (window titlebar/min-max-close, system tray/menu bar, Android ongoing notification, OS permission dialogs, `Ctrl` vs `Cmd`) deviate from the Apple benchmark, and each is explicitly documented in the PR.
