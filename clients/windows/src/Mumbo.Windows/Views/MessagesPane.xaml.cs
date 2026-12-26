@@ -1274,8 +1274,13 @@ public sealed partial class MessagesPane : UserControl
         if (!message.IsSystem && !string.IsNullOrEmpty(message.Id))
         {
             _messageById.Remove(message.Id);
-            _watermarkContainersByMessageId.Remove(message.Id);
-            _watermarkSignatureByMessageId.Remove(message.Id);
+            if (entry.WatermarkHost is not null
+                && _watermarkContainersByMessageId.TryGetValue(message.Id, out ContentControl? trackedHost)
+                && ReferenceEquals(trackedHost, entry.WatermarkHost))
+            {
+                _watermarkContainersByMessageId.Remove(message.Id);
+                _watermarkSignatureByMessageId.Remove(message.Id);
+            }
         }
 
         if (entry.ReceiptHost is not null && ReferenceEquals(_latestDeliveryReceiptContainer, entry.ReceiptHost))
@@ -1610,6 +1615,7 @@ public sealed partial class MessagesPane : UserControl
             };
             entry.WatermarkHost = watermarkHost;
             _watermarkContainersByMessageId[message.Id] = watermarkHost;
+            _watermarkSignatureByMessageId.Remove(message.Id);
             ApplyWatermarkStackContent(watermarkHost, message, watermarkReaders, loadScope);
             contentStack.Children.Add(watermarkHost);
         }
