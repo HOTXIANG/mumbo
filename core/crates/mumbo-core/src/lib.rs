@@ -315,8 +315,193 @@ pub struct ReadCursor {
     pub identity: String,
     pub channel_id: String,
     pub last_read_message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_seq: Option<u64>,
     pub unread_count: usize,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_avatar: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_etag: Option<String>,
+}
+
+/// Peer's direct-message read position; intentionally omits `unread_count`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerReadReceipt {
+    pub identity: String,
+    pub last_read_message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_avatar: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_etag: Option<String>,
+}
+
+/// Read-cursor SSE update payload; intentionally omits `unread_count`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadCursorUpdatedPayload {
+    pub scope: String,
+    pub identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_identity: Option<String>,
+    pub last_read_message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_seq: Option<u64>,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_avatar: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_etag: Option<String>,
+}
+
+fn effective_reader_display_name(cursor: &ReadCursor) -> &str {
+    cursor
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(cursor.identity.as_str())
+}
+
+fn rfc3339_submillis_frac(raw: &str) -> &str {
+    let s = raw.trim();
+    let Some(dot_idx) = s.find('.') else {
+        return "";
+    };
+    let frac = &s[dot_idx + 1..];
+    let digit_len = frac.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len <= 3 {
+        return "";
+    }
+    frac[3..digit_len].trim_end_matches('0')
+}
+
+fn compare_updated_at_desc(a: &str, b: &str) -> std::cmp::Ordering {
+    match (
+        channel_switch::parse_rfc3339_millis(a),
+        channel_switch::parse_rfc3339_millis(b),
+    ) {
+        (Some(ta), Some(tb)) => tb
+            .cmp(&ta)
+            .then_with(|| rfc3339_submillis_frac(b).cmp(rfc3339_submillis_frac(a))),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.cmp(a),
+    }
+}
+
+fn cmp_reader_cursors(a: &ReadCursor, b: &ReadCursor) -> std::cmp::Ordering {
+    let a_name = effective_reader_display_name(a);
+    let b_name = effective_reader_display_name(b);
+    compare_updated_at_desc(&a.updated_at, &b.updated_at)
+        .then_with(|| {
+            a_name
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(b_name.chars().flat_map(char::to_lowercase))
+        })
+        .then_with(|| a_name.cmp(b_name))
+        .then_with(|| a.identity.cmp(&b.identity))
+}
+
+fn cursor_covers_message(cursor: &ReadCursor, message: &ChatMessage) -> bool {
+    if cursor.last_read_message_id.trim().is_empty() {
+        return false;
+    }
+    match cursor.last_read_seq {
+        Some(seq) if seq > 0 => seq >= message.seq,
+        None => cursor.last_read_message_id == message.id,
+        Some(_) => false,
+    }
+}
+
+/// Returns all non-sender readers whose cursor covers `message`, sorted
+/// deterministically by `updated_at DESC`, effective display name `ASC`,
+/// and `identity ASC`.
+pub fn readers_for_message<'a>(
+    message: &ChatMessage,
+    cursors: &'a [ReadCursor],
+) -> Vec<&'a ReadCursor> {
+    let mut readers: Vec<&'a ReadCursor> = cursors
+        .iter()
+        .filter(|cursor| {
+            cursor.identity != message.sender_identity && cursor_covers_message(cursor, message)
+        })
+        .collect();
+    readers.sort_by(|a, b| cmp_reader_cursors(a, b));
+    readers
+}
+
+/// Maps each reader to the single highest-sequence visible non-self message
+/// covered by their cursor. Message IDs with zero readers are omitted, and
+/// each message's reader list is sorted by `updated_at DESC`, effective
+/// display name `ASC`, and `identity ASC`.
+pub fn watermark_readers_by_message<'a>(
+    messages: &[ChatMessage],
+    cursors: &'a [ReadCursor],
+) -> HashMap<String, Vec<&'a ReadCursor>> {
+    let mut by_message: HashMap<String, Vec<&'a ReadCursor>> = HashMap::new();
+    for cursor in cursors {
+        if cursor.last_read_message_id.trim().is_empty() {
+            continue;
+        }
+        let target = messages
+            .iter()
+            .filter(|msg| {
+                msg.sender_identity != cursor.identity && cursor_covers_message(cursor, msg)
+            })
+            .max_by_key(|msg| (msg.seq, msg.id.as_str()));
+        if let Some(msg) = target {
+            by_message.entry(msg.id.clone()).or_default().push(cursor);
+        }
+    }
+    for readers in by_message.values_mut() {
+        readers.sort_by(|a, b| cmp_reader_cursors(a, b));
+    }
+    by_message
+}
+
+/// Formats a concise "Read by ..." summary for a pre-ordered list of readers.
+///
+/// Returns `None` when `readers` is empty, `"Read by N"` when `max_names == 0`,
+/// natural prose when `readers.len() <= max_names`, and `"Read by A, B +N"`
+/// when overflowing `max_names`.
+pub fn format_read_by_summary(readers: &[&ReadCursor], max_names: usize) -> Option<String> {
+    if readers.is_empty() {
+        return None;
+    }
+    if max_names == 0 {
+        return Some(format!("Read by {}", readers.len()));
+    }
+    let names: Vec<&str> = readers
+        .iter()
+        .map(|reader| effective_reader_display_name(reader))
+        .collect();
+    if names.len() > max_names {
+        let overflow = names.len() - max_names;
+        return Some(format!(
+            "Read by {} +{}",
+            names[..max_names].join(", "),
+            overflow
+        ));
+    }
+    match names.as_slice() {
+        [only] => Some(format!("Read by {only}")),
+        [first, second] => Some(format!("Read by {first} and {second}")),
+        [head @ .., last] => Some(format!("Read by {}, and {last}", head.join(", "))),
+        [] => None,
+    }
 }
 
 /// Request payload for `PUT /api/v1/channels/{id}/read-cursor`.
@@ -3037,6 +3222,440 @@ mod tests {
         assert_eq!(v["format"], "plain");
         assert!(v.get("sender_identity").is_none());
         assert!(v.get("attachment_ids").is_none());
+    }
+
+    fn test_message(id: &str, seq: u64, sender_identity: &str) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            seq,
+            client_msg_id: format!("cid-{id}"),
+            scope: MessageScope::Channel,
+            channel_id: Some("root".to_string()),
+            sender_identity: sender_identity.to_string(),
+            sender_display_name: None,
+            recipient_identity: None,
+            body: format!("body-{id}"),
+            format: MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: Vec::new(),
+            created_at: "2026-12-25T00:00:00Z".to_string(),
+        }
+    }
+
+    fn test_cursor(
+        identity: &str,
+        last_read_message_id: &str,
+        last_read_seq: Option<u64>,
+        updated_at: &str,
+        display_name: Option<&str>,
+    ) -> ReadCursor {
+        ReadCursor {
+            identity: identity.to_string(),
+            channel_id: "root".to_string(),
+            last_read_message_id: last_read_message_id.to_string(),
+            last_read_seq,
+            unread_count: 0,
+            updated_at: updated_at.to_string(),
+            display_name: display_name.map(str::to_string),
+            has_avatar: None,
+            avatar_etag: None,
+        }
+    }
+
+    #[test]
+    fn read_cursor_profile_fields_and_receipt_dtos_round_trip_without_unread_leak() {
+        let legacy_json = r#"{
+            "identity": "bob",
+            "channel_id": "root",
+            "last_read_message_id": "msg-1",
+            "unread_count": 3,
+            "updated_at": "2026-12-25T00:00:01Z"
+        }"#;
+        let legacy: ReadCursor = serde_json::from_str(legacy_json).expect("legacy ReadCursor");
+        assert_eq!(legacy.last_read_seq, None);
+        assert_eq!(legacy.display_name, None);
+        assert_eq!(legacy.has_avatar, None);
+        assert_eq!(legacy.avatar_etag, None);
+        let legacy_val = serde_json::to_value(&legacy).expect("serialize legacy ReadCursor");
+        assert!(legacy_val.get("last_read_seq").is_none());
+        assert!(legacy_val.get("display_name").is_none());
+        assert!(legacy_val.get("has_avatar").is_none());
+        assert!(legacy_val.get("avatar_etag").is_none());
+
+        let enriched = ReadCursor {
+            identity: "bob".to_string(),
+            channel_id: "root".to_string(),
+            last_read_message_id: "msg-2".to_string(),
+            last_read_seq: Some(2),
+            unread_count: 1,
+            updated_at: "2026-12-25T00:00:02Z".to_string(),
+            display_name: Some("Bob".to_string()),
+            has_avatar: Some(true),
+            avatar_etag: Some("abcdef0123456789".to_string()),
+        };
+        let enriched_json = serde_json::to_string(&enriched).expect("serialize enriched");
+        let enriched_back: ReadCursor =
+            serde_json::from_str(&enriched_json).expect("deserialize enriched");
+        assert_eq!(enriched_back, enriched);
+
+        let min_receipt: PeerReadReceipt = serde_json::from_str(
+            r#"{
+                "identity": "carol",
+                "last_read_message_id": "dm-1",
+                "unread_count": 99
+            }"#,
+        )
+        .expect("minimal PeerReadReceipt");
+        assert_eq!(min_receipt.last_read_seq, None);
+        assert_eq!(min_receipt.updated_at, None);
+        assert_eq!(min_receipt.display_name, None);
+        assert_eq!(min_receipt.has_avatar, None);
+        assert_eq!(min_receipt.avatar_etag, None);
+        let min_receipt_val =
+            serde_json::to_value(&min_receipt).expect("serialize minimal PeerReadReceipt");
+        assert!(min_receipt_val.get("unread_count").is_none());
+        assert!(min_receipt_val.get("last_read_seq").is_none());
+        assert!(min_receipt_val.get("updated_at").is_none());
+        assert!(min_receipt_val.get("display_name").is_none());
+        assert!(min_receipt_val.get("has_avatar").is_none());
+        assert!(min_receipt_val.get("avatar_etag").is_none());
+
+        let full_receipt = PeerReadReceipt {
+            identity: "carol".to_string(),
+            last_read_message_id: "dm-5".to_string(),
+            last_read_seq: Some(5),
+            updated_at: Some("2026-12-25T00:01:00Z".to_string()),
+            display_name: Some("Carol".to_string()),
+            has_avatar: Some(false),
+            avatar_etag: None,
+        };
+        let full_receipt_val =
+            serde_json::to_value(&full_receipt).expect("serialize full PeerReadReceipt");
+        assert!(full_receipt_val.get("unread_count").is_none());
+        assert!(full_receipt_val.get("avatar_etag").is_none());
+        assert_eq!(
+            serde_json::from_value::<PeerReadReceipt>(full_receipt_val).expect("round-trip"),
+            full_receipt
+        );
+
+        let channel_event: ReadCursorUpdatedPayload = serde_json::from_str(
+            r#"{
+                "scope": "channel",
+                "identity": "alice",
+                "channel_id": "root",
+                "last_read_message_id": "msg-9",
+                "last_read_seq": 9,
+                "updated_at": "2026-12-25T00:02:00Z",
+                "display_name": "Alice",
+                "has_avatar": true,
+                "avatar_etag": "deadbeef",
+                "unread_count": 42
+            }"#,
+        )
+        .expect("channel ReadCursorUpdatedPayload");
+        assert_eq!(channel_event.scope, "channel");
+        assert_eq!(channel_event.channel_id.as_deref(), Some("root"));
+        assert_eq!(channel_event.peer_identity, None);
+        let channel_event_val =
+            serde_json::to_value(&channel_event).expect("serialize channel event");
+        assert!(channel_event_val.get("unread_count").is_none());
+        assert!(channel_event_val.get("peer_identity").is_none());
+        assert_eq!(channel_event_val["scope"], "channel");
+
+        let direct_event = ReadCursorUpdatedPayload {
+            scope: "direct".to_string(),
+            identity: "bob".to_string(),
+            channel_id: None,
+            peer_identity: Some("alice".to_string()),
+            last_read_message_id: "dm-3".to_string(),
+            last_read_seq: None,
+            updated_at: "2026-12-25T00:03:00Z".to_string(),
+            display_name: None,
+            has_avatar: None,
+            avatar_etag: None,
+        };
+        let direct_event_val = serde_json::to_value(&direct_event).expect("serialize direct event");
+        assert_eq!(direct_event_val["scope"], "direct");
+        assert!(direct_event_val.get("unread_count").is_none());
+        assert!(direct_event_val.get("channel_id").is_none());
+        assert!(direct_event_val.get("last_read_seq").is_none());
+        assert!(direct_event_val.get("display_name").is_none());
+        assert!(direct_event_val.get("has_avatar").is_none());
+        assert!(direct_event_val.get("avatar_etag").is_none());
+        assert_eq!(
+            serde_json::from_value::<ReadCursorUpdatedPayload>(direct_event_val)
+                .expect("round-trip direct event"),
+            direct_event
+        );
+    }
+
+    #[test]
+    fn readers_for_message_filters_and_sorts_deterministically() {
+        let msg = test_message("msg-2", 2, "alice");
+        let cursors = vec![
+            // Sender must be excluded even with higher seq.
+            test_cursor(
+                "alice",
+                "msg-5",
+                Some(5),
+                "2026-12-25T00:05:00Z",
+                Some("Alice"),
+            ),
+            // Empty cursor must be omitted.
+            test_cursor("ghost", "", Some(99), "2026-12-25T00:09:00Z", Some("Ghost")),
+            // Older server cursor (last_read_seq: None) matching exact message ID.
+            test_cursor(
+                "legacy-match",
+                "msg-2",
+                None,
+                "2026-12-25T00:03:00Z",
+                Some("zed"),
+            ),
+            // Older server cursor (last_read_seq: None) on a different message ID must not match.
+            test_cursor(
+                "legacy-miss",
+                "msg-3",
+                None,
+                "2026-12-25T00:04:00Z",
+                Some("Miss"),
+            ),
+            // Explicit Some(0) must not match seq 2 or fall back to id matching.
+            test_cursor(
+                "zero-seq",
+                "msg-2",
+                Some(0),
+                "2026-12-25T00:04:00Z",
+                Some("Zero"),
+            ),
+            // Earlier seq does not cover msg-2.
+            test_cursor(
+                "behind",
+                "msg-1",
+                Some(1),
+                "2026-12-25T00:04:00Z",
+                Some("Behind"),
+            ),
+            // Same timestamp as legacy-match via timezone offset (+02:00); tie-breaks by display_name ASC.
+            test_cursor(
+                "bob",
+                "msg-4",
+                Some(4),
+                "2026-12-25T02:03:00+02:00",
+                Some("Bob"),
+            ),
+            // Same display_name & timestamp as bob; tie-breaks by identity ASC.
+            test_cursor(
+                "adam",
+                "msg-4",
+                Some(4),
+                "2026-12-25T00:03:00Z",
+                Some("Bob"),
+            ),
+            // Blank display_name falls back to identity ("carol") for display-name ordering.
+            test_cursor(
+                "carol",
+                "msg-3",
+                Some(3),
+                "2026-12-25T00:03:00Z",
+                Some("   "),
+            ),
+            // Newer sub-millisecond timestamp sorts ahead of all others.
+            test_cursor(
+                "dave",
+                "msg-2",
+                Some(2),
+                "2026-12-25T00:03:00.0002Z",
+                Some("Dave"),
+            ),
+            test_cursor(
+                "eve",
+                "msg-2",
+                Some(2),
+                "2026-12-25T00:03:00.00015Z",
+                Some("Eve"),
+            ),
+        ];
+
+        let ids: Vec<&str> = readers_for_message(&msg, &cursors)
+            .into_iter()
+            .map(|c| c.identity.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["dave", "eve", "adam", "bob", "carol", "legacy-match"]
+        );
+    }
+
+    #[test]
+    fn readers_for_message_handles_unparseable_timestamps_and_case_tie_break() {
+        let msg = test_message("msg-1", 1, "sender");
+        let cursors = vec![
+            test_cursor("u2", "msg-1", Some(1), "not-a-time-b", Some("B")),
+            test_cursor("u1", "msg-1", Some(1), "not-a-time-a", Some("A")),
+            test_cursor(
+                "v-lower",
+                "msg-1",
+                Some(1),
+                "2026-12-25T00:00:00Z",
+                Some("alpha"),
+            ),
+            test_cursor(
+                "v-upper",
+                "msg-1",
+                Some(1),
+                "2026-12-25T00:00:00Z",
+                Some("Alpha"),
+            ),
+        ];
+        let ids: Vec<&str> = readers_for_message(&msg, &cursors)
+            .into_iter()
+            .map(|c| c.identity.as_str())
+            .collect();
+        assert_eq!(ids, vec!["v-upper", "v-lower", "u2", "u1"]);
+    }
+
+    #[test]
+    fn watermark_readers_by_message_assigns_each_reader_once_to_latest_non_self_message() {
+        // Deliberately newest-first to verify order-independence.
+        let messages = vec![
+            test_message("msg-4", 4, "bob"),
+            test_message("msg-3", 3, "alice"),
+            test_message("msg-2", 2, "bob"),
+            test_message("msg-1", 1, "alice"),
+        ];
+        let cursors = vec![
+            // Alice read up to msg-4 (from bob): lands on msg-4.
+            test_cursor(
+                "alice",
+                "msg-4",
+                Some(4),
+                "2026-12-25T00:04:00Z",
+                Some("Alice"),
+            ),
+            // Bob read up to msg-4 (his own message): walks down to msg-3 (from alice).
+            test_cursor("bob", "msg-4", Some(4), "2026-12-25T00:04:10Z", Some("Bob")),
+            // Carol read up to msg-3; newer timestamp than bob so appears before bob on msg-3.
+            test_cursor(
+                "carol",
+                "msg-3",
+                Some(3),
+                "2026-12-25T00:04:20Z",
+                Some("Carol"),
+            ),
+            // Dave has legacy cursor (last_read_seq: None) matching msg-1.
+            test_cursor("dave", "msg-1", None, "2026-12-25T00:01:00Z", Some("Dave")),
+            // Bob has legacy cursor pointing to his own message -> skipped.
+            test_cursor(
+                "bob",
+                "msg-2",
+                None,
+                "2026-12-25T00:02:00Z",
+                Some("Bob Legacy"),
+            ),
+            // Empty and out-of-range cursors are skipped.
+            test_cursor("empty", "", Some(4), "2026-12-25T00:09:00Z", Some("Empty")),
+            test_cursor(
+                "unseen",
+                "msg-99",
+                None,
+                "2026-12-25T00:09:00Z",
+                Some("Unseen"),
+            ),
+            test_cursor(
+                "older-seq",
+                "msg-0",
+                Some(0),
+                "2026-12-25T00:09:00Z",
+                Some("Zero Seq"),
+            ),
+        ];
+
+        let map = watermark_readers_by_message(&messages, &cursors);
+        assert_eq!(map.len(), 3);
+        assert!(!map.contains_key("msg-2"));
+
+        let ids_on = |msg_id: &str| -> Vec<&str> {
+            map[msg_id].iter().map(|c| c.identity.as_str()).collect()
+        };
+        assert_eq!(ids_on("msg-4"), vec!["alice"]);
+        assert_eq!(ids_on("msg-3"), vec!["carol", "bob"]);
+        assert_eq!(ids_on("msg-1"), vec!["dave"]);
+
+        // Single-author history yields empty map for that author.
+        let single_msg = vec![test_message("solo-1", 1, "alice")];
+        let self_only = vec![test_cursor(
+            "alice",
+            "solo-1",
+            Some(1),
+            "2026-12-25T00:00:01Z",
+            Some("Alice"),
+        )];
+        assert!(watermark_readers_by_message(&single_msg, &self_only).is_empty());
+    }
+
+    #[test]
+    fn format_read_by_summary_covers_all_counts_and_fallbacks() {
+        let alice = test_cursor(
+            "alice_id",
+            "msg-1",
+            Some(1),
+            "2026-12-25T00:00:01Z",
+            Some(" Alice "),
+        );
+        let bob = test_cursor(
+            "bob_id",
+            "msg-1",
+            Some(1),
+            "2026-12-25T00:00:02Z",
+            Some("   "),
+        );
+        let carol = test_cursor(
+            "carol_id",
+            "msg-1",
+            Some(1),
+            "2026-12-25T00:00:03Z",
+            Some("Carol"),
+        );
+        let dave = test_cursor("dave_id", "msg-1", Some(1), "2026-12-25T00:00:04Z", None);
+
+        assert_eq!(format_read_by_summary(&[], 2), None);
+        assert_eq!(
+            format_read_by_summary(&[&alice], 0).as_deref(),
+            Some("Read by 1")
+        );
+        assert_eq!(
+            format_read_by_summary(&[&alice, &bob, &carol], 0).as_deref(),
+            Some("Read by 3")
+        );
+        assert_eq!(
+            format_read_by_summary(&[&alice], 1).as_deref(),
+            Some("Read by Alice")
+        );
+        assert_eq!(
+            format_read_by_summary(&[&bob], 2).as_deref(),
+            Some("Read by bob_id")
+        );
+        assert_eq!(
+            format_read_by_summary(&[&alice, &bob], 2).as_deref(),
+            Some("Read by Alice and bob_id")
+        );
+        assert_eq!(
+            format_read_by_summary(&[&alice, &bob, &carol], 3).as_deref(),
+            Some("Read by Alice, bob_id, and Carol")
+        );
+        assert_eq!(
+            format_read_by_summary(&[&alice, &bob, &carol, &dave], 2).as_deref(),
+            Some("Read by Alice, bob_id +2")
+        );
+        assert_eq!(
+            format_read_by_summary(&[&alice, &bob, &carol], 1).as_deref(),
+            Some("Read by Alice +2")
+        );
+        assert_eq!(
+            format_read_by_summary(&[&dave], 2).as_deref(),
+            Some("Read by dave_id")
+        );
     }
 
     #[test]
