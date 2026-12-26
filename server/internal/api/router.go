@@ -357,10 +357,11 @@ func NewHandlerWithOptions(
 	}
 	if s.attachments == nil {
 		s.attachments = attachments.NewMemoryStore(attachments.StoreOptions{
-			OrphanTTL:        cfg.AttachmentOrphanTTL,
-			RetentionTTL:     s.defaultAttachmentRetentionTTL(),
-			MaxTotalBytes:    cfg.AttachmentMaxTotalBytes,
-			MaxUploaderBytes: cfg.AttachmentMaxUploaderBytes,
+			OrphanTTL:         cfg.AttachmentOrphanTTL,
+			RetentionTTL:      s.defaultAttachmentRetentionTTL(),
+			MaxTotalBytes:     cfg.AttachmentMaxTotalBytes,
+			MaxUploaderBytes:  cfg.AttachmentMaxUploaderBytes,
+			LiveVideoMaxBytes: cfg.AttachmentLiveVideoMaxBytes,
 		})
 	}
 	if s.retention == nil {
@@ -486,6 +487,7 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}/read-cursor", s.handleGetDirectReadCursor)
 	mux.HandleFunc("PUT /api/v1/direct-messages/{identity}/read-cursor", s.handleSetDirectReadCursor)
 	mux.HandleFunc("POST /api/v1/attachments", s.rateLimitMiddleware("attachment_upload", s.attachmentUploadLimiter, s.handleUploadAttachment))
+	mux.HandleFunc("PUT /api/v1/attachments/{id}/live-video", s.rateLimitMiddleware("attachment_live_video_upload", s.attachmentUploadLimiter, s.handleUploadLiveVideo))
 	mux.HandleFunc("GET /api/v1/attachments/{id}", s.handleDownloadAttachment)
 	mux.HandleFunc("POST /api/v1/loopback/session", s.rateLimitMiddleware("loopback_session", s.loopbackLimiter, s.handleCreateLoopbackSession))
 	mux.HandleFunc("DELETE /api/v1/loopback/session/{session_id}", s.handleDeleteLoopbackSession)

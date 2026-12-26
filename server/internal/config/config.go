@@ -79,6 +79,8 @@ const (
 	DefaultAttachmentDir = ""
 	// DefaultAttachmentMaxBytes is the default maximum size for uploaded image attachments (10 MiB).
 	DefaultAttachmentMaxBytes int64 = 10 << 20
+	// DefaultAttachmentLiveVideoMaxBytes is the default maximum size for Live Photo companion videos (15 MiB).
+	DefaultAttachmentLiveVideoMaxBytes int64 = attachments.DefaultLiveVideoMaxBytes
 	// DefaultAttachmentMaxTotalBytes is the default total attachment storage quota (0 = unlimited).
 	DefaultAttachmentMaxTotalBytes int64 = 0
 	// DefaultAttachmentMaxUploaderBytes is the default per-uploader attachment storage quota (0 = unlimited).
@@ -231,6 +233,7 @@ type Config struct {
 	AttachmentS3SecretAccessKey     string
 	AttachmentS3PathStyle           bool
 	AttachmentMaxBytes              int64
+	AttachmentLiveVideoMaxBytes     int64
 	AttachmentMaxTotalBytes         int64
 	AttachmentMaxUploaderBytes      int64
 	AttachmentOrphanTTL             time.Duration
@@ -550,6 +553,7 @@ func LoadFromEnv() (Config, error) {
 		AttachmentS3SecretAccessKey:     getStr("MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY", ""),
 		AttachmentS3PathStyle:           false,
 		AttachmentMaxBytes:              DefaultAttachmentMaxBytes,
+		AttachmentLiveVideoMaxBytes:     DefaultAttachmentLiveVideoMaxBytes,
 		AttachmentMaxTotalBytes:         DefaultAttachmentMaxTotalBytes,
 		AttachmentMaxUploaderBytes:      DefaultAttachmentMaxUploaderBytes,
 		AttachmentOrphanTTL:             DefaultAttachmentOrphanTTL,
@@ -605,6 +609,7 @@ func LoadFromEnv() (Config, error) {
 	sources["MUMBO_AVATAR_MAX_BYTES"] = "default"
 	sources["MUMBO_ATTACHMENT_S3_PATH_STYLE"] = "default"
 	sources["MUMBO_ATTACHMENT_MAX_BYTES"] = "default"
+	sources["MUMBO_ATTACHMENT_LIVE_VIDEO_MAX_BYTES"] = "default"
 	sources["MUMBO_ATTACHMENT_MAX_TOTAL_BYTES"] = "default"
 	sources["MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES"] = "default"
 	sources["MUMBO_ATTACHMENT_ORPHAN_TTL"] = "default"
@@ -644,6 +649,15 @@ func LoadFromEnv() (Config, error) {
 		}
 		cfg.AttachmentMaxBytes = maxBytes
 		sources["MUMBO_ATTACHMENT_MAX_BYTES"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_LIVE_VIDEO_MAX_BYTES")); raw != "" {
+		maxBytes, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_ATTACHMENT_LIVE_VIDEO_MAX_BYTES %q: %w", raw, err)
+		}
+		cfg.AttachmentLiveVideoMaxBytes = maxBytes
+		sources["MUMBO_ATTACHMENT_LIVE_VIDEO_MAX_BYTES"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_MAX_TOTAL_BYTES")); raw != "" {
@@ -1146,6 +1160,9 @@ func (c Config) Validate() error {
 	}
 	if c.AttachmentMaxBytes < 0 {
 		return errors.New("MUMBO_ATTACHMENT_MAX_BYTES must be non-negative")
+	}
+	if c.AttachmentLiveVideoMaxBytes < 0 {
+		return errors.New("MUMBO_ATTACHMENT_LIVE_VIDEO_MAX_BYTES must be non-negative")
 	}
 	if c.AttachmentMaxTotalBytes < 0 {
 		return errors.New("MUMBO_ATTACHMENT_MAX_TOTAL_BYTES must be non-negative")

@@ -374,8 +374,21 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
     public var userLeftServer: Bool
     public var channelMessage: Bool
     public var directMessage: Bool
+    public var chatMention: Bool
     public var serverDisconnected: Bool
     public var mutedOrDeafenedByAdmin: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case userJoinedChannel
+        case userLeftChannel
+        case userJoinedServer
+        case userLeftServer
+        case channelMessage
+        case directMessage
+        case chatMention
+        case serverDisconnected
+        case mutedOrDeafenedByAdmin
+    }
 
     public init(
         userJoinedChannel: Bool = true,
@@ -384,6 +397,7 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
         userLeftServer: Bool = false,
         channelMessage: Bool = true,
         directMessage: Bool = true,
+        chatMention: Bool = true,
         serverDisconnected: Bool = true,
         mutedOrDeafenedByAdmin: Bool = true
     ) {
@@ -393,8 +407,24 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
         self.userLeftServer = userLeftServer
         self.channelMessage = channelMessage
         self.directMessage = directMessage
+        self.chatMention = chatMention
         self.serverDisconnected = serverDisconnected
         self.mutedOrDeafenedByAdmin = mutedOrDeafenedByAdmin
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            userJoinedChannel: try container.decode(Bool.self, forKey: .userJoinedChannel),
+            userLeftChannel: try container.decode(Bool.self, forKey: .userLeftChannel),
+            userJoinedServer: try container.decode(Bool.self, forKey: .userJoinedServer),
+            userLeftServer: try container.decode(Bool.self, forKey: .userLeftServer),
+            channelMessage: try container.decode(Bool.self, forKey: .channelMessage),
+            directMessage: try container.decode(Bool.self, forKey: .directMessage),
+            chatMention: try container.decodeIfPresent(Bool.self, forKey: .chatMention) ?? true,
+            serverDisconnected: try container.decode(Bool.self, forKey: .serverDisconnected),
+            mutedOrDeafenedByAdmin: try container.decode(Bool.self, forKey: .mutedOrDeafenedByAdmin)
+        )
     }
 
     public var hasAnyEnabled: Bool {
@@ -404,6 +434,7 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
             || userLeftServer
             || channelMessage
             || directMessage
+            || chatMention
             || serverDisconnected
             || mutedOrDeafenedByAdmin
     }

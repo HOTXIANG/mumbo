@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -60,7 +61,10 @@ type S3ObjectBackend struct {
 	now        func() time.Time
 }
 
-var _ ObjectBackend = (*S3ObjectBackend)(nil)
+var (
+	_ ObjectBackend      = (*S3ObjectBackend)(nil)
+	_ RangeObjectBackend = (*S3ObjectBackend)(nil)
+)
 
 // NewS3ObjectBackend validates cfg and constructs a stdlib SigV4 S3ObjectBackend.
 func NewS3ObjectBackend(cfg S3Config, opts ...S3Option) (*S3ObjectBackend, error) {
@@ -216,6 +220,102 @@ func (b *S3ObjectBackend) GetObject(ctx context.Context, key string) (io.ReadClo
 	}
 	defer func() { _ = resp.Body.Close() }()
 	return nil, b.readAPIError("GET", resp)
+}
+
+// GetObjectRange fetches the inclusive byte range [start, end] (or [start, EOF] when end < 0)
+// from S3 using an HTTP Range header. It returns the body reader and total object size.
+func (b *S3ObjectBackend) GetObjectRange(ctx context.Context, key string, start, end int64) (io.ReadCloser, int64, error) {
+	if start < 0 || (end >= 0 && end < start) {
+		return nil, 0, ErrRangeNotSatisfiable
+	}
+	reqURL, err := b.buildObjectURL(key)
+	if err != nil {
+		return nil, 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL.String(), nil)
+	if err != nil {
+		return nil, 0, errors.New("create S3 GET range request failed")
+	}
+	req.URL = reqURL
+	req.Host = reqURL.Host
+	if end >= 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	} else {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", start))
+	}
+	b.signRequest(req, emptySHA256Hex, b.now())
+
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, b.sanitizeTransportError("GET", err)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, 0, ErrNotFound
+	}
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, 0, ErrRangeNotSatisfiable
+	}
+	if resp.StatusCode == http.StatusPartialContent {
+		total := parseContentRangeTotal(resp.Header.Get("Content-Range"))
+		return resp.Body, total, nil
+	}
+	if resp.StatusCode == http.StatusOK {
+		total := resp.ContentLength
+		if total >= 0 && start >= total {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			return nil, total, ErrRangeNotSatisfiable
+		}
+		if start > 0 {
+			if _, err := io.CopyN(io.Discard, resp.Body, start); err != nil {
+				_ = resp.Body.Close()
+				if errors.Is(err, io.EOF) {
+					return nil, total, ErrRangeNotSatisfiable
+				}
+				return nil, 0, errors.New("read S3 GET fallback range offset failed")
+			}
+		}
+		if end >= 0 {
+			limit := end - start + 1
+			if total >= 0 && end >= total {
+				limit = total - start
+			}
+			return struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: io.LimitReader(resp.Body, limit),
+				Closer: resp.Body,
+			}, total, nil
+		}
+		return resp.Body, total, nil
+	}
+	defer func() { _ = resp.Body.Close() }()
+	return nil, 0, b.readAPIError("GET", resp)
+}
+
+func parseContentRangeTotal(raw string) int64 {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(strings.ToLower(trimmed), "bytes ") {
+		return -1
+	}
+	_, slash, ok := strings.Cut(trimmed, "/")
+	if !ok {
+		return -1
+	}
+	slash = strings.TrimSpace(slash)
+	if slash == "" || slash == "*" {
+		return -1
+	}
+	total, err := strconv.ParseInt(slash, 10, 64)
+	if err != nil || total < 0 {
+		return -1
+	}
+	return total
 }
 
 func (b *S3ObjectBackend) DeleteObject(ctx context.Context, key string) error {

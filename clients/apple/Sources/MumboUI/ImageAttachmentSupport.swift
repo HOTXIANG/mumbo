@@ -1012,12 +1012,22 @@ public struct QuickLookPreviewSheet: UIViewControllerRepresentable {
 /// Supports safe auto-links (`http`, `https`, `mailto`, `mumbo`) while leaving raw HTML
 /// tags as literal escaped text and rejecting dangerous URL schemes.
 public struct RestrictedMessageBodyView: View {
+    public static let mentionLinkScheme = "mumbo-mention"
+
     public let text: String
     public let isMarkdown: Bool
     public let isOutgoing: Bool
     public let horizontalPadding: CGFloat
     public let verticalPadding: CGFloat
     public let maxWidth: CGFloat?
+    public let mentionIdentities: [String]
+    public let mentionAll: Bool
+    public let localIdentity: String?
+    public let mentionDisplayNames: [String: String]
+    public let isDirectMessage: Bool
+    public let onTapMention: ((String) -> Void)?
+
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(
         text: String,
@@ -1025,7 +1035,13 @@ public struct RestrictedMessageBodyView: View {
         isOutgoing: Bool = false,
         horizontalPadding: CGFloat = 0,
         verticalPadding: CGFloat = 0,
-        maxWidth: CGFloat? = nil
+        maxWidth: CGFloat? = nil,
+        mentionIdentities: [String] = [],
+        mentionAll: Bool = false,
+        localIdentity: String? = nil,
+        mentionDisplayNames: [String: String] = [:],
+        isDirectMessage: Bool = false,
+        onTapMention: ((String) -> Void)? = nil
     ) {
         self.text = text
         self.isMarkdown = isMarkdown
@@ -1033,6 +1049,12 @@ public struct RestrictedMessageBodyView: View {
         self.horizontalPadding = horizontalPadding
         self.verticalPadding = verticalPadding
         self.maxWidth = maxWidth
+        self.mentionIdentities = mentionIdentities
+        self.mentionAll = mentionAll
+        self.localIdentity = localIdentity
+        self.mentionDisplayNames = mentionDisplayNames
+        self.isDirectMessage = isDirectMessage
+        self.onTapMention = onTapMention
     }
 
     /// Builds a styled `AttributedString` with high-contrast legible links and inline code
@@ -1056,6 +1078,91 @@ public struct RestrictedMessageBodyView: View {
         return result
     }
 
+    /// Builds a styled `AttributedString` overlaying interactive `@user` and `@all` mention pills
+    /// onto restricted-Markdown inline runs without disturbing existing auto-links or code styling.
+    public static func attributedStringWithMentions(
+        from runs: [MumboRestrictedMarkdown.InlineRun],
+        isOutgoing: Bool = false,
+        colorScheme: ColorScheme = .light,
+        mentionIdentities: [String] = [],
+        mentionAll: Bool = false,
+        localIdentity: String? = nil,
+        mentionDisplayNames: [String: String] = [:],
+        isDirectMessage: Bool = false,
+        allDisplayLabel: String? = nil
+    ) -> AttributedString {
+        guard !mentionIdentities.isEmpty || (mentionAll && !isDirectMessage) else {
+            return attributedString(from: runs, isOutgoing: isOutgoing)
+        }
+        var combined = AttributedString()
+        for run in runs {
+            switch run {
+            case let .text(content):
+                let segments = MumboMentionParser.segments(
+                    for: content,
+                    mentionIdentities: mentionIdentities,
+                    mentionAll: mentionAll,
+                    localIdentity: localIdentity,
+                    candidateNamesByID: mentionDisplayNames,
+                    isDirectMessage: isDirectMessage,
+                    allDisplayLabel: allDisplayLabel
+                )
+                for segment in segments {
+                    switch segment {
+                    case let .text(plain):
+                        combined.append(attributedString(from: [.text(plain)], isOutgoing: isOutgoing))
+                    case let .mentionAll(label):
+                        var pill = AttributedString(" \(label) ")
+                        pill.font = .body.weight(.semibold)
+                        pill.foregroundColor = MumboMentionPalette.selfPillForeground(for: colorScheme, isOutgoing: isOutgoing)
+                        pill.backgroundColor = MumboMentionPalette.selfPillBackground(for: colorScheme, isOutgoing: isOutgoing)
+                        combined.append(pill)
+                    case let .mentionUser(identity, label, isSelf):
+                        var pill = AttributedString(" \(label) ")
+                        pill.font = .body.weight(.semibold)
+                        if isSelf {
+                            pill.foregroundColor = MumboMentionPalette.selfPillForeground(for: colorScheme, isOutgoing: isOutgoing)
+                            pill.backgroundColor = MumboMentionPalette.selfPillBackground(for: colorScheme, isOutgoing: isOutgoing)
+                        } else {
+                            pill.foregroundColor = MumboMentionPalette.userPillForeground(for: colorScheme, isOutgoing: isOutgoing)
+                            pill.backgroundColor = MumboMentionPalette.userPillBackground(for: colorScheme, isOutgoing: isOutgoing)
+                        }
+                        if let encodedID = identity.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+                           let url = URL(string: "\(mentionLinkScheme)://user/\(encodedID)") {
+                            pill.link = url
+                        }
+                        combined.append(pill)
+                    }
+                }
+            default:
+                combined.append(attributedString(from: [run], isOutgoing: isOutgoing))
+            }
+        }
+        return combined
+    }
+
+    /// Safely extracts the target identity from an internal `mumbo-mention://user/<id>` link.
+    public static func mentionIdentity(from url: URL) -> String? {
+        guard url.scheme == mentionLinkScheme, url.host == "user" else { return nil }
+        let raw = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let decoded = raw.removingPercentEncoding ?? raw
+        return MumboMentionParser.sanitizeIdentity(decoded)
+    }
+
+    private func styledText(for runs: [MumboRestrictedMarkdown.InlineRun]) -> AttributedString {
+        Self.attributedStringWithMentions(
+            from: runs,
+            isOutgoing: isOutgoing,
+            colorScheme: colorScheme,
+            mentionIdentities: mentionIdentities,
+            mentionAll: mentionAll,
+            localIdentity: localIdentity,
+            mentionDisplayNames: mentionDisplayNames,
+            isDirectMessage: isDirectMessage,
+            allDisplayLabel: MumboMentionUIStyle.localizedAllTokenLabel
+        )
+    }
+
     public var body: some View {
         #if os(macOS)
         MacSelectableLinkTextView(
@@ -1064,7 +1171,13 @@ public struct RestrictedMessageBodyView: View {
             isOutgoing: isOutgoing,
             horizontalPadding: horizontalPadding,
             verticalPadding: verticalPadding,
-            maxWidth: maxWidth
+            maxWidth: maxWidth,
+            mentionIdentities: mentionIdentities,
+            mentionAll: mentionAll,
+            localIdentity: localIdentity,
+            mentionDisplayNames: mentionDisplayNames,
+            isDirectMessage: isDirectMessage,
+            onTapMention: onTapMention
         )
         #else
         Group {
@@ -1074,7 +1187,7 @@ public struct RestrictedMessageBodyView: View {
                     ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                         switch block {
                         case let .heading(level, runs):
-                            Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
+                            Text(styledText(for: runs))
                                 .font(level == 1 ? .headline : .subheadline.weight(.semibold))
                                 .foregroundStyle(isOutgoing ? Color.white : Color.primary)
                                 .tint(isOutgoing ? Color.white : Color.accentColor)
@@ -1083,7 +1196,7 @@ public struct RestrictedMessageBodyView: View {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text("•")
                                     .foregroundStyle(isOutgoing ? Color.white.opacity(0.8) : Color.secondary)
-                                Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
+                                Text(styledText(for: runs))
                                     .font(.body)
                                     .foregroundStyle(isOutgoing ? Color.white : Color.primary)
                                     .tint(isOutgoing ? Color.white : Color.accentColor)
@@ -1094,14 +1207,14 @@ public struct RestrictedMessageBodyView: View {
                                 RoundedRectangle(cornerRadius: 1.5)
                                     .fill(isOutgoing ? Color.white.opacity(0.7) : Color.accentColor.opacity(0.6))
                                     .frame(width: 2.5)
-                                Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
+                                Text(styledText(for: runs))
                                     .font(.callout)
                                     .foregroundStyle(isOutgoing ? Color.white.opacity(0.88) : Color.secondary)
                                     .tint(isOutgoing ? Color.white : Color.accentColor)
                                     .textSelection(.enabled)
                             }
                         case let .paragraph(runs):
-                            Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
+                            Text(styledText(for: runs))
                                 .font(.body)
                                 .foregroundStyle(isOutgoing ? Color.white : Color.primary)
                                 .tint(isOutgoing ? Color.white : Color.accentColor)
@@ -1111,7 +1224,7 @@ public struct RestrictedMessageBodyView: View {
                 }
             } else {
                 let runs = MumboRestrictedMarkdown.expandAutoLinks(in: [.text(text)])
-                Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
+                Text(styledText(for: runs))
                     .font(.body)
                     .foregroundStyle(isOutgoing ? Color.white : Color.primary)
                     .tint(isOutgoing ? Color.white : Color.accentColor)
@@ -1120,6 +1233,13 @@ public struct RestrictedMessageBodyView: View {
         }
         .padding(.horizontal, horizontalPadding)
         .padding(.vertical, verticalPadding)
+        .environment(\.openURL, OpenURLAction { url in
+            if let mentionID = Self.mentionIdentity(from: url) {
+                onTapMention?(mentionID)
+                return .handled
+            }
+            return .systemAction
+        })
         #endif
     }
 }
@@ -1134,6 +1254,12 @@ private struct MacSelectableLinkTextView: NSViewRepresentable {
     let horizontalPadding: CGFloat
     let verticalPadding: CGFloat
     let maxWidth: CGFloat?
+    let mentionIdentities: [String]
+    let mentionAll: Bool
+    let localIdentity: String?
+    let mentionDisplayNames: [String: String]
+    let isDirectMessage: Bool
+    let onTapMention: ((String) -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -1144,6 +1270,7 @@ private struct MacSelectableLinkTextView: NSViewRepresentable {
     func makeNSView(context: Context) -> LinkCursorNSTextView {
         let textView = LinkCursorNSTextView(frame: .zero)
         textView.delegate = context.coordinator
+        context.coordinator.onTapMention = onTapMention
         textView.isEditable = false
         textView.isSelectable = true
         textView.isRichText = false
@@ -1167,6 +1294,7 @@ private struct MacSelectableLinkTextView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: LinkCursorNSTextView, context: Context) {
+        context.coordinator.onTapMention = onTapMention
         let targetInset = NSSize(width: horizontalPadding, height: verticalPadding)
         if nsView.textContainerInset != targetInset {
             nsView.textContainerInset = targetInset
@@ -1207,7 +1335,17 @@ private struct MacSelectableLinkTextView: NSViewRepresentable {
     }
 
     private var cacheKey: ContentKey {
-        ContentKey(text: text, isMarkdown: isMarkdown, isOutgoing: isOutgoing, colorScheme: colorScheme)
+        ContentKey(
+            text: text,
+            isMarkdown: isMarkdown,
+            isOutgoing: isOutgoing,
+            colorScheme: colorScheme,
+            mentionIdentities: mentionIdentities,
+            mentionAll: mentionAll,
+            localIdentity: localIdentity,
+            mentionDisplayNames: mentionDisplayNames,
+            isDirectMessage: isDirectMessage
+        )
     }
 
     struct ContentKey: Equatable {
@@ -1215,15 +1353,17 @@ private struct MacSelectableLinkTextView: NSViewRepresentable {
         let isMarkdown: Bool
         let isOutgoing: Bool
         let colorScheme: ColorScheme
+        let mentionIdentities: [String]
+        let mentionAll: Bool
+        let localIdentity: String?
+        let mentionDisplayNames: [String: String]
+        let isDirectMessage: Bool
     }
 
     private func applyContent(to textView: LinkCursorNSTextView, coordinator: Coordinator) {
         let key = cacheKey
         guard key != coordinator.cachedKey else { return }
-        let linkColor: NSColor = isOutgoing ? .white : .controlAccentColor
         textView.linkTextAttributes = [
-            .foregroundColor: linkColor,
-            .underlineStyle: NSUnderlineStyle.single.rawValue,
             .cursor: NSCursor.pointingHand
         ]
         let built = coordinator.ensureAttributedString(key: key, builder: { buildNSAttributedString() })
@@ -1236,16 +1376,63 @@ private struct MacSelectableLinkTextView: NSViewRepresentable {
     private func buildNSAttributedString() -> NSAttributedString {
         let baseFont = NSFont.preferredFont(forTextStyle: .body)
         let baseColor: NSColor = isOutgoing ? .white : .labelColor
+        let hasMentions = !mentionIdentities.isEmpty || (mentionAll && !isDirectMessage)
         let result = NSMutableAttributedString()
 
         func appendRuns(_ runs: [MumboRestrictedMarkdown.InlineRun], font: NSFont, color: NSColor) {
             for run in runs {
                 switch run {
                 case let .text(value):
-                    result.append(NSAttributedString(string: value, attributes: [
-                        .font: font,
-                        .foregroundColor: color
-                    ]))
+                    guard hasMentions else {
+                        result.append(NSAttributedString(string: value, attributes: [
+                            .font: font,
+                            .foregroundColor: color
+                        ]))
+                        continue
+                    }
+                    let segments = MumboMentionParser.segments(
+                        for: value,
+                        mentionIdentities: mentionIdentities,
+                        mentionAll: mentionAll,
+                        localIdentity: localIdentity,
+                        candidateNamesByID: mentionDisplayNames,
+                        isDirectMessage: isDirectMessage,
+                        allDisplayLabel: MumboMentionUIStyle.localizedAllTokenLabel
+                    )
+                    let pillFont = NSFont.systemFont(ofSize: font.pointSize, weight: .semibold)
+                    for segment in segments {
+                        switch segment {
+                        case let .text(plain):
+                            result.append(NSAttributedString(string: plain, attributes: [
+                                .font: font,
+                                .foregroundColor: color
+                            ]))
+                        case let .mentionAll(label):
+                            result.append(NSAttributedString(string: " \(label) ", attributes: [
+                                .font: pillFont,
+                                .foregroundColor: NSColor(MumboMentionPalette.selfPillForeground(for: colorScheme, isOutgoing: isOutgoing)),
+                                .backgroundColor: NSColor(MumboMentionPalette.selfPillBackground(for: colorScheme, isOutgoing: isOutgoing))
+                            ]))
+                        case let .mentionUser(identity, label, isSelf):
+                            let fg = isSelf
+                                ? MumboMentionPalette.selfPillForeground(for: colorScheme, isOutgoing: isOutgoing)
+                                : MumboMentionPalette.userPillForeground(for: colorScheme, isOutgoing: isOutgoing)
+                            let bg = isSelf
+                                ? MumboMentionPalette.selfPillBackground(for: colorScheme, isOutgoing: isOutgoing)
+                                : MumboMentionPalette.userPillBackground(for: colorScheme, isOutgoing: isOutgoing)
+                            var attrs: [NSAttributedString.Key: Any] = [
+                                .font: pillFont,
+                                .foregroundColor: NSColor(fg),
+                                .backgroundColor: NSColor(bg)
+                            ]
+                            if let encodedID = identity.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+                               let url = URL(string: "\(RestrictedMessageBodyView.mentionLinkScheme)://user/\(encodedID)") {
+                                attrs[.link] = url
+                                attrs[.cursor] = NSCursor.pointingHand
+                            }
+                            result.append(NSAttributedString(string: " \(label) ", attributes: attrs))
+                        }
+                    }
                 case let .bold(value):
                     let boldFont = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
                     result.append(NSAttributedString(string: value, attributes: [
@@ -1352,6 +1539,7 @@ private struct MacSelectableLinkTextView: NSViewRepresentable {
             let padHTenths: Int
         }
 
+        var onTapMention: ((String) -> Void)?
         var cachedKey: ContentKey?
         private var cachedAttributed: NSAttributedString?
         private var measuredSizes: [MeasureKey: CGSize] = [:]
@@ -1411,8 +1599,12 @@ private struct MacSelectableLinkTextView: NSViewRepresentable {
             } else {
                 url = nil
             }
-            guard let url,
-                  let scheme = url.scheme?.lowercased(),
+            guard let url else { return false }
+            if let mentionID = RestrictedMessageBodyView.mentionIdentity(from: url) {
+                onTapMention?(mentionID)
+                return true
+            }
+            guard let scheme = url.scheme?.lowercased(),
                   MumboRestrictedMarkdown.allowedLinkSchemes.contains(scheme) else {
                 return false
             }

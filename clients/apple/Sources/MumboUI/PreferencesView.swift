@@ -1134,6 +1134,7 @@ public struct PreferencesView: View {
                 Toggle(l10n("User Left Server"), isOn: $preferences.notificationPreferences.userLeftServer)
                 Toggle(l10n("Channel Messages"), isOn: $preferences.notificationPreferences.channelMessage)
                 Toggle(l10n("Direct Messages"), isOn: $preferences.notificationPreferences.directMessage)
+                Toggle(l10n("Chat mention"), isOn: $preferences.notificationPreferences.chatMention)
                 Toggle(l10n("Server Disconnected"), isOn: $preferences.notificationPreferences.serverDisconnected)
                 Toggle(l10n("Muted or Deafened by Admin"), isOn: $preferences.notificationPreferences.mutedOrDeafenedByAdmin)
             }

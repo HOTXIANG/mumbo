@@ -961,6 +961,7 @@ public struct MumboWorkspaceView: View {
                         store.setParticipantNote(id: id, note: note)
                     },
                     unreadCountsByChannel: store.unreadCountsByChannel,
+                    unreadMentionCountsByChannel: store.unreadMentionCountsByChannel,
                     liveStreamCountByChannel: store.liveStreamCountByChannel,
                     onGoLive: { channel in
                         selectedChannelID = channel.id
@@ -1643,6 +1644,11 @@ public struct MumboWorkspaceView: View {
                     directPeerReceipt: directMessageTarget.flatMap { store.directPeerReceipt(for: $0.identity) },
                     channelParticipants: store.participantsByChannel[channel.id] ?? [],
                     presenceParticipants: store.serverParticipants,
+                    mentionCandidates: store.mentionCandidates(
+                        for: channel.id,
+                        isDirectMessage: directMessageTarget != nil,
+                        allDisplayName: MumboMentionUIStyle.localizedAllTokenLabel
+                    ),
                     avatarServerKey: store.currentServerKey ?? "",
                     avatarIdentity: store.activeBookmark?.identity ?? "",
                     sessionScopeGeneration: store.sessionScopeGeneration,
@@ -1717,6 +1723,15 @@ public struct MumboWorkspaceView: View {
                     onSendMessageWithAttachments: { text, attachmentIDs in
                         await store.sendChatMessage(text, channelID: channel.id, attachmentIDs: attachmentIDs)
                     },
+                    onSendMessageWithMentions: { text, attachmentIDs, mentionIdentities, mentionAll in
+                        await store.sendChatMessage(
+                            text,
+                            channelID: channel.id,
+                            attachmentIDs: attachmentIDs,
+                            mentionIdentities: mentionIdentities,
+                            mentionAll: mentionAll
+                        )
+                    },
                     onSendDirectMessage: { target, text, attachmentIDs in
                         await store.sendDirectMessage(
                             to: target.identity,
@@ -1724,6 +1739,20 @@ public struct MumboWorkspaceView: View {
                             body: text,
                             attachmentIDs: attachmentIDs
                         )
+                    },
+                    onSendDirectMessageWithMentions: { target, text, attachmentIDs, mentionIdentities in
+                        await store.sendDirectMessage(
+                            to: target.identity,
+                            displayName: target.displayName,
+                            body: text,
+                            attachmentIDs: attachmentIDs,
+                            mentionIdentities: mentionIdentities
+                        )
+                    },
+                    onStartDirectMessage: { target in
+                        directMessageTarget = target
+                        store.setFocusedDirectPeer(target.identity)
+                        Task { await store.loadDirectMessages(peerIdentity: target.identity) }
                     },
                     onRetryMessage: { failedMessage in
                         if failedMessage.kind == .directMessage, let peer = failedMessage.recipientID {

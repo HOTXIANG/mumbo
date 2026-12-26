@@ -148,6 +148,7 @@ public struct ChannelTreeView: View {
     public let onSetParticipantIgnored: ((String, Bool) -> Void)?
     public let onSetParticipantNote: ((String, String?) -> Void)?
     public let unreadCountsByChannel: [String: Int]
+    public let unreadMentionCountsByChannel: [String: Int]
     public let liveStreamCountByChannel: [String: Int]
     public let onGoLive: ((MumboChannel) -> Void)?
     public let onWatchLive: ((MumboChannel) -> Void)?
@@ -221,6 +222,7 @@ public struct ChannelTreeView: View {
         onSetParticipantIgnored: ((String, Bool) -> Void)? = nil,
         onSetParticipantNote: ((String, String?) -> Void)? = nil,
         unreadCountsByChannel: [String: Int] = [:],
+        unreadMentionCountsByChannel: [String: Int] = [:],
         liveStreamCountByChannel: [String: Int] = [:],
         onGoLive: ((MumboChannel) -> Void)? = nil,
         onWatchLive: ((MumboChannel) -> Void)? = nil,
@@ -285,6 +287,7 @@ public struct ChannelTreeView: View {
         self.onSetParticipantIgnored = onSetParticipantIgnored
         self.onSetParticipantNote = onSetParticipantNote
         self.unreadCountsByChannel = unreadCountsByChannel
+        self.unreadMentionCountsByChannel = unreadMentionCountsByChannel
         self.liveStreamCountByChannel = liveStreamCountByChannel
         self.onGoLive = onGoLive
         self.onWatchLive = onWatchLive
@@ -506,6 +509,7 @@ public struct ChannelTreeView: View {
                                 onSetParticipantIgnored: onSetParticipantIgnored,
                                 onSetParticipantNote: onSetParticipantNote,
                                 unreadCount: unreadCountsByChannel[channel.id] ?? 0,
+                                unreadMentionCount: unreadMentionCountsByChannel[channel.id] ?? 0,
                                 liveStreamCount: liveStreamCountByChannel[channel.id] ?? 0,
                                 onGoLive: onGoLive.map { handler in { handler(channel) } },
                                 onWatchLive: onWatchLive.map { handler in { handler(channel) } },
@@ -621,6 +625,7 @@ public struct ChannelTreeView: View {
                             onSetParticipantIgnored: onSetParticipantIgnored,
                             onSetParticipantNote: onSetParticipantNote,
                             unreadCount: unreadCountsByChannel[entry.node.id] ?? 0,
+                            unreadMentionCount: unreadMentionCountsByChannel[entry.node.id] ?? 0,
                             liveStreamCount: liveStreamCountByChannel[entry.node.id] ?? 0,
                             onGoLive: onGoLive.map { handler in { handler(channel) } },
                             onWatchLive: onWatchLive.map { handler in { handler(channel) } },
@@ -776,6 +781,7 @@ private struct ChannelRowView: View {
     let onSetParticipantIgnored: ((String, Bool) -> Void)?
     let onSetParticipantNote: ((String, String?) -> Void)?
     let unreadCount: Int
+    var unreadMentionCount: Int = 0
     let liveStreamCount: Int
     let onGoLive: (() -> Void)?
     let onWatchLive: (() -> Void)?
@@ -901,6 +907,10 @@ private struct ChannelRowView: View {
 
                 if liveStreamCount > 0 {
                     LiveStreamChannelBadge(count: liveStreamCount)
+                }
+
+                if unreadMentionCount > 0 {
+                    MumboMentionBadgeView(count: unreadMentionCount)
                 }
 
                 if unreadCount > 0 {

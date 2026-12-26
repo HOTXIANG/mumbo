@@ -656,6 +656,7 @@ public struct UserProfileInspectorPopover: View {
                 sessionScopeGeneration: sessionScopeGeneration,
                 versionKey: effectiveAvatarVersion,
                 isTalking: participant.effectiveIsTalking,
+                usesInitialFallback: true,
                 loadAvatar: onLoadAvatar
             )
 
