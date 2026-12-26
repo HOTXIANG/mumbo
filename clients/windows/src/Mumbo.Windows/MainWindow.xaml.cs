@@ -209,6 +209,7 @@ public sealed partial class MainWindow : Window
 
         ChannelTreePane.ChannelSelected += ChannelTreePane_ChannelSelected;
         ChannelTreePane.ChannelJoinRequested += ChannelTreePane_ChannelJoinRequested;
+        ChannelTreePane.ChannelInfoRequested += ChannelTreePane_ChannelInfoRequested;
         ChannelTreePane.ChannelEditRequested += ChannelTreePane_ChannelEditRequested;
         ChannelTreePane.ChannelCreateRequested += ChannelTreePane_ChannelCreateRequested;
         ChannelTreePane.ChannelDeleteRequested += ChannelTreePane_ChannelDeleteRequested;
@@ -276,6 +277,7 @@ public sealed partial class MainWindow : Window
 
         ChannelTreePane.ChannelSelected -= ChannelTreePane_ChannelSelected;
         ChannelTreePane.ChannelJoinRequested -= ChannelTreePane_ChannelJoinRequested;
+        ChannelTreePane.ChannelInfoRequested -= ChannelTreePane_ChannelInfoRequested;
         ChannelTreePane.ChannelEditRequested -= ChannelTreePane_ChannelEditRequested;
         ChannelTreePane.ChannelCreateRequested -= ChannelTreePane_ChannelCreateRequested;
         ChannelTreePane.ChannelDeleteRequested -= ChannelTreePane_ChannelDeleteRequested;
@@ -1620,6 +1622,27 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void E2eeSettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var dialog = new E2eeSettingsDialog(_session);
+            await ShowDialogSafeAsync(dialog);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "E2EE settings error", ex.Message);
+            }
+        }
+    }
+
     private void PreferencesButton_Click(object sender, RoutedEventArgs e) =>
         OpenPreferencesWindow(PreferencesTab.Input);
 
@@ -1843,6 +1866,27 @@ public sealed partial class MainWindow : Window
     {
         _session.SelectedChannelId = channel.Id;
         await JoinChannelSafeAsync(channel.Id);
+    }
+
+    private async void ChannelTreePane_ChannelInfoRequested(object? sender, Channel channel)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var dialog = ChannelInfoDialog.FromStore(_session, channel);
+            await ShowDialogSafeAsync(dialog);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Channel info error", ex.Message);
+            }
+        }
     }
 
     private async void ChannelTreePane_ChannelEditRequested(object? sender, Channel channel)
@@ -2810,10 +2854,57 @@ public sealed partial class MainWindow : Window
             ForceReleaseLocalMicPreview();
             await _session.JoinChannelAsync(channelId);
         }
+        catch (MumboApiException ex)
+            when (ChannelPasswordPromptValidator.IsPasswordChallengeError((int)ex.StatusCode, ex.ErrorCode))
+        {
+            Channel? channel = _session.Channels
+                .FirstOrDefault(c => string.Equals(c.Id, channelId, StringComparison.Ordinal));
+            if (channel is not null && !_isClosed)
+            {
+                string message = ChannelPasswordPromptValidator.FormatChallengeMessage(
+                    (int)ex.StatusCode,
+                    ex.ErrorCode,
+                    channel.Name);
+                string? password = await ShowChannelPasswordPromptAsync(channel, message);
+                // Clear transient password immediately; server join-token password field is not yet supported in JoinTokenRequest.
+                if (password is not null)
+                {
+                    password = null;
+                    ToastBanner.Show(
+                        ToastKind.Info,
+                        "Password join pending",
+                        "Password prompt submitted; server join-token password support is pending on Windows.");
+                }
+            }
+        }
         catch
         {
             // Error toast is already surfaced by MumboSessionStore.
         }
+    }
+
+    /// <summary>
+    /// Displays <see cref="ChannelPasswordPromptDialog"/> for a password-protected channel.
+    /// Returns the transient password once if submitted, or <see langword="null"/> if cancelled.
+    /// </summary>
+    internal async Task<string?> ShowChannelPasswordPromptAsync(
+        Channel channel,
+        string? errorMessage = null,
+        string primaryButtonText = "Join",
+        string? subtitle = null)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return null;
+        }
+
+        var prompt = new ChannelPasswordPromptDialog(
+            channelName: channel.Name,
+            errorMessage: errorMessage,
+            primaryButtonText: primaryButtonText,
+            subtitle: subtitle);
+        _ = await ShowDialogSafeAsync(prompt);
+        return prompt.TakeSubmittedPassword();
     }
 
     private void RootGrid_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
@@ -2984,42 +3075,19 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            string targetName = _session.Channels
-                .FirstOrDefault(c => string.Equals(c.Id, targetChannelId, StringComparison.Ordinal))?.Name
-                ?? targetChannelId;
-            var passwordBox = new PasswordBox
-            {
-                PlaceholderText = "Channel password",
-            };
-            AutomationProperties.SetName(passwordBox, "Target channel password");
-
-            var panel = new StackPanel { Spacing = 8, MinWidth = 300 };
-            panel.Children.Add(new TextBlock
-            {
-                Text = result.IsInvalidPassword
-                    ? "Incorrect password. Please try again."
-                    : $"Enter the password for \"{targetName}\" to move {displayName}.",
-                TextWrapping = TextWrapping.Wrap,
-            });
-            panel.Children.Add(passwordBox);
-
-            var prompt = new ContentDialog
-            {
-                Title = "Channel Password Required",
-                Content = panel,
-                PrimaryButtonText = "Move",
-                CloseButtonText = "Cancel",
-                DefaultButton = ContentDialogButton.Primary,
-                XamlRoot = RootGrid.XamlRoot,
-            };
-
-            if (await ShowDialogSafeAsync(prompt) != ContentDialogResult.Primary)
-            {
-                return;
-            }
-
-            password = passwordBox.Password;
-            passwordBox.Password = string.Empty;
+            Channel? targetChannel = _session.Channels
+                .FirstOrDefault(c => string.Equals(c.Id, targetChannelId, StringComparison.Ordinal));
+            string targetName = targetChannel?.Name ?? targetChannelId;
+            string promptMessage = result.IsInvalidPassword
+                ? ChannelPasswordPromptValidator.FormatChallengeMessage(403, "invalid_channel_password", targetName)
+                : $"Enter the password for \"{targetName}\" to move {displayName}.";
+            var prompt = new ChannelPasswordPromptDialog(
+                channelName: targetName,
+                errorMessage: result.IsInvalidPassword ? promptMessage : null,
+                primaryButtonText: "Move",
+                subtitle: $"Enter the password for \"{targetName}\" to move {displayName}.");
+            _ = await ShowDialogSafeAsync(prompt);
+            password = prompt.TakeSubmittedPassword();
             if (string.IsNullOrEmpty(password))
             {
                 return;

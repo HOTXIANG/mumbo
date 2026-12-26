@@ -197,6 +197,13 @@
                                             <FontIcon Glyph="&#xE9D2;" />
                                         </MenuFlyoutItem.Icon>
                                     </MenuFlyoutItem>
+                                    <MenuFlyoutItem x:Name="MoreE2eeSettingsMenuItem"
+                                                    Text="E2EE Settings…"
+                                                    Click="E2eeSettingsButton_Click">
+                                        <MenuFlyoutItem.Icon>
+                                            <FontIcon Glyph="&#xE72E;" />
+                                        </MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
                                     <MenuFlyoutSeparator />
                                     <MenuFlyoutItem x:Name="MoreNewChannelMenuItem"
                                                     Text="Create Channel"

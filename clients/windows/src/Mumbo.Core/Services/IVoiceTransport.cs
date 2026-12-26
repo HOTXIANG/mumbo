@@ -189,6 +189,36 @@ public interface IVoiceTransport
         ScreenSharePresetOptions? options = null,
         CancellationToken cancellationToken = default) =>
         Task.FromResult(0);
+
+    /// <summary>Redacted snapshot of the active SFrame E2EE configuration and state.</summary>
+    E2eeStatusSnapshot E2eeStatus => E2eeStatusSnapshot.Disabled;
+
+    /// <summary>Installs SFrame E2EE key material on the shared slot (never persists or logs key bytes).</summary>
+    Task<int> SetE2eeKeyAsync(
+        ReadOnlyMemory<byte> keyBytes,
+        E2eeMode mode,
+        E2eeKeyInputMode inputMode,
+        int keyIndex = 0,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(Interop.MumboVoiceNative.ErrInvalidArg);
+
+    /// <summary>Rotates SFrame E2EE key material (pass <paramref name="keyIndex"/> &lt; 0 to auto-advance).</summary>
+    Task<int> RotateE2eeKeyAsync(
+        ReadOnlyMemory<byte> keyBytes,
+        E2eeKeyInputMode inputMode = E2eeKeyInputMode.Passphrase,
+        int keyIndex = -1,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(Interop.MumboVoiceNative.ErrInvalidArg);
+
+    /// <summary>Advances the SFrame key ratchet on the configured slot (<paramref name="keyIndex"/> &lt; 0 for current).</summary>
+    Task<int> RatchetE2eeKeyAsync(
+        int keyIndex = -1,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(Interop.MumboVoiceNative.ErrInvalidArg);
+
+    /// <summary>Clears and zeroizes all in-memory SFrame E2EE key material.</summary>
+    Task<int> ClearE2eeKeysAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult(Interop.MumboVoiceNative.StatusOk);
 }
 
 /// <summary>
@@ -811,6 +841,109 @@ public sealed class MockVoiceTransport : IVoiceTransport
             MaxBitrateBps: is1080 ? 6_000_000UL : 2_500_000UL,
             TrackSid: enabled ? "TR_MOCK_SCREEN" : null,
             LastError: null);
+        RaiseStateChanged();
+        return Task.FromResult(Interop.MumboVoiceNative.StatusOk);
+    }
+
+    private E2eeStatusSnapshot _e2eeStatus = E2eeStatusSnapshot.Disabled;
+
+    public E2eeStatusSnapshot E2eeStatus => _e2eeStatus;
+
+    public Task<int> SetE2eeKeyAsync(
+        ReadOnlyMemory<byte> keyBytes,
+        E2eeMode mode,
+        E2eeKeyInputMode inputMode,
+        int keyIndex = 0,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (mode == E2eeMode.None)
+        {
+            return ClearE2eeKeysAsync(cancellationToken);
+        }
+
+        if (keyBytes.IsEmpty || !E2eeKeyValidator.IsValidKeyIndex(keyIndex))
+        {
+            _e2eeStatus = new E2eeStatusSnapshot(
+                Enabled: false,
+                State: E2eeStatusState.Error,
+                Mode: mode,
+                Kdf: mode.ToKdfName(),
+                KeyIndex: E2eeKeyValidator.ClampKeyIndex(keyIndex),
+                Epoch: _e2eeStatus.Epoch,
+                ErrorCode: "invalid_arg",
+                Error: E2eeKeyValidator.FormatNativeResultError(Interop.MumboVoiceNative.ErrInvalidArg));
+            RaiseStateChanged();
+            return Task.FromResult(Interop.MumboVoiceNative.ErrInvalidArg);
+        }
+
+        _e2eeStatus = new E2eeStatusSnapshot(
+            Enabled: true,
+            State: E2eeStatusState.Active,
+            Mode: mode,
+            Kdf: mode.ToKdfName(),
+            KeyIndex: keyIndex,
+            Epoch: 0);
+        RaiseStateChanged();
+        return Task.FromResult(Interop.MumboVoiceNative.StatusOk);
+    }
+
+    public Task<int> RotateE2eeKeyAsync(
+        ReadOnlyMemory<byte> keyBytes,
+        E2eeKeyInputMode inputMode = E2eeKeyInputMode.Passphrase,
+        int keyIndex = -1,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (keyBytes.IsEmpty || !_e2eeStatus.Enabled)
+        {
+            return Task.FromResult(Interop.MumboVoiceNative.ErrInvalidArg);
+        }
+
+        int nextKeyIndex = keyIndex >= 0
+            ? E2eeKeyValidator.ClampKeyIndex(keyIndex)
+            : ((_e2eeStatus.KeyIndex + 1) % (E2eeKeyValidator.MaxKeyIndex + 1));
+        _e2eeStatus = _e2eeStatus with
+        {
+            State = E2eeStatusState.Active,
+            KeyIndex = nextKeyIndex,
+            Epoch = _e2eeStatus.Epoch + 1,
+            ErrorCode = null,
+            Error = null,
+        };
+        RaiseStateChanged();
+        return Task.FromResult(Interop.MumboVoiceNative.StatusOk);
+    }
+
+    public Task<int> RatchetE2eeKeyAsync(
+        int keyIndex = -1,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_e2eeStatus.Enabled)
+        {
+            return Task.FromResult(Interop.MumboVoiceNative.ErrInvalidArg);
+        }
+
+        int targetIndex = keyIndex >= 0
+            ? E2eeKeyValidator.ClampKeyIndex(keyIndex)
+            : _e2eeStatus.KeyIndex;
+        _e2eeStatus = _e2eeStatus with
+        {
+            State = E2eeStatusState.Active,
+            KeyIndex = targetIndex,
+            Epoch = _e2eeStatus.Epoch + 1,
+            ErrorCode = null,
+            Error = null,
+        };
+        RaiseStateChanged();
+        return Task.FromResult(Interop.MumboVoiceNative.StatusOk);
+    }
+
+    public Task<int> ClearE2eeKeysAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        _e2eeStatus = E2eeStatusSnapshot.Disabled;
         RaiseStateChanged();
         return Task.FromResult(Interop.MumboVoiceNative.StatusOk);
     }

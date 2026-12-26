@@ -143,6 +143,9 @@ public sealed partial class ChannelTreePane : UserControl
     /// <summary>Raised when the user picks Edit Channel from a channel's context menu.</summary>
     public event EventHandler<Channel>? ChannelEditRequested;
 
+    /// <summary>Raised when the user picks Channel Info… from a channel's context menu.</summary>
+    public event EventHandler<Channel>? ChannelInfoRequested;
+
     /// <summary>Raised when the user picks Create Subchannel from a channel's context menu.</summary>
     public event EventHandler<Channel>? ChannelCreateRequested;
 
@@ -1197,6 +1200,14 @@ public sealed partial class ChannelTreePane : UserControl
             watchLiveItem.Click += (_, _) => WatchLiveRequested?.Invoke(this, channel);
             flyout.Items.Add(watchLiveItem);
         }
+
+        var infoItem = new MenuFlyoutItem
+        {
+            Text = "Channel Info…",
+            Icon = new FontIcon { Glyph = "\uE946" },
+        };
+        infoItem.Click += (_, _) => ChannelInfoRequested?.Invoke(this, channel);
+        flyout.Items.Add(infoItem);
 
         var editItem = new MenuFlyoutItem
         {
