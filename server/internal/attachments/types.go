@@ -232,6 +232,19 @@ type StatsProvider interface {
 	Stats(ctx context.Context) (Stats, error)
 }
 
+// RetentionController is an optional interface implemented by attachment stores
+// that support race-free dynamic updates to referenced attachment retention TTL.
+type RetentionController interface {
+	SetRetentionTTL(ttl time.Duration)
+	RetentionTTL() time.Duration
+}
+
+// SweepBytesCleaner is an optional interface implemented by attachment stores
+// that report freed storage bytes during orphan/retention sweeps.
+type SweepBytesCleaner interface {
+	CleanupOrphansWithBytes(ctx context.Context, now time.Time) (removed int, freedBytes int64, err error)
+}
+
 // ObjectBackend defines a minimal S3-compatible object storage contract so
 // operators can wire an S3/MinIO/R2 client without changing attachment handlers.
 type ObjectBackend interface {

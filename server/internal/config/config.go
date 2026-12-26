@@ -85,8 +85,16 @@ const (
 	DefaultAttachmentMaxUploaderBytes int64 = 0
 	// DefaultAttachmentOrphanTTL is the default lifetime for unreferenced attachment uploads.
 	DefaultAttachmentOrphanTTL = time.Hour
-	// DefaultAttachmentRetentionTTL keeps referenced attachments indefinitely when 0.
-	DefaultAttachmentRetentionTTL = time.Duration(0)
+	// DefaultAttachmentRetentionTTL is the default retention TTL for referenced attachments (30 days / 720h).
+	DefaultAttachmentRetentionTTL = 30 * 24 * time.Hour
+	// DefaultMessageRetentionTTL is the default retention TTL for channel, tree, and direct messages (30 days / 720h).
+	DefaultMessageRetentionTTL = 30 * 24 * time.Hour
+	// MinRetentionTTL is the hard lower floor for message and attachment retention TTLs (1h).
+	MinRetentionTTL = time.Hour
+	// DefaultRetentionMaxTTL is the default configurable upper ceiling for retention TTLs (365 days / 8760h).
+	DefaultRetentionMaxTTL = 365 * 24 * time.Hour
+	// DefaultMessageCleanupInterval is the default interval between background message retention sweeps.
+	DefaultMessageCleanupInterval = 15 * time.Minute
 	// DefaultAttachmentCleanupInterval is the default interval between orphan cleanup sweeps.
 	DefaultAttachmentCleanupInterval = 5 * time.Minute
 	// DefaultAttachmentUploadRateLimitPerMin is the default per-IP rate limit for attachment uploads.
@@ -227,6 +235,9 @@ type Config struct {
 	AttachmentMaxUploaderBytes      int64
 	AttachmentOrphanTTL             time.Duration
 	AttachmentRetentionTTL          time.Duration
+	MessageRetentionTTL             time.Duration
+	RetentionMaxTTL                 time.Duration
+	MessageCleanupInterval          time.Duration
 	AttachmentCleanupInterval       time.Duration
 	AttachmentUploadRateLimitPerMin int
 	AttachmentThumbMaxDim           int
@@ -543,6 +554,9 @@ func LoadFromEnv() (Config, error) {
 		AttachmentMaxUploaderBytes:      DefaultAttachmentMaxUploaderBytes,
 		AttachmentOrphanTTL:             DefaultAttachmentOrphanTTL,
 		AttachmentRetentionTTL:          DefaultAttachmentRetentionTTL,
+		MessageRetentionTTL:             DefaultMessageRetentionTTL,
+		RetentionMaxTTL:                 DefaultRetentionMaxTTL,
+		MessageCleanupInterval:          DefaultMessageCleanupInterval,
 		AttachmentCleanupInterval:       DefaultAttachmentCleanupInterval,
 		AttachmentUploadRateLimitPerMin: DefaultAttachmentUploadRateLimitPerMin,
 		AttachmentThumbMaxDim:           DefaultAttachmentThumbMaxDim,
@@ -595,6 +609,9 @@ func LoadFromEnv() (Config, error) {
 	sources["MUMBO_ATTACHMENT_MAX_UPLOADER_BYTES"] = "default"
 	sources["MUMBO_ATTACHMENT_ORPHAN_TTL"] = "default"
 	sources["MUMBO_ATTACHMENT_RETENTION_TTL"] = "default"
+	sources["MUMBO_MESSAGE_RETENTION_TTL"] = "default"
+	sources["MUMBO_RETENTION_MAX_TTL"] = "default"
+	sources["MUMBO_MESSAGE_CLEANUP_INTERVAL"] = "default"
 	sources["MUMBO_ATTACHMENT_CLEANUP_INTERVAL"] = "default"
 	sources["MUMBO_ATTACHMENT_UPLOAD_RATE_LIMIT_PER_MIN"] = "default"
 	sources["MUMBO_ATTACHMENT_THUMB_MAX_DIM"] = "default"
@@ -663,6 +680,33 @@ func LoadFromEnv() (Config, error) {
 		}
 		cfg.AttachmentRetentionTTL = ttl
 		sources["MUMBO_ATTACHMENT_RETENTION_TTL"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_MESSAGE_RETENTION_TTL")); raw != "" {
+		ttl, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_MESSAGE_RETENTION_TTL %q: %w", raw, err)
+		}
+		cfg.MessageRetentionTTL = ttl
+		sources["MUMBO_MESSAGE_RETENTION_TTL"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_RETENTION_MAX_TTL")); raw != "" {
+		ttl, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_RETENTION_MAX_TTL %q: %w", raw, err)
+		}
+		cfg.RetentionMaxTTL = ttl
+		sources["MUMBO_RETENTION_MAX_TTL"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_MESSAGE_CLEANUP_INTERVAL")); raw != "" {
+		interval, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_MESSAGE_CLEANUP_INTERVAL %q: %w", raw, err)
+		}
+		cfg.MessageCleanupInterval = interval
+		sources["MUMBO_MESSAGE_CLEANUP_INTERVAL"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_CLEANUP_INTERVAL")); raw != "" {
@@ -1112,8 +1156,17 @@ func (c Config) Validate() error {
 	if c.AttachmentOrphanTTL < 0 {
 		return errors.New("MUMBO_ATTACHMENT_ORPHAN_TTL must be non-negative")
 	}
-	if c.AttachmentRetentionTTL < 0 {
-		return errors.New("MUMBO_ATTACHMENT_RETENTION_TTL must be non-negative")
+	if c.RetentionMaxTTL < MinRetentionTTL {
+		return fmt.Errorf("MUMBO_RETENTION_MAX_TTL must be >= %s", MinRetentionTTL)
+	}
+	if c.MessageRetentionTTL < MinRetentionTTL || c.MessageRetentionTTL > c.RetentionMaxTTL {
+		return fmt.Errorf("MUMBO_MESSAGE_RETENTION_TTL must be between %s and %s (0/unlimited is not allowed)", MinRetentionTTL, c.RetentionMaxTTL)
+	}
+	if c.AttachmentRetentionTTL < MinRetentionTTL || c.AttachmentRetentionTTL > c.RetentionMaxTTL {
+		return fmt.Errorf("MUMBO_ATTACHMENT_RETENTION_TTL must be between %s and %s (0/unlimited is not allowed)", MinRetentionTTL, c.RetentionMaxTTL)
+	}
+	if c.MessageCleanupInterval < 0 {
+		return errors.New("MUMBO_MESSAGE_CLEANUP_INTERVAL must be non-negative")
 	}
 	if c.AttachmentCleanupInterval < 0 {
 		return errors.New("MUMBO_ATTACHMENT_CLEANUP_INTERVAL must be non-negative")

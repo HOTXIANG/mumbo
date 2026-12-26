@@ -1055,3 +1055,77 @@ func TestAttachmentThumbMaxDimValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestRetentionConfigDefaultsAndValidation(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_ATTACHMENT_RETENTION_TTL", "")
+	t.Setenv("MUMBO_MESSAGE_RETENTION_TTL", "")
+	t.Setenv("MUMBO_RETENTION_MAX_TTL", "")
+	t.Setenv("MUMBO_MESSAGE_CLEANUP_INTERVAL", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if DefaultAttachmentRetentionTTL != 30*24*time.Hour || cfg.AttachmentRetentionTTL != 720*time.Hour {
+		t.Fatalf("expected default AttachmentRetentionTTL=720h, got const=%v cfg=%v", DefaultAttachmentRetentionTTL, cfg.AttachmentRetentionTTL)
+	}
+	if DefaultMessageRetentionTTL != 30*24*time.Hour || cfg.MessageRetentionTTL != 720*time.Hour {
+		t.Fatalf("expected default MessageRetentionTTL=720h, got const=%v cfg=%v", DefaultMessageRetentionTTL, cfg.MessageRetentionTTL)
+	}
+	if DefaultRetentionMaxTTL != 365*24*time.Hour || cfg.RetentionMaxTTL != 8760*time.Hour {
+		t.Fatalf("expected default RetentionMaxTTL=8760h, got const=%v cfg=%v", DefaultRetentionMaxTTL, cfg.RetentionMaxTTL)
+	}
+	if DefaultMessageCleanupInterval != 15*time.Minute || cfg.MessageCleanupInterval != 15*time.Minute {
+		t.Fatalf("expected default MessageCleanupInterval=15m, got const=%v cfg=%v", DefaultMessageCleanupInterval, cfg.MessageCleanupInterval)
+	}
+	for _, key := range []string{"MUMBO_ATTACHMENT_RETENTION_TTL", "MUMBO_MESSAGE_RETENTION_TTL", "MUMBO_RETENTION_MAX_TTL", "MUMBO_MESSAGE_CLEANUP_INTERVAL"} {
+		if cfg.FieldSource(key) != "default" {
+			t.Fatalf("expected default source for %s, got %q", key, cfg.FieldSource(key))
+		}
+	}
+
+	// Custom valid overrides track env source.
+	t.Setenv("MUMBO_RETENTION_MAX_TTL", "2160h")
+	t.Setenv("MUMBO_MESSAGE_RETENTION_TTL", "168h")
+	t.Setenv("MUMBO_ATTACHMENT_RETENTION_TTL", "336h")
+	t.Setenv("MUMBO_MESSAGE_CLEANUP_INTERVAL", "30m")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv custom retention: %v", err)
+	}
+	if cfg.RetentionMaxTTL != 2160*time.Hour || cfg.MessageRetentionTTL != 168*time.Hour || cfg.AttachmentRetentionTTL != 336*time.Hour || cfg.MessageCleanupInterval != 30*time.Minute {
+		t.Fatalf("unexpected custom retention config: %+v", cfg)
+	}
+	for _, key := range []string{"MUMBO_ATTACHMENT_RETENTION_TTL", "MUMBO_MESSAGE_RETENTION_TTL", "MUMBO_RETENTION_MAX_TTL", "MUMBO_MESSAGE_CLEANUP_INTERVAL"} {
+		if cfg.FieldSource(key) != "env" {
+			t.Fatalf("expected env source for %s, got %q", key, cfg.FieldSource(key))
+		}
+	}
+
+	// Reject 0, negative, < 1h, > max for both messages and attachments.
+	for _, bad := range []string{"0", "0s", "-1h", "59m", "2161h"} {
+		t.Setenv("MUMBO_MESSAGE_RETENTION_TTL", bad)
+		t.Setenv("MUMBO_ATTACHMENT_RETENTION_TTL", "24h")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected error for MUMBO_MESSAGE_RETENTION_TTL=%q", bad)
+		}
+		t.Setenv("MUMBO_MESSAGE_RETENTION_TTL", "24h")
+		t.Setenv("MUMBO_ATTACHMENT_RETENTION_TTL", bad)
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected error for MUMBO_ATTACHMENT_RETENTION_TTL=%q", bad)
+		}
+	}
+	t.Setenv("MUMBO_ATTACHMENT_RETENTION_TTL", "24h")
+	t.Setenv("MUMBO_RETENTION_MAX_TTL", "30m")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for MUMBO_RETENTION_MAX_TTL < 1h")
+	}
+	t.Setenv("MUMBO_RETENTION_MAX_TTL", "2160h")
+	t.Setenv("MUMBO_MESSAGE_CLEANUP_INTERVAL", "-1m")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for negative MUMBO_MESSAGE_CLEANUP_INTERVAL")
+	}
+}

@@ -448,3 +448,92 @@ func TestOpenAPIFixtures_DirectConversationsAndEventRoundTrip(t *testing.T) {
 		t.Fatalf("direct_message_created round-trip mismatch: %+v", roundTrippedEv)
 	}
 }
+
+func TestOpenAPIFixtures_RetentionSchemasRoundTrip(t *testing.T) {
+	// ServerInfo with optional retention_policy.
+	srvRaw := []byte(`{
+		"name": "Mumbo",
+		"version": "0.1.0",
+		"protocol_version": "1",
+		"livekit_url": "ws://localhost:7880",
+		"root_channel_id": "root",
+		"channel_count": 3,
+		"mcp_endpoint": "/mcp",
+		"server_loopback_enabled": true,
+		"retention_policy": {
+			"message_retention_seconds": 2592000,
+			"attachment_retention_seconds": 2592000,
+			"max_retention_seconds": 31536000
+		}
+	}`)
+	var srv serverInfoResponse
+	decodeStrictJSON(t, "server_info_with_retention", srvRaw, &srv)
+	if srv.RetentionPolicy == nil || srv.RetentionPolicy.MessageRetentionSeconds != 2592000 || srv.RetentionPolicy.MaxRetentionSeconds != 31536000 {
+		t.Fatalf("unexpected ServerInfo retention_policy: %+v", srv.RetentionPolicy)
+	}
+
+	// AdminRetentionResponse with last_sweep null and non-null.
+	retNullRaw := []byte(`{
+		"message_retention_seconds": 2592000,
+		"attachment_retention_seconds": 2592000,
+		"min_retention_seconds": 3600,
+		"max_retention_seconds": 31536000,
+		"message_cleanup_interval_seconds": 900,
+		"attachment_cleanup_interval_seconds": 300,
+		"source": "default",
+		"last_sweep": null
+	}`)
+	var retNull adminRetentionResponse
+	decodeStrictJSON(t, "admin_retention_null_sweep", retNullRaw, &retNull)
+	if retNull.LastSweep != nil || retNull.Source != "default" {
+		t.Fatalf("unexpected null-sweep retention response: %+v", retNull)
+	}
+
+	retPopulatedRaw := []byte(`{
+		"message_retention_seconds": 86400,
+		"attachment_retention_seconds": 43200,
+		"min_retention_seconds": 3600,
+		"max_retention_seconds": 31536000,
+		"message_cleanup_interval_seconds": 900,
+		"attachment_cleanup_interval_seconds": 300,
+		"source": "admin",
+		"updated_at": "2026-12-26T01:00:00Z",
+		"updated_by": "ops-admin",
+		"last_sweep": {
+			"purged_messages": 12,
+			"purged_attachments": 4,
+			"freed_bytes": 102400,
+			"swept_at": "2026-12-26T01:05:00Z"
+		}
+	}`)
+	var retPop adminRetentionResponse
+	decodeStrictJSON(t, "admin_retention_populated", retPopulatedRaw, &retPop)
+	if retPop.LastSweep == nil || retPop.LastSweep.PurgedMessages != 12 || retPop.LastSweep.PurgedAttachments != 4 || retPop.LastSweep.FreedBytes != 102400 {
+		t.Fatalf("unexpected populated retention response: %+v", retPop)
+	}
+	encodedRet, err := json.Marshal(retPop)
+	if err != nil {
+		t.Fatalf("marshal admin retention: %v", err)
+	}
+	var retRoundTrip adminRetentionResponse
+	decodeStrictJSON(t, "admin_retention_populated (round-trip)", encodedRet, &retRoundTrip)
+	if retRoundTrip.LastSweep == nil || retRoundTrip.LastSweep.FreedBytes != 102400 {
+		t.Fatalf("retention round-trip mismatch: %+v", retRoundTrip)
+	}
+
+	// AdminRetentionPatchRequest.
+	patchRaw := []byte(`{"message_retention_seconds": 86400, "attachment_retention_seconds": 43200}`)
+	var patch adminRetentionPatchRequest
+	decodeStrictJSON(t, "admin_retention_patch", patchRaw, &patch)
+	if patch.MessageRetentionSeconds == nil || *patch.MessageRetentionSeconds != 86400 {
+		t.Fatalf("unexpected patch request: %+v", patch)
+	}
+
+	// AdminRetentionSweepResponse.
+	sweepRaw := []byte(`{"purged_messages": 5, "purged_attachments": 2, "freed_bytes": 2048, "swept_at": "2026-12-26T01:05:00Z"}`)
+	var sweep adminRetentionSweepResponse
+	decodeStrictJSON(t, "admin_retention_sweep", sweepRaw, &sweep)
+	if sweep.PurgedMessages != 5 || sweep.PurgedAttachments != 2 || sweep.FreedBytes != 2048 {
+		t.Fatalf("unexpected sweep response: %+v", sweep)
+	}
+}

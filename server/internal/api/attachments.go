@@ -292,7 +292,9 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 		switch {
 		case errors.Is(err, attachments.ErrInvalidID):
 			writeError(w, http.StatusBadRequest, "invalid_attachment_id", err.Error())
-		case errors.Is(err, attachments.ErrNotFound), errors.Is(err, attachments.ErrExpired):
+		case errors.Is(err, attachments.ErrExpired):
+			writeError(w, http.StatusGone, "attachment_expired", "attachment has expired")
+		case errors.Is(err, attachments.ErrNotFound):
 			writeError(w, http.StatusNotFound, "attachment_not_found", "attachment not found")
 		default:
 			s.logger.Error("get attachment metadata failed", "attachment_id", id, "error", err)
@@ -342,7 +344,11 @@ func (s *Server) handleDownloadAttachment(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusNotFound, "variant_unavailable", "thumbnail variant is unavailable for encrypted attachments")
 			return
 		}
-		if errors.Is(err, attachments.ErrNotFound) || errors.Is(err, attachments.ErrExpired) {
+		if errors.Is(err, attachments.ErrExpired) {
+			writeError(w, http.StatusGone, "attachment_expired", "attachment has expired")
+			return
+		}
+		if errors.Is(err, attachments.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "attachment_not_found", "attachment not found")
 			return
 		}
@@ -445,7 +451,9 @@ func (s *Server) validateMessageAttachments(w http.ResponseWriter, ctx context.C
 		switch {
 		case errors.Is(err, attachments.ErrInvalidID):
 			writeError(w, http.StatusBadRequest, "invalid_attachment_id", err.Error())
-		case errors.Is(err, attachments.ErrNotFound), errors.Is(err, attachments.ErrExpired):
+		case errors.Is(err, attachments.ErrExpired):
+			writeError(w, http.StatusGone, "attachment_expired", "attachment has expired")
+		case errors.Is(err, attachments.ErrNotFound):
 			writeError(w, http.StatusNotFound, "attachment_not_found", err.Error())
 		case errors.Is(err, attachments.ErrForbidden):
 			writeError(w, http.StatusForbidden, "forbidden", err.Error())
@@ -466,7 +474,9 @@ func (s *Server) validateMessageAttachments(w http.ResponseWriter, ctx context.C
 			switch {
 			case errors.Is(err, attachments.ErrInvalidID):
 				writeError(w, http.StatusBadRequest, "invalid_attachment_id", err.Error())
-			case errors.Is(err, attachments.ErrNotFound), errors.Is(err, attachments.ErrExpired):
+			case errors.Is(err, attachments.ErrExpired):
+				writeError(w, http.StatusGone, "attachment_expired", "attachment has expired")
+			case errors.Is(err, attachments.ErrNotFound):
 				writeError(w, http.StatusNotFound, "attachment_not_found", err.Error())
 			default:
 				s.logger.Error("load attachment metadata for message bind failed", "attachment_id", id, "error", err)

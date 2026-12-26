@@ -271,6 +271,11 @@ type MessageStore interface {
 	// ListDirectConversations returns the caller's direct-message conversation
 	// summaries sorted by last_message_at DESC, peer_identity ASC.
 	ListDirectConversations(identity string, limit int) ([]DirectConversation, error)
+
+	// PruneExpired removes all channel, tree, and direct messages created strictly
+	// before the cutoff timestamp while preserving read-cursor sequence monotonicity
+	// and unread counts. Returns the number of removed messages.
+	PruneExpired(before time.Time) (int, error)
 }
 
 // ValidateClientMsgID validates that id is a UUID and returns its lowercase canonical form.
@@ -482,6 +487,7 @@ type persistedReadCursor struct {
 	Identity          string    `json:"identity"`
 	ChannelID         string    `json:"channel_id"`
 	LastReadMessageID string    `json:"last_read_message_id"`
+	LastReadSeq       uint64    `json:"last_read_seq,omitempty"`
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
@@ -489,6 +495,7 @@ type persistedDirectReadCursor struct {
 	Identity          string    `json:"identity"`
 	PeerIdentity      string    `json:"peer_identity"`
 	LastReadMessageID string    `json:"last_read_message_id"`
+	LastReadSeq       uint64    `json:"last_read_seq,omitempty"`
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
@@ -609,11 +616,24 @@ func (s *MemoryStore) loadLocked() error {
 		if rc.Identity == "" || rc.ChannelID == "" {
 			continue
 		}
+		if m, found := s.byID[rc.LastReadMessageID]; found &&
+			(m.Scope == ScopeChannel || m.Scope == ScopeTree) &&
+			m.ChannelID == rc.ChannelID &&
+			m.Seq > rc.LastReadSeq {
+			rc.LastReadSeq = m.Seq
+		}
 		s.readCursors[readCursorKey(rc.Identity, rc.ChannelID)] = rc
 	}
 	for _, drc := range snap.DMReadCursors {
 		if drc.Identity == "" || drc.PeerIdentity == "" || drc.LastReadMessageID == "" {
 			continue
+		}
+		pairKey := directConversationKey(drc.Identity, drc.PeerIdentity)
+		if m, found := s.byID[drc.LastReadMessageID]; found &&
+			m.Scope == ScopeDirect &&
+			directConversationKey(m.SenderIdentity, m.RecipientIdentity) == pairKey &&
+			m.Seq > drc.LastReadSeq {
+			drc.LastReadSeq = m.Seq
 		}
 		s.dmReadCursors[directReadCursorKey(drc.Identity, drc.PeerIdentity)] = drc
 	}
@@ -1099,16 +1119,14 @@ func (s *MemoryStore) SetReadCursor(identity, channelID, lastReadMessageID strin
 	key := readCursorKey(id, cid)
 	prev, hadPrev := s.readCursors[key]
 	if hadPrev {
-		if prevMsg, found := s.byID[prev.LastReadMessageID]; found &&
-			(prevMsg.Scope == ScopeChannel || prevMsg.Scope == ScopeTree) &&
-			prevMsg.ChannelID == cid &&
-			prevMsg.Seq > msg.Seq {
+		existingSeq := s.resolveChannelCursorSeqLocked(prev, cid)
+		if existingSeq > msg.Seq {
 			return ReadCursor{
 				Identity:          prev.Identity,
 				ChannelID:         prev.ChannelID,
 				LastReadMessageID: prev.LastReadMessageID,
-				LastReadSeq:       prevMsg.Seq,
-				UnreadCount:       s.countUnreadLocked(cid, prevMsg.Seq),
+				LastReadSeq:       existingSeq,
+				UnreadCount:       s.countUnreadLocked(cid, existingSeq),
 				UpdatedAt:         prev.UpdatedAt,
 			}, nil
 		}
@@ -1118,6 +1136,7 @@ func (s *MemoryStore) SetReadCursor(identity, channelID, lastReadMessageID strin
 		Identity:          id,
 		ChannelID:         cid,
 		LastReadMessageID: msgID,
+		LastReadSeq:       msg.Seq,
 		UpdatedAt:         s.now(),
 	}
 	s.readCursors[key] = rc
@@ -1165,10 +1184,7 @@ func (s *MemoryStore) GetReadCursor(identity, channelID string) (ReadCursor, err
 		}, nil
 	}
 
-	afterSeq := uint64(0)
-	if m, found := s.byID[rc.LastReadMessageID]; found && (m.Scope == ScopeChannel || m.Scope == ScopeTree) && m.ChannelID == cid {
-		afterSeq = m.Seq
-	}
+	afterSeq := s.resolveChannelCursorSeqLocked(rc, cid)
 	return ReadCursor{
 		Identity:          rc.Identity,
 		ChannelID:         rc.ChannelID,
@@ -1195,10 +1211,7 @@ func (s *MemoryStore) ListChannelReadCursors(channelID string) ([]ReadCursor, er
 		if rc.ChannelID != cid || rc.LastReadMessageID == "" {
 			continue
 		}
-		afterSeq := uint64(0)
-		if m, found := s.byID[rc.LastReadMessageID]; found && (m.Scope == ScopeChannel || m.Scope == ScopeTree) && m.ChannelID == cid {
-			afterSeq = m.Seq
-		}
+		afterSeq := s.resolveChannelCursorSeqLocked(rc, cid)
 		out = append(out, ReadCursor{
 			Identity:          rc.Identity,
 			ChannelID:         rc.ChannelID,
@@ -1250,11 +1263,7 @@ func (s *MemoryStore) SetDirectReadCursor(identity, peerIdentity, lastReadMessag
 	prev, hadPrev := s.dmReadCursors[key]
 	var existingSeq uint64
 	if hadPrev {
-		if prevMsg, found := s.byID[prev.LastReadMessageID]; found &&
-			prevMsg.Scope == ScopeDirect &&
-			directConversationKey(prevMsg.SenderIdentity, prevMsg.RecipientIdentity) == pairKey {
-			existingSeq = prevMsg.Seq
-		}
+		existingSeq = s.resolveDirectCursorSeqLocked(prev, pairKey)
 		if existingSeq > msg.Seq {
 			return DirectReadCursor{
 				Identity:          prev.Identity,
@@ -1271,6 +1280,7 @@ func (s *MemoryStore) SetDirectReadCursor(identity, peerIdentity, lastReadMessag
 		Identity:          id,
 		PeerIdentity:      peerID,
 		LastReadMessageID: msgID,
+		LastReadSeq:       msg.Seq,
 		UpdatedAt:         s.now(),
 	}
 	s.dmReadCursors[key] = drc
@@ -1320,12 +1330,7 @@ func (s *MemoryStore) GetDirectReadCursor(identity, peerIdentity string) (Direct
 		}, nil
 	}
 
-	var afterSeq uint64
-	if m, found := s.byID[drc.LastReadMessageID]; found &&
-		m.Scope == ScopeDirect &&
-		directConversationKey(m.SenderIdentity, m.RecipientIdentity) == pairKey {
-		afterSeq = m.Seq
-	}
+	afterSeq := s.resolveDirectCursorSeqLocked(drc, pairKey)
 	return DirectReadCursor{
 		Identity:          drc.Identity,
 		PeerIdentity:      drc.PeerIdentity,
@@ -1375,11 +1380,7 @@ func (s *MemoryStore) ListDirectConversations(identity string, limit int) ([]Dir
 		var lastReadSeq uint64
 		if drc, ok := s.dmReadCursors[directReadCursorKey(id, peer)]; ok {
 			pairKey := directConversationKey(id, peer)
-			if rm, found := s.byID[drc.LastReadMessageID]; found &&
-				rm.Scope == ScopeDirect &&
-				directConversationKey(rm.SenderIdentity, rm.RecipientIdentity) == pairKey {
-				lastReadSeq = rm.Seq
-			}
+			lastReadSeq = s.resolveDirectCursorSeqLocked(drc, pairKey)
 		}
 		out = append(out, DirectConversation{
 			PeerIdentity:              peer,
@@ -1403,6 +1404,119 @@ func (s *MemoryStore) ListDirectConversations(identity string, limit int) ([]Dir
 		out = out[:normLimit]
 	}
 	return out, nil
+}
+
+func (s *MemoryStore) resolveChannelCursorSeqLocked(rc persistedReadCursor, channelID string) uint64 {
+	seq := rc.LastReadSeq
+	if m, found := s.byID[rc.LastReadMessageID]; found &&
+		(m.Scope == ScopeChannel || m.Scope == ScopeTree) &&
+		m.ChannelID == channelID &&
+		m.Seq > seq {
+		seq = m.Seq
+	}
+	return seq
+}
+
+func (s *MemoryStore) resolveDirectCursorSeqLocked(drc persistedDirectReadCursor, pairKey string) uint64 {
+	seq := drc.LastReadSeq
+	if m, found := s.byID[drc.LastReadMessageID]; found &&
+		m.Scope == ScopeDirect &&
+		directConversationKey(m.SenderIdentity, m.RecipientIdentity) == pairKey &&
+		m.Seq > seq {
+		seq = m.Seq
+	}
+	return seq
+}
+
+// PruneExpired removes all channel, tree, and direct messages created strictly
+// before the cutoff timestamp while preserving read-cursor sequence monotonicity
+// and unread counts. On persistence failure, in-memory state is rolled back.
+func (s *MemoryStore) PruneExpired(before time.Time) (int, error) {
+	cutoff := before.UTC()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(s.messages) == 0 {
+		return 0, nil
+	}
+
+	kept := make([]Message, 0, len(s.messages))
+	removed := 0
+	for _, m := range s.messages {
+		if m.CreatedAt.UTC().Before(cutoff) {
+			removed++
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if removed == 0 {
+		return 0, nil
+	}
+
+	prevMessages := s.messages
+	prevByID := s.byID
+	prevByClientID := s.byClientID
+	prevByTreeDedup := s.byTreeDedup
+	prevReadCursors := make(map[string]persistedReadCursor, len(s.readCursors))
+	for k, v := range s.readCursors {
+		prevReadCursors[k] = v
+	}
+	prevDMReadCursors := make(map[string]persistedDirectReadCursor, len(s.dmReadCursors))
+	for k, v := range s.dmReadCursors {
+		prevDMReadCursors[k] = v
+	}
+
+	// Preserve resolved sequence numbers for any cursor pointing to a pruned message.
+	for k, rc := range s.readCursors {
+		resolved := s.resolveChannelCursorSeqLocked(rc, rc.ChannelID)
+		if resolved > rc.LastReadSeq {
+			rc.LastReadSeq = resolved
+			s.readCursors[k] = rc
+		}
+	}
+	for k, drc := range s.dmReadCursors {
+		pairKey := directConversationKey(drc.Identity, drc.PeerIdentity)
+		resolved := s.resolveDirectCursorSeqLocked(drc, pairKey)
+		if resolved > drc.LastReadSeq {
+			drc.LastReadSeq = resolved
+			s.dmReadCursors[k] = drc
+		}
+	}
+
+	newByID := make(map[string]Message, len(kept))
+	newByClientID := make(map[string]Message)
+	newByTreeDedup := make(map[treeDedupKey][]string)
+	for _, m := range kept {
+		newByID[m.ID] = m
+		if m.Scope == ScopeTree && m.TreeRootID != "" {
+			tk := treeDedupKey{
+				senderIdentity: m.SenderIdentity,
+				rootChannelID:  m.TreeRootID,
+				clientMsgID:    m.ClientMsgID,
+			}
+			newByTreeDedup[tk] = append(newByTreeDedup[tk], m.ID)
+		} else {
+			newByClientID[m.ClientMsgID] = m
+		}
+	}
+
+	s.messages = kept
+	s.byID = newByID
+	s.byClientID = newByClientID
+	s.byTreeDedup = newByTreeDedup
+
+	if err := s.persistLocked(); err != nil {
+		s.messages = prevMessages
+		s.byID = prevByID
+		s.byClientID = prevByClientID
+		s.byTreeDedup = prevByTreeDedup
+		s.readCursors = prevReadCursors
+		s.dmReadCursors = prevDMReadCursors
+		return 0, err
+	}
+
+	return removed, nil
 }
 
 func (s *MemoryStore) countDirectUnreadLocked(identity, peerIdentity string, afterSeq uint64) int {

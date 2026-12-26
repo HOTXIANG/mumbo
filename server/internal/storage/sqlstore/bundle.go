@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"time"
+
+	"github.com/HOTXIANG/mumbo/server/internal/retention"
 )
 
 // Bundle groups a database connection handle with typed Mumbo persistence adapters.
@@ -88,4 +90,9 @@ func (b *Bundle) MessageStore(now ...func() time.Time) *MessageStore {
 		clk = now[0]
 	}
 	return NewMessageStore(b.db, b.dialect, clk)
+}
+
+// RetentionStore returns a SQL-backed retention.Store adapter.
+func (b *Bundle) RetentionStore(opts ...retention.StoreOptions) *RetentionStore {
+	return NewRetentionStore(b.db, b.dialect, opts...)
 }

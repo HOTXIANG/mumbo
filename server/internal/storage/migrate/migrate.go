@@ -297,6 +297,32 @@ var migrations = []migration{
 			`ALTER TABLE messages ADD COLUMN IF NOT EXISTS mention_all BOOLEAN NOT NULL DEFAULT FALSE`,
 		},
 	},
+	{
+		version: 4,
+		name:    "add_retention_policy_and_cursor_seq",
+		sqlite: []string{
+			`CREATE TABLE IF NOT EXISTS retention_policy (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				message_retention_seconds BIGINT NOT NULL,
+				attachment_retention_seconds BIGINT NOT NULL,
+				updated_by TEXT NOT NULL DEFAULT '',
+				updated_at TEXT NOT NULL
+			)`,
+			`ALTER TABLE message_read_cursors ADD COLUMN last_read_seq INTEGER NOT NULL DEFAULT 0`,
+			`ALTER TABLE dm_read_cursors ADD COLUMN last_read_seq INTEGER NOT NULL DEFAULT 0`,
+		},
+		postgres: []string{
+			`CREATE TABLE IF NOT EXISTS retention_policy (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				message_retention_seconds BIGINT NOT NULL,
+				attachment_retention_seconds BIGINT NOT NULL,
+				updated_by TEXT NOT NULL DEFAULT '',
+				updated_at TEXT NOT NULL
+			)`,
+			`ALTER TABLE message_read_cursors ADD COLUMN IF NOT EXISTS last_read_seq BIGINT NOT NULL DEFAULT 0`,
+			`ALTER TABLE dm_read_cursors ADD COLUMN IF NOT EXISTS last_read_seq BIGINT NOT NULL DEFAULT 0`,
+		},
+	},
 }
 
 // CurrentVersion returns the highest schema migration version defined in code.
