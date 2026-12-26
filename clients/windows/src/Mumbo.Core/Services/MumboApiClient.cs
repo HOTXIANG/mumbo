@@ -257,7 +257,8 @@ public sealed class MumboApiClient
             return false;
         }
 
-        bool hasWireEventId = !string.IsNullOrWhiteSpace(eventId);
+        bool hasWireEventId = !string.IsNullOrWhiteSpace(eventId)
+            && !string.Equals(eventId.Trim(), "0", StringComparison.Ordinal);
         ulong? resolvedId = decoded.Id;
         if (hasWireEventId && resolvedId is null && ulong.TryParse(eventId, out ulong parsedId))
         {
@@ -957,6 +958,100 @@ public sealed class MumboApiClient
         ChannelReadCursorsResponse payload = await ReadJsonOrThrowAsync<ChannelReadCursorsResponse>(
             response, cancellationToken, rawToken).ConfigureAwait(false);
         return payload.ReadCursors is null ? payload with { ReadCursors = [] } : payload;
+    }
+
+    /// <summary>Lists the caller's direct-message conversations sorted by recency (<c>GET /api/v1/direct-messages</c>).</summary>
+    public async Task<DirectConversationListResponse> ListDirectConversationsAsync(
+        string bearerToken,
+        int? limit = null,
+        CancellationToken cancellationToken = default)
+    {
+        string rawToken = ExtractBearerToken(bearerToken);
+        string relativePath = limit is int rawLimit
+            ? $"api/v1/direct-messages?limit={Math.Clamp(rawLimit, 1, 100)}"
+            : "api/v1/direct-messages";
+        Uri targetUri = BuildUri(relativePath);
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        DirectConversationListResponse payload = await ReadJsonOrThrowAsync<DirectConversationListResponse>(
+            response, cancellationToken, rawToken).ConfigureAwait(false);
+        return payload.Conversations is null ? payload with { Conversations = [] } : payload;
+    }
+
+    /// <summary>
+    /// Posts a 1:1 direct message (<c>POST /api/v1/direct-messages/{identity}</c>).
+    /// Rejects <c>mention_all: true</c> client-side before issuing any network request.
+    /// </summary>
+    public async Task<MessageMutationResponse> SendDirectMessageAsync(
+        string peerIdentity,
+        CreateMessageRequest request,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            throw new ArgumentException("Peer identity must not be empty.", nameof(peerIdentity));
+        }
+
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.MentionAll)
+        {
+            throw new ArgumentException("mention_all is forbidden in direct messages.", nameof(request));
+        }
+
+        if (string.IsNullOrWhiteSpace(request.ClientMsgId))
+        {
+            throw new ArgumentException("client_msg_id must not be empty.", nameof(request));
+        }
+
+        int attachmentCount = request.AttachmentIds?.Count ?? 0;
+        if (attachmentCount > AttachmentUploadLimits.MaxAttachmentsPerMessage)
+        {
+            throw new ArgumentException(
+                $"A message may include at most {AttachmentUploadLimits.MaxAttachmentsPerMessage} attachments.",
+                nameof(request));
+        }
+
+        if (request.AttachmentIds is not null)
+        {
+            foreach (string id in request.AttachmentIds)
+            {
+                if (!AttachmentUploadLimits.IsValidAttachmentId(id))
+                {
+                    throw new ArgumentException($"Invalid attachment ID '{id}'.", nameof(request));
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Body) && attachmentCount == 0)
+        {
+            throw new ArgumentException("Message body or at least one attachment is required.", nameof(request));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedPeer = Uri.EscapeDataString(peerIdentity.Trim());
+        Uri targetUri = BuildUri($"api/v1/direct-messages/{encodedPeer}");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<MessageMutationResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>Lists direct message history with optional <c>self_cursor</c> and <c>peer_cursor</c> (<c>GET /api/v1/direct-messages/{identity}</c>).</summary>

@@ -74,6 +74,15 @@ public sealed partial class MainWindow : Window
     private int _lastMessagesCount = -1;
     private string? _lastMessageId;
     private bool _wasMessagesJoined;
+    private string? _lastDirectPeerId;
+    private bool _hydratedDirectInboxForToken;
+    private NotificationPreferencesSnapshot _notificationPreferences = new(
+        UserJoined: true,
+        UserLeft: true,
+        ChatMention: true,
+        MutedAlert: true,
+        ConnectionLost: true,
+        PushToTalkSoundCue: false);
     private ToastMessage? _lastShownToast;
     private string _coreVersionDisplay = "0.1.0";
 
@@ -93,6 +102,7 @@ public sealed partial class MainWindow : Window
         ConfigureWindowBounds();
         LoadCoreVersionBadge();
         ApplyBrandLogos();
+        LoadNotificationPreferences();
         SeedWelcomeDefaults();
         WireChildViewEvents();
 
@@ -216,6 +226,8 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ParticipantMuteToggleRequested += ChannelTreePane_ParticipantMuteToggleRequested;
         ChannelTreePane.ParticipantMoveRequested += ChannelTreePane_ParticipantMoveRequested;
         ChannelTreePane.ParticipantMovePickerRequested += ChannelTreePane_ParticipantMovePickerRequested;
+        ChannelTreePane.DirectConversationSelected += ChannelTreePane_DirectConversationSelected;
+        ChannelTreePane.DirectMessageRequested += ChannelTreePane_DirectMessageRequested;
         ChannelTreePane.GoLiveRequested += ChannelTreePane_GoLiveRequested;
         ChannelTreePane.WatchLiveRequested += ChannelTreePane_WatchLiveRequested;
 
@@ -244,10 +256,22 @@ public sealed partial class MainWindow : Window
         MessagesPane.MessageReadersProvider = msg =>
             _session.GetChannelReadersForMessage(msg.ChannelId, msg.Id, msg.Seq, msg.SenderIdentity);
         MessagesPane.ReaderInspectorModelProvider = msg =>
-            _session.BuildReaderInspectorModel(msg, isDirectMessage: false);
+            _session.BuildReaderInspectorModel(
+                msg,
+                isDirectMessage: !string.IsNullOrEmpty(_session.FocusedDirectPeerIdentity),
+                directPeerIdentity: _session.FocusedDirectPeerIdentity,
+                directPeerDisplayName: ResolveDisplayNameForIdentity(_session.FocusedDirectPeerIdentity));
+        MessagesPane.DirectPeerReceiptProvider = msg =>
+            string.IsNullOrEmpty(_session.FocusedDirectPeerIdentity)
+                ? null
+                : _session.GetDirectPeerReceipt(_session.FocusedDirectPeerIdentity);
+        MessagesPane.DirectPeerDisplayNameProvider = ResolveDisplayNameForIdentity;
+        MessagesPane.MentionCandidatesProvider = BuildMentionCandidates;
         MessagesPane.LoadUserAvatarBytesAsync = (userId, knownETag, ct) =>
             _session.LoadUserAvatarBytesAsync(userId, knownETag, ct);
         MessagesPane.MessageWithAttachmentsSubmitted += MessagesPane_MessageWithAttachmentsSubmitted;
+        MessagesPane.DirectMessageRequested += MessagesPane_DirectMessageRequested;
+        MessagesPane.BackToChannelRequested += MessagesPane_BackToChannelRequested;
         MessagesPane.AttachmentGalleryRequested += MessagesPane_AttachmentGalleryRequested;
         MessagesPane.FeedbackRequested += MessagesPane_FeedbackRequested;
         MessagesPane.GoLiveRequested += MessagesPane_GoLiveRequested;
@@ -283,6 +307,8 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ParticipantMuteToggleRequested -= ChannelTreePane_ParticipantMuteToggleRequested;
         ChannelTreePane.ParticipantMoveRequested -= ChannelTreePane_ParticipantMoveRequested;
         ChannelTreePane.ParticipantMovePickerRequested -= ChannelTreePane_ParticipantMovePickerRequested;
+        ChannelTreePane.DirectConversationSelected -= ChannelTreePane_DirectConversationSelected;
+        ChannelTreePane.DirectMessageRequested -= ChannelTreePane_DirectMessageRequested;
         ChannelTreePane.GoLiveRequested -= ChannelTreePane_GoLiveRequested;
         ChannelTreePane.WatchLiveRequested -= ChannelTreePane_WatchLiveRequested;
 
@@ -291,6 +317,9 @@ public sealed partial class MainWindow : Window
 
         _session.AttachmentCache.OriginalDownloadStateChanged -= AttachmentCache_OriginalDownloadStateChanged;
         MessagesPane.MessageWithAttachmentsSubmitted -= MessagesPane_MessageWithAttachmentsSubmitted;
+        MessagesPane.DirectMessageRequested -= MessagesPane_DirectMessageRequested;
+        MessagesPane.BackToChannelRequested -= MessagesPane_BackToChannelRequested;
+        MessagesPane.MentionCandidatesProvider = null;
         MessagesPane.AttachmentGalleryRequested -= MessagesPane_AttachmentGalleryRequested;
         MessagesPane.FeedbackRequested -= MessagesPane_FeedbackRequested;
         MessagesPane.GoLiveRequested -= MessagesPane_GoLiveRequested;
@@ -660,6 +689,26 @@ public sealed partial class MainWindow : Window
         }
         else
         {
+            if (_session.HasActiveJoinToken && !_hydratedDirectInboxForToken)
+            {
+                _hydratedDirectInboxForToken = true;
+                _ = _session.LoadDirectConversationsAsync();
+            }
+            else if (!_session.HasActiveJoinToken)
+            {
+                _hydratedDirectInboxForToken = false;
+            }
+
+            HashSet<string> onlineIds = new(StringComparer.Ordinal);
+            foreach (PresenceParticipant p in _session.ServerParticipants)
+            {
+                if (!string.IsNullOrWhiteSpace(p.Identity))
+                {
+                    onlineIds.Add(p.Identity.Trim());
+                }
+            }
+
+            IReadOnlyDictionary<string, int> mentionCounts = _session.GetChannelMentionUnreadCountsSnapshot();
             ChannelTreePane.UpdateTree(
                 _session.ChannelTree,
                 _session.ParticipantsByChannel,
@@ -672,7 +721,16 @@ public sealed partial class MainWindow : Window
                 _session.GetChannelUnreadCountsSnapshot(),
                 _session.CanDeleteChannel,
                 _session.HasActiveJoinToken,
-                _session.CanModerateParticipants);
+                _session.CanModerateParticipants,
+                mentionCounts);
+            ChannelTreePane.UpdateDirectMessages(
+                _session.GetDirectConversationsSnapshot(),
+                _session.FocusedDirectPeerIdentity,
+                _session.ActiveBookmark?.Identity,
+                BuildMentionCandidates(),
+                onlineIds,
+                new HashSet<string>(StringComparer.Ordinal),
+                mentionCounts);
 
             LiveStageView.RefreshFromSession(_session.ActiveChannelId ?? _session.SelectedChannelId);
             UpdateMessagesPane();
@@ -983,6 +1041,66 @@ public sealed partial class MainWindow : Window
 
     private void UpdateMessagesPane()
     {
+        string? focusedPeer = _session.FocusedDirectPeerIdentity;
+        if (!string.IsNullOrWhiteSpace(focusedPeer))
+        {
+            string peerId = focusedPeer.Trim();
+            string peerName = ResolveDisplayNameForIdentity(peerId) ?? peerId;
+            bool isOnline = _session.ServerParticipants.Any(p => string.Equals(p.Identity, peerId, StringComparison.Ordinal));
+            string backChannel = _session.SelectedChannel?.Name ?? _session.ActiveChannel?.Name ?? "channel";
+            bool canSendDm = _session.HasActiveJoinToken;
+
+            MessagesPane.LocalIdentity = _session.ActiveBookmark?.Identity;
+            MessagesPane.SetDirectConversationHeader(
+                isDirect: true,
+                peerIdentity: peerId,
+                peerDisplayName: peerName,
+                isOnline: isOnline,
+                backChannelName: backChannel);
+            MessagesPane.SetConnected(
+                canSendDm,
+                canSendDm ? $"Message {peerName}..." : "Connect and join a channel to send direct messages...");
+
+            IReadOnlyList<ChatMessage> dmMessages = _session.GetDirectMessages(peerId);
+            string? latestDmId = dmMessages.Count > 0 ? dmMessages[^1].Id : null;
+            if (canSendDm && dmMessages.Count > 0 && !string.IsNullOrEmpty(latestDmId))
+            {
+                _session.MarkDirectMessageRead(peerId, latestDmId, dmMessages[^1].Seq);
+            }
+
+            bool peerChanged = !string.Equals(_lastDirectPeerId, peerId, StringComparison.Ordinal);
+            if (peerChanged
+                || _lastMessagesChannelId is not null
+                || _lastMessagesCount != dmMessages.Count
+                || !string.Equals(_lastMessageId, latestDmId, StringComparison.Ordinal))
+            {
+                if (peerChanged || _lastMessagesChannelId is not null)
+                {
+                    MessagesPane.ResetForChannelSwitch();
+                }
+
+                _lastDirectPeerId = peerId;
+                _lastMessagesChannelId = null;
+                _lastMessagesCount = dmMessages.Count;
+                _lastMessageId = latestDmId;
+                MessagesPane.SetMessages(dmMessages, _session.ActiveBookmark?.Identity);
+            }
+            else
+            {
+                MessagesPane.RefreshReadReceiptCaption();
+            }
+
+            return;
+        }
+
+        if (_lastDirectPeerId is not null)
+        {
+            _lastDirectPeerId = null;
+            MessagesPane.ResetForChannelSwitch();
+        }
+
+        MessagesPane.SetDirectConversationHeader(isDirect: false);
+
         Channel? selected = _session.SelectedChannel;
         if (selected is null)
         {
@@ -1007,8 +1125,6 @@ public sealed partial class MainWindow : Window
         _wasMessagesJoined = isJoined;
 
         MessagesPane.LocalIdentity = _session.ActiveBookmark?.Identity;
-        MessagesPane.IsDirectConversation = false;
-        MessagesPane.DirectPeerIdentity = null;
         MessagesPane.SetHeader(selected.Name, selected.Description);
         MessagesPane.SetLiveStreamState(
             _session.GetLiveStreamsForChannel(selected.Id).Count,
@@ -1932,18 +2048,232 @@ public sealed partial class MainWindow : Window
 
     private async void MessagesPane_MessageWithAttachmentsSubmitted(object? sender, MessageSubmitRequest request)
     {
+        string? focusedPeer = _session.FocusedDirectPeerIdentity;
+        if (!string.IsNullOrWhiteSpace(focusedPeer))
+        {
+            if (await _session.SendDirectMessageAsync(
+                    focusedPeer,
+                    request.Body,
+                    request.AttachmentIds,
+                    request.MentionIdentities)
+                && !_isClosed
+                && string.Equals(_session.FocusedDirectPeerIdentity, focusedPeer, StringComparison.Ordinal))
+            {
+                MessagesPane.ClearComposer();
+                MessagesPane.ClearPendingAttachments();
+            }
+
+            return;
+        }
+
         string? channelId = _session.SelectedChannelId;
         if (string.IsNullOrWhiteSpace(channelId))
         {
             return;
         }
 
-        if (await _session.SendChatMessageAsync(channelId, request.Body, request.AttachmentIds)
+        if (await _session.SendChatMessageAsync(
+                channelId,
+                request.Body,
+                request.AttachmentIds,
+                request.MentionIdentities,
+                request.MentionAll)
             && !_isClosed
             && string.Equals(_session.SelectedChannelId, channelId, StringComparison.Ordinal))
         {
             MessagesPane.ClearComposer();
             MessagesPane.ClearPendingAttachments();
+        }
+    }
+
+    private void ChannelTreePane_DirectConversationSelected(object? sender, string peerIdentity)
+    {
+        OpenDirectConversationAndHydrate(peerIdentity);
+    }
+
+    private void ChannelTreePane_DirectMessageRequested(object? sender, string peerIdentity)
+    {
+        OpenDirectConversationAndHydrate(peerIdentity);
+    }
+
+    private void MessagesPane_DirectMessageRequested(object? sender, string peerIdentity)
+    {
+        OpenDirectConversationAndHydrate(peerIdentity);
+    }
+
+    private void MessagesPane_BackToChannelRequested(object? sender, EventArgs e)
+    {
+        _session.CloseDirectConversation();
+        UpdateUi();
+    }
+
+    private void OpenDirectConversationAndHydrate(string peerIdentity)
+    {
+        string? peer = ReadReceiptPolicy.NonEmptyTrimmed(peerIdentity);
+        string? local = ReadReceiptPolicy.NonEmptyTrimmed(_session.ActiveBookmark?.Identity);
+        if (peer is null || (local is not null && string.Equals(peer, local, StringComparison.Ordinal)))
+        {
+            return;
+        }
+
+        _session.OpenDirectConversation(peer);
+        UpdateUi();
+        _ = _session.LoadDirectMessagesAsync(peer);
+        _ = _session.LoadDirectConversationsAsync();
+    }
+
+    private string? ResolveDisplayNameForIdentity(string? identity)
+    {
+        string? trimmed = ReadReceiptPolicy.NonEmptyTrimmed(identity);
+        if (trimmed is null)
+        {
+            return null;
+        }
+
+        PresenceParticipant? presence = _session.ServerParticipants
+            .FirstOrDefault(p => string.Equals(p.Identity, trimmed, StringComparison.Ordinal));
+        if (!string.IsNullOrWhiteSpace(presence?.DisplayName))
+        {
+            return presence.DisplayName;
+        }
+
+        DirectConversation? conv = _session.GetDirectConversationsSnapshot()
+            .FirstOrDefault(c => string.Equals(c.PeerIdentity, trimmed, StringComparison.Ordinal));
+        if (!string.IsNullOrWhiteSpace(conv?.PeerDisplayName))
+        {
+            return conv.PeerDisplayName;
+        }
+
+        return trimmed;
+    }
+
+    private IReadOnlyList<MentionCandidate> BuildMentionCandidates()
+    {
+        string? activeChannelId = _session.SelectedChannelId ?? _session.ActiveChannelId;
+        var inChannel = new HashSet<string>(StringComparer.Ordinal);
+        var byIdentity = new Dictionary<string, MentionCandidate>(StringComparer.Ordinal);
+
+        if (!string.IsNullOrWhiteSpace(activeChannelId))
+        {
+            foreach (ParticipantState p in _session.GetParticipantsForChannel(activeChannelId))
+            {
+                string id = p.Identity?.Trim() ?? string.Empty;
+                if (id.Length == 0)
+                {
+                    continue;
+                }
+
+                inChannel.Add(id);
+                byIdentity[id] = new MentionCandidate(
+                    Identity: id,
+                    DisplayName: string.IsNullOrWhiteSpace(p.DisplayName) ? id : p.DisplayName,
+                    IsAll: false,
+                    IsInActiveChannel: true,
+                    IsOnline: true,
+                    IsRecent: false,
+                    IsIgnored: _session.IsIdentityIgnored(id));
+            }
+        }
+
+        foreach (PresenceParticipant p in _session.ServerParticipants)
+        {
+            string id = p.Identity?.Trim() ?? string.Empty;
+            if (id.Length == 0)
+            {
+                continue;
+            }
+
+            if (!byIdentity.ContainsKey(id))
+            {
+                byIdentity[id] = new MentionCandidate(
+                    Identity: id,
+                    DisplayName: string.IsNullOrWhiteSpace(p.DisplayName) ? id : p.DisplayName,
+                    IsAll: false,
+                    IsInActiveChannel: inChannel.Contains(id),
+                    IsOnline: true,
+                    IsRecent: false,
+                    IsIgnored: _session.IsIdentityIgnored(id));
+            }
+        }
+
+        foreach (DirectConversation conv in _session.GetDirectConversationsSnapshot())
+        {
+            string id = conv.PeerIdentity?.Trim() ?? string.Empty;
+            if (id.Length == 0 || byIdentity.ContainsKey(id))
+            {
+                continue;
+            }
+
+            byIdentity[id] = new MentionCandidate(
+                Identity: id,
+                DisplayName: ReadReceiptPolicy.NonEmptyTrimmed(conv.PeerDisplayName) ?? id,
+                IsAll: false,
+                IsInActiveChannel: false,
+                IsOnline: false,
+                IsRecent: true,
+                IsIgnored: _session.IsIdentityIgnored(id));
+        }
+
+        return byIdentity.Values.ToArray();
+    }
+
+    private void PreferencesView_NotificationPreferencesChanged(object? sender, NotificationPreferencesSnapshot snapshot)
+    {
+        _notificationPreferences = snapshot;
+        _session.NotifyChatMention = snapshot.ChatMention;
+        SaveNotificationPreferences(snapshot);
+    }
+
+    private static string GetNotificationPreferencesPath() =>
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Mumbo",
+            "notifications.json");
+
+    private void LoadNotificationPreferences()
+    {
+        try
+        {
+            string path = GetNotificationPreferencesPath();
+            if (!File.Exists(path))
+            {
+                _session.NotifyChatMention = _notificationPreferences.ChatMention;
+                return;
+            }
+
+            string json = File.ReadAllText(path);
+            NotificationPreferencesSnapshot? loaded =
+                System.Text.Json.JsonSerializer.Deserialize<NotificationPreferencesSnapshot>(json);
+            if (loaded is not null)
+            {
+                _notificationPreferences = loaded;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            // Keep safe defaults.
+        }
+
+        _session.NotifyChatMention = _notificationPreferences.ChatMention;
+    }
+
+    private static void SaveNotificationPreferences(NotificationPreferencesSnapshot snapshot)
+    {
+        try
+        {
+            string path = GetNotificationPreferencesPath();
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            string json = System.Text.Json.JsonSerializer.Serialize(snapshot);
+            File.WriteAllText(path, json);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Non-fatal preference persistence failure.
         }
     }
 
@@ -2177,6 +2507,8 @@ public sealed partial class MainWindow : Window
         };
 
         view.SelectedTabChanged += PreferencesView_SelectedTabChanged;
+        view.SetNotificationPreferences(_notificationPreferences);
+        view.NotificationPreferencesChanged += PreferencesView_NotificationPreferencesChanged;
         view.InputDeviceSelected += PreferencesView_InputDeviceSelected;
         view.OutputDeviceSelected += PreferencesView_OutputDeviceSelected;
         view.AudioProfileChanged += PreferencesView_AudioProfileChanged;
@@ -2194,6 +2526,7 @@ public sealed partial class MainWindow : Window
         {
             view.RefreshDevicesAsync = null;
             view.SelectedTabChanged -= PreferencesView_SelectedTabChanged;
+            view.NotificationPreferencesChanged -= PreferencesView_NotificationPreferencesChanged;
             view.InputDeviceSelected -= PreferencesView_InputDeviceSelected;
             view.OutputDeviceSelected -= PreferencesView_OutputDeviceSelected;
             view.AudioProfileChanged -= PreferencesView_AudioProfileChanged;

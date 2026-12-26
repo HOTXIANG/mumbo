@@ -213,7 +213,10 @@ public sealed record ChatMessage(
     bool IsSystem = false,
     IReadOnlyList<string>? AttachmentIds = null,
     string? ClientMsgId = null,
-    long? Seq = null);
+    long? Seq = null,
+    IReadOnlyList<string>? MentionIdentities = null,
+    bool MentionAll = false,
+    bool IsDirectMessage = false);
 
 /// <summary>Image attachment download variant matching <c>protocol/openapi.yaml</c>.</summary>
 public enum AttachmentVariant
@@ -330,7 +333,7 @@ public sealed record AttachmentDownloadResult(
         new(IsNotModified: false, Data: data, MimeType: mimeType, ETag: eTag);
 }
 
-/// <summary>Request payload for POST /api/v1/channels/{id}/messages.</summary>
+/// <summary>Request payload for POST /api/v1/channels/{id}/messages or POST /api/v1/direct-messages/{identity}.</summary>
 public sealed record CreateMessageRequest(
     [property: JsonPropertyName("client_msg_id")] string ClientMsgId,
     [property: JsonPropertyName("body")] string Body = "",
@@ -338,7 +341,9 @@ public sealed record CreateMessageRequest(
     [property: JsonPropertyName("sender_identity"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SenderIdentity = null,
     [property: JsonPropertyName("sender_display_name"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SenderDisplayName = null,
     [property: JsonPropertyName("reply_to_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ReplyToId = null,
-    [property: JsonPropertyName("attachment_ids"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? AttachmentIds = null);
+    [property: JsonPropertyName("attachment_ids"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? AttachmentIds = null,
+    [property: JsonPropertyName("mention_identities"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? MentionIdentities = null,
+    [property: JsonPropertyName("mention_all"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool MentionAll = false);
 
 /// <summary>Persisted message DTO matching <c>protocol/openapi.yaml</c>.</summary>
 public sealed record MessageDto(
@@ -355,7 +360,51 @@ public sealed record MessageDto(
     [property: JsonPropertyName("recipient_identity")] string? RecipientIdentity = null,
     [property: JsonPropertyName("reply_to_id")] string? ReplyToId = null,
     [property: JsonPropertyName("tree_root_id")] string? TreeRootId = null,
-    [property: JsonPropertyName("attachment_ids")] IReadOnlyList<string>? AttachmentIds = null);
+    [property: JsonPropertyName("attachment_ids")] IReadOnlyList<string>? AttachmentIds = null,
+    [property: JsonPropertyName("mention_identities"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? MentionIdentities = null,
+    [property: JsonPropertyName("mention_all"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool MentionAll = false)
+{
+    public override string ToString()
+    {
+        if (string.Equals(Scope, "direct", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"MessageDto {{ Scope = direct, Seq = {Seq}, HasBody = {!string.IsNullOrEmpty(Body)}, Attachments = {AttachmentIds?.Count ?? 0} }}";
+        }
+
+        return $"MessageDto {{ Id = {Id}, Seq = {Seq}, Scope = {Scope}, ChannelId = {ChannelId}, Mentions = {MentionIdentities?.Count ?? 0}, MentionAll = {MentionAll} }}";
+    }
+}
+
+/// <summary>
+/// Summary of a caller's direct-message thread with a peer matching <c>protocol/openapi.yaml</c>.
+/// Overrides <see cref="ToString"/> to redact peer identity, preview, and message identifiers.
+/// </summary>
+public sealed record DirectConversation(
+    [property: JsonPropertyName("peer_identity")] string PeerIdentity,
+    [property: JsonPropertyName("last_message_id")] string LastMessageId,
+    [property: JsonPropertyName("last_message_seq")] long LastMessageSeq,
+    [property: JsonPropertyName("last_message_preview")] string LastMessagePreview,
+    [property: JsonPropertyName("last_message_sender_identity")] string LastMessageSenderIdentity,
+    [property: JsonPropertyName("last_message_at")] string LastMessageAt,
+    [property: JsonPropertyName("unread_count")] int UnreadCount,
+    [property: JsonPropertyName("peer_display_name"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PeerDisplayName = null,
+    [property: JsonPropertyName("peer_has_avatar"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? PeerHasAvatar = null,
+    [property: JsonPropertyName("peer_avatar_etag"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PeerAvatarETag = null)
+{
+    public override string ToString() =>
+        $"DirectConversation {{ LastMessageSeq = {LastMessageSeq}, UnreadCount = {UnreadCount}, HasAvatar = {PeerHasAvatar?.ToString() ?? "null"} }}";
+}
+
+/// <summary>
+/// Response payload from <c>GET /api/v1/direct-messages</c> matching <c>protocol/openapi.yaml</c>.
+/// Overrides <see cref="ToString"/> to avoid leaking conversation details.
+/// </summary>
+public sealed record DirectConversationListResponse(
+    [property: JsonPropertyName("conversations")] IReadOnlyList<DirectConversation> Conversations)
+{
+    public override string ToString() =>
+        $"DirectConversationListResponse {{ Count = {Conversations?.Count ?? 0} }}";
+}
 
 /// <summary>Response payload from POST /api/v1/channels/{id}/messages.</summary>
 public sealed record MessageMutationResponse(
@@ -644,6 +693,33 @@ public static class ReadReceiptPolicy
 
         return string.Equals(local, reader, StringComparison.Ordinal)
             || string.Equals(local, peer, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Fail-closed check for ephemeral <c>direct_message_created</c> SSE payloads.
+    /// Rejects any message unless <c>scope == "direct"</c>, sender/recipient/local identities
+    /// are non-empty, <c>sender != recipient</c>, and <paramref name="localIdentity"/> matches
+    /// either <c>sender_identity</c> or <c>recipient_identity</c>.
+    /// </summary>
+    public static bool IsAuthorizedDirectMessageEvent(MessageDto? msg, string? localIdentity)
+    {
+        if (msg is null
+            || !string.Equals(msg.Scope, "direct", StringComparison.Ordinal)
+            || string.IsNullOrWhiteSpace(localIdentity))
+        {
+            return false;
+        }
+
+        string local = localIdentity.Trim();
+        string sender = msg.SenderIdentity?.Trim() ?? string.Empty;
+        string recipient = msg.RecipientIdentity?.Trim() ?? string.Empty;
+        if (sender.Length == 0 || recipient.Length == 0 || string.Equals(sender, recipient, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return string.Equals(local, sender, StringComparison.Ordinal)
+            || string.Equals(local, recipient, StringComparison.Ordinal);
     }
 
     /// <summary>Returns <see langword="true"/> when the candidate strictly advances past the current cursor.</summary>
@@ -3095,3 +3171,596 @@ public sealed record ParticipantMoveResult(
     string? ErrorMessage = null,
     string? MoveMode = null,
     bool UsedAdminFallback = false);
+
+/// <summary>Active <c>@query</c> range located at the composer caret (UTF-16 indices).</summary>
+public readonly record struct MentionActiveQuery(
+    int StartUtf16Index,
+    int EndUtf16Index,
+    string Query);
+
+/// <summary>Autocomplete candidate rendered in the floating <c>@</c> mention popover.</summary>
+public sealed record MentionCandidate(
+    string Identity,
+    string DisplayName,
+    bool IsAll = false,
+    bool IsInActiveChannel = false,
+    bool IsOnline = false,
+    bool IsRecent = false,
+    bool IsIgnored = false,
+    string? Alias = null,
+    string? AvatarETag = null)
+{
+    public const string AllIdentity = "all";
+    public const string AllDisplayName = "@all";
+    public const string AllLocalizedLabel = "@所有人";
+}
+
+/// <summary>Kind of inline segment emitted by <see cref="MentionTokenizer"/>.</summary>
+public enum MentionSegmentKind
+{
+    Text = 0,
+    All = 1,
+    User = 2,
+}
+
+/// <summary>Single contiguous segment of a message body (exact concatenation reproduces the original text).</summary>
+public readonly record struct MentionSegment(
+    MentionSegmentKind Kind,
+    string Text,
+    string? Identity = null);
+
+/// <summary>
+/// Pure UTF-16-safe <c>@</c> mention query parser matching Apple's <c>MumboMentionParser</c> boundary rules.
+/// </summary>
+public static class MentionQueryParser
+{
+    public const int MaxQueryLength = 64;
+
+    /// <summary>
+    /// Extracts the active <c>@query</c> ending at <paramref name="cursorIndex"/>, or <see langword="null"/>
+    /// when the caret is not inside a valid mention trigger (e.g., email addresses like <c>alice@example.com</c>).
+    /// </summary>
+    public static MentionActiveQuery? ExtractActiveQuery(string? text, int cursorIndex)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return null;
+        }
+
+        int cursor = Math.Clamp(cursorIndex, 0, text.Length);
+        if (cursor == 0)
+        {
+            return null;
+        }
+
+        // Avoid splitting a UTF-16 surrogate pair.
+        if (cursor < text.Length && char.IsLowSurrogate(text[cursor]) && char.IsHighSurrogate(text[cursor - 1]))
+        {
+            return null;
+        }
+
+        int pos = cursor - 1;
+        while (pos >= 0)
+        {
+            char c = text[pos];
+            if (c == '@')
+            {
+                if (!IsValidTriggerBoundary(text, pos))
+                {
+                    return null;
+                }
+
+                string query = text[(pos + 1)..cursor];
+                if (query.Length > MaxQueryLength)
+                {
+                    return null;
+                }
+
+                return new MentionActiveQuery(pos, cursor, query);
+            }
+
+            if (char.IsWhiteSpace(c) || c == '\r' || c == '\n')
+            {
+                return null;
+            }
+
+            if (cursor - pos > MaxQueryLength + 1)
+            {
+                return null;
+            }
+
+            pos--;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Validates the character immediately preceding <c>@</c>.
+    /// Allows start-of-text, whitespace/newline, ASCII/CJK punctuation/brackets, and CJK ideographs.
+    /// Rejects email-like prefixes (ASCII letters/digits, <c>.</c>, <c>_</c>, <c>%</c>, <c>+</c>, <c>-</c>).
+    /// </summary>
+    public static bool IsValidTriggerBoundary(string text, int atIndex)
+    {
+        if (atIndex <= 0)
+        {
+            return true;
+        }
+
+        char prev = text[atIndex - 1];
+        if (IsEmailLocalPartChar(prev))
+        {
+            return false;
+        }
+
+        if (char.IsWhiteSpace(prev) || prev == '\r' || prev == '\n')
+        {
+            return true;
+        }
+
+        if (IsCjkChar(prev))
+        {
+            return true;
+        }
+
+        if (char.IsPunctuation(prev) || char.IsSymbol(prev))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsEmailLocalPartChar(char c) =>
+        (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '.'
+        || c == '_'
+        || c == '%'
+        || c == '+'
+        || c == '-';
+
+    internal static bool IsCjkChar(char c) =>
+        (c >= '\u4E00' && c <= '\u9FFF')
+        || (c >= '\u3400' && c <= '\u4DBF')
+        || (c >= '\u3040' && c <= '\u30FF')
+        || (c >= '\uAC00' && c <= '\uD7AF');
+}
+
+/// <summary>Pure deterministic ranking helper for <c>@</c> mention autocomplete candidates.</summary>
+public static class MentionCandidateSorter
+{
+    public static IReadOnlyList<MentionCandidate> Filter(
+        string? query,
+        IEnumerable<MentionCandidate>? users,
+        string? localIdentity,
+        bool includeAll,
+        bool isDirectMessage,
+        int maxResults = 24)
+    {
+        string q = (query ?? string.Empty).Trim();
+        string local = localIdentity?.Trim() ?? string.Empty;
+        int cap = Math.Max(1, maxResults);
+
+        var results = new List<MentionCandidate>();
+        bool allowAll = includeAll && !isDirectMessage;
+        if (allowAll && MatchesAllQuery(q))
+        {
+            results.Add(new MentionCandidate(
+                Identity: MentionCandidate.AllIdentity,
+                DisplayName: MentionCandidate.AllDisplayName,
+                IsAll: true,
+                IsInActiveChannel: true,
+                IsOnline: true));
+        }
+
+        if (users is null)
+        {
+            return results;
+        }
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var scored = new List<(MentionCandidate Candidate, int Tier, int MatchRank)>();
+
+        foreach (MentionCandidate user in users)
+        {
+            if (user.IsAll)
+            {
+                continue;
+            }
+
+            string id = user.Identity?.Trim() ?? string.Empty;
+            if (id.Length == 0 || (local.Length > 0 && string.Equals(id, local, StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            if (!seen.Add(id))
+            {
+                continue;
+            }
+
+            int matchRank = ComputeMatchRank(user, q);
+            if (matchRank < 0)
+            {
+                continue;
+            }
+
+            int tier = user.IsInActiveChannel
+                ? 0
+                : (user.IsOnline ? 1 : (user.IsRecent ? 2 : 3));
+            scored.Add((user with { Identity = id }, tier, matchRank));
+        }
+
+        scored.Sort(static (lhs, rhs) =>
+        {
+            int tierCmp = lhs.Tier.CompareTo(rhs.Tier);
+            if (tierCmp != 0)
+            {
+                return tierCmp;
+            }
+
+            int rankCmp = lhs.MatchRank.CompareTo(rhs.MatchRank);
+            if (rankCmp != 0)
+            {
+                return rankCmp;
+            }
+
+            int nameCi = string.Compare(lhs.Candidate.DisplayName, rhs.Candidate.DisplayName, StringComparison.OrdinalIgnoreCase);
+            if (nameCi != 0)
+            {
+                return nameCi;
+            }
+
+            int nameCs = string.Compare(lhs.Candidate.DisplayName, rhs.Candidate.DisplayName, StringComparison.Ordinal);
+            if (nameCs != 0)
+            {
+                return nameCs;
+            }
+
+            return string.Compare(lhs.Candidate.Identity, rhs.Candidate.Identity, StringComparison.Ordinal);
+        });
+
+        int remaining = Math.Max(0, cap - results.Count);
+        for (int i = 0; i < scored.Count && i < remaining; i++)
+        {
+            results.Add(scored[i].Candidate);
+        }
+
+        return results;
+    }
+
+    private static bool MatchesAllQuery(string q)
+    {
+        if (q.Length == 0)
+        {
+            return true;
+        }
+
+        return "all".StartsWith(q, StringComparison.OrdinalIgnoreCase)
+            || "所有人".StartsWith(q, StringComparison.OrdinalIgnoreCase)
+            || "everyone".StartsWith(q, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static int ComputeMatchRank(MentionCandidate user, string q)
+    {
+        if (q.Length == 0)
+        {
+            return 0;
+        }
+
+        string name = user.DisplayName ?? string.Empty;
+        string alias = user.Alias ?? string.Empty;
+        string id = user.Identity ?? string.Empty;
+
+        if (name.StartsWith(q, StringComparison.OrdinalIgnoreCase)
+            || alias.StartsWith(q, StringComparison.OrdinalIgnoreCase)
+            || id.StartsWith(q, StringComparison.OrdinalIgnoreCase))
+        {
+            return 0;
+        }
+
+        if (name.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || alias.Contains(q, StringComparison.OrdinalIgnoreCase)
+            || id.Contains(q, StringComparison.OrdinalIgnoreCase))
+        {
+            return 1;
+        }
+
+        return -1;
+    }
+}
+
+/// <summary>
+/// Pure tokenizer and extraction helper for structured <c>@user</c> and <c>@all</c> mentions.
+/// Guarantees exact text reconstruction invariant: <c>string.Concat(tokens.Select(t => t.Text)) == body</c>.
+/// </summary>
+public static class MentionTokenizer
+{
+    public const int MaxMentionIdentities = 50;
+    public const int MaxMentionIdentityLength = 128;
+
+    private static readonly string[] AllTokens = ["@所有人", "@all"];
+
+    /// <summary>Normalizes, deduplicates preserving order, validates, and caps mention identities.</summary>
+    public static IReadOnlyList<string>? NormalizeMentionIdentities(IReadOnlyList<string>? raw)
+    {
+        if (raw is null || raw.Count == 0)
+        {
+            return null;
+        }
+
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string item in raw)
+        {
+            string trimmed = item?.Trim() ?? string.Empty;
+            if (trimmed.Length == 0 || trimmed.Length > MaxMentionIdentityLength)
+            {
+                continue;
+            }
+
+            if (ContainsControlChar(trimmed))
+            {
+                continue;
+            }
+
+            if (seen.Add(trimmed))
+            {
+                result.Add(trimmed);
+                if (result.Count >= MaxMentionIdentities)
+                {
+                    break;
+                }
+            }
+        }
+
+        return result.Count == 0 ? null : result;
+    }
+
+    /// <summary>
+    /// Extracts structured mentions actually present in <paramref name="text"/> to prevent phantom mentions.
+    /// Always forces <c>MentionAll = false</c> when <paramref name="isDirectMessage"/> is <see langword="true"/>.
+    /// </summary>
+    public static (IReadOnlyList<string>? MentionIdentities, bool MentionAll) ExtractMentions(
+        string? text,
+        IEnumerable<string>? candidateIdentities,
+        bool isDirectMessage = false)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return (null, false);
+        }
+
+        bool mentionAll = false;
+        var sortedIdentities = candidateIdentities is null
+            ? []
+            : candidateIdentities
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => id.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .OrderByDescending(id => id.Length)
+                .ThenBy(id => id, StringComparer.Ordinal)
+                .ToArray();
+
+        var found = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        int i = 0;
+        while (i < text.Length)
+        {
+            if (text[i] == '@' && MentionQueryParser.IsValidTriggerBoundary(text, i))
+            {
+                if (!isDirectMessage && TryMatchAllToken(text, i, out int allLen))
+                {
+                    mentionAll = true;
+                    i += allLen;
+                    continue;
+                }
+
+                string? matchedId = TryMatchIdentityToken(text, i, sortedIdentities);
+                if (matchedId is not null)
+                {
+                    if (seen.Add(matchedId) && found.Count < MaxMentionIdentities)
+                    {
+                        found.Add(matchedId);
+                    }
+
+                    i += 1 + matchedId.Length;
+                    continue;
+                }
+            }
+
+            i++;
+        }
+
+        return (found.Count == 0 ? null : found, mentionAll);
+    }
+
+    /// <summary>
+    /// Splits <paramref name="body"/> into contiguous plain-text and structured mention segments.
+    /// Exact text reconstruction invariant is always preserved.
+    /// Only highlights <c>@all</c>/<c>@所有人</c> when <paramref name="mentionAll"/> is <see langword="true"/>.
+    /// </summary>
+    public static IReadOnlyList<MentionSegment> Tokenize(
+        string? body,
+        IReadOnlyList<string>? mentionIdentities,
+        bool mentionAll)
+    {
+        if (string.IsNullOrEmpty(body))
+        {
+            return [];
+        }
+
+        bool hasIds = mentionIdentities is { Count: > 0 };
+        if (!mentionAll && !hasIds)
+        {
+            return [new MentionSegment(MentionSegmentKind.Text, body)];
+        }
+
+        string[] sortedIdentities = hasIds
+            ? mentionIdentities!
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => id.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .OrderByDescending(id => id.Length)
+                .ThenBy(id => id, StringComparer.Ordinal)
+                .ToArray()
+            : [];
+
+        var segments = new List<MentionSegment>();
+        int textStart = 0;
+        int i = 0;
+
+        while (i < body.Length)
+        {
+            if (body[i] == '@' && MentionQueryParser.IsValidTriggerBoundary(body, i))
+            {
+                if (mentionAll && TryMatchAllToken(body, i, out int allLen))
+                {
+                    if (i > textStart)
+                    {
+                        segments.Add(new MentionSegment(MentionSegmentKind.Text, body[textStart..i]));
+                    }
+
+                    segments.Add(new MentionSegment(MentionSegmentKind.All, body[i..(i + allLen)], MentionCandidate.AllIdentity));
+                    i += allLen;
+                    textStart = i;
+                    continue;
+                }
+
+                string? matchedId = TryMatchIdentityToken(body, i, sortedIdentities);
+                if (matchedId is not null)
+                {
+                    if (i > textStart)
+                    {
+                        segments.Add(new MentionSegment(MentionSegmentKind.Text, body[textStart..i]));
+                    }
+
+                    int tokenLen = 1 + matchedId.Length;
+                    segments.Add(new MentionSegment(MentionSegmentKind.User, body[i..(i + tokenLen)], matchedId));
+                    i += tokenLen;
+                    textStart = i;
+                    continue;
+                }
+            }
+
+            i++;
+        }
+
+        if (textStart < body.Length)
+        {
+            segments.Add(new MentionSegment(MentionSegmentKind.Text, body[textStart..]));
+        }
+
+        return segments;
+    }
+
+    private static bool TryMatchAllToken(string text, int atIndex, out int tokenLength)
+    {
+        foreach (string token in AllTokens)
+        {
+            if (text.Length - atIndex >= token.Length
+                && string.Compare(text, atIndex, token, 0, token.Length, StringComparison.OrdinalIgnoreCase) == 0
+                && IsValidTokenEndBoundary(text, atIndex + token.Length))
+            {
+                tokenLength = token.Length;
+                return true;
+            }
+        }
+
+        tokenLength = 0;
+        return false;
+    }
+
+    private static string? TryMatchIdentityToken(string text, int atIndex, string[] sortedIdentities)
+    {
+        int afterAt = atIndex + 1;
+        foreach (string id in sortedIdentities)
+        {
+            if (text.Length - afterAt >= id.Length
+                && string.Compare(text, afterAt, id, 0, id.Length, StringComparison.Ordinal) == 0
+                && IsValidTokenEndBoundary(text, afterAt + id.Length))
+            {
+                return id;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsValidTokenEndBoundary(string text, int endIndex)
+    {
+        if (endIndex >= text.Length)
+        {
+            return true;
+        }
+
+        char next = text[endIndex];
+        return char.IsWhiteSpace(next)
+            || char.IsPunctuation(next)
+            || char.IsSymbol(next)
+            || MentionQueryParser.IsCjkChar(next)
+            || next == '\r'
+            || next == '\n';
+    }
+
+    private static bool ContainsControlChar(string value)
+    {
+        foreach (char c in value)
+        {
+            if (char.IsControl(c))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+}
+
+/// <summary>Pure predicate determining whether a chat message mentions the local user.</summary>
+public static class MentionMatcher
+{
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="msg"/> mentions <paramref name="localIdentity"/>
+    /// or <c>@all</c> (in channels only). Always suppresses self-sent messages, system messages,
+    /// and <c>mention_all</c> on direct messages.
+    /// </summary>
+    public static bool IsMentioningUser(ChatMessage? msg, string? localIdentity) =>
+        IsMentioningUser(msg, localIdentity, msg?.IsDirectMessage == true);
+
+    /// <summary>Overload with explicit direct-message flag.</summary>
+    public static bool IsMentioningUser(ChatMessage? msg, string? localIdentity, bool isDirectMessage)
+    {
+        if (msg is null || msg.IsSystem || string.IsNullOrWhiteSpace(localIdentity))
+        {
+            return false;
+        }
+
+        string local = localIdentity.Trim();
+        if (string.Equals(msg.SenderIdentity?.Trim(), local, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!isDirectMessage && !msg.IsDirectMessage && msg.MentionAll)
+        {
+            return true;
+        }
+
+        if (msg.MentionIdentities is { Count: > 0 } ids)
+        {
+            foreach (string id in ids)
+            {
+                if (string.Equals(id?.Trim(), local, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+}
