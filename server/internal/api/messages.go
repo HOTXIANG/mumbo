@@ -541,12 +541,22 @@ func (s *Server) handleCreateChannelMessage(w http.ResponseWriter, r *http.Reque
 			}
 		}
 		s.publicEvents.PublishMessageCreated(msg, ch.RoomName())
+		var senderProfile ReaderProfile
+		var hasSenderProfile bool
 		prev, prevErr := s.messages.GetReadCursor(authIdentity, ch.ID)
 		if cur, curErr := s.messages.SetReadCursor(authIdentity, ch.ID, msg.ID); curErr != nil {
 			s.logger.Warn("failed to auto-advance sender channel read cursor", "channel_id", ch.ID, "message_id", msg.ID, "error", curErr)
 		} else if prevErr != nil || prev.LastReadMessageID == "" || cur.LastReadSeq > prev.LastReadSeq {
-			cur = s.enrichReadCursor(r.Context(), cur)
+			senderProfile = s.resolveReaderProfile(r.Context(), authIdentity, nil)
+			hasSenderProfile = true
+			applyReaderProfileToCursor(&cur, senderProfile)
 			s.publicEvents.PublishChannelReadCursorUpdated(cur, ch.RoomName())
+		}
+		if s.typing.clearChannelTyping(ch.ID, authIdentity) {
+			if !hasSenderProfile {
+				senderProfile = s.resolveReaderProfile(r.Context(), authIdentity, nil)
+			}
+			s.publicEvents.PublishChannelTypingUpdated(ch.ID, ch.RoomName(), authIdentity, false, nil, senderProfile)
 		}
 		s.eventLog.Record("message_created", ch.ID, map[string]any{
 			"message_id":      msg.ID,
@@ -803,9 +813,18 @@ func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Reques
 		// sender DM cursor auto-advance); never log DM message IDs, previews, peer
 		// identities, or errors to eventLog, auditStore, or slog.
 		s.publicEvents.PublishDirectMessageCreated(msg)
+		var senderProfile ReaderProfile
+		var hasSenderProfile bool
 		if selfCur, advanced, curErr := s.messages.SetDirectReadCursor(authIdentity, peerIdentity, msg.ID); curErr == nil && advanced {
-			rp := s.resolveReaderProfile(r.Context(), authIdentity, nil)
-			s.publicEvents.PublishDirectReadCursorUpdatedWithProfile(authIdentity, peerIdentity, selfCur, rp)
+			senderProfile = s.resolveReaderProfile(r.Context(), authIdentity, nil)
+			hasSenderProfile = true
+			s.publicEvents.PublishDirectReadCursorUpdatedWithProfile(authIdentity, peerIdentity, selfCur, senderProfile)
+		}
+		if s.typing.clearDirectTyping(authIdentity, peerIdentity) {
+			if !hasSenderProfile {
+				senderProfile = s.resolveReaderProfile(r.Context(), authIdentity, nil)
+			}
+			s.publicEvents.PublishDirectTypingUpdated(authIdentity, peerIdentity, false, nil, senderProfile)
 		}
 		writeJSON(w, http.StatusCreated, messageMutationResponse{Message: msg, Deduplicated: false})
 		return

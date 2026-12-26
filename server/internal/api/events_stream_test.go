@@ -1355,3 +1355,347 @@ func TestEventsSSE_PrivateDirectMessageCreatedAndFailClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestEventsSSE_EphemeralTypingUpdatedChannelAndPrivateDM(t *testing.T) {
+	cfg := config.Config{
+		ListenAddr:       ":0",
+		LiveKitURL:       "ws://localhost:7880",
+		LiveKitAPIKey:    testAPIKey,
+		LiveKitAPISecret: testAPISecret,
+		ServerName:       "Mumbo SSE Typing Test",
+		ServerVersion:    "0.1.0",
+		ProtocolVersion:  "1",
+		TokenTTL:         time.Hour,
+	}
+	store := channel.NewStore()
+	ch, err := store.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "Lobby"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgStore := message.NewMemoryStore()
+	profStore := profile.NewMemoryProfileStore()
+	aliceDisplay := "Alice Typer"
+	if _, err := profStore.Patch(context.Background(), "alice", profile.PatchInput{DisplayName: &aliceDisplay}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := profStore.SetAvatarMeta(context.Background(), "alice", profile.AvatarMeta{
+		UserID:      "alice",
+		ContentType: "image/png",
+		ETag:        "typing-etag-alice",
+		SizeBytes:   16,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	hub := NewPublicEventHub(64)
+	evLog := events.NewLog(128)
+	auditStore := audit.NewMemoryStore()
+	var logBuf lockedBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler := NewHandlerWithOptions(cfg, store, minter, minter, logger,
+		WithMessageStore(msgStore),
+		WithProfileStore(profStore),
+		WithPublicEventHub(hub),
+		WithEventLog(evLog),
+		WithAuditStore(auditStore),
+		WithSSEHeartbeat(50*time.Millisecond),
+	)
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	aliceAuth := mintBearerForTest(t, minter, "alice", ch.RoomName())
+	bobAuth := mintBearerForTest(t, minter, "bob", ch.RoomName())
+	charlieAuth := mintBearerForTest(t, minter, "charlie", ch.RoomName())
+
+	// 1. Disallowed from public replayable event types and rejected by Publish().
+	if isAllowedPublicEventType(PublicEventTypingUpdated) {
+		t.Fatalf("isAllowedPublicEventType(%q) must be false", PublicEventTypingUpdated)
+	}
+	beforeNextID := hub.nextID
+	beforeItems := len(hub.items)
+	for _, bad := range []PublicEvent{
+		{
+			Type:      PublicEventTypingUpdated,
+			ChannelID: ch.ID,
+			Identity:  "alice",
+			Typing: &TypingUpdatedPayload{
+				Scope:     "channel",
+				Identity:  "alice",
+				ChannelID: ch.ID,
+				IsTyping:  true,
+			},
+		},
+		{
+			Type:     PublicEventTypingUpdated,
+			Identity: "alice",
+			Typing: &TypingUpdatedPayload{
+				Scope:        "direct",
+				Identity:     "alice",
+				PeerIdentity: "bob",
+				IsTyping:     true,
+			},
+		},
+		{
+			// Even if someone passes an allowed event type with non-nil Typing payload, fail closed.
+			Type:      PublicEventChannelUpdated,
+			ChannelID: ch.ID,
+			Typing: &TypingUpdatedPayload{
+				Scope:     "channel",
+				Identity:  "alice",
+				ChannelID: ch.ID,
+				IsTyping:  true,
+			},
+		},
+	} {
+		if got := hub.Publish(bad); got.ID != 0 {
+			t.Fatalf("Publish accepted forbidden typing event %+v -> %+v", bad, got)
+		}
+	}
+	if hub.nextID != beforeNextID || len(hub.items) != beforeItems {
+		t.Fatalf("Publish mutated hub state on rejected typing events: nextID %d->%d items %d->%d",
+			beforeNextID, hub.nextID, beforeItems, len(hub.items))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	// Subscribe 4 SSE clients filtered to typing_updated (and verify a non-typing subscriber ignores typing_updated).
+	unauthFrames, unauthComments, unauthDone, unauthResp := startSSEReaderWithAuth(ctx, t, ts.URL+"/api/v1/events?types=typing_updated", "", "")
+	defer func() { _ = unauthResp.Body.Close() }()
+	aliceFrames, aliceComments, aliceDone, aliceResp := startSSEReaderWithAuth(ctx, t, ts.URL+"/api/v1/events?types=typing_updated", "", aliceAuth)
+	defer func() { _ = aliceResp.Body.Close() }()
+	bobFrames, bobComments, bobDone, bobResp := startSSEReaderWithAuth(ctx, t, ts.URL+"/api/v1/events?types=typing_updated", "", bobAuth)
+	defer func() { _ = bobResp.Body.Close() }()
+	charlieFrames, charlieComments, charlieDone, charlieResp := startSSEReaderWithAuth(ctx, t, ts.URL+"/api/v1/events?types=typing_updated", "", charlieAuth)
+	defer func() { _ = charlieResp.Body.Close() }()
+	otherFrames, otherComments, otherDone, otherResp := startSSEReaderWithAuth(ctx, t, ts.URL+"/api/v1/events?types=channel_updated", "", "")
+	defer func() { _ = otherResp.Body.Close() }()
+
+	waitForSSEComment(t, unauthComments, ": connected")
+	waitForSSEComment(t, aliceComments, ": connected")
+	waitForSSEComment(t, bobComments, ": connected")
+	waitForSSEComment(t, charlieComments, ": connected")
+	waitForSSEComment(t, otherComments, ": connected")
+
+	// 2. Channel typing indicator -> delivered to all typing_updated subscribers with NO id: line and JSON id == 0.
+	chTypingReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/channels/"+ch.ID+"/typing", strings.NewReader(`{}`))
+	chTypingReq.Header.Set("Authorization", aliceAuth)
+	chTypingResp, err := http.DefaultClient.Do(chTypingReq)
+	if err != nil || chTypingResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST channel typing failed: resp=%v err=%v", chTypingResp, err)
+	}
+	_ = chTypingResp.Body.Close()
+
+	chFrame := waitForSSEFrame(t, unauthFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventTypingUpdated && strings.Contains(f.data, `"scope":"channel"`)
+	}, "channel typing_updated start")
+	if chFrame.id != "" {
+		t.Fatalf("channel typing_updated must omit SSE id: line, got %q", chFrame.id)
+	}
+	var chEv PublicEvent
+	if err := json.Unmarshal([]byte(chFrame.data), &chEv); err != nil {
+		t.Fatalf("unmarshal channel typing_updated: %v", err)
+	}
+	if chEv.ID != 0 || chEv.Typing == nil || !chEv.Typing.IsTyping || chEv.Typing.ExpiresAt == nil ||
+		chEv.Typing.DisplayName != "Alice Typer" || !chEv.Typing.HasAvatar || chEv.Typing.AvatarETag != "typing-etag-alice" {
+		t.Fatalf("unexpected channel typing_updated event: %+v", chEv)
+	}
+	if hub.nextID != beforeNextID || len(hub.items) != beforeItems {
+		t.Fatalf("channel typing_updated mutated hub buffer: nextID %d->%d items %d->%d",
+			beforeNextID, hub.nextID, beforeItems, len(hub.items))
+	}
+
+	// Verify channel message send immediately auto-clears typing and emits is_typing:false.
+	chMsgBody := `{"client_msg_id":"` + uuidForTest(701) + `","body":"hello room"}`
+	sendChMsg := func() int {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/channels/"+ch.ID+"/messages", strings.NewReader(chMsgBody))
+		req.Header.Set("Authorization", aliceAuth)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := sendChMsg(); code != http.StatusCreated {
+		t.Fatalf("send channel message status=%d want 201", code)
+	}
+	chStopFrame := waitForSSEFrame(t, unauthFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventTypingUpdated && strings.Contains(f.data, `"scope":"channel"`) && strings.Contains(f.data, `"is_typing":false`)
+	}, "channel typing_updated auto-clear")
+	if chStopFrame.id != "" {
+		t.Fatalf("channel typing_updated stop must omit SSE id: line, got %q", chStopFrame.id)
+	}
+	var chStopEv PublicEvent
+	if err := json.Unmarshal([]byte(chStopFrame.data), &chStopEv); err != nil {
+		t.Fatal(err)
+	}
+	if chStopEv.ID != 0 || chStopEv.Typing == nil || chStopEv.Typing.IsTyping || chStopEv.Typing.ExpiresAt != nil {
+		t.Fatalf("unexpected channel typing_updated stop event: %+v", chStopEv)
+	}
+
+	// Deduplicated retry must NOT emit another typing stop event.
+	if code := sendChMsg(); code != http.StatusOK {
+		t.Fatalf("deduplicated channel message status=%d want 200", code)
+	}
+
+	// Channel message advanced public hub.nextID (message_created + read_cursor_updated); record baseline before DM typing.
+	afterChNextID := hub.nextID
+	afterChItems := len(hub.items)
+
+	// 3. Direct typing indicator -> ONLY alice and bob receive it, NO id: line, id == 0, ZERO hub mutation.
+	dmTypingReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/direct-messages/bob/typing", nil)
+	dmTypingReq.Header.Set("Authorization", aliceAuth)
+	dmTypingResp, err := http.DefaultClient.Do(dmTypingReq)
+	if err != nil || dmTypingResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST DM typing failed: resp=%v err=%v", dmTypingResp, err)
+	}
+	if cc := dmTypingResp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("DM typing missing Cache-Control: no-store, got %q", cc)
+	}
+	_ = dmTypingResp.Body.Close()
+
+	aliceDMStart := waitForSSEFrame(t, aliceFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventTypingUpdated && strings.Contains(f.data, `"scope":"direct"`) && strings.Contains(f.data, `"is_typing":true`)
+	}, "alice DM typing start")
+	bobDMStart := waitForSSEFrame(t, bobFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventTypingUpdated && strings.Contains(f.data, `"scope":"direct"`) && strings.Contains(f.data, `"is_typing":true`)
+	}, "bob DM typing start")
+	if aliceDMStart.id != "" || bobDMStart.id != "" {
+		t.Fatalf("DM typing_updated must omit SSE id: line: alice=%q bob=%q", aliceDMStart.id, bobDMStart.id)
+	}
+	var dmStartEv PublicEvent
+	if err := json.Unmarshal([]byte(bobDMStart.data), &dmStartEv); err != nil {
+		t.Fatal(err)
+	}
+	if dmStartEv.ID != 0 || dmStartEv.Typing == nil || dmStartEv.Typing.Scope != "direct" ||
+		dmStartEv.Typing.Identity != "alice" || dmStartEv.Typing.PeerIdentity != "bob" ||
+		!dmStartEv.Typing.IsTyping || dmStartEv.Typing.ExpiresAt == nil ||
+		dmStartEv.Typing.DisplayName != "Alice Typer" || !dmStartEv.Typing.HasAvatar || dmStartEv.Typing.AvatarETag != "typing-etag-alice" {
+		t.Fatalf("unexpected DM typing_updated start event: %+v", dmStartEv)
+	}
+	if hub.nextID != afterChNextID || len(hub.items) != afterChItems {
+		t.Fatalf("DM typing_updated mutated hub buffer: nextID %d->%d items %d->%d",
+			afterChNextID, hub.nextID, afterChItems, len(hub.items))
+	}
+
+	// Sending a non-duplicate DM auto-clears typing and emits is_typing:false exclusively to alice & bob.
+	dmMsgBody := `{"client_msg_id":"` + uuidForTest(702) + `","body":"secret dm typing stop"}`
+	sendDM := func() int {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/direct-messages/bob", strings.NewReader(dmMsgBody))
+		req.Header.Set("Authorization", aliceAuth)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := sendDM(); code != http.StatusCreated {
+		t.Fatalf("send DM status=%d want 201", code)
+	}
+	aliceDMStop := waitForSSEFrame(t, aliceFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventTypingUpdated && strings.Contains(f.data, `"scope":"direct"`) && strings.Contains(f.data, `"is_typing":false`)
+	}, "alice DM typing auto-clear")
+	bobDMStop := waitForSSEFrame(t, bobFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventTypingUpdated && strings.Contains(f.data, `"scope":"direct"`) && strings.Contains(f.data, `"is_typing":false`)
+	}, "bob DM typing auto-clear")
+	if aliceDMStop.id != "" || bobDMStop.id != "" {
+		t.Fatalf("DM typing_updated stop must omit SSE id: line: alice=%q bob=%q", aliceDMStop.id, bobDMStop.id)
+	}
+
+	// Deduplicated DM retry must NOT emit another stop event.
+	if code := sendDM(); code != http.StatusOK {
+		t.Fatalf("deduplicated DM status=%d want 200", code)
+	}
+	if hub.nextID != afterChNextID || len(hub.items) != afterChItems {
+		t.Fatalf("DM send/typing mutated public hub buffer: nextID %d->%d items %d->%d",
+			afterChNextID, hub.nextID, afterChItems, len(hub.items))
+	}
+
+	// Verify unauth, charlie, and wrong-type filter subscriber received zero unexpected typing frames.
+	drainCheck := func(name string, ch <-chan parsedSSEFrame, forbid func(parsedSSEFrame) bool) {
+		timer := time.NewTimer(150 * time.Millisecond)
+		defer timer.Stop()
+		for {
+			select {
+			case f := <-ch:
+				if forbid(f) {
+					t.Fatalf("%s SSE received forbidden frame: %+v", name, f)
+				}
+			case <-timer.C:
+				return
+			}
+		}
+	}
+	isDirectOrDup := func(f parsedSSEFrame) bool {
+		return strings.Contains(f.data, `"scope":"direct"`)
+	}
+	drainCheck("unauth", unauthFrames, func(f parsedSSEFrame) bool {
+		return isDirectOrDup(f) || (f.event == PublicEventTypingUpdated && strings.Contains(f.data, `"is_typing":false`))
+	})
+	drainCheck("charlie", charlieFrames, isDirectOrDup)
+	drainCheck("types=channel_updated", otherFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventTypingUpdated
+	})
+	drainCheck("alice-dup-stop", aliceFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventTypingUpdated
+	})
+	drainCheck("bob-dup-stop", bobFrames, func(f parsedSSEFrame) bool {
+		return f.event == PublicEventTypingUpdated
+	})
+
+	// Replay check: Last-Event-ID: 0 must NEVER include typing_updated.
+	replayed, _, rSub := hub.subscribeWithReplay(0, 16, []string{PublicEventTypingUpdated})
+	rSub.close()
+	if len(replayed) != 0 {
+		t.Fatalf("Last-Event-ID replay leaked typing_updated: %+v", replayed)
+	}
+
+	cancel()
+	_ = unauthResp.Body.Close()
+	_ = aliceResp.Body.Close()
+	_ = bobResp.Body.Close()
+	_ = charlieResp.Body.Close()
+	_ = otherResp.Body.Close()
+	<-unauthDone
+	<-aliceDone
+	<-bobDone
+	<-charlieDone
+	<-otherDone
+
+	// Confirm zero DM typing leakage in eventLog, auditStore, or handler slog output
+	// (loggingMiddleware emits generic msg="http request" access lines and is out of scope).
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		if line == "" || strings.Contains(line, `msg="http request"`) {
+			continue
+		}
+		if strings.Contains(line, "direct_typing") || strings.Contains(line, "typing_updated") || strings.Contains(line, "bob") || strings.Contains(line, "alice") || strings.Contains(line, "is_typing") {
+			t.Fatalf("slog leaked DM typing details: %s", line)
+		}
+	}
+	if strings.Contains(logBuf.String(), "direct_typing") || strings.Contains(logBuf.String(), "typing_updated") || strings.Contains(logBuf.String(), "is_typing") {
+		t.Fatalf("slog leaked DM typing state: %s", logBuf.String())
+	}
+	for _, entry := range evLog.List("", 200) {
+		raw, _ := json.Marshal(entry)
+		if strings.Contains(string(raw), "typing") || strings.Contains(string(raw), "bob") {
+			t.Fatalf("eventLog leaked DM typing details: %s", raw)
+		}
+	}
+	auditPage, err := auditStore.Query(context.Background(), audit.Query{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range auditPage.Entries {
+		raw, _ := json.Marshal(entry)
+		if strings.Contains(string(raw), "typing") || strings.Contains(string(raw), "bob") {
+			t.Fatalf("auditStore leaked DM typing details: %s", raw)
+		}
+	}
+}

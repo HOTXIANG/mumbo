@@ -37,6 +37,7 @@ const (
 	PublicEventLiveStreamUpdated    = "live_stream_updated"
 	PublicEventLiveStreamEnded      = "live_stream_ended"
 	PublicEventReadCursorUpdated    = "read_cursor_updated"
+	PublicEventTypingUpdated        = "typing_updated"
 )
 
 // ReaderProfile holds optional API-resolved reader profile metadata attached to
@@ -62,12 +63,27 @@ type ReadCursorUpdatedPayload struct {
 	AvatarETag        string    `json:"avatar_etag,omitempty"`
 }
 
+// TypingUpdatedPayload is emitted inside strictly ephemeral typing_updated SSE events.
+type TypingUpdatedPayload struct {
+	Scope        string     `json:"scope"` // "channel" | "direct"
+	Identity     string     `json:"identity"`
+	ChannelID    string     `json:"channel_id,omitempty"`
+	PeerIdentity string     `json:"peer_identity,omitempty"`
+	IsTyping     bool       `json:"is_typing"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+	DisplayName  string     `json:"display_name,omitempty"`
+	HasAvatar    bool       `json:"has_avatar,omitempty"`
+	AvatarETag   string     `json:"avatar_etag,omitempty"`
+}
+
 // PublicEvent is the JSON payload emitted for each Server-Sent Event frame on
 // GET /api/v1/events. It intentionally contains only public channel metadata,
 // public channel/tree messages, participant presence snapshots, sanitized
-// live stream metadata, and read cursor updates (direct messages and direct
-// read cursors are only delivered privately to authenticated DM participants
-// and never enter the ring buffer; never secrets, JWTs, stream keys, WHIP
+// live stream metadata, and read cursor updates (direct messages, direct
+// read cursors, and all typing_updated events are strictly ephemeral, never
+// enter the ring buffer, and private DM variants are only delivered to
+// authenticated DM participants; never secrets, JWTs, stream keys, WHIP
 // URLs, or admin telemetry).
 type PublicEvent struct {
 	ID           uint64                    `json:"id"`
@@ -82,6 +98,7 @@ type PublicEvent struct {
 	Message      *message.Message          `json:"message,omitempty"`
 	LiveStream   *presence.LiveStream      `json:"live_stream,omitempty"`
 	ReadCursor   *ReadCursorUpdatedPayload `json:"read_cursor,omitempty"`
+	Typing       *TypingUpdatedPayload     `json:"typing,omitempty"`
 }
 
 type publicEventSub struct {
@@ -163,14 +180,17 @@ func (h *PublicEventHub) Publish(ev PublicEvent) PublicEvent {
 		return PublicEvent{}
 	}
 	ev.Type = sanitizeSSEField(ev.Type)
-	if ev.Type == PublicEventDirectMessageCreated || !isAllowedPublicEventType(ev.Type) {
+	if ev.Type == PublicEventDirectMessageCreated || ev.Type == PublicEventTypingUpdated || !isAllowedPublicEventType(ev.Type) {
 		return PublicEvent{}
 	}
-	// Fail closed: private direct messages and direct read cursors must never enter the public SSE hub.
+	// Fail closed: private direct messages, direct read cursors, and ephemeral typing updates must never enter the public SSE hub.
 	if ev.Message != nil && (ev.Message.Scope == message.ScopeDirect || ev.Message.RecipientIdentity != "") {
 		return PublicEvent{}
 	}
 	if ev.ReadCursor != nil && (ev.ReadCursor.Scope == "direct" || ev.ReadCursor.PeerIdentity != "") {
+		return PublicEvent{}
+	}
+	if ev.Typing != nil {
 		return PublicEvent{}
 	}
 
@@ -427,6 +447,118 @@ func (h *PublicEventHub) PublishDirectReadCursorUpdatedWithProfile(readerIdentit
 		},
 	}
 	h.deliverPrivateEvent(ev, readerIdentity, peerIdentity)
+}
+
+// PublishChannelTypingUpdated delivers an ephemeral channel typing_updated event
+// (ID: 0, SSE id: line omitted) to all matching SSE subscribers. It never writes
+// to the ring buffer, never increments nextID, and never logs.
+func (h *PublicEventHub) PublishChannelTypingUpdated(channelID, roomName, identity string, isTyping bool, expiresAt *time.Time, profile ReaderProfile) {
+	if h == nil {
+		return
+	}
+	chID := strings.TrimSpace(channelID)
+	id := strings.TrimSpace(identity)
+	if chID == "" || id == "" {
+		return
+	}
+	updatedAt := h.now()
+	var expCopy *time.Time
+	if isTyping && expiresAt != nil {
+		v := expiresAt.UTC()
+		expCopy = &v
+	}
+	avatarETag := ""
+	if profile.HasAvatar {
+		avatarETag = profile.AvatarETag
+	}
+	ev := PublicEvent{
+		ID:        0,
+		Timestamp: updatedAt,
+		Type:      PublicEventTypingUpdated,
+		ChannelID: chID,
+		RoomName:  roomName,
+		Identity:  id,
+		Typing: &TypingUpdatedPayload{
+			Scope:       "channel",
+			Identity:    id,
+			ChannelID:   chID,
+			IsTyping:    isTyping,
+			ExpiresAt:   expCopy,
+			UpdatedAt:   updatedAt,
+			DisplayName: profile.DisplayName,
+			HasAvatar:   profile.HasAvatar,
+			AvatarETag:  avatarETag,
+		},
+	}
+	h.deliverEphemeralPublicEvent(ev)
+}
+
+// PublishDirectTypingUpdated delivers an ephemeral direct typing_updated event
+// (ID: 0, SSE id: line omitted) exclusively to authenticated SSE subscribers of
+// senderIdentity and peerIdentity. It never writes to the ring buffer, never
+// increments nextID, and never logs.
+func (h *PublicEventHub) PublishDirectTypingUpdated(senderIdentity, peerIdentity string, isTyping bool, expiresAt *time.Time, profile ReaderProfile) {
+	if h == nil {
+		return
+	}
+	sender := strings.TrimSpace(senderIdentity)
+	peer := strings.TrimSpace(peerIdentity)
+	if sender == "" || peer == "" {
+		return
+	}
+	updatedAt := h.now()
+	var expCopy *time.Time
+	if isTyping && expiresAt != nil {
+		v := expiresAt.UTC()
+		expCopy = &v
+	}
+	avatarETag := ""
+	if profile.HasAvatar {
+		avatarETag = profile.AvatarETag
+	}
+	ev := PublicEvent{
+		ID:        0,
+		Timestamp: updatedAt,
+		Type:      PublicEventTypingUpdated,
+		Identity:  sender,
+		Typing: &TypingUpdatedPayload{
+			Scope:        "direct",
+			Identity:     sender,
+			PeerIdentity: peer,
+			IsTyping:     isTyping,
+			ExpiresAt:    expCopy,
+			UpdatedAt:    updatedAt,
+			DisplayName:  profile.DisplayName,
+			HasAvatar:    profile.HasAvatar,
+			AvatarETag:   avatarETag,
+		},
+	}
+	h.deliverPrivateEvent(ev, sender, peer)
+}
+
+func (h *PublicEventHub) deliverEphemeralPublicEvent(ev PublicEvent) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	for sub := range h.subs {
+		if !sub.matches(ev.Type) {
+			continue
+		}
+		select {
+		case sub.ch <- clonePublicEvent(ev):
+		default:
+			select {
+			case <-sub.ch:
+				sub.dropped.Add(1)
+			default:
+			}
+			select {
+			case sub.ch <- clonePublicEvent(ev):
+			default:
+				sub.dropped.Add(1)
+			}
+		}
+	}
 }
 
 func (h *PublicEventHub) deliverPrivateEvent(ev PublicEvent, identityA, identityB string) {
@@ -688,6 +820,14 @@ func clonePublicEvent(ev PublicEvent) PublicEvent {
 	if ev.ReadCursor != nil {
 		rc := *ev.ReadCursor
 		ev.ReadCursor = &rc
+	}
+	if ev.Typing != nil {
+		tp := *ev.Typing
+		if tp.ExpiresAt != nil {
+			v := tp.ExpiresAt.UTC()
+			tp.ExpiresAt = &v
+		}
+		ev.Typing = &tp
 	}
 	return ev
 }
