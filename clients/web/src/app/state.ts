@@ -11,6 +11,7 @@ import type {
   Channel,
   ChannelMessageDTO,
   ChannelNode,
+  DirectConversation,
   DirectReadCursor,
   LiveStream,
   LiveStreamPreset,
@@ -28,6 +29,7 @@ import type {
   WebConnectionState,
 } from "../index.ts";
 import { redactSecretsFromError, sanitizeLiveStream, validateAttachmentIds } from "../index.ts";
+import { sanitizeMentionIdentities } from "../attachments.ts";
 import type { WebTransmitMode } from "../session.ts";
 import { buildChannelTree, filterChannelTree } from "../index.ts";
 import {
@@ -274,6 +276,8 @@ export interface ChatMessageEntry {
   senderName: string;
   body: string;
   attachmentIds?: string[];
+  mentionIdentities?: string[];
+  mentionAll?: boolean;
   sentAtIso: string;
   status: ChatDeliveryStatus;
   errorMessage?: string;
@@ -344,11 +348,18 @@ export interface WebAppViewState {
   collapsedChannelIds: string[];
   messagesByChannel: Record<string, ChatMessageEntry[]>;
   directMessagesByPeer: Record<string, ChatMessageEntry[]>;
+  directConversations: DirectConversation[];
+  activeDirectPeer: string | null;
+  activeDirectPeerDisplayName: string | null;
+  directSectionCollapsed: boolean;
   readCursorsByChannel: Record<string, ReadCursor[]>;
   directReadCursorsByPeer: Record<string, DirectReadCursor>;
   directPeerReceiptsByPeer: Record<string, PeerReadReceipt>;
   unreadCountByChannel: Record<string, number>;
+  mentionUnreadCountByChannel: Record<string, number>;
   unreadCountByPeer: Record<string, number>;
+  ignoredIdentities: string[];
+  notifyChatMention: boolean;
   socialAliasesByIdentity?: Record<string, string>;
   typingParticipantsByChannel?: Record<string, string[]>;
   attachmentsById: Record<string, Attachment>;
@@ -729,11 +740,18 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   collapsedChannelIds: [],
   messagesByChannel: {},
   directMessagesByPeer: {},
+  directConversations: [],
+  activeDirectPeer: null,
+  activeDirectPeerDisplayName: null,
+  directSectionCollapsed: false,
   readCursorsByChannel: {},
   directReadCursorsByPeer: {},
   directPeerReceiptsByPeer: {},
   unreadCountByChannel: {},
+  mentionUnreadCountByChannel: {},
   unreadCountByPeer: {},
+  ignoredIdentities: [],
+  notifyChatMention: true,
   attachmentsById: {},
   originalDownloadStatesById: {},
   attachmentCacheEpoch: 0,
@@ -1030,6 +1048,9 @@ export function dtoToChatMessageEntry(
 ): ChatMessageEntry {
   const channelId = dto.channel_id || fallbackChannelId || "";
   const isDirect = dto.scope === "direct";
+  const mentions = dto.mention_identities
+    ? sanitizeMentionIdentities(dto.mention_identities)
+    : [];
   return {
     id: dto.id,
     channelId,
@@ -1040,6 +1061,8 @@ export function dtoToChatMessageEntry(
     ...(dto.attachment_ids && dto.attachment_ids.length > 0
       ? { attachmentIds: validateAttachmentIds(dto.attachment_ids) }
       : {}),
+    ...(mentions.length > 0 ? { mentionIdentities: mentions } : {}),
+    ...(!isDirect && dto.mention_all === true ? { mentionAll: true } : {}),
     sentAtIso: dto.created_at || new Date().toISOString(),
     status: "sent",
     ...(isDirect ? { variant: "pm" as const } : {}),
@@ -2110,11 +2133,13 @@ export function applyPublicEvent(
   participants: readonly PresenceParticipant[],
   event: PublicEvent,
   liveStreamsByChannel?: Readonly<Record<string, LiveStream[]>>,
+  localIdentity?: string | null,
 ): {
   channels: Channel[];
   participants: PresenceParticipant[];
   liveStreamsByChannel?: Record<string, LiveStream[]>;
   messageCreated?: { channelId: string; entry: ChatMessageEntry };
+  directMessageCreated?: { peerIdentity: string; entry: ChatMessageEntry };
   readCursorUpdated?: ReadCursorUpdatedPayload;
   systemNotice?: string;
 } {
@@ -2201,13 +2226,34 @@ export function applyPublicEvent(
     }
     case "message_created": {
       const msg = event.message;
+      const isDirectLeak =
+        !msg ||
+        msg.scope === "direct" ||
+        (typeof msg.recipient_identity === "string" && msg.recipient_identity.trim().length > 0);
       const channelId = event.channel_id ?? msg?.channel_id ?? "";
       return {
         channels: [...channels],
         participants: [...participants],
         ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
-        ...(msg && channelId
+        ...(!isDirectLeak && channelId
           ? { messageCreated: { channelId, entry: dtoToChatMessageEntry(msg, channelId) } }
+          : {}),
+      };
+    }
+    case "direct_message_created": {
+      const msg = event.message;
+      const peerIdentity = resolveDirectPeerIdentity(msg, localIdentity);
+      return {
+        channels: [...channels],
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        ...(msg && peerIdentity
+          ? {
+              directMessageCreated: {
+                peerIdentity,
+                entry: dtoToChatMessageEntry({ ...msg, mention_all: undefined }),
+              },
+            }
           : {}),
       };
     }
@@ -2929,4 +2975,800 @@ export function describeMoveError(
     }
   }
   return safeMessage ? `Move failed: ${safeMessage}` : "Move failed.";
+}
+
+// ============================================================================
+// Mentions (`@user` / `@all`) & Dedicated 1:1 Direct Messaging (#575)
+// Benchmark: docs/ui-reference/mentions-and-direct-messages/README.md
+// ============================================================================
+
+export const MENTION_UI_STYLE = Object.freeze({
+  popoverCornerRadius: 14,
+  popoverRowHeight: 40,
+  popoverMaxVisibleRows: 6,
+  popoverMaxHeight: 252,
+  popoverAvatarSize: 24,
+  popoverBottomSpacing: 6,
+  pillCornerRadius: 6,
+  highlightAccentBarWidth: 3,
+  sidebarBadgeSize: 18,
+  sidebarBadgeFontSize: 10,
+});
+
+export const DIRECT_MESSAGE_UI_STYLE = Object.freeze({
+  sectionHeaderHeight: 28,
+  rowCornerRadius: 10,
+  rowAvatarSize: 32,
+  headerAvatarSize: 30,
+  headerHeight: 52,
+  onlineDotSize: 8,
+  badgeSize: 18,
+  pickerWidth: 280,
+  pickerMaxHeight: 340,
+  pickerAvatarSize: 28,
+  pickerRowHeight: 44,
+  backButtonHeight: 28,
+  emptyStateAvatarSize: 56,
+});
+
+export const MENTION_PREFS_STORAGE_KEY = "mumbo.web.mention_prefs.v1";
+
+export interface PersistedMentionPreferences {
+  notifyChatMention: boolean;
+  ignoredIdentities: string[];
+}
+
+/**
+ * Loads ONLY notification preference (`notifyChatMention`) and `ignoredIdentities`.
+ * NEVER reads or persists DM messages, previews, peer lists, or bearer tokens.
+ */
+export function loadMentionPreferences(
+  storage: StorageLike | null = resolveDefaultStorage(),
+): PersistedMentionPreferences {
+  const defaults: PersistedMentionPreferences = {
+    notifyChatMention: true,
+    ignoredIdentities: [],
+  };
+  if (!storage) return defaults;
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(MENTION_PREFS_STORAGE_KEY);
+  } catch {
+    return defaults;
+  }
+  if (!raw) return defaults;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PersistedMentionPreferences>;
+    return {
+      notifyChatMention:
+        typeof parsed.notifyChatMention === "boolean" ? parsed.notifyChatMention : true,
+      ignoredIdentities: Array.isArray(parsed.ignoredIdentities)
+        ? sanitizeMentionIdentities(parsed.ignoredIdentities, 200)
+        : [],
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+/**
+ * Persists strictly `{ notifyChatMention, ignoredIdentities }` — never DM data or tokens.
+ */
+export function saveMentionPreferences(
+  prefs: PersistedMentionPreferences,
+  storage: StorageLike | null = resolveDefaultStorage(),
+): void {
+  if (!storage) return;
+  const payload: PersistedMentionPreferences = {
+    notifyChatMention: Boolean(prefs.notifyChatMention),
+    ignoredIdentities: sanitizeMentionIdentities(prefs.ignoredIdentities, 200),
+  };
+  try {
+    storage.setItem(MENTION_PREFS_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota / privacy mode errors.
+  }
+}
+
+export interface MentionLabels {
+  allLabel: string;
+  allSubtitle: string;
+  chatMentionToggle: string;
+  eventNotificationsTitle: string;
+  suggestionsLabel: string;
+  mentionEveryoneAria: string;
+  inChannelHint: string;
+  unreadMentionsAria: (count: number) => string;
+  messageAction: string;
+  directMessageAction: string;
+  audioAction: string;
+  bioLabel: string;
+}
+
+export function getMentionLabels(locale: string): MentionLabels {
+  const isZh = locale.toLowerCase().startsWith("zh");
+  if (isZh) {
+    return {
+      allLabel: "@所有人",
+      allSubtitle: "通知频道内所有人",
+      chatMentionToggle: "提及我",
+      eventNotificationsTitle: "事件通知",
+      suggestionsLabel: "提及建议",
+      mentionEveryoneAria: "提及所有人（@所有人）",
+      inChannelHint: "当前频道",
+      unreadMentionsAria: (count) =>
+        count === 1 ? "1 条提及未读" : `${count} 条提及未读`,
+      messageAction: "私聊",
+      directMessageAction: "私聊",
+      audioAction: "音频",
+      bioLabel: "简介",
+    };
+  }
+  return {
+    allLabel: "@all",
+    allSubtitle: "Notify everyone in channel",
+    chatMentionToggle: "Chat mention",
+    eventNotificationsTitle: "Event Notifications",
+    suggestionsLabel: "Mention suggestions",
+    mentionEveryoneAria: "Mention everyone (@all)",
+    inChannelHint: "In channel",
+    unreadMentionsAria: (count) =>
+      count === 1 ? "1 unread mention" : `${count} unread mentions`,
+    messageAction: "Message",
+    directMessageAction: "Direct Message",
+    audioAction: "Audio",
+    bioLabel: "Bio",
+  };
+}
+
+export interface DirectMessageLabels {
+  sectionTitle: string;
+  newDirectMessage: string;
+  searchPeoplePlaceholder: string;
+  emptyInbox: string;
+  noMatchingPeople: string;
+  backToChannel: (channelName: string) => string;
+  backToChannelHint: string;
+  startConversation: (peerName: string) => string;
+  privateNotice: (peerName: string) => string;
+  dmFooterPrivacy: (peerName: string) => string;
+  messagePlaceholder: (peerName: string) => string;
+  youPrefix: (preview: string) => string;
+  imagePreviewFallback: string;
+  online: string;
+  offline: string;
+  ignored: string;
+  ignoreUser: string;
+  unignoreUser: string;
+  unreadDirectAria: (count: number) => string;
+  expandSection: string;
+  collapseSection: string;
+}
+
+export function getDirectMessageLabels(locale: string): DirectMessageLabels {
+  const isZh = locale.toLowerCase().startsWith("zh");
+  if (isZh) {
+    return {
+      sectionTitle: "私信",
+      newDirectMessage: "发起私信",
+      searchPeoplePlaceholder: "搜索成员…",
+      emptyInbox: "暂无私信会话",
+      noMatchingPeople: "未找到匹配的成员",
+      backToChannel: (channelName) => `返回 #${channelName}`,
+      backToChannelHint: "返回频道",
+      startConversation: (peerName) => `开始与 ${peerName} 对话`,
+      privateNotice: (peerName) => `仅你与 ${peerName} 可见此私信会话。`,
+      dmFooterPrivacy: (peerName) => `仅你与 ${peerName} 可见此私信会话，已禁用 @所有人。`,
+      messagePlaceholder: (peerName) => `发消息给 ${peerName}…`,
+      youPrefix: (preview) => `你：${preview}`,
+      imagePreviewFallback: "[图片]",
+      online: "在线",
+      offline: "离线",
+      ignored: "已忽略",
+      ignoreUser: "忽略此用户",
+      unignoreUser: "取消忽略",
+      unreadDirectAria: (count) =>
+        count === 1 ? "1 条未读私信" : `${count} 条未读私信`,
+      expandSection: "展开私信",
+      collapseSection: "收起私信",
+    };
+  }
+  return {
+    sectionTitle: "Direct Messages",
+    newDirectMessage: "New Direct Message",
+    searchPeoplePlaceholder: "Search people…",
+    emptyInbox: "No direct messages yet",
+    noMatchingPeople: "No matching people",
+    backToChannel: (channelName) => `Back to #${channelName}`,
+    backToChannelHint: "Back to channel",
+    startConversation: (peerName) => `Start a conversation with ${peerName}`,
+    privateNotice: (peerName) => `Messages are private between you and ${peerName}.`,
+    dmFooterPrivacy: (peerName) =>
+      `Direct messages are private between you and ${peerName}. @all is disabled.`,
+    messagePlaceholder: (peerName) => `Message ${peerName}...`,
+    youPrefix: (preview) => `You: ${preview}`,
+    imagePreviewFallback: "[Image]",
+    online: "Online",
+    offline: "Offline",
+    ignored: "Ignored",
+    ignoreUser: "Ignore User",
+    unignoreUser: "Unignore User",
+    unreadDirectAria: (count) =>
+      count === 1 ? "1 unread direct message" : `${count} unread direct messages`,
+    expandSection: "Open direct messages",
+    collapseSection: "Collapse direct messages",
+  };
+}
+
+/**
+ * Strict fail-closed bidirectional participant authorization check for private
+ * `direct_message_created` SSE events.
+ */
+export function isAuthorizedDirectMessageEvent(
+  msg: ChannelMessageDTO | null | undefined,
+  localIdentity: string | null | undefined,
+): boolean {
+  if (!msg || msg.scope !== "direct") return false;
+  const local = typeof localIdentity === "string" ? localIdentity.trim() : "";
+  const sender = typeof msg.sender_identity === "string" ? msg.sender_identity.trim() : "";
+  const recipient =
+    typeof msg.recipient_identity === "string" ? msg.recipient_identity.trim() : "";
+  if (!local || !sender || !recipient) return false;
+  return local === sender || local === recipient;
+}
+
+/**
+ * Returns the authorized peer identity for a direct message event, or `null`
+ * if the event fails bidirectional authorization.
+ */
+export function resolveDirectPeerIdentity(
+  msg: ChannelMessageDTO | null | undefined,
+  localIdentity: string | null | undefined,
+): string | null {
+  if (!isAuthorizedDirectMessageEvent(msg, localIdentity)) return null;
+  const local = localIdentity!.trim();
+  const sender = msg!.sender_identity.trim();
+  const recipient = msg!.recipient_identity!.trim();
+  return sender === local ? recipient : sender;
+}
+
+function isDisallowedMentionPrefixChar(codePoint: number): boolean {
+  // Reject email-like boundaries: ASCII letters, digits, '.', '_', '%', '+'.
+  if (codePoint >= 0x30 && codePoint <= 0x39) return true; // 0-9
+  if (codePoint >= 0x41 && codePoint <= 0x5a) return true; // A-Z
+  if (codePoint >= 0x61 && codePoint <= 0x7a) return true; // a-z
+  return codePoint === 0x2e || codePoint === 0x5f || codePoint === 0x25 || codePoint === 0x2b;
+}
+
+function isValidMentionStart(text: string, atIndex: number): boolean {
+  if (atIndex <= 0) return true;
+  // Decode the full Unicode code point immediately before `@` (UTF-16 surrogate safe).
+  let prevIdx = atIndex - 1;
+  const prevUnit = text.charCodeAt(prevIdx);
+  if (prevUnit >= 0xdc00 && prevUnit <= 0xdfff && prevIdx > 0) {
+    prevIdx -= 1;
+  }
+  const cp = text.codePointAt(prevIdx);
+  if (cp === undefined) return true;
+  return !isDisallowedMentionPrefixChar(cp);
+}
+
+function isIdentityContinuationChar(ch: string | undefined): boolean {
+  if (!ch) return false;
+  return /^[A-Za-z0-9_.-]$/.test(ch);
+}
+
+export interface ActiveMentionQuery {
+  query: string;
+  startIndex: number;
+  endIndex: number;
+}
+
+/**
+ * Extracts an active `@query` ending at `cursorIndex` with UTF-16 surrogate
+ * safety. Allows start-of-line, whitespace, punctuation, and CJK boundaries
+ * (e.g. `你好@小明`), while strictly rejecting email addresses (`foo@bar`).
+ */
+export function extractActiveMentionQuery(
+  text: string,
+  cursorIndex: number,
+): ActiveMentionQuery | null {
+  if (!text) return null;
+  let end = Number.isFinite(cursorIndex)
+    ? Math.max(0, Math.min(text.length, Math.floor(cursorIndex)))
+    : text.length;
+  // Avoid splitting a UTF-16 surrogate pair.
+  if (end > 0 && end < text.length) {
+    const unit = text.charCodeAt(end);
+    if (unit >= 0xdc00 && unit <= 0xdfff) {
+      end -= 1;
+    }
+  }
+  const before = text.slice(0, end);
+  for (let i = before.length - 1; i >= 0; i -= 1) {
+    const ch = before[i];
+    if (/\s/.test(ch)) {
+      return null;
+    }
+    if (ch === "@") {
+      if (!isValidMentionStart(text, i)) {
+        return null;
+      }
+      const query = before.slice(i + 1);
+      if (/\s/.test(query)) return null;
+      return { query, startIndex: i, endIndex: end };
+    }
+  }
+  return null;
+}
+
+export interface MentionCandidate {
+  kind: "all" | "user";
+  identity: string;
+  displayName: string;
+  alias?: string;
+  inActiveChannel: boolean;
+  isOnline: boolean;
+  hasAvatar?: boolean;
+  avatarETag?: string;
+  avatarUrl?: string;
+}
+
+/**
+ * Builds ranked mention candidate list from channel/server presence and
+ * recent message history senders (excluding self).
+ */
+export function buildMentionCandidates(params: {
+  participants: readonly PresenceParticipant[];
+  activeChannelId: string | null;
+  historyEntries?: readonly ChatMessageEntry[];
+  socialAliases?: Readonly<Record<string, string>>;
+  selfIdentity?: string | null;
+}): MentionCandidate[] {
+  const selfId = params.selfIdentity?.trim() ?? "";
+  const byId = new Map<string, MentionCandidate>();
+
+  for (const p of params.participants) {
+    const id = p.identity.trim();
+    if (!id || id === selfId) continue;
+    const inActive = Boolean(params.activeChannelId && p.channel_id === params.activeChannelId);
+    const alias = nonEmptyTrimmed(params.socialAliases?.[id]);
+    const existing = byId.get(id);
+    if (existing) {
+      existing.inActiveChannel = existing.inActiveChannel || inActive;
+      existing.isOnline = true;
+      if (!existing.displayName || existing.displayName === id) {
+        existing.displayName = p.display_name?.trim() || id;
+      }
+      if (alias) existing.alias = alias;
+      if (p.avatar_url) existing.avatarUrl = p.avatar_url;
+    } else {
+      byId.set(id, {
+        kind: "user",
+        identity: id,
+        displayName: p.display_name?.trim() || id,
+        ...(alias ? { alias } : {}),
+        inActiveChannel: inActive,
+        isOnline: true,
+        ...(p.avatar_url ? { avatarUrl: p.avatar_url } : {}),
+      });
+    }
+  }
+
+  if (params.historyEntries) {
+    for (let i = params.historyEntries.length - 1; i >= 0; i -= 1) {
+      const entry: ChatMessageEntry | undefined = params.historyEntries[i];
+      if (!entry || entry.kind !== "chat") continue;
+      const id = entry.senderId.trim();
+      if (!id || id === selfId || byId.has(id)) continue;
+      const alias = nonEmptyTrimmed(params.socialAliases?.[id]);
+      byId.set(id, {
+        kind: "user",
+        identity: id,
+        displayName: entry.senderName?.trim() || id,
+        ...(alias ? { alias } : {}),
+        inActiveChannel: false,
+        isOnline: false,
+      });
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+/**
+ * Filters and ranks mention candidates:
+ * 1. `@all` / `@所有人` pinned first when `includeAll === true` (hidden in DM mode).
+ * 2. Active channel participants.
+ * 3. Online server users.
+ * 4. Recent channel history senders.
+ * Within each tier, prefix matches rank before substring matches. Self is excluded.
+ */
+export function filterMentionCandidates(params: {
+  candidates: readonly MentionCandidate[];
+  query: string;
+  includeAll: boolean;
+  selfIdentity?: string | null;
+  limit?: number;
+  allLabel?: string;
+}): MentionCandidate[] {
+  const selfId = params.selfIdentity?.trim() ?? "";
+  const q = params.query.trim().toLowerCase();
+  const limit = Math.max(1, params.limit ?? 24);
+  const out: MentionCandidate[] = [];
+
+  if (params.includeAll) {
+    const allTokens = ["all", "everyone", "所有人"];
+    const matchesAll = q.length === 0 || allTokens.some((t) => t.startsWith(q) || t.includes(q));
+    if (matchesAll) {
+      out.push({
+        kind: "all",
+        identity: "all",
+        displayName: params.allLabel ?? "@all",
+        inActiveChannel: true,
+        isOnline: true,
+      });
+    }
+  }
+
+  const scored: Array<{ candidate: MentionCandidate; tier: number; matchScore: number }> = [];
+  for (const c of params.candidates) {
+    if (c.kind === "all") continue;
+    const id = c.identity.trim();
+    if (!id || id === selfId) continue;
+    const idLower = id.toLowerCase();
+    const nameLower = c.displayName.toLowerCase();
+    const aliasLower = (c.alias ?? "").toLowerCase();
+
+    let matchScore = -1;
+    if (q.length === 0) {
+      matchScore = 0;
+    } else if (
+      nameLower.startsWith(q) ||
+      idLower.startsWith(q) ||
+      (aliasLower.length > 0 && aliasLower.startsWith(q))
+    ) {
+      matchScore = 0;
+    } else if (
+      nameLower.includes(q) ||
+      idLower.includes(q) ||
+      (aliasLower.length > 0 && aliasLower.includes(q))
+    ) {
+      matchScore = 1;
+    } else {
+      continue;
+    }
+
+    const tier = c.inActiveChannel ? 0 : c.isOnline ? 1 : 2;
+    scored.push({ candidate: c, tier, matchScore });
+  }
+
+  scored.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.matchScore !== b.matchScore) return a.matchScore - b.matchScore;
+    const aName = a.candidate.displayName.toLowerCase();
+    const bName = b.candidate.displayName.toLowerCase();
+    if (aName !== bName) return aName < bName ? -1 : 1;
+    return a.candidate.identity < b.candidate.identity ? -1 : 1;
+  });
+
+  for (const item of scored) {
+    if (out.length >= limit) break;
+    out.push(item.candidate);
+  }
+  return out;
+}
+
+/**
+ * Extracts structured mentions that are actually present in `body` to prevent
+ * phantom mentions when a user deletes an `@token` before sending.
+ * Strictly forces `mentionAll: false` when `isDirectMessage === true`.
+ */
+export function extractMentionsFromBody(
+  body: string,
+  knownIdentities: readonly string[],
+  isDirectMessage: boolean,
+): { mentionIdentities: string[]; mentionAll: boolean } {
+  if (!body) {
+    return { mentionIdentities: [], mentionAll: false };
+  }
+  const uniqueKnown = Array.from(new Set(knownIdentities.map((s) => s.trim()).filter(Boolean))).sort(
+    (a, b) => b.length - a.length,
+  );
+  const found: string[] = [];
+  const seen = new Set<string>();
+  let mentionAll = false;
+
+  for (let i = 0; i < body.length; i += 1) {
+    if (body[i] !== "@") continue;
+    if (!isValidMentionStart(body, i)) continue;
+    const rest = body.slice(i + 1);
+
+    if (!isDirectMessage) {
+      if (rest.startsWith("所有人")) {
+        mentionAll = true;
+        continue;
+      }
+      if (
+        rest.slice(0, 3).toLowerCase() === "all" &&
+        !isIdentityContinuationChar(rest[3])
+      ) {
+        mentionAll = true;
+        continue;
+      }
+    }
+
+    for (const id of uniqueKnown) {
+      if (rest.startsWith(id) && !isIdentityContinuationChar(rest[id.length])) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          found.push(id);
+        }
+        break;
+      }
+    }
+  }
+
+  return {
+    mentionIdentities: sanitizeMentionIdentities(found),
+    mentionAll: isDirectMessage ? false : mentionAll,
+  };
+}
+
+export interface MessageMentionToken {
+  kind: "text" | "mention_user" | "mention_all";
+  raw: string;
+  identity?: string;
+  label?: string;
+}
+
+/**
+ * Tokenizes message body into exact literal slices and structured mention pills.
+ * Invariant: `tokens.map(t => t.raw).join("") === body`.
+ * Uses longest-prefix matching for identities and gates `@all`/`@所有人` strictly
+ * by `mentionAll === true`.
+ */
+export function tokenizeMessageMentions(
+  body: string,
+  mentionIdentities?: readonly string[],
+  mentionAll?: boolean,
+  displayNamesByIdentity?: Readonly<Record<string, string>>,
+): MessageMentionToken[] {
+  if (!body) return [{ kind: "text", raw: "" }];
+  const sortedIds = Array.from(
+    new Set((mentionIdentities ?? []).map((s) => s.trim()).filter(Boolean)),
+  ).sort((a, b) => b.length - a.length);
+  const allowAll = mentionAll === true;
+
+  if (sortedIds.length === 0 && !allowAll) {
+    return [{ kind: "text", raw: body }];
+  }
+
+  const tokens: MessageMentionToken[] = [];
+  let cursor = 0;
+  let textStart = 0;
+
+  const flushText = (end: number): void => {
+    if (end > textStart) {
+      tokens.push({ kind: "text", raw: body.slice(textStart, end) });
+    }
+  };
+
+  while (cursor < body.length) {
+    if (body[cursor] === "@" && isValidMentionStart(body, cursor)) {
+      const rest = body.slice(cursor + 1);
+      if (allowAll) {
+        if (rest.startsWith("所有人")) {
+          flushText(cursor);
+          const raw = body.slice(cursor, cursor + 4);
+          tokens.push({ kind: "mention_all", raw, label: raw });
+          cursor += raw.length;
+          textStart = cursor;
+          continue;
+        }
+        if (
+          rest.slice(0, 3).toLowerCase() === "all" &&
+          !isIdentityContinuationChar(rest[3])
+        ) {
+          flushText(cursor);
+          const raw = body.slice(cursor, cursor + 4);
+          tokens.push({ kind: "mention_all", raw, label: raw });
+          cursor += raw.length;
+          textStart = cursor;
+          continue;
+        }
+      }
+
+      let matchedId: string | null = null;
+      for (const id of sortedIds) {
+        if (rest.startsWith(id) && !isIdentityContinuationChar(rest[id.length])) {
+          matchedId = id;
+          break;
+        }
+      }
+      if (matchedId) {
+        flushText(cursor);
+        const raw = body.slice(cursor, cursor + 1 + matchedId.length);
+        const friendly = nonEmptyTrimmed(displayNamesByIdentity?.[matchedId]);
+        tokens.push({
+          kind: "mention_user",
+          raw,
+          identity: matchedId,
+          label: friendly ? `@${friendly}` : raw,
+        });
+        cursor += raw.length;
+        textStart = cursor;
+        continue;
+      }
+    }
+    cursor += 1;
+  }
+
+  flushText(body.length);
+  return tokens.length > 0 ? tokens : [{ kind: "text", raw: body }];
+}
+
+/**
+ * Returns true when an incoming non-system, non-self, non-ignored message
+ * mentions `localIdentity` or `@all` (channel scope only; `@all` suppressed on DMs).
+ */
+export function isMessageMentioningUser(
+  entry: Pick<ChatMessageEntry, "kind" | "senderId" | "variant" | "mentionIdentities" | "mentionAll">,
+  localIdentity: string | null | undefined,
+  options?: { ignoredIdentities?: readonly string[] },
+): boolean {
+  if (entry.kind !== "chat") return false;
+  const local = typeof localIdentity === "string" ? localIdentity.trim() : "";
+  if (!local) return false;
+  if (entry.senderId === local) return false;
+  if (options?.ignoredIdentities?.includes(entry.senderId)) return false;
+  if (entry.variant !== "pm" && entry.mentionAll === true) return true;
+  if (Array.isArray(entry.mentionIdentities) && entry.mentionIdentities.includes(local)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Collapses whitespace and truncates DM preview to 120 Unicode code points, or
+ * returns `"[Image]"` for attachment-only messages.
+ */
+export function formatDirectMessagePreview(
+  body: string,
+  attachmentIds?: readonly string[],
+  imageFallback = "[Image]",
+): string {
+  const collapsed = body.replace(/\s+/g, " ").trim();
+  if (!collapsed) {
+    return attachmentIds && attachmentIds.length > 0 ? imageFallback : "";
+  }
+  const chars = Array.from(collapsed);
+  if (chars.length <= 120) return collapsed;
+  return `${chars.slice(0, 119).join("")}…`;
+}
+
+const DM_SHORT_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+/**
+ * Compact relative timestamp for sidebar DM rows (`now`, `2m`, `1h`, `1d`).
+ */
+export function formatRelativeDirectTime(iso: string, now: Date = new Date()): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const diffSec = Math.max(0, Math.floor((now.getTime() - date.getTime()) / 1000));
+  if (diffSec < 60) return "now";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d`;
+  return `${DM_SHORT_MONTHS[date.getMonth()]} ${date.getDate()}`;
+}
+
+export function sortDirectConversations(
+  conversations: readonly DirectConversation[],
+): DirectConversation[] {
+  return [...conversations].sort((a, b) => {
+    const at = new Date(a.last_message_at).getTime() || 0;
+    const bt = new Date(b.last_message_at).getTime() || 0;
+    if (at !== bt) return bt - at;
+    if (a.peer_identity !== b.peer_identity) {
+      return a.peer_identity < b.peer_identity ? -1 : 1;
+    }
+    return 0;
+  });
+}
+
+/**
+ * Upserts a DM inbox row from a live SSE or optimistic outgoing message, keeping
+ * conversations sorted by `last_message_at` descending then `peer_identity` ascending.
+ */
+export function upsertDirectConversationFromMessage(
+  conversations: readonly DirectConversation[],
+  entry: ChatMessageEntry,
+  peerIdentity: string,
+  options: {
+    localIdentity: string | null | undefined;
+    peerDisplayName?: string;
+    incrementUnread?: boolean;
+  },
+): DirectConversation[] {
+  const peer = peerIdentity.trim();
+  if (!peer) return [...conversations];
+  const local = options.localIdentity?.trim() ?? "";
+  const existing = conversations.find((c) => c.peer_identity === peer);
+  const nextPreview = formatDirectMessagePreview(entry.body, entry.attachmentIds);
+  const nextSeq = Math.max(existing?.last_message_seq ?? 0, entry.seq ?? 0, 1);
+  const existingTime = existing ? new Date(existing.last_message_at).getTime() || 0 : 0;
+  const entryTime = new Date(entry.sentAtIso).getTime() || 0;
+  const isNewerOrEqual = !existing || entryTime >= existingTime || (entry.seq ?? 0) >= existing.last_message_seq;
+
+  const isIncoming = Boolean(local) && entry.senderId !== local;
+  const nextUnread = existing
+    ? options.incrementUnread && isIncoming
+      ? existing.unread_count + 1
+      : existing.unread_count
+    : options.incrementUnread && isIncoming
+      ? 1
+      : 0;
+
+  const updated: DirectConversation = isNewerOrEqual
+    ? {
+        peer_identity: peer,
+        ...(options.peerDisplayName || existing?.peer_display_name
+          ? { peer_display_name: options.peerDisplayName || existing?.peer_display_name }
+          : {}),
+        ...(existing?.peer_has_avatar !== undefined
+          ? { peer_has_avatar: existing.peer_has_avatar }
+          : {}),
+        ...(existing?.peer_avatar_etag ? { peer_avatar_etag: existing.peer_avatar_etag } : {}),
+        last_message_id: entry.id,
+        last_message_seq: nextSeq,
+        last_message_preview: nextPreview,
+        last_message_sender_identity: entry.senderId,
+        last_message_at: entry.sentAtIso || existing?.last_message_at || new Date().toISOString(),
+        unread_count: nextUnread,
+      }
+    : {
+        ...existing,
+        ...(options.peerDisplayName && !existing.peer_display_name
+          ? { peer_display_name: options.peerDisplayName }
+          : {}),
+        unread_count: nextUnread,
+      };
+
+  const rest = conversations.filter((c) => c.peer_identity !== peer);
+  return sortDirectConversations([updated, ...rest]);
+}
+
+export function sumDirectUnreadCount(
+  conversations: readonly DirectConversation[],
+  unreadCountByPeer: Readonly<Record<string, number>> = {},
+): number {
+  const seen = new Set<string>();
+  let total = 0;
+  for (const conv of conversations) {
+    seen.add(conv.peer_identity);
+    total += Math.max(0, unreadCountByPeer[conv.peer_identity] ?? conv.unread_count);
+  }
+  for (const [peer, count] of Object.entries(unreadCountByPeer)) {
+    if (!seen.has(peer) && count > 0) {
+      total += count;
+    }
+  }
+  return total;
 }

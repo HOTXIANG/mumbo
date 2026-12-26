@@ -252,14 +252,60 @@ export function App({ controller, onRefreshQoS }: AppProps) {
     [controller],
   );
   const handleSendMessage = useCallback(
-    (body: string, retryId?: string) => {
-      void controller.sendChatMessage(body, retryId);
+    (
+      body: string,
+      retryId?: string,
+      mentions?: { mentionIdentities?: string[]; mentionAll?: boolean },
+    ) => {
+      void controller.sendChatMessage(body, retryId, undefined, mentions);
+    },
+    [controller],
+  );
+  const handleSendDirectMessage = useCallback(
+    (
+      peerIdentity: string,
+      body: string,
+      retryId?: string,
+      mentionIdentities?: string[],
+    ) => {
+      void controller.sendDirectMessage(
+        peerIdentity,
+        body,
+        retryId,
+        undefined,
+        mentionIdentities,
+      );
+    },
+    [controller],
+  );
+  const handleOpenDirectMessage = useCallback(
+    (peerIdentity: string, displayName?: string) => {
+      controller.openDirectMessage(peerIdentity, displayName);
+      if (!splitEnabled) setCompactPane("chat");
+    },
+    [controller, splitEnabled],
+  );
+  const handleCloseDirectMessage = useCallback(() => {
+    controller.closeDirectMessage();
+  }, [controller]);
+  const handleToggleDirectSection = useCallback(() => {
+    controller.toggleDirectSectionCollapsed();
+  }, [controller]);
+  const handleToggleIgnoreUser = useCallback(
+    (identity: string, ignored: boolean) => {
+      controller.setUserIgnored(identity, ignored);
     },
     [controller],
   );
   const handleUploadImage = useCallback(
     (channelId: string, file: Blob, filename?: string) => {
       void controller.uploadImageAttachment(channelId, file, filename);
+    },
+    [controller],
+  );
+  const handleUploadDirectImage = useCallback(
+    (peerIdentity: string, file: Blob, filename?: string) => {
+      void controller.uploadDirectImageAttachment(peerIdentity, file, filename);
     },
     [controller],
   );
@@ -717,12 +763,17 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   controller.selectChannel(channelId);
                   void handleCopyInvite();
                 }}
+                onOpenDirectMessage={handleOpenDirectMessage}
+                onToggleDirectSection={handleToggleDirectSection}
+                onToggleIgnoreUser={handleToggleIgnoreUser}
+                getCachedUserAvatarUrl={handleGetCachedUserAvatarUrl}
+                onLoadUserAvatarUrl={handleLoadUserAvatarUrl}
               />
             )}
 
             {(splitEnabled || compactPane === "chat") && (
               <div class="content-pane-stack">
-                {activeChannelId && (
+                {activeChannelId && state.activeDirectPeer === null && (
                   <LiveStageView
                     state={state}
                     channelId={activeChannelId}
@@ -746,7 +797,12 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   onOpenGoLive={() => controller.openGoLiveModal()}
                   onWatchStream={(streamId) => void controller.watchStream(streamId)}
                   onSendMessage={handleSendMessage}
+                  onSendDirectMessage={handleSendDirectMessage}
+                  onOpenDirectMessage={handleOpenDirectMessage}
+                  onCloseDirectMessage={handleCloseDirectMessage}
+                  onOpenParticipantAudio={(p) => setAudioModalUser(p)}
                   onUploadImage={handleUploadImage}
+                  onUploadDirectImage={handleUploadDirectImage}
                   onRetryAttachment={handleRetryAttachment}
                   onRemoveAttachment={handleRemoveAttachment}
                   onLoadAttachmentUrl={handleLoadAttachmentUrl}
@@ -800,6 +856,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           onAudioBitrateChange={(bps) => controller.setAudioBitrateBps(bps)}
           onHiResAudioChange={(enabled) => controller.setHiResAudioEnabled(enabled)}
           onAutoGainControlChange={(enabled) => controller.setAutoGainControlEnabled(enabled)}
+          onNotifyChatMentionChange={(enabled) => controller.setNotifyChatMention(enabled)}
           onLoopbackModeChange={(mode) => void controller.setLoopbackMode(mode)}
           onLoopbackGainChange={(gain) => controller.setLoopbackGain(gain)}
           onLoopbackStop={() => void controller.stopLoopback()}

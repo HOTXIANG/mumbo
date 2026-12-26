@@ -17,6 +17,7 @@
  * and Node 22+/24+ native type stripping.
  */
 
+import { sanitizeMentionIdentities } from "./attachments.ts";
 import type { ChannelMessageDTO } from "./attachments.ts";
 import type {
   Channel,
@@ -36,6 +37,7 @@ export type PublicEventType =
   | "channel_deleted"
   | "presence_updated"
   | "message_created"
+  | "direct_message_created"
   | "read_cursor_updated"
   | "live_stream_started"
   | "live_stream_updated"
@@ -47,6 +49,7 @@ export const PUBLIC_EVENT_TYPES: readonly PublicEventType[] = Object.freeze([
   "channel_deleted",
   "presence_updated",
   "message_created",
+  "direct_message_created",
   "read_cursor_updated",
   "live_stream_started",
   "live_stream_updated",
@@ -209,6 +212,16 @@ function sanitizeMessagePayload(raw: unknown): ChannelMessageDTO | null {
     msg.attachment_ids = obj.attachment_ids.filter(
       (x): x is string => typeof x === "string" && x.length > 0,
     );
+  }
+  if (Array.isArray(obj.mention_identities)) {
+    const mentions = sanitizeMentionIdentities(obj.mention_identities);
+    if (mentions.length > 0) {
+      msg.mention_identities = mentions;
+    }
+  }
+  // Never propagate mention_all on direct-message scopes.
+  if (msg.scope !== "direct" && obj.mention_all === true) {
+    msg.mention_all = true;
   }
   return msg;
 }
@@ -541,6 +554,29 @@ export function buildEventsStreamUrl(
   return streamUrl.toString();
 }
 
+/**
+ * Returns whether an incoming SSE event frame is allowed to advance the public
+ * `Last-Event-ID` cursor. Ephemeral private frames (`direct_message_created`,
+ * `read_cursor_updated` with `scope: "direct"`) and frames with empty/`0` IDs
+ * strictly return `false`.
+ */
+export function shouldAdvancePublicEventID(
+  event: Pick<PublicEvent, "id" | "type" | "read_cursor">,
+  sseId?: string | null,
+): boolean {
+  if (event.type === "direct_message_created") {
+    return false;
+  }
+  if (event.type === "read_cursor_updated" && event.read_cursor?.scope === "direct") {
+    return false;
+  }
+  const trimmedSseId = typeof sseId === "string" ? sseId.trim() : "";
+  if (trimmedSseId.length > 0) {
+    return trimmedSseId !== "0";
+  }
+  return typeof event.id === "number" && Number.isFinite(event.id) && event.id > 0;
+}
+
 function parsePublicEvent(raw: string, fallbackType?: string): PublicEvent {
   const parsed = JSON.parse(raw) as Record<string, unknown>;
   if (!parsed || typeof parsed !== "object") {
@@ -586,6 +622,17 @@ function parsePublicEvent(raw: string, fallbackType?: string): PublicEvent {
     if (!event.channel_id && sanitizedMsg.channel_id) {
       event.channel_id = sanitizedMsg.channel_id;
     }
+  }
+  if (event.type === "direct_message_created") {
+    const sanitizedMsg = sanitizeMessagePayload(parsed.message);
+    if (!sanitizedMsg || sanitizedMsg.scope !== "direct" || !sanitizedMsg.recipient_identity) {
+      throw new Error("invalid direct_message_created event payload");
+    }
+    // Enforce zero mention_all and ephemeral id: 0 on private DM events.
+    delete sanitizedMsg.mention_all;
+    event.id = 0;
+    event.message = sanitizedMsg;
+    delete event.channel_id;
   }
   if (event.type === "read_cursor_updated") {
     const sanitizedCursor = sanitizeReadCursorPayload(parsed.read_cursor);
@@ -701,6 +748,14 @@ export class MumboEventStreamClient {
   subscribeMessageEvents(listener: (event: PublicEvent) => void): () => void {
     return this.subscribe((event) => {
       if (event.type === "message_created") {
+        listener(event);
+      }
+    });
+  }
+
+  subscribeDirectMessageEvents(listener: (event: PublicEvent) => void): () => void {
+    return this.subscribe((event) => {
+      if (event.type === "direct_message_created") {
         listener(event);
       }
     });
@@ -934,14 +989,16 @@ export class MumboEventStreamClient {
       return;
     }
 
-    const frameId =
-      typeof msg.lastEventId === "string" && msg.lastEventId.trim().length > 0
-        ? msg.lastEventId.trim()
-        : event.id > 0
-          ? String(event.id)
-          : null;
-    if (frameId !== null) {
-      this.recordLastEventId(frameId);
+    if (shouldAdvancePublicEventID(event, msg.lastEventId)) {
+      const frameId =
+        typeof msg.lastEventId === "string" && msg.lastEventId.trim().length > 0
+          ? msg.lastEventId.trim()
+          : event.id > 0
+            ? String(event.id)
+            : null;
+      if (frameId !== null && frameId !== "0") {
+        this.recordLastEventId(frameId);
+      }
     }
 
     for (const listener of this.eventListeners) {
