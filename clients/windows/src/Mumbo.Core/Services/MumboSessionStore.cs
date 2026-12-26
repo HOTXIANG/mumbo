@@ -200,6 +200,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private readonly Dictionary<string, PeerReadReceipt> _directPeerReceiptsByPeer = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _directUnreadCountsByPeer = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<ChatMessage>> _directMessagesByPeer = new(StringComparer.Ordinal);
+    private readonly List<DirectConversation> _directConversations = [];
+    private ulong _directConversationsMutationGeneration;
+    private readonly Dictionary<string, int> _channelMentionUnreadByChannel = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _ignoredIdentities = new(StringComparer.Ordinal);
+    private bool _notifyChatMention = true;
     private readonly Dictionary<string, CancellationTokenSource> _channelCursorDebounceCts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CancellationTokenSource> _directCursorDebounceCts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _lastSentChannelCursorByChannel = new(StringComparer.Ordinal);
@@ -254,6 +259,28 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
         }
     }
+
+    /// <summary>Gets or sets whether incoming @mentions and DMs raise toast/notification callbacks (default: true).</summary>
+    public bool NotifyChatMention
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _notifyChatMention;
+            }
+        }
+        set
+        {
+            lock (_stateSync)
+            {
+                _notifyChatMention = value;
+            }
+        }
+    }
+
+    /// <summary>Raised when a non-ignored incoming @mention or DM triggers a notification while <see cref="NotifyChatMention"/> is enabled.</summary>
+    public event EventHandler<MentionNotificationEventArgs>? MentionNotificationRaised;
     private LoopbackMode _loopbackMode = LoopbackMode.Off;
     private double _loopbackGain = LoopbackDefaults.DefaultGain;
     private bool _isLoopbackUplinkPaused;
@@ -388,6 +415,20 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         {
             if (SetProperty(ref _selectedChannelId, value))
             {
+                if (!string.IsNullOrWhiteSpace(value))
+                {
+                    bool clearedMention = false;
+                    lock (_stateSync)
+                    {
+                        clearedMention = _channelMentionUnreadByChannel.Remove(value.Trim());
+                    }
+
+                    if (clearedMention)
+                    {
+                        OnPropertyChanged("ReadReceipts");
+                    }
+                }
+
                 OnPropertyChanged(nameof(SelectedChannel));
                 if (!string.IsNullOrWhiteSpace(value) && _apiClient is not null)
                 {
@@ -3073,13 +3114,27 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     }
 
     /// <summary>
-    /// Sends a chat message with optional image attachment IDs (up to 10; body optional when attachments exist).
+    /// Sends a chat message with optional image attachment IDs (up to 10; body optional when attachments exist)
+    /// and optional structured <c>@user</c>/<c>@all</c> mention metadata.
     /// Posts to the control plane when an active join JWT is present, and appends locally in offline sessions.
     /// </summary>
     public async Task<bool> SendChatMessageAsync(
         string channelId,
         string body,
         IReadOnlyList<string>? attachmentIds = null,
+        CancellationToken cancellationToken = default) =>
+        await SendChatMessageAsync(channelId, body, attachmentIds, mentionIdentities: null, mentionAll: false, cancellationToken)
+            .ConfigureAwait(false);
+
+    /// <summary>
+    /// Sends a channel chat message with optional image attachments and structured mention metadata.
+    /// </summary>
+    public async Task<bool> SendChatMessageAsync(
+        string channelId,
+        string body,
+        IReadOnlyList<string>? attachmentIds,
+        IReadOnlyList<string>? mentionIdentities,
+        bool mentionAll,
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(channelId))
@@ -3126,6 +3181,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         IReadOnlyList<string>? payloadAttachments = validatedIds.Count > 0 ? validatedIds : null;
+        IReadOnlyList<string>? normalizedMentions = MentionTokenizer.NormalizeMentionIdentities(mentionIdentities);
         SessionScopeSnapshot scope;
         bool tokenChannelMismatch;
         long expectedEpoch;
@@ -3177,7 +3233,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 IsSystem: false,
                 AttachmentIds: payloadAttachments,
                 ClientMsgId: clientMsgId,
-                Seq: null);
+                Seq: null,
+                MentionIdentities: normalizedMentions,
+                MentionAll: mentionAll,
+                IsDirectMessage: false);
 
             bool optimisticAdded;
             lock (_stateSync)
@@ -3203,7 +3262,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     Format: "plain",
                     SenderIdentity: identity,
                     SenderDisplayName: displayName,
-                    AttachmentIds: payloadAttachments);
+                    AttachmentIds: payloadAttachments,
+                    MentionIdentities: normalizedMentions,
+                    MentionAll: mentionAll);
 
                 MessageMutationResponse response = await client.SendChannelMessageAsync(
                     channelId: trimmedChannelId,
@@ -3290,7 +3351,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             Body: trimmed,
             SentAt: DateTimeOffset.Now,
             IsSystem: false,
-            AttachmentIds: payloadAttachments);
+            AttachmentIds: payloadAttachments,
+            MentionIdentities: normalizedMentions,
+            MentionAll: mentionAll,
+            IsDirectMessage: false);
 
         if (UpsertChatMessageLocked(localMessage))
         {
@@ -3471,12 +3535,20 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(bookmark);
+        bool switchingServerOrIdentity;
+        lock (_stateSync)
+        {
+            switchingServerOrIdentity = _activeBookmark is not null
+                && (!string.Equals(_activeBookmark.BaseUrl, bookmark.BaseUrl, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(_activeBookmark.Identity, bookmark.Identity, StringComparison.Ordinal));
+        }
+
         CancelActiveSwitch();
         CancelPrewarm();
         CancelAndClearSpeculativeJoinToken();
         WipeEphemeralWhipSession();
         ResetLiveStageLocalState(clearChannelStreams: true);
-        ClearJoinTokenAndAttachmentState();
+        ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: switchingServerOrIdentity);
         ClearModeratorSession();
         _activeVoiceServerUrl = null;
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
@@ -3522,7 +3594,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             await StopEventStreamAsync().ConfigureAwait(false);
 
             ResetChatHistoryTracking();
-            ClearReadReceiptAndDirectState(bumpScopeGeneration: true);
+            ClearReadReceiptAndDirectState(bumpScopeGeneration: true, clearFocusedDirectPeer: switchingServerOrIdentity);
             ulong connectedScopeGen;
             lock (_stateSync)
             {
@@ -4213,7 +4285,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             // Atomically swap join token and clear prior room's attachment cache to prevent cross-room leakage.
             WipeEphemeralWhipSession();
             ResetLiveStageLocalState(clearChannelStreams: false);
-            ClearJoinTokenAndAttachmentState();
+            ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: false);
             SetActiveJoinToken(token.Token, channelId);
             _activeVoiceServerUrl = token.Url;
             SelectedChannelId = channelId;
@@ -4860,6 +4932,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _directPeerReceiptsByPeer.Clear();
             _directUnreadCountsByPeer.Clear();
             _directMessagesByPeer.Clear();
+            _directConversations.Clear();
+            _directConversationsMutationGeneration++;
+            _focusedDirectPeerIdentity = null;
+            _channelMentionUnreadByChannel.Clear();
             _lastSentChannelCursorByChannel.Clear();
             _lastSentDirectCursorByPeer.Clear();
             _userAvatarCacheByKey.Clear();
@@ -5038,10 +5114,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     .ConfigureAwait(false))
                 {
                     attempt = 0;
-                    // Never overwrite _lastEventId when an SSE frame omits id: (e.g., ephemeral DM frames).
+                    // Never overwrite _lastEventId when an SSE frame omits id: or is an ephemeral private DM event.
                     bool isDirectCursor = string.Equals(ev.Type, "read_cursor_updated", StringComparison.Ordinal)
                         && string.Equals(ev.ReadCursor?.Scope, "direct", StringComparison.Ordinal);
-                    if (ev.HasWireEventId && ev.Id is { } eventId && eventId > 0 && !isDirectCursor)
+                    bool isDirectMessageEvent = string.Equals(ev.Type, "direct_message_created", StringComparison.Ordinal);
+                    if (ev.HasWireEventId && ev.Id is { } eventId && eventId > 0 && !isDirectCursor && !isDirectMessageEvent)
                     {
                         _lastEventId = eventId.ToString(System.Globalization.CultureInfo.InvariantCulture);
                     }
@@ -5248,6 +5325,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         {
                             bool changed = false;
                             bool unreadChanged = false;
+                            bool shouldNotifyMention = false;
+                            string notifyChannelName = targetChannelId;
                             lock (_stateSync)
                             {
                                 if (!_disposed
@@ -5261,13 +5340,32 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                                         string? localId = _activeBookmark?.Identity;
                                         bool isSelf = !string.IsNullOrWhiteSpace(localId)
                                             && string.Equals(incoming.SenderIdentity, localId, StringComparison.Ordinal);
-                                        bool isViewingChannel = string.Equals(_selectedChannelId, targetChannelId, StringComparison.Ordinal)
+                                        bool isIgnored = _ignoredIdentities.Contains(incoming.SenderIdentity);
+                                        bool isViewingChannel = string.IsNullOrWhiteSpace(_focusedDirectPeerIdentity)
+                                            && string.Equals(_selectedChannelId, targetChannelId, StringComparison.Ordinal)
                                             && string.Equals(_transport.ActiveChannelId, targetChannelId, StringComparison.Ordinal);
-                                        if (!isSelf && !isViewingChannel)
+                                        if (!isSelf && !isViewingChannel && !isIgnored)
                                         {
                                             int currentUnread = _channelUnreadCountsByChannel.GetValueOrDefault(targetChannelId, 0);
                                             _channelUnreadCountsByChannel[targetChannelId] = currentUnread + 1;
                                             unreadChanged = true;
+                                        }
+
+                                        if (!isIgnored && MentionMatcher.IsMentioningUser(incoming, localId, isDirectMessage: false))
+                                        {
+                                            if (!isViewingChannel)
+                                            {
+                                                int currentMentions = _channelMentionUnreadByChannel.GetValueOrDefault(targetChannelId, 0);
+                                                _channelMentionUnreadByChannel[targetChannelId] = currentMentions + 1;
+                                                unreadChanged = true;
+                                            }
+
+                                            if (_notifyChatMention)
+                                            {
+                                                shouldNotifyMention = true;
+                                                notifyChannelName = _channels.FirstOrDefault(c =>
+                                                    string.Equals(c.Id, targetChannelId, StringComparison.Ordinal))?.Name ?? targetChannelId;
+                                            }
                                         }
                                     }
                                 }
@@ -5282,8 +5380,93 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                             {
                                 OnPropertyChanged("ReadReceipts");
                             }
+
+                            if (shouldNotifyMention)
+                            {
+                                RaiseMentionNotification(isDirectMessage: false, channelId: targetChannelId, channelName: notifyChannelName);
+                            }
                         });
                     }
+                }
+
+                break;
+
+            case "direct_message_created":
+                if (ev.Message is { } dmDto)
+                {
+                    long expectedEpoch = ReadChatSessionEpoch();
+                    ulong expectedScopeGen = SessionScopeGeneration;
+                    DispatchStateUpdate(uiContext, () =>
+                    {
+                        bool dmChanged = false;
+                        bool unreadChanged = false;
+                        bool shouldNotifyDm = false;
+                        lock (_stateSync)
+                        {
+                            if (!_disposed
+                                && _chatSessionEpoch == expectedEpoch
+                                && _sessionScopeGeneration == expectedScopeGen)
+                            {
+                                string? localId = _activeBookmark?.Identity;
+                                if (ReadReceiptPolicy.IsAuthorizedDirectMessageEvent(dmDto, localId))
+                                {
+                                    string local = localId!.Trim();
+                                    string sender = dmDto.SenderIdentity.Trim();
+                                    string recipient = dmDto.RecipientIdentity!.Trim();
+                                    bool isSelf = string.Equals(sender, local, StringComparison.Ordinal);
+                                    string peerId = isSelf ? recipient : sender;
+                                    bool isIgnored = !isSelf && _ignoredIdentities.Contains(peerId);
+                                    bool isFocused = string.Equals(_focusedDirectPeerIdentity, peerId, StringComparison.Ordinal);
+
+                                    ChatMessage mapped = MapMessageDtoToChatMessage(dmDto, peerId) with
+                                    {
+                                        MentionAll = false,
+                                        IsDirectMessage = true,
+                                    };
+
+                                    _eventSequenceApplied++;
+                                    dmChanged = UpsertDirectMessageUnderLock(peerId, mapped);
+                                    if (dmChanged)
+                                    {
+                                        _directConversationsMutationGeneration++;
+                                        if (!isSelf && !isIgnored && !isFocused)
+                                        {
+                                            int prevUnread = _directUnreadCountsByPeer.GetValueOrDefault(peerId, 0);
+                                            _directUnreadCountsByPeer[peerId] = prevUnread + 1;
+                                            unreadChanged = true;
+                                            if (_notifyChatMention)
+                                            {
+                                                shouldNotifyDm = true;
+                                            }
+                                        }
+
+                                        string? peerDisplayName = isSelf ? null : dmDto.SenderDisplayName;
+                                        UpsertDirectConversationSummaryFromMessageUnderLock(
+                                            peerId,
+                                            mapped,
+                                            peerDisplayName,
+                                            _directUnreadCountsByPeer.GetValueOrDefault(peerId, 0));
+                                    }
+                                }
+                            }
+                        }
+
+                        if (dmChanged)
+                        {
+                            OnPropertyChanged("DirectConversations");
+                            OnPropertyChanged("ChatMessages");
+                        }
+
+                        if (unreadChanged)
+                        {
+                            OnPropertyChanged("ReadReceipts");
+                        }
+
+                        if (shouldNotifyDm)
+                        {
+                            RaiseMentionNotification(isDirectMessage: true, channelId: null, channelName: null);
+                        }
+                    });
                 }
 
                 break;
@@ -5846,7 +6029,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private void ClearJoinTokenAndAttachmentState(bool restartEventStream = true)
+    private void ClearJoinTokenAndAttachmentState(bool restartEventStream = true, bool clearFocusedDirectPeer = true)
     {
         Interlocked.Increment(ref _attachmentSessionEpoch);
         lock (_stateSync)
@@ -5858,6 +6041,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _directPeerReceiptsByPeer.Clear();
             _directUnreadCountsByPeer.Clear();
             _directMessagesByPeer.Clear();
+            _directConversations.Clear();
+            _directConversationsMutationGeneration++;
+            if (clearFocusedDirectPeer)
+            {
+                _focusedDirectPeerIdentity = null;
+            }
             _lastSentDirectCursorByPeer.Clear();
             _userAvatarCacheByKey.Clear();
             _userAvatarCacheLru.Clear();
@@ -6183,7 +6372,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             {
                 WipeEphemeralWhipSession();
                 ResetLiveStageLocalState(clearChannelStreams: false);
-                ClearJoinTokenAndAttachmentState();
+                ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: false);
                 _activeVoiceServerUrl = null;
                 IsScreenShareEnabled = false;
                 IsCameraEnabled = false;
@@ -6481,6 +6670,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             attachmentIds = null;
         }
 
+        bool isDirect = string.Equals(dto.Scope?.Trim(), "direct", StringComparison.OrdinalIgnoreCase)
+            || !string.IsNullOrWhiteSpace(dto.RecipientIdentity);
+        IReadOnlyList<string>? mentionIdentities = MentionTokenizer.NormalizeMentionIdentities(dto.MentionIdentities);
+        bool mentionAll = !isDirect && dto.MentionAll;
+
         return new ChatMessage(
             Id: id,
             ChannelId: channelId,
@@ -6491,7 +6685,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             IsSystem: false,
             AttachmentIds: attachmentIds,
             ClientMsgId: clientMsgId,
-            Seq: seq);
+            Seq: seq,
+            MentionIdentities: mentionIdentities,
+            MentionAll: mentionAll,
+            IsDirectMessage: isDirect);
     }
 
     private bool IsChatSessionCurrentUnderLock(
@@ -7110,7 +7307,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         return true;
     }
 
-    private void ClearReadReceiptAndDirectState(bool bumpScopeGeneration)
+    private void ClearReadReceiptAndDirectState(bool bumpScopeGeneration, bool clearFocusedDirectPeer = true)
     {
         lock (_stateSync)
         {
@@ -7126,6 +7323,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _directPeerReceiptsByPeer.Clear();
             _directUnreadCountsByPeer.Clear();
             _directMessagesByPeer.Clear();
+            _directConversations.Clear();
+            _directConversationsMutationGeneration++;
+            if (clearFocusedDirectPeer)
+            {
+                _focusedDirectPeerIdentity = null;
+            }
+            _channelMentionUnreadByChannel.Clear();
             _lastSentChannelCursorByChannel.Clear();
             _lastSentDirectCursorByPeer.Clear();
             _userAvatarCacheByKey.Clear();
@@ -8135,23 +8339,22 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 trimmedPeer, scope.JoinToken!, before, limit, cancellationToken).ConfigureAwait(false);
             bool accepted;
             bool readChanged = false;
+            bool dmChanged = false;
             lock (_stateSync)
             {
                 accepted = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
                 if (accepted)
                 {
-                    if (!_directMessagesByPeer.TryGetValue(trimmedPeer, out List<ChatMessage>? list))
-                    {
-                        list = [];
-                        _directMessagesByPeer[trimmedPeer] = list;
-                    }
-
                     foreach (MessageDto dto in response.Messages.Reverse())
                     {
-                        ChatMessage mapped = MapMessageDtoToChatMessage(dto, trimmedPeer);
-                        if (!list.Any(m => string.Equals(m.Id, mapped.Id, StringComparison.Ordinal)))
+                        ChatMessage mapped = MapMessageDtoToChatMessage(dto, trimmedPeer) with
                         {
-                            list.Add(mapped);
+                            MentionAll = false,
+                            IsDirectMessage = true,
+                        };
+                        if (UpsertDirectMessageUnderLock(trimmedPeer, mapped))
+                        {
+                            dmChanged = true;
                         }
                     }
 
@@ -8160,11 +8363,96 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         response.SelfCursor,
                         response.PeerCursor,
                         scope.EventSequence);
+                    SyncDirectConversationUnreadUnderLock(trimmedPeer, _directUnreadCountsByPeer.GetValueOrDefault(trimmedPeer, 0));
                 }
+            }
+
+            if (accepted && dmChanged)
+            {
+                OnPropertyChanged("ChatMessages");
             }
 
             if (accepted && readChanged)
             {
+                OnPropertyChanged("ReadReceipts");
+                OnPropertyChanged("DirectConversations");
+            }
+
+            return accepted;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (Exception)
+        {
+            lock (_stateSync)
+            {
+                _ = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>Loads the caller's DM inbox with 4-field scope guard and in-flight mutation-generation merge protection.</summary>
+    public async Task<bool> LoadDirectConversationsAsync(
+        int? limit = null,
+        CancellationToken cancellationToken = default)
+    {
+        SessionScopeSnapshot scope;
+        ulong capturedMutationGen;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return false;
+            }
+
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+            capturedMutationGen = _directConversationsMutationGeneration;
+        }
+
+        try
+        {
+            DirectConversationListResponse response = await scope.Client!.ListDirectConversationsAsync(
+                scope.JoinToken!, limit, cancellationToken).ConfigureAwait(false);
+            bool accepted;
+            bool changed = false;
+            lock (_stateSync)
+            {
+                // Merge guard: never overwrite newer live SSE or optimistic DM state received while GET was in flight.
+                accepted = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true)
+                    && _directConversationsMutationGeneration == capturedMutationGen;
+                if (accepted)
+                {
+                    _directConversations.Clear();
+                    foreach (DirectConversation conv in response.Conversations)
+                    {
+                        string peer = conv.PeerIdentity?.Trim() ?? string.Empty;
+                        if (peer.Length == 0)
+                        {
+                            continue;
+                        }
+
+                        int unread = Math.Max(0, conv.UnreadCount);
+                        if (string.Equals(_focusedDirectPeerIdentity, peer, StringComparison.Ordinal))
+                        {
+                            unread = 0;
+                        }
+
+                        _directUnreadCountsByPeer[peer] = unread;
+                        _directConversations.Add(conv with { PeerIdentity = peer, UnreadCount = unread });
+                    }
+
+                    SortDirectConversationsUnderLock();
+                    changed = true;
+                }
+            }
+
+            if (accepted && changed)
+            {
+                OnPropertyChanged("DirectConversations");
                 OnPropertyChanged("ReadReceipts");
             }
 
@@ -8176,8 +8464,521 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         catch (Exception)
         {
+            lock (_stateSync)
+            {
+                _ = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+            }
+
             return false;
         }
+    }
+
+    /// <summary>Opens a 1:1 DM thread and clears its local unread count while keeping voice connected.</summary>
+    public void OpenDirectConversation(string peerIdentity)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            return;
+        }
+
+        string trimmedPeer = peerIdentity.Trim();
+        bool changed = false;
+        lock (_stateSync)
+        {
+            _focusedDirectPeerIdentity = trimmedPeer;
+            if (_directUnreadCountsByPeer.TryGetValue(trimmedPeer, out int prev) && prev != 0)
+            {
+                _directUnreadCountsByPeer[trimmedPeer] = 0;
+                changed = true;
+            }
+
+            if (SyncDirectConversationUnreadUnderLock(trimmedPeer, 0))
+            {
+                changed = true;
+            }
+        }
+
+        OnPropertyChanged("FocusedDirectPeerIdentity");
+        OnPropertyChanged("ChatMessages");
+        if (changed)
+        {
+            OnPropertyChanged("DirectConversations");
+            OnPropertyChanged("ReadReceipts");
+        }
+    }
+
+    /// <summary>Exits DM view back to channel chat while keeping the LiveKit voice room connected.</summary>
+    public void CloseDirectConversation()
+    {
+        bool hadFocus;
+        lock (_stateSync)
+        {
+            hadFocus = _focusedDirectPeerIdentity is not null;
+            _focusedDirectPeerIdentity = null;
+            if (!string.IsNullOrWhiteSpace(_selectedChannelId))
+            {
+                _channelMentionUnreadByChannel.Remove(_selectedChannelId.Trim());
+            }
+        }
+
+        if (hadFocus)
+        {
+            OnPropertyChanged("FocusedDirectPeerIdentity");
+            OnPropertyChanged("ChatMessages");
+            OnPropertyChanged("ReadReceipts");
+        }
+    }
+
+    /// <summary>
+    /// Sends a 1:1 direct message (<c>POST /api/v1/direct-messages/{identity}</c>).
+    /// Always forces <c>mention_all: false</c>, enforces 4-field scope guards, and never logs DM content or peer identity.
+    /// </summary>
+    public async Task<bool> SendDirectMessageAsync(
+        string peerIdentity,
+        string body,
+        IReadOnlyList<string>? attachmentIds = null,
+        IReadOnlyList<string>? mentionIdentities = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            return false;
+        }
+
+        string trimmedPeer = peerIdentity.Trim();
+        string trimmedBody = (body ?? string.Empty).Trim();
+        var validatedIds = new List<string>();
+        if (attachmentIds is not null)
+        {
+            if (attachmentIds.Count > AttachmentUploadLimits.MaxAttachmentsPerMessage)
+            {
+                PushToast("Too many attachments", $"A message can include at most {AttachmentUploadLimits.MaxAttachmentsPerMessage} images.", ToastSeverity.Warning);
+                return false;
+            }
+
+            foreach (string id in attachmentIds)
+            {
+                if (!AttachmentUploadLimits.IsValidAttachmentId(id))
+                {
+                    PushToast("Invalid attachment", "One or more attachment IDs are invalid.", ToastSeverity.Error);
+                    return false;
+                }
+
+                validatedIds.Add(id);
+            }
+        }
+
+        if (trimmedBody.Length == 0 && validatedIds.Count == 0)
+        {
+            return false;
+        }
+
+        IReadOnlyList<string>? payloadAttachments = validatedIds.Count > 0 ? validatedIds : null;
+        IReadOnlyList<string>? normalizedMentions = MentionTokenizer.NormalizeMentionIdentities(mentionIdentities);
+        SessionScopeSnapshot scope;
+        string identity;
+        string displayName;
+        long expectedEpoch;
+
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                PushToast("Direct message could not be sent.", "Connect and join a channel first.", ToastSeverity.Warning);
+                return false;
+            }
+
+            expectedEpoch = _chatSessionEpoch;
+            identity = _activeBookmark?.Identity ?? string.Empty;
+            displayName = !string.IsNullOrWhiteSpace(_activeBookmark?.DisplayName)
+                ? _activeBookmark.DisplayName
+                : identity;
+            if (string.IsNullOrWhiteSpace(identity) || string.Equals(identity, trimmedPeer, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        string clientMsgId = Guid.NewGuid().ToString("D").ToLowerInvariant();
+        var request = new CreateMessageRequest(
+            ClientMsgId: clientMsgId,
+            Body: trimmedBody,
+            Format: "plain",
+            SenderIdentity: identity,
+            SenderDisplayName: displayName,
+            AttachmentIds: payloadAttachments,
+            MentionIdentities: normalizedMentions,
+            MentionAll: false);
+
+        try
+        {
+            MessageMutationResponse response = await scope.Client!.SendDirectMessageAsync(
+                trimmedPeer,
+                request,
+                scope.JoinToken!,
+                cancellationToken).ConfigureAwait(false);
+
+            ChatMessage persisted = MapMessageDtoToChatMessage(
+                response.Message,
+                trimmedPeer,
+                fallbackIdentity: identity,
+                fallbackDisplayName: displayName,
+                fallbackBody: trimmedBody,
+                fallbackAttachmentIds: payloadAttachments,
+                fallbackClientMsgId: clientMsgId) with
+            {
+                MentionAll = false,
+                IsDirectMessage = true,
+            };
+
+            bool accepted;
+            lock (_stateSync)
+            {
+                accepted = _chatSessionEpoch == expectedEpoch
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (accepted)
+                {
+                    _directConversationsMutationGeneration++;
+                    UpsertDirectMessageUnderLock(trimmedPeer, persisted);
+                    UpsertDirectConversationSummaryFromMessageUnderLock(
+                        trimmedPeer,
+                        persisted,
+                        peerDisplayName: null,
+                        unreadCount: _directUnreadCountsByPeer.GetValueOrDefault(trimmedPeer, 0));
+                }
+            }
+
+            if (!accepted)
+            {
+                return false;
+            }
+
+            OnPropertyChanged("DirectConversations");
+            OnPropertyChanged("ChatMessages");
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (Exception)
+        {
+            bool stillCurrent;
+            lock (_stateSync)
+            {
+                stillCurrent = _chatSessionEpoch == expectedEpoch
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+            }
+
+            if (stillCurrent)
+            {
+                PushToast("Direct message could not be sent.", "Please try again.", ToastSeverity.Error);
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>Returns a thread snapshot for <paramref name="peerIdentity"/> filtered of ignored senders.</summary>
+    public IReadOnlyList<ChatMessage> GetDirectMessages(string? peerIdentity)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            return [];
+        }
+
+        string trimmedPeer = peerIdentity.Trim();
+        lock (_stateSync)
+        {
+            if (!_directMessagesByPeer.TryGetValue(trimmedPeer, out List<ChatMessage>? list) || list.Count == 0)
+            {
+                return [];
+            }
+
+            string? localId = _activeBookmark?.Identity;
+            return list
+                .Where(m =>
+                    (!string.IsNullOrWhiteSpace(localId) && string.Equals(m.SenderIdentity, localId, StringComparison.Ordinal))
+                    || !_ignoredIdentities.Contains(m.SenderIdentity))
+                .ToArray();
+        }
+    }
+
+    /// <summary>Returns a snapshot of DM conversations sorted by recency descending, peer identity ascending.</summary>
+    public IReadOnlyList<DirectConversation> GetDirectConversationsSnapshot()
+    {
+        lock (_stateSync)
+        {
+            return _directConversations.ToArray();
+        }
+    }
+
+    /// <summary>Returns the total unread count across non-ignored DM conversations.</summary>
+    public int TotalDirectUnreadCount
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                int total = 0;
+                foreach ((string peer, int count) in _directUnreadCountsByPeer)
+                {
+                    if (count > 0 && !_ignoredIdentities.Contains(peer))
+                    {
+                        total += count;
+                    }
+                }
+
+                return total;
+            }
+        }
+    }
+
+    /// <summary>Returns unread <c>@</c> mention count for a channel.</summary>
+    public int GetChannelMentionUnreadCount(string? channelId)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            return 0;
+        }
+
+        lock (_stateSync)
+        {
+            return _channelMentionUnreadByChannel.GetValueOrDefault(channelId.Trim(), 0);
+        }
+    }
+
+    /// <summary>Returns a snapshot of per-channel unread <c>@</c> mention counts for sidebar badges.</summary>
+    public IReadOnlyDictionary<string, int> GetChannelMentionUnreadCountsSnapshot()
+    {
+        lock (_stateSync)
+        {
+            return new Dictionary<string, int>(_channelMentionUnreadByChannel, StringComparer.Ordinal);
+        }
+    }
+
+    /// <summary>Replaces the set of ignored user identities used to suppress mention badges, DM unread counts, and toasts.</summary>
+    public void SetIgnoredIdentities(IEnumerable<string>? identities)
+    {
+        bool changed = false;
+        lock (_stateSync)
+        {
+            _ignoredIdentities.Clear();
+            if (identities is not null)
+            {
+                foreach (string id in identities)
+                {
+                    string? trimmed = ReadReceiptPolicy.NonEmptyTrimmed(id);
+                    if (trimmed is not null)
+                    {
+                        _ignoredIdentities.Add(trimmed);
+                    }
+                }
+            }
+
+            changed = true;
+        }
+
+        if (changed)
+        {
+            OnPropertyChanged("DirectConversations");
+            OnPropertyChanged("ReadReceipts");
+            OnPropertyChanged("ChatMessages");
+        }
+    }
+
+    /// <summary>Returns a thread-safe snapshot of currently ignored user identities.</summary>
+    public IReadOnlySet<string> GetIgnoredIdentitiesSnapshot()
+    {
+        lock (_stateSync)
+        {
+            return new HashSet<string>(_ignoredIdentities, StringComparer.Ordinal);
+        }
+    }
+
+    /// <summary>
+    /// Returns an opaque scope key for the active `(server, identity, join token)` tuple
+    /// so UI callers detect direct token swaps without exposing the raw bearer token.
+    /// Returns <see langword="null"/> when no active join token is present.
+    /// </summary>
+    public string? GetDirectInboxScopeKey()
+    {
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return null;
+            }
+
+            string server = _apiClient.BaseUri.AbsoluteUri;
+            string identity = _activeBookmark?.Identity ?? string.Empty;
+            byte[] tokenHash = System.Security.Cryptography.SHA256.HashData(
+                System.Text.Encoding.UTF8.GetBytes(_activeJoinToken));
+            string digest = Convert.ToHexString(tokenHash.AsSpan(0, 8));
+            return $"{server}|{identity}|{_sessionScopeGeneration}|{digest}";
+        }
+    }
+
+    /// <summary>Returns whether <paramref name="identity"/> is currently ignored locally.</summary>
+    public bool IsIdentityIgnored(string? identity)
+    {
+        string? trimmed = ReadReceiptPolicy.NonEmptyTrimmed(identity);
+        if (trimmed is null)
+        {
+            return false;
+        }
+
+        lock (_stateSync)
+        {
+            return _ignoredIdentities.Contains(trimmed);
+        }
+    }
+
+    private bool UpsertDirectMessageUnderLock(string peerIdentity, ChatMessage message)
+    {
+        if (!_directMessagesByPeer.TryGetValue(peerIdentity, out List<ChatMessage>? list))
+        {
+            list = [];
+            _directMessagesByPeer[peerIdentity] = list;
+        }
+
+        for (int i = 0; i < list.Count; i++)
+        {
+            ChatMessage existing = list[i];
+            bool sameId = !string.IsNullOrEmpty(existing.Id)
+                && !string.IsNullOrEmpty(message.Id)
+                && string.Equals(existing.Id, message.Id, StringComparison.Ordinal);
+            bool sameClientId = !string.IsNullOrEmpty(existing.ClientMsgId)
+                && !string.IsNullOrEmpty(message.ClientMsgId)
+                && string.Equals(existing.ClientMsgId, message.ClientMsgId, StringComparison.Ordinal);
+            if (sameId || sameClientId)
+            {
+                if (existing == message)
+                {
+                    return false;
+                }
+
+                list[i] = message;
+                return true;
+            }
+        }
+
+        list.Add(message);
+        list.Sort(static (lhs, rhs) =>
+        {
+            if (lhs.Seq is long ls && rhs.Seq is long rs && ls != rs)
+            {
+                return ls.CompareTo(rs);
+            }
+
+            int timeCmp = lhs.SentAt.CompareTo(rhs.SentAt);
+            return timeCmp != 0
+                ? timeCmp
+                : string.Compare(lhs.Id, rhs.Id, StringComparison.Ordinal);
+        });
+        return true;
+    }
+
+    private void UpsertDirectConversationSummaryFromMessageUnderLock(
+        string peerIdentity,
+        ChatMessage message,
+        string? peerDisplayName,
+        int unreadCount)
+    {
+        int idx = _directConversations.FindIndex(c => string.Equals(c.PeerIdentity, peerIdentity, StringComparison.Ordinal));
+        string preview = DirectMessageFormatter.BuildServerPreview(message.Body, message.AttachmentIds?.Count ?? 0);
+        string isoTime = message.SentAt.ToUniversalTime().ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+        long seq = message.Seq is > 0 ? message.Seq.Value : 1;
+
+        if (idx >= 0)
+        {
+            DirectConversation existing = _directConversations[idx];
+            bool isNewer = seq > existing.LastMessageSeq
+                || (seq == existing.LastMessageSeq && ReadReceiptPolicy.IsNewerTimestamp(isoTime, existing.LastMessageAt))
+                || (existing.LastMessageSeq <= 0);
+            _directConversations[idx] = existing with
+            {
+                PeerDisplayName = ReadReceiptPolicy.NonEmptyTrimmed(peerDisplayName) ?? existing.PeerDisplayName,
+                LastMessageId = isNewer ? message.Id : existing.LastMessageId,
+                LastMessageSeq = isNewer ? Math.Max(seq, existing.LastMessageSeq) : existing.LastMessageSeq,
+                LastMessagePreview = isNewer ? preview : existing.LastMessagePreview,
+                LastMessageSenderIdentity = isNewer ? message.SenderIdentity : existing.LastMessageSenderIdentity,
+                LastMessageAt = isNewer ? isoTime : existing.LastMessageAt,
+                UnreadCount = Math.Max(0, unreadCount),
+            };
+        }
+        else
+        {
+            _directConversations.Add(new DirectConversation(
+                PeerIdentity: peerIdentity,
+                LastMessageId: message.Id,
+                LastMessageSeq: seq,
+                LastMessagePreview: preview,
+                LastMessageSenderIdentity: message.SenderIdentity,
+                LastMessageAt: isoTime,
+                UnreadCount: Math.Max(0, unreadCount),
+                PeerDisplayName: ReadReceiptPolicy.NonEmptyTrimmed(peerDisplayName)));
+        }
+
+        SortDirectConversationsUnderLock();
+    }
+
+    private bool SyncDirectConversationUnreadUnderLock(string peerIdentity, int unreadCount)
+    {
+        int idx = _directConversations.FindIndex(c => string.Equals(c.PeerIdentity, peerIdentity, StringComparison.Ordinal));
+        if (idx < 0)
+        {
+            return false;
+        }
+
+        int clamped = Math.Max(0, unreadCount);
+        DirectConversation existing = _directConversations[idx];
+        if (existing.UnreadCount == clamped)
+        {
+            return false;
+        }
+
+        _directConversations[idx] = existing with { UnreadCount = clamped };
+        return true;
+    }
+
+    private void SortDirectConversationsUnderLock()
+    {
+        _directConversations.Sort(static (lhs, rhs) =>
+        {
+            DateTimeOffset? lTime = ReadReceiptPolicy.ParseIso8601Timestamp(lhs.LastMessageAt);
+            DateTimeOffset? rTime = ReadReceiptPolicy.ParseIso8601Timestamp(rhs.LastMessageAt);
+            if (lTime is DateTimeOffset lt && rTime is DateTimeOffset rt && lt != rt)
+            {
+                return rt.CompareTo(lt);
+            }
+
+            if (lhs.LastMessageSeq != rhs.LastMessageSeq)
+            {
+                return rhs.LastMessageSeq.CompareTo(lhs.LastMessageSeq);
+            }
+
+            return string.Compare(lhs.PeerIdentity, rhs.PeerIdentity, StringComparison.Ordinal);
+        });
+    }
+
+    private void RaiseMentionNotification(bool isDirectMessage, string? channelId, string? channelName)
+    {
+        if (isDirectMessage)
+        {
+            PushToast("Direct message", "New direct message received.", ToastSeverity.Info);
+        }
+        else
+        {
+            string label = string.IsNullOrWhiteSpace(channelName) ? "a channel" : $"#{channelName}";
+            PushToast("Mentioned", $"You were mentioned in {label}.", ToastSeverity.Info);
+        }
+
+        MentionNotificationRaised?.Invoke(
+            this,
+            new MentionNotificationEventArgs(isDirectMessage, channelId, channelName));
     }
 
     /// <summary>Refreshes DM read cursor &amp; peer receipt with strict scope guard and zero logging.</summary>
@@ -8386,6 +9187,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     {
                         changed = true;
                     }
+
+                    if (_channelMentionUnreadByChannel.Remove(channelId))
+                    {
+                        changed = true;
+                    }
                 }
             }
 
@@ -8532,12 +9338,17 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         response.SelfCursor,
                         response.PeerCursor,
                         scope.EventSequence);
+                    if (SyncDirectConversationUnreadUnderLock(peerIdentity, _directUnreadCountsByPeer.GetValueOrDefault(peerIdentity, 0)))
+                    {
+                        changed = true;
+                    }
                 }
             }
 
             if (accepted && changed)
             {
                 OnPropertyChanged("ReadReceipts");
+                OnPropertyChanged("DirectConversations");
             }
         }
         catch (OperationCanceledException)
@@ -9096,4 +9907,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             return new ParticipantMoveResult(false, ErrorCode: "move_failed", ErrorMessage: userMessage, UsedAdminFallback: true);
         }
     }
+}
+
+/// <summary>
+/// Redacted notification payload raised when an incoming <c>@mention</c> or DM triggers a user alert.
+/// Never carries DM body, preview, peer identity, or bearer tokens.
+/// </summary>
+public sealed class MentionNotificationEventArgs(
+    bool isDirectMessage,
+    string? channelId,
+    string? channelName) : EventArgs
+{
+    public bool IsDirectMessage { get; } = isDirectMessage;
+    public string? ChannelId { get; } = channelId;
+    public string? ChannelName { get; } = channelName;
 }

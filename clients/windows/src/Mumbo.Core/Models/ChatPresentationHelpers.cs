@@ -1136,3 +1136,210 @@ public static class ParticipantMoveResolver
         };
     }
 }
+
+/// <summary>
+/// Design tokens for <c>@user</c> / <c>@all</c> mentions and unread <c>@</c> badges
+/// (<c>docs/ui-reference/mentions-and-direct-messages/README.md</c> Part 1).
+/// Parity with Apple <c>MumboMentionUIStyle</c>.
+/// </summary>
+public static class MentionUiTokens
+{
+    public const double PopoverCornerRadius = 14.0;
+    public const double PopoverRowHeight = 40.0;
+    public const int PopoverMaxVisibleRows = 6;
+    public const double PopoverMaxHeight = 252.0;
+    public const double PopoverHorizontalPadding = 8.0;
+    public const double PopoverVerticalPadding = 6.0;
+    public const double PopoverRowHorizontalPadding = 10.0;
+    public const double PopoverRowCornerRadius = 9.0;
+    public const double PopoverAvatarSize = 24.0;
+    public const double PopoverBottomSpacing = 6.0;
+    public const double PillCornerRadius = 6.0;
+    public const double PillHorizontalPadding = 4.0;
+    public const double PillVerticalPadding = 1.0;
+    public const double HighlightAccentBarWidth = 3.0;
+    public const double SidebarBadgeMinWidth = 18.0;
+    public const double SidebarBadgeHeight = 18.0;
+    public const double SidebarBadgeFontSize = 10.0;
+
+    // WCAG AA semantic palette (>= 4.5:1 verified)
+    public static readonly (byte A, byte R, byte G, byte B) BadgeFill = (0xFF, 0xB4, 0x53, 0x09); // #B45309 (5.02:1 vs white)
+    public static readonly (byte A, byte R, byte G, byte B) AccentBarLight = (0xFF, 0xD9, 0x77, 0x06); // #D97706
+    public static readonly (byte A, byte R, byte G, byte B) AccentBarDark = (0xFF, 0xFB, 0xBF, 0x24); // #FBBF24
+    public static readonly (byte A, byte R, byte G, byte B) BubbleWashLight = (0x1C, 0xF5, 0x9E, 0x0B); // ~11%
+    public static readonly (byte A, byte R, byte G, byte B) BubbleWashDark = (0x29, 0xF5, 0x9E, 0x0B); // ~16%
+    public static readonly (byte A, byte R, byte G, byte B) BubbleBorderLight = (0x6B, 0xD9, 0x77, 0x06); // ~42%
+    public static readonly (byte A, byte R, byte G, byte B) BubbleBorderDark = (0x75, 0xFB, 0xBF, 0x24); // ~46%
+    public static readonly (byte A, byte R, byte G, byte B) SelfPillTextLight = (0xFF, 0x92, 0x40, 0x0E); // #92400E
+    public static readonly (byte A, byte R, byte G, byte B) SelfPillTextDark = (0xFF, 0xFC, 0xD3, 0x4D); // #FCD34D
+    public static readonly (byte A, byte R, byte G, byte B) UserPillTextLight = (0xFF, 0x1D, 0x4E, 0xD8); // #1D4ED8
+    public static readonly (byte A, byte R, byte G, byte B) UserPillTextDark = (0xFF, 0x93, 0xC5, 0xFD); // #93C5FD
+    public static readonly (byte A, byte R, byte G, byte B) OutgoingPillBg = (0x3D, 0x00, 0x00, 0x00); // black @ 24% (5.28–7.22:1 vs white)
+}
+
+/// <summary>
+/// Design tokens for dedicated 1:1 Direct Messaging inbox &amp; thread views
+/// (<c>docs/ui-reference/mentions-and-direct-messages/README.md</c> Part 2).
+/// Parity with Apple <c>MumboDirectMessageUIStyle</c>.
+/// </summary>
+public static class DirectMessageUiTokens
+{
+    public const double SectionHeaderHeight = 28.0;
+    public const double RowCornerRadius = 10.0;
+    public const double RowHorizontalPadding = 8.0;
+    public const double RowVerticalPadding = 6.0;
+    public const double RowAvatarSize = 32.0;
+    public const double HeaderAvatarSize = 30.0;
+    public const double HeaderHeight = 52.0;
+    public const double OnlineDotSize = 8.0;
+    public const double OnlineDotBorderWidth = 1.5;
+    public const double BadgeMinWidth = 18.0;
+    public const double BadgeHeight = 18.0;
+    public const double PickerWidth = 280.0;
+    public const double PickerMaxHeight = 340.0;
+    public const double PickerAvatarSize = 28.0;
+    public const double PickerRowHeight = 44.0;
+    public const double BackButtonHeight = 28.0;
+    public const double BackButtonHorizontalPadding = 11.0;
+    public const double EmptyStateAvatarSize = 56.0;
+
+    // WCAG AA semantic palette (>= 4.5:1 verified)
+    public static readonly (byte A, byte R, byte G, byte B) UnreadBadgeFill = (0xFF, 0x1D, 0x4E, 0xD8); // #1D4ED8 (6.70:1 vs white)
+    public static readonly (byte A, byte R, byte G, byte B) BackCapsuleBgLight = (0xFF, 0xDD, 0xEA, 0xF7); // #DDEAF7
+    public static readonly (byte A, byte R, byte G, byte B) BackCapsuleFgLight = (0xFF, 0x1D, 0x4E, 0xD8); // #1D4ED8 (5.48:1)
+    public static readonly (byte A, byte R, byte G, byte B) BackCapsuleBgDark = (0xFF, 0x1F, 0x35, 0x4D); // #1F354D
+    public static readonly (byte A, byte R, byte G, byte B) BackCapsuleFgDark = (0xFF, 0x93, 0xC5, 0xFD); // #93C5FD (6.95:1)
+}
+
+/// <summary>Accessibility label formatting helpers for sidebar <c>@</c> unread mention badges.</summary>
+public static class MentionBadgeFormatter
+{
+    public static string FormatAccessibilityLabel(int count)
+    {
+        if (count <= 0)
+        {
+            return string.Empty;
+        }
+
+        return count == 1
+            ? "1 unread mention"
+            : string.Create(CultureInfo.InvariantCulture, $"{count} unread mentions");
+    }
+}
+
+/// <summary>Formatting helpers for DM inbox previews, relative timestamps, and accessibility labels.</summary>
+public static class DirectMessageFormatter
+{
+    public const string ImagePlaceholder = "[Image]";
+
+    public static string FormatRelativeTimestamp(string? isoTimestamp, DateTimeOffset now)
+    {
+        DateTimeOffset? parsed = ReadReceiptPolicy.ParseIso8601Timestamp(isoTimestamp);
+        if (parsed is null)
+        {
+            return string.Empty;
+        }
+
+        TimeSpan delta = now.ToUniversalTime() - parsed.Value;
+        if (delta.TotalSeconds < 60)
+        {
+            return "now";
+        }
+
+        if (delta.TotalMinutes < 60)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{(int)delta.TotalMinutes}m");
+        }
+
+        if (delta.TotalHours < 24)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{(int)delta.TotalHours}h");
+        }
+
+        if (delta.TotalDays < 7)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{(int)delta.TotalDays}d");
+        }
+
+        return parsed.Value.ToLocalTime().ToString("MMM d", CultureInfo.InvariantCulture);
+    }
+
+    public static string FormatPreview(string? preview, string? senderIdentity, string? localIdentity, bool hasAttachments = false)
+    {
+        string body = CollapseWhitespace(preview);
+        if (body.Length == 0)
+        {
+            body = hasAttachments ? ImagePlaceholder : string.Empty;
+        }
+
+        bool isSelf = !string.IsNullOrWhiteSpace(localIdentity)
+            && string.Equals(senderIdentity?.Trim(), localIdentity.Trim(), StringComparison.Ordinal);
+        if (isSelf && body.Length > 0)
+        {
+            return $"You: {body}";
+        }
+
+        return body;
+    }
+
+    public static string FormatUnreadAccessibilityLabel(int count)
+    {
+        if (count <= 0)
+        {
+            return string.Empty;
+        }
+
+        return count == 1
+            ? "1 unread direct message"
+            : string.Create(CultureInfo.InvariantCulture, $"{count} unread direct messages");
+    }
+
+    public static string BuildServerPreview(string? body, int attachmentCount)
+    {
+        string collapsed = CollapseWhitespace(body);
+        if (collapsed.Length == 0)
+        {
+            return attachmentCount > 0 ? ImagePlaceholder : string.Empty;
+        }
+
+        const int maxChars = 120;
+        if (collapsed.Length <= maxChars)
+        {
+            return collapsed;
+        }
+
+        // Avoid slicing mid-surrogate pair.
+        int cut = char.IsHighSurrogate(collapsed[maxChars - 1]) ? maxChars - 1 : maxChars;
+        return collapsed[..cut];
+    }
+
+    private static string CollapseWhitespace(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        var chars = raw.Trim().ToCharArray();
+        var sb = new System.Text.StringBuilder(chars.Length);
+        bool inWs = false;
+        foreach (char c in chars)
+        {
+            if (char.IsWhiteSpace(c))
+            {
+                if (!inWs)
+                {
+                    sb.Append(' ');
+                    inWs = true;
+                }
+            }
+            else
+            {
+                sb.Append(c);
+                inWs = false;
+            }
+        }
+
+        return sb.ToString();
+    }
+}

@@ -29,6 +29,12 @@
                     <SolidColorBrush x:Key="PaneEmptyBadgeBgBrush" Color="#14000000" />
                     <SolidColorBrush x:Key="PaneDropOverlayBgBrush" Color="#D90A84FF" />
                     <SolidColorBrush x:Key="PaneAttachIconBrush" Color="#FF1C1C1E" />
+                    <SolidColorBrush x:Key="PaneMentionPopoverBgBrush" Color="#F2FFFFFF" />
+                    <SolidColorBrush x:Key="PaneMentionPopoverBorderBrush" Color="#1F000000" />
+                    <SolidColorBrush x:Key="PaneBackCapsuleBgBrush" Color="#FFDDEAF7" />
+                    <SolidColorBrush x:Key="PaneBackCapsuleFgBrush" Color="#FF1D4ED8" />
+                    <SolidColorBrush x:Key="PaneBackCapsuleHoverBgBrush" Color="#FFCEE2F5" />
+                    <SolidColorBrush x:Key="PaneBackCapsulePressedBgBrush" Color="#FFBCD6F1" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Dark">
                     <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#CC161618" />
@@ -51,6 +57,12 @@
                     <SolidColorBrush x:Key="PaneEmptyBadgeBgBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="PaneDropOverlayBgBrush" Color="#D90A84FF" />
                     <SolidColorBrush x:Key="PaneAttachIconBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="PaneMentionPopoverBgBrush" Color="#F2232327" />
+                    <SolidColorBrush x:Key="PaneMentionPopoverBorderBrush" Color="#29FFFFFF" />
+                    <SolidColorBrush x:Key="PaneBackCapsuleBgBrush" Color="#FF1F354D" />
+                    <SolidColorBrush x:Key="PaneBackCapsuleFgBrush" Color="#FF93C5FD" />
+                    <SolidColorBrush x:Key="PaneBackCapsuleHoverBgBrush" Color="#FF284361" />
+                    <SolidColorBrush x:Key="PaneBackCapsulePressedBgBrush" Color="#FF325275" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Default">
                     <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#CC161618" />
@@ -73,6 +85,12 @@
                     <SolidColorBrush x:Key="PaneEmptyBadgeBgBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="PaneDropOverlayBgBrush" Color="#D90A84FF" />
                     <SolidColorBrush x:Key="PaneAttachIconBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="PaneMentionPopoverBgBrush" Color="#F2232327" />
+                    <SolidColorBrush x:Key="PaneMentionPopoverBorderBrush" Color="#29FFFFFF" />
+                    <SolidColorBrush x:Key="PaneBackCapsuleBgBrush" Color="#FF1F354D" />
+                    <SolidColorBrush x:Key="PaneBackCapsuleFgBrush" Color="#FF93C5FD" />
+                    <SolidColorBrush x:Key="PaneBackCapsuleHoverBgBrush" Color="#FF284361" />
+                    <SolidColorBrush x:Key="PaneBackCapsulePressedBgBrush" Color="#FF325275" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
         </ResourceDictionary>
@@ -87,6 +105,7 @@
           DragLeave="PaneRootGrid_DragLeave"
           Drop="PaneRootGrid_Drop">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -100,8 +119,115 @@
                         TabIndex="9999"
                         UseSystemFocusVisuals="False" />
 
-        <!-- Row 0: Full-height Scrollable Chat Feed with Floating Liquid Glass Composer Overlay (ChannelHeaderBorder removed per iMessage v2; #474 minimal titlebar preserved) -->
-        <Grid Grid.Row="0">
+        <!-- Row 0: Dedicated 1:1 Direct Message Header (Collapsed in channel mode; leaves #472 3-button titlebar untouched) -->
+        <Border x:Name="DirectMessageHeaderBorder"
+                Grid.Row="0"
+                MinHeight="52"
+                Padding="16,8,16,8"
+                Background="{ThemeResource PaneHeaderBgBrush}"
+                BorderBrush="{ThemeResource PaneSubtleBorderBrush}"
+                BorderThickness="0,0,0,1"
+                Visibility="Collapsed">
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <Grid Grid.Column="0" Width="32" Height="32" VerticalAlignment="Center">
+                    <Border x:Name="DirectHeaderAvatarBorder"
+                            Width="30"
+                            Height="30"
+                            CornerRadius="15"
+                            HorizontalAlignment="Left"
+                            VerticalAlignment="Center"
+                            Background="#FF1E62D0">
+                        <TextBlock x:Name="DirectHeaderAvatarInitial"
+                                   Text="?"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   Foreground="White"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center" />
+                    </Border>
+                    <Ellipse x:Name="DirectHeaderPresenceDot"
+                             Width="10"
+                             Height="10"
+                             Fill="#FF30D158"
+                             Stroke="{ThemeResource PaneCanvasRingBrush}"
+                             StrokeThickness="1.5"
+                             HorizontalAlignment="Right"
+                             VerticalAlignment="Bottom"
+                             AutomationProperties.AccessibilityView="Raw" />
+                </Grid>
+
+                <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
+                    <TextBlock x:Name="DirectHeaderNameText"
+                               Text=""
+                               FontSize="13"
+                               FontWeight="SemiBold"
+                               Foreground="{ThemeResource PanePrimaryTextBrush}"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="DirectHeaderSubtitleText"
+                               Text=""
+                               FontSize="11"
+                               Foreground="{ThemeResource PaneSecondaryTextBrush}"
+                               TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+
+                <Button x:Name="BackToChannelButton"
+                        Grid.Column="2"
+                        Height="28"
+                        MinHeight="28"
+                        Padding="11,0,11,0"
+                        CornerRadius="14"
+                        VerticalAlignment="Center"
+                        Background="{ThemeResource PaneBackCapsuleBgBrush}"
+                        Foreground="{ThemeResource PaneBackCapsuleFgBrush}"
+                        BorderThickness="0"
+                        AutomationProperties.Name="Back to channel"
+                        ToolTipService.ToolTip="Back to channel (voice stays connected)"
+                        Click="BackToChannelButton_Click">
+                    <Button.Resources>
+                        <ResourceDictionary>
+                            <ResourceDictionary.ThemeDictionaries>
+                                <ResourceDictionary x:Key="Light">
+                                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#FFCEE2F5" />
+                                    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#FFBCD6F1" />
+                                    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FF1D4ED8" />
+                                    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#FF1D4ED8" />
+                                </ResourceDictionary>
+                                <ResourceDictionary x:Key="Dark">
+                                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#FF284361" />
+                                    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#FF325275" />
+                                    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FF93C5FD" />
+                                    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#FF93C5FD" />
+                                </ResourceDictionary>
+                                <ResourceDictionary x:Key="Default">
+                                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#FF284361" />
+                                    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#FF325275" />
+                                    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FF93C5FD" />
+                                    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#FF93C5FD" />
+                                </ResourceDictionary>
+                            </ResourceDictionary.ThemeDictionaries>
+                        </ResourceDictionary>
+                    </Button.Resources>
+                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                        <FontIcon Glyph="&#xE76B;" FontSize="10" Foreground="{ThemeResource PaneBackCapsuleFgBrush}" VerticalAlignment="Center" />
+                        <TextBlock x:Name="BackToChannelLabel"
+                                   Text="Back to #"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource PaneBackCapsuleFgBrush}"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+            </Grid>
+        </Border>
+
+        <!-- Row 1: Full-height Scrollable Chat Feed with Floating Liquid Glass Composer Overlay (ChannelHeaderBorder removed per iMessage v2; #474 minimal titlebar preserved) -->
+        <Grid Grid.Row="1">
             <ScrollViewer x:Name="MessagesScrollViewer"
                           Background="Transparent"
                           ManipulationMode="TranslateX,System"
@@ -260,11 +386,33 @@
                 </Border>
             </Grid>
 
+            <!-- Floating @mention Autocomplete Popover anchored immediately above ComposerOverlayBorder -->
+            <Border x:Name="MentionAutocompleteBorder"
+                    VerticalAlignment="Bottom"
+                    Margin="14,0,14,68"
+                    Padding="8,6,8,6"
+                    CornerRadius="14"
+                    MaxHeight="252"
+                    Background="{ThemeResource PaneMentionPopoverBgBrush}"
+                    BorderBrush="{ThemeResource PaneMentionPopoverBorderBrush}"
+                    BorderThickness="1"
+                    Visibility="Collapsed"
+                    AutomationProperties.Name="Mention suggestions">
+                <ScrollViewer x:Name="MentionSuggestionsScrollViewer"
+                              MaxHeight="240"
+                              VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="MentionSuggestionsPanel"
+                                Spacing="2" />
+                </ScrollViewer>
+            </Border>
+
             <!-- Floating Rounded Liquid Glass Composer Bar (NO standalone Paste image button) -->
             <Border x:Name="ComposerOverlayBorder"
                     VerticalAlignment="Bottom"
                     Padding="14,18,14,10"
-                    BorderThickness="0">
+                    BorderThickness="0"
+                    SizeChanged="ComposerOverlayBorder_SizeChanged">
                 <Border.Background>
                     <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
                         <GradientStop x:Name="ComposerFadeStopTop" Color="#00161618" Offset="0.0" />
@@ -274,6 +422,23 @@
                 </Border.Background>
 
                 <StackPanel Spacing="8">
+                    <!-- Subtle 1:1 DM Privacy Footer (@all strictly disabled) -->
+                    <StackPanel x:Name="DirectPrivacyFooter"
+                                Orientation="Horizontal"
+                                Spacing="5"
+                                HorizontalAlignment="Center"
+                                Visibility="Collapsed">
+                        <FontIcon Glyph="&#xE72E;"
+                                  FontSize="10"
+                                  Foreground="{ThemeResource PaneSecondaryTextBrush}"
+                                  VerticalAlignment="Center" />
+                        <TextBlock x:Name="DirectPrivacyFooterText"
+                                   Text=""
+                                   FontSize="11"
+                                   Foreground="{ThemeResource PaneSecondaryTextBrush}"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+
                     <!-- Pending Attachment Thumbnail Strip (max 84x58, Stretch=Uniform, CornerRadius 12) -->
                     <ScrollViewer x:Name="PendingAttachmentsStrip"
                                   HorizontalScrollBarVisibility="Auto"
@@ -455,7 +620,7 @@
 
         <!-- Drag-and-Drop Visual Overlay -->
         <Border x:Name="DropOverlay"
-                Grid.Row="0"
+                Grid.Row="1"
                 Margin="12"
                 CornerRadius="16"
                 Background="{ThemeResource PaneDropOverlayBgBrush}"

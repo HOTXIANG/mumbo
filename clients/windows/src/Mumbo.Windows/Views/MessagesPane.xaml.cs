@@ -19,10 +19,12 @@ using WinRT.Interop;
 
 namespace Mumbo.Windows.Views;
 
-/// <summary>Submitted chat message payload with optional uploaded attachment IDs.</summary>
+/// <summary>Submitted chat message payload with optional uploaded attachment IDs and structured mentions.</summary>
 public sealed record MessageSubmitRequest(
     string Body,
-    IReadOnlyList<string> AttachmentIds);
+    IReadOnlyList<string> AttachmentIds,
+    IReadOnlyList<string>? MentionIdentities = null,
+    bool MentionAll = false);
 
 /// <summary>Gallery presentation request triggered when clicking an inline image/stack or pressing Space.</summary>
 public sealed record AttachmentGalleryRequest(
@@ -128,6 +130,25 @@ public sealed partial class MessagesPane : UserControl
     private readonly HashSet<PhotoStackControl> _draggingPhotoStacks = new();
     private readonly List<TranslateTransform> _swipeTimestampTransforms = new();
 
+    private readonly HashSet<string> _selectedMentionIdentities = new(StringComparer.Ordinal);
+    private bool _selectedMentionAll;
+    private MentionActiveQuery? _activeMentionQuery;
+    private IReadOnlyList<MentionCandidate> _mentionCandidates = [];
+    private int _mentionSelectedIndex;
+    private string? _directPeerDisplayName;
+    private bool _directPeerOnline;
+    private string _backToChannelName = string.Empty;
+    private SolidColorBrush _mentionBadgeBg = null!;
+    private SolidColorBrush _mentionAccentBarBrush = null!;
+    private SolidColorBrush _mentionBubbleWashBrush = null!;
+    private SolidColorBrush _mentionBubbleBorderBrush = null!;
+    private SolidColorBrush _mentionSelfPillFgBrush = null!;
+    private SolidColorBrush _mentionUserPillFgBrush = null!;
+    private SolidColorBrush _mentionOutgoingPillBgBrush = null!;
+    private SolidColorBrush _mentionRowSelectedBgBrush = null!;
+    private SolidColorBrush _mentionOnlineDotBrush = null!;
+    private SolidColorBrush _mentionAllBadgeFgBrush = null!;
+
     private Storyboard? _typingStoryboard;
     private string _channelName = string.Empty;
     private string? _localIdentity;
@@ -188,6 +209,15 @@ public sealed partial class MessagesPane : UserControl
 
     /// <summary>Raised when the user activates an <c>Idle</c> image card to re-enqueue its <c>.original</c> download.</summary>
     public event EventHandler<string>? EnqueueAttachmentOriginalRequested;
+
+    /// <summary>Raised when the user picks "Direct Message" from a mention chip or sender header/avatar menu.</summary>
+    public event EventHandler<string>? DirectMessageRequested;
+
+    /// <summary>Raised when the user clicks "Back to #&lt;Channel&gt;" inside the dedicated 1:1 DM header.</summary>
+    public event EventHandler? BackToChannelRequested;
+
+    /// <summary>Optional callback supplying mentionable users (channel participants, online, recent) for autocomplete.</summary>
+    public Func<IReadOnlyList<MentionCandidate>>? MentionCandidatesProvider { get; set; }
 
     /// <summary>Optional callback returning the current <c>.original</c> download state for an attachment ID.</summary>
     public Func<string, OriginalDownloadState>? OriginalDownloadStateProvider { get; set; }
@@ -361,6 +391,42 @@ public sealed partial class MessagesPane : UserControl
         _removeBadgeBg = BrushFromArgb(0xCC, 0x00, 0x00, 0x00);
         _uploadingOverlayBg = BrushFromArgb(0x80, 0x00, 0x00, 0x00);
         _transparentBrush = BrushFromArgb(0x00, 0x00, 0x00, 0x00);
+
+        _mentionBadgeBg = BrushFromArgb(
+            MentionUiTokens.BadgeFill.A, MentionUiTokens.BadgeFill.R, MentionUiTokens.BadgeFill.G, MentionUiTokens.BadgeFill.B);
+        _mentionOutgoingPillBgBrush = BrushFromArgb(
+            MentionUiTokens.OutgoingPillBg.A, MentionUiTokens.OutgoingPillBg.R, MentionUiTokens.OutgoingPillBg.G, MentionUiTokens.OutgoingPillBg.B);
+        _mentionOnlineDotBrush = BrushFromArgb(0xFF, 0x30, 0xD1, 0x58);
+        _mentionAllBadgeFgBrush = _whiteBrush;
+
+        if (_isLightTheme)
+        {
+            _mentionAccentBarBrush = BrushFromArgb(
+                MentionUiTokens.AccentBarLight.A, MentionUiTokens.AccentBarLight.R, MentionUiTokens.AccentBarLight.G, MentionUiTokens.AccentBarLight.B);
+            _mentionBubbleWashBrush = BrushFromArgb(
+                MentionUiTokens.BubbleWashLight.A, MentionUiTokens.BubbleWashLight.R, MentionUiTokens.BubbleWashLight.G, MentionUiTokens.BubbleWashLight.B);
+            _mentionBubbleBorderBrush = BrushFromArgb(
+                MentionUiTokens.BubbleBorderLight.A, MentionUiTokens.BubbleBorderLight.R, MentionUiTokens.BubbleBorderLight.G, MentionUiTokens.BubbleBorderLight.B);
+            _mentionSelfPillFgBrush = BrushFromArgb(
+                MentionUiTokens.SelfPillTextLight.A, MentionUiTokens.SelfPillTextLight.R, MentionUiTokens.SelfPillTextLight.G, MentionUiTokens.SelfPillTextLight.B);
+            _mentionUserPillFgBrush = BrushFromArgb(
+                MentionUiTokens.UserPillTextLight.A, MentionUiTokens.UserPillTextLight.R, MentionUiTokens.UserPillTextLight.G, MentionUiTokens.UserPillTextLight.B);
+            _mentionRowSelectedBgBrush = BrushFromArgb(0x24, 0x00, 0x7A, 0xFF);
+        }
+        else
+        {
+            _mentionAccentBarBrush = BrushFromArgb(
+                MentionUiTokens.AccentBarDark.A, MentionUiTokens.AccentBarDark.R, MentionUiTokens.AccentBarDark.G, MentionUiTokens.AccentBarDark.B);
+            _mentionBubbleWashBrush = BrushFromArgb(
+                MentionUiTokens.BubbleWashDark.A, MentionUiTokens.BubbleWashDark.R, MentionUiTokens.BubbleWashDark.G, MentionUiTokens.BubbleWashDark.B);
+            _mentionBubbleBorderBrush = BrushFromArgb(
+                MentionUiTokens.BubbleBorderDark.A, MentionUiTokens.BubbleBorderDark.R, MentionUiTokens.BubbleBorderDark.G, MentionUiTokens.BubbleBorderDark.B);
+            _mentionSelfPillFgBrush = BrushFromArgb(
+                MentionUiTokens.SelfPillTextDark.A, MentionUiTokens.SelfPillTextDark.R, MentionUiTokens.SelfPillTextDark.G, MentionUiTokens.SelfPillTextDark.B);
+            _mentionUserPillFgBrush = BrushFromArgb(
+                MentionUiTokens.UserPillTextDark.A, MentionUiTokens.UserPillTextDark.R, MentionUiTokens.UserPillTextDark.G, MentionUiTokens.UserPillTextDark.B);
+            _mentionRowSelectedBgBrush = BrushFromArgb(0x47, 0x0A, 0x84, 0xFF);
+        }
     }
 
     private static LinearGradientBrush CreateVibrantBlueGradientBrush()
@@ -459,8 +525,66 @@ public sealed partial class MessagesPane : UserControl
     {
         _ = topic;
         _channelName = string.IsNullOrWhiteSpace(channelName) ? string.Empty : channelName.Trim();
+        UpdateDirectModeChrome();
         UpdateEmptyStateVisuals();
         UpdateComposerState();
+    }
+
+    /// <summary>Configures dedicated 1:1 Direct Message mode header, back capsule, and privacy footer.</summary>
+    public void SetDirectConversationHeader(
+        bool isDirect,
+        string? peerIdentity = null,
+        string? peerDisplayName = null,
+        bool isOnline = false,
+        string? backChannelName = null)
+    {
+        IsDirectConversation = isDirect;
+        DirectPeerIdentity = isDirect ? ReadReceiptPolicy.NonEmptyTrimmed(peerIdentity) : null;
+        _directPeerDisplayName = isDirect
+            ? (ReadReceiptPolicy.NonEmptyTrimmed(peerDisplayName) ?? DirectPeerIdentity ?? string.Empty)
+            : null;
+        _directPeerOnline = isDirect && isOnline;
+        _backToChannelName = string.IsNullOrWhiteSpace(backChannelName) ? "channel" : backChannelName.Trim();
+        if (isDirect)
+        {
+            _selectedMentionAll = false;
+            DismissMentionAutocomplete();
+        }
+
+        UpdateDirectModeChrome();
+        UpdateEmptyStateVisuals();
+        UpdateComposerState();
+    }
+
+    private void UpdateDirectModeChrome()
+    {
+        if (!IsDirectConversation || string.IsNullOrEmpty(DirectPeerIdentity))
+        {
+            DirectMessageHeaderBorder.Visibility = Visibility.Collapsed;
+            DirectPrivacyFooter.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        string name = string.IsNullOrWhiteSpace(_directPeerDisplayName) ? DirectPeerIdentity : _directPeerDisplayName;
+        (byte r, byte g, byte b) = AvatarFallbackStyle.GetColorForSeed(DirectPeerIdentity);
+        DirectHeaderAvatarBorder.Background = BrushFromArgb(0xFF, r, g, b);
+        DirectHeaderAvatarInitial.Text = AvatarFallbackStyle.GetInitialCharacter(name, DirectPeerIdentity);
+        DirectHeaderPresenceDot.Fill = _directPeerOnline
+            ? BrushFromArgb(0xFF, 0x30, 0xD1, 0x58)
+            : BrushFromArgb(0xFF, 0x8E, 0x8E, 0x93);
+        DirectHeaderNameText.Text = name;
+        DirectHeaderSubtitleText.Text = $"@{DirectPeerIdentity} · {(_directPeerOnline ? "Online" : "Offline")}";
+        BackToChannelLabel.Text = $"Back to #{_backToChannelName}";
+        AutomationProperties.SetName(BackToChannelButton, $"Back to #{_backToChannelName}");
+        DirectPrivacyFooterText.Text = $"Direct messages are private between you and {name}. @all is disabled.";
+        DirectMessageHeaderBorder.Visibility = Visibility.Visible;
+        DirectPrivacyFooter.Visibility = Visibility.Visible;
+    }
+
+    private void BackToChannelButton_Click(object sender, RoutedEventArgs e)
+    {
+        DismissMentionAutocomplete();
+        BackToChannelRequested?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>Updates the composer '+' menu live stream state and badge count.</summary>
@@ -588,6 +712,7 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Cancels active thumbnail/upload tasks, closes any open Reader Inspector, and resets media stacks on channel or server switch.</summary>
     public void ResetForChannelSwitch()
     {
+        DismissMentionAutocomplete();
         CloseReaderInspector();
         CancelPendingLoads();
     }
@@ -624,6 +749,9 @@ public sealed partial class MessagesPane : UserControl
     public void ClearComposer()
     {
         ComposerTextBox.Text = string.Empty;
+        _selectedMentionIdentities.Clear();
+        _selectedMentionAll = false;
+        DismissMentionAutocomplete();
         UpdateSendButtonEnabled();
     }
 
@@ -889,6 +1017,9 @@ public sealed partial class MessagesPane : UserControl
         {
             BubbleCornerRadii radii = BubbleGroupingHelper.ResolveCornerRadii(position, isLocal, isRtl);
             bool showTail = BubbleGroupingHelper.ShouldShowTail(position, hasTrailingAttachments: hasAttachments);
+            bool isMentionHighlighted = !isLocal
+                && !isFailed
+                && MentionMatcher.IsMentioningUser(message, _localIdentity, IsDirectConversation);
 
             FrameworkElement bubbleElement = CreateBubbleElement(
                 message.Body,
@@ -896,7 +1027,10 @@ public sealed partial class MessagesPane : UserControl
                 showTail,
                 tailOnRight,
                 isLocal,
-                isFailed);
+                isFailed,
+                isMentionHighlighted: isMentionHighlighted,
+                mentionIdentities: message.MentionIdentities,
+                mentionAll: !IsDirectConversation && message.MentionAll);
             if (isSent)
             {
                 bubbleElement.ContextFlyout = BuildMessageContextMenu(message);
@@ -1125,14 +1259,48 @@ public sealed partial class MessagesPane : UserControl
         bool isLocal,
         bool isFailed,
         bool isFriend = false,
-        bool isPrivateMessage = false)
+        bool isPrivateMessage = false,
+        bool isMentionHighlighted = false,
+        IReadOnlyList<string>? mentionIdentities = null,
+        bool mentionAll = false)
     {
-        (Brush bubbleBg, SolidColorBrush bubbleBorder) = ResolveBubblePalette(isLocal, isFriend, isPrivateMessage, isFailed);
+        (Brush bubbleBg, SolidColorBrush bubbleBorder) = isMentionHighlighted
+            ? ((Brush)_mentionBubbleWashBrush, _mentionBubbleBorderBrush)
+            : ResolveBubblePalette(isLocal, isFriend, isPrivateMessage, isFailed);
         bool useWhiteText = isLocal && !isFailed && !isFriend && !isPrivateMessage;
         SolidColorBrush fgBrush = useWhiteText ? _whiteBrush : _primaryTextBrush;
         SolidColorBrush linkBrush = useWhiteText ? _whiteBrush : _linkIncomingBrush;
 
-        UIElement textContent = BuildRichOrPlainText(body, fgBrush, linkBrush);
+        UIElement textContent = BuildRichOrPlainText(
+            body,
+            fgBrush,
+            linkBrush,
+            isOutgoingBlue: useWhiteText,
+            mentionIdentities: mentionIdentities,
+            mentionAll: mentionAll);
+
+        if (isMentionHighlighted)
+        {
+            var accentRow = new Grid { ColumnSpacing = 8 };
+            accentRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            accentRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var accentBar = new Border
+            {
+                Width = MentionUiTokens.HighlightAccentBarWidth,
+                CornerRadius = new CornerRadius(MentionUiTokens.HighlightAccentBarWidth / 2.0),
+                Background = _mentionAccentBarBrush,
+                Margin = new Thickness(0, 1, 0, 1),
+                VerticalAlignment = VerticalAlignment.Stretch,
+            };
+            Grid.SetColumn(accentBar, 0);
+            if (textContent is FrameworkElement textElement)
+            {
+                Grid.SetColumn(textElement, 1);
+            }
+            accentRow.Children.Add(accentBar);
+            accentRow.Children.Add(textContent);
+            textContent = accentRow;
+        }
 
         // Spine alignment: always reserve TailWidth gutter on the sender edge.
         double tailGutter = IMessageBubbleMetrics.TailWidth;
@@ -1208,9 +1376,16 @@ public sealed partial class MessagesPane : UserControl
     private UIElement BuildRichOrPlainText(
         string body,
         SolidColorBrush fgBrush,
-        SolidColorBrush linkBrush)
+        SolidColorBrush linkBrush,
+        bool isOutgoingBlue = false,
+        IReadOnlyList<string>? mentionIdentities = null,
+        bool mentionAll = false)
     {
-        if (!HttpUrlRegex.IsMatch(body))
+        bool hasUrls = HttpUrlRegex.IsMatch(body);
+        IReadOnlyList<MentionSegment> mentionSegments = MentionTokenizer.Tokenize(body, mentionIdentities, mentionAll);
+        bool hasMentions = mentionSegments.Any(s => s.Kind != MentionSegmentKind.Text);
+
+        if (!hasUrls && !hasMentions)
         {
             return new TextBlock
             {
@@ -1230,13 +1405,84 @@ public sealed partial class MessagesPane : UserControl
             IsTextSelectionEnabled = true,
         };
         var paragraph = new Paragraph();
-        int cursor = 0;
 
-        foreach (Match match in HttpUrlRegex.Matches(body))
+        foreach (MentionSegment segment in mentionSegments)
+        {
+            if (segment.Kind == MentionSegmentKind.Text)
+            {
+                AppendTextWithUrls(paragraph, segment.Text, linkBrush);
+                continue;
+            }
+
+            bool isSelfOrAll = segment.Kind == MentionSegmentKind.All
+                || (!string.IsNullOrWhiteSpace(_localIdentity)
+                    && string.Equals(segment.Identity, _localIdentity, StringComparison.Ordinal));
+
+            var pill = new Border
+            {
+                CornerRadius = new CornerRadius(MentionUiTokens.PillCornerRadius),
+                Padding = new Thickness(
+                    MentionUiTokens.PillHorizontalPadding,
+                    MentionUiTokens.PillVerticalPadding,
+                    MentionUiTokens.PillHorizontalPadding,
+                    MentionUiTokens.PillVerticalPadding),
+                Background = isOutgoingBlue
+                    ? _mentionOutgoingPillBgBrush
+                    : (isSelfOrAll
+                        ? _mentionBubbleWashBrush
+                        : (_isLightTheme ? BrushFromArgb(0x1A, 0x1D, 0x4E, 0xD8) : BrushFromArgb(0x30, 0x93, 0xC5, 0xFD))),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = segment.Text,
+                    FontSize = 13,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = isOutgoingBlue
+                        ? _whiteBrush
+                        : (isSelfOrAll ? _mentionSelfPillFgBrush : _mentionUserPillFgBrush),
+                },
+            };
+
+            if (segment.Kind == MentionSegmentKind.User && !string.IsNullOrWhiteSpace(segment.Identity))
+            {
+                string targetIdentity = segment.Identity!;
+                bool isSelfTarget = !string.IsNullOrWhiteSpace(_localIdentity)
+                    && string.Equals(targetIdentity, _localIdentity, StringComparison.Ordinal);
+                AutomationProperties.SetName(pill, $"Mention {targetIdentity}");
+                ToolTipService.SetToolTip(pill, isSelfTarget ? $"@{targetIdentity} (you)" : $"@{targetIdentity} — Click to message");
+                pill.Tapped += (_, args) =>
+                {
+                    args.Handled = true;
+                    ShowMentionProfileFlyout(pill, targetIdentity, isSelfTarget);
+                };
+            }
+
+            paragraph.Inlines.Add(new InlineUIContainer { Child = pill });
+        }
+
+        rich.Blocks.Add(paragraph);
+        return rich;
+    }
+
+    private static void AppendTextWithUrls(Paragraph paragraph, string text, SolidColorBrush linkBrush)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+
+        if (!HttpUrlRegex.IsMatch(text))
+        {
+            paragraph.Inlines.Add(new Run { Text = text });
+            return;
+        }
+
+        int cursor = 0;
+        foreach (Match match in HttpUrlRegex.Matches(text))
         {
             if (match.Index > cursor)
             {
-                paragraph.Inlines.Add(new Run { Text = body[cursor..match.Index] });
+                paragraph.Inlines.Add(new Run { Text = text[cursor..match.Index] });
             }
 
             string rawUrl = match.Value.TrimEnd('.', ',', ';', ')', ']');
@@ -1265,13 +1511,72 @@ public sealed partial class MessagesPane : UserControl
             cursor = match.Index + match.Length;
         }
 
-        if (cursor < body.Length)
+        if (cursor < text.Length)
         {
-            paragraph.Inlines.Add(new Run { Text = body[cursor..] });
+            paragraph.Inlines.Add(new Run { Text = text[cursor..] });
         }
+    }
 
-        rich.Blocks.Add(paragraph);
-        return rich;
+    private void ShowMentionProfileFlyout(FrameworkElement anchor, string targetIdentity, bool isSelf)
+    {
+        MentionCandidate? candidate = MentionCandidatesProvider?.Invoke()
+            .FirstOrDefault(c => !c.IsAll && string.Equals(c.Identity, targetIdentity, StringComparison.Ordinal));
+        string displayName = candidate?.DisplayName ?? targetIdentity;
+        bool isOnline = candidate?.IsOnline == true || candidate?.IsInActiveChannel == true;
+        (byte r, byte g, byte b) = AvatarFallbackStyle.GetColorForSeed(targetIdentity);
+
+        var avatar = new Border
+        {
+            Width = 36,
+            Height = 36,
+            CornerRadius = new CornerRadius(18),
+            Background = BrushFromArgb(0xFF, r, g, b),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = AvatarFallbackStyle.GetInitialCharacter(displayName, targetIdentity),
+                FontSize = 15,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = _whiteBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+
+        var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        header.Children.Add(avatar);
+        header.Children.Add(new StackPanel
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            Spacing = 1,
+            Children =
+            {
+                new TextBlock { Text = displayName, FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = _primaryTextBrush },
+                new TextBlock { Text = $"@{targetIdentity} · {(isOnline ? "Online" : "Offline")}", FontSize = 11, Foreground = _mutedTextBrush },
+            },
+        });
+
+        var flyout = new Flyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
+        var content = new StackPanel { Spacing = 10, MinWidth = 220, Padding = new Thickness(4) };
+        content.Children.Add(header);
+
+        var dmButton = new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            IsEnabled = !isSelf,
+            Content = isSelf ? "That's you" : "Direct Message",
+        };
+        dmButton.Click += (_, _) =>
+        {
+            flyout.Hide();
+            if (!isSelf)
+            {
+                DirectMessageRequested?.Invoke(this, targetIdentity);
+            }
+        };
+        content.Children.Add(dmButton);
+        flyout.Content = content;
+        flyout.ShowAt(anchor);
     }
 
     /// <summary>
@@ -1921,6 +2226,23 @@ public sealed partial class MessagesPane : UserControl
             Child = headerContent,
         };
 
+        var senderMenu = new MenuFlyout();
+        var dmItem = new MenuFlyoutItem
+        {
+            Text = "Direct Message",
+            Icon = new FontIcon { Glyph = "\uE8BD" },
+            IsEnabled = !isLocal && !string.IsNullOrWhiteSpace(message.SenderIdentity),
+        };
+        dmItem.Click += (_, _) =>
+        {
+            if (!isLocal && !string.IsNullOrWhiteSpace(message.SenderIdentity))
+            {
+                DirectMessageRequested?.Invoke(this, message.SenderIdentity);
+            }
+        };
+        senderMenu.Items.Add(dmItem);
+        pill.ContextFlyout = senderMenu;
+
         // Keep avatar diameter (D = H - 2p) and capsule corner radius (R = H / 2) strictly concentric under DPI/font scaling.
         pill.SizeChanged += (_, args) =>
         {
@@ -2482,7 +2804,34 @@ public sealed partial class MessagesPane : UserControl
 
         if (MessageWithAttachmentsSubmitted is not null)
         {
-            MessageWithAttachmentsSubmitted.Invoke(this, new MessageSubmitRequest(trimmed, readyIds));
+            var knownIds = new HashSet<string>(_selectedMentionIdentities, StringComparer.Ordinal);
+            if (MentionCandidatesProvider is not null)
+            {
+                foreach (MentionCandidate c in MentionCandidatesProvider())
+                {
+                    if (!c.IsAll && !string.IsNullOrWhiteSpace(c.Identity))
+                    {
+                        knownIds.Add(c.Identity.Trim());
+                    }
+                }
+            }
+
+            (IReadOnlyList<string>? mentionIds, bool mentionAll) = MentionTokenizer.ExtractMentions(
+                trimmed,
+                knownIds,
+                isDirectMessage: IsDirectConversation);
+            if (IsDirectConversation)
+            {
+                mentionAll = false;
+            }
+            else if (_selectedMentionAll && mentionAll)
+            {
+                mentionAll = true;
+            }
+
+            MessageWithAttachmentsSubmitted.Invoke(
+                this,
+                new MessageSubmitRequest(trimmed, readyIds, mentionIds, mentionAll));
         }
         else if (!string.IsNullOrEmpty(trimmed))
         {
@@ -3122,10 +3471,58 @@ public sealed partial class MessagesPane : UserControl
     private void ComposerTextBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         UpdateSendButtonEnabled();
+        UpdateMentionAutocomplete();
     }
 
     private void ComposerTextBox_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (MentionAutocompleteBorder.Visibility == Visibility.Visible && _mentionCandidates.Count > 0)
+        {
+            if (e.Key == global::Windows.System.VirtualKey.Down)
+            {
+                _mentionSelectedIndex = (_mentionSelectedIndex + 1) % _mentionCandidates.Count;
+                RenderMentionSuggestions();
+                ScrollSelectedMentionIntoView();
+                e.Handled = true;
+                return;
+            }
+
+            if (e.Key == global::Windows.System.VirtualKey.Up)
+            {
+                _mentionSelectedIndex = (_mentionSelectedIndex - 1 + _mentionCandidates.Count) % _mentionCandidates.Count;
+                RenderMentionSuggestions();
+                ScrollSelectedMentionIntoView();
+                e.Handled = true;
+                return;
+            }
+
+            if (e.Key == global::Windows.System.VirtualKey.Escape)
+            {
+                DismissMentionAutocomplete();
+                e.Handled = true;
+                return;
+            }
+
+            if (e.Key == global::Windows.System.VirtualKey.Tab)
+            {
+                AcceptMentionCandidate(_mentionCandidates[_mentionSelectedIndex]);
+                e.Handled = true;
+                return;
+            }
+
+            if (e.Key == global::Windows.System.VirtualKey.Enter)
+            {
+                global::Windows.UI.Core.CoreVirtualKeyStates shiftDown =
+                    InputKeyboardSource.GetKeyStateForCurrentThread(global::Windows.System.VirtualKey.Shift);
+                if ((shiftDown & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != global::Windows.UI.Core.CoreVirtualKeyStates.Down)
+                {
+                    AcceptMentionCandidate(_mentionCandidates[_mentionSelectedIndex]);
+                    e.Handled = true;
+                    return;
+                }
+            }
+        }
+
         if (e.Key == global::Windows.System.VirtualKey.V)
         {
             global::Windows.UI.Core.CoreVirtualKeyStates ctrlState =
@@ -3186,9 +3583,292 @@ public sealed partial class MessagesPane : UserControl
         TrySubmitComposer();
     }
 
+    private void ComposerOverlayBorder_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (MentionAutocompleteBorder is null || !double.IsFinite(e.NewSize.Height) || e.NewSize.Height <= 0)
+        {
+            return;
+        }
+
+        double bottomOffset = e.NewSize.Height + MentionUiTokens.PopoverBottomSpacing;
+        MentionAutocompleteBorder.Margin = new Thickness(14, 0, 14, bottomOffset);
+    }
+
+    private void ScrollSelectedMentionIntoView()
+    {
+        if (MentionSuggestionsScrollViewer is null || _mentionSelectedIndex < 0 || _mentionSelectedIndex >= MentionSuggestionsPanel.Children.Count)
+        {
+            return;
+        }
+
+        double targetOffset = _mentionSelectedIndex * (MentionUiTokens.PopoverRowHeight + 2.0);
+        double viewport = MentionSuggestionsScrollViewer.ViewportHeight;
+        if (viewport <= 0)
+        {
+            return;
+        }
+
+        double current = MentionSuggestionsScrollViewer.VerticalOffset;
+        if (targetOffset < current)
+        {
+            MentionSuggestionsScrollViewer.ChangeView(null, targetOffset, null, disableAnimation: true);
+        }
+        else if (targetOffset + MentionUiTokens.PopoverRowHeight > current + viewport)
+        {
+            MentionSuggestionsScrollViewer.ChangeView(
+                null,
+                Math.Max(0, targetOffset + MentionUiTokens.PopoverRowHeight - viewport),
+                null,
+                disableAnimation: true);
+        }
+    }
+
     private void SendButton_Click(object sender, RoutedEventArgs e)
     {
         TrySubmitComposer();
+    }
+
+    private void UpdateMentionAutocomplete()
+    {
+        if (!_isConnected || !ComposerTextBox.IsEnabled)
+        {
+            DismissMentionAutocomplete();
+            return;
+        }
+
+        string text = ComposerTextBox.Text ?? string.Empty;
+        int caret = ComposerTextBox.SelectionStart;
+        MentionActiveQuery? active = MentionQueryParser.ExtractActiveQuery(text, caret);
+        if (active is null)
+        {
+            DismissMentionAutocomplete();
+            return;
+        }
+
+        IReadOnlyList<MentionCandidate> pool = MentionCandidatesProvider?.Invoke() ?? [];
+        IReadOnlyList<MentionCandidate> ranked = MentionCandidateSorter.Filter(
+            active.Value.Query,
+            pool,
+            _localIdentity,
+            includeAll: !IsDirectConversation,
+            isDirectMessage: IsDirectConversation,
+            maxResults: MentionUiTokens.PopoverMaxVisibleRows * 3);
+
+        if (ranked.Count == 0)
+        {
+            DismissMentionAutocomplete();
+            return;
+        }
+
+        _activeMentionQuery = active;
+        _mentionCandidates = ranked;
+        _mentionSelectedIndex = Math.Clamp(_mentionSelectedIndex, 0, ranked.Count - 1);
+        MentionAutocompleteBorder.Visibility = Visibility.Visible;
+        RenderMentionSuggestions();
+    }
+
+    private void DismissMentionAutocomplete()
+    {
+        _activeMentionQuery = null;
+        _mentionCandidates = [];
+        _mentionSelectedIndex = 0;
+        if (MentionAutocompleteBorder is not null)
+        {
+            MentionAutocompleteBorder.Visibility = Visibility.Collapsed;
+        }
+
+        MentionSuggestionsPanel?.Children.Clear();
+    }
+
+    private void RenderMentionSuggestions()
+    {
+        MentionSuggestionsPanel.Children.Clear();
+        for (int i = 0; i < _mentionCandidates.Count; i++)
+        {
+            MentionCandidate candidate = _mentionCandidates[i];
+            bool isSelected = i == _mentionSelectedIndex;
+            var rowGrid = new Grid { ColumnSpacing = 10 };
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border avatar;
+            if (candidate.IsAll)
+            {
+                avatar = new Border
+                {
+                    Width = MentionUiTokens.PopoverAvatarSize,
+                    Height = MentionUiTokens.PopoverAvatarSize,
+                    CornerRadius = new CornerRadius(MentionUiTokens.PopoverAvatarSize / 2.0),
+                    Background = _mentionBadgeBg,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock
+                    {
+                        Text = "@",
+                        FontSize = 12,
+                        FontWeight = FontWeights.Bold,
+                        Foreground = _mentionAllBadgeFgBrush,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    },
+                };
+            }
+            else
+            {
+                (byte r, byte g, byte b) = AvatarFallbackStyle.GetColorForSeed(candidate.Identity);
+                avatar = new Border
+                {
+                    Width = MentionUiTokens.PopoverAvatarSize,
+                    Height = MentionUiTokens.PopoverAvatarSize,
+                    CornerRadius = new CornerRadius(MentionUiTokens.PopoverAvatarSize / 2.0),
+                    Background = BrushFromArgb(0xFF, r, g, b),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock
+                    {
+                        Text = AvatarFallbackStyle.GetInitialCharacter(candidate.DisplayName, candidate.Identity),
+                        FontSize = 11,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = _whiteBrush,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    },
+                };
+            }
+
+            Grid.SetColumn(avatar, 0);
+            rowGrid.Children.Add(avatar);
+
+            var labelStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 0 };
+            if (candidate.IsAll)
+            {
+                labelStack.Children.Add(new TextBlock
+                {
+                    Text = "@all",
+                    FontSize = 13,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = _primaryTextBrush,
+                });
+                labelStack.Children.Add(new TextBlock
+                {
+                    Text = "Notify everyone in channel",
+                    FontSize = 11,
+                    Foreground = _mutedTextBrush,
+                });
+            }
+            else
+            {
+                var nameRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+                nameRow.Children.Add(new TextBlock
+                {
+                    Text = candidate.DisplayName,
+                    FontSize = 13,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = _primaryTextBrush,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                });
+                nameRow.Children.Add(new TextBlock
+                {
+                    Text = $"@{candidate.Identity}",
+                    FontSize = 11,
+                    Foreground = _mutedTextBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+                labelStack.Children.Add(nameRow);
+            }
+
+            Grid.SetColumn(labelStack, 1);
+            rowGrid.Children.Add(labelStack);
+
+            if (candidate.IsAll)
+            {
+                var trailing = new TextBlock
+                {
+                    Text = "@all",
+                    FontSize = 11,
+                    FontFamily = _monoFontFamily,
+                    Foreground = _mutedTextBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                Grid.SetColumn(trailing, 2);
+                rowGrid.Children.Add(trailing);
+            }
+            else if (candidate.IsInActiveChannel)
+            {
+                var dot = new Microsoft.UI.Xaml.Shapes.Ellipse
+                {
+                    Width = 6,
+                    Height = 6,
+                    Fill = _mentionOnlineDotBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                Grid.SetColumn(dot, 2);
+                rowGrid.Children.Add(dot);
+            }
+
+            var row = new Border
+            {
+                MinHeight = MentionUiTokens.PopoverRowHeight,
+                Padding = new Thickness(MentionUiTokens.PopoverRowHorizontalPadding, 4, MentionUiTokens.PopoverRowHorizontalPadding, 4),
+                CornerRadius = new CornerRadius(MentionUiTokens.PopoverRowCornerRadius),
+                Background = isSelected ? _mentionRowSelectedBgBrush : _transparentBrush,
+                Child = rowGrid,
+            };
+
+            string a11y = candidate.IsAll
+                ? "Mention everyone (@all)"
+                : (candidate.IsInActiveChannel ? $"{candidate.DisplayName}, @{candidate.Identity}, In channel" : $"{candidate.DisplayName}, @{candidate.Identity}");
+            AutomationProperties.SetName(row, a11y);
+
+            int capturedIndex = i;
+            row.PointerEntered += (_, _) =>
+            {
+                if (_mentionSelectedIndex != capturedIndex)
+                {
+                    _mentionSelectedIndex = capturedIndex;
+                    RenderMentionSuggestions();
+                }
+            };
+            row.Tapped += (_, args) =>
+            {
+                args.Handled = true;
+                AcceptMentionCandidate(candidate);
+            };
+            MentionSuggestionsPanel.Children.Add(row);
+        }
+    }
+
+    private void AcceptMentionCandidate(MentionCandidate candidate)
+    {
+        if (_activeMentionQuery is not MentionActiveQuery query)
+        {
+            DismissMentionAutocomplete();
+            return;
+        }
+
+        string text = ComposerTextBox.Text ?? string.Empty;
+        int start = Math.Clamp(query.StartUtf16Index, 0, text.Length);
+        int end = Math.Clamp(query.EndUtf16Index, start, text.Length);
+        string insertion = candidate.IsAll ? "@all " : $"@{candidate.Identity} ";
+        string updated = string.Concat(text[..start], insertion, text[end..]);
+
+        if (candidate.IsAll)
+        {
+            if (!IsDirectConversation)
+            {
+                _selectedMentionAll = true;
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(candidate.Identity))
+        {
+            _selectedMentionIdentities.Add(candidate.Identity.Trim());
+        }
+
+        DismissMentionAutocomplete();
+        ComposerTextBox.Text = updated;
+        ComposerTextBox.SelectionStart = Math.Min(start + insertion.Length, updated.Length);
+        ComposerTextBox.SelectionLength = 0;
+        ComposerTextBox.Focus(FocusState.Programmatic);
+        UpdateSendButtonEnabled();
     }
 
     private static SolidColorBrush BrushFromArgb(byte a, byte r, byte g, byte b) =>

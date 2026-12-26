@@ -92,6 +92,10 @@ public sealed partial class ChannelTreePane : UserControl
     // Unread badge colors: Light #005EC4 (6.18:1) and Dark #0066CC (5.57:1) both meet WCAG AA >= 4.5:1 vs #FFFFFF.
     private static readonly SolidColorBrush BrushUnreadLightBg = BrushFromArgb(0xFF, 0x00, 0x5E, 0xC4);
     private static readonly SolidColorBrush BrushUnreadDarkBg = BrushFromArgb(0xFF, 0x00, 0x66, 0xCC);
+    private static readonly SolidColorBrush BrushMentionBadgeBg = BrushFromArgb(
+        MentionUiTokens.BadgeFill.A, MentionUiTokens.BadgeFill.R, MentionUiTokens.BadgeFill.G, MentionUiTokens.BadgeFill.B);
+    private static readonly SolidColorBrush BrushDmUnreadBg = BrushFromArgb(
+        DirectMessageUiTokens.UnreadBadgeFill.A, DirectMessageUiTokens.UnreadBadgeFill.R, DirectMessageUiTokens.UnreadBadgeFill.G, DirectMessageUiTokens.UnreadBadgeFill.B);
     private static readonly SolidColorBrush BrushWhite = new(Colors.White);
     private static readonly SolidColorBrush BrushTransparent = new(Colors.Transparent);
     private static readonly global::Windows.UI.Color ColorSpeakingGlowDark = global::Windows.UI.Color.FromArgb(0xB8, 0x30, 0xD1, 0x58);
@@ -115,6 +119,15 @@ public sealed partial class ChannelTreePane : UserControl
         new Dictionary<string, int>(StringComparer.Ordinal);
     private IReadOnlyDictionary<string, int> _unreadCountsByChannel =
         new Dictionary<string, int>(StringComparer.Ordinal);
+    private IReadOnlyDictionary<string, int> _mentionCountsByChannel =
+        new Dictionary<string, int>(StringComparer.Ordinal);
+    private IReadOnlyList<DirectConversation> _directConversations = [];
+    private IReadOnlyList<MentionCandidate> _directPickerPeople = [];
+    private IReadOnlySet<string> _onlineIdentities = new HashSet<string>(StringComparer.Ordinal);
+    private IReadOnlySet<string> _ignoredIdentities = new HashSet<string>(StringComparer.Ordinal);
+    private string? _focusedDirectPeerIdentity;
+    private string? _localIdentity;
+    private bool _isDirectSectionExpanded = true;
     private Func<string, bool>? _canDeleteChannel;
     private DraggedParticipantPayload? _activeDragPayload;
     private bool _hasActiveJoinToken;
@@ -166,6 +179,12 @@ public sealed partial class ChannelTreePane : UserControl
 
     /// <summary>Raised when the user chooses "Move to Channel…" from a participant context menu.</summary>
     public event EventHandler<ParticipantMovePickerRequestEventArgs>? ParticipantMovePickerRequested;
+
+    /// <summary>Raised when the user selects a DM conversation row or picks a peer from the New DM picker.</summary>
+    public event EventHandler<string>? DirectConversationSelected;
+
+    /// <summary>Raised when the user chooses "Direct Message" from a participant context menu.</summary>
+    public event EventHandler<string>? DirectMessageRequested;
 
     /// <summary>Currently active voice channel ID highlighted in semantic green.</summary>
     public string? ActiveChannelId { get; private set; }
@@ -226,7 +245,8 @@ public sealed partial class ChannelTreePane : UserControl
         IReadOnlyDictionary<string, int>? unreadCountsByChannel = null,
         Func<string, bool>? canDeleteChannel = null,
         bool hasActiveJoinToken = false,
-        bool canModerateParticipants = false)
+        bool canModerateParticipants = false,
+        IReadOnlyDictionary<string, int>? mentionCountsByChannel = null)
     {
         ArgumentNullException.ThrowIfNull(channelTree);
 
@@ -238,6 +258,10 @@ public sealed partial class ChannelTreePane : UserControl
             ?? new Dictionary<string, int>(StringComparer.Ordinal);
         _unreadCountsByChannel = unreadCountsByChannel
             ?? new Dictionary<string, int>(StringComparer.Ordinal);
+        if (mentionCountsByChannel is not null)
+        {
+            _mentionCountsByChannel = mentionCountsByChannel;
+        }
         _canDeleteChannel = canDeleteChannel;
         _hasActiveJoinToken = hasActiveJoinToken;
         _canModerateParticipants = canModerateParticipants;
@@ -569,6 +593,36 @@ public sealed partial class ChannelTreePane : UserControl
             AppendNodeSignature(root, depth: 0, sb);
         }
 
+        sb.Append("|DM:")
+            .Append(_isDirectSectionExpanded ? '1' : '0').Append(':')
+            .Append(_focusedDirectPeerIdentity ?? string.Empty).Append(':')
+            .Append(_localIdentity ?? string.Empty).Append(':')
+            .Append(ActualTheme == ElementTheme.Light ? 'L' : 'D').Append(':');
+        foreach (DirectConversation c in _directConversations)
+        {
+            sb.Append(c.PeerIdentity).Append(',')
+                .Append(c.PeerDisplayName ?? string.Empty).Append(',')
+                .Append(c.LastMessageSeq).Append(',')
+                .Append(c.LastMessageAt).Append(',')
+                .Append(c.LastMessagePreview).Append(',')
+                .Append(c.LastMessageSenderIdentity).Append(',')
+                .Append(c.UnreadCount).Append(',')
+                .Append(_onlineIdentities.Contains(c.PeerIdentity) ? '1' : '0')
+                .Append(_ignoredIdentities.Contains(c.PeerIdentity) ? '1' : '0').Append(';');
+        }
+
+        sb.Append("|IG:");
+        foreach (string id in _ignoredIdentities.OrderBy(static s => s, StringComparer.Ordinal))
+        {
+            sb.Append(id).Append(',');
+        }
+
+        sb.Append("|ON:");
+        foreach (string id in _onlineIdentities.OrderBy(static s => s, StringComparer.Ordinal))
+        {
+            sb.Append(id).Append(',');
+        }
+
         return sb.ToString();
     }
 
@@ -578,11 +632,13 @@ public sealed partial class ChannelTreePane : UserControl
         bool collapsed = _collapsedChannelIds.Contains(ch.Id);
         int liveCount = GetLiveStreamCount(ch.Id);
         int unreadCount = GetUnreadCount(ch.Id);
+        int mentionCount = GetMentionUnreadCount(ch.Id);
         sb.Append("C:").Append(depth).Append(':').Append(ch.Id).Append(':')
             .Append(ch.Name).Append(':').Append(ch.Description).Append(':')
             .Append(ch.MaxUsers).Append(':')
             .Append(liveCount).Append(':')
             .Append(unreadCount).Append(':')
+            .Append(mentionCount).Append(':')
             .Append(ch.E2eeEnabled ? '1' : '0')
             .Append(ch.AllowScreenShare ? '1' : '0')
             .Append(ch.AllowVideo ? '1' : '0')
@@ -648,8 +704,525 @@ public sealed partial class ChannelTreePane : UserControl
             AppendFilteredNode(root, depth: 0, query, isFiltering, ref visibleChannelCount);
         }
 
+        AppendDirectMessagesSection(query);
+
         ChannelCountText.Text = visibleChannelCount.ToString(CultureInfo.InvariantCulture);
         UpdateEmptyState(visibleChannelCount);
+    }
+
+    /// <summary>Updates DM inbox rows, presence dots, focused peer, and mention-badge counts.</summary>
+    public void UpdateDirectMessages(
+        IReadOnlyList<DirectConversation> conversations,
+        string? focusedPeerIdentity,
+        string? localIdentity,
+        IReadOnlyList<MentionCandidate>? pickerPeople = null,
+        IReadOnlySet<string>? onlineIdentities = null,
+        IReadOnlySet<string>? ignoredIdentities = null,
+        IReadOnlyDictionary<string, int>? mentionCountsByChannel = null)
+    {
+        _directConversations = conversations ?? [];
+        _focusedDirectPeerIdentity = ReadReceiptPolicy.NonEmptyTrimmed(focusedPeerIdentity);
+        _localIdentity = ReadReceiptPolicy.NonEmptyTrimmed(localIdentity);
+        _directPickerPeople = pickerPeople ?? [];
+        _onlineIdentities = onlineIdentities ?? new HashSet<string>(StringComparer.Ordinal);
+        _ignoredIdentities = ignoredIdentities ?? new HashSet<string>(StringComparer.Ordinal);
+        if (mentionCountsByChannel is not null)
+        {
+            _mentionCountsByChannel = mentionCountsByChannel;
+        }
+
+        if (_openFlyoutCount > 0)
+        {
+            _pendingRebuild = true;
+            return;
+        }
+
+        RebuildOrUpdateInPlace(forceRebuild: false);
+    }
+
+    private int GetMentionUnreadCount(string channelId) =>
+        _mentionCountsByChannel.TryGetValue(channelId, out int count) && count > 0 ? count : 0;
+
+    private void AppendDirectMessagesSection(string query)
+    {
+        int totalUnread = 0;
+        foreach (DirectConversation conv in _directConversations)
+        {
+            if (conv.UnreadCount > 0 && !_ignoredIdentities.Contains(conv.PeerIdentity))
+            {
+                totalUnread += conv.UnreadCount;
+            }
+        }
+
+        var headerRow = new Grid
+        {
+            MinHeight = DirectMessageUiTokens.SectionHeaderHeight,
+            Margin = new Thickness(4, 14, 4, 2),
+            ColumnSpacing = 6,
+        };
+        headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var chevron = new FontIcon
+        {
+            Glyph = _isDirectSectionExpanded ? "\uE70D" : "\uE76C",
+            FontSize = 9,
+            Foreground = BrushMuted,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var title = new TextBlock
+        {
+            Text = "DIRECT MESSAGES",
+            FontSize = 10,
+            FontWeight = FontWeights.SemiBold,
+            CharacterSpacing = 40,
+            Foreground = BrushMuted,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var toggleBtn = new Button
+        {
+            Background = BrushTransparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0, 2, 4, 2),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Content = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 5,
+                Children = { chevron, title },
+            },
+        };
+        ApplyTransparentButtonOverrides(toggleBtn);
+        AutomationProperties.SetName(toggleBtn, "Direct Messages");
+        ToolTipService.SetToolTip(toggleBtn, _isDirectSectionExpanded ? "Collapse direct messages" : "Open direct messages");
+        toggleBtn.Click += (_, _) =>
+        {
+            _isDirectSectionExpanded = !_isDirectSectionExpanded;
+            RebuildOrUpdateInPlace(forceRebuild: true);
+        };
+        Grid.SetColumn(toggleBtn, 0);
+        Grid.SetColumnSpan(toggleBtn, 2);
+        headerRow.Children.Add(toggleBtn);
+
+        if (!_isDirectSectionExpanded && totalUnread > 0)
+        {
+            var collapsedBadge = new Border
+            {
+                Padding = new Thickness(6, 1, 6, 1),
+                MinWidth = DirectMessageUiTokens.BadgeMinWidth,
+                MinHeight = DirectMessageUiTokens.BadgeHeight,
+                CornerRadius = new CornerRadius(DirectMessageUiTokens.BadgeHeight / 2.0),
+                Background = BrushDmUnreadBg,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = UnreadBadgeFormatter.FormatBadgeText(totalUnread),
+                    FontSize = 10,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = BrushWhite,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+            string a11ySum = DirectMessageFormatter.FormatUnreadAccessibilityLabel(totalUnread);
+            AutomationProperties.SetName(collapsedBadge, a11ySum);
+            ToolTipService.SetToolTip(collapsedBadge, a11ySum);
+            Grid.SetColumn(collapsedBadge, 2);
+            headerRow.Children.Add(collapsedBadge);
+        }
+
+        var addBtn = new Button
+        {
+            Width = 22,
+            Height = 22,
+            MinWidth = 22,
+            MinHeight = 22,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(11),
+            Background = BrushTransparent,
+            BorderThickness = new Thickness(0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Content = new FontIcon
+            {
+                Glyph = "\uE710",
+                FontSize = 11,
+                Foreground = BrushMuted,
+            },
+        };
+        ApplyTransparentButtonOverrides(addBtn);
+        AutomationProperties.SetName(addBtn, "New Direct Message");
+        ToolTipService.SetToolTip(addBtn, "New Direct Message");
+        addBtn.Click += (_, _) => ShowNewDirectMessagePicker(addBtn);
+        Grid.SetColumn(addBtn, 3);
+        headerRow.Children.Add(addBtn);
+
+        TreeItemsPanel.Children.Add(headerRow);
+
+        if (!_isDirectSectionExpanded)
+        {
+            return;
+        }
+
+        List<DirectConversation> visible = string.IsNullOrWhiteSpace(query)
+            ? _directConversations.ToList()
+            : _directConversations
+                .Where(c =>
+                    c.PeerIdentity.Contains(query, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(c.PeerDisplayName)
+                        && c.PeerDisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+
+        if (visible.Count == 0)
+        {
+            TreeItemsPanel.Children.Add(new TextBlock
+            {
+                Text = string.IsNullOrWhiteSpace(query) ? "No direct messages yet" : "No matching people",
+                FontSize = 11,
+                Foreground = BrushMuted,
+                Margin = new Thickness(10, 4, 10, 4),
+            });
+            return;
+        }
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        foreach (DirectConversation conv in visible)
+        {
+            TreeItemsPanel.Children.Add(BuildDirectConversationRow(conv, now));
+        }
+    }
+
+    private Border BuildDirectConversationRow(DirectConversation conv, DateTimeOffset now)
+    {
+        bool isSelected = !string.IsNullOrEmpty(_focusedDirectPeerIdentity)
+            && string.Equals(conv.PeerIdentity, _focusedDirectPeerIdentity, StringComparison.Ordinal);
+        bool isOnline = _onlineIdentities.Contains(conv.PeerIdentity);
+        bool isIgnored = _ignoredIdentities.Contains(conv.PeerIdentity);
+        string displayName = ReadReceiptPolicy.NonEmptyTrimmed(conv.PeerDisplayName) ?? conv.PeerIdentity;
+        string preview = DirectMessageFormatter.FormatPreview(conv.LastMessagePreview, conv.LastMessageSenderIdentity, _localIdentity);
+        string timeText = DirectMessageFormatter.FormatRelativeTimestamp(conv.LastMessageAt, now);
+
+        (byte r, byte g, byte b) = AvatarFallbackStyle.GetColorForSeed(conv.PeerIdentity);
+        var avatarHost = new Grid
+        {
+            Width = DirectMessageUiTokens.RowAvatarSize + 2,
+            Height = DirectMessageUiTokens.RowAvatarSize + 2,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        avatarHost.Children.Add(new Border
+        {
+            Width = DirectMessageUiTokens.RowAvatarSize,
+            Height = DirectMessageUiTokens.RowAvatarSize,
+            CornerRadius = new CornerRadius(DirectMessageUiTokens.RowAvatarSize / 2.0),
+            Background = BrushFromArgb(0xFF, r, g, b),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = AvatarFallbackStyle.GetInitialCharacter(displayName, conv.PeerIdentity),
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = BrushWhite,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        });
+        if (isOnline)
+        {
+            var dot = new Ellipse
+            {
+                Width = DirectMessageUiTokens.OnlineDotSize + 2,
+                Height = DirectMessageUiTokens.OnlineDotSize + 2,
+                Fill = BrushGreen,
+                Stroke = GetPresenceDotRingBrush(),
+                StrokeThickness = DirectMessageUiTokens.OnlineDotBorderWidth,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+            };
+            AutomationProperties.SetAccessibilityView(dot, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+            avatarHost.Children.Add(dot);
+        }
+
+        var topLine = new Grid { ColumnSpacing = 6 };
+        topLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        topLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        topLine.Children.Add(new TextBlock
+        {
+            Text = displayName,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = BrushPrimaryText,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        var tsBlock = new TextBlock
+        {
+            Text = timeText,
+            FontSize = 10,
+            Foreground = BrushMuted,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(tsBlock, 1);
+        topLine.Children.Add(tsBlock);
+
+        var bottomLine = new Grid { ColumnSpacing = 6 };
+        bottomLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        bottomLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bottomLine.Children.Add(new TextBlock
+        {
+            Text = preview,
+            FontSize = 11,
+            Foreground = BrushMuted,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        if (!isIgnored && conv.UnreadCount > 0)
+        {
+            var badge = new Border
+            {
+                Padding = new Thickness(5, 1, 5, 1),
+                MinWidth = DirectMessageUiTokens.BadgeMinWidth,
+                MinHeight = DirectMessageUiTokens.BadgeHeight,
+                CornerRadius = new CornerRadius(DirectMessageUiTokens.BadgeHeight / 2.0),
+                Background = BrushDmUnreadBg,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = UnreadBadgeFormatter.FormatBadgeText(conv.UnreadCount),
+                    FontSize = 10,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = BrushWhite,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+            Grid.SetColumn(badge, 1);
+            bottomLine.Children.Add(badge);
+        }
+
+        var rowGrid = new Grid { ColumnSpacing = 8 };
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(avatarHost, 0);
+        rowGrid.Children.Add(avatarHost);
+
+        var textStack = new StackPanel
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            Spacing = 2,
+            Children = { topLine, bottomLine },
+        };
+        Grid.SetColumn(textStack, 1);
+        rowGrid.Children.Add(textStack);
+
+        var card = new Border
+        {
+            CornerRadius = new CornerRadius(DirectMessageUiTokens.RowCornerRadius),
+            Padding = new Thickness(DirectMessageUiTokens.RowHorizontalPadding, DirectMessageUiTokens.RowVerticalPadding, DirectMessageUiTokens.RowHorizontalPadding, DirectMessageUiTokens.RowVerticalPadding),
+            Background = isSelected ? BrushSelectedChannelBg : BrushIdleRowBg,
+            BorderBrush = isSelected ? BrushSelectedChannelBorder : BrushIdleRowBorder,
+            BorderThickness = new Thickness(1),
+            Child = rowGrid,
+        };
+        string status = isOnline ? "Online" : "Offline";
+        string unreadA11y = !isIgnored && conv.UnreadCount > 0
+            ? $", {DirectMessageFormatter.FormatUnreadAccessibilityLabel(conv.UnreadCount)}"
+            : string.Empty;
+        AutomationProperties.SetName(card, $"{displayName}, {status}, {preview}{unreadA11y}");
+        card.Tapped += (_, _) => DirectConversationSelected?.Invoke(this, conv.PeerIdentity);
+        return card;
+    }
+
+    private void ShowNewDirectMessagePicker(FrameworkElement anchor)
+    {
+        var flyout = new Flyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+        flyout.Opened += (_, _) => _openFlyoutCount++;
+        flyout.Closed += (_, _) =>
+        {
+            _openFlyoutCount = Math.Max(0, _openFlyoutCount - 1);
+            if (_openFlyoutCount == 0 && _pendingRebuild)
+            {
+                _pendingRebuild = false;
+                RebuildOrUpdateInPlace(forceRebuild: false);
+            }
+        };
+        var root = new StackPanel
+        {
+            Width = DirectMessageUiTokens.PickerWidth,
+            Spacing = 8,
+            Padding = new Thickness(4),
+        };
+        root.Children.Add(new TextBlock
+        {
+            Text = "New Direct Message",
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = BrushPrimaryText,
+        });
+
+        var searchBox = new TextBox
+        {
+            PlaceholderText = "Search people…",
+            Height = 32,
+            CornerRadius = new CornerRadius(8),
+            FontSize = 12,
+        };
+        root.Children.Add(searchBox);
+
+        var listPanel = new StackPanel { Spacing = 2 };
+        var scroller = new ScrollViewer
+        {
+            MaxHeight = DirectMessageUiTokens.PickerMaxHeight - 92,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = listPanel,
+        };
+        root.Children.Add(scroller);
+
+        void Populate(string filter)
+        {
+            listPanel.Children.Clear();
+            IReadOnlyList<MentionCandidate> ranked = MentionCandidateSorter.Filter(
+                filter,
+                _directPickerPeople,
+                _localIdentity,
+                includeAll: false,
+                isDirectMessage: true,
+                maxResults: 40);
+            if (ranked.Count == 0)
+            {
+                listPanel.Children.Add(new TextBlock
+                {
+                    Text = "No matching people",
+                    FontSize = 12,
+                    Foreground = BrushMuted,
+                    Margin = new Thickness(6, 12, 6, 12),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                });
+                return;
+            }
+
+            foreach (MentionCandidate person in ranked)
+            {
+                bool isIgnored = person.IsIgnored || _ignoredIdentities.Contains(person.Identity);
+                bool isOnline = person.IsOnline || person.IsInActiveChannel || _onlineIdentities.Contains(person.Identity);
+                (byte r, byte g, byte b) = AvatarFallbackStyle.GetColorForSeed(person.Identity);
+
+                var avatarHost = new Grid { Width = DirectMessageUiTokens.PickerAvatarSize + 2, Height = DirectMessageUiTokens.PickerAvatarSize + 2 };
+                avatarHost.Children.Add(new Border
+                {
+                    Width = DirectMessageUiTokens.PickerAvatarSize,
+                    Height = DirectMessageUiTokens.PickerAvatarSize,
+                    CornerRadius = new CornerRadius(DirectMessageUiTokens.PickerAvatarSize / 2.0),
+                    Background = BrushFromArgb(0xFF, r, g, b),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock
+                    {
+                        Text = AvatarFallbackStyle.GetInitialCharacter(person.DisplayName, person.Identity),
+                        FontSize = 12,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = BrushWhite,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    },
+                });
+                if (isOnline)
+                {
+                    avatarHost.Children.Add(new Ellipse
+                    {
+                        Width = 8,
+                        Height = 8,
+                        Fill = BrushGreen,
+                        Stroke = GetPresenceDotRingBrush(),
+                        StrokeThickness = 1.5,
+                        HorizontalAlignment = HorizontalAlignment.Right,
+                        VerticalAlignment = VerticalAlignment.Bottom,
+                    });
+                }
+
+                var rowGrid = new Grid { ColumnSpacing = 10 };
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                Grid.SetColumn(avatarHost, 0);
+                rowGrid.Children.Add(avatarHost);
+
+                var infoStack = new StackPanel
+                {
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Spacing = 1,
+                    Children =
+                    {
+                        new TextBlock { Text = person.DisplayName, FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = BrushPrimaryText, TextTrimming = TextTrimming.CharacterEllipsis },
+                        new TextBlock { Text = $"@{person.Identity}", FontSize = 11, Foreground = BrushMuted },
+                    },
+                };
+                Grid.SetColumn(infoStack, 1);
+                rowGrid.Children.Add(infoStack);
+
+                if (isIgnored)
+                {
+                    var ignoredPill = new Border
+                    {
+                        Padding = new Thickness(6, 2, 6, 2),
+                        CornerRadius = new CornerRadius(8),
+                        Background = BrushPillBg,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Child = new TextBlock { Text = "Ignored", FontSize = 10, FontWeight = FontWeights.SemiBold, Foreground = BrushMuted },
+                    };
+                    Grid.SetColumn(ignoredPill, 2);
+                    rowGrid.Children.Add(ignoredPill);
+                }
+
+                var itemBtn = new Button
+                {
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    MinHeight = DirectMessageUiTokens.PickerRowHeight,
+                    Padding = new Thickness(8, 4, 8, 4),
+                    CornerRadius = new CornerRadius(8),
+                    Background = BrushTransparent,
+                    BorderThickness = new Thickness(0),
+                    Content = rowGrid,
+                };
+                ApplyTransparentButtonOverrides(itemBtn);
+                itemBtn.Click += (_, _) =>
+                {
+                    flyout.Hide();
+                    DirectConversationSelected?.Invoke(this, person.Identity);
+                };
+                listPanel.Children.Add(itemBtn);
+            }
+        }
+
+        Populate(string.Empty);
+        searchBox.TextChanged += (_, _) => Populate(searchBox.Text);
+        flyout.Content = root;
+        flyout.ShowAt(anchor);
+    }
+
+    private SolidColorBrush GetPresenceDotRingBrush() =>
+        ActualTheme == ElementTheme.Light
+            ? BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7)
+            : BrushFromArgb(0xFF, 0x1E, 0x1E, 0x22);
+
+    private void ApplyTransparentButtonOverrides(Button button)
+    {
+        bool isLight = ActualTheme == ElementTheme.Light;
+        SolidColorBrush hoverBg = isLight
+            ? BrushFromArgb(0x14, 0x00, 0x00, 0x00)
+            : BrushFromArgb(0x1A, 0xFF, 0xFF, 0xFF);
+        SolidColorBrush pressedBg = isLight
+            ? BrushFromArgb(0x24, 0x00, 0x00, 0x00)
+            : BrushFromArgb(0x29, 0xFF, 0xFF, 0xFF);
+        SolidColorBrush fg = isLight ? BrushFromArgb(0xFF, 0x1C, 0x1C, 0x1E) : BrushPrimaryText;
+
+        button.Resources["ButtonBackgroundPointerOver"] = hoverBg;
+        button.Resources["ButtonBackgroundPressed"] = pressedBg;
+        button.Resources["ButtonForegroundPointerOver"] = fg;
+        button.Resources["ButtonForegroundPressed"] = fg;
     }
 
     private void UpdateEmptyState(int visibleChannelCount)
@@ -1075,6 +1648,34 @@ public sealed partial class ChannelTreePane : UserControl
             };
             ToolTipService.SetToolTip(videoIcon, "Camera video enabled");
             badges.Children.Add(videoIcon);
+        }
+
+        int mentionCount = GetMentionUnreadCount(channel.Id);
+        if (mentionCount > 0)
+        {
+            var mentionBadge = new Border
+            {
+                Padding = new Thickness(5, 1, 5, 1),
+                MinWidth = MentionUiTokens.SidebarBadgeMinWidth,
+                MinHeight = MentionUiTokens.SidebarBadgeHeight,
+                CornerRadius = new CornerRadius(MentionUiTokens.SidebarBadgeHeight / 2.0),
+                Background = BrushMentionBadgeBg,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = "@",
+                    FontSize = MentionUiTokens.SidebarBadgeFontSize,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = BrushWhite,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    TextAlignment = TextAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+            string a11yMention = MentionBadgeFormatter.FormatAccessibilityLabel(mentionCount);
+            AutomationProperties.SetName(mentionBadge, a11yMention);
+            ToolTipService.SetToolTip(mentionBadge, a11yMention);
+            badges.Children.Add(mentionBadge);
         }
 
         int unreadCount = GetUnreadCount(channel.Id);
@@ -1514,6 +2115,21 @@ public sealed partial class ChannelTreePane : UserControl
             flyout.Items.Add(moveItem);
             flyout.Items.Add(new MenuFlyoutSeparator());
         }
+
+        var dmItem = new MenuFlyoutItem
+        {
+            Text = "Direct Message",
+            Icon = new FontIcon { Glyph = "\uE8BD" },
+            IsEnabled = !participant.IsLocal,
+        };
+        dmItem.Click += (_, _) =>
+        {
+            if (!participant.IsLocal)
+            {
+                DirectMessageRequested?.Invoke(this, participant.Identity);
+            }
+        };
+        flyout.Items.Add(dmItem);
 
         var audioSettingsItem = new MenuFlyoutItem
         {
