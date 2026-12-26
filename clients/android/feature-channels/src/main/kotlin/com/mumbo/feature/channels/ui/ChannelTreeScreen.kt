@@ -44,7 +44,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
@@ -59,6 +61,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenShare
@@ -218,6 +221,13 @@ fun ChannelTreeScreen(
     onSubmitMovePassword: (String) -> Unit = {},
     onDismissMovePasswordPrompt: () -> Unit = {},
     onReportLatestRead: () -> Unit = {},
+    onSendChatMessageWithMentions: ((body: String, mentionIdentities: List<String>, mentionAll: Boolean) -> Unit)? = null,
+    onOpenDirectConversation: ((peerIdentity: String, displayName: String?) -> Unit)? = null,
+    onCloseDirectConversation: (() -> Unit)? = null,
+    onSendDirectMessage: ((body: String, mentionIdentities: List<String>) -> Unit)? = null,
+    onToggleDmSectionExpanded: (() -> Unit)? = null,
+    onSetNotifyChatMention: ((Boolean) -> Unit)? = null,
+    onToggleIgnoreUser: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -227,13 +237,23 @@ fun ChannelTreeScreen(
 
     var showCreateDialog by remember { mutableStateOf(false) }
     var showAudioSettings by remember { mutableStateOf(false) }
+    var showNotificationSettings by remember { mutableStateOf(false) }
+    var showNewDmSheet by remember { mutableStateOf(false) }
     var showStatsSheet by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
     var selectedUserForAudio by remember { mutableStateOf<VoiceParticipant?>(null) }
     var inspectedMessageId by remember { mutableStateOf<String?>(null) }
+    var inspectedMentionProfile by remember { mutableStateOf<Pair<String, String>?>(null) }
     var isSplitLayout by remember { mutableStateOf(false) }
 
     val activeChatChannelId = state.currentChatChannelId
+    val activeDirectPeerId = state.activeDirectPeer?.trim()?.takeIf { it.isNotEmpty() }
+    val isViewingDm = activeDirectPeerId != null
+    val activeDirectPeerName = activeDirectPeerId?.let { state.resolvedDirectPeerDisplayName(it) }
+    val activeDirectConv = activeDirectPeerId?.let { peerId ->
+        state.directConversations.firstOrNull { it.peerIdentity == peerId }
+    }
+    val localIdentity = state.activeBookmark?.identity?.trim()
     val watermarkReadersByMsg = remember(
         activeChatChannelId,
         state.chatMessagesByChannel,
@@ -244,10 +264,27 @@ fun ChannelTreeScreen(
     ) {
         activeChatChannelId?.let { state.watermarkReadersByMessage(it) }.orEmpty()
     }
+    val mentionCandidates = remember(
+        isViewingDm,
+        activeChatChannelId,
+        activeDirectPeerId,
+        state.presenceParticipants,
+        state.voiceParticipants,
+        state.chatMessagesByChannel,
+        state.directMessagesByPeer,
+        state.ignoredIdentities,
+        state.activeBookmark?.identity,
+    ) {
+        state.buildMentionCandidates(
+            isDirectMessage = isViewingDm,
+            channelId = activeChatChannelId,
+        )
+    }
 
-    // Dismiss any open Reader Inspector when switching rooms so no stale sheet persists.
-    LaunchedEffect(activeChatChannelId) {
+    // Dismiss any open Reader Inspector or profile sheet when switching rooms/DM peers.
+    LaunchedEffect(activeChatChannelId, activeDirectPeerId) {
         inspectedMessageId = null
+        inspectedMentionProfile = null
     }
 
     // Ensure PTT mic is released immediately whenever leaving PTT mode or channel.
@@ -319,6 +356,7 @@ fun ChannelTreeScreen(
                 onRefresh = onRefresh,
                 onOpenCreateChannel = { showCreateDialog = true },
                 onOpenAudioSettings = { showAudioSettings = true },
+                onOpenNotifications = { showNotificationSettings = true },
                 onOpenStats = { showStatsSheet = true },
                 onOpenGoLive = onOpenGoLive,
             )
@@ -403,6 +441,12 @@ fun ChannelTreeScreen(
                             }
                         },
                         onTapParticipant = { selectedUserForAudio = it },
+                        onToggleDmSection = { onToggleDmSectionExpanded?.invoke() },
+                        onOpenNewDm = { showNewDmSheet = true },
+                        onOpenDmConversation = { peerId, displayName ->
+                            onOpenDirectConversation?.invoke(peerId, displayName)
+                        },
+                        onToggleIgnoreUser = onToggleIgnoreUser,
                         modifier = Modifier
                             .width(sidebarWidth)
                             .fillMaxHeight(),
@@ -434,10 +478,30 @@ fun ChannelTreeScreen(
                             onStreamMuteChange = onStreamMuteChange,
                             videoContent = resolvedVideoContent,
                         )
+                        val dmMessages = if (isViewingDm) state.activeDirectMessages else state.currentChatMessages
+                        val dmPeerReceipt = activeDirectPeerId?.let { state.directPeerReceiptsByPeer[it] }
                         RoomChatPane(
-                            channelName = chatChannelName,
-                            messages = state.currentChatMessages,
-                            onSendMessage = onSendChatMessage,
+                            channelName = if (isViewingDm) (activeDirectPeerName ?: activeDirectPeerId.orEmpty()) else chatChannelName,
+                            messages = dmMessages,
+                            onSendMessage = { body ->
+                                if (isViewingDm) {
+                                    onSendDirectMessage?.invoke(body, emptyList())
+                                } else {
+                                    onSendChatMessage(body)
+                                }
+                            },
+                            onSendMessageWithMentions = { body, mentions, mentionAll ->
+                                if (isViewingDm) {
+                                    onSendDirectMessage?.invoke(body, mentions)
+                                } else {
+                                    val handler = onSendChatMessageWithMentions
+                                    if (handler != null) {
+                                        handler(body, mentions, mentionAll)
+                                    } else {
+                                        onSendChatMessage(body)
+                                    }
+                                }
+                            },
                             bottomInsetForTabs = false,
                             pendingAttachments = state.pendingAttachments,
                             attachmentMetadataById = state.attachmentMetadataById,
@@ -455,18 +519,52 @@ fun ChannelTreeScreen(
                             isInVoiceChannel = state.activeChannelId != null && state.allowScreenShare,
                             isScreenSharing = state.isScreenSharing,
                             activeStreamCount = state.currentChannelLiveStreams.size,
+                            isDirectChat = isViewingDm,
                             readCountLookup = { msg ->
-                                activeChatChannelId?.let { chId ->
-                                    state.readCountForChannelMessage(chId, msg)
-                                } ?: 0
+                                if (isViewingDm) {
+                                    if (ReadReceiptPolicy.isDirectMessageReadByPeer(dmPeerReceipt, msg.id, msg.seq)) 1 else 0
+                                } else {
+                                    activeChatChannelId?.let { chId ->
+                                        state.readCountForChannelMessage(chId, msg)
+                                    } ?: 0
+                                }
                             },
+                            isDirectReadByPeerLookup = { msg ->
+                                isViewingDm && ReadReceiptPolicy.isDirectMessageReadByPeer(dmPeerReceipt, msg.id, msg.seq)
+                            },
+                            directPeerReadAtLookup = { msg ->
+                                if (isViewingDm && ReadReceiptPolicy.isDirectMessageReadByPeer(dmPeerReceipt, msg.id, msg.seq)) {
+                                    dmPeerReceipt?.updatedAt
+                                } else {
+                                    null
+                                }
+                            },
+                            directPeerIdentity = activeDirectPeerId,
+                            directPeerDisplayName = activeDirectPeerName,
+                            directPeerHasAvatar = activeDirectConv?.peerHasAvatar ?: dmPeerReceipt?.hasAvatar,
+                            directPeerAvatarEtag = activeDirectConv?.peerAvatarEtag ?: dmPeerReceipt?.avatarEtag,
+                            directBackChannelName = if (isViewingDm) chatChannelName else null,
+                            directPeerOnline = activeDirectPeerId?.let { state.isPeerOnline(it) } ?: false,
+                            onCloseDirectChat = onCloseDirectConversation,
+                            mentionCandidates = mentionCandidates,
+                            localIdentity = localIdentity,
+                            ignoredIdentities = state.ignoredIdentities,
+                            onOpenDirectMessage = onOpenDirectConversation,
+                            onTapMentionUser = { id, displayName ->
+                                inspectedMentionProfile = id to displayName
+                            },
+                            onToggleIgnoreUser = onToggleIgnoreUser,
                             watermarkReadersLookup = { msg ->
-                                watermarkReadersByMsg[msg.id].orEmpty()
+                                if (isViewingDm) emptyList() else watermarkReadersByMsg[msg.id].orEmpty()
                             },
                             outgoingReadersLookup = { msg ->
-                                activeChatChannelId?.let { chId ->
-                                    state.readersForChannelMessage(chId, msg)
-                                }.orEmpty()
+                                if (isViewingDm) {
+                                    emptyList()
+                                } else {
+                                    activeChatChannelId?.let { chId ->
+                                        state.readersForChannelMessage(chId, msg)
+                                    }.orEmpty()
+                                }
                             },
                             onInspectReaders = { msg ->
                                 inspectedMessageId = msg.id
@@ -515,6 +613,12 @@ fun ChannelTreeScreen(
                                     }
                                 },
                                 onTapParticipant = { selectedUserForAudio = it },
+                                onToggleDmSection = { onToggleDmSectionExpanded?.invoke() },
+                                onOpenNewDm = { showNewDmSheet = true },
+                                onOpenDmConversation = { peerId, displayName ->
+                                    onOpenDirectConversation?.invoke(peerId, displayName)
+                                },
+                                onToggleIgnoreUser = onToggleIgnoreUser,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -537,10 +641,30 @@ fun ChannelTreeScreen(
                                     onStreamMuteChange = onStreamMuteChange,
                                     videoContent = resolvedVideoContent,
                                 )
+                                val dmMessages = if (isViewingDm) state.activeDirectMessages else state.currentChatMessages
+                                val dmPeerReceipt = activeDirectPeerId?.let { state.directPeerReceiptsByPeer[it] }
                                 RoomChatPane(
-                                    channelName = chatChannelName,
-                                    messages = state.currentChatMessages,
-                                    onSendMessage = onSendChatMessage,
+                                    channelName = if (isViewingDm) (activeDirectPeerName ?: activeDirectPeerId.orEmpty()) else chatChannelName,
+                                    messages = dmMessages,
+                                    onSendMessage = { body ->
+                                        if (isViewingDm) {
+                                            onSendDirectMessage?.invoke(body, emptyList())
+                                        } else {
+                                            onSendChatMessage(body)
+                                        }
+                                    },
+                                    onSendMessageWithMentions = { body, mentions, mentionAll ->
+                                        if (isViewingDm) {
+                                            onSendDirectMessage?.invoke(body, mentions)
+                                        } else {
+                                            val handler = onSendChatMessageWithMentions
+                                            if (handler != null) {
+                                                handler(body, mentions, mentionAll)
+                                            } else {
+                                                onSendChatMessage(body)
+                                            }
+                                        }
+                                    },
                                     bottomInsetForTabs = true,
                                     pendingAttachments = state.pendingAttachments,
                                     attachmentMetadataById = state.attachmentMetadataById,
@@ -558,18 +682,52 @@ fun ChannelTreeScreen(
                                     isInVoiceChannel = state.activeChannelId != null && state.allowScreenShare,
                                     isScreenSharing = state.isScreenSharing,
                                     activeStreamCount = state.currentChannelLiveStreams.size,
+                                    isDirectChat = isViewingDm,
                                     readCountLookup = { msg ->
-                                        activeChatChannelId?.let { chId ->
-                                            state.readCountForChannelMessage(chId, msg)
-                                        } ?: 0
+                                        if (isViewingDm) {
+                                            if (ReadReceiptPolicy.isDirectMessageReadByPeer(dmPeerReceipt, msg.id, msg.seq)) 1 else 0
+                                        } else {
+                                            activeChatChannelId?.let { chId ->
+                                                state.readCountForChannelMessage(chId, msg)
+                                            } ?: 0
+                                        }
                                     },
+                                    isDirectReadByPeerLookup = { msg ->
+                                        isViewingDm && ReadReceiptPolicy.isDirectMessageReadByPeer(dmPeerReceipt, msg.id, msg.seq)
+                                    },
+                                    directPeerReadAtLookup = { msg ->
+                                        if (isViewingDm && ReadReceiptPolicy.isDirectMessageReadByPeer(dmPeerReceipt, msg.id, msg.seq)) {
+                                            dmPeerReceipt?.updatedAt
+                                        } else {
+                                            null
+                                        }
+                                    },
+                                    directPeerIdentity = activeDirectPeerId,
+                                    directPeerDisplayName = activeDirectPeerName,
+                                    directPeerHasAvatar = activeDirectConv?.peerHasAvatar ?: dmPeerReceipt?.hasAvatar,
+                                    directPeerAvatarEtag = activeDirectConv?.peerAvatarEtag ?: dmPeerReceipt?.avatarEtag,
+                                    directBackChannelName = if (isViewingDm) chatChannelName else null,
+                                    directPeerOnline = activeDirectPeerId?.let { state.isPeerOnline(it) } ?: false,
+                                    onCloseDirectChat = onCloseDirectConversation,
+                                    mentionCandidates = mentionCandidates,
+                                    localIdentity = localIdentity,
+                                    ignoredIdentities = state.ignoredIdentities,
+                                    onOpenDirectMessage = onOpenDirectConversation,
+                                    onTapMentionUser = { id, displayName ->
+                                        inspectedMentionProfile = id to displayName
+                                    },
+                                    onToggleIgnoreUser = onToggleIgnoreUser,
                                     watermarkReadersLookup = { msg ->
-                                        watermarkReadersByMsg[msg.id].orEmpty()
+                                        if (isViewingDm) emptyList() else watermarkReadersByMsg[msg.id].orEmpty()
                                     },
                                     outgoingReadersLookup = { msg ->
-                                        activeChatChannelId?.let { chId ->
-                                            state.readersForChannelMessage(chId, msg)
-                                        }.orEmpty()
+                                        if (isViewingDm) {
+                                            emptyList()
+                                        } else {
+                                            activeChatChannelId?.let { chId ->
+                                                state.readersForChannelMessage(chId, msg)
+                                            }.orEmpty()
+                                        }
                                     },
                                     onInspectReaders = { msg ->
                                         inspectedMessageId = msg.id
@@ -684,6 +842,52 @@ fun ChannelTreeScreen(
             onMoveParticipant = { target ->
                 onMoveParticipant(participant.channelId, target.id, participant.id)
             },
+            canDirectMessage = onOpenDirectConversation != null &&
+                participant.id.isNotBlank() &&
+                participant.id.trim() != localIdentity,
+            onStartDirectMessage = {
+                onOpenDirectConversation?.invoke(participant.id, participant.displayName)
+            },
+            isIgnored = participant.id.trim() in state.ignoredIdentities,
+            onToggleIgnore = onToggleIgnoreUser?.let { toggle -> { toggle(participant.id) } },
+        )
+    }
+
+    if (showNotificationSettings) {
+        NotificationPreferencesSheet(
+            notifyChatMention = state.notifyChatMention,
+            onNotifyChatMentionChange = { enabled -> onSetNotifyChatMention?.invoke(enabled) },
+            onDismiss = { showNotificationSettings = false },
+        )
+    }
+
+    if (showNewDmSheet) {
+        NewDirectMessageSheet(
+            peopleProvider = { query -> state.directPickerPeople(query) },
+            onSelectPerson = { person ->
+                showNewDmSheet = false
+                onOpenDirectConversation?.invoke(person.identity, person.displayName)
+            },
+            onDismiss = { showNewDmSheet = false },
+        )
+    }
+
+    val openMentionProfile = inspectedMentionProfile
+    if (openMentionProfile != null) {
+        val (mentionId, mentionName) = openMentionProfile
+        MentionProfileSheet(
+            identity = mentionId,
+            displayName = mentionName,
+            isSelf = !localIdentity.isNullOrBlank() && mentionId.trim() == localIdentity,
+            isIgnored = mentionId.trim() in state.ignoredIdentities,
+            isOnline = state.isPeerOnline(mentionId),
+            onStartDirectMessage = {
+                onOpenDirectConversation?.invoke(mentionId, mentionName)
+            },
+            onToggleIgnore = {
+                onToggleIgnoreUser?.invoke(mentionId)
+            },
+            onDismiss = { inspectedMentionProfile = null },
         )
     }
 
@@ -696,12 +900,16 @@ fun ChannelTreeScreen(
     }
 
     val openInspectedMessageId = inspectedMessageId
-    if (openInspectedMessageId != null && activeChatChannelId != null) {
-        val inspectedMessage = state.currentChatMessages.firstOrNull { it.id == openInspectedMessageId }
+    if (openInspectedMessageId != null && (activeChatChannelId != null || isViewingDm)) {
+        val inspectedList = if (isViewingDm) state.activeDirectMessages else state.currentChatMessages
+        val inspectedMessage = inspectedList.firstOrNull { it.id == openInspectedMessageId }
         if (inspectedMessage != null) {
             val inspectorModel = state.readerInspectorModel(
-                channelId = activeChatChannelId,
+                channelId = activeChatChannelId.orEmpty(),
                 message = inspectedMessage,
+                isDirectMessage = isViewingDm,
+                directPeerIdentity = activeDirectPeerId,
+                directPeerDisplayName = activeDirectPeerName,
             )
             ReaderInspectorBottomSheet(
                 model = inspectorModel,
@@ -790,6 +998,7 @@ private fun NeoChannelTopBar(
     onRefresh: () -> Unit,
     onOpenCreateChannel: () -> Unit,
     onOpenAudioSettings: () -> Unit,
+    onOpenNotifications: () -> Unit = {},
     onOpenStats: () -> Unit,
     onOpenGoLive: () -> Unit,
 ) {
@@ -928,6 +1137,21 @@ private fun NeoChannelTopBar(
                     },
                 )
                 DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = if (ReadReceiptPolicy.isChineseLocale()) "事件通知" else "Notifications",
+                            color = palette.labelPrimary,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(Icons.Default.Notifications, contentDescription = null, tint = MentionTokens.BadgeFill)
+                    },
+                    onClick = {
+                        onMoreMenuChange(false)
+                        onOpenNotifications()
+                    },
+                )
+                DropdownMenuItem(
                     text = { Text("Connection Stats", color = palette.labelPrimary) },
                     leadingIcon = {
                         Icon(Icons.Default.NetworkCheck, contentDescription = null, tint = palette.activeGreen)
@@ -1010,6 +1234,10 @@ private fun ChannelListPane(
     onOpenGoLive: () -> Unit = {},
     onWatchChannelStream: (Channel) -> Unit = {},
     onTapParticipant: (VoiceParticipant) -> Unit,
+    onToggleDmSection: () -> Unit = {},
+    onOpenNewDm: () -> Unit = {},
+    onOpenDmConversation: (peerIdentity: String, displayName: String?) -> Unit = { _, _ -> },
+    onToggleIgnoreUser: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -1217,14 +1445,38 @@ private fun ChannelListPane(
                     canDelete = row.channel.id != rootId && !hasChildren,
                     liveStreamCount = state.activeLiveCountForChannel(row.channel.id),
                     unreadCount = state.unreadCountForChannel(row.channel.id),
+                    mentionUnreadCount = state.mentionUnreadCountForChannel(row.channel.id),
                     allowScreenShare = state.allowScreenShare,
                     participants = participants,
+                    localIdentity = state.activeBookmark?.identity,
+                    ignoredIdentities = state.ignoredIdentities,
                     audioOverrideLookup = { state.userAudioOverride(it) },
                     onJoin = { onJoinChannel(row.channel) },
                     onDelete = { onDeleteChannel(row.channel.id) },
                     onOpenGoLive = onOpenGoLive,
                     onWatchLive = { onWatchChannelStream(row.channel) },
                     onTapParticipant = onTapParticipant,
+                    onDirectMessageParticipant = { participant ->
+                        onOpenDmConversation(participant.id, participant.displayName)
+                    },
+                    onToggleIgnoreUser = onToggleIgnoreUser,
+                )
+            }
+
+            item(key = "direct-messages-section") {
+                Spacer(modifier = Modifier.height(12.dp))
+                DirectMessageSection(
+                    conversations = state.directConversations,
+                    activeDirectPeer = state.activeDirectPeer,
+                    localIdentity = state.activeBookmark?.identity,
+                    isExpanded = state.isDmSectionExpanded,
+                    totalUnreadCount = state.totalDirectUnreadCount,
+                    unreadCountLookup = { peerId -> state.unreadCountForDirectPeer(peerId) },
+                    isPeerOnlineLookup = { peerId -> state.isPeerOnline(peerId) },
+                    onToggleExpanded = onToggleDmSection,
+                    onOpenNewDirectMessage = onOpenNewDm,
+                    onOpenConversation = onOpenDmConversation,
+                    modifier = Modifier.padding(horizontal = 2.dp),
                 )
             }
         }
@@ -1450,14 +1702,19 @@ private fun ChannelRowCard(
     canDelete: Boolean,
     liveStreamCount: Int = 0,
     unreadCount: Int = 0,
+    mentionUnreadCount: Int = 0,
     allowScreenShare: Boolean = true,
     participants: List<VoiceParticipant>,
+    localIdentity: String? = null,
+    ignoredIdentities: Set<String> = emptySet(),
     audioOverrideLookup: (String) -> UserAudioOverride,
     onJoin: () -> Unit,
     onDelete: () -> Unit,
     onOpenGoLive: () -> Unit = {},
     onWatchLive: () -> Unit = {},
     onTapParticipant: (VoiceParticipant) -> Unit,
+    onDirectMessageParticipant: ((VoiceParticipant) -> Unit)? = null,
+    onToggleIgnoreUser: ((String) -> Unit)? = null,
 ) {
     val palette = rememberNeoMumblePalette()
     val haptics = LocalHapticFeedback.current
@@ -1561,6 +1818,9 @@ private fun ChannelRowCard(
                     }
                     if (liveStreamCount > 0) {
                         LiveBadgePill(count = liveStreamCount)
+                    }
+                    if (mentionUnreadCount > 0) {
+                        MentionUnreadBadge(mentionCount = mentionUnreadCount)
                     }
                     if (unreadBadgeText != null) {
                         Surface(
@@ -1715,18 +1975,28 @@ private fun ChannelRowCard(
         // Participant glass rows with speaking rings & per-user gain badges
         if (participants.isNotEmpty()) {
             participants.forEach { participant ->
+                val isSelf = !localIdentity.isNullOrBlank() && participant.id.trim() == localIdentity.trim()
                 ParticipantRowCard(
                     participant = participant,
                     metrics = metrics,
                     audioOverride = audioOverrideLookup(participant.id),
                     onClick = { onTapParticipant(participant) },
                     reducedMotion = reducedMotion,
+                    canDirectMessage = !isSelf && onDirectMessageParticipant != null,
+                    onDirectMessage = onDirectMessageParticipant?.let { dm -> { dm(participant) } },
+                    isIgnored = participant.id.trim() in ignoredIdentities,
+                    onToggleIgnore = if (!isSelf && onToggleIgnoreUser != null) {
+                        { onToggleIgnoreUser(participant.id) }
+                    } else {
+                        null
+                    },
                 )
             }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ParticipantRowCard(
     participant: VoiceParticipant,
@@ -1734,9 +2004,15 @@ private fun ParticipantRowCard(
     audioOverride: UserAudioOverride,
     onClick: () -> Unit,
     reducedMotion: Boolean = false,
+    canDirectMessage: Boolean = false,
+    onDirectMessage: (() -> Unit)? = null,
+    isIgnored: Boolean = false,
+    onToggleIgnore: (() -> Unit)? = null,
 ) {
     val palette = rememberNeoMumblePalette()
+    val haptics = LocalHapticFeedback.current
     val shape = glassRoundedShape(metrics.rowCornerRadius)
+    var showMenu by remember { mutableStateOf(false) }
     val isTalking = participant.talkingState == TalkingState.Talking
     val volumePercent = (audioOverride.volume * 100).roundToInt()
     val showVolumeBadge = abs(audioOverride.volume - UserAudioOverride.DEFAULT_VOLUME) > 0.01f
@@ -1748,17 +2024,24 @@ private fun ParticipantRowCard(
     )
 
     // NeoMumble v3: zero green speaking border or fill on the row Surface.
-    Surface(
-        shape = shape,
-        color = palette.userRowTint,
-        border = palette.glassBorderStroke(palette.userRowBorder),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = metrics.indentUnit)
-            .heightIn(min = metrics.rowMinHeight)
-            .neoGlassShadow(palette, shape, elevation = 2.dp)
-            .clickable(onClick = onClick),
-    ) {
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            shape = shape,
+            color = palette.userRowTint,
+            border = palette.glassBorderStroke(palette.userRowBorder),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = metrics.indentUnit)
+                .heightIn(min = metrics.rowMinHeight)
+                .neoGlassShadow(palette, shape, elevation = 2.dp)
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        showMenu = true
+                    },
+                ),
+        ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1901,6 +2184,80 @@ private fun ParticipantRowCard(
                 tint = palette.labelSecondary,
                 modifier = Modifier.size(14.dp),
             )
+        }
+        }
+
+        DropdownMenu(
+            expanded = showMenu,
+            onDismissRequest = { showMenu = false },
+            containerColor = palette.secondaryBackground,
+        ) {
+            if (canDirectMessage && onDirectMessage != null) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = if (ReadReceiptPolicy.isChineseLocale()) "私聊" else "Direct Message",
+                            color = palette.labelPrimary,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Message,
+                            contentDescription = null,
+                            tint = palette.accentBlue,
+                        )
+                    },
+                    onClick = {
+                        showMenu = false
+                        onDirectMessage()
+                    },
+                )
+            }
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = if (ReadReceiptPolicy.isChineseLocale()) "音频设置" else "Audio Settings",
+                        color = palette.labelPrimary,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = null,
+                        tint = palette.labelSecondary,
+                    )
+                },
+                onClick = {
+                    showMenu = false
+                    onClick()
+                },
+            )
+            if (onToggleIgnore != null) {
+                HorizontalDivider(color = palette.glassBorder)
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = if (isIgnored) {
+                                if (ReadReceiptPolicy.isChineseLocale()) "取消忽略" else "Unignore"
+                            } else {
+                                if (ReadReceiptPolicy.isChineseLocale()) "忽略" else "Ignore"
+                            },
+                            color = if (isIgnored) palette.warningOrange else palette.labelPrimary,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Block,
+                            contentDescription = null,
+                            tint = if (isIgnored) palette.warningOrange else palette.labelSecondary,
+                        )
+                    },
+                    onClick = {
+                        showMenu = false
+                        onToggleIgnore()
+                    },
+                )
+            }
         }
     }
 }

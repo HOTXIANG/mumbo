@@ -14,6 +14,7 @@ import com.mumbo.core.network.CreateChannelRequest
 import com.mumbo.core.network.CreateMessageRequest
 import com.mumbo.core.network.CreateTokenRequest
 import com.mumbo.core.network.CreateWhipIngressRequest
+import com.mumbo.core.network.DirectConversation
 import com.mumbo.core.network.DirectReadCursor
 import com.mumbo.core.network.JoinTokenResult
 import com.mumbo.core.network.LiveStream
@@ -115,6 +116,7 @@ class ChannelSessionViewModel(
     private var adminBearerToken: String? = null
     private var sessionScopeGeneration: Long = 0L
     private var eventSequenceApplied: Long = 0L
+    private var directConversationsMutationGeneration: Long = 0L
     private val channelReadCursorJobs = mutableMapOf<String, Job>()
     private val directReadCursorJobs = mutableMapOf<String, Job>()
     private val lastReportedChannelCursorByChannel = mutableMapOf<String, Pair<String, Long?>>()
@@ -210,6 +212,11 @@ class ChannelSessionViewModel(
                         directUnreadCountsByPeer = if (disconnectedFromActive) emptyMap() else current.directUnreadCountsByPeer,
                         directSelfCursorsByPeer = if (disconnectedFromActive) emptyMap() else current.directSelfCursorsByPeer,
                         directPeerReceiptsByPeer = if (disconnectedFromActive) emptyMap() else current.directPeerReceiptsByPeer,
+                        directConversations = if (disconnectedFromActive) emptyList() else current.directConversations,
+                        directMessagesByPeer = if (disconnectedFromActive) emptyMap() else current.directMessagesByPeer,
+                        activeDirectPeer = if (disconnectedFromActive) null else current.activeDirectPeer,
+                        activeDirectPeerDisplayName = if (disconnectedFromActive) null else current.activeDirectPeerDisplayName,
+                        mentionUnreadCountsByChannel = if (disconnectedFromActive) emptyMap() else current.mentionUnreadCountsByChannel,
                     )
                 }
                 val incomingMicError = snapshot.micPublishError
@@ -305,6 +312,11 @@ class ChannelSessionViewModel(
                     directUnreadCountsByPeer = emptyMap(),
                     directSelfCursorsByPeer = emptyMap(),
                     directPeerReceiptsByPeer = emptyMap(),
+                    directConversations = emptyList(),
+                    directMessagesByPeer = emptyMap(),
+                    activeDirectPeer = null,
+                    activeDirectPeerDisplayName = null,
+                    mentionUnreadCountsByChannel = emptyMap(),
                     switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     feedback = null,
                 )
@@ -497,6 +509,11 @@ class ChannelSessionViewModel(
                     directUnreadCountsByPeer = emptyMap(),
                     directSelfCursorsByPeer = emptyMap(),
                     directPeerReceiptsByPeer = emptyMap(),
+                    directConversations = emptyList(),
+                    directMessagesByPeer = emptyMap(),
+                    activeDirectPeer = null,
+                    activeDirectPeerDisplayName = null,
+                    mentionUnreadCountsByChannel = emptyMap(),
                     localInputMonitorLevel = 0f,
                     localInputMonitorDbfs = -60f,
                     activeTab = ChannelTab.CHANNELS,
@@ -565,7 +582,19 @@ class ChannelSessionViewModel(
 
     fun selectChannel(channelId: String) {
         val previous = _uiState.value.selectedChannelId
-        _uiState.update { it.copy(selectedChannelId = channelId) }
+        _uiState.update { current ->
+            val clearMentions = current.activeTab == ChannelTab.MESSAGES && !current.isViewingDirectMessage
+            current.copy(
+                selectedChannelId = channelId,
+                activeDirectPeer = null,
+                activeDirectPeerDisplayName = null,
+                mentionUnreadCountsByChannel = if (clearMentions) {
+                    current.mentionUnreadCountsByChannel - channelId
+                } else {
+                    current.mentionUnreadCountsByChannel
+                },
+            )
+        }
         if (channelId != previous || _uiState.value.chatMessagesByChannel[channelId].orEmpty().none { !it.isSystem }) {
             loadChannelHistory(channelId)
         }
@@ -987,6 +1016,14 @@ class ChannelSessionViewModel(
                     current.copy(
                         activeChannelId = channel.id,
                         selectedChannelId = channel.id,
+                        activeDirectPeer = null,
+                        activeDirectPeerDisplayName = null,
+                        directConversations = emptyList(),
+                        directMessagesByPeer = emptyMap(),
+                        directUnreadCountsByPeer = emptyMap(),
+                        directSelfCursorsByPeer = emptyMap(),
+                        directPeerReceiptsByPeer = emptyMap(),
+                        mentionUnreadCountsByChannel = current.mentionUnreadCountsByChannel - channel.id,
                         chatMessagesByChannel = nextMsgs,
                         switchStatus = ChannelSwitchStatus(
                             generation = gen,
@@ -1012,6 +1049,7 @@ class ChannelSessionViewModel(
                 loadChannelHistory(channel.id)
                 refreshChannelReadCursors(channel.id)
                 reportLatestChannelReadIfVisible(channel.id)
+                loadDirectConversations()
                 refreshChannels()
                 refreshChannelLive(channel.id)
                 showFeedback(FeedbackType.Success, "Joined ${channel.name}.")
@@ -1086,6 +1124,11 @@ class ChannelSessionViewModel(
                     directUnreadCountsByPeer = emptyMap(),
                     directSelfCursorsByPeer = emptyMap(),
                     directPeerReceiptsByPeer = emptyMap(),
+                    directConversations = emptyList(),
+                    directMessagesByPeer = emptyMap(),
+                    activeDirectPeer = null,
+                    activeDirectPeerDisplayName = null,
+                    mentionUnreadCountsByChannel = emptyMap(),
                     switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     chatMessagesByChannel = nextMsgs,
                 )
@@ -1229,7 +1272,126 @@ class ChannelSessionViewModel(
     }
 
     fun setActiveTab(tab: ChannelTab) {
-        _uiState.update { it.copy(activeTab = tab) }
+        _uiState.update { current ->
+            val clearMentionsFor = if (tab == ChannelTab.MESSAGES && !current.isViewingDirectMessage) {
+                current.currentChatChannelId
+            } else {
+                null
+            }
+            current.copy(
+                activeTab = tab,
+                mentionUnreadCountsByChannel = if (clearMentionsFor != null) {
+                    current.mentionUnreadCountsByChannel - clearMentionsFor
+                } else {
+                    current.mentionUnreadCountsByChannel
+                },
+            )
+        }
+    }
+
+    fun setNotifyChatMention(enabled: Boolean) {
+        _uiState.update { it.copy(notifyChatMention = enabled) }
+    }
+
+    fun toggleDmSectionExpanded() {
+        _uiState.update { it.copy(isDmSectionExpanded = !it.isDmSectionExpanded) }
+    }
+
+    fun toggleIgnoreUser(identity: String) {
+        val clean = identity.trim()
+        if (clean.isEmpty()) return
+        val self = _uiState.value.activeBookmark?.identity?.trim().orEmpty()
+        if (self.isNotEmpty() && clean == self) return
+        _uiState.update { current ->
+            val nextIgnored = if (clean in current.ignoredIdentities) {
+                current.ignoredIdentities - clean
+            } else {
+                current.ignoredIdentities + clean
+            }
+            current.copy(ignoredIdentities = nextIgnored)
+        }
+    }
+
+    fun openDirectConversation(peerIdentity: String, displayName: String? = null) {
+        val cleanPeer = peerIdentity.trim()
+        if (cleanPeer.isEmpty()) return
+        val self = _uiState.value.activeBookmark?.identity?.trim().orEmpty()
+        if (self.isNotEmpty() && cleanPeer == self) return
+        val resolvedName = displayName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: _uiState.value.resolvedDirectPeerDisplayName(cleanPeer)
+        _uiState.update { current ->
+            current.copy(
+                activeDirectPeer = cleanPeer,
+                activeDirectPeerDisplayName = resolvedName,
+                activeTab = ChannelTab.MESSAGES,
+            )
+        }
+        loadDirectMessages(cleanPeer)
+    }
+
+    /**
+     * Closes the active 1:1 DM view and returns to the current channel without touching
+     * LiveKit voice transport.
+     */
+    fun closeDirectConversation() {
+        _uiState.update { current ->
+            val chId = current.currentChatChannelId
+            current.copy(
+                activeDirectPeer = null,
+                activeDirectPeerDisplayName = null,
+                mentionUnreadCountsByChannel = if (chId != null) {
+                    current.mentionUnreadCountsByChannel - chId
+                } else {
+                    current.mentionUnreadCountsByChannel
+                },
+            )
+        }
+    }
+
+    fun loadDirectConversations(limit: Int = 50) {
+        val client = apiClient ?: return
+        val scope = captureScope() ?: return
+        val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
+        val mutationGenAtStart = directConversationsMutationGeneration
+        val boundedLimit = limit.coerceIn(1, 100)
+        viewModelScope.launch {
+            try {
+                val response = client.listDirectConversations(
+                    bearerToken = token,
+                    limit = boundedLimit,
+                )
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@launch
+                val mutationChanged = directConversationsMutationGeneration != mutationGenAtStart
+                _uiState.update { current ->
+                    val mergedConversations = MentionsAndDmPolicy.mergeDirectConversations(
+                        existing = current.directConversations,
+                        incoming = response.conversations,
+                        mutationGenerationChanged = mutationChanged,
+                    )
+                    val nextUnreadMap = if (!mutationChanged) {
+                        val map = LinkedHashMap<String, Int>(current.directUnreadCountsByPeer)
+                        for (conv in mergedConversations) {
+                            map[conv.peerIdentity] = if (current.activeDirectPeer == conv.peerIdentity) {
+                                0
+                            } else {
+                                conv.unreadCount.coerceAtLeast(0)
+                            }
+                        }
+                        map
+                    } else {
+                        current.directUnreadCountsByPeer
+                    }
+                    current.copy(
+                        directConversations = mergedConversations,
+                        directUnreadCountsByPeer = nextUnreadMap,
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                // Silent fail-safe; never log DM inbox, peer identities, or tokens.
+            }
+        }
     }
 
     fun addPendingImage(
@@ -1516,9 +1678,11 @@ class ChannelSessionViewModel(
                 )
             }.onSuccess { response ->
                 if (!isScopeValid(scope, matchJoinToken = true)) return@onSuccess
-                val converted = response.messages.map { dto ->
-                    messageDtoToUi(dto, defaultChannelId = channelId, localIdentity = scope.identity)
-                }
+                val converted = response.messages
+                    .filter { dto -> dto.scope != "direct" && dto.recipientIdentity.isNullOrBlank() }
+                    .map { dto ->
+                        messageDtoToUi(dto, defaultChannelId = channelId, localIdentity = scope.identity)
+                    }
                 val selfCursor = response.readCursor
                 val incomingCursors = buildList {
                     if (selfCursor != null) add(selfCursor)
@@ -1587,6 +1751,11 @@ class ChannelSessionViewModel(
             .filter { !it.isSystem && it.deliveryState == MessageDeliveryState.SENT && it.id.isNotBlank() }
             .maxWithOrNull(compareBy<ChannelChatMessage>({ if (it.seq > 0L) it.seq else 0L }, { it.timestampEpochMs }))
             ?: return
+        _uiState.update { current ->
+            current.copy(
+                mentionUnreadCountsByChannel = current.mentionUnreadCountsByChannel - targetId,
+            )
+        }
         scheduleChannelReadCursor(targetId, latestSent.id, latestSent.seq.takeIf { it > 0L })
     }
 
@@ -1679,18 +1848,34 @@ class ChannelSessionViewModel(
         val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
         val eventSeqAtStart = eventSequenceApplied
         viewModelScope.launch {
-            runCatching {
-                client.listDirectMessages(
+            try {
+                val response = client.listDirectMessages(
                     peerIdentity = cleanPeer,
                     before = before,
                     limit = limit,
                     bearerToken = token,
                 )
-            }.onSuccess { response ->
-                if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@launch
+                val converted = response.messages
+                    .filter { dto -> MentionsAndDmPolicy.isAuthorizedDirectMessageEvent(dto, scope.identity) }
+                    .map { dto ->
+                        messageDtoToUi(
+                            dto = dto,
+                            defaultChannelId = cleanPeer,
+                            localIdentity = scope.identity,
+                            forceDirect = true,
+                        )
+                    }
                 val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
                 if (canOverwriteUnread) {
                     eventSequenceApplied += 1L
+                }
+                _uiState.update { current ->
+                    val existing = current.directMessagesByPeer[cleanPeer].orEmpty()
+                    val merged = ReadReceiptPolicy.mergeChannelMessages(existing, converted)
+                    current.copy(
+                        directMessagesByPeer = current.directMessagesByPeer + (cleanPeer to merged),
+                    )
                 }
                 applyDirectCursorState(
                     peerIdentity = cleanPeer,
@@ -1698,8 +1883,16 @@ class ChannelSessionViewModel(
                     peerCursor = response.peerCursor,
                     canOverwriteUnread = canOverwriteUnread,
                 )
-            }.onFailure {
-                // Silent fail-safe; never log DM cursors or receipts.
+                val latestServerMsg = response.messages
+                    .filter { dto -> MentionsAndDmPolicy.isAuthorizedDirectMessageEvent(dto, scope.identity) }
+                    .maxByOrNull { it.seq }
+                if (latestServerMsg != null && _uiState.value.activeDirectPeer == cleanPeer) {
+                    scheduleDirectReadCursor(cleanPeer, latestServerMsg.id, latestServerMsg.seq.takeIf { it > 0L })
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                // Silent fail-safe; never log DM bodies, peers, cursors, or receipts.
             }
         }
     }
@@ -1712,10 +1905,9 @@ class ChannelSessionViewModel(
         val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
         val eventSeqAtStart = eventSequenceApplied
         viewModelScope.launch {
-            runCatching {
-                client.getDirectReadCursor(peerIdentity = cleanPeer, bearerToken = token)
-            }.onSuccess { response ->
-                if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
+            try {
+                val response = client.getDirectReadCursor(peerIdentity = cleanPeer, bearerToken = token)
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@launch
                 val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
                 if (canOverwriteUnread) {
                     eventSequenceApplied += 1L
@@ -1726,7 +1918,9 @@ class ChannelSessionViewModel(
                     peerCursor = response.peerCursor,
                     canOverwriteUnread = canOverwriteUnread,
                 )
-            }.onFailure {
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
                 // Silent fail-safe; never log DM cursors or receipts.
             }
         }
@@ -1745,20 +1939,19 @@ class ChannelSessionViewModel(
         directReadCursorJobs.remove(cleanPeer)?.cancel()
         directReadCursorJobs[cleanPeer] = viewModelScope.launch {
             delay(ReadReceiptPolicy.READ_CURSOR_DEBOUNCE_MS)
-            if (!isScopeValid(scope, requireJoinToken = true)) return@launch
+            if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@launch
             val latestReported = lastReportedDirectCursorByPeer[cleanPeer]
             if (!ReadReceiptPolicy.shouldAdvance(latestReported?.first, latestReported?.second, messageId, messageSeq)) {
                 return@launch
             }
             val eventSeqAtStart = eventSequenceApplied
-            runCatching {
-                client.putDirectReadCursor(
+            try {
+                val response = client.putDirectReadCursor(
                     peerIdentity = cleanPeer,
                     request = SetReadCursorRequest(lastReadMessageId = messageId),
                     bearerToken = token,
                 )
-            }.onSuccess { response ->
-                if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@launch
                 val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
                 if (canOverwriteUnread) {
                     eventSequenceApplied += 1L
@@ -1769,13 +1962,173 @@ class ChannelSessionViewModel(
                     peerCursor = response.peerCursor,
                     canOverwriteUnread = canOverwriteUnread,
                 )
-            }.onFailure {
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
                 // Silent fail-safe; never log DM cursors or receipts.
             }
         }
     }
 
-    fun sendChatMessage(rawBody: String) {
+    fun sendDirectMessage(
+        rawBody: String,
+        mentionIdentities: List<String> = emptyList(),
+    ) {
+        val body = rawBody.trim()
+        val state = _uiState.value
+        val peer = state.activeDirectPeer?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val self = state.activeBookmark?.identity?.trim().orEmpty()
+        if (self.isNotEmpty() && peer == self) return
+        val hasInFlight = state.pendingAttachments.any {
+            it.status == PendingAttachmentStatus.Compressing ||
+                it.status == PendingAttachmentStatus.Uploading
+        }
+        if (hasInFlight) {
+            showFeedback(FeedbackType.Info, "Wait for image uploads to finish before sending.")
+            return
+        }
+        val readyAttachments = state.pendingAttachments.filter {
+            it.status == PendingAttachmentStatus.Ready && !it.attachmentId.isNullOrBlank()
+        }
+        val attachmentIds = readyAttachments
+            .mapNotNull { it.attachmentId }
+            .take(AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE)
+        if (body.isEmpty() && attachmentIds.isEmpty()) return
+
+        // Strictly forbid mention_all on direct messages.
+        val (safeMentions, _) = MentionsAndDmPolicy.extractSubmittedMentions(
+            body = body,
+            selectedIdentities = mentionIdentities,
+            isDirectMessage = true,
+        )
+        val senderId = self.ifEmpty { "local" }
+        val senderName = state.activeBookmark?.displayName ?: "You"
+        val clientMsgId = UUID.randomUUID().toString()
+        val nowMs = System.currentTimeMillis()
+        val nowIso = formatIsoUtc(nowMs)
+        val client = apiClient
+        val scope = captureScope()
+        val token = scope?.joinToken?.takeIf { it.isNotBlank() }
+        val hasServerSync = client != null && token != null && scope != null
+
+        val optimisticMsg = ChannelChatMessage(
+            id = clientMsgId,
+            channelId = peer,
+            senderId = senderId,
+            senderName = senderName,
+            body = body,
+            timestampLabel = formatTimestamp(),
+            isLocal = true,
+            isSystem = false,
+            attachmentIds = attachmentIds,
+            timestampEpochMs = nowMs,
+            deliveryState = if (hasServerSync) MessageDeliveryState.SENDING else MessageDeliveryState.SENT,
+            clientMsgId = clientMsgId,
+            mentionIdentities = safeMentions,
+            mentionAll = false,
+        )
+        val sentLocalIds = readyAttachments.map { it.localId }.toSet()
+        sentLocalIds.forEach { pendingUploadSources.remove(it) }
+        val preview = MentionsAndDmPolicy.formatDirectMessagePreview(body, attachmentIds.size)
+        directConversationsMutationGeneration += 1L
+        _uiState.update { current ->
+            val updatedThread = current.directMessagesByPeer[peer].orEmpty() + optimisticMsg
+            val updatedConversations = upsertDirectConversationRow(
+                existing = current.directConversations,
+                peerIdentity = peer,
+                peerDisplayName = current.resolvedDirectPeerDisplayName(peer),
+                messageId = clientMsgId,
+                messageSeq = 0L,
+                preview = preview,
+                senderIdentity = senderId,
+                createdAt = nowIso,
+                incrementUnread = false,
+                clearUnread = true,
+            )
+            current.copy(
+                directMessagesByPeer = current.directMessagesByPeer + (peer to updatedThread),
+                directConversations = updatedConversations,
+                directUnreadCountsByPeer = current.directUnreadCountsByPeer + (peer to 0),
+                pendingAttachments = current.pendingAttachments.filterNot { it.localId in sentLocalIds },
+            )
+        }
+
+        if (hasServerSync && client != null && token != null && scope != null) {
+            viewModelScope.launch {
+                try {
+                    val response = client.sendDirectMessage(
+                        peerIdentity = peer,
+                        request = CreateMessageRequest(
+                            clientMsgId = clientMsgId,
+                            senderIdentity = senderId,
+                            senderDisplayName = senderName,
+                            body = body,
+                            format = "plain",
+                            attachmentIds = attachmentIds,
+                            mentionIdentities = safeMentions,
+                            mentionAll = false,
+                        ),
+                        bearerToken = token,
+                    )
+                    if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@launch
+                    val confirmed = messageDtoToUi(
+                        dto = response.message,
+                        defaultChannelId = peer,
+                        localIdentity = scope.identity,
+                        forceDirect = true,
+                    ).copy(
+                        isLocal = true,
+                        deliveryState = MessageDeliveryState.SENT,
+                        mentionAll = false,
+                    )
+                    directConversationsMutationGeneration += 1L
+                    _uiState.update { current ->
+                        val merged = ReadReceiptPolicy.mergeChannelMessages(
+                            existing = current.directMessagesByPeer[peer].orEmpty(),
+                            incoming = listOf(confirmed),
+                        )
+                        val updatedConversations = upsertDirectConversationRow(
+                            existing = current.directConversations,
+                            peerIdentity = peer,
+                            peerDisplayName = current.resolvedDirectPeerDisplayName(peer),
+                            messageId = confirmed.id,
+                            messageSeq = confirmed.seq,
+                            preview = MentionsAndDmPolicy.formatDirectMessagePreview(
+                                confirmed.body,
+                                confirmed.attachmentIds.size,
+                            ),
+                            senderIdentity = confirmed.senderId,
+                            createdAt = response.message.createdAt.ifBlank { nowIso },
+                            incrementUnread = false,
+                            clearUnread = true,
+                        )
+                        current.copy(
+                            directMessagesByPeer = current.directMessagesByPeer + (peer to merged),
+                            directConversations = updatedConversations,
+                        )
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Throwable) {
+                    if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@launch
+                    // Generic non-leaky error string: never log or surface DM bodies/peers/tokens.
+                    markLocalDirectMessageState(
+                        peerIdentity = peer,
+                        clientMsgId = clientMsgId,
+                        state = MessageDeliveryState.FAILED,
+                        error = MentionsAndDmPolicy.GENERIC_DM_SEND_ERROR,
+                    )
+                    showFeedback(FeedbackType.Error, MentionsAndDmPolicy.GENERIC_DM_SEND_ERROR)
+                }
+            }
+        }
+    }
+
+    fun sendChatMessage(
+        rawBody: String,
+        mentionIdentities: List<String> = emptyList(),
+        mentionAll: Boolean = false,
+    ) {
         val body = rawBody.trim()
         val state = _uiState.value
         val hasInFlight = state.pendingAttachments.any {
@@ -1801,6 +2154,13 @@ class ChannelSessionViewModel(
         val client = apiClient
         val token = activeJoinToken
         val hasServerSync = client != null && !token.isNullOrBlank()
+        val (validatedMentions, validatedMentionAll) = MentionsAndDmPolicy.extractSubmittedMentions(
+            body = body,
+            selectedIdentities = mentionIdentities,
+            isDirectMessage = false,
+        )
+        // Gate mention_all strictly on @all / @所有人 presence in body (prevents phantom @all).
+        val effectiveMentionAll = validatedMentionAll
         val message = ChannelChatMessage(
             id = clientMsgId,
             channelId = channelId,
@@ -1814,6 +2174,8 @@ class ChannelSessionViewModel(
             timestampEpochMs = System.currentTimeMillis(),
             deliveryState = if (hasServerSync) MessageDeliveryState.SENDING else MessageDeliveryState.SENT,
             clientMsgId = clientMsgId,
+            mentionIdentities = validatedMentions,
+            mentionAll = effectiveMentionAll,
         )
         val sentLocalIds = readyAttachments.map { it.localId }.toSet()
         sentLocalIds.forEach { pendingUploadSources.remove(it) }
@@ -1839,6 +2201,8 @@ class ChannelSessionViewModel(
                             body = body,
                             format = "plain",
                             attachmentIds = attachmentIds,
+                            mentionIdentities = validatedMentions,
+                            mentionAll = effectiveMentionAll,
                         ),
                     )
                 }.onSuccess { response ->
@@ -2576,9 +2940,13 @@ class ChannelSessionViewModel(
                     bearerToken = scope.joinToken,
                 ).collect { event ->
                     if (!isScopeValid(scope)) return@collect
-                    val isDirectReceipt = event.type == PublicEvent.TYPE_READ_CURSOR_UPDATED &&
-                        event.readCursor?.scope == "direct"
-                    if (!isDirectReceipt && event.id > 0L) {
+                    if (MentionsAndDmPolicy.shouldAdvancePublicEventId(
+                            eventType = event.type,
+                            readCursorScope = event.readCursor?.scope,
+                            frameId = null,
+                            eventId = event.id,
+                        )
+                    ) {
                         lastEventId = event.id.toString()
                     }
                     applyPublicEvent(event)
@@ -2661,6 +3029,11 @@ class ChannelSessionViewModel(
                         directUnreadCountsByPeer = if (isDeletingActive) emptyMap() else current.directUnreadCountsByPeer,
                         directSelfCursorsByPeer = if (isDeletingActive) emptyMap() else current.directSelfCursorsByPeer,
                         directPeerReceiptsByPeer = if (isDeletingActive) emptyMap() else current.directPeerReceiptsByPeer,
+                        directConversations = if (isDeletingActive) emptyList() else current.directConversations,
+                        directMessagesByPeer = if (isDeletingActive) emptyMap() else current.directMessagesByPeer,
+                        activeDirectPeer = if (isDeletingActive) null else current.activeDirectPeer,
+                        activeDirectPeerDisplayName = if (isDeletingActive) null else current.activeDirectPeerDisplayName,
+                        mentionUnreadCountsByChannel = current.mentionUnreadCountsByChannel - deletedId,
                         activeChannelId = if (isDeletingActive) null else current.activeChannelId,
                         mediaQoS = if (isDeletingActive) null else current.mediaQoS,
                         pendingAttachments = if (isDeletingActive) emptyList() else current.pendingAttachments,
@@ -2690,7 +3063,7 @@ class ChannelSessionViewModel(
 
             PublicEvent.TYPE_MESSAGE_CREATED -> {
                 val dto = event.message ?: return
-                if (dto.scope == "direct") return
+                if (dto.scope == "direct" || !dto.recipientIdentity.isNullOrBlank()) return
                 eventSequenceApplied += 1L
                 val targetChannelId = event.channelId?.takeIf { it.isNotBlank() }
                     ?: dto.channelId.ifBlank { _uiState.value.currentChatChannelId ?: return }
@@ -2698,7 +3071,9 @@ class ChannelSessionViewModel(
                 val converted = messageDtoToUi(dto, defaultChannelId = targetChannelId, localIdentity = localIdentity)
                 val isFromSelf = !localIdentity.isNullOrBlank() && dto.senderIdentity == localIdentity
                 val isCurrentlyViewed = _uiState.value.currentChatChannelId == targetChannelId &&
-                    _uiState.value.activeTab == ChannelTab.MESSAGES
+                    _uiState.value.activeTab == ChannelTab.MESSAGES &&
+                    !_uiState.value.isViewingDirectMessage
+                var shouldAlertMention = false
                 _uiState.update { current ->
                     val existing = current.chatMessagesByChannel[targetChannelId].orEmpty()
                     val alreadyPresent = existing.any {
@@ -2713,9 +3088,26 @@ class ChannelSessionViewModel(
                     } else {
                         current.unreadCountsByChannel
                     }
+                    val isMentionForSelf = !alreadyPresent &&
+                        MentionsAndDmPolicy.isMessageMentioningUser(
+                            message = converted,
+                            localIdentity = localIdentity,
+                            ignoredIdentities = current.ignoredIdentities,
+                            isDirectMessage = false,
+                        )
+                    val nextMentionUnread = if (isMentionForSelf && !isCurrentlyViewed) {
+                        val prevMentions = current.mentionUnreadCountsByChannel[targetChannelId] ?: 0
+                        current.mentionUnreadCountsByChannel + (targetChannelId to (prevMentions + 1))
+                    } else {
+                        current.mentionUnreadCountsByChannel
+                    }
+                    if (isMentionForSelf && !isCurrentlyViewed && current.notifyChatMention) {
+                        shouldAlertMention = true
+                    }
                     current.copy(
                         chatMessagesByChannel = current.chatMessagesByChannel + (targetChannelId to merged),
                         unreadCountsByChannel = nextUnread,
+                        mentionUnreadCountsByChannel = nextMentionUnread,
                     )
                 }
                 if (converted.attachmentIds.isNotEmpty()) {
@@ -2723,6 +3115,85 @@ class ChannelSessionViewModel(
                 }
                 if (isCurrentlyViewed && !isFromSelf && !activeJoinToken.isNullOrBlank()) {
                     scheduleChannelReadCursor(targetChannelId, converted.id, converted.seq)
+                }
+                if (shouldAlertMention) {
+                    val channelLabel = _uiState.value.channels.firstOrNull { it.id == targetChannelId }?.name
+                    val mentionLabel = if (!channelLabel.isNullOrBlank()) {
+                        "${converted.senderName} mentioned you in #$channelLabel"
+                    } else {
+                        "${converted.senderName} mentioned you"
+                    }
+                    showFeedback(FeedbackType.Info, mentionLabel)
+                }
+            }
+
+            PublicEvent.TYPE_DIRECT_MESSAGE_CREATED -> {
+                val dto = event.message ?: return
+                val localIdentity = _uiState.value.activeBookmark?.identity
+                // Fail closed: silently drop unauthorized third-party events without logging.
+                val peerIdentity = MentionsAndDmPolicy.resolveDirectPeerIdentity(dto, localIdentity) ?: return
+                val converted = messageDtoToUi(
+                    dto = dto,
+                    defaultChannelId = peerIdentity,
+                    localIdentity = localIdentity,
+                    forceDirect = true,
+                )
+                val isFromSelf = !localIdentity.isNullOrBlank() && dto.senderIdentity.trim() == localIdentity.trim()
+                val isIgnoredSender = !isFromSelf && dto.senderIdentity.trim() in _uiState.value.ignoredIdentities
+                val isCurrentlyViewed = _uiState.value.activeDirectPeer == peerIdentity &&
+                    _uiState.value.activeTab == ChannelTab.MESSAGES
+                val preview = MentionsAndDmPolicy.formatDirectMessagePreview(
+                    body = converted.body,
+                    attachmentCount = converted.attachmentIds.size,
+                )
+                eventSequenceApplied += 1L
+                directConversationsMutationGeneration += 1L
+                _uiState.update { current ->
+                    val existing = current.directMessagesByPeer[peerIdentity].orEmpty()
+                    val alreadyPresent = existing.any {
+                        it.id == converted.id ||
+                            (converted.clientMsgId.isNotBlank() &&
+                                (it.clientMsgId == converted.clientMsgId || it.id == converted.clientMsgId))
+                    }
+                    val merged = ReadReceiptPolicy.mergeChannelMessages(existing, listOf(converted))
+                    val shouldIncrementUnread = !alreadyPresent && !isFromSelf && !isCurrentlyViewed && !isIgnoredSender
+                    val peerName = if (!isFromSelf && dto.senderDisplayName.isNotBlank()) {
+                        dto.senderDisplayName
+                    } else {
+                        current.resolvedDirectPeerDisplayName(peerIdentity)
+                    }
+                    val updatedConversations = if (!isIgnoredSender) {
+                        upsertDirectConversationRow(
+                            existing = current.directConversations,
+                            peerIdentity = peerIdentity,
+                            peerDisplayName = peerName,
+                            messageId = converted.id,
+                            messageSeq = converted.seq,
+                            preview = preview,
+                            senderIdentity = converted.senderId,
+                            createdAt = dto.createdAt.ifBlank { formatIsoUtc(converted.timestampEpochMs) },
+                            incrementUnread = shouldIncrementUnread,
+                            clearUnread = isCurrentlyViewed,
+                        )
+                    } else {
+                        current.directConversations
+                    }
+                    val nextUnreadMap = when {
+                        isCurrentlyViewed -> current.directUnreadCountsByPeer + (peerIdentity to 0)
+                        shouldIncrementUnread -> {
+                            val prev = current.unreadCountForDirectPeer(peerIdentity)
+                            current.directUnreadCountsByPeer + (peerIdentity to (prev + 1))
+                        }
+                        else -> current.directUnreadCountsByPeer
+                    }
+                    current.copy(
+                        directMessagesByPeer = current.directMessagesByPeer + (peerIdentity to merged),
+                        directConversations = updatedConversations,
+                        directUnreadCountsByPeer = nextUnreadMap,
+                    )
+                }
+                if (isCurrentlyViewed && !isFromSelf && !isIgnoredSender && !activeJoinToken.isNullOrBlank()) {
+                    scheduleDirectReadCursor(peerIdentity, converted.id, converted.seq.takeIf { it > 0L })
                 }
             }
 
@@ -2872,6 +3343,7 @@ class ChannelSessionViewModel(
         directReadCursorJobs.values.forEach { it.cancel() }
         directReadCursorJobs.clear()
         lastReportedDirectCursorByPeer.clear()
+        directConversationsMutationGeneration += 1L
     }
 
     private fun clearAllReadReceiptState() {
@@ -3186,10 +3658,64 @@ class ChannelSessionViewModel(
         }
     }
 
+    private fun markLocalDirectMessageState(
+        peerIdentity: String,
+        clientMsgId: String,
+        state: MessageDeliveryState,
+        error: String?,
+    ) {
+        _uiState.update { current ->
+            val updated = current.directMessagesByPeer[peerIdentity].orEmpty().map { msg ->
+                if (msg.clientMsgId == clientMsgId || msg.id == clientMsgId) {
+                    msg.copy(deliveryState = state, deliveryError = error)
+                } else {
+                    msg
+                }
+            }
+            current.copy(directMessagesByPeer = current.directMessagesByPeer + (peerIdentity to updated))
+        }
+    }
+
+    private fun upsertDirectConversationRow(
+        existing: List<DirectConversation>,
+        peerIdentity: String,
+        peerDisplayName: String?,
+        messageId: String,
+        messageSeq: Long,
+        preview: String,
+        senderIdentity: String,
+        createdAt: String,
+        incrementUnread: Boolean,
+        clearUnread: Boolean,
+    ): List<DirectConversation> {
+        val prev = existing.firstOrNull { it.peerIdentity == peerIdentity }
+        val nextUnread = when {
+            clearUnread -> 0
+            incrementUnread -> (prev?.unreadCount ?: 0) + 1
+            else -> prev?.unreadCount ?: 0
+        }
+        val row = DirectConversation(
+            peerIdentity = peerIdentity,
+            peerDisplayName = peerDisplayName?.trim()?.takeIf { it.isNotEmpty() }
+                ?: prev?.peerDisplayName,
+            peerHasAvatar = prev?.peerHasAvatar,
+            peerAvatarEtag = prev?.peerAvatarEtag,
+            lastMessageId = messageId,
+            lastMessageSeq = if (messageSeq > 0L) messageSeq else (prev?.lastMessageSeq ?: 0L),
+            lastMessagePreview = preview,
+            lastMessageSenderIdentity = senderIdentity,
+            lastMessageAt = createdAt,
+            unreadCount = nextUnread,
+        )
+        val filtered = existing.filterNot { it.peerIdentity == peerIdentity }
+        return MentionsAndDmPolicy.sortDirectConversations(filtered + row)
+    }
+
     private fun messageDtoToUi(
         dto: MessageDto,
         defaultChannelId: String,
         localIdentity: String?,
+        forceDirect: Boolean = false,
     ): ChannelChatMessage {
         val epochMs = ReadReceiptPolicy.parseIsoTimestampMillis(dto.createdAt)
         val label = if (epochMs > 0L) {
@@ -3198,6 +3724,7 @@ class ChannelSessionViewModel(
             formatTimestamp()
         }
         val isLocal = !localIdentity.isNullOrBlank() && dto.senderIdentity == localIdentity
+        val isDirect = forceDirect || dto.scope == "direct"
         return ChannelChatMessage(
             id = dto.id,
             channelId = dto.channelId.ifBlank { defaultChannelId },
@@ -3213,7 +3740,15 @@ class ChannelSessionViewModel(
             deliveryError = null,
             seq = dto.seq,
             clientMsgId = dto.clientMsgId,
+            mentionIdentities = dto.mentionIdentities,
+            mentionAll = if (isDirect) false else dto.mentionAll,
         )
+    }
+
+    private fun formatIsoUtc(epochMs: Long): String {
+        val formatter = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+        formatter.timeZone = java.util.TimeZone.getTimeZone("UTC")
+        return formatter.format(Date(if (epochMs > 0L) epochMs else System.currentTimeMillis()))
     }
 
     private fun showFeedback(type: FeedbackType, message: String) {
