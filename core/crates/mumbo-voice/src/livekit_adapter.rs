@@ -4993,7 +4993,7 @@ mod tests {
         state.active_join = Some(sample_join("first"));
         state.state = VoiceConnectionState::Connected;
         state.transmitting = true;
-        let report = |n| {
+        let report = |n: i64| {
             Some(Report {
                 ssrc: 1,
                 timestamp_us: n * 2_000_000,
