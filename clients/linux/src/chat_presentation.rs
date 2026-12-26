@@ -8,7 +8,15 @@
 //! unit-tested under `cargo test -p mumbo-linux --no-default-features`.
 
 use crate::attachments::infer_image_mime_from_filename;
+use crate::read_receipts::ReaderLocale;
 use crate::state::ChannelMessage;
+use mumbo_core::channel_switch::parse_rfc3339_millis;
+pub use mumbo_core::{
+    extract_active_mention_query, filter_mention_candidates, is_message_mentioning_user,
+    tokenize_message_mentions, ActiveMentionQuery, DirectConversation, MentionCandidate,
+    MentionToken,
+};
+use std::collections::HashSet;
 
 /// Outer corner radius (px) for standalone bubbles and non-grouped edges.
 pub const OUTER_CORNER_RADIUS: i32 = 18;
@@ -884,6 +892,779 @@ pub fn gallery_transition_frame(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Mentions (`@user` / `@all`) & Direct Messages — Apple #570 / #572 Benchmark
+// (`docs/ui-reference/mentions-and-direct-messages/README.md`)
+// ---------------------------------------------------------------------------
+
+/// Mention popover and badge layout metrics (matching `MumboMentionUIStyle`).
+pub const MENTION_POPOVER_CORNER_RADIUS: i32 = 14;
+pub const MENTION_POPOVER_ROW_HEIGHT: i32 = 40;
+pub const MENTION_POPOVER_MAX_VISIBLE_ROWS: usize = 6;
+pub const MENTION_POPOVER_MAX_HEIGHT: i32 = 252;
+pub const MENTION_POPOVER_H_PADDING: i32 = 8;
+pub const MENTION_POPOVER_V_PADDING: i32 = 6;
+pub const MENTION_POPOVER_AVATAR_SIZE: i32 = 24;
+pub const MENTION_POPOVER_BOTTOM_SPACING: i32 = 6;
+pub const MENTION_PILL_CORNER_RADIUS: i32 = 6;
+pub const MENTION_ACCENT_BAR_WIDTH: i32 = 3;
+pub const MENTION_BADGE_MIN_WIDTH: i32 = 18;
+pub const MENTION_BADGE_HEIGHT: i32 = 18;
+pub const MAX_MENTION_IDENTITIES_PER_MESSAGE: usize = 50;
+pub const MAX_MENTION_IDENTITY_LENGTH: usize = 128;
+
+/// Direct Message inbox & thread layout metrics (matching `MumboDirectMessageUIStyle`).
+pub const DM_SECTION_HEADER_HEIGHT: i32 = 28;
+pub const DM_ROW_CORNER_RADIUS: i32 = 10;
+pub const DM_ROW_H_PADDING: i32 = 8;
+pub const DM_ROW_V_PADDING: i32 = 6;
+pub const DM_ROW_AVATAR_SIZE: i32 = 32;
+pub const DM_HEADER_AVATAR_SIZE: i32 = 30;
+pub const DM_HEADER_HEIGHT: i32 = 52;
+pub const DM_ONLINE_DOT_SIZE: i32 = 8;
+pub const DM_BADGE_MIN_WIDTH: i32 = 18;
+pub const DM_BADGE_HEIGHT: i32 = 18;
+pub const DM_PICKER_WIDTH: i32 = 280;
+pub const DM_PICKER_MAX_HEIGHT: i32 = 340;
+pub const DM_PICKER_AVATAR_SIZE: i32 = 28;
+pub const DM_PICKER_ROW_HEIGHT: i32 = 44;
+pub const DM_BACK_BUTTON_HEIGHT: i32 = 28;
+pub const DM_EMPTY_AVATAR_SIZE: i32 = 56;
+pub const PROFILE_POPOVER_WIDTH: i32 = 300;
+
+/// User metadata supplied to mention ranking and the `+ New DM` picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionUserInfo {
+    pub identity: String,
+    pub display_name: String,
+    pub alias: Option<String>,
+    pub is_in_active_channel: bool,
+    pub is_online: bool,
+    pub is_recent_sender: bool,
+    pub is_ignored: bool,
+}
+
+impl MentionUserInfo {
+    /// Effective display name honoring local alias, display name, then identity.
+    pub fn effective_display_name(&self) -> &str {
+        self.alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let d = self.display_name.trim();
+                (!d.is_empty()).then_some(d)
+            })
+            .unwrap_or(self.identity.as_str())
+    }
+}
+
+/// Ranked mention candidate entry rendered inside the GTK4 autocomplete popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RankedMentionCandidate {
+    pub identity: String,
+    pub display_name: String,
+    pub is_all: bool,
+    pub is_in_active_channel: bool,
+    pub is_online: bool,
+}
+
+fn is_mention_prefix_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '(' | '['
+                | '{'
+                | '"'
+                | '\''
+                | '，'
+                | '（'
+                | '。'
+                | '！'
+                | '？'
+                | '：'
+                | '、'
+                | ','
+                | ';'
+                | ':'
+        )
+        || is_cjk_char(ch)
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x3040..=0x30FF
+            | 0xAC00..=0xD7AF
+    )
+}
+
+fn is_mention_after_boundary(after: &str) -> bool {
+    let mut chars = after.chars();
+    let Some(next) = chars.next() else {
+        return true;
+    };
+    if next.is_alphanumeric() || next == '_' || next == '-' {
+        return false;
+    }
+    if next == '.' {
+        return !matches!(chars.next(), Some(ch) if ch.is_alphanumeric() || ch == '_' || ch == '-');
+    }
+    true
+}
+
+/// Wrapper around `mumbo_core::extract_active_mention_query` that also supports
+/// CJK-adjacent triggers like `"你好@小明"` while strictly excluding emails.
+pub fn extract_composer_mention_query(
+    text: &str,
+    cursor_byte: usize,
+) -> Option<ActiveMentionQuery> {
+    if let Some(q) = extract_active_mention_query(text, cursor_byte) {
+        return Some(q);
+    }
+    if cursor_byte > text.len() || !text.is_char_boundary(cursor_byte) {
+        return None;
+    }
+    let before = &text[..cursor_byte];
+    for (idx, ch) in before.char_indices().rev() {
+        if ch.is_whitespace() {
+            return None;
+        }
+        if ch == '@' {
+            let valid_prefix = before[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(is_mention_prefix_boundary);
+            if !valid_prefix {
+                return None;
+            }
+            let query_start = idx + '@'.len_utf8();
+            return Some(ActiveMentionQuery {
+                start_byte: idx,
+                end_byte: cursor_byte,
+                query: before[query_start..].to_string(),
+            });
+        }
+    }
+    None
+}
+
+/// Ranks mention autocomplete candidates matching Apple `#570`:
+/// 1. `@all` pinned first when `!is_direct_message` (hidden in DMs).
+/// 2. Active channel participants (`is_in_active_channel == true`).
+/// 3. Online server users (`is_online == true`).
+/// 4. Recent channel history senders.
+///
+/// Prefix matches precede substring matches within each tier; self and ignored
+/// users are excluded.
+pub fn rank_mention_candidates(
+    users: &[MentionUserInfo],
+    query: &str,
+    is_direct_message: bool,
+    self_identity: Option<&str>,
+    limit: usize,
+) -> Vec<RankedMentionCandidate> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let norm_query = query.trim().to_lowercase();
+    let self_id = self_identity.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut result = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if !is_direct_message {
+        let include_all = norm_query.is_empty()
+            || "all".starts_with(&norm_query)
+            || "everyone".starts_with(&norm_query)
+            || "所有人".starts_with(&norm_query);
+        if include_all {
+            let core_all = filter_mention_candidates(&[], &norm_query, true, self_id, 1);
+            if !core_all.is_empty() || "所有人".starts_with(&norm_query) {
+                seen.insert("all".to_string());
+                result.push(RankedMentionCandidate {
+                    identity: "all".to_string(),
+                    display_name: "all".to_string(),
+                    is_all: true,
+                    is_in_active_channel: true,
+                    is_online: true,
+                });
+                if result.len() == limit {
+                    return result;
+                }
+            }
+        }
+    }
+
+    let mut scored: Vec<(u8, u8, String, RankedMentionCandidate)> = Vec::new();
+    for user in users {
+        let id = user.identity.trim();
+        if id.is_empty() || self_id == Some(id) || user.is_ignored {
+            continue;
+        }
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let disp = user.effective_display_name();
+        let disp_lower = disp.to_lowercase();
+        let id_lower = id.to_lowercase();
+        let raw_name_lower = user.display_name.trim().to_lowercase();
+        let alias_lower = user
+            .alias
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
+
+        let match_rank = if norm_query.is_empty()
+            || disp_lower.starts_with(&norm_query)
+            || id_lower.starts_with(&norm_query)
+            || raw_name_lower.starts_with(&norm_query)
+            || (!alias_lower.is_empty() && alias_lower.starts_with(&norm_query))
+        {
+            0u8
+        } else if disp_lower.contains(&norm_query)
+            || id_lower.contains(&norm_query)
+            || raw_name_lower.contains(&norm_query)
+            || (!alias_lower.is_empty() && alias_lower.contains(&norm_query))
+        {
+            1u8
+        } else {
+            continue;
+        };
+
+        let presence_tier = if user.is_in_active_channel {
+            0u8
+        } else if user.is_online {
+            1u8
+        } else if user.is_recent_sender {
+            2u8
+        } else {
+            3u8
+        };
+
+        scored.push((
+            presence_tier,
+            match_rank,
+            disp_lower,
+            RankedMentionCandidate {
+                identity: id.to_string(),
+                display_name: disp.to_string(),
+                is_all: false,
+                is_in_active_channel: user.is_in_active_channel,
+                is_online: user.is_online,
+            },
+        ));
+    }
+
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.identity.cmp(&b.3.identity))
+    });
+
+    let remaining = limit - result.len();
+    result.extend(scored.into_iter().take(remaining).map(|entry| entry.3));
+    result
+}
+
+/// Filters users for the `+ New Direct Message` picker popover.
+/// Strictly excludes `self_identity`, matches query against display name / alias / identity,
+/// and preserves `is_ignored` so ignored users display an `"Ignored"` pill.
+pub fn filter_dm_picker_users(
+    users: &[MentionUserInfo],
+    query: &str,
+    self_identity: Option<&str>,
+) -> Vec<MentionUserInfo> {
+    let norm_query = query.trim().to_lowercase();
+    let self_id = self_identity.map(str::trim).filter(|s| !s.is_empty());
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for user in users {
+        let id = user.identity.trim();
+        if id.is_empty() || self_id == Some(id) || !seen.insert(id.to_string()) {
+            continue;
+        }
+        let disp_lower = user.effective_display_name().to_lowercase();
+        let id_lower = id.to_lowercase();
+        let matches = norm_query.is_empty()
+            || disp_lower.contains(&norm_query)
+            || id_lower.contains(&norm_query)
+            || user.display_name.to_lowercase().contains(&norm_query);
+        if matches {
+            out.push(user.clone());
+        }
+    }
+    out.sort_by(|a, b| {
+        b.is_online
+            .cmp(&a.is_online)
+            .then_with(|| {
+                a.effective_display_name()
+                    .to_lowercase()
+                    .cmp(&b.effective_display_name().to_lowercase())
+            })
+            .then_with(|| a.identity.cmp(&b.identity))
+    });
+    out
+}
+
+/// Replaces the active `@query` span with `@<insert_token> ` in a UTF-8 safe way.
+/// Returns `(new_text, new_cursor_byte)`.
+pub fn replace_active_mention_token(
+    text: &str,
+    query: &ActiveMentionQuery,
+    insert_token: &str,
+) -> (String, usize) {
+    if query.start_byte > query.end_byte
+        || query.end_byte > text.len()
+        || !text.is_char_boundary(query.start_byte)
+        || !text.is_char_boundary(query.end_byte)
+    {
+        return (text.to_string(), text.len());
+    }
+    let prefix = &text[..query.start_byte];
+    let suffix = &text[query.end_byte..];
+    let insertion = format!("@{insert_token} ");
+    let mut next = String::with_capacity(prefix.len() + insertion.len() + suffix.len());
+    next.push_str(prefix);
+    next.push_str(&insertion);
+    let new_cursor = next.len();
+    next.push_str(suffix);
+    (next, new_cursor)
+}
+
+fn body_contains_mention_token(body: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let mut pos = 0;
+    while pos < body.len() {
+        let rest = &body[pos..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch == '@' {
+            let valid_prefix = body[..pos]
+                .chars()
+                .next_back()
+                .is_none_or(is_mention_prefix_boundary);
+            if valid_prefix {
+                let after_at = &rest['@'.len_utf8()..];
+                if let Some(after_tok) = after_at.strip_prefix(token) {
+                    if is_mention_after_boundary(after_tok) {
+                        return true;
+                    }
+                }
+            }
+        }
+        pos += ch.len_utf8();
+    }
+    false
+}
+
+/// Validates submitted mention metadata, preventing phantom mentions and strictly
+/// coercing `mention_all` to `false` in 1:1 DM mode.
+pub fn extract_submitted_mentions(
+    body: &str,
+    selected_identities: &[String],
+    mention_all_selected: bool,
+    is_direct_message: bool,
+) -> (Vec<String>, bool) {
+    let mut seen = HashSet::new();
+    let mut identities = Vec::new();
+    for raw in selected_identities {
+        let id = raw.trim();
+        if id.is_empty()
+            || id == "all"
+            || id.len() > MAX_MENTION_IDENTITY_LENGTH
+            || id.chars().any(char::is_control)
+        {
+            continue;
+        }
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        if body_contains_mention_token(body, id) {
+            identities.push(id.to_string());
+            if identities.len() >= MAX_MENTION_IDENTITIES_PER_MESSAGE {
+                break;
+            }
+        }
+    }
+    let mention_all = !is_direct_message
+        && mention_all_selected
+        && (body_contains_mention_token(body, "all")
+            || body_contains_mention_token(body, "所有人"));
+    (identities, mention_all)
+}
+
+/// Keyboard precedence actions for the composer while `@` autocomplete is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerKeyAction {
+    PassThrough,
+    MoveSelectionUp,
+    MoveSelectionDown,
+    AcceptCandidate,
+    InsertNewline,
+    DismissPopover,
+}
+
+/// Arbitrates composer key events according to `docs/ui-reference/mentions-and-direct-messages/README.md` §4.
+pub fn decide_composer_mention_key(
+    key_name: &str,
+    has_shift_or_alt: bool,
+    is_popover_open: bool,
+    candidate_count: usize,
+) -> ComposerKeyAction {
+    if !is_popover_open || candidate_count == 0 {
+        return ComposerKeyAction::PassThrough;
+    }
+    match key_name {
+        "Up" | "KP_Up" => ComposerKeyAction::MoveSelectionUp,
+        "Down" | "KP_Down" => ComposerKeyAction::MoveSelectionDown,
+        "Tab" | "ISO_Left_Tab" => ComposerKeyAction::AcceptCandidate,
+        "Return" | "KP_Enter" => {
+            if has_shift_or_alt {
+                ComposerKeyAction::InsertNewline
+            } else {
+                ComposerKeyAction::AcceptCandidate
+            }
+        }
+        "Escape" => ComposerKeyAction::DismissPopover,
+        _ => ComposerKeyAction::PassThrough,
+    }
+}
+
+/// Pure state controller for the GTK4 `@` autocomplete popover.
+#[derive(Debug, Clone, Default)]
+pub struct MentionAutocompleteState {
+    active_query: Option<ActiveMentionQuery>,
+    candidates: Vec<RankedMentionCandidate>,
+    selected_index: usize,
+    selected_identities: Vec<String>,
+    mention_all_selected: bool,
+    dismissed: bool,
+}
+
+impl MentionAutocompleteState {
+    pub fn is_open(&self) -> bool {
+        !self.dismissed && self.active_query.is_some() && !self.candidates.is_empty()
+    }
+
+    pub fn candidates(&self) -> &[RankedMentionCandidate] {
+        &self.candidates
+    }
+
+    pub fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    pub fn selected_identities(&self) -> &[String] {
+        &self.selected_identities
+    }
+
+    pub fn mention_all_selected(&self) -> bool {
+        self.mention_all_selected
+    }
+
+    pub fn update_from_input(
+        &mut self,
+        text: &str,
+        cursor_byte: usize,
+        users: &[MentionUserInfo],
+        is_direct_message: bool,
+        self_identity: Option<&str>,
+    ) {
+        let Some(query) = extract_composer_mention_query(text, cursor_byte) else {
+            self.active_query = None;
+            self.candidates.clear();
+            self.selected_index = 0;
+            self.dismissed = false;
+            return;
+        };
+        let query_changed = self
+            .active_query
+            .as_ref()
+            .is_none_or(|prev| prev.start_byte != query.start_byte || prev.query != query.query);
+        if query_changed {
+            self.dismissed = false;
+        }
+        self.candidates = rank_mention_candidates(
+            users,
+            &query.query,
+            is_direct_message,
+            self_identity,
+            MENTION_POPOVER_MAX_VISIBLE_ROWS.max(12),
+        );
+        self.active_query = Some(query);
+        if self.candidates.is_empty() || self.selected_index >= self.candidates.len() {
+            self.selected_index = 0;
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        if self.candidates.is_empty() {
+            return;
+        }
+        if self.selected_index == 0 {
+            self.selected_index = self.candidates.len() - 1;
+        } else {
+            self.selected_index -= 1;
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        if self.candidates.is_empty() {
+            return;
+        }
+        self.selected_index = (self.selected_index + 1) % self.candidates.len();
+    }
+
+    pub fn set_selected_index(&mut self, idx: usize) {
+        if idx < self.candidates.len() {
+            self.selected_index = idx;
+        }
+    }
+
+    pub fn dismiss(&mut self) {
+        self.dismissed = true;
+    }
+
+    pub fn accept_selected(&mut self, text: &str) -> Option<(String, usize)> {
+        self.accept_index(text, self.selected_index)
+    }
+
+    pub fn accept_index(&mut self, text: &str, index: usize) -> Option<(String, usize)> {
+        let query = self.active_query.clone()?;
+        let candidate = self.candidates.get(index)?.clone();
+        let result = replace_active_mention_token(text, &query, &candidate.identity);
+        if candidate.is_all {
+            self.mention_all_selected = true;
+        } else if !self
+            .selected_identities
+            .iter()
+            .any(|id| id == &candidate.identity)
+        {
+            self.selected_identities.push(candidate.identity);
+        }
+        self.active_query = None;
+        self.candidates.clear();
+        self.selected_index = 0;
+        self.dismissed = false;
+        Some(result)
+    }
+
+    /// Extracts validated `(mention_identities, mention_all)` for submit and resets state.
+    pub fn consume_for_submit(
+        &mut self,
+        body: &str,
+        is_direct_message: bool,
+    ) -> (Vec<String>, bool) {
+        let out = extract_submitted_mentions(
+            body,
+            &self.selected_identities,
+            self.mention_all_selected,
+            is_direct_message,
+        );
+        self.reset();
+        out
+    }
+
+    pub fn reset(&mut self) {
+        self.active_query = None;
+        self.candidates.clear();
+        self.selected_index = 0;
+        self.selected_identities.clear();
+        self.mention_all_selected = false;
+        self.dismissed = false;
+    }
+}
+
+/// Sorts direct conversations by `last_message_at DESC, peer_identity ASC`.
+pub fn sort_direct_conversations(conversations: &mut [DirectConversation]) {
+    conversations.sort_by(|a, b| {
+        let ta = parse_rfc3339_millis(&a.last_message_at);
+        let tb = parse_rfc3339_millis(&b.last_message_at);
+        let time_ord = match (ta, tb) {
+            (Some(ms_a), Some(ms_b)) => ms_b
+                .cmp(&ms_a)
+                .then_with(|| b.last_message_at.cmp(&a.last_message_at)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => b.last_message_at.cmp(&a.last_message_at),
+        };
+        time_ord.then_with(|| a.peer_identity.cmp(&b.peer_identity))
+    });
+}
+
+/// Formats a compact DM inbox preview line matching Apple `#572`.
+pub fn format_dm_preview(
+    body: &str,
+    has_attachments: bool,
+    is_from_self: bool,
+    locale: ReaderLocale,
+) -> String {
+    let trimmed = body.trim();
+    let core = if !trimmed.is_empty() {
+        trimmed.replace('\n', " ")
+    } else if has_attachments {
+        match locale {
+            ReaderLocale::En => "[Image]".to_string(),
+            ReaderLocale::ZhHans => "[图片]".to_string(),
+        }
+    } else {
+        String::new()
+    };
+    if core.is_empty() {
+        return core;
+    }
+    if is_from_self {
+        match locale {
+            ReaderLocale::En => format!("You: {core}"),
+            ReaderLocale::ZhHans => format!("你：{core}"),
+        }
+    } else {
+        core
+    }
+}
+
+/// Formats a compact relative timestamp (`"now"`, `"2m"`, `"1h"`, `"1d"`) for DM rows.
+pub fn format_dm_relative_time(iso: &str, now_ms: i64) -> String {
+    let Some(ts_ms) = parse_rfc3339_millis(iso) else {
+        return String::new();
+    };
+    let diff_secs = ((now_ms - ts_ms) / 1000).max(0);
+    if diff_secs < 60 {
+        "now".to_string()
+    } else if diff_secs < 3600 {
+        format!("{}m", diff_secs / 60)
+    } else if diff_secs < 86_400 {
+        format!("{}h", diff_secs / 3600)
+    } else {
+        format!("{}d", diff_secs / 86_400)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Localized Mention & DM Strings (`en` / `zh-Hans`)
+// ---------------------------------------------------------------------------
+
+pub fn dm_section_title(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "DIRECT MESSAGES",
+        ReaderLocale::ZhHans => "私信",
+    }
+}
+
+pub fn dm_new_title(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "New Direct Message",
+        ReaderLocale::ZhHans => "发起私信",
+    }
+}
+
+pub fn dm_search_placeholder(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Search people…",
+        ReaderLocale::ZhHans => "搜索成员…",
+    }
+}
+
+pub fn dm_empty_inbox_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "No direct messages yet",
+        ReaderLocale::ZhHans => "暂无私信会话",
+    }
+}
+
+pub fn dm_no_matching_people_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "No matching people",
+        ReaderLocale::ZhHans => "未找到匹配的成员",
+    }
+}
+
+pub fn dm_back_to_channel_label(channel_name: &str, locale: ReaderLocale) -> String {
+    let clean = channel_name.trim().trim_start_matches('#');
+    let display = if clean.is_empty() { "General" } else { clean };
+    match locale {
+        ReaderLocale::En => format!("Back to #{display}"),
+        ReaderLocale::ZhHans => format!("返回 #{display}"),
+    }
+}
+
+pub fn dm_action_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Message",
+        ReaderLocale::ZhHans => "私聊",
+    }
+}
+
+pub fn dm_ignored_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Ignored",
+        ReaderLocale::ZhHans => "已忽略",
+    }
+}
+
+pub fn dm_online_label(is_online: bool, locale: ReaderLocale) -> &'static str {
+    match (locale, is_online) {
+        (ReaderLocale::En, true) => "Online",
+        (ReaderLocale::En, false) => "Offline",
+        (ReaderLocale::ZhHans, true) => "在线",
+        (ReaderLocale::ZhHans, false) => "离线",
+    }
+}
+
+pub fn dm_privacy_footer_label(peer_name: &str, locale: ReaderLocale) -> String {
+    match locale {
+        ReaderLocale::En => {
+            format!("Direct messages are private between you and {peer_name}. @all is disabled.")
+        }
+        ReaderLocale::ZhHans => format!("仅你与 {peer_name} 可见此私信会话，已禁用 @所有人。"),
+    }
+}
+
+pub fn dm_empty_thread_title(peer_name: &str, locale: ReaderLocale) -> String {
+    match locale {
+        ReaderLocale::En => format!("Start a conversation with {peer_name}"),
+        ReaderLocale::ZhHans => format!("开始与 {peer_name} 对话"),
+    }
+}
+
+pub fn mention_all_subtitle(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Notify everyone in channel",
+        ReaderLocale::ZhHans => "通知频道内所有人",
+    }
+}
+
+pub fn chat_mention_pref_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Chat mention",
+        ReaderLocale::ZhHans => "提及我",
+    }
+}
+
+pub fn mention_badge_a11y_label(count: u64, locale: ReaderLocale) -> String {
+    match (locale, count) {
+        (ReaderLocale::En, 1) => "1 unread mention".to_string(),
+        (ReaderLocale::En, n) => format!("{n} unread mentions"),
+        (ReaderLocale::ZhHans, n) => format!("{n} 条提及未读"),
+    }
+}
+
+pub fn dm_unread_a11y_label(count: u64, locale: ReaderLocale) -> String {
+    match (locale, count) {
+        (ReaderLocale::En, 1) => "1 unread direct message".to_string(),
+        (ReaderLocale::En, n) => format!("{n} unread direct messages"),
+        (ReaderLocale::ZhHans, n) => format!("{n} 条未读私信"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -904,6 +1685,8 @@ mod tests {
             is_direct: false,
             direct_peer: None,
             attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: false,
         }
     }
 
@@ -923,6 +1706,8 @@ mod tests {
             is_direct: false,
             direct_peer: None,
             attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: false,
         }
     }
 
@@ -1215,5 +2000,238 @@ mod tests {
         let nan_safe = sender_pill_metrics(f64::NAN, f64::INFINITY);
         assert_eq!(nan_safe.height, 24.0);
         assert_eq!(nan_safe.avatar_diameter, 18.0);
+    }
+
+    #[test]
+    fn mention_ranking_phantom_prevention_and_dm_hiding() {
+        let mut users = vec![
+            MentionUserInfo {
+                identity: "noah".to_string(),
+                display_name: "Noah Chen".to_string(),
+                alias: None,
+                is_in_active_channel: false,
+                is_online: false,
+                is_recent_sender: true,
+                is_ignored: false,
+            },
+            MentionUserInfo {
+                identity: "sam".to_string(),
+                display_name: "Sam Patel".to_string(),
+                alias: None,
+                is_in_active_channel: false,
+                is_online: true,
+                is_recent_sender: false,
+                is_ignored: false,
+            },
+            MentionUserInfo {
+                identity: "maya".to_string(),
+                display_name: "Maya Lin".to_string(),
+                alias: Some("Producer".to_string()),
+                is_in_active_channel: true,
+                is_online: true,
+                is_recent_sender: false,
+                is_ignored: false,
+            },
+            MentionUserInfo {
+                identity: "you".to_string(),
+                display_name: "Jordan".to_string(),
+                alias: None,
+                is_in_active_channel: true,
+                is_online: true,
+                is_recent_sender: false,
+                is_ignored: false,
+            },
+        ];
+        let ranked = rank_mention_candidates(&users, "", false, Some("you"), 6);
+        let ids: Vec<&str> = ranked.iter().map(|c| c.identity.as_str()).collect();
+        assert_eq!(ids, vec!["all", "maya", "sam", "noah"]);
+        assert!(ranked[0].is_all);
+        assert!(ranked[1].is_in_active_channel);
+
+        // DM mode strictly hides @all.
+        let dm_ranked = rank_mention_candidates(&users, "", true, Some("you"), 6);
+        assert!(dm_ranked.iter().all(|c| !c.is_all && c.identity != "all"));
+
+        // Alias match finds Maya.
+        let alias_ranked = rank_mention_candidates(&users, "prod", false, Some("you"), 6);
+        assert_eq!(alias_ranked.len(), 1);
+        assert_eq!(alias_ranked[0].identity, "maya");
+
+        // Ignored user flagged in picker and excluded from ranking if ignored.
+        users.push(MentionUserInfo {
+            identity: "bad".to_string(),
+            display_name: "Muted".to_string(),
+            alias: None,
+            is_in_active_channel: true,
+            is_online: true,
+            is_recent_sender: false,
+            is_ignored: true,
+        });
+        let picker = filter_dm_picker_users(&users, "mut", Some("you"));
+        assert_eq!(picker.len(), 1);
+        assert!(picker[0].is_ignored);
+
+        // Phantom-mention prevention & DM mention_all coercion.
+        let selected = vec!["maya".to_string(), "sam".to_string(), "maya".to_string()];
+        let (ids_ch, all_ch) =
+            extract_submitted_mentions("Hi @all and @maya!", &selected, true, false);
+        assert_eq!(ids_ch, vec!["maya"]);
+        assert!(all_ch);
+        let (ids_dm, all_dm) =
+            extract_submitted_mentions("Hi @all and @maya!", &selected, true, true);
+        assert_eq!(ids_dm, vec!["maya"]);
+        assert!(!all_dm);
+
+        // Email address does not trigger phantom mention.
+        let (ids_email, all_email) =
+            extract_submitted_mentions("email maya@example.com", &selected, false, false);
+        assert!(ids_email.is_empty());
+        assert!(!all_email);
+    }
+
+    #[test]
+    fn mention_autocomplete_keyboard_and_token_replacement() {
+        let mut ac = MentionAutocompleteState::default();
+        let users = vec![
+            MentionUserInfo {
+                identity: "maya".to_string(),
+                display_name: "Maya Lin".to_string(),
+                alias: None,
+                is_in_active_channel: true,
+                is_online: true,
+                is_recent_sender: false,
+                is_ignored: false,
+            },
+            MentionUserInfo {
+                identity: "alex".to_string(),
+                display_name: "Alex Rivera".to_string(),
+                alias: None,
+                is_in_active_channel: true,
+                is_online: true,
+                is_recent_sender: false,
+                is_ignored: false,
+            },
+        ];
+        ac.update_from_input("你好（@ma", "你好（@ma".len(), &users, false, Some("you"));
+        assert!(ac.is_open());
+        assert_eq!(ac.candidates().len(), 1);
+        assert_eq!(ac.candidates()[0].identity, "maya");
+
+        assert_eq!(
+            decide_composer_mention_key("Up", false, true, 2),
+            ComposerKeyAction::MoveSelectionUp
+        );
+        assert_eq!(
+            decide_composer_mention_key("Down", false, true, 2),
+            ComposerKeyAction::MoveSelectionDown
+        );
+        assert_eq!(
+            decide_composer_mention_key("Tab", false, true, 2),
+            ComposerKeyAction::AcceptCandidate
+        );
+        assert_eq!(
+            decide_composer_mention_key("Return", false, true, 2),
+            ComposerKeyAction::AcceptCandidate
+        );
+        assert_eq!(
+            decide_composer_mention_key("Return", true, true, 2),
+            ComposerKeyAction::InsertNewline
+        );
+        assert_eq!(
+            decide_composer_mention_key("Escape", false, true, 2),
+            ComposerKeyAction::DismissPopover
+        );
+
+        let (next_text, next_cursor) = ac.accept_selected("你好（@ma").expect("accept");
+        assert_eq!(next_text, "你好（@maya ");
+        assert_eq!(next_cursor, next_text.len());
+        assert!(!ac.is_open());
+        assert_eq!(ac.selected_identities(), &["maya".to_string()]);
+    }
+
+    #[test]
+    fn dm_conversation_sorting_preview_and_wcag_tokens() {
+        let mut convs = vec![
+            DirectConversation {
+                peer_identity: "zoe".to_string(),
+                peer_display_name: None,
+                peer_has_avatar: None,
+                peer_avatar_etag: None,
+                last_message_id: "1".to_string(),
+                last_message_seq: 1,
+                last_message_preview: "old".to_string(),
+                last_message_sender_identity: "zoe".to_string(),
+                last_message_at: "2026-12-26T09:00:00Z".to_string(),
+                unread_count: 0,
+            },
+            DirectConversation {
+                peer_identity: "bob".to_string(),
+                peer_display_name: None,
+                peer_has_avatar: None,
+                peer_avatar_etag: None,
+                last_message_id: "2".to_string(),
+                last_message_seq: 2,
+                last_message_preview: "tie".to_string(),
+                last_message_sender_identity: "bob".to_string(),
+                last_message_at: "2026-12-26T10:00:00Z".to_string(),
+                unread_count: 1,
+            },
+            DirectConversation {
+                peer_identity: "alice".to_string(),
+                peer_display_name: None,
+                peer_has_avatar: None,
+                peer_avatar_etag: None,
+                last_message_id: "3".to_string(),
+                last_message_seq: 3,
+                last_message_preview: "tie".to_string(),
+                last_message_sender_identity: "alice".to_string(),
+                last_message_at: "2026-12-26T10:00:00Z".to_string(),
+                unread_count: 3,
+            },
+        ];
+        sort_direct_conversations(&mut convs);
+        let order: Vec<&str> = convs.iter().map(|c| c.peer_identity.as_str()).collect();
+        assert_eq!(order, vec!["alice", "bob", "zoe"]);
+
+        assert_eq!(
+            format_dm_preview("", true, false, ReaderLocale::En),
+            "[Image]"
+        );
+        assert_eq!(
+            format_dm_preview("", true, true, ReaderLocale::ZhHans),
+            "你：[图片]"
+        );
+        assert_eq!(
+            format_dm_preview("Ready!", false, true, ReaderLocale::En),
+            "You: Ready!"
+        );
+        assert_eq!(
+            format_dm_relative_time("2026-12-26T10:00:00Z", 1_798_279_200_000 + 120_000),
+            "2m"
+        );
+        assert_eq!(
+            mention_badge_a11y_label(1, ReaderLocale::En),
+            "1 unread mention"
+        );
+        assert_eq!(
+            mention_badge_a11y_label(5, ReaderLocale::ZhHans),
+            "5 条提及未读"
+        );
+        assert_eq!(
+            dm_unread_a11y_label(1, ReaderLocale::En),
+            "1 unread direct message"
+        );
+        assert_eq!(
+            dm_unread_a11y_label(3, ReaderLocale::ZhHans),
+            "3 条未读私信"
+        );
+
+        // WCAG AA verification for mention/DM benchmark colors.
+        use crate::read_receipts::wcag_contrast_ratio_hex;
+        assert!(wcag_contrast_ratio_hex("#FFFFFF", "#B45309").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#FFFFFF", "#1D4ED8").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#92400E", "#FEF3C7").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#1D4ED8", "#DDEAF7").unwrap() >= 4.5);
+        assert!(wcag_contrast_ratio_hex("#93C5FD", "#1F354D").unwrap() >= 4.5);
     }
 }
