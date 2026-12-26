@@ -72,12 +72,14 @@ import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MarkChatRead
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.NetworkCheck
@@ -160,8 +162,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -200,9 +205,12 @@ import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.FeedbackMessage
 import com.mumbo.feature.channels.FeedbackType
 import com.mumbo.feature.channels.MessageDeliveryState
+import com.mumbo.feature.channels.MessageReader
 import com.mumbo.feature.channels.PendingAttachment
 import com.mumbo.feature.channels.PendingAttachmentStatus
+import com.mumbo.feature.channels.ReaderInspectorModel
 import com.mumbo.feature.channels.TransmitMode
+import com.mumbo.feature.channels.UnreadMember
 import com.mumbo.feature.channels.UserAudioOverride
 import com.mumbo.feature.channels.VadDetectionMode
 import kotlinx.coroutines.CancellationException
@@ -692,6 +700,17 @@ fun RoomChatPane(
     isDirectChat: Boolean = false,
     readCountLookup: (ChannelChatMessage) -> Int = { 0 },
     isDirectReadByPeerLookup: (ChannelChatMessage) -> Boolean = { false },
+    watermarkReadersLookup: (ChannelChatMessage) -> List<MessageReader> = { emptyList() },
+    outgoingReadersLookup: (ChannelChatMessage) -> List<MessageReader> = { emptyList() },
+    directPeerReadAtLookup: (ChannelChatMessage) -> String? = { null },
+    directPeerIdentity: String? = null,
+    directPeerDisplayName: String? = null,
+    directPeerHasAvatar: Boolean? = null,
+    directPeerAvatarEtag: String? = null,
+    onInspectReaders: ((ChannelChatMessage) -> Unit)? = null,
+    loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
+    isJoined: Boolean = false,
+    onReportLatestRead: (() -> Unit)? = null,
     onPrefetchOriginal: (suspend (attachmentId: String) -> ByteArray?)? = null,
     originalStatesById: Map<String, OriginalDownloadState> = emptyMap(),
     onEnqueueEagerOriginals: ((List<String>) -> Unit)? = null,
@@ -728,6 +747,16 @@ fun RoomChatPane(
 
     val currentOnPasteImage by rememberUpdatedState(onPasteImage)
     val currentOnEnqueueEagerOriginals by rememberUpdatedState(onEnqueueEagerOriginals)
+    val currentOnReportLatestRead by rememberUpdatedState(onReportLatestRead)
+    var wasJoined by remember { mutableStateOf(isJoined) }
+
+    // Mirror Apple's `.onChange(of: isJoined)` false -> true read-cursor report trigger.
+    LaunchedEffect(isJoined, channelName) {
+        if (isJoined && !wasJoined) {
+            currentOnReportLatestRead?.invoke()
+        }
+        wasJoined = isJoined
+    }
 
     // Eagerly enqueue `.original` downloads newest-first whenever channel messages load/arrive.
     val newestFirstAttachmentIds = remember(messages) {
@@ -1018,6 +1047,15 @@ fun RoomChatPane(
                                 isDirectChat = isDirectChat,
                                 readByCount = readCountLookup(msg),
                                 isReadByPeer = isDirectReadByPeerLookup(msg),
+                                watermarkReaders = watermarkReadersLookup(msg),
+                                outgoingReaders = outgoingReadersLookup(msg),
+                                directPeerReadAt = directPeerReadAtLookup(msg),
+                                directPeerIdentity = directPeerIdentity,
+                                directPeerDisplayName = directPeerDisplayName,
+                                directPeerHasAvatar = directPeerHasAvatar,
+                                directPeerAvatarEtag = directPeerAvatarEtag,
+                                onInspectReaders = onInspectReaders?.let { handler -> { handler(msg) } },
+                                loadAvatar = loadAvatar,
                                 swipeOffsetPx = swipeRevealOffset.value,
                                 isTimestampRevealed = isTimestampRevealed,
                                 animateEntrance = isNewArrival,
@@ -1792,6 +1830,15 @@ private fun ChatBubbleGroupItem(
     isDirectChat: Boolean = false,
     readByCount: Int = 0,
     isReadByPeer: Boolean = false,
+    watermarkReaders: List<MessageReader> = emptyList(),
+    outgoingReaders: List<MessageReader> = emptyList(),
+    directPeerReadAt: String? = null,
+    directPeerIdentity: String? = null,
+    directPeerDisplayName: String? = null,
+    directPeerHasAvatar: Boolean? = null,
+    directPeerAvatarEtag: String? = null,
+    onInspectReaders: (() -> Unit)? = null,
+    loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
     swipeOffsetPx: Float,
     isTimestampRevealed: Boolean,
     animateEntrance: Boolean,
@@ -1816,6 +1863,12 @@ private fun ChatBubbleGroupItem(
 ) {
     val palette = rememberNeoMumblePalette()
     val density = LocalDensity.current
+    val locale = remember { Locale.getDefault() }
+    val isChinese = ReadReceiptPolicy.isChineseLocale(locale)
+    var showContextMenu by remember(message.id) { mutableStateOf(false) }
+    val canInspectReaders = !message.isSystem &&
+        message.deliveryState == MessageDeliveryState.SENT &&
+        onInspectReaders != null
     val alignment = if (message.isLocal) Alignment.End else Alignment.Start
     val showsTail = IMessageChatPresentation.effectiveShowsTail(
         position = position,
@@ -2066,24 +2119,72 @@ private fun ChatBubbleGroupItem(
             }
 
             if (message.body.isNotBlank()) {
-                Box(
-                    modifier = bubbleModifier.pointerInput(message.id) {
-                        detectTapGestures(
-                            onLongPress = { onToggleTimestampReveal() },
+                Box {
+                    Box(
+                        modifier = bubbleModifier.pointerInput(message.id, canInspectReaders) {
+                            detectTapGestures(
+                                onLongPress = {
+                                    if (canInspectReaders) {
+                                        showContextMenu = true
+                                    } else {
+                                        onToggleTimestampReveal()
+                                    }
+                                },
+                            )
+                        },
+                    ) {
+                        Text(
+                            text = formattedBody,
+                            color = textColor,
+                            style = MaterialTheme.typography.bodyLarge,
+                            modifier = Modifier.padding(
+                                start = if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth,
+                                end = if (message.isLocal) 14.dp + NeoMumbleTokens.IMessageTailWidth else 14.dp,
+                                top = 9.dp,
+                                bottom = 9.dp,
+                            ),
                         )
-                    },
-                ) {
-                    Text(
-                        text = formattedBody,
-                        color = textColor,
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.padding(
-                            start = if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth,
-                            end = if (message.isLocal) 14.dp + NeoMumbleTokens.IMessageTailWidth else 14.dp,
-                            top = 9.dp,
-                            bottom = 9.dp,
-                        ),
-                    )
+                    }
+
+                    if (canInspectReaders) {
+                        DropdownMenu(
+                            expanded = showContextMenu,
+                            onDismissRequest = { showContextMenu = false },
+                            containerColor = palette.secondaryBackground,
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (isChinese) "查看已读人员" else "Read by…",
+                                        color = palette.labelPrimary,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.DoneAll,
+                                        contentDescription = null,
+                                        tint = palette.accentBlue,
+                                    )
+                                },
+                                onClick = {
+                                    showContextMenu = false
+                                    onInspectReaders?.invoke()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (isChinese) "显示时间" else "Show timestamp",
+                                        color = palette.labelPrimary,
+                                    )
+                                },
+                                onClick = {
+                                    showContextMenu = false
+                                    onToggleTimestampReveal()
+                                },
+                            )
+                        }
+                    }
                 }
             }
 
@@ -2110,12 +2211,13 @@ private fun ChatBubbleGroupItem(
                 )
             }
 
+            val inspectHint = if (isChinese) "查看已读此消息的人员" else "Shows who has read this message"
             if (showDeliverySubtitle) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier.padding(
-                        top = 2.dp,
+                        top = 3.dp,
                         end = NeoMumbleTokens.IMessageTailWidth + 4.dp,
                     ),
                 ) {
@@ -2127,25 +2229,130 @@ private fun ChatBubbleGroupItem(
                                 modifier = Modifier.size(10.dp),
                             )
                             Text(
-                                text = "Sending…",
+                                text = if (isChinese) "正在发送…" else "Sending…",
                                 fontSize = 11.sp,
                                 color = palette.labelTertiary,
                             )
                         }
 
                         MessageDeliveryState.SENT -> {
-                            Text(
-                                text = ReadReceiptPolicy.formatDeliveryCaption(
-                                    isDirect = isDirectChat,
+                            if (isDirectChat && isReadByPeer) {
+                                val dmPeerId = directPeerIdentity?.trim().orEmpty()
+                                val dmPeerName = directPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: dmPeerId
+                                val dmCaption = ReadReceiptPolicy.formatDirectReadCaption(
+                                    readAt = directPeerReadAt,
+                                    locale = locale,
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .then(
+                                            if (onInspectReaders != null) {
+                                                Modifier.clickable(onClick = onInspectReaders)
+                                            } else {
+                                                Modifier
+                                            },
+                                        )
+                                        .clearAndSetSemantics {
+                                            contentDescription = if (dmPeerName.isNotEmpty()) {
+                                                "$dmPeerName, $dmCaption. $inspectHint"
+                                            } else {
+                                                "$dmCaption. $inspectHint"
+                                            }
+                                        },
+                                ) {
+                                    ReaderInitialAvatar(
+                                        identity = dmPeerId,
+                                        displayName = dmPeerName,
+                                        size = NeoMumbleTokens.ReadReceiptMiniAvatarSize,
+                                        ringColor = palette.background,
+                                        hasAvatar = directPeerHasAvatar,
+                                        avatarEtag = directPeerAvatarEtag,
+                                        loadAvatar = loadAvatar,
+                                    )
+                                    Text(
+                                        text = dmCaption,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.labelSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                    )
+                                }
+                            } else if (!isDirectChat && outgoingReaders.isNotEmpty()) {
+                                val summary = ReadReceiptPolicy.formatReaderSummary(outgoingReaders, locale)
+                                val stackReaders = watermarkReaders.ifEmpty { outgoingReaders }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .then(
+                                            if (onInspectReaders != null) {
+                                                Modifier.clickable(onClick = onInspectReaders)
+                                            } else {
+                                                Modifier
+                                            },
+                                        )
+                                        .clearAndSetSemantics {
+                                            contentDescription = "$summary. $inspectHint"
+                                        },
+                                ) {
+                                    ReaderAvatarStack(
+                                        readers = stackReaders,
+                                        ringColor = palette.background,
+                                        locale = locale,
+                                        loadAvatar = loadAvatar,
+                                        includeAccessibilitySemantics = false,
+                                    )
+                                    Text(
+                                        text = summary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.labelSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            } else if (!isDirectChat && readByCount > 0) {
+                                val fallbackLabel = ReadReceiptPolicy.formatDeliveryCaption(
+                                    isDirect = false,
                                     deliveryState = message.deliveryState,
                                     deliveryError = message.deliveryError,
                                     readerCount = readByCount,
-                                    isReadByPeer = isReadByPeer,
-                                ),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = palette.labelTertiary,
-                            )
+                                    isReadByPeer = false,
+                                )
+                                Text(
+                                    text = fallbackLabel,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.labelSecondary,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .then(
+                                            if (onInspectReaders != null) {
+                                                Modifier.clickable(onClick = onInspectReaders)
+                                            } else {
+                                                Modifier
+                                            },
+                                        )
+                                        .semantics {
+                                            contentDescription = "$fallbackLabel. $inspectHint"
+                                        },
+                                )
+                            } else {
+                                Text(
+                                    text = if (isChinese) "已发送" else "Delivered",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.labelTertiary,
+                                )
+                            }
                         }
 
                         MessageDeliveryState.FAILED -> {
@@ -2156,13 +2363,38 @@ private fun ChatBubbleGroupItem(
                                 modifier = Modifier.size(11.dp),
                             )
                             Text(
-                                text = message.deliveryError?.ifBlank { null } ?: "Not sent",
+                                text = message.deliveryError?.ifBlank { null } ?: if (isChinese) "未发送" else "Not sent",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = palette.dangerRed,
                             )
                         }
                     }
+                }
+            } else if (!isDirectChat && watermarkReaders.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .padding(
+                            top = 3.dp,
+                            start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth + 2.dp,
+                            end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth + 2.dp else 0.dp,
+                        )
+                        .clip(CircleShape)
+                        .then(
+                            if (onInspectReaders != null) {
+                                Modifier.clickable(onClick = onInspectReaders)
+                            } else {
+                                Modifier
+                            },
+                        ),
+                ) {
+                    ReaderAvatarStack(
+                        readers = watermarkReaders,
+                        ringColor = palette.background,
+                        locale = locale,
+                        loadAvatar = loadAvatar,
+                        accessibilityHint = inspectHint,
+                    )
                 }
             } else if (isTimestampRevealed && !showSenderHeader) {
                 Text(
@@ -2179,6 +2411,424 @@ private fun ChatBubbleGroupItem(
                     ),
                 )
             }
+        }
+    }
+}
+
+/**
+ * Circular avatar reusing optional [loadAvatar] (skipping network fetches when `hasAvatar == false`)
+ * with deterministic 6-color WCAG AA (`>= 4.5:1` Light & Dark) initial fallback at 100% opacity.
+ */
+@Composable
+fun ReaderInitialAvatar(
+    identity: String,
+    displayName: String,
+    size: Dp,
+    ringColor: Color? = null,
+    ringWidth: Dp = NeoMumbleTokens.ReadReceiptMiniAvatarRingWidth,
+    hasAvatar: Boolean? = null,
+    avatarEtag: String? = null,
+    loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val currentLoadAvatar by rememberUpdatedState(loadAvatar)
+    val shouldLoadRemote = hasAvatar != false && loadAvatar != null && identity.isNotBlank()
+    var decodedBitmap by remember(identity, avatarEtag, shouldLoadRemote) {
+        mutableStateOf<ImageBitmap?>(null)
+    }
+
+    LaunchedEffect(identity, avatarEtag, shouldLoadRemote) {
+        if (!shouldLoadRemote) {
+            decodedBitmap = null
+            return@LaunchedEffect
+        }
+        val loader = currentLoadAvatar ?: return@LaunchedEffect
+        val bitmap = withContext(Dispatchers.IO) {
+            try {
+                val bytes = loader(identity, avatarEtag) ?: return@withContext null
+                if (bytes.isEmpty()) return@withContext null
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        decodedBitmap = bitmap
+    }
+
+    val seed = identity.ifBlank { displayName }
+    val bgColor = remember(seed) {
+        NeoMumbleTokens.AvatarInitialFallbackPalette[ReadReceiptPolicy.initialFallbackColorIndex(seed)]
+    }
+    val initial = remember(displayName, identity) {
+        ReadReceiptPolicy.initialCharacter(displayName, fallback = identity)
+    }
+    val fontSize = (size.value * 0.50f).coerceAtLeast(8f).sp
+    val bitmapSnapshot = decodedBitmap
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(if (bitmapSnapshot != null) Color.Transparent else bgColor)
+            .then(
+                if (ringColor != null) {
+                    Modifier.border(width = ringWidth, color = ringColor, shape = CircleShape)
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
+        if (bitmapSnapshot != null) {
+            Image(
+                bitmap = bitmapSnapshot,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().clip(CircleShape),
+            )
+        } else {
+            Text(
+                text = initial,
+                fontSize = fontSize,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/**
+ * Compact horizontal watermark mini-avatar stack (`16.dp`, `-4.dp` overlap, `1.5.dp` ring,
+ * max `5` visible avatars + `+N` capsule) matching `docs/ui-reference/read-receipts-who-read/`.
+ */
+@Composable
+fun ReaderAvatarStack(
+    readers: List<MessageReader>,
+    ringColor: Color,
+    locale: Locale = Locale.getDefault(),
+    loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
+    includeAccessibilitySemantics: Boolean = true,
+    accessibilityHint: String? = null,
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberNeoMumblePalette()
+    val slice = remember(readers) { ReadReceiptPolicy.sliceAvatarStack(readers) }
+    val summary = remember(readers, locale) { ReadReceiptPolicy.formatReaderSummary(readers, locale) }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(NeoMumbleTokens.ReadReceiptMiniAvatarOverlap),
+        modifier = modifier.then(
+            if (includeAccessibilitySemantics) {
+                Modifier.clearAndSetSemantics {
+                    contentDescription = if (!accessibilityHint.isNullOrBlank()) {
+                        "$summary. $accessibilityHint"
+                    } else {
+                        summary
+                    }
+                }
+            } else {
+                Modifier
+            },
+        ),
+    ) {
+        slice.visible.forEachIndexed { index, reader ->
+            ReaderInitialAvatar(
+                identity = reader.identity,
+                displayName = reader.displayName,
+                size = NeoMumbleTokens.ReadReceiptMiniAvatarSize,
+                ringColor = ringColor,
+                ringWidth = NeoMumbleTokens.ReadReceiptMiniAvatarRingWidth,
+                hasAvatar = reader.hasAvatar,
+                avatarEtag = reader.avatarEtag,
+                loadAvatar = loadAvatar,
+                modifier = Modifier.zIndex((slice.visible.size - index).toFloat()),
+            )
+        }
+
+        if (slice.overflowCount > 0) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .zIndex(0f)
+                    .height(NeoMumbleTokens.ReadReceiptOverflowCapsuleHeight)
+                    .widthIn(min = NeoMumbleTokens.ReadReceiptOverflowCapsuleMinWidth)
+                    .clip(CircleShape)
+                    .background(palette.labelPrimary.copy(alpha = 0.12f))
+                    .border(
+                        width = NeoMumbleTokens.ReadReceiptMiniAvatarRingWidth,
+                        color = ringColor,
+                        shape = CircleShape,
+                    )
+                    .padding(horizontal = NeoMumbleTokens.ReadReceiptOverflowCapsuleHorizontalPadding),
+            ) {
+                Text(
+                    text = "+${slice.overflowCount}",
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.labelPrimary,
+                    maxLines = 1,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Material 3 Reader Inspector `ModalBottomSheet` faithfully replicating
+ * `docs/ui-reference/read-receipts-who-read/` (`Read by (N)`, `28.dp` avatars, muted `@identity`,
+ * monospaced `HH:mm`, optional `Not yet read in channel (M)`, empty state `No readers yet`).
+ * Updates reactively whenever [model] changes from live SSE `read_cursor_updated` events.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ReaderInspectorBottomSheet(
+    model: ReaderInspectorModel,
+    onDismiss: () -> Unit,
+    loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
+) {
+    val palette = rememberNeoMumblePalette()
+    val locale = remember { Locale.getDefault() }
+    val isChinese = ReadReceiptPolicy.isChineseLocale(locale)
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = palette.secondaryBackground,
+        contentColor = palette.labelPrimary,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(
+                    horizontal = NeoMumbleTokens.ReadReceiptInspectorHorizontalPadding,
+                    vertical = NeoMumbleTokens.ReadReceiptInspectorVerticalPadding,
+                )
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(NeoMumbleTokens.ReadReceiptInspectorSectionSpacing),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = if (isChinese) "已读回执" else "Read receipts",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.labelPrimary,
+                    modifier = Modifier.semantics { heading() },
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = if (isChinese) "关闭" else "Close",
+                        tint = palette.labelSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            Column(
+                verticalArrangement = Arrangement.spacedBy(NeoMumbleTokens.ReadReceiptInspectorRowSpacing),
+            ) {
+                Text(
+                    text = if (isChinese) {
+                        "已读 (${model.readers.size})"
+                    } else {
+                        "Read by (${model.readers.size})"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.labelSecondary,
+                    modifier = Modifier.semantics { heading() },
+                )
+
+                if (model.isEmpty) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MarkChatRead,
+                            contentDescription = null,
+                            tint = palette.labelSecondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = if (isChinese) "暂无已读人员" else "No readers yet",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.labelSecondary,
+                        )
+                    }
+                } else {
+                    model.readers.forEach { reader ->
+                        ReaderInspectorRow(
+                            reader = reader,
+                            isChinese = isChinese,
+                            loadAvatar = loadAvatar,
+                        )
+                    }
+                }
+            }
+
+            if (!model.isDirectMessage && model.unreadParticipants.isNotEmpty()) {
+                HorizontalDivider(color = palette.glassBorder)
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(NeoMumbleTokens.ReadReceiptInspectorRowSpacing),
+                ) {
+                    Text(
+                        text = if (isChinese) {
+                            "频道内未读 (${model.unreadParticipants.size})"
+                        } else {
+                            "Not yet read in channel (${model.unreadParticipants.size})"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.labelSecondary,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    model.unreadParticipants.forEach { member ->
+                        UnreadInspectorRow(
+                            member = member,
+                            isChinese = isChinese,
+                            loadAvatar = loadAvatar,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReaderInspectorRow(
+    reader: MessageReader,
+    isChinese: Boolean,
+    loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)?,
+) {
+    val palette = rememberNeoMumblePalette()
+    val timeText = remember(reader.readAt) { ReadReceiptPolicy.formatReadTimestamp(reader.readAt) }
+    val rowDescription = if (timeText != null) {
+        if (isChinese) {
+            "${reader.displayName}, @${reader.identity}, $timeText 已读"
+        } else {
+            "${reader.displayName}, @${reader.identity}, read at $timeText"
+        }
+    } else {
+        "${reader.displayName}, @${reader.identity}"
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) {
+                contentDescription = rowDescription
+            },
+    ) {
+        ReaderInitialAvatar(
+            identity = reader.identity,
+            displayName = reader.displayName,
+            size = NeoMumbleTokens.ReadReceiptInspectorAvatarSize,
+            hasAvatar = reader.hasAvatar,
+            avatarEtag = reader.avatarEtag,
+            loadAvatar = loadAvatar,
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = reader.displayName,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = palette.labelPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "@${reader.identity}",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.labelSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (timeText != null) {
+            Text(
+                text = timeText,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+                color = palette.labelSecondary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun UnreadInspectorRow(
+    member: UnreadMember,
+    isChinese: Boolean,
+    loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)?,
+) {
+    val palette = rememberNeoMumblePalette()
+    val rowDescription = if (isChinese) {
+        "${member.displayName}, @${member.identity}, 未读"
+    } else {
+        "${member.displayName}, @${member.identity}, not yet read"
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) {
+                contentDescription = rowDescription
+            },
+    ) {
+        ReaderInitialAvatar(
+            identity = member.identity,
+            displayName = member.displayName,
+            size = NeoMumbleTokens.ReadReceiptInspectorAvatarSize,
+            loadAvatar = loadAvatar,
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = member.displayName,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = palette.labelPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "@${member.identity}",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.labelSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

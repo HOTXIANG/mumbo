@@ -167,6 +167,31 @@ object NeoMumbleTokens {
     val IMessageSingleImageStrokeWidth: Dp = 0.75.dp
     const val IMessageMaxPasteBytes: Int = 20 * 1024 * 1024
 
+    // Who-read avatar stacks & Reader Inspector tokens (`docs/ui-reference/read-receipts-who-read/README.md`)
+    val ReadReceiptMiniAvatarSize: Dp = 16.dp
+    val ReadReceiptMiniAvatarOverlap: Dp = (-4).dp
+    val ReadReceiptMiniAvatarRingWidth: Dp = 1.5.dp
+    const val ReadReceiptMaxVisibleMiniAvatars: Int = 5
+    val ReadReceiptOverflowCapsuleHeight: Dp = 16.dp
+    val ReadReceiptOverflowCapsuleMinWidth: Dp = 20.dp
+    val ReadReceiptOverflowCapsuleHorizontalPadding: Dp = 4.dp
+    val ReadReceiptInspectorAvatarSize: Dp = 28.dp
+    val ReadReceiptInspectorHorizontalPadding: Dp = 14.dp
+    val ReadReceiptInspectorVerticalPadding: Dp = 12.dp
+    val ReadReceiptInspectorRowSpacing: Dp = 8.dp
+    val ReadReceiptInspectorSectionSpacing: Dp = 12.dp
+
+    // 6-color WCAG AA (>= 4.5:1 Light & Dark) initial-letter avatar fallback palette at 100% opacity.
+    // Exact parity with Apple `MumboAvatarView.initialFallbackColor`.
+    val AvatarInitialFallbackPalette: List<Color> = listOf(
+        Color(0xFF1E62D0), // #1E62D0
+        Color(0xFF2E7D32), // #2E7D32
+        Color(0xFF6A1B9A), // #6A1B9A
+        Color(0xFFB7472A), // #B7472A
+        Color(0xFF00695C), // #00695C
+        Color(0xFF455A64), // #455A64
+    )
+
     // LiveStage & WHIP tokens (`docs/ui-reference/live-stage-whip/README.md` §3)
     val LiveStageCornerRadius: Dp = 14.dp
     val LiveCardCornerRadius: Dp = 12.dp

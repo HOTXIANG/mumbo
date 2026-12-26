@@ -23,6 +23,11 @@ import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.network.SetReadCursorRequest
 import com.mumbo.core.voice.FakeVoiceTransport
+import com.mumbo.core.voice.VoiceParticipant
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -446,12 +451,295 @@ class ReadReceiptPolicyAndSyncTest {
         assertEquals(0, vm.uiState.value.unreadCountForChannel("lobby"))
     }
 
+    @Test
+    fun `display name fallback chain follows 5-step priority order`() {
+        val nowIso = isoOffset(System.currentTimeMillis(), -60_000L)
+        val presence = listOf(
+            PresenceParticipant(
+                identity = "user1",
+                displayName = "Presence Name",
+                channelId = "lobby",
+                roomName = "mumbo-lobby",
+                joinedAt = nowIso,
+            ),
+        )
+        val channelMembers = listOf(VoiceParticipant("user1", "Channel Name", "lobby"))
+        val historyNames = mapOf("user1" to "History Name")
+
+        assertEquals(
+            "Alias Name",
+            ReadReceiptPolicy.resolveReaderDisplayName(
+                identity = "user1",
+                cursorDisplayName = "Cursor Name",
+                socialAliases = mapOf("user1" to "Alias Name"),
+                presenceParticipants = presence,
+                channelParticipants = channelMembers,
+                historySenderNames = historyNames,
+            ),
+        )
+        assertEquals(
+            "Cursor Name",
+            ReadReceiptPolicy.resolveReaderDisplayName(
+                identity = "user1",
+                cursorDisplayName = "Cursor Name",
+                presenceParticipants = presence,
+                channelParticipants = channelMembers,
+                historySenderNames = historyNames,
+            ),
+        )
+        assertEquals(
+            "Presence Name",
+            ReadReceiptPolicy.resolveReaderDisplayName(
+                identity = "user1",
+                cursorDisplayName = "   ",
+                presenceParticipants = presence,
+                channelParticipants = channelMembers,
+                historySenderNames = historyNames,
+            ),
+        )
+        assertEquals(
+            "History Name",
+            ReadReceiptPolicy.resolveReaderDisplayName(
+                identity = "user1",
+                historySenderNames = historyNames,
+            ),
+        )
+        assertEquals(
+            "user1",
+            ReadReceiptPolicy.resolveReaderDisplayName(identity = " user1 "),
+        )
+    }
+
+    @Test
+    fun `watermark placement cumulative readers deterministic sort and unread diffing`() {
+        val nowMs = System.currentTimeMillis()
+        val t1 = isoOffset(nowMs, -300_000L)
+        val t2 = isoOffset(nowMs, -180_000L)
+        val t3 = isoOffset(nowMs, -60_000L)
+
+        val msgs = listOf(
+            ChannelChatMessage("m1", "lobby", "maya", "Maya", "One", "10:00", isLocal = true, seq = 1L, timestampEpochMs = nowMs - 300_000L),
+            ChannelChatMessage("m2", "lobby", "alex", "Alex", "Two", "10:01", isLocal = false, seq = 2L, timestampEpochMs = nowMs - 240_000L),
+            ChannelChatMessage("m3", "lobby", "maya", "Maya", "Three", "10:02", isLocal = true, seq = 3L, timestampEpochMs = nowMs - 180_000L),
+        )
+        val cursors = listOf(
+            ReadCursorDto("alex", "lobby", "m3", lastReadSeq = 3L, updatedAt = t2, displayName = "Alex", hasAvatar = true, avatarEtag = "etag-a"),
+            ReadCursorDto("sam", "lobby", "m3", lastReadSeq = 3L, updatedAt = t3, displayName = "Sam", hasAvatar = false, avatarEtag = null),
+            ReadCursorDto("lin", "lobby", "m2", lastReadSeq = 2L, updatedAt = t1, displayName = "Lin"),
+            ReadCursorDto("maya", "lobby", "m3", lastReadSeq = 3L, updatedAt = t3, displayName = "Maya"),
+            // Sam also authored nothing; Alex authored m2 so if Alex's cursor were m2 it would land on m1.
+        )
+
+        val watermarks = ReadReceiptPolicy.watermarkReadersByMessage(
+            messages = msgs,
+            cursors = cursors,
+            excludingIdentity = "maya",
+        )
+        assertEquals(listOf("sam", "alex"), watermarks["m3"]?.map { it.identity })
+        assertEquals(listOf("lin"), watermarks["m2"]?.map { it.identity })
+        assertNull(watermarks["m1"])
+
+        // Cumulative readers on m1 include everyone covering seq >= 1 (except sender maya).
+        val cumulativeM1 = ReadReceiptPolicy.readersForMessage(
+            cursors = cursors,
+            messageId = "m1",
+            messageSeq = 1L,
+            excludingIdentity = "maya",
+        )
+        assertEquals(listOf("sam", "alex", "lin"), cumulativeM1.map { it.identity })
+
+        // ReaderInspectorModel excludes readers and sender from unread list.
+        val members = listOf(
+            VoiceParticipant("maya", "Maya", "lobby"),
+            VoiceParticipant("alex", "Alex", "lobby"),
+            VoiceParticipant("sam", "Sam", "lobby"),
+            VoiceParticipant("kai", "Kai", "lobby"),
+            VoiceParticipant("omar", "Omar", "lobby"),
+        )
+        val inspector = ReadReceiptPolicy.buildReaderInspectorModel(
+            message = msgs[2],
+            channelReadCursors = cursors,
+            channelParticipants = members,
+            localIdentity = "maya",
+        )
+        assertEquals(listOf("sam", "alex"), inspector.readers.map { it.identity })
+        assertEquals(listOf("kai", "omar"), inspector.unreadParticipants.map { it.identity })
+        assertFalse(inspector.isDirectMessage)
+
+        // DM inspector never populates unreadParticipants.
+        val dmInspector = ReadReceiptPolicy.buildReaderInspectorModel(
+            message = msgs[2],
+            directPeerReceipt = PeerReadReceipt("alex", "m3", lastReadSeq = 3L, updatedAt = t3, displayName = "Alex"),
+            channelParticipants = members,
+            localIdentity = "maya",
+            isDirectMessage = true,
+        )
+        assertTrue(dmInspector.isDirectMessage)
+        assertEquals(listOf("alex"), dmInspector.readers.map { it.identity })
+        assertTrue(dmInspector.unreadParticipants.isEmpty())
+    }
+
+    @Test
+    fun `reader summary localization DM timestamp formatting stack overflow and initial fallback`() {
+        val nowMs = System.currentTimeMillis()
+        val sampleTime = isoOffset(nowMs, -120_000L)
+        val readers = (1..7).map { idx ->
+            MessageReader(
+                identity = "u$idx",
+                displayName = listOf("Alice", "Bob", "Carol", "Dave", "Eve", "Frank", "Grace")[idx - 1],
+            )
+        }
+
+        assertEquals("", ReadReceiptPolicy.formatReaderSummary(emptyList(), Locale.ENGLISH))
+        assertEquals("Read by Alice", ReadReceiptPolicy.formatReaderSummary(readers.take(1), Locale.ENGLISH))
+        assertEquals("Read by Alice, Bob", ReadReceiptPolicy.formatReaderSummary(readers.take(2), Locale.ENGLISH))
+        assertEquals("Read by Alice, Bob +2", ReadReceiptPolicy.formatReaderSummary(readers.take(4), Locale.ENGLISH))
+
+        assertEquals("Alice 已读", ReadReceiptPolicy.formatReaderSummary(readers.take(1), Locale.SIMPLIFIED_CHINESE))
+        assertEquals("Alice、Bob 已读", ReadReceiptPolicy.formatReaderSummary(readers.take(2), Locale.SIMPLIFIED_CHINESE))
+        assertEquals("Alice、Bob 等 4 人已读", ReadReceiptPolicy.formatReaderSummary(readers.take(4), Locale.SIMPLIFIED_CHINESE))
+
+        val slice = ReadReceiptPolicy.sliceAvatarStack(readers)
+        assertEquals(5, slice.visible.size)
+        assertEquals(2, slice.overflowCount)
+
+        val expectedHhMm = SimpleDateFormat("HH:mm", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date(ReadReceiptPolicy.parseIsoTimestampMillis(sampleTime)))
+        assertEquals("Read · $expectedHhMm", ReadReceiptPolicy.formatDirectReadCaption(sampleTime, Locale.ENGLISH, TimeZone.getTimeZone("UTC")))
+        assertEquals("已读 · $expectedHhMm", ReadReceiptPolicy.formatDirectReadCaption(sampleTime, Locale.SIMPLIFIED_CHINESE, TimeZone.getTimeZone("UTC")))
+        // Missing/unparseable timestamp renders plain word without stray dot.
+        assertEquals("Read", ReadReceiptPolicy.formatDirectReadCaption(null, Locale.ENGLISH))
+        assertEquals("Read", ReadReceiptPolicy.formatDirectReadCaption("not-a-date", Locale.ENGLISH))
+        assertEquals("已读", ReadReceiptPolicy.formatDirectReadCaption("", Locale.SIMPLIFIED_CHINESE))
+
+        assertEquals("M", ReadReceiptPolicy.initialCharacter("maya"))
+        assertEquals("A", ReadReceiptPolicy.initialCharacter("  ", fallback = "alex"))
+        assertEquals("?", ReadReceiptPolicy.initialCharacter("", ""))
+        val idx = ReadReceiptPolicy.initialFallbackColorIndex("maya")
+        assertTrue(idx in 0 until ReadReceiptPolicy.INITIAL_FALLBACK_PALETTE_SIZE)
+        assertEquals(idx, ReadReceiptPolicy.initialFallbackColorIndex("maya"))
+    }
+
+    @Test
+    fun `mergedMetadata preserves non-null fields and clears avatarEtag when hasAvatar becomes false`() {
+        val preserved = ReadReceiptPolicy.mergedMetadata(
+            existingDisplayName = "Alex Chen",
+            existingHasAvatar = true,
+            existingAvatarEtag = "etag-1",
+            incomingDisplayName = null,
+            incomingHasAvatar = null,
+            incomingAvatarEtag = null,
+        )
+        assertEquals("Alex Chen", preserved.displayName)
+        assertEquals(true, preserved.hasAvatar)
+        assertEquals("etag-1", preserved.avatarEtag)
+
+        val cleared = ReadReceiptPolicy.mergedMetadata(
+            existingDisplayName = "Alex Chen",
+            existingHasAvatar = true,
+            existingAvatarEtag = "etag-1",
+            incomingDisplayName = "Alex",
+            incomingHasAvatar = false,
+            incomingAvatarEtag = "stale-etag",
+        )
+        assertEquals("Alex", cleared.displayName)
+        assertEquals(false, cleared.hasAvatar)
+        assertNull(cleared.avatarEtag)
+    }
+
+    @Test
+    fun `joinChannel and selectChannel invoke refreshChannelReadCursors and re-fire scheduleChannelReadCursor`() = runTest {
+        val nowMs = System.currentTimeMillis()
+        val fakeApi = FakeSyncApiClient()
+        val fakeVoice = FakeVoiceTransport()
+        fakeApi.channelCursorsResponse = ChannelReadCursorsResponse(
+            channelId = "lobby",
+            readCursors = listOf(
+                ReadCursorDto(
+                    identity = "alex",
+                    channelId = "lobby",
+                    lastReadMessageId = "msg_1",
+                    lastReadSeq = 1L,
+                    unreadCount = 0,
+                    updatedAt = isoOffset(nowMs, -30_000L),
+                    displayName = "Alex Chen",
+                    hasAvatar = true,
+                    avatarEtag = "etag-alex",
+                ),
+            ),
+            totalReaders = 1,
+        )
+        val vm = ChannelSessionViewModel(
+            voiceTransport = fakeVoice,
+            apiClientFactory = { fakeApi },
+        )
+        val bookmark = ServerBookmark("srv-1", "Demo", "http://10.0.2.2:8080", "maya", "Maya")
+        vm.connectToServer(bookmark)
+        advanceUntilIdle()
+        // Before join there is no join token so cursor refresh did not run.
+        assertTrue(fakeApi.getChannelCursorsCalls.isEmpty())
+        assertTrue(fakeApi.putChannelCursorCalls.isEmpty())
+
+        // Joining the ALREADY-selected "lobby" channel must hydrate cursors AND report latest message read.
+        val lobby = vm.uiState.value.channels.first { it.id == "lobby" }
+        vm.joinChannel(lobby)
+        advanceTimeBy(ReadReceiptPolicy.READ_CURSOR_DEBOUNCE_MS + 100L)
+        advanceUntilIdle()
+
+        assertTrue(fakeApi.getChannelCursorsCalls.contains("lobby"))
+        assertTrue(fakeApi.putChannelCursorCalls.any { it.first == "lobby" && it.second == "msg_1" })
+        val alexCursor = vm.uiState.value.channelReadCursorsByChannel["lobby"]?.firstOrNull { it.identity == "alex" }
+        assertEquals("Alex Chen", alexCursor?.displayName)
+        assertEquals("etag-alex", alexCursor?.avatarEtag)
+
+        // Live SSE read_cursor_updated with hasAvatar=false clears avatarEtag without regressing cursor position.
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 0L,
+                timestamp = isoOffset(nowMs, -10_000L),
+                type = PublicEvent.TYPE_READ_CURSOR_UPDATED,
+                channelId = "lobby",
+                readCursor = ReadCursorUpdatedPayload(
+                    scope = "channel",
+                    identity = "alex",
+                    channelId = "lobby",
+                    lastReadMessageId = "msg_1",
+                    lastReadSeq = 1L,
+                    updatedAt = isoOffset(nowMs, -10_000L),
+                    displayName = "Alex C.",
+                    hasAvatar = false,
+                    avatarEtag = "ignored-old",
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        val updatedAlex = vm.uiState.value.channelReadCursorsByChannel["lobby"]?.firstOrNull { it.identity == "alex" }
+        assertEquals("Alex C.", updatedAlex?.displayName)
+        assertEquals(false, updatedAlex?.hasAvatar)
+        assertNull(updatedAlex?.avatarEtag)
+
+        // Selecting a channel while joined invokes refreshChannelReadCursors even without history reload.
+        val countBeforeSelect = fakeApi.getChannelCursorsCalls.size
+        vm.selectChannel("lobby")
+        advanceUntilIdle()
+        assertEquals(countBeforeSelect + 1, fakeApi.getChannelCursorsCalls.size)
+    }
+
+    private fun isoOffset(baseMs: Long, offsetMs: Long): String =
+        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date(baseMs + offsetMs))
+
     private class FakeSyncApiClient : MumboControlPlaneClient {
         val sseEvents = MutableSharedFlow<PublicEvent>(extraBufferCapacity = 32)
         val sseTokensSeen = mutableListOf<String?>()
         val historyCalls = mutableListOf<String>()
+        val getChannelCursorsCalls = mutableListOf<String>()
+        val putChannelCursorCalls = mutableListOf<Pair<String, String>>()
         var pendingChannelsGate: CompletableDeferred<List<Channel>>? = null
         var pendingHistoryGate: CompletableDeferred<MessageListResponse>? = null
+        var channelCursorsResponse: ChannelReadCursorsResponse = ChannelReadCursorsResponse("lobby", emptyList(), 0)
         var directCursorResponse: DirectReadCursorResponse = DirectReadCursorResponse(
             peerIdentity = "alex",
             selfCursor = DirectReadCursor("maya", "alex", "dm_1", 1L, 0),
@@ -559,10 +847,22 @@ class ReadReceiptPolicyAndSyncTest {
             channelId: String,
             request: SetReadCursorRequest,
             bearerToken: String,
-        ): ReadCursorDto = ReadCursorDto("maya", channelId, request.lastReadMessageId, 1L, 0, "2026-12-25T12:00:00Z")
+        ): ReadCursorDto {
+            putChannelCursorCalls.add(channelId to request.lastReadMessageId)
+            return ReadCursorDto(
+                identity = "maya",
+                channelId = channelId,
+                lastReadMessageId = request.lastReadMessageId,
+                lastReadSeq = 1L,
+                unreadCount = 0,
+                updatedAt = isoOffset(System.currentTimeMillis(), 0L),
+            )
+        }
 
-        override suspend fun getChannelReadCursors(channelId: String, bearerToken: String): ChannelReadCursorsResponse =
-            ChannelReadCursorsResponse(channelId, emptyList(), 0)
+        override suspend fun getChannelReadCursors(channelId: String, bearerToken: String): ChannelReadCursorsResponse {
+            getChannelCursorsCalls.add(channelId)
+            return channelCursorsResponse
+        }
 
         override suspend fun listDirectMessages(
             peerIdentity: String,

@@ -597,6 +597,83 @@ data class ChannelSessionUiState(
         )
     }
 
+    /** Deduplicated present participants in [channelId] (live presence merged with voice state). */
+    fun channelParticipantsForReadReceipts(channelId: String): List<VoiceParticipant> =
+        participantsByChannel[channelId].orEmpty()
+
+    /** Latest non-system sender display names observed in [channelId] chat history. */
+    fun historySenderNamesForChannel(channelId: String): Map<String, String> =
+        ReadReceiptPolicy.historySenderNames(chatMessagesByChannel[channelId].orEmpty())
+
+    /**
+     * Per-message watermark mini-avatar stacks for [channelId], keyed by message ID.
+     * Excludes the local user and each message's own sender.
+     */
+    fun watermarkReadersByMessage(channelId: String): Map<String, List<MessageReader>> {
+        val messages = chatMessagesByChannel[channelId].orEmpty()
+        val cursors = channelReadCursorsByChannel[channelId].orEmpty()
+        val channelMembers = channelParticipantsForReadReceipts(channelId)
+        return ReadReceiptPolicy.watermarkReadersByMessage(
+            messages = messages,
+            cursors = cursors,
+            excludingIdentity = activeBookmark?.identity,
+            presenceParticipants = presenceParticipants,
+            channelParticipants = channelMembers,
+            historySenderNames = ReadReceiptPolicy.historySenderNames(messages),
+        )
+    }
+
+    /**
+     * Cumulative distinct readers (excluding local user) whose channel read cursor covers [message].
+     */
+    fun readersForChannelMessage(
+        channelId: String,
+        message: ChannelChatMessage,
+    ): List<MessageReader> {
+        if (!message.isLocal || message.isSystem) return emptyList()
+        val cursors = channelReadCursorsByChannel[channelId].orEmpty()
+        val channelMembers = channelParticipantsForReadReceipts(channelId)
+        return ReadReceiptPolicy.readersForMessage(
+            cursors = cursors,
+            messageId = message.id,
+            messageSeq = message.seq,
+            excludingIdentity = activeBookmark?.identity,
+            presenceParticipants = presenceParticipants,
+            channelParticipants = channelMembers,
+            historySenderNames = historySenderNamesForChannel(channelId),
+        )
+    }
+
+    /**
+     * Builds the reactive [ReaderInspectorModel] for [message] from live UI state.
+     * Strictly omits `unreadParticipants` for direct messages.
+     */
+    fun readerInspectorModel(
+        channelId: String,
+        message: ChannelChatMessage,
+        isDirectMessage: Boolean = false,
+        directPeerIdentity: String? = null,
+        directPeerDisplayName: String? = null,
+    ): ReaderInspectorModel {
+        val channelMembers = channelParticipantsForReadReceipts(channelId)
+        val peerReceipt = if (isDirectMessage) {
+            directPeerIdentity?.trim()?.takeIf { it.isNotEmpty() }?.let { directPeerReceiptsByPeer[it] }
+        } else {
+            null
+        }
+        return ReadReceiptPolicy.buildReaderInspectorModel(
+            message = message,
+            channelReadCursors = channelReadCursorsByChannel[channelId].orEmpty(),
+            directPeerReceipt = peerReceipt,
+            directPeerDisplayName = directPeerDisplayName,
+            channelParticipants = channelMembers,
+            presenceParticipants = presenceParticipants,
+            localIdentity = activeBookmark?.identity,
+            historySenderNames = historySenderNamesForChannel(channelId),
+            isDirectMessage = isDirectMessage,
+        )
+    }
+
     /**
      * Returns whether the local user can move [participant] from [sourceChannelId]
      * (optionally to a specific [targetChannelId]).
