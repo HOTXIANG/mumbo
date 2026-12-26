@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import {
   SUPPORTED_BITRATE_TIERS_BPS,
   clampBitrateBps,
@@ -6,7 +6,12 @@ import {
 } from "../livekit-transport.ts";
 import type { LoopbackMode } from "../loopback.ts";
 import type { WebTransmitMode } from "../session.ts";
-import type { PreferencesTab, ThemePreference, WebAppViewState } from "./state.ts";
+import type {
+  LocalMicPreviewState,
+  PreferencesTab,
+  ThemePreference,
+  WebAppViewState,
+} from "./state.ts";
 import {
   SYSTEM_DEFAULT_DEVICE_ID,
   VAD_HOLD_MAX_MS,
@@ -35,6 +40,8 @@ import {
 
 interface PreferencesModalProps {
   state: WebAppViewState;
+  getLocalMicPreviewState?: () => LocalMicPreviewState;
+  subscribeLocalMicPreview?: (listener: (preview: LocalMicPreviewState) => void) => () => void;
   serverLoopbackDisabledReason: string | null;
   onSelectTab: (tab: PreferencesTab) => void;
   onThemeChange: (theme: ThemePreference) => void;
@@ -56,15 +63,17 @@ interface PreferencesModalProps {
   onClose: () => void;
 }
 
-function previewStatusLabel(state: WebAppViewState): string {
-  const isMutedOrDeaf = state.isMuted || state.isDeafened;
-  if (isMutedOrDeaf && state.localMicPreview.active) {
+function previewStatusLabel(
+  isMutedOrDeaf: boolean,
+  preview: LocalMicPreviewState,
+): string {
+  if (isMutedOrDeaf && preview.active) {
     return "Muted · Local preview only";
   }
   if (isMutedOrDeaf) return "Muted";
-  switch (state.localMicPreview.status) {
+  switch (preview.status) {
     case "active":
-      return state.localMicPreview.gateOpen ? "Live input · Gate open" : "Live input";
+      return preview.gateOpen ? "Live input · Gate open" : "Live input";
     case "starting":
       return "Opening microphone…";
     case "denied":
@@ -80,6 +89,8 @@ function previewStatusLabel(state: WebAppViewState): string {
 
 export function PreferencesModal({
   state,
+  getLocalMicPreviewState,
+  subscribeLocalMicPreview,
   serverLoopbackDisabledReason,
   onSelectTab,
   onThemeChange,
@@ -117,8 +128,17 @@ export function PreferencesModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
+  const [liveMicPreview, setLiveMicPreview] = useState<LocalMicPreviewState>(() =>
+    getLocalMicPreviewState ? getLocalMicPreviewState() : state.localMicPreview,
+  );
+  const preview = subscribeLocalMicPreview ? liveMicPreview : state.localMicPreview;
+
+  useEffect(() => {
+    if (!subscribeLocalMicPreview) return;
+    return subscribeLocalMicPreview(setLiveMicPreview);
+  }, [subscribeLocalMicPreview]);
+
   const audio = state.audioPrefs;
-  const preview = state.localMicPreview;
   const inputGainPct = Math.round(audio.inputGain * 100);
   const outputVolPct = Math.round(audio.outputVolume * 100);
   const isMutedOrDeaf = state.isMuted || state.isDeafened;
@@ -347,7 +367,7 @@ export function PreferencesModal({
                 <div class="prefs-card-header-row">
                   <h3 class="prefs-card-title">Microphone Meter</h3>
                   <span class="prefs-meter-status">
-                    {previewStatusLabel(state)} ·{" "}
+                    {previewStatusLabel(isMutedOrDeaf, preview)} ·{" "}
                     <span class="mono-val">
                       {levelDbfs} ({levelPct}%)
                     </span>

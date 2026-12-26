@@ -4184,3 +4184,571 @@ export function sumDirectUnreadCount(
   }
   return total;
 }
+
+// ============================================================================
+// UI Performance Helpers (Issue #640)
+// Pure zero-dependency primitives for bounded LRU caching, tokenization memo,
+// rAF coalescing, passive scroll options, telemetry isolation, and row diffs.
+// ============================================================================
+
+export const PASSIVE_SCROLL_LISTENER_OPTIONS = { passive: true } as const;
+
+export interface RafCoalescerDeps {
+  requestFrame?: (cb: (timestamp: number) => void) => number;
+  cancelFrame?: (handle: number) => void;
+}
+
+export interface RafCoalescer {
+  schedule(): void;
+  cancel(): void;
+  isPending(): boolean;
+}
+
+/**
+ * Coalesces burst events (e.g. scroll, touchmove, pointermove) into at most
+ * one callback per animation frame. Deterministic when fake frame hooks are passed.
+ */
+export function createRafCoalescer(
+  flush: () => void,
+  deps?: RafCoalescerDeps,
+): RafCoalescer {
+  const hasNativeRaf =
+    typeof globalThis.requestAnimationFrame === "function" &&
+    typeof globalThis.cancelAnimationFrame === "function";
+  const requestFrame: (cb: (timestamp: number) => void) => number =
+    deps?.requestFrame ??
+    (hasNativeRaf
+      ? (cb) => globalThis.requestAnimationFrame(cb)
+      : (cb) => Number(setTimeout(() => cb(Date.now()), 16)));
+  const cancelFrame: (handle: number) => void =
+    deps?.cancelFrame ??
+    (hasNativeRaf
+      ? (handle) => globalThis.cancelAnimationFrame(handle)
+      : (handle) => clearTimeout(handle as unknown as ReturnType<typeof setTimeout>));
+
+  let pendingHandle: number | null = null;
+  let disposed = false;
+
+  return {
+    schedule(): void {
+      if (disposed || pendingHandle !== null) return;
+      pendingHandle = requestFrame(() => {
+        pendingHandle = null;
+        if (disposed) return;
+        flush();
+      });
+    },
+    cancel(): void {
+      if (pendingHandle !== null) {
+        const handle = pendingHandle;
+        pendingHandle = null;
+        cancelFrame(handle);
+      }
+      disposed = true;
+    },
+    isPending(): boolean {
+      return pendingHandle !== null;
+    },
+  };
+}
+
+/**
+ * Deterministic bounded LRU cache using Map insertion order.
+ * Clears completely via `clear()` on disconnect/server-switch/session scope change.
+ */
+export class BoundedLruCache<K, V> {
+  private readonly maxSizeLimit: number;
+  private readonly entries = new Map<K, V>();
+  private hitCount = 0;
+  private missCount = 0;
+
+  constructor(maxSize = 512) {
+    this.maxSizeLimit = Number.isFinite(maxSize) ? Math.max(1, Math.floor(maxSize)) : 512;
+  }
+
+  get maxSize(): number {
+    return this.maxSizeLimit;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get hits(): number {
+    return this.hitCount;
+  }
+
+  get misses(): number {
+    return this.missCount;
+  }
+
+  has(key: K): boolean {
+    return this.entries.has(key);
+  }
+
+  get(key: K): V | undefined {
+    if (!this.entries.has(key)) {
+      this.missCount += 1;
+      return undefined;
+    }
+    const value = this.entries.get(key) as V;
+    // Promote to most-recently-used.
+    this.entries.delete(key);
+    this.entries.set(key, value);
+    this.hitCount += 1;
+    return value;
+  }
+
+  set(key: K, value: V): void {
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+      this.entries.set(key, value);
+      return;
+    }
+    while (this.entries.size >= this.maxSizeLimit) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.entries.delete(oldestKey);
+    }
+    this.entries.set(key, value);
+  }
+
+  delete(key: K): boolean {
+    return this.entries.delete(key);
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.hitCount = 0;
+    this.missCount = 0;
+  }
+}
+
+export const MESSAGE_TOKEN_CACHE_MAX_ENTRIES = 512;
+
+export interface MessageTokenCacheEntry {
+  mentionTokens: MessageMentionToken[];
+  linkSegmentsByTokenIndex: (TextSegment[] | null)[];
+}
+
+function normalizeUniqueMentionIds(mentionIdentities?: readonly string[]): string[] {
+  if (!mentionIdentities || mentionIdentities.length === 0) return [];
+  const seen = new Set<string>();
+  for (const raw of mentionIdentities) {
+    const trimmed = raw.trim();
+    if (trimmed) seen.add(trimmed);
+  }
+  return Array.from(seen).sort();
+}
+
+/**
+ * Builds a compact deterministic signature for only the identities referenced
+ * by a message so renaming unrelated participants does not bust cache entries.
+ */
+export function buildDisplayNameSignature(
+  mentionIdentities?: readonly string[],
+  displayNamesByIdentity?: Readonly<Record<string, string>>,
+): string {
+  const ids = normalizeUniqueMentionIds(mentionIdentities);
+  if (ids.length === 0 || !displayNamesByIdentity) return "";
+  const parts: string[] = [];
+  for (const id of ids) {
+    const name = nonEmptyTrimmed(displayNamesByIdentity[id]) ?? "";
+    parts.push(`${id.length}:${id}=${name.length}:${name}`);
+  }
+  return parts.join("|");
+}
+
+export function buildMessageTokenCacheKey(
+  body: string,
+  mentionIdentities?: readonly string[],
+  mentionAll?: boolean,
+  displayNamesByIdentity?: Readonly<Record<string, string>>,
+): string {
+  const ids = normalizeUniqueMentionIds(mentionIdentities);
+  const allFlag = mentionAll === true ? "1" : "0";
+  const idsKey = ids.map((id) => `${id.length}:${id}`).join(",");
+  const namesKey = buildDisplayNameSignature(ids, displayNamesByIdentity);
+  return `${allFlag}|${idsKey}|${namesKey}|${body.length}:${body}`;
+}
+
+export function tokenizeMessageWithCache(
+  cache: BoundedLruCache<string, MessageTokenCacheEntry>,
+  body: string,
+  mentionIdentities?: readonly string[],
+  mentionAll?: boolean,
+  displayNamesByIdentity?: Readonly<Record<string, string>>,
+): MessageTokenCacheEntry {
+  const key = buildMessageTokenCacheKey(body, mentionIdentities, mentionAll, displayNamesByIdentity);
+  const cached = cache.get(key);
+  if (cached) return cached;
+
+  const mentionTokens = tokenizeMessageMentions(
+    body,
+    mentionIdentities,
+    mentionAll,
+    displayNamesByIdentity,
+  );
+  const linkSegmentsByTokenIndex: (TextSegment[] | null)[] = mentionTokens.map((tok) =>
+    tok.kind === "text" ? tokenizeSafeMessageLinks(tok.raw) : null,
+  );
+  const entry: MessageTokenCacheEntry = { mentionTokens, linkSegmentsByTokenIndex };
+  cache.set(key, entry);
+  return entry;
+}
+
+export const messageTokenCache = new BoundedLruCache<string, MessageTokenCacheEntry>(
+  MESSAGE_TOKEN_CACHE_MAX_ENTRIES,
+);
+
+/**
+ * Clears cached tokenized message content. MUST be called on disconnect,
+ * server switch, identity change, or session scope change to prevent leaking
+ * decrypted DM content across sessions.
+ */
+export function clearMessageTokenCache(): void {
+  messageTokenCache.clear();
+}
+
+export interface SpeakingStateSnapshot {
+  activeSpeakerIds: readonly string[];
+  isLocalSpeaking: boolean;
+  localGateOpen: boolean;
+}
+
+export function areStringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Order- and duplicate-insensitive comparison for active speaker ID lists.
+ */
+export function areSpeakerSetsEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== setB.size) return false;
+  for (const id of setA) {
+    if (!setB.has(id)) return false;
+  }
+  return true;
+}
+
+export function areSpeakingStatesEqual(
+  a: SpeakingStateSnapshot,
+  b: SpeakingStateSnapshot,
+): boolean {
+  if (a === b) return true;
+  return (
+    a.isLocalSpeaking === b.isLocalSpeaking &&
+    a.localGateOpen === b.localGateOpen &&
+    areSpeakerSetsEqual(a.activeSpeakerIds, b.activeSpeakerIds)
+  );
+}
+
+export function areAudioDeviceListsEqual(
+  a: readonly AudioDeviceOption[],
+  b: readonly AudioDeviceOption[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const da = a[i];
+    const db = b[i];
+    if (
+      da.deviceId !== db.deviceId ||
+      da.label !== db.label ||
+      da.kind !== db.kind ||
+      Boolean(da.isDefault) !== Boolean(db.isDefault)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns true only when discrete mic-preview state changed.
+ * High-frequency `rms`, `peak`, and `level` meter ticks return false so App
+ * root and ChatPane never re-render at 20 Hz during calibration.
+ */
+export function isLocalMicPreviewStructuralChange(
+  prev: LocalMicPreviewState,
+  next: LocalMicPreviewState,
+): boolean {
+  if (prev === next) return false;
+  return (
+    prev.status !== next.status ||
+    prev.active !== next.active ||
+    prev.permissionError !== next.permissionError ||
+    prev.gateOpen !== next.gateOpen ||
+    !areAudioDeviceListsEqual(prev.inputDevices, next.inputDevices) ||
+    !areAudioDeviceListsEqual(prev.outputDevices, next.outputDevices)
+  );
+}
+
+export function areParticipantAudioPrefsEqual(
+  a: ParticipantAudioPreference | undefined,
+  b: ParticipantAudioPreference | undefined,
+): boolean {
+  if (a === b) return true;
+  const gainA = a?.gain ?? 1;
+  const gainB = b?.gain ?? 1;
+  const mutedA = a?.muted === true;
+  const mutedB = b?.muted === true;
+  return gainA === gainB && mutedA === mutedB;
+}
+
+export interface ParticipantRowComparable {
+  channelId: string;
+  identity: string;
+  displayName: string;
+  isSelf: boolean;
+  isMuted: boolean;
+  avatarUrl?: string;
+  isTalking: boolean;
+  audioPref?: ParticipantAudioPreference;
+  canDragMove: boolean;
+  hasFailedAvatar: boolean;
+  isDraggingThis: boolean;
+  depth: number;
+}
+
+export function areParticipantRowPropsEqual(
+  prev: ParticipantRowComparable,
+  next: ParticipantRowComparable,
+): boolean {
+  return (
+    prev.channelId === next.channelId &&
+    prev.identity === next.identity &&
+    prev.displayName === next.displayName &&
+    prev.isSelf === next.isSelf &&
+    prev.isMuted === next.isMuted &&
+    prev.avatarUrl === next.avatarUrl &&
+    prev.isTalking === next.isTalking &&
+    areParticipantAudioPrefsEqual(prev.audioPref, next.audioPref) &&
+    prev.canDragMove === next.canDragMove &&
+    prev.hasFailedAvatar === next.hasFailedAvatar &&
+    prev.isDraggingThis === next.isDraggingThis &&
+    prev.depth === next.depth
+  );
+}
+
+export interface ChannelRowComparable {
+  channelId: string;
+  name: string;
+  description: string;
+  maxUsers: number;
+  memberCount: number;
+  e2eeEnabled: boolean;
+  e2eeMode?: string;
+  audioProfile?: Channel["audio_profile"];
+  depth: number;
+  hasChildren: boolean;
+  isExpanded: boolean;
+  isSelected: boolean;
+  isCurrent: boolean;
+  isSwitching: boolean;
+  liveCount: number;
+  unreadCount: number;
+  mentionUnreadCount: number;
+  isDropTarget: boolean;
+  isDropDenied: boolean;
+}
+
+export function areChannelRowPropsEqual(
+  prev: ChannelRowComparable,
+  next: ChannelRowComparable,
+): boolean {
+  return (
+    prev.channelId === next.channelId &&
+    prev.name === next.name &&
+    prev.description === next.description &&
+    prev.maxUsers === next.maxUsers &&
+    prev.memberCount === next.memberCount &&
+    prev.e2eeEnabled === next.e2eeEnabled &&
+    prev.e2eeMode === next.e2eeMode &&
+    prev.audioProfile === next.audioProfile &&
+    prev.depth === next.depth &&
+    prev.hasChildren === next.hasChildren &&
+    prev.isExpanded === next.isExpanded &&
+    prev.isSelected === next.isSelected &&
+    prev.isCurrent === next.isCurrent &&
+    prev.isSwitching === next.isSwitching &&
+    prev.liveCount === next.liveCount &&
+    prev.unreadCount === next.unreadCount &&
+    prev.mentionUnreadCount === next.mentionUnreadCount &&
+    prev.isDropTarget === next.isDropTarget &&
+    prev.isDropDenied === next.isDropDenied
+  );
+}
+
+function areOptionalStringArraysEqual(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return areStringArraysEqual(a, b);
+}
+
+export interface ChatGroupRowComparable {
+  group: ChatMessageGroup;
+  isDirectMode: boolean;
+  selfIdentity: string;
+  locale: string;
+  cacheEpoch: number;
+  retentionSeconds: number | null;
+  isVoiceCallActive: boolean;
+  isDeafened: boolean;
+  ignoredIdentities: readonly string[];
+  displayNameByIdentity: Readonly<Record<string, string>>;
+  presenceAvatarUrlByIdentity: Readonly<Record<string, string | undefined>>;
+  attachmentsById: Readonly<Record<string, Attachment>>;
+  originalDownloadStatesById: Readonly<Record<string, OriginalDownloadState>>;
+  watermarksByMessageId: Readonly<Record<string, readonly MessageReaderInfo[]>>;
+  channelReadCursors: readonly ReadCursor[];
+  directPeerReceiptsByPeer: Readonly<Record<string, PeerReadReceipt | null | undefined>>;
+  socialAliasesByIdentity?: Readonly<Record<string, string>>;
+  participants: readonly PresenceParticipant[];
+  historySenderNames: Readonly<Record<string, string>>;
+}
+
+function areChatGroupEntriesEqual(prev: ChatMessageGroup, next: ChatMessageGroup): boolean {
+  if (prev === next) return true;
+  if (
+    prev.key !== next.key ||
+    prev.kind !== next.kind ||
+    prev.senderId !== next.senderId ||
+    prev.senderName !== next.senderName ||
+    prev.isSelf !== next.isSelf ||
+    prev.timeSeparatorLabel !== next.timeSeparatorLabel ||
+    prev.items.length !== next.items.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prev.items.length; i += 1) {
+    const a = prev.items[i];
+    const b = next.items[i];
+    if (
+      a.showTimestamp !== b.showTimestamp ||
+      a.timeLabel !== b.timeLabel ||
+      a.position !== b.position ||
+      a.showsTail !== b.showsTail ||
+      a.effectiveShowsTail !== b.effectiveShowsTail ||
+      a.isLatestSentOutgoing !== b.isLatestSentOutgoing
+    ) {
+      return false;
+    }
+    const ea = a.entry;
+    const eb = b.entry;
+    if (ea === eb) continue;
+    if (
+      ea.id !== eb.id ||
+      ea.channelId !== eb.channelId ||
+      ea.kind !== eb.kind ||
+      ea.senderId !== eb.senderId ||
+      ea.senderName !== eb.senderName ||
+      ea.body !== eb.body ||
+      ea.sentAtIso !== eb.sentAtIso ||
+      ea.status !== eb.status ||
+      ea.errorMessage !== eb.errorMessage ||
+      ea.variant !== eb.variant ||
+      ea.seq !== eb.seq ||
+      ea.clientMsgId !== eb.clientMsgId ||
+      ea.recipientIdentity !== eb.recipientIdentity ||
+      ea.mentionAll !== eb.mentionAll ||
+      !areOptionalStringArraysEqual(ea.attachmentIds, eb.attachmentIds) ||
+      !areOptionalStringArraysEqual(ea.mentionIdentities, eb.mentionIdentities)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Pure structural equality comparator for memoized chat message group rows.
+ * Only inspects attachments, watermarks, and DM receipts referenced by `group`,
+ * so unrelated state changes (activeSpeakerIds, localMicPreview, draft text,
+ * or updates to other messages) skip re-rendering unchanged rows.
+ */
+export function areChatGroupRowPropsEqual(
+  prev: ChatGroupRowComparable,
+  next: ChatGroupRowComparable,
+): boolean {
+  if (
+    prev.isDirectMode !== next.isDirectMode ||
+    prev.selfIdentity !== next.selfIdentity ||
+    prev.locale !== next.locale ||
+    prev.cacheEpoch !== next.cacheEpoch ||
+    prev.retentionSeconds !== next.retentionSeconds ||
+    prev.isVoiceCallActive !== next.isVoiceCallActive ||
+    prev.isDeafened !== next.isDeafened
+  ) {
+    return false;
+  }
+  if (!areChatGroupEntriesEqual(prev.group, next.group)) return false;
+
+  if (prev.displayNameByIdentity !== next.displayNameByIdentity) return false;
+  if (prev.presenceAvatarUrlByIdentity !== next.presenceAvatarUrlByIdentity) return false;
+  if (prev.socialAliasesByIdentity !== next.socialAliasesByIdentity) return false;
+  if (prev.historySenderNames !== next.historySenderNames) return false;
+  if (!areStringArraysEqual(prev.ignoredIdentities, next.ignoredIdentities)) return false;
+
+  // Check only attachments referenced by this group.
+  if (
+    prev.attachmentsById !== next.attachmentsById ||
+    prev.originalDownloadStatesById !== next.originalDownloadStatesById
+  ) {
+    for (const item of next.group.items) {
+      const ids = item.entry.attachmentIds;
+      if (!ids) continue;
+      for (const id of ids) {
+        if (prev.attachmentsById[id] !== next.attachmentsById[id]) return false;
+        if (prev.originalDownloadStatesById[id] !== next.originalDownloadStatesById[id]) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Check only watermarks and receipts relevant to this group.
+  if (prev.watermarksByMessageId !== next.watermarksByMessageId) {
+    for (const item of next.group.items) {
+      const id = item.entry.id;
+      if (prev.watermarksByMessageId[id] !== next.watermarksByMessageId[id]) return false;
+    }
+  }
+
+  const hasPm = next.group.items.some((item) => item.entry.variant === "pm");
+  const hasLatestChannelOutgoing = next.group.items.some(
+    (item) => item.entry.variant !== "pm" && item.isLatestSentOutgoing,
+  );
+  if (hasLatestChannelOutgoing && prev.channelReadCursors !== next.channelReadCursors) {
+    return false;
+  }
+  if (hasLatestChannelOutgoing && prev.participants !== next.participants) {
+    return false;
+  }
+  if (hasPm && prev.directPeerReceiptsByPeer !== next.directPeerReceiptsByPeer) {
+    for (const item of next.group.items) {
+      if (item.entry.variant !== "pm") continue;
+      const peerId =
+        item.entry.senderId === next.selfIdentity
+          ? (item.entry.recipientIdentity ?? "")
+          : item.entry.senderId;
+      if (!peerId) continue;
+      if (prev.directPeerReceiptsByPeer[peerId] !== next.directPeerReceiptsByPeer[peerId]) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}

@@ -1,3 +1,4 @@
+import { Component } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
   IDLE_ORIGINAL_DOWNLOAD_STATE,
@@ -89,6 +90,86 @@ interface PhotoContextMenuState {
 }
 
 let tailGradientCounter = 0;
+
+// Shared IntersectionObserver for lazy visibility gating on offscreen photo stacks.
+const visibilityCallbacks = new WeakMap<Element, (visible: boolean) => void>();
+let sharedVisibilityObserver: IntersectionObserver | null = null;
+let sharedObserverRefCount = 0;
+
+function getSharedVisibilityObserver(): IntersectionObserver | null {
+  if (typeof IntersectionObserver === "undefined") return null;
+  if (!sharedVisibilityObserver) {
+    sharedVisibilityObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const cb = visibilityCallbacks.get(entry.target);
+          if (cb) cb(entry.isIntersecting || entry.intersectionRatio > 0);
+        }
+      },
+      { rootMargin: "320px 0px" },
+    );
+  }
+  return sharedVisibilityObserver;
+}
+
+function useStackVisibility(ref: { readonly current: HTMLElement | null }): boolean {
+  const [hasEnteredViewport, setHasEnteredViewport] = useState<boolean>(
+    () => typeof IntersectionObserver === "undefined",
+  );
+
+  useEffect(() => {
+    if (hasEnteredViewport) return;
+    const el = ref.current;
+    if (!el) return;
+    const observer = getSharedVisibilityObserver();
+    if (!observer) {
+      setHasEnteredViewport(true);
+      return;
+    }
+    sharedObserverRefCount += 1;
+    visibilityCallbacks.set(el, (visible) => {
+      if (visible) {
+        setHasEnteredViewport(true);
+      }
+    });
+    observer.observe(el);
+    return () => {
+      visibilityCallbacks.delete(el);
+      observer.unobserve(el);
+      sharedObserverRefCount = Math.max(0, sharedObserverRefCount - 1);
+      if (sharedObserverRefCount === 0 && sharedVisibilityObserver) {
+        sharedVisibilityObserver.disconnect();
+        sharedVisibilityObserver = null;
+      }
+    };
+  }, [ref, hasEnteredViewport]);
+
+  return hasEnteredViewport;
+}
+
+function arePhotoStackPropsEqual(prev: PhotoStackViewProps, next: PhotoStackViewProps): boolean {
+  if (
+    prev.cacheEpoch !== next.cacheEpoch ||
+    prev.isSelf !== next.isSelf ||
+    prev.showsSingleTail !== next.showsSingleTail ||
+    prev.retentionSeconds !== next.retentionSeconds ||
+    prev.isVoiceCallActive !== next.isVoiceCallActive ||
+    prev.isDeafened !== next.isDeafened ||
+    prev.locale !== next.locale ||
+    prev.attachmentIds.length !== next.attachmentIds.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prev.attachmentIds.length; i += 1) {
+    const id = prev.attachmentIds[i];
+    if (id !== next.attachmentIds[i]) return false;
+    if (prev.metadataById[id] !== next.metadataById[id]) return false;
+    if (prev.originalDownloadStatesById?.[id] !== next.originalDownloadStatesById?.[id]) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function sampleImageCornerGradient(
   imgEl: HTMLImageElement | null,
@@ -663,6 +744,7 @@ function SinglePhotoCard({
   onContextMenuRequest,
   tileClassName,
   showCaptionOverlay = false,
+  isVisible = true,
 }: {
   attachmentId: string;
   metadata?: Attachment;
@@ -683,6 +765,7 @@ function SinglePhotoCard({
   onContextMenuRequest?: (e: MouseEvent, attachmentId: string, triggerEl: HTMLElement | null) => void;
   tileClassName?: string;
   showCaptionOverlay?: boolean;
+  isVisible?: boolean;
 }) {
   const isExpired = originalState.status === "expired";
   const isHdr = !isExpired && isHdrAttachment(metadata);
@@ -695,7 +778,7 @@ function SinglePhotoCard({
     onLoadAttachmentUrl,
     retrySeq,
     cacheEpoch,
-    !isExpired,
+    !isExpired && isVisible,
   );
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -918,6 +1001,7 @@ function StackLayerImage({
   liveVideoMuted,
   onLiveVideoError,
   onLiveVideoEnded,
+  isVisible = true,
 }: {
   attachmentId: string;
   metadata?: Attachment;
@@ -932,6 +1016,7 @@ function StackLayerImage({
   liveVideoMuted?: boolean;
   onLiveVideoError?: () => void;
   onLiveVideoEnded?: () => void;
+  isVisible?: boolean;
 }) {
   const isExpired = originalState.status === "expired";
   const isHdr = !isExpired && isHdrAttachment(metadata);
@@ -941,7 +1026,7 @@ function StackLayerImage({
     onLoadAttachmentUrl,
     retrySeq,
     cacheEpoch,
-    !isExpired,
+    !isExpired && isVisible,
   );
   if (isExpired) {
     return (
@@ -1002,7 +1087,7 @@ function StackLayerImage({
   );
 }
 
-export function PhotoStackView({
+function PhotoStackViewInner({
   attachmentIds,
   metadataById,
   originalDownloadStatesById,
@@ -1031,6 +1116,8 @@ export function PhotoStackView({
   const [contextMenu, setContextMenu] = useState<PhotoContextMenuState | null>(null);
 
   const reducedMotion = usePrefersReducedMotion();
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const isVisible = useStackVisibility(rootRef);
   const frontCardRef = useRef<HTMLDivElement | null>(null);
   const dragStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
   const isPointerHoveredRef = useRef(false);
@@ -1135,7 +1222,10 @@ export function PhotoStackView({
   if (count === 1) {
     const id = attachmentIds[0];
     return (
-      <div class={`chat-single-photo${isSelf ? " self" : " peer"}${showsSingleTail ? " has-tail" : ""}`}>
+      <div
+        ref={rootRef}
+        class={`chat-single-photo${isSelf ? " self" : " peer"}${showsSingleTail ? " has-tail" : ""}`}
+      >
         <SinglePhotoCard
           attachmentId={id}
           metadata={metadataById[id]}
@@ -1147,6 +1237,7 @@ export function PhotoStackView({
           isVoiceCallActive={isVoiceCallActive}
           isDeafened={isDeafened}
           locale={locale}
+          isVisible={isVisible}
           onLoadAttachmentUrl={onLoadAttachmentUrl}
           onLoadLiveVideoUrl={onLoadLiveVideoUrl}
           onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
@@ -1180,7 +1271,7 @@ export function PhotoStackView({
   // Grid mode: 2-column 6px gap, 12px radius tiles with count pill & Stack toggle.
   if (mode === "grid") {
     return (
-      <div class={`chat-photo-grid-wrap${isSelf ? " self" : " peer"}`}>
+      <div ref={rootRef} class={`chat-photo-grid-wrap${isSelf ? " self" : " peer"}`}>
         <div class="chat-photo-grid-header">
           <span class="chat-photo-grid-count">{count} photos</span>
           <button
@@ -1226,6 +1317,7 @@ export function PhotoStackView({
               }}
               tileClassName="chat-photo-grid-tile"
               showCaptionOverlay
+              isVisible={isVisible}
             />
           ))}
         </div>
@@ -1390,7 +1482,7 @@ export function PhotoStackView({
   };
 
   return (
-    <div class={`chat-photo-stack-wrap${isSelf ? " self" : " peer"}`}>
+    <div ref={rootRef} class={`chat-photo-stack-wrap${isSelf ? " self" : " peer"}`}>
       <div
         ref={frontCardRef}
         class={`chat-photo-stack${isDragging ? " dragging" : ""}`}
@@ -1476,6 +1568,7 @@ export function PhotoStackView({
                 liveVideoMuted={layer.isFront && stackLivePlayback.muted}
                 onLiveVideoError={layer.isFront ? stackLivePlayback.handleVideoError : undefined}
                 onLiveVideoEnded={layer.isFront ? stackLivePlayback.handleVideoEnded : undefined}
+                isVisible={isVisible}
               />
             </div>
           );
@@ -1569,4 +1662,19 @@ export function PhotoStackView({
       )}
     </div>
   );
+}
+
+/**
+ * Memoized photo stack container so unrelated ChatPane updates (typing,
+ * scroll-lock badge, unread counts, other messages' attachments) skip
+ * re-rendering unchanged stacks.
+ */
+export class PhotoStackView extends Component<PhotoStackViewProps> {
+  shouldComponentUpdate(nextProps: Readonly<PhotoStackViewProps>): boolean {
+    return !arePhotoStackPropsEqual(this.props, nextProps);
+  }
+
+  render() {
+    return <PhotoStackViewInner {...this.props} />;
+  }
 }

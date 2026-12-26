@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { Component } from "preact";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   ATTACHMENT_UPLOAD_LIMITS,
   IDLE_ORIGINAL_DOWNLOAD_STATE,
@@ -12,13 +13,17 @@ import {
   CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX,
   DIRECT_MESSAGE_UI_STYLE,
   MENTION_UI_STYLE,
+  PASSIVE_SCROLL_LISTENER_OPTIONS,
   READ_RECEIPT_UI_STYLE,
+  areChatGroupRowPropsEqual,
   buildHistorySenderNames,
+  clearMessageTokenCache,
   buildMentionCandidates,
   buildReaderInspectorModel,
   canSendComposerDraft,
   collectChannelGalleryAttachmentIds,
   computeWatermarkReadersByMessage,
+  createRafCoalescer,
   detectPreferredLocale,
   extractActiveMentionQuery,
   extractMentionsFromBody,
@@ -37,12 +42,13 @@ import {
   isMessageMentioningUser,
   readersForMessage,
   resolveReaderDisplayName,
+  messageTokenCache,
   resolveTypingDisplayName,
-  tokenizeMessageMentions,
-  tokenizeSafeMessageLinks,
+  tokenizeMessageWithCache,
 } from "./state.ts";
 import type {
   ActiveMentionQuery,
+  ChatGroupRowComparable,
   ChatMessageEntry,
   MentionCandidate,
   ToastTone,
@@ -198,6 +204,487 @@ function BubbleTail({ isSelf }: { isSelf: boolean }) {
   );
 }
 
+interface ChatGroupRowProps extends ChatGroupRowComparable {
+  activeDirectPeer: string | null;
+  receiptLabels: ReturnType<typeof getReadReceiptLabels>;
+  canOpenDirectMessage: boolean;
+  onProfilePopoverOpen: (state: ProfilePopoverState) => void;
+  onSenderContextMenuOpen: (state: SenderContextMenuState) => void;
+  onMsgContextMenuOpen: (state: MessageContextMenuState, trigger: HTMLElement) => void;
+  onOpenReaderInspector: (messageId: string, anchorEl: HTMLElement | null) => void;
+  onRetryMessage: (entry: ChatMessageEntry) => void;
+  onLoadAttachmentUrl?: ChatPaneProps["onLoadAttachmentUrl"];
+  onLoadLiveVideoUrl?: ChatPaneProps["onLoadLiveVideoUrl"];
+  onReleaseLiveVideoUrl?: ChatPaneProps["onReleaseLiveVideoUrl"];
+  onPrefetchOriginal?: ChatPaneProps["onPrefetchOriginal"];
+  onEnqueueOriginal?: ChatPaneProps["onEnqueueOriginal"];
+  onRetryOriginal?: ChatPaneProps["onRetryOriginal"];
+  onDownloadAttachment?: ChatPaneProps["onDownloadAttachment"];
+  onNotify?: ChatPaneProps["onNotify"];
+  onOpenGallery: (payload: PhotoOpenPayload) => void;
+  onStackDragChange: (dragging: boolean) => void;
+  onStackInteractionLockChange: (locked: boolean) => void;
+  getCachedUserAvatarUrl?: ChatPaneProps["getCachedUserAvatarUrl"];
+  onLoadUserAvatarUrl?: ChatPaneProps["onLoadUserAvatarUrl"];
+}
+
+class ChatGroupRow extends Component<ChatGroupRowProps> {
+  shouldComponentUpdate(nextProps: Readonly<ChatGroupRowProps>): boolean {
+    return !areChatGroupRowPropsEqual(this.props, nextProps);
+  }
+
+  private renderContent(entry: ChatMessageEntry) {
+    const {
+      isDirectMode,
+      selfIdentity,
+      displayNameByIdentity,
+      onProfilePopoverOpen,
+    } = this.props;
+    const cached = tokenizeMessageWithCache(
+      messageTokenCache,
+      entry.body,
+      entry.mentionIdentities,
+      isDirectMode || entry.variant === "pm" ? false : entry.mentionAll,
+      displayNameByIdentity,
+    );
+    return cached.mentionTokens.map((tok, tIdx) => {
+      if (tok.kind === "mention_all") {
+        return (
+          <span key={`m-${tIdx}`} class="mention-pill all">
+            {tok.label ?? tok.raw}
+          </span>
+        );
+      }
+      if (tok.kind === "mention_user" && tok.identity) {
+        const isSelfMention = Boolean(selfIdentity && tok.identity === selfIdentity);
+        const targetId = tok.identity;
+        const targetName = displayNameByIdentity[targetId] ?? targetId;
+        return (
+          <button
+            key={`m-${tIdx}`}
+            type="button"
+            class={`mention-pill user${isSelfMention ? " self" : ""}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              const rect = e.currentTarget.getBoundingClientRect();
+              onProfilePopoverOpen({
+                identity: targetId,
+                displayName: targetName,
+                anchorRect: {
+                  top: rect.top,
+                  left: rect.left,
+                  bottom: rect.bottom,
+                  right: rect.right,
+                },
+              });
+            }}
+          >
+            {tok.label ?? tok.raw}
+          </button>
+        );
+      }
+      const linkSegments = cached.linkSegmentsByTokenIndex[tIdx] ?? [];
+      return linkSegments.map((seg, sIdx) =>
+        seg.type === "link" ? (
+          <a key={`t-${tIdx}-${sIdx}`} href={seg.value} target="_blank" rel="noopener noreferrer">
+            {seg.value}
+          </a>
+        ) : (
+          <span key={`t-${tIdx}-${sIdx}`}>{seg.value}</span>
+        ),
+      );
+    });
+  }
+
+  render() {
+    const {
+      group,
+      isDirectMode,
+      selfIdentity,
+      locale,
+      cacheEpoch,
+      retentionSeconds,
+      isVoiceCallActive,
+      isDeafened,
+      ignoredIdentities,
+      presenceAvatarUrlByIdentity,
+      attachmentsById,
+      originalDownloadStatesById,
+      watermarksByMessageId,
+      channelReadCursors,
+      directPeerReceiptsByPeer,
+      socialAliasesByIdentity,
+      participants,
+      historySenderNames,
+      receiptLabels,
+      canOpenDirectMessage,
+      onProfilePopoverOpen,
+      onSenderContextMenuOpen,
+      onMsgContextMenuOpen,
+      onOpenReaderInspector,
+      onRetryMessage,
+      onLoadAttachmentUrl,
+      onLoadLiveVideoUrl,
+      onReleaseLiveVideoUrl,
+      onPrefetchOriginal,
+      onEnqueueOriginal,
+      onRetryOriginal,
+      onDownloadAttachment,
+      onNotify,
+      onOpenGallery,
+      onStackDragChange,
+      onStackInteractionLockChange,
+      getCachedUserAvatarUrl,
+      onLoadUserAvatarUrl,
+    } = this.props;
+
+    if (group.kind === "system") {
+      const item = group.items[0];
+      return <div class="chat-system-pill">{item.entry.body}</div>;
+    }
+
+    const variantClass =
+      group.items[0]?.entry.variant === "friend"
+        ? " friend"
+        : group.items[0]?.entry.variant === "pm"
+          ? " pm"
+          : "";
+    const showSenderHeader = !group.isSelf || Boolean(variantClass);
+
+    return (
+      <div class="chat-group-block">
+        {group.timeSeparatorLabel && (
+          <div class="chat-time-separator" role="separator">
+            <span>{group.timeSeparatorLabel}</span>
+          </div>
+        )}
+
+        <div class={`chat-group ${group.isSelf ? "self" : "peer"}`}>
+          {showSenderHeader && (() => {
+            const pillMetrics = getConcentricSenderPillMetrics(24, 3, 1);
+            const canDmSender = !group.isSelf && canOpenDirectMessage;
+            return (
+              <button
+                type="button"
+                class={`chat-sender chat-sender-btn${variantClass}${group.isSelf ? " is-self" : ""}`}
+                style={{
+                  "--sender-pill-h": `${pillMetrics.height}px`,
+                  "--sender-pill-pad": `${pillMetrics.innerPadding}px`,
+                  "--sender-avatar-d": `${pillMetrics.avatarDiameter}px`,
+                } as Record<string, string>}
+                aria-haspopup="dialog"
+                aria-label={`View profile for ${group.senderName}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                  onProfilePopoverOpen({
+                    identity: group.senderId,
+                    displayName: group.senderName,
+                    anchorRect: {
+                      top: rect.top,
+                      left: rect.left,
+                      bottom: rect.bottom,
+                      right: rect.right,
+                    },
+                  });
+                }}
+                onContextMenu={(e) => {
+                  if (!canDmSender) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSenderContextMenuOpen({
+                    identity: group.senderId,
+                    displayName: group.senderName,
+                    x: e.clientX,
+                    y: e.clientY,
+                  });
+                }}
+              >
+                <span
+                  class={`chat-sender-avatar${group.isSelf ? " self" : ""}`}
+                  aria-hidden="true"
+                >
+                  {getInitials(group.senderName)}
+                </span>
+                <span class="chat-sender-name">{group.senderName}</span>
+                {group.items.length > 0 && (
+                  <span class="chat-sender-time">{group.items[0].timeLabel}</span>
+                )}
+              </button>
+            );
+          })()}
+
+          {group.items.map(
+            ({ entry, timeLabel, position, effectiveShowsTail, isLatestSentOutgoing }) => {
+              const radii = getBubbleCornerRadii(position, group.isSelf, false);
+              const bubbleStyle = {
+                borderStartStartRadius: `${radii.topLeft}px`,
+                borderStartEndRadius: `${radii.topRight}px`,
+                borderEndEndRadius: `${radii.bottomRight}px`,
+                borderEndStartRadius: `${radii.bottomLeft}px`,
+              };
+              const itemVariant =
+                entry.variant === "friend"
+                  ? " friend"
+                  : entry.variant === "pm"
+                    ? " pm"
+                    : "";
+              const hasBody = entry.body.length > 0;
+              const hasAttachments = Boolean(
+                entry.attachmentIds && entry.attachmentIds.length > 0,
+              );
+              const dmPeerId =
+                entry.senderId === selfIdentity
+                  ? (entry.recipientIdentity ?? "")
+                  : entry.senderId;
+              const dmPeerReceipt =
+                entry.variant === "pm" && dmPeerId
+                  ? directPeerReceiptsByPeer[dmPeerId]
+                  : null;
+              const receipt = formatReadReceiptCaption({
+                scope: entry.variant === "pm" ? "direct" : "channel",
+                status: entry.status,
+                isLatestSentOutgoing,
+                messageId: entry.id,
+                messageSeq: entry.seq,
+                selfIdentity,
+                channelCursors: channelReadCursors,
+                peerReceipt: dmPeerReceipt,
+                errorMessage: entry.errorMessage,
+              });
+              const watermarkReaders =
+                entry.variant === "pm" ? [] : (watermarksByMessageId[entry.id] ?? []);
+              const messageReaders =
+                entry.variant !== "pm" && receipt.kind === "read"
+                  ? readersForMessage({
+                      cursors: channelReadCursors,
+                      messageId: entry.id,
+                      messageSeq: entry.seq,
+                      excludingIdentity: selfIdentity || entry.senderId,
+                      socialAliases: socialAliasesByIdentity,
+                      presenceParticipants: participants,
+                      historySenderNames,
+                    })
+                  : [];
+              const inlineReaderSummary =
+                entry.variant !== "pm" && receipt.kind === "read"
+                  ? formatReaderSummary(messageReaders, locale)
+                  : "";
+              const isChannelReadSummary =
+                entry.variant !== "pm" &&
+                receipt.kind === "read" &&
+                watermarkReaders.length > 0 &&
+                inlineReaderSummary.length > 0;
+              const showWatermarkStackOnly =
+                watermarkReaders.length > 0 && !isChannelReadSummary;
+              const showDeliveryCaption = receipt.kind !== "none";
+              const canInspectMessage = entry.kind === "chat" && entry.status === "sent";
+              const handleBubbleContextMenu = (e: MouseEvent) => {
+                if (!canInspectMessage) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const target = e.currentTarget as HTMLElement;
+                const rect = target.getBoundingClientRect();
+                const menuW = 168;
+                const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
+                const vh = typeof window !== "undefined" ? window.innerHeight : 768;
+                onMsgContextMenuOpen(
+                  {
+                    messageId: entry.id,
+                    x: Math.max(8, Math.min(vw - menuW - 8, e.clientX)),
+                    y: Math.max(8, Math.min(vh - 48, e.clientY)),
+                    anchorRect: {
+                      top: rect.top,
+                      left: rect.left,
+                      bottom: rect.bottom,
+                      right: rect.right,
+                    },
+                  },
+                  target,
+                );
+              };
+              const dmPeerDisplayName =
+                entry.variant === "pm" && dmPeerReceipt
+                  ? resolveReaderDisplayName({
+                      identity: dmPeerReceipt.identity,
+                      cursorDisplayName: dmPeerReceipt.display_name,
+                      socialAliases: socialAliasesByIdentity,
+                      presenceParticipants: participants,
+                      historySenderNames,
+                    })
+                  : "";
+              const dmReadTimestamp =
+                entry.variant === "pm" && dmPeerReceipt
+                  ? formatReadTimestampHHmm(dmPeerReceipt.updated_at)
+                  : null;
+              const dmReadLabel = dmReadTimestamp
+                ? receiptLabels.dmReadWithTime(dmReadTimestamp)
+                : receiptLabels.dmRead;
+
+              const isMentionHighlighted =
+                !group.isSelf &&
+                !isDirectMode &&
+                entry.variant !== "pm" &&
+                isMessageMentioningUser(entry, selfIdentity, {
+                  ignoredIdentities: ignoredIdentities,
+                });
+              return (
+                <div
+                  key={entry.id}
+                  class={`chat-item ${group.isSelf ? "self" : "peer"} pos-${position}${effectiveShowsTail ? " has-tail" : ""}`}
+                >
+                  <div class="chat-item-row">
+                    {hasBody && (
+                      <div
+                        class={`chat-bubble pos-${position}${itemVariant}${isMentionHighlighted ? " mention-highlighted" : ""}${entry.status === "failed" ? " failed" : ""}${effectiveShowsTail ? " has-tail" : ""}`}
+                        style={bubbleStyle}
+                        onContextMenu={handleBubbleContextMenu}
+                      >
+                        {isMentionHighlighted && (
+                          <span class="chat-mention-accent-bar" aria-hidden="true" />
+                        )}
+                        {this.renderContent(entry)}
+                        {effectiveShowsTail && <BubbleTail isSelf={group.isSelf} />}
+                      </div>
+                    )}
+
+                    {timeLabel && (
+                      <span class="chat-hover-time" aria-hidden="true">
+                        {timeLabel}
+                      </span>
+                    )}
+                  </div>
+
+                  {hasAttachments && entry.attachmentIds && (
+                    <PhotoStackView
+                      attachmentIds={entry.attachmentIds}
+                      metadataById={attachmentsById as Record<string, typeof attachmentsById[string]>}
+                      originalDownloadStatesById={originalDownloadStatesById}
+                      cacheEpoch={cacheEpoch}
+                      isSelf={group.isSelf}
+                      showsSingleTail={!hasBody && (position === "single" || position === "last")}
+                      retentionSeconds={retentionSeconds}
+                      isVoiceCallActive={isVoiceCallActive}
+                      isDeafened={isDeafened}
+                      locale={locale}
+                      onLoadAttachmentUrl={onLoadAttachmentUrl}
+                      onLoadLiveVideoUrl={onLoadLiveVideoUrl}
+                      onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
+                      onPrefetchOriginal={onPrefetchOriginal}
+                      onEnqueueOriginal={onEnqueueOriginal}
+                      onRetryOriginal={onRetryOriginal}
+                      onDownloadAttachment={onDownloadAttachment}
+                      onNotify={onNotify}
+                      onOpen={onOpenGallery}
+                      onStackDragChange={onStackDragChange}
+                      onStackInteractionLockChange={onStackInteractionLockChange}
+                    />
+                  )}
+
+                  {showWatermarkStackOnly && (
+                    <div class={`chat-meta chat-watermark-row ${group.isSelf ? "self" : "peer"}`}>
+                      <ReaderAvatarStack
+                        readers={watermarkReaders}
+                        locale={locale}
+                        presenceAvatarUrlByIdentity={presenceAvatarUrlByIdentity}
+                        onOpen={(anchorEl) => onOpenReaderInspector(entry.id, anchorEl)}
+                        getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                        onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+                      />
+                    </div>
+                  )}
+
+                  {showDeliveryCaption && (
+                    <div class={`chat-meta ${group.isSelf ? "self" : "peer"}`}>
+                      {receipt.kind === "sending" && (
+                        <span class="chat-delivery-sending">
+                          <span class="chat-spinner mini" aria-hidden="true" />
+                          <span>{receipt.text}</span>
+                        </span>
+                      )}
+                      {receipt.kind === "read" && entry.variant === "pm" && dmPeerReceipt && (
+                        <button
+                          type="button"
+                          class="chat-dm-receipt-btn"
+                          aria-label={`${dmPeerDisplayName}, ${dmReadLabel}`}
+                          title={receiptLabels.showsWhoReadHint}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenReaderInspector(entry.id, e.currentTarget);
+                          }}
+                        >
+                          <ReaderAvatar
+                            identity={dmPeerReceipt.identity}
+                            displayName={dmPeerDisplayName}
+                            size={READ_RECEIPT_UI_STYLE.miniAvatarSize}
+                            hasAvatar={dmPeerReceipt.has_avatar}
+                            avatarETag={dmPeerReceipt.avatar_etag}
+                            presenceAvatarUrl={presenceAvatarUrlByIdentity[dmPeerReceipt.identity]}
+                            getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                            onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+                          />
+                          <span class="chat-delivery-read chat-dm-read-text">
+                            {dmReadLabel}
+                          </span>
+                        </button>
+                      )}
+                      {receipt.kind === "read" && entry.variant !== "pm" && isChannelReadSummary && (
+                        <ReaderAvatarStack
+                          readers={watermarkReaders}
+                          locale={locale}
+                          inlineSummary={inlineReaderSummary}
+                          presenceAvatarUrlByIdentity={presenceAvatarUrlByIdentity}
+                          onOpen={(anchorEl) => onOpenReaderInspector(entry.id, anchorEl)}
+                          getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                          onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+                        />
+                      )}
+                      {receipt.kind === "read" && entry.variant !== "pm" && !isChannelReadSummary && (
+                        <button
+                          type="button"
+                          class="chat-receipt-btn"
+                          aria-label={inlineReaderSummary || receipt.text}
+                          title={receiptLabels.showsWhoReadHint}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenReaderInspector(entry.id, e.currentTarget);
+                          }}
+                        >
+                          <span class="chat-delivery-read">
+                            {inlineReaderSummary || receipt.text}
+                          </span>
+                        </button>
+                      )}
+                      {receipt.kind === "delivered" && (
+                        <span class="chat-delivery-sent">{receipt.text}</span>
+                      )}
+                      {receipt.kind === "failed" && (
+                        <>
+                          <span class="chat-failed-label">
+                            <IconAlert size={11} />
+                            <span>{receipt.text}</span>
+                          </span>
+                          <button
+                            type="button"
+                            class="chat-retry-btn"
+                            onClick={() => onRetryMessage(entry)}
+                          >
+                            Retry
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            },
+          )}
+        </div>
+      </div>
+    );
+  }
+}
+
 function TypingIndicatorBubble({
   participants,
   locale,
@@ -317,7 +804,6 @@ export function ChatPane({
   const [isLockedToBottom, setIsLockedToBottom] = useState(true);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [unseenCount, setUnseenCount] = useState(0);
-  const [swipeOffsetX, setSwipeOffsetX] = useState(0);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [inspectedMessageId, setInspectedMessageId] = useState<string | null>(null);
   const [inspectorAnchorRect, setInspectorAnchorRect] = useState<AnchorRect | null>(null);
@@ -346,13 +832,16 @@ export function ChatPane({
   const stackInteractionLockRef = useRef(false);
   const activeDragSwipeAllowedRef = useRef<boolean | null>(null);
   const swipeStartRef = useRef<{ x: number; y: number; active: boolean } | null>(null);
+  const pendingSwipeOffsetRef = useRef(0);
+  const appliedSwipeOffsetRef = useRef(0);
+  const swipeRafRef = useRef<ReturnType<typeof createRafCoalescer> | null>(null);
   const blankDownRef = useRef<{ x: number; y: number; blank: boolean } | null>(null);
   const lastGalleryTriggerRef = useRef<HTMLElement | null>(null);
 
   const locale = detectPreferredLocale();
-  const mentionLabels = getMentionLabels(locale);
-  const dmLabels = getDirectMessageLabels(locale);
-  const ignoredSet = new Set(state.ignoredIdentities);
+  const mentionLabels = useMemo(() => getMentionLabels(locale), [locale]);
+  const dmLabels = useMemo(() => getDirectMessageLabels(locale), [locale]);
+  const ignoredSet = useMemo(() => new Set(state.ignoredIdentities), [state.ignoredIdentities]);
 
   const isDirectMode = state.activeDirectPeer !== null;
   const activeDirectPeer = state.activeDirectPeer;
@@ -386,23 +875,34 @@ export function ChatPane({
     : Boolean(isInVoiceChannel && activeChannelId && onUploadImage);
 
   // Strict timeline separation: DMs live exclusively in directMessagesByPeer.
-  const entries = isDirectMode && activeDirectPeer
-    ? (state.directMessagesByPeer[activeDirectPeer] ?? []).filter(
-        (m) => m.senderId === state.identity || !ignoredSet.has(m.senderId),
-      )
-    : activeChannelId
-      ? (state.messagesByChannel[activeChannelId] ?? [])
-      : [];
-  const groups = groupChatMessages(entries, state.identity);
+  const entries = useMemo(
+    () =>
+      isDirectMode && activeDirectPeer
+        ? (state.directMessagesByPeer[activeDirectPeer] ?? []).filter(
+            (m) => m.senderId === state.identity || !ignoredSet.has(m.senderId),
+          )
+        : activeChannelId
+          ? (state.messagesByChannel[activeChannelId] ?? [])
+          : [],
+    [
+      isDirectMode,
+      activeDirectPeer,
+      activeChannelId,
+      state.directMessagesByPeer,
+      state.messagesByChannel,
+      state.identity,
+      ignoredSet,
+    ],
+  );
+  const groups = useMemo(() => groupChatMessages(entries, state.identity), [entries, state.identity]);
   const pendingScopeKey = isDirectMode && activeDirectPeer ? `dm:${activeDirectPeer}` : activeChannelId;
   const pendingAttachments = pendingScopeKey
     ? (state.pendingAttachmentsByChannel[pendingScopeKey] ?? [])
     : [];
   const inFlightUploads = hasInFlightPendingAttachments(pendingAttachments);
   const canSend = canCompose && canSendComposerDraft(draft, pendingAttachments);
-  const channelGalleryIds = collectChannelGalleryAttachmentIds(entries);
-
-  const historySenderNamesForTyping = buildHistorySenderNames(entries);
+  const channelGalleryIds = useMemo(() => collectChannelGalleryAttachmentIds(entries), [entries]);
+  const historySenderNames = useMemo(() => buildHistorySenderNames(entries), [entries]);
   const rawTypingEntries: TypingParticipantEntry[] = isDirectMode
     ? (activeDirectPeer ? (state.typingByDirectPeer?.[activeDirectPeer] ?? []) : [])
     : (() => {
@@ -436,7 +936,7 @@ export function ChatPane({
         payloadDisplayName: entry.displayName,
         socialAliases: state.socialAliasesByIdentity,
         presenceParticipants: state.participants,
-        historySenderNames: historySenderNamesForTyping,
+        historySenderNames,
       }),
     }));
   const typingTargetId = isDirectMode
@@ -446,6 +946,12 @@ export function ChatPane({
       : null;
 
   useEffect(() => {
+    if (!state.serverConnected) {
+      clearMessageTokenCache();
+    }
+  }, [state.serverConnected]);
+
+  useEffect(() => {
     return () => {
       onComposerTypingStop?.("switch");
     };
@@ -453,24 +959,31 @@ export function ChatPane({
 
   // Mention autocomplete candidates: ranked channel participants -> online -> history senders.
   // `@all` is strictly hidden in 1:1 DM mode.
-  const mentionCandidatePool = buildMentionCandidates({
-    participants: state.participants,
-    activeChannelId: isDirectMode ? null : activeChannelId,
-    historyEntries: entries,
-    socialAliases: state.socialAliasesByIdentity,
-    selfIdentity: state.identity,
-  });
-  const mentionCandidates =
-    mentionQueryState && mentionDismissedAt !== mentionQueryState.startIndex
-      ? filterMentionCandidates({
-          candidates: mentionCandidatePool,
-          query: mentionQueryState.query,
-          includeAll: !isDirectMode,
-          selfIdentity: state.identity,
-          limit: 24,
-          allLabel: mentionLabels.allLabel,
-        })
-      : [];
+  const mentionCandidatePool = useMemo(
+    () =>
+      buildMentionCandidates({
+        participants: state.participants,
+        activeChannelId: isDirectMode ? null : activeChannelId,
+        historyEntries: entries,
+        socialAliases: state.socialAliasesByIdentity,
+        selfIdentity: state.identity,
+      }),
+    [state.participants, isDirectMode, activeChannelId, entries, state.socialAliasesByIdentity, state.identity],
+  );
+  const mentionCandidates = useMemo(
+    () =>
+      mentionQueryState && mentionDismissedAt !== mentionQueryState.startIndex
+        ? filterMentionCandidates({
+            candidates: mentionCandidatePool,
+            query: mentionQueryState.query,
+            includeAll: !isDirectMode,
+            selfIdentity: state.identity,
+            limit: 24,
+            allLabel: mentionLabels.allLabel,
+          })
+        : [],
+    [mentionQueryState, mentionDismissedAt, mentionCandidatePool, isDirectMode, state.identity, mentionLabels.allLabel],
+  );
   const isMentionPopoverOpen = canCompose && mentionQueryState !== null && mentionCandidates.length > 0;
   const clampedMentionIdx =
     mentionCandidates.length > 0
@@ -497,8 +1010,15 @@ export function ChatPane({
       setIsLockedToBottom(true);
       setShowScrollToBottom(false);
       setUnseenCount(0);
-      setSwipeOffsetX(0);
-      if (el) el.scrollTop = el.scrollHeight;
+      pendingSwipeOffsetRef.current = 0;
+      appliedSwipeOffsetRef.current = 0;
+      swipeRafRef.current?.cancel();
+      swipeRafRef.current = null;
+      if (el) {
+        el.style.removeProperty("--swipe-offset-x");
+        el.classList.remove("revealing-timestamps");
+        el.scrollTop = el.scrollHeight;
+      }
       updateChatScrollEdges();
       return;
     }
@@ -638,19 +1158,63 @@ export function ChatPane({
     };
   }, [plusMenuOpen]);
 
-  const handleScroll = () => {
+  const applySwipeOffsetToDom = useCallback((nextOffset: number) => {
     const el = scrollRef.current;
     if (!el) return;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const locked = distance <= CHAT_AUTO_SCROLL_THRESHOLD_PX;
-    const revealButton = distance > CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX;
-    pinnedRef.current = locked;
-    setIsLockedToBottom(locked);
-    setShowScrollToBottom(revealButton);
-    if (locked) {
-      setUnseenCount(0);
+    if (appliedSwipeOffsetRef.current === nextOffset) return;
+    appliedSwipeOffsetRef.current = nextOffset;
+    if (nextOffset < 0) {
+      el.classList.add("revealing-timestamps");
+      el.style.setProperty("--swipe-offset-x", `${nextOffset}px`);
+    } else {
+      el.style.removeProperty("--swipe-offset-x");
+      el.classList.remove("revealing-timestamps");
     }
-  };
+  }, []);
+
+  const scheduleSwipeOffset = useCallback(
+    (nextOffset: number) => {
+      pendingSwipeOffsetRef.current = nextOffset;
+      if (!swipeRafRef.current) {
+        swipeRafRef.current = createRafCoalescer(() => {
+          applySwipeOffsetToDom(pendingSwipeOffsetRef.current);
+        });
+      }
+      swipeRafRef.current.schedule();
+    },
+    [applySwipeOffsetToDom],
+  );
+
+  const resetSwipeOffset = useCallback(() => {
+    swipeRafRef.current?.cancel();
+    swipeRafRef.current = null;
+    pendingSwipeOffsetRef.current = 0;
+    applySwipeOffsetToDom(0);
+  }, [applySwipeOffsetToDom]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const scrollCoalescer = createRafCoalescer(() => {
+      const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const locked = distance <= CHAT_AUTO_SCROLL_THRESHOLD_PX;
+      const revealButton = distance > CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX;
+      pinnedRef.current = locked;
+      setIsLockedToBottom((prev) => (prev === locked ? prev : locked));
+      setShowScrollToBottom((prev) => (prev === revealButton ? prev : revealButton));
+      if (locked) {
+        setUnseenCount((prev) => (prev === 0 ? prev : 0));
+      }
+    });
+    const onScroll = () => scrollCoalescer.schedule();
+    el.addEventListener("scroll", onScroll, PASSIVE_SCROLL_LISTENER_OPTIONS);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      scrollCoalescer.cancel();
+      swipeRafRef.current?.cancel();
+      swipeRafRef.current = null;
+    };
+  }, [viewKey]);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
@@ -950,21 +1514,27 @@ export function ChatPane({
     }
   }, []);
 
-  const handleStackDragChange = useCallback((dragging: boolean) => {
-    stackDraggingRef.current = dragging;
-    if (dragging) {
-      swipeStartRef.current = null;
-      setSwipeOffsetX(0);
-    }
-  }, []);
+  const handleStackDragChange = useCallback(
+    (dragging: boolean) => {
+      stackDraggingRef.current = dragging;
+      if (dragging) {
+        swipeStartRef.current = null;
+        resetSwipeOffset();
+      }
+    },
+    [resetSwipeOffset],
+  );
 
-  const handleStackInteractionLockChange = useCallback((locked: boolean) => {
-    stackInteractionLockRef.current = locked;
-    if (locked) {
-      swipeStartRef.current = null;
-      setSwipeOffsetX(0);
-    }
-  }, []);
+  const handleStackInteractionLockChange = useCallback(
+    (locked: boolean) => {
+      stackInteractionLockRef.current = locked;
+      if (locked) {
+        swipeStartRef.current = null;
+        resetSwipeOffset();
+      }
+    },
+    [resetSwipeOffset],
+  );
 
   const handlePanePointerDown = (e: PointerEvent) => {
     blankDownRef.current = {
@@ -1030,7 +1600,9 @@ export function ChatPane({
     if (typeof window !== "undefined" && (window.getSelection()?.toString().length ?? 0) > 0) {
       activeDragSwipeAllowedRef.current = false;
       swipeStartRef.current = null;
-      if (swipeOffsetX !== 0) setSwipeOffsetX(0);
+      if (appliedSwipeOffsetRef.current !== 0 || pendingSwipeOffsetRef.current !== 0) {
+        resetSwipeOffset();
+      }
       return;
     }
     const dx = e.clientX - swipe.x;
@@ -1040,21 +1612,25 @@ export function ChatPane({
       shouldTrackTimestampSwipe(dx, dy, stackDraggingRef.current, stackInteractionLockRef.current)
     ) {
       swipe.active = true;
-      setSwipeOffsetX(clampTimestampSwipeOffset(dx));
+      scheduleSwipeOffset(clampTimestampSwipeOffset(dx));
     }
   };
 
   const handleScrollPointerEnd = () => {
     activeDragSwipeAllowedRef.current = null;
     swipeStartRef.current = null;
-    if (swipeOffsetX !== 0) {
-      setSwipeOffsetX(0);
+    if (appliedSwipeOffsetRef.current !== 0 || pendingSwipeOffsetRef.current !== 0) {
+      resetSwipeOffset();
     }
   };
 
-  const activeStreams = !isDirectMode && activeChannelId
-    ? getActiveLiveStreams(state.liveStreamsByChannel[activeChannelId])
-    : [];
+  const activeStreams = useMemo(
+    () =>
+      !isDirectMode && activeChannelId
+        ? getActiveLiveStreams(state.liveStreamsByChannel[activeChannelId])
+        : [],
+    [isDirectMode, activeChannelId, state.liveStreamsByChannel],
+  );
   const showInlineSend = shouldShowInlineSendButton(draft, pendingAttachments.length);
   const canGoLiveHere =
     !isDirectMode &&
@@ -1062,100 +1638,106 @@ export function ChatPane({
     activeChannel?.allow_screen_share !== false &&
     Boolean(onOpenGoLive);
   const pasteHint = formatPasteHint();
-  const receiptLabels = getReadReceiptLabels(locale);
-  const channelReadCursors = !isDirectMode && activeChannelId
-    ? (state.readCursorsByChannel[activeChannelId] ?? [])
-    : [];
-  const channelParticipants = !isDirectMode && activeChannelId
-    ? state.participants.filter((p) => p.channel_id === activeChannelId)
-    : [];
-  const historySenderNames = buildHistorySenderNames(entries);
-  const displayNameByIdentity: Record<string, string> = { ...historySenderNames };
-  for (const p of state.participants) {
-    if (p.display_name) displayNameByIdentity[p.identity] = p.display_name;
-  }
-  for (const c of state.directConversations) {
-    if (c.peer_display_name) displayNameByIdentity[c.peer_identity] = c.peer_display_name;
-  }
-  if (state.socialAliasesByIdentity) {
-    for (const [id, alias] of Object.entries(state.socialAliasesByIdentity)) {
-      if (alias.trim()) displayNameByIdentity[id] = alias.trim();
+  const receiptLabels = useMemo(() => getReadReceiptLabels(locale), [locale]);
+  const channelReadCursors = useMemo(
+    () => (!isDirectMode && activeChannelId ? (state.readCursorsByChannel[activeChannelId] ?? []) : []),
+    [isDirectMode, activeChannelId, state.readCursorsByChannel],
+  );
+  const channelParticipants = useMemo(
+    () =>
+      !isDirectMode && activeChannelId
+        ? state.participants.filter((p) => p.channel_id === activeChannelId)
+        : [],
+    [isDirectMode, activeChannelId, state.participants],
+  );
+  const displayNameByIdentity = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = { ...historySenderNames };
+    for (const p of state.participants) {
+      if (p.display_name) map[p.identity] = p.display_name;
     }
-  }
-  if (state.identity && state.displayName) {
-    displayNameByIdentity[state.identity] = state.displayName;
-  }
-  const presenceAvatarUrlByIdentity: Record<string, string | undefined> = {};
-  for (const participant of state.participants) {
-    if (participant.avatar_url) {
-      presenceAvatarUrlByIdentity[participant.identity] = participant.avatar_url;
+    for (const c of state.directConversations) {
+      if (c.peer_display_name) map[c.peer_identity] = c.peer_display_name;
     }
-  }
-  const watermarksByMessageId = isDirectMode
-    ? {}
-    : computeWatermarkReadersByMessage({
-        entries,
-        cursors: channelReadCursors,
-        excludingIdentity: state.identity,
-        socialAliases: state.socialAliasesByIdentity,
-        presenceParticipants: state.participants,
-        historySenderNames,
-      });
+    if (state.socialAliasesByIdentity) {
+      for (const [id, alias] of Object.entries(state.socialAliasesByIdentity)) {
+        if (alias.trim()) map[id] = alias.trim();
+      }
+    }
+    if (state.identity && state.displayName) {
+      map[state.identity] = state.displayName;
+    }
+    return map;
+  }, [
+    historySenderNames,
+    state.participants,
+    state.directConversations,
+    state.socialAliasesByIdentity,
+    state.identity,
+    state.displayName,
+  ]);
+  const presenceAvatarUrlByIdentity = useMemo<Record<string, string | undefined>>(() => {
+    const map: Record<string, string | undefined> = {};
+    for (const participant of state.participants) {
+      if (participant.avatar_url) {
+        map[participant.identity] = participant.avatar_url;
+      }
+    }
+    return map;
+  }, [state.participants]);
+  const watermarksByMessageId = useMemo(
+    () =>
+      isDirectMode
+        ? {}
+        : computeWatermarkReadersByMessage({
+            entries,
+            cursors: channelReadCursors,
+            excludingIdentity: state.identity,
+            socialAliases: state.socialAliasesByIdentity,
+            presenceParticipants: state.participants,
+            historySenderNames,
+          }),
+    [
+      isDirectMode,
+      entries,
+      channelReadCursors,
+      state.identity,
+      state.socialAliasesByIdentity,
+      state.participants,
+      historySenderNames,
+    ],
+  );
 
-  const renderMessageContent = (entry: ChatMessageEntry) => {
-    const tokens = tokenizeMessageMentions(
-      entry.body,
-      entry.mentionIdentities,
-      isDirectMode || entry.variant === "pm" ? false : entry.mentionAll,
-      displayNameByIdentity,
-    );
-    return tokens.map((tok, tIdx) => {
-      if (tok.kind === "mention_all") {
-        return (
-          <span key={`m-${tIdx}`} class="mention-pill all">
-            {tok.label ?? tok.raw}
-          </span>
+  const handleMsgContextMenuOpen = useCallback(
+    (menuState: MessageContextMenuState, trigger: HTMLElement) => {
+      lastInspectorTriggerRef.current = trigger;
+      setMsgContextMenu(menuState);
+    },
+    [],
+  );
+
+  const handleRetryMessage = useCallback(
+    (entry: ChatMessageEntry) => {
+      if (isDirectMode && activeDirectPeer && onSendDirectMessage) {
+        onSendDirectMessage(
+          activeDirectPeer,
+          entry.body,
+          entry.id,
+          entry.mentionIdentities,
         );
+      } else {
+        onSendMessage(entry.body, entry.id, {
+          mentionIdentities: entry.mentionIdentities,
+          mentionAll: entry.mentionAll,
+        });
       }
-      if (tok.kind === "mention_user" && tok.identity) {
-        const isSelfMention = Boolean(state.identity && tok.identity === state.identity);
-        const targetId = tok.identity;
-        const targetName = displayNameByIdentity[targetId] ?? targetId;
-        return (
-          <button
-            key={`m-${tIdx}`}
-            type="button"
-            class={`mention-pill user${isSelfMention ? " self" : ""}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              const rect = e.currentTarget.getBoundingClientRect();
-              setProfilePopover({
-                identity: targetId,
-                displayName: targetName,
-                anchorRect: {
-                  top: rect.top,
-                  left: rect.left,
-                  bottom: rect.bottom,
-                  right: rect.right,
-                },
-              });
-            }}
-          >
-            {tok.label ?? tok.raw}
-          </button>
-        );
-      }
-      return tokenizeSafeMessageLinks(tok.raw).map((seg, sIdx) =>
-        seg.type === "link" ? (
-          <a key={`t-${tIdx}-${sIdx}`} href={seg.value} target="_blank" rel="noopener noreferrer">
-            {seg.value}
-          </a>
-        ) : (
-          <span key={`t-${tIdx}-${sIdx}`}>{seg.value}</span>
-        ),
-      );
-    });
-  };
+    },
+    [isDirectMode, activeDirectPeer, onSendDirectMessage, onSendMessage],
+  );
+
+  const retentionSeconds =
+    state.serverInfo?.retention_policy?.attachment_retention_seconds ?? null;
+  const isVoiceCallActive =
+    state.connectionState.status === "connected" || state.joinedChannelId !== null;
 
   const openReaderInspector = useCallback((messageId: string, anchorEl: HTMLElement | null) => {
     setMsgContextMenu(null);
@@ -1252,9 +1834,8 @@ export function ChatPane({
 
       <div class="scroll-edge-host chat-scroll-host">
         <div
-          class={`chat-scroll${swipeOffsetX < 0 ? " revealing-timestamps" : ""}`}
+          class="chat-scroll"
           ref={scrollRef}
-          onScroll={handleScroll}
           onPointerDown={handleScrollPointerDown}
           onPointerMove={handleScrollPointerMove}
           onPointerUp={handleScrollPointerEnd}
@@ -1287,381 +1868,51 @@ export function ChatPane({
             </div>
           )
         ) : (
-          groups.map((group) => {
-            if (group.kind === "system") {
-              const item = group.items[0];
-              return (
-                <div key={group.key} class="chat-system-pill">
-                  {item.entry.body}
-                </div>
-              );
-            }
-
-            const variantClass =
-              group.items[0]?.entry.variant === "friend"
-                ? " friend"
-                : group.items[0]?.entry.variant === "pm"
-                  ? " pm"
-                  : "";
-            const showSenderHeader = !group.isSelf || Boolean(variantClass);
-
-            return (
-              <div key={group.key} class="chat-group-block">
-                {group.timeSeparatorLabel && (
-                  <div class="chat-time-separator" role="separator">
-                    <span>{group.timeSeparatorLabel}</span>
-                  </div>
-                )}
-
-                <div
-                  class={`chat-group ${group.isSelf ? "self" : "peer"}`}
-                  style={
-                    swipeOffsetX < 0
-                      ? { transform: `translate3d(${swipeOffsetX}px, 0, 0)` }
-                      : undefined
-                  }
-                >
-                  {showSenderHeader && (() => {
-                    const pillMetrics = getConcentricSenderPillMetrics(24, 3, 1);
-                    const canDmSender = !group.isSelf && Boolean(onOpenDirectMessage);
-                    return (
-                      <button
-                        type="button"
-                        class={`chat-sender chat-sender-btn${variantClass}${group.isSelf ? " is-self" : ""}`}
-                        style={{
-                          "--sender-pill-h": `${pillMetrics.height}px`,
-                          "--sender-pill-pad": `${pillMetrics.innerPadding}px`,
-                          "--sender-avatar-d": `${pillMetrics.avatarDiameter}px`,
-                        } as Record<string, string>}
-                        aria-haspopup="dialog"
-                        aria-label={`View profile for ${group.senderName}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                          setProfilePopover({
-                            identity: group.senderId,
-                            displayName: group.senderName,
-                            anchorRect: {
-                              top: rect.top,
-                              left: rect.left,
-                              bottom: rect.bottom,
-                              right: rect.right,
-                            },
-                          });
-                        }}
-                        onContextMenu={(e) => {
-                          if (!canDmSender) return;
-                          e.preventDefault();
-                          e.stopPropagation();
-                          setSenderContextMenu({
-                            identity: group.senderId,
-                            displayName: group.senderName,
-                            x: e.clientX,
-                            y: e.clientY,
-                          });
-                        }}
-                      >
-                        <span
-                          class={`chat-sender-avatar${group.isSelf ? " self" : ""}`}
-                          aria-hidden="true"
-                        >
-                          {getInitials(group.senderName)}
-                        </span>
-                        <span class="chat-sender-name">{group.senderName}</span>
-                        {group.items.length > 0 && (
-                          <span class="chat-sender-time">{group.items[0].timeLabel}</span>
-                        )}
-                      </button>
-                    );
-                  })()}
-
-                  {group.items.map(
-                    ({ entry, timeLabel, position, effectiveShowsTail, isLatestSentOutgoing }) => {
-                      const radii = getBubbleCornerRadii(position, group.isSelf, false);
-                      const bubbleStyle = {
-                        borderStartStartRadius: `${radii.topLeft}px`,
-                        borderStartEndRadius: `${radii.topRight}px`,
-                        borderEndEndRadius: `${radii.bottomRight}px`,
-                        borderEndStartRadius: `${radii.bottomLeft}px`,
-                      };
-                      const itemVariant =
-                        entry.variant === "friend"
-                          ? " friend"
-                          : entry.variant === "pm"
-                            ? " pm"
-                            : "";
-                      const hasBody = entry.body.length > 0;
-                      const hasAttachments = Boolean(
-                        entry.attachmentIds && entry.attachmentIds.length > 0,
-                      );
-                      const dmPeerId =
-                        entry.senderId === state.identity
-                          ? (entry.recipientIdentity ?? "")
-                          : entry.senderId;
-                      const dmPeerReceipt =
-                        entry.variant === "pm" && dmPeerId
-                          ? state.directPeerReceiptsByPeer[dmPeerId]
-                          : null;
-                      const receipt = formatReadReceiptCaption({
-                        scope: entry.variant === "pm" ? "direct" : "channel",
-                        status: entry.status,
-                        isLatestSentOutgoing,
-                        messageId: entry.id,
-                        messageSeq: entry.seq,
-                        selfIdentity: state.identity,
-                        channelCursors: channelReadCursors,
-                        peerReceipt: dmPeerReceipt,
-                        errorMessage: entry.errorMessage,
-                      });
-                      const watermarkReaders =
-                        entry.variant === "pm" ? [] : (watermarksByMessageId[entry.id] ?? []);
-                      const messageReaders =
-                        entry.variant !== "pm" && receipt.kind === "read"
-                          ? readersForMessage({
-                              cursors: channelReadCursors,
-                              messageId: entry.id,
-                              messageSeq: entry.seq,
-                              excludingIdentity: state.identity || entry.senderId,
-                              socialAliases: state.socialAliasesByIdentity,
-                              presenceParticipants: state.participants,
-                              historySenderNames,
-                            })
-                          : [];
-                      const inlineReaderSummary =
-                        entry.variant !== "pm" && receipt.kind === "read"
-                          ? formatReaderSummary(messageReaders, locale)
-                          : "";
-                      const isChannelReadSummary =
-                        entry.variant !== "pm" &&
-                        receipt.kind === "read" &&
-                        watermarkReaders.length > 0 &&
-                        inlineReaderSummary.length > 0;
-                      const showWatermarkStackOnly =
-                        watermarkReaders.length > 0 && !isChannelReadSummary;
-                      const showDeliveryCaption = receipt.kind !== "none";
-                      const canInspectMessage = entry.kind === "chat" && entry.status === "sent";
-                      const handleBubbleContextMenu = (e: MouseEvent) => {
-                        if (!canInspectMessage) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        const target = e.currentTarget as HTMLElement;
-                        const rect = target.getBoundingClientRect();
-                        lastInspectorTriggerRef.current = target;
-                        const menuW = 168;
-                        const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
-                        const vh = typeof window !== "undefined" ? window.innerHeight : 768;
-                        setMsgContextMenu({
-                          messageId: entry.id,
-                          x: Math.max(8, Math.min(vw - menuW - 8, e.clientX)),
-                          y: Math.max(8, Math.min(vh - 48, e.clientY)),
-                          anchorRect: {
-                            top: rect.top,
-                            left: rect.left,
-                            bottom: rect.bottom,
-                            right: rect.right,
-                          },
-                        });
-                      };
-                      const dmPeerDisplayName =
-                        entry.variant === "pm" && dmPeerReceipt
-                          ? resolveReaderDisplayName({
-                              identity: dmPeerReceipt.identity,
-                              cursorDisplayName: dmPeerReceipt.display_name,
-                              socialAliases: state.socialAliasesByIdentity,
-                              presenceParticipants: state.participants,
-                              historySenderNames,
-                            })
-                          : "";
-                      const dmReadTimestamp =
-                        entry.variant === "pm" && dmPeerReceipt
-                          ? formatReadTimestampHHmm(dmPeerReceipt.updated_at)
-                          : null;
-                      const dmReadLabel = dmReadTimestamp
-                        ? receiptLabels.dmReadWithTime(dmReadTimestamp)
-                        : receiptLabels.dmRead;
-
-                      const isMentionHighlighted =
-                        !group.isSelf &&
-                        !isDirectMode &&
-                        entry.variant !== "pm" &&
-                        isMessageMentioningUser(entry, state.identity, {
-                          ignoredIdentities: state.ignoredIdentities,
-                        });
-                      return (
-                        <div
-                          key={entry.id}
-                          class={`chat-item ${group.isSelf ? "self" : "peer"} pos-${position}${effectiveShowsTail ? " has-tail" : ""}`}
-                        >
-                          <div class="chat-item-row">
-                            {hasBody && (
-                              <div
-                                class={`chat-bubble pos-${position}${itemVariant}${isMentionHighlighted ? " mention-highlighted" : ""}${entry.status === "failed" ? " failed" : ""}${effectiveShowsTail ? " has-tail" : ""}`}
-                                style={bubbleStyle}
-                                onContextMenu={handleBubbleContextMenu}
-                              >
-                                {isMentionHighlighted && (
-                                  <span class="chat-mention-accent-bar" aria-hidden="true" />
-                                )}
-                                {renderMessageContent(entry)}
-                                {effectiveShowsTail && <BubbleTail isSelf={group.isSelf} />}
-                              </div>
-                            )}
-
-                            {timeLabel && (
-                              <span class="chat-hover-time" aria-hidden="true">
-                                {timeLabel}
-                              </span>
-                            )}
-                          </div>
-
-                          {hasAttachments && entry.attachmentIds && (
-                            <PhotoStackView
-                              attachmentIds={entry.attachmentIds}
-                              metadataById={state.attachmentsById}
-                              originalDownloadStatesById={state.originalDownloadStatesById}
-                              cacheEpoch={state.attachmentCacheEpoch}
-                              isSelf={group.isSelf}
-                              showsSingleTail={!hasBody && (position === "single" || position === "last")}
-                              retentionSeconds={
-                                state.serverInfo?.retention_policy?.attachment_retention_seconds ??
-                                null
-                              }
-                              isVoiceCallActive={
-                                state.connectionState.status === "connected" ||
-                                state.joinedChannelId !== null
-                              }
-                              isDeafened={state.isDeafened}
-                              locale={locale}
-                              onLoadAttachmentUrl={onLoadAttachmentUrl}
-                              onLoadLiveVideoUrl={onLoadLiveVideoUrl}
-                              onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
-                              onPrefetchOriginal={onPrefetchOriginal}
-                              onEnqueueOriginal={onEnqueueOriginal}
-                              onRetryOriginal={onRetryOriginal}
-                              onDownloadAttachment={onDownloadAttachment}
-                              onNotify={onNotify}
-                              onOpen={handleOpenGallery}
-                              onStackDragChange={handleStackDragChange}
-                              onStackInteractionLockChange={handleStackInteractionLockChange}
-                            />
-                          )}
-
-                          {showWatermarkStackOnly && (
-                            <div class={`chat-meta chat-watermark-row ${group.isSelf ? "self" : "peer"}`}>
-                              <ReaderAvatarStack
-                                readers={watermarkReaders}
-                                locale={locale}
-                                presenceAvatarUrlByIdentity={presenceAvatarUrlByIdentity}
-                                onOpen={(anchorEl) => openReaderInspector(entry.id, anchorEl)}
-                                getCachedUserAvatarUrl={getCachedUserAvatarUrl}
-                                onLoadUserAvatarUrl={onLoadUserAvatarUrl}
-                              />
-                            </div>
-                          )}
-
-                          {showDeliveryCaption && (
-                            <div class={`chat-meta ${group.isSelf ? "self" : "peer"}`}>
-                              {receipt.kind === "sending" && (
-                                <span class="chat-delivery-sending">
-                                  <span class="chat-spinner mini" aria-hidden="true" />
-                                  <span>{receipt.text}</span>
-                                </span>
-                              )}
-                              {receipt.kind === "read" && entry.variant === "pm" && dmPeerReceipt && (
-                                <button
-                                  type="button"
-                                  class="chat-dm-receipt-btn"
-                                  aria-label={`${dmPeerDisplayName}, ${dmReadLabel}`}
-                                  title={receiptLabels.showsWhoReadHint}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    openReaderInspector(entry.id, e.currentTarget);
-                                  }}
-                                >
-                                  <ReaderAvatar
-                                    identity={dmPeerReceipt.identity}
-                                    displayName={dmPeerDisplayName}
-                                    size={READ_RECEIPT_UI_STYLE.miniAvatarSize}
-                                    hasAvatar={dmPeerReceipt.has_avatar}
-                                    avatarETag={dmPeerReceipt.avatar_etag}
-                                    presenceAvatarUrl={presenceAvatarUrlByIdentity[dmPeerReceipt.identity]}
-                                    getCachedUserAvatarUrl={getCachedUserAvatarUrl}
-                                    onLoadUserAvatarUrl={onLoadUserAvatarUrl}
-                                  />
-                                  <span class="chat-delivery-read chat-dm-read-text">
-                                    {dmReadLabel}
-                                  </span>
-                                </button>
-                              )}
-                              {receipt.kind === "read" && entry.variant !== "pm" && isChannelReadSummary && (
-                                <ReaderAvatarStack
-                                  readers={watermarkReaders}
-                                  locale={locale}
-                                  inlineSummary={inlineReaderSummary}
-                                  presenceAvatarUrlByIdentity={presenceAvatarUrlByIdentity}
-                                  onOpen={(anchorEl) => openReaderInspector(entry.id, anchorEl)}
-                                  getCachedUserAvatarUrl={getCachedUserAvatarUrl}
-                                  onLoadUserAvatarUrl={onLoadUserAvatarUrl}
-                                />
-                              )}
-                              {receipt.kind === "read" && entry.variant !== "pm" && !isChannelReadSummary && (
-                                <button
-                                  type="button"
-                                  class="chat-receipt-btn"
-                                  aria-label={inlineReaderSummary || receipt.text}
-                                  title={receiptLabels.showsWhoReadHint}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    openReaderInspector(entry.id, e.currentTarget);
-                                  }}
-                                >
-                                  <span class="chat-delivery-read">
-                                    {inlineReaderSummary || receipt.text}
-                                  </span>
-                                </button>
-                              )}
-                              {receipt.kind === "delivered" && (
-                                <span class="chat-delivery-sent">{receipt.text}</span>
-                              )}
-                              {receipt.kind === "failed" && (
-                                <>
-                                  <span class="chat-failed-label">
-                                    <IconAlert size={11} />
-                                    <span>{receipt.text}</span>
-                                  </span>
-                                  <button
-                                    type="button"
-                                    class="chat-retry-btn"
-                                    onClick={() => {
-                                      if (isDirectMode && activeDirectPeer && onSendDirectMessage) {
-                                        onSendDirectMessage(
-                                          activeDirectPeer,
-                                          entry.body,
-                                          entry.id,
-                                          entry.mentionIdentities,
-                                        );
-                                      } else {
-                                        onSendMessage(entry.body, entry.id, {
-                                          mentionIdentities: entry.mentionIdentities,
-                                          mentionAll: entry.mentionAll,
-                                        });
-                                      }
-                                    }}
-                                  >
-                                    Retry
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    },
-                  )}
-                </div>
-              </div>
-            );
-          })
+          groups.map((group) => (
+            <ChatGroupRow
+              key={group.key}
+              group={group}
+              isDirectMode={isDirectMode}
+              activeDirectPeer={activeDirectPeer}
+              selfIdentity={state.identity}
+              locale={locale}
+              cacheEpoch={state.attachmentCacheEpoch}
+              retentionSeconds={retentionSeconds}
+              isVoiceCallActive={isVoiceCallActive}
+              isDeafened={state.isDeafened}
+              ignoredIdentities={state.ignoredIdentities}
+              displayNameByIdentity={displayNameByIdentity}
+              presenceAvatarUrlByIdentity={presenceAvatarUrlByIdentity}
+              attachmentsById={state.attachmentsById}
+              originalDownloadStatesById={state.originalDownloadStatesById}
+              watermarksByMessageId={watermarksByMessageId}
+              channelReadCursors={channelReadCursors}
+              directPeerReceiptsByPeer={state.directPeerReceiptsByPeer}
+              socialAliasesByIdentity={state.socialAliasesByIdentity}
+              participants={state.participants}
+              historySenderNames={historySenderNames}
+              receiptLabels={receiptLabels}
+              canOpenDirectMessage={Boolean(onOpenDirectMessage)}
+              onProfilePopoverOpen={setProfilePopover}
+              onSenderContextMenuOpen={setSenderContextMenu}
+              onMsgContextMenuOpen={handleMsgContextMenuOpen}
+              onOpenReaderInspector={openReaderInspector}
+              onRetryMessage={handleRetryMessage}
+              onLoadAttachmentUrl={onLoadAttachmentUrl}
+              onLoadLiveVideoUrl={onLoadLiveVideoUrl}
+              onReleaseLiveVideoUrl={onReleaseLiveVideoUrl}
+              onPrefetchOriginal={onPrefetchOriginal}
+              onEnqueueOriginal={onEnqueueOriginal}
+              onRetryOriginal={onRetryOriginal}
+              onDownloadAttachment={onDownloadAttachment}
+              onNotify={onNotify}
+              onOpenGallery={handleOpenGallery}
+              onStackDragChange={handleStackDragChange}
+              onStackInteractionLockChange={handleStackInteractionLockChange}
+              getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+              onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+            />
+          ))
         )}
 
         {activeTypingParticipants.length > 0 && (

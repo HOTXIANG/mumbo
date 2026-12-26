@@ -6,7 +6,12 @@ import {
   computeMixerTrackDisplayLevel,
   formattedDbfs,
 } from "./state.ts";
-import type { MixerTrackId, MixerTrackState, WebAppViewState } from "./state.ts";
+import type {
+  LocalMicPreviewState,
+  MixerTrackId,
+  MixerTrackState,
+  WebAppViewState,
+} from "./state.ts";
 import { AudioMeterBar } from "./AudioMeterBar.tsx";
 import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 import {
@@ -19,6 +24,8 @@ import {
 
 interface AudioMixerPageProps {
   state: WebAppViewState;
+  getLocalMicPreviewState?: () => LocalMicPreviewState;
+  subscribeLocalMicPreview?: (listener: (preview: LocalMicPreviewState) => void) => () => void;
   onBackToChannels: () => void;
   onOpenAudioPreferences: () => void;
   onSelectTrack: (trackId: MixerTrackId) => void;
@@ -29,14 +36,17 @@ interface AudioMixerPageProps {
   onResetTracks: () => void;
 }
 
-function mixerMonitorStatus(state: WebAppViewState): {
+function mixerMonitorStatus(
+  connectionStatus: WebAppViewState["connectionState"]["status"],
+  preview: LocalMicPreviewState,
+): {
   label: string;
   tone: "green" | "orange" | "neutral";
 } {
-  if (state.connectionState.status === "connected") {
+  if (connectionStatus === "connected") {
     return { label: "Active Voice Call", tone: "green" };
   }
-  switch (state.localMicPreview.status) {
+  switch (preview.status) {
     case "active":
       return { label: "Local Monitor · Zero network uplink", tone: "green" };
     case "starting":
@@ -51,12 +61,23 @@ function mixerMonitorStatus(state: WebAppViewState): {
 
 export function AudioMixerPage({
   state,
+  getLocalMicPreviewState,
+  subscribeLocalMicPreview,
   onBackToChannels,
   onOpenAudioPreferences,
   onSelectTrack,
   onUpdateTrack,
   onResetTracks,
 }: AudioMixerPageProps) {
+  const [liveMicPreview, setLiveMicPreview] = useState<LocalMicPreviewState>(() =>
+    getLocalMicPreviewState ? getLocalMicPreviewState() : state.localMicPreview,
+  );
+  const preview = subscribeLocalMicPreview ? liveMicPreview : state.localMicPreview;
+
+  useEffect(() => {
+    if (!subscribeLocalMicPreview) return;
+    return subscribeLocalMicPreview(setLiveMicPreview);
+  }, [subscribeLocalMicPreview]);
   const [wideLayout, setWideLayout] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth >= MIXER_SIDEBAR_BREAKPOINT_PX : true,
   );
@@ -79,10 +100,10 @@ export function AudioMixerPage({
 
   const selectedTrack =
     state.mixerTracks.find((t) => t.id === state.selectedMixerTrackId) ?? state.mixerTracks[0];
-  const status = mixerMonitorStatus(state);
-  const rawInputLevel = state.isMuted || state.isDeafened ? 0 : state.localMicPreview.level;
+  const status = mixerMonitorStatus(state.connectionState.status, preview);
+  const rawInputLevel = state.isMuted || state.isDeafened ? 0 : preview.level;
   const showPermissionBanner =
-    state.localMicPreview.status === "denied" || state.localMicPreview.status === "error";
+    preview.status === "denied" || preview.status === "error";
 
   const selectedLevel = computeMixerTrackDisplayLevel(selectedTrack, rawInputLevel);
   const selectedLevelPct = Math.round(selectedLevel * 100);
@@ -131,7 +152,7 @@ export function AudioMixerPage({
           <div class="permission-banner" role="alert">
             <IconAlert size={15} />
             <span>
-              {state.localMicPreview.permissionError ??
+              {preview.permissionError ??
                 "Microphone permission denied. Local meter is paused; track routing remains editable."}
             </span>
           </div>
@@ -172,7 +193,7 @@ export function AudioMixerPage({
                   upperThreshold={state.audioPrefs.vadUpperThreshold}
                   heightPx={8}
                   muted={track.muted || state.isMuted || state.isDeafened}
-                  gateOpen={state.localMicPreview.gateOpen}
+                  gateOpen={preview.gateOpen}
                   label={`${track.name} level ${trackPct}%`}
                 />
                 <div class="mixer-track-meta">
@@ -218,7 +239,7 @@ export function AudioMixerPage({
                 upperThreshold={state.audioPrefs.vadUpperThreshold}
                 heightPx={24}
                 muted={selectedTrack.muted || state.isMuted || state.isDeafened}
-                gateOpen={state.localMicPreview.gateOpen}
+                gateOpen={preview.gateOpen}
                 label={`${selectedTrack.name} live meter`}
               />
             </div>
