@@ -1888,6 +1888,7 @@ public sealed class MumboCoreTests
 
         var firstEventDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var reconnectRefreshed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondStreamRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var handler = new StubHttpMessageHandler(request =>
         {
@@ -1952,6 +1953,7 @@ public sealed class MumboCoreTests
                         secondLastEventId = values.FirstOrDefault();
                     }
 
+                    secondStreamRequested.TrySetResult();
                     return new HttpResponseMessage(HttpStatusCode.NotFound);
                 default:
                     return new HttpResponseMessage(HttpStatusCode.NotFound);
@@ -1982,7 +1984,8 @@ public sealed class MumboCoreTests
             await Task.Delay(10);
         }
 
-        Assert.True(streamCalls >= 2);
+        await secondStreamRequested.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(Volatile.Read(ref streamCalls) >= 2);
         Assert.Equal("3", secondLastEventId);
         Assert.Contains(session.Channels, c => c.Id == "music");
 
