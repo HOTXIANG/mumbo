@@ -42,13 +42,16 @@ const IPADOS_DESKTOP_SAFARI_UA =
 interface ParsedCssRule {
   readonly selector: string;
   readonly body: string;
+  readonly context: string;
+  readonly order: number;
 }
 
 function parseCssRules(css: string): ParsedCssRule[] {
   const rules: ParsedCssRule[] = [];
   const cleaned = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  let order = 0;
 
-  function walk(input: string): void {
+  function walk(input: string, context: string): void {
     let cursor = 0;
     while (cursor < input.length) {
       const openIdx = input.indexOf("{", cursor);
@@ -63,12 +66,13 @@ function parseCssRules(css: string): ParsedCssRule[] {
       }
       const body = input.slice(openIdx + 1, i - 1);
       if (header.startsWith("@media") || header.startsWith("@supports")) {
-        walk(body);
+        walk(body, header);
       } else if (!header.startsWith("@keyframes")) {
         for (const rawPart of header.split(",")) {
           const selector = rawPart.trim();
           if (selector) {
-            rules.push({ selector, body });
+            rules.push({ selector, body, context, order });
+            order += 1;
           }
         }
       }
@@ -76,8 +80,34 @@ function parseCssRules(css: string): ParsedCssRule[] {
     }
   }
 
-  walk(cleaned);
+  walk(cleaned, "root");
   return rules;
+}
+
+/**
+ * Computes CSS selector specificity `[id, classAttrPseudo, type]`,
+ * treating `:where(...)` as zero specificity per Selectors Level 4.
+ */
+function computeSpecificity(selector: string): [number, number, number] {
+  let stripped = selector.replace(/:where\([^)]*\)/g, "");
+  const ids = (stripped.match(/#[a-zA-Z0-9_-]+/g) ?? []).length;
+  stripped = stripped.replace(/#[a-zA-Z0-9_-]+/g, "");
+  const attrs = (stripped.match(/\[[^\]]+\]/g) ?? []).length;
+  stripped = stripped.replace(/\[[^\]]+\]/g, "");
+  const classes = (stripped.match(/\.[a-zA-Z0-9_-]+/g) ?? []).length;
+  stripped = stripped.replace(/\.[a-zA-Z0-9_-]+/g, "");
+  const pseudoClasses = (stripped.match(/(?<!:):[a-zA-Z-]+/g) ?? []).length;
+  stripped = stripped.replace(/::?[a-zA-Z-]+/g, "");
+  const types = stripped
+    .split(/[\s>+~]+/)
+    .filter((token) => /^[a-zA-Z][a-zA-Z0-9-]*$/.test(token)).length;
+  return [ids, classes + attrs + pseudoClasses, types];
+}
+
+function compareSpecificity(a: [number, number, number], b: [number, number, number]): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  return a[2] - b[2];
 }
 
 test("detectLiquidGlassCapability handles browser, accessibility, and SSR/Node capability matrix", () => {
@@ -322,4 +352,74 @@ test("theme.css forbids backdrop-filter and SVG url(#...) refraction on #670 scr
   assert.ok(appSrc.includes('data-glass-role="toolbar"'));
   assert.ok(appSrc.includes('data-glass-role="popover"'));
   assert.equal(/https?:\/\//i.test(appSrc), false, "App.tsx must be zero-CDN");
+});
+
+test("theme.css avoids nested Backdrop Roots and ensures fallbacks outrank refraction specificity", () => {
+  const css = readFileSync(join(WEB_ROOT, "src/styles/theme.css"), "utf8");
+  const rules = parseCssRules(css);
+
+  // Transparent wrapper containers & nested toolbar pill must not create redundant Backdrop Roots.
+  for (const wrapper of [
+    ".image-gallery-topbar",
+    ".image-gallery-meta-badges",
+    ".toolbar-pill-group",
+  ]) {
+    const wrapperRules = rules.filter((r) => r.selector.endsWith(wrapper));
+    for (const rule of wrapperRules) {
+      assert.equal(
+        /backdrop-filter\s*:/i.test(rule.body),
+        false,
+        `Nested Backdrop Root forbidden on wrapper "${rule.selector}" (${rule.context})`,
+      );
+    }
+  }
+
+  // Every active svg-refraction / backdrop-blur rule must be strictly outranked by
+  // solid-fallback, @supports not, and @media (prefers-reduced-transparency: reduce).
+  const activeRules = rules.filter(
+    (r) =>
+      r.context === "root" &&
+      (r.selector.includes('data-liquid-glass="svg-refraction"') ||
+        r.selector.includes('data-liquid-glass="backdrop-blur"')) &&
+      /backdrop-filter\s*:\s*(?!none)/i.test(r.body),
+  );
+  assert.ok(activeRules.length > 0, "Expected active data-liquid-glass backdrop-filter rules");
+
+  const fallbackContexts = [
+    (r: ParsedCssRule) =>
+      r.context === "root" && r.selector.includes('data-liquid-glass="solid-fallback"'),
+    (r: ParsedCssRule) => r.context.startsWith("@supports not"),
+    (r: ParsedCssRule) => r.context.includes("prefers-reduced-transparency: reduce"),
+  ];
+
+  for (const active of activeRules) {
+    const targetMatch = active.selector.match(/\.[a-zA-Z0-9_-]+$/);
+    assert.ok(targetMatch, `Could not extract target class from "${active.selector}"`);
+    const targetClass = targetMatch[0];
+    const activeSpec = computeSpecificity(active.selector);
+
+    for (const matchContext of fallbackContexts) {
+      const candidates = rules.filter(
+        (r) =>
+          matchContext(r) &&
+          r.selector.endsWith(targetClass) &&
+          /backdrop-filter\s*:\s*none\b/i.test(r.body),
+      );
+      assert.ok(
+        candidates.length > 0,
+        `Missing backdrop-filter: none fallback for ${targetClass} covering ${active.selector}`,
+      );
+      const bestFallback = candidates.reduce((best, cur) =>
+        compareSpecificity(computeSpecificity(cur.selector), computeSpecificity(best.selector)) > 0
+          ? cur
+          : best,
+      );
+      const fallbackSpec = computeSpecificity(bestFallback.selector);
+      const specCmp = compareSpecificity(fallbackSpec, activeSpec);
+      assert.ok(
+        specCmp > 0 || (specCmp === 0 && bestFallback.order > active.order),
+        `Fallback "${bestFallback.selector}" [${fallbackSpec}] must outrank "${active.selector}" [${activeSpec}]`,
+      );
+    }
+  }
 });

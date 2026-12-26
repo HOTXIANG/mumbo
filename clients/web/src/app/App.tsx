@@ -28,6 +28,13 @@ import { LoopbackBanner } from "./LoopbackPanel.tsx";
 import { LiveStageView } from "./LiveStageView.tsx";
 import { GoLiveModal } from "./GoLiveModal.tsx";
 import {
+  buildAllLiquidGlassFilterConfigs,
+  detectLiquidGlassCapability,
+  subscribeLiquidGlassEnvironment,
+} from "./liquid-glass.ts";
+import type { LiquidGlassCapability } from "./liquid-glass.ts";
+import { shouldBlockQuickLookSpaceKey } from "./imessage.ts";
+import {
   IconAlert,
   IconBroadcast,
   IconCheck,
@@ -56,14 +63,6 @@ function nextTheme(theme: ThemePreference): ThemePreference {
   if (theme === "light") return "dark";
   return "system";
 }
-
-import {
-  buildAllLiquidGlassFilterConfigs,
-  detectLiquidGlassCapability,
-  subscribeLiquidGlassEnvironment,
-} from "./liquid-glass.ts";
-import type { LiquidGlassCapability } from "./liquid-glass.ts";
-import { shouldBlockQuickLookSpaceKey } from "./imessage.ts";
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;

@@ -7150,69 +7150,60 @@ textarea:focus-visible {
   visibility: hidden;
 }
 
-:root[data-liquid-glass="svg-refraction"] .app-toolbar,
-:root[data-liquid-glass="svg-refraction"] .toolbar-pill-group,
-:root[data-liquid-glass="svg-refraction"] .chat-header,
-:root[data-liquid-glass="svg-refraction"] .dm-thread-header {
+:where(:root[data-liquid-glass="svg-refraction"]) .app-toolbar,
+:where(:root[data-liquid-glass="svg-refraction"]) .chat-header,
+:where(:root[data-liquid-glass="svg-refraction"]) .dm-thread-header {
   -webkit-backdrop-filter: url(#mumbo-lg-toolbar) var(--glass-blur);
   backdrop-filter: url(#mumbo-lg-toolbar) var(--glass-blur);
 }
 
-:root[data-liquid-glass="svg-refraction"] .toolbar-pill-group {
+:where(:root[data-liquid-glass="svg-refraction"]) .toolbar-pill-group {
   box-shadow: var(--glass-shadow-subtle), var(--glass-specular-edge);
 }
 
-:root[data-liquid-glass="svg-refraction"] .chat-composer-field {
+:where(:root[data-liquid-glass="svg-refraction"]) .chat-composer-field {
   -webkit-backdrop-filter: url(#mumbo-lg-composer) var(--chat-glass-blur);
   backdrop-filter: url(#mumbo-lg-composer) var(--chat-glass-blur);
   box-shadow: var(--chat-pill-shadow), var(--glass-specular-edge);
 }
 
-:root[data-liquid-glass="svg-refraction"] .glass-modal {
+:where(:root[data-liquid-glass="svg-refraction"]) .glass-modal {
   -webkit-backdrop-filter: url(#mumbo-lg-modal) var(--glass-blur);
   backdrop-filter: url(#mumbo-lg-modal) var(--glass-blur);
   box-shadow: var(--glass-shadow-card), var(--glass-specular-edge);
 }
 
-:root[data-liquid-glass="svg-refraction"] .toolbar-more-menu,
-:root[data-liquid-glass="svg-refraction"] .mention-popover,
-:root[data-liquid-glass="svg-refraction"] .user-profile-popover,
-:root[data-liquid-glass="svg-refraction"] .toast-banner {
+:where(:root[data-liquid-glass="svg-refraction"]) .toolbar-more-menu,
+:where(:root[data-liquid-glass="svg-refraction"]) .mention-popover,
+:where(:root[data-liquid-glass="svg-refraction"]) .user-profile-popover,
+:where(:root[data-liquid-glass="svg-refraction"]) .toast-banner {
   -webkit-backdrop-filter: url(#mumbo-lg-popover) var(--glass-blur);
   backdrop-filter: url(#mumbo-lg-popover) var(--glass-blur);
 }
 
-:root[data-liquid-glass="svg-refraction"] .toolbar-more-menu,
-:root[data-liquid-glass="svg-refraction"] .toast-banner {
+:where(:root[data-liquid-glass="svg-refraction"]) .toolbar-more-menu,
+:where(:root[data-liquid-glass="svg-refraction"]) .toast-banner {
   box-shadow: var(--glass-shadow-card), var(--glass-specular-edge);
 }
 
-:root[data-liquid-glass="svg-refraction"] .scroll-edge-overlay {
+:where(:root[data-liquid-glass="svg-refraction"]) .scroll-edge-overlay {
   -webkit-backdrop-filter: url(#mumbo-lg-scroll-edge) blur(10px) saturate(140%);
   backdrop-filter: url(#mumbo-lg-scroll-edge) blur(10px) saturate(140%);
 }
 
-:root[data-liquid-glass="svg-refraction"] .image-gallery-topbar,
-:root[data-liquid-glass="svg-refraction"] .image-gallery-meta-badges {
-  -webkit-backdrop-filter: url(#mumbo-lg-gallery-badge) blur(14px) saturate(165%);
-  backdrop-filter: url(#mumbo-lg-gallery-badge) blur(14px) saturate(165%);
-}
-
-:root[data-liquid-glass="svg-refraction"] .image-gallery-counter,
-:root[data-liquid-glass="svg-refraction"] .image-gallery-action-group {
+:where(:root[data-liquid-glass="svg-refraction"]) .image-gallery-counter,
+:where(:root[data-liquid-glass="svg-refraction"]) .image-gallery-action-group {
   -webkit-backdrop-filter: url(#mumbo-lg-gallery-badge) blur(14px) saturate(165%);
   backdrop-filter: url(#mumbo-lg-gallery-badge) blur(14px) saturate(165%);
   box-shadow: var(--glass-photo-badge-specular);
 }
 
-:root[data-liquid-glass="backdrop-blur"] .toolbar-pill-group {
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
+:where(:root[data-liquid-glass="backdrop-blur"]) .toolbar-pill-group {
   box-shadow: var(--glass-shadow-subtle), var(--glass-specular-edge);
 }
 
-:root[data-liquid-glass="backdrop-blur"] .image-gallery-counter,
-:root[data-liquid-glass="backdrop-blur"] .image-gallery-action-group {
+:where(:root[data-liquid-glass="backdrop-blur"]) .image-gallery-counter,
+:where(:root[data-liquid-glass="backdrop-blur"]) .image-gallery-action-group {
   -webkit-backdrop-filter: blur(14px) saturate(165%);
   backdrop-filter: blur(14px) saturate(165%);
   box-shadow: var(--glass-photo-badge-specular);
@@ -7220,7 +7211,6 @@ textarea:focus-visible {
 
 :root[data-liquid-glass="solid-fallback"] .scroll-edge-overlay,
 :root[data-liquid-glass="solid-fallback"] .app-toolbar,
-:root[data-liquid-glass="solid-fallback"] .toolbar-pill-group,
 :root[data-liquid-glass="solid-fallback"] .chat-header,
 :root[data-liquid-glass="solid-fallback"] .dm-thread-header,
 :root[data-liquid-glass="solid-fallback"] .chat-composer-field,
@@ -7229,8 +7219,6 @@ textarea:focus-visible {
 :root[data-liquid-glass="solid-fallback"] .mention-popover,
 :root[data-liquid-glass="solid-fallback"] .user-profile-popover,
 :root[data-liquid-glass="solid-fallback"] .toast-banner,
-:root[data-liquid-glass="solid-fallback"] .image-gallery-topbar,
-:root[data-liquid-glass="solid-fallback"] .image-gallery-meta-badges,
 :root[data-liquid-glass="solid-fallback"] .image-gallery-counter,
 :root[data-liquid-glass="solid-fallback"] .image-gallery-action-group {
   -webkit-backdrop-filter: none;
@@ -7238,7 +7226,6 @@ textarea:focus-visible {
 }
 
 :root[data-liquid-glass="solid-fallback"] .app-toolbar,
-:root[data-liquid-glass="solid-fallback"] .toolbar-pill-group,
 :root[data-liquid-glass="solid-fallback"] .chat-header,
 :root[data-liquid-glass="solid-fallback"] .dm-thread-header,
 :root[data-liquid-glass="solid-fallback"] .chat-composer-field {
@@ -7260,9 +7247,20 @@ textarea:focus-visible {
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root[data-liquid-glass] .scroll-edge-overlay,
+  :root[data-liquid-glass] .app-toolbar,
+  :root[data-liquid-glass] .chat-header,
+  :root[data-liquid-glass] .dm-thread-header,
+  :root[data-liquid-glass] .chat-composer-field,
+  :root[data-liquid-glass] .glass-modal,
+  :root[data-liquid-glass] .toolbar-more-menu,
+  :root[data-liquid-glass] .mention-popover,
+  :root[data-liquid-glass] .user-profile-popover,
+  :root[data-liquid-glass] .toast-banner,
+  :root[data-liquid-glass] .image-gallery-counter,
+  :root[data-liquid-glass] .image-gallery-action-group,
   .scroll-edge-overlay,
   .app-toolbar,
-  .toolbar-pill-group,
   .chat-header,
   .dm-thread-header,
   .chat-composer-field,
@@ -7271,22 +7269,28 @@ textarea:focus-visible {
   .mention-popover,
   .user-profile-popover,
   .toast-banner,
-  .image-gallery-topbar,
-  .image-gallery-meta-badges,
   .image-gallery-counter,
   .image-gallery-action-group {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
 
+  :root[data-liquid-glass] .app-toolbar,
+  :root[data-liquid-glass] .chat-header,
+  :root[data-liquid-glass] .dm-thread-header,
+  :root[data-liquid-glass] .chat-composer-field,
   .app-toolbar,
-  .toolbar-pill-group,
   .chat-header,
   .dm-thread-header,
   .chat-composer-field {
     background: var(--glass-solid-bg);
   }
 
+  :root[data-liquid-glass] .glass-modal,
+  :root[data-liquid-glass] .toolbar-more-menu,
+  :root[data-liquid-glass] .mention-popover,
+  :root[data-liquid-glass] .user-profile-popover,
+  :root[data-liquid-glass] .toast-banner,
   .glass-modal,
   .toolbar-more-menu,
   .mention-popover,
@@ -7295,6 +7299,8 @@ textarea:focus-visible {
     background: var(--glass-solid-bg-elevated);
   }
 
+  :root[data-liquid-glass] .image-gallery-counter,
+  :root[data-liquid-glass] .image-gallery-action-group,
   .image-gallery-counter,
   .image-gallery-action-group {
     background: rgba(28, 28, 30, 0.92);
@@ -7303,9 +7309,20 @@ textarea:focus-visible {
 }
 
 @media (prefers-reduced-transparency: reduce) {
+  :root[data-liquid-glass] .scroll-edge-overlay,
+  :root[data-liquid-glass] .app-toolbar,
+  :root[data-liquid-glass] .chat-header,
+  :root[data-liquid-glass] .dm-thread-header,
+  :root[data-liquid-glass] .chat-composer-field,
+  :root[data-liquid-glass] .glass-modal,
+  :root[data-liquid-glass] .toolbar-more-menu,
+  :root[data-liquid-glass] .mention-popover,
+  :root[data-liquid-glass] .user-profile-popover,
+  :root[data-liquid-glass] .toast-banner,
+  :root[data-liquid-glass] .image-gallery-counter,
+  :root[data-liquid-glass] .image-gallery-action-group,
   .scroll-edge-overlay,
   .app-toolbar,
-  .toolbar-pill-group,
   .chat-header,
   .dm-thread-header,
   .chat-composer-field,
@@ -7314,22 +7331,28 @@ textarea:focus-visible {
   .mention-popover,
   .user-profile-popover,
   .toast-banner,
-  .image-gallery-topbar,
-  .image-gallery-meta-badges,
   .image-gallery-counter,
   .image-gallery-action-group {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
 
+  :root[data-liquid-glass] .app-toolbar,
+  :root[data-liquid-glass] .chat-header,
+  :root[data-liquid-glass] .dm-thread-header,
+  :root[data-liquid-glass] .chat-composer-field,
   .app-toolbar,
-  .toolbar-pill-group,
   .chat-header,
   .dm-thread-header,
   .chat-composer-field {
     background: var(--glass-solid-bg);
   }
 
+  :root[data-liquid-glass] .glass-modal,
+  :root[data-liquid-glass] .toolbar-more-menu,
+  :root[data-liquid-glass] .mention-popover,
+  :root[data-liquid-glass] .user-profile-popover,
+  :root[data-liquid-glass] .toast-banner,
   .glass-modal,
   .toolbar-more-menu,
   .mention-popover,
@@ -7338,6 +7361,8 @@ textarea:focus-visible {
     background: var(--glass-solid-bg-elevated);
   }
 
+  :root[data-liquid-glass] .image-gallery-counter,
+  :root[data-liquid-glass] .image-gallery-action-group,
   .image-gallery-counter,
   .image-gallery-action-group {
     background: rgba(28, 28, 30, 0.92);

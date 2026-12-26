@@ -580,16 +580,8 @@ export function ImageGalleryModal({
         if (e.target === e.currentTarget) requestClose();
       }}
     >
-      <header
-        class="image-gallery-topbar"
-        data-glass-surface="static-chrome"
-        data-glass-role="floating-gallery-badge"
-      >
-        <div
-          class="image-gallery-meta-badges"
-          data-glass-surface="static-chrome"
-          data-glass-role="floating-gallery-badge"
-        >
+      <header class="image-gallery-topbar">
+        <div class="image-gallery-meta-badges">
           <span
             class="image-gallery-counter"
             aria-live="polite"
