@@ -1665,6 +1665,384 @@ pub fn dm_unread_a11y_label(count: u64, locale: ReaderLocale) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Apple #549 / #610 Liquid Glass Parity Helpers (Pure Headless)
+// ---------------------------------------------------------------------------
+
+/// Default vertical fade band height (px) for soft scroll-edge blur/fade overlays.
+pub const SCROLL_EDGE_FADE_BAND_PX: f64 = 24.0;
+/// Default horizontal fade band width (px) for horizontal attachment strips.
+pub const SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX: f64 = 20.0;
+
+/// Opacities `(start, end)` for soft scroll-edge fade masks (strictly `0.0` at exact edges).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollEdgeFadeOpacities {
+    pub start: f64,
+    pub end: f64,
+}
+
+/// Computes a smoothstep fade opacity in `[0.0, 1.0]` for a single scroll edge.
+/// Strictly `0.0` at exact edge (`distance_from_edge <= 0.0`), when empty, or non-scrollable.
+pub fn scroll_edge_fade_opacity(
+    distance_from_edge: f64,
+    fade_band_px: f64,
+    is_scrollable: bool,
+    has_content: bool,
+) -> f64 {
+    if !has_content
+        || !is_scrollable
+        || !distance_from_edge.is_finite()
+        || !fade_band_px.is_finite()
+        || fade_band_px <= 0.0
+        || distance_from_edge <= 0.0
+    {
+        return 0.0;
+    }
+    let t = (distance_from_edge / fade_band_px).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Computes `(start, end)` soft scroll-edge opacities from a GTK adjustment tuple.
+pub fn compute_scroll_edge_fade(
+    value: f64,
+    lower: f64,
+    upper: f64,
+    page_size: f64,
+    fade_band_px: f64,
+    has_content: bool,
+) -> ScrollEdgeFadeOpacities {
+    if !has_content
+        || !value.is_finite()
+        || !lower.is_finite()
+        || !upper.is_finite()
+        || !page_size.is_finite()
+        || page_size <= 0.0
+    {
+        return ScrollEdgeFadeOpacities {
+            start: 0.0,
+            end: 0.0,
+        };
+    }
+    let range = (upper - lower) - page_size;
+    let is_scrollable = range > 0.5;
+    if !is_scrollable {
+        return ScrollEdgeFadeOpacities {
+            start: 0.0,
+            end: 0.0,
+        };
+    }
+    let dist_start = (value - lower).max(0.0);
+    let dist_end = ((upper - page_size) - value).max(0.0);
+    ScrollEdgeFadeOpacities {
+        start: scroll_edge_fade_opacity(dist_start, fade_band_px, true, true),
+        end: scroll_edge_fade_opacity(dist_end, fade_band_px, true, true),
+    }
+}
+
+/// Canonical Apple `#610` Quick Look window sizing bounds.
+pub const QUICK_LOOK_MIN_WIDTH: i32 = 360;
+pub const QUICK_LOOK_MIN_HEIGHT: i32 = 280;
+pub const QUICK_LOOK_MAX_SCREEN_FRACTION: f64 = 0.78;
+pub const QUICK_LOOK_FALLBACK_WIDTH: i32 = 640;
+pub const QUICK_LOOK_FALLBACK_HEIGHT: i32 = 480;
+pub const QUICK_LOOK_CHROME_HEIGHT: i32 = 110;
+pub const QUICK_LOOK_STAGE_PAD_WIDTH: i32 = 48;
+
+/// Computes proportional 100%-scale Quick Look window dimensions bounded by
+/// `360×280` minimum and `78%` of the active monitor geometry.
+pub fn compute_proportional_quick_look_size(
+    img_w: Option<u32>,
+    img_h: Option<u32>,
+    monitor_w: i32,
+    monitor_h: i32,
+) -> (i32, i32) {
+    let max_w = ((monitor_w.max(QUICK_LOOK_MIN_WIDTH) as f64) * QUICK_LOOK_MAX_SCREEN_FRACTION)
+        .floor() as i32;
+    let max_h = ((monitor_h.max(QUICK_LOOK_MIN_HEIGHT) as f64) * QUICK_LOOK_MAX_SCREEN_FRACTION)
+        .floor() as i32;
+    let clamped_max_w = max_w.max(QUICK_LOOK_MIN_WIDTH);
+    let clamped_max_h = max_h.max(QUICK_LOOK_MIN_HEIGHT);
+    let max_content_w = (clamped_max_w - QUICK_LOOK_STAGE_PAD_WIDTH).max(1) as f64;
+    let max_content_h = (clamped_max_h - QUICK_LOOK_CHROME_HEIGHT).max(1) as f64;
+
+    let (content_w, content_h) = match (img_w, img_h) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => {
+            let wf = f64::from(w);
+            let hf = f64::from(h);
+            let fit_scale = 1.0_f64.min(max_content_w / wf).min(max_content_h / hf);
+            (
+                (wf * fit_scale).round() as i32,
+                (hf * fit_scale).round() as i32,
+            )
+        }
+        _ => (
+            QUICK_LOOK_FALLBACK_WIDTH.min(max_content_w as i32),
+            QUICK_LOOK_FALLBACK_HEIGHT.min(max_content_h as i32),
+        ),
+    };
+
+    (
+        (content_w + QUICK_LOOK_STAGE_PAD_WIDTH).clamp(QUICK_LOOK_MIN_WIDTH, clamped_max_w),
+        (content_h + QUICK_LOOK_CHROME_HEIGHT).clamp(QUICK_LOOK_MIN_HEIGHT, clamped_max_h),
+    )
+}
+
+/// Computes the aspect-fitted image rectangle centered inside a thumbnail container.
+pub fn fitted_thumbnail_rect(
+    origin_rect: (i32, i32, i32, i32),
+    img_w: Option<u32>,
+    img_h: Option<u32>,
+) -> (f64, f64, f64, f64) {
+    let (ox, oy, ow, oh) = origin_rect;
+    let cw = f64::from(ow.max(1));
+    let ch = f64::from(oh.max(1));
+    let (Some(iw), Some(ih)) = (img_w, img_h) else {
+        return (f64::from(ox), f64::from(oy), cw, ch);
+    };
+    if iw == 0 || ih == 0 {
+        return (f64::from(ox), f64::from(oy), cw, ch);
+    }
+    let scale = (cw / f64::from(iw)).min(ch / f64::from(ih));
+    let rw = f64::from(iw) * scale;
+    let rh = f64::from(ih) * scale;
+    let rx = f64::from(ox) + (cw - rw) * 0.5;
+    let ry = f64::from(oy) + (ch - rh) * 0.5;
+    (rx, ry, rw, rh)
+}
+
+/// Smooth wheel/trackpad scroll accumulator with debounce for Photo Stack flipping.
+pub const PHOTO_STACK_WHEEL_THRESHOLD: f64 = 0.8;
+pub const PHOTO_STACK_WHEEL_COOLDOWN_MS: u64 = 180;
+
+#[derive(Debug, Default)]
+pub struct PhotoStackWheelAccumulator {
+    accum: f64,
+    last_event_ms: Option<u64>,
+    last_flip_ms: Option<u64>,
+}
+
+impl PhotoStackWheelAccumulator {
+    pub fn reset(&mut self) {
+        self.accum = 0.0;
+        self.last_event_ms = None;
+    }
+
+    /// Feeds a horizontal/vertical scroll event and returns `Some(±1)` to flip one card.
+    pub fn feed(&mut self, dx: f64, dy: f64, is_discrete: bool, now_ms: u64) -> Option<isize> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        let dominant = if dx.abs() >= dy.abs() { dx } else { dy };
+        if dominant.abs() < 1e-4 {
+            return None;
+        }
+        if let Some(last_flip) = self.last_flip_ms {
+            if now_ms.saturating_sub(last_flip) < PHOTO_STACK_WHEEL_COOLDOWN_MS {
+                return None;
+            }
+        }
+        if is_discrete {
+            self.accum = 0.0;
+            self.last_event_ms = Some(now_ms);
+            self.last_flip_ms = Some(now_ms);
+            return Some(if dominant > 0.0 { 1 } else { -1 });
+        }
+        if let Some(prev) = self.last_event_ms {
+            if now_ms.saturating_sub(prev) > PHOTO_STACK_WHEEL_COOLDOWN_MS {
+                self.accum = 0.0;
+            }
+        }
+        if self.accum != 0.0 && self.accum.signum() != dominant.signum() {
+            self.accum = 0.0;
+        }
+        self.last_event_ms = Some(now_ms);
+        self.accum += dominant;
+        if self.accum.abs() >= PHOTO_STACK_WHEEL_THRESHOLD {
+            let step = if self.accum > 0.0 { 1 } else { -1 };
+            self.accum = 0.0;
+            self.last_flip_ms = Some(now_ms);
+            Some(step)
+        } else {
+            None
+        }
+    }
+}
+
+/// RGBA color in `[0.0, 1.0]` used for sampled single-image bubble tails.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TailColorRgba {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+/// Top/bottom vertical gradient fill sampled from the `min(16, w) × min(16, h)` corner patch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerTailGradient {
+    pub top: TailColorRgba,
+    pub bottom: TailColorRgba,
+}
+
+impl CornerTailGradient {
+    pub const fn fallback() -> Self {
+        Self {
+            top: TailColorRgba {
+                r: 0.50,
+                g: 0.50,
+                b: 0.52,
+                a: 0.28,
+            },
+            bottom: TailColorRgba {
+                r: 0.45,
+                g: 0.45,
+                b: 0.48,
+                a: 0.38,
+            },
+        }
+    }
+}
+
+/// Samples the bottom `min(16, w) × min(16, h)` corner patch of host-endian ARGB32
+/// pixels (matching `gdk::Texture::download`) and splits it into top/bottom halves.
+pub fn sample_bottom_corner_gradient_argb32(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    rowstride: usize,
+    physical_right: bool,
+) -> CornerTailGradient {
+    if width == 0 || height == 0 || rowstride < width.saturating_mul(4) {
+        return CornerTailGradient::fallback();
+    }
+    let patch_w = width.min(16);
+    let patch_h = height.min(16);
+    let x0 = if physical_right { width - patch_w } else { 0 };
+    let y0 = height - patch_h;
+    let split_y = y0 + (patch_h / 2).max(1);
+
+    let mut sum_top = [0.0_f64; 4];
+    let mut sum_bot = [0.0_f64; 4];
+    let mut cnt_top = 0.0_f64;
+    let mut cnt_bot = 0.0_f64;
+
+    for y in y0..height {
+        let row_base = y.saturating_mul(rowstride);
+        for x in x0..x0 + patch_w {
+            let idx = row_base + x.saturating_mul(4);
+            if idx + 4 > pixels.len() {
+                continue;
+            }
+            let word = u32::from_ne_bytes([
+                pixels[idx],
+                pixels[idx + 1],
+                pixels[idx + 2],
+                pixels[idx + 3],
+            ]);
+            let a = f64::from((word >> 24) & 0xff) / 255.0;
+            if a < 0.05 {
+                continue;
+            }
+            // Cairo ARGB32 is premultiplied; un-premultiply safely.
+            let r = (f64::from((word >> 16) & 0xff) / 255.0 / a).clamp(0.0, 1.0);
+            let g = (f64::from((word >> 8) & 0xff) / 255.0 / a).clamp(0.0, 1.0);
+            let b = (f64::from(word & 0xff) / 255.0 / a).clamp(0.0, 1.0);
+            let target = if y < split_y {
+                cnt_top += 1.0;
+                &mut sum_top
+            } else {
+                cnt_bot += 1.0;
+                &mut sum_bot
+            };
+            target[0] += r;
+            target[1] += g;
+            target[2] += b;
+            target[3] += a;
+        }
+    }
+
+    let avg = |s: [f64; 4], c: f64, fb: TailColorRgba| {
+        if c > 0.0 {
+            TailColorRgba {
+                r: s[0] / c,
+                g: s[1] / c,
+                b: s[2] / c,
+                a: (s[3] / c).clamp(0.85, 1.0),
+            }
+        } else {
+            fb
+        }
+    };
+    let fb = CornerTailGradient::fallback();
+    let bottom = avg(sum_bot, cnt_bot, fb.bottom);
+    let top = avg(sum_top, cnt_top, bottom);
+    CornerTailGradient { top, bottom }
+}
+
+/// Start-point-latched swipe state preventing mid-drag hijacking from Photo Stacks
+/// or active text-selection drags on selectable `gtk::Label` bubbles.
+#[derive(Debug, Default)]
+pub struct TimelineSwipeLatch {
+    allowed: Option<bool>,
+}
+
+impl TimelineSwipeLatch {
+    pub fn latch_start(
+        &mut self,
+        start_inside_photo_stack: bool,
+        photo_stack_dragging: bool,
+        active_text_selection: bool,
+    ) -> bool {
+        if let Some(existing) = self.allowed {
+            return existing;
+        }
+        let ok = should_allow_latched_timeline_swipe(
+            start_inside_photo_stack,
+            photo_stack_dragging,
+            active_text_selection,
+        );
+        self.allowed = Some(ok);
+        ok
+    }
+
+    pub fn current(&self) -> Option<bool> {
+        self.allowed
+    }
+
+    pub fn reset(&mut self) {
+        self.allowed = None;
+    }
+}
+
+/// Returns `true` when timeline left-swipe may start (outside Photo Stack and not selecting text).
+pub const fn should_allow_latched_timeline_swipe(
+    start_inside_photo_stack: bool,
+    photo_stack_dragging: bool,
+    active_text_selection: bool,
+) -> bool {
+    !start_inside_photo_stack && !photo_stack_dragging && !active_text_selection
+}
+
+/// Hover timestamp dwell delay (ms) and max bubble width cap when hover timestamp is shown.
+pub const HOVER_TIMESTAMP_DWELL_MS: u64 = 80;
+pub const HOVER_TIMESTAMP_MAX_BUBBLE_WIDTH_FRACTION: f64 = 0.90;
+
+pub fn max_bubble_width_for_hover(viewport_width: i32) -> i32 {
+    (f64::from(viewport_width.max(1)) * HOVER_TIMESTAMP_MAX_BUBBLE_WIDTH_FRACTION).floor() as i32
+}
+
+/// Concentric 3-button toolbar pill metrics & semantic palette tokens (`#610` / `#614`).
+pub const TOOLBAR_PILL_HEIGHT: i32 = 36;
+pub const TOOLBAR_PILL_RADIUS: i32 = 18;
+pub const TOOLBAR_SLOT_WIDTH: i32 = 36;
+pub const UNREAD_BADGE_RED_HEX: &str = "#ff3b30";
+pub const SELF_ACCENT_LIGHT_HEX: &str = "#0070b8";
+pub const SELF_ACCENT_DARK_HEX: &str = "#00e5ff";
+
+pub const fn toolbar_pill_order() -> [&'static str; 3] {
+    ["deafen", "mute", "leave"]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2379,382 +2757,4 @@ mod tests {
         assert!(wcag_contrast_ratio_hex(SELF_ACCENT_DARK_HEX, "#1C1C1E").unwrap() >= 4.5);
         assert_eq!(UNREAD_BADGE_RED_HEX, "#ff3b30");
     }
-}
-
-// ---------------------------------------------------------------------------
-// Apple #549 / #610 Liquid Glass Parity Helpers (Pure Headless)
-// ---------------------------------------------------------------------------
-
-/// Default vertical fade band height (px) for soft scroll-edge blur/fade overlays.
-pub const SCROLL_EDGE_FADE_BAND_PX: f64 = 24.0;
-/// Default horizontal fade band width (px) for horizontal attachment strips.
-pub const SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX: f64 = 20.0;
-
-/// Opacities `(start, end)` for soft scroll-edge fade masks (strictly `0.0` at exact edges).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScrollEdgeFadeOpacities {
-    pub start: f64,
-    pub end: f64,
-}
-
-/// Computes a smoothstep fade opacity in `[0.0, 1.0]` for a single scroll edge.
-/// Strictly `0.0` at exact edge (`distance_from_edge <= 0.0`), when empty, or non-scrollable.
-pub fn scroll_edge_fade_opacity(
-    distance_from_edge: f64,
-    fade_band_px: f64,
-    is_scrollable: bool,
-    has_content: bool,
-) -> f64 {
-    if !has_content
-        || !is_scrollable
-        || !distance_from_edge.is_finite()
-        || !fade_band_px.is_finite()
-        || fade_band_px <= 0.0
-        || distance_from_edge <= 0.0
-    {
-        return 0.0;
-    }
-    let t = (distance_from_edge / fade_band_px).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// Computes `(start, end)` soft scroll-edge opacities from a GTK adjustment tuple.
-pub fn compute_scroll_edge_fade(
-    value: f64,
-    lower: f64,
-    upper: f64,
-    page_size: f64,
-    fade_band_px: f64,
-    has_content: bool,
-) -> ScrollEdgeFadeOpacities {
-    if !has_content
-        || !value.is_finite()
-        || !lower.is_finite()
-        || !upper.is_finite()
-        || !page_size.is_finite()
-        || page_size <= 0.0
-    {
-        return ScrollEdgeFadeOpacities {
-            start: 0.0,
-            end: 0.0,
-        };
-    }
-    let range = (upper - lower) - page_size;
-    let is_scrollable = range > 0.5;
-    if !is_scrollable {
-        return ScrollEdgeFadeOpacities {
-            start: 0.0,
-            end: 0.0,
-        };
-    }
-    let dist_start = (value - lower).max(0.0);
-    let dist_end = ((upper - page_size) - value).max(0.0);
-    ScrollEdgeFadeOpacities {
-        start: scroll_edge_fade_opacity(dist_start, fade_band_px, true, true),
-        end: scroll_edge_fade_opacity(dist_end, fade_band_px, true, true),
-    }
-}
-
-/// Canonical Apple `#610` Quick Look window sizing bounds.
-pub const QUICK_LOOK_MIN_WIDTH: i32 = 360;
-pub const QUICK_LOOK_MIN_HEIGHT: i32 = 280;
-pub const QUICK_LOOK_MAX_SCREEN_FRACTION: f64 = 0.78;
-pub const QUICK_LOOK_FALLBACK_WIDTH: i32 = 640;
-pub const QUICK_LOOK_FALLBACK_HEIGHT: i32 = 480;
-pub const QUICK_LOOK_CHROME_HEIGHT: i32 = 110;
-pub const QUICK_LOOK_STAGE_PAD_WIDTH: i32 = 48;
-
-/// Computes proportional 100%-scale Quick Look window dimensions bounded by
-/// `360×280` minimum and `78%` of the active monitor geometry.
-pub fn compute_proportional_quick_look_size(
-    img_w: Option<u32>,
-    img_h: Option<u32>,
-    monitor_w: i32,
-    monitor_h: i32,
-) -> (i32, i32) {
-    let max_w = ((monitor_w.max(QUICK_LOOK_MIN_WIDTH) as f64) * QUICK_LOOK_MAX_SCREEN_FRACTION)
-        .floor() as i32;
-    let max_h = ((monitor_h.max(QUICK_LOOK_MIN_HEIGHT) as f64) * QUICK_LOOK_MAX_SCREEN_FRACTION)
-        .floor() as i32;
-    let clamped_max_w = max_w.max(QUICK_LOOK_MIN_WIDTH);
-    let clamped_max_h = max_h.max(QUICK_LOOK_MIN_HEIGHT);
-    let max_content_w = (clamped_max_w - QUICK_LOOK_STAGE_PAD_WIDTH).max(1) as f64;
-    let max_content_h = (clamped_max_h - QUICK_LOOK_CHROME_HEIGHT).max(1) as f64;
-
-    let (content_w, content_h) = match (img_w, img_h) {
-        (Some(w), Some(h)) if w > 0 && h > 0 => {
-            let wf = f64::from(w);
-            let hf = f64::from(h);
-            let fit_scale = 1.0_f64.min(max_content_w / wf).min(max_content_h / hf);
-            (
-                (wf * fit_scale).round() as i32,
-                (hf * fit_scale).round() as i32,
-            )
-        }
-        _ => (
-            QUICK_LOOK_FALLBACK_WIDTH.min(max_content_w as i32),
-            QUICK_LOOK_FALLBACK_HEIGHT.min(max_content_h as i32),
-        ),
-    };
-
-    (
-        (content_w + QUICK_LOOK_STAGE_PAD_WIDTH).clamp(QUICK_LOOK_MIN_WIDTH, clamped_max_w),
-        (content_h + QUICK_LOOK_CHROME_HEIGHT).clamp(QUICK_LOOK_MIN_HEIGHT, clamped_max_h),
-    )
-}
-
-/// Computes the aspect-fitted image rectangle centered inside a thumbnail container.
-pub fn fitted_thumbnail_rect(
-    origin_rect: (i32, i32, i32, i32),
-    img_w: Option<u32>,
-    img_h: Option<u32>,
-) -> (f64, f64, f64, f64) {
-    let (ox, oy, ow, oh) = origin_rect;
-    let cw = f64::from(ow.max(1));
-    let ch = f64::from(oh.max(1));
-    let (Some(iw), Some(ih)) = (img_w, img_h) else {
-        return (f64::from(ox), f64::from(oy), cw, ch);
-    };
-    if iw == 0 || ih == 0 {
-        return (f64::from(ox), f64::from(oy), cw, ch);
-    }
-    let scale = (cw / f64::from(iw)).min(ch / f64::from(ih));
-    let rw = f64::from(iw) * scale;
-    let rh = f64::from(ih) * scale;
-    let rx = f64::from(ox) + (cw - rw) * 0.5;
-    let ry = f64::from(oy) + (ch - rh) * 0.5;
-    (rx, ry, rw, rh)
-}
-
-/// Smooth wheel/trackpad scroll accumulator with debounce for Photo Stack flipping.
-pub const PHOTO_STACK_WHEEL_THRESHOLD: f64 = 0.8;
-pub const PHOTO_STACK_WHEEL_COOLDOWN_MS: u64 = 180;
-
-#[derive(Debug, Default)]
-pub struct PhotoStackWheelAccumulator {
-    accum: f64,
-    last_event_ms: Option<u64>,
-    last_flip_ms: Option<u64>,
-}
-
-impl PhotoStackWheelAccumulator {
-    pub fn reset(&mut self) {
-        self.accum = 0.0;
-        self.last_event_ms = None;
-    }
-
-    /// Feeds a horizontal/vertical scroll event and returns `Some(±1)` to flip one card.
-    pub fn feed(&mut self, dx: f64, dy: f64, is_discrete: bool, now_ms: u64) -> Option<isize> {
-        if !dx.is_finite() || !dy.is_finite() {
-            return None;
-        }
-        let dominant = if dx.abs() >= dy.abs() { dx } else { dy };
-        if dominant.abs() < 1e-4 {
-            return None;
-        }
-        if let Some(last_flip) = self.last_flip_ms {
-            if now_ms.saturating_sub(last_flip) < PHOTO_STACK_WHEEL_COOLDOWN_MS {
-                return None;
-            }
-        }
-        if is_discrete {
-            self.accum = 0.0;
-            self.last_event_ms = Some(now_ms);
-            self.last_flip_ms = Some(now_ms);
-            return Some(if dominant > 0.0 { 1 } else { -1 });
-        }
-        if let Some(prev) = self.last_event_ms {
-            if now_ms.saturating_sub(prev) > PHOTO_STACK_WHEEL_COOLDOWN_MS {
-                self.accum = 0.0;
-            }
-        }
-        if self.accum != 0.0 && self.accum.signum() != dominant.signum() {
-            self.accum = 0.0;
-        }
-        self.last_event_ms = Some(now_ms);
-        self.accum += dominant;
-        if self.accum.abs() >= PHOTO_STACK_WHEEL_THRESHOLD {
-            let step = if self.accum > 0.0 { 1 } else { -1 };
-            self.accum = 0.0;
-            self.last_flip_ms = Some(now_ms);
-            Some(step)
-        } else {
-            None
-        }
-    }
-}
-
-/// RGBA color in `[0.0, 1.0]` used for sampled single-image bubble tails.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TailColorRgba {
-    pub r: f64,
-    pub g: f64,
-    pub b: f64,
-    pub a: f64,
-}
-
-/// Top/bottom vertical gradient fill sampled from the `min(16, w) × min(16, h)` corner patch.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CornerTailGradient {
-    pub top: TailColorRgba,
-    pub bottom: TailColorRgba,
-}
-
-impl CornerTailGradient {
-    pub const fn fallback() -> Self {
-        Self {
-            top: TailColorRgba {
-                r: 0.50,
-                g: 0.50,
-                b: 0.52,
-                a: 0.28,
-            },
-            bottom: TailColorRgba {
-                r: 0.45,
-                g: 0.45,
-                b: 0.48,
-                a: 0.38,
-            },
-        }
-    }
-}
-
-/// Samples the bottom `min(16, w) × min(16, h)` corner patch of host-endian ARGB32
-/// pixels (matching `gdk::Texture::download`) and splits it into top/bottom halves.
-pub fn sample_bottom_corner_gradient_argb32(
-    pixels: &[u8],
-    width: usize,
-    height: usize,
-    rowstride: usize,
-    physical_right: bool,
-) -> CornerTailGradient {
-    if width == 0 || height == 0 || rowstride < width.saturating_mul(4) {
-        return CornerTailGradient::fallback();
-    }
-    let patch_w = width.min(16);
-    let patch_h = height.min(16);
-    let x0 = if physical_right { width - patch_w } else { 0 };
-    let y0 = height - patch_h;
-    let split_y = y0 + (patch_h / 2).max(1);
-
-    let mut sum_top = [0.0_f64; 4];
-    let mut sum_bot = [0.0_f64; 4];
-    let mut cnt_top = 0.0_f64;
-    let mut cnt_bot = 0.0_f64;
-
-    for y in y0..height {
-        let row_base = y.saturating_mul(rowstride);
-        for x in x0..x0 + patch_w {
-            let idx = row_base + x.saturating_mul(4);
-            if idx + 4 > pixels.len() {
-                continue;
-            }
-            let word = u32::from_ne_bytes([
-                pixels[idx],
-                pixels[idx + 1],
-                pixels[idx + 2],
-                pixels[idx + 3],
-            ]);
-            let a = f64::from((word >> 24) & 0xff) / 255.0;
-            if a < 0.05 {
-                continue;
-            }
-            // Cairo ARGB32 is premultiplied; un-premultiply safely.
-            let r = (f64::from((word >> 16) & 0xff) / 255.0 / a).clamp(0.0, 1.0);
-            let g = (f64::from((word >> 8) & 0xff) / 255.0 / a).clamp(0.0, 1.0);
-            let b = (f64::from(word & 0xff) / 255.0 / a).clamp(0.0, 1.0);
-            let target = if y < split_y {
-                cnt_top += 1.0;
-                &mut sum_top
-            } else {
-                cnt_bot += 1.0;
-                &mut sum_bot
-            };
-            target[0] += r;
-            target[1] += g;
-            target[2] += b;
-            target[3] += a;
-        }
-    }
-
-    let avg = |s: [f64; 4], c: f64, fb: TailColorRgba| {
-        if c > 0.0 {
-            TailColorRgba {
-                r: s[0] / c,
-                g: s[1] / c,
-                b: s[2] / c,
-                a: (s[3] / c).clamp(0.85, 1.0),
-            }
-        } else {
-            fb
-        }
-    };
-    let fb = CornerTailGradient::fallback();
-    let bottom = avg(sum_bot, cnt_bot, fb.bottom);
-    let top = avg(sum_top, cnt_top, bottom);
-    CornerTailGradient { top, bottom }
-}
-
-/// Start-point-latched swipe state preventing mid-drag hijacking from Photo Stacks
-/// or active text-selection drags on selectable `gtk::Label` bubbles.
-#[derive(Debug, Default)]
-pub struct TimelineSwipeLatch {
-    allowed: Option<bool>,
-}
-
-impl TimelineSwipeLatch {
-    pub fn latch_start(
-        &mut self,
-        start_inside_photo_stack: bool,
-        photo_stack_dragging: bool,
-        active_text_selection: bool,
-    ) -> bool {
-        if let Some(existing) = self.allowed {
-            return existing;
-        }
-        let ok = should_allow_latched_timeline_swipe(
-            start_inside_photo_stack,
-            photo_stack_dragging,
-            active_text_selection,
-        );
-        self.allowed = Some(ok);
-        ok
-    }
-
-    pub fn current(&self) -> Option<bool> {
-        self.allowed
-    }
-
-    pub fn reset(&mut self) {
-        self.allowed = None;
-    }
-}
-
-/// Returns `true` when timeline left-swipe may start (outside Photo Stack and not selecting text).
-pub const fn should_allow_latched_timeline_swipe(
-    start_inside_photo_stack: bool,
-    photo_stack_dragging: bool,
-    active_text_selection: bool,
-) -> bool {
-    !start_inside_photo_stack && !photo_stack_dragging && !active_text_selection
-}
-
-/// Hover timestamp dwell delay (ms) and max bubble width cap when hover timestamp is shown.
-pub const HOVER_TIMESTAMP_DWELL_MS: u64 = 80;
-pub const HOVER_TIMESTAMP_MAX_BUBBLE_WIDTH_FRACTION: f64 = 0.90;
-
-pub fn max_bubble_width_for_hover(viewport_width: i32) -> i32 {
-    (f64::from(viewport_width.max(1)) * HOVER_TIMESTAMP_MAX_BUBBLE_WIDTH_FRACTION).floor() as i32
-}
-
-/// Concentric 3-button toolbar pill metrics & semantic palette tokens (`#610` / `#614`).
-pub const TOOLBAR_PILL_HEIGHT: i32 = 36;
-pub const TOOLBAR_PILL_RADIUS: i32 = 18;
-pub const TOOLBAR_SLOT_WIDTH: i32 = 36;
-pub const UNREAD_BADGE_RED_HEX: &str = "#ff3b30";
-pub const SELF_ACCENT_LIGHT_HEX: &str = "#0070b8";
-pub const SELF_ACCENT_DARK_HEX: &str = "#00e5ff";
-
-pub const fn toolbar_pill_order() -> [&'static str; 3] {
-    ["deafen", "mute", "leave"]
 }

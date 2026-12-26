@@ -2261,7 +2261,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     drag.connect_drag_end(move |_, offset_x, offset_y| {
         let suppressed = rt_drag_end.drag_suppressed.replace(false);
         let lock = rt_drag_end.drag_lock.replace(PhotoStackDragLock::Undecided);
-        let committed = rt_drag_end.drag_committed.get();
+        let committed = rt_drag_end.drag_committed.replace(false);
         rt_drag_end.drag_dx.set(0.0);
         if suppressed {
             return;
@@ -2283,6 +2283,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     drag.connect_cancel(move |_, _| {
         rt_drag_cancel.drag_suppressed.set(false);
         rt_drag_cancel.drag_lock.set(PhotoStackDragLock::Undecided);
+        rt_drag_cancel.drag_committed.set(false);
         rt_drag_cancel.drag_dx.set(0.0);
         if let Some(ref cb) = rt_drag_cancel.on_drag_active {
             cb(false);
