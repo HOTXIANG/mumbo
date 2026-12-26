@@ -170,6 +170,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private readonly Dictionary<string, CancellationTokenSource> _directCursorDebounceCts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _lastSentChannelCursorByChannel = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _lastSentDirectCursorByPeer = new(StringComparer.Ordinal);
+    private const int MaxCachedUserAvatars = 128;
+    private readonly Dictionary<string, (byte[] Data, string? ETag)> _userAvatarCacheByKey = new(StringComparer.Ordinal);
+    private readonly LinkedList<string> _userAvatarCacheLru = new();
+    private string? _focusedDirectPeerIdentity;
+    private Func<string, string?>? _socialAliasProvider;
     private readonly record struct SessionScopeSnapshot(
         ulong ScopeGeneration,
         string ServerKey,
@@ -177,6 +182,44 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         string? JoinToken,
         MumboApiClient? Client,
         ulong EventSequence);
+
+    /// <summary>Optional lookup mapping a user identity to a local user-configured social alias/nickname.</summary>
+    public Func<string, string?>? SocialAliasProvider
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _socialAliasProvider;
+            }
+        }
+        set
+        {
+            lock (_stateSync)
+            {
+                _socialAliasProvider = value;
+            }
+        }
+    }
+
+    /// <summary>Gets or sets the currently focused DM peer identity so join-time hydration refreshes it too.</summary>
+    public string? FocusedDirectPeerIdentity
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _focusedDirectPeerIdentity;
+            }
+        }
+        set
+        {
+            lock (_stateSync)
+            {
+                _focusedDirectPeerIdentity = ReadReceiptPolicy.NonEmptyTrimmed(value);
+            }
+        }
+    }
     private LoopbackMode _loopbackMode = LoopbackMode.Off;
     private double _loopbackGain = LoopbackDefaults.DefaultGain;
     private bool _isLoopbackUplinkPaused;
@@ -3731,6 +3774,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _ = RefreshChannelsSilentAsync(client, generation);
             _ = RefreshChannelLiveStreamsSilentAsync(channelId, generation);
             _ = LoadChannelHistorySilentAsync(channelId);
+            _ = RefreshChannelReadCursorsPostJoinAsync(channelId, generation);
         }
         catch (OperationCanceledException)
         {
@@ -4195,6 +4239,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _directMessagesByPeer.Clear();
             _lastSentChannelCursorByChannel.Clear();
             _lastSentDirectCursorByPeer.Clear();
+            _userAvatarCacheByKey.Clear();
+            _userAvatarCacheLru.Clear();
             CancelAndClearDebounceCtsLocked(_channelCursorDebounceCts);
             CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
             _participantAudioPreferences.Clear();
@@ -5174,6 +5220,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _directUnreadCountsByPeer.Clear();
             _directMessagesByPeer.Clear();
             _lastSentDirectCursorByPeer.Clear();
+            _userAvatarCacheByKey.Clear();
+            _userAvatarCacheLru.Clear();
             CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
         }
 
@@ -6430,6 +6478,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _directMessagesByPeer.Clear();
             _lastSentChannelCursorByChannel.Clear();
             _lastSentDirectCursorByPeer.Clear();
+            _userAvatarCacheByKey.Clear();
+            _userAvatarCacheLru.Clear();
             CancelAndClearDebounceCtsLocked(_channelCursorDebounceCts);
             CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
         }
@@ -6519,9 +6569,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         var map = new Dictionary<string, ReadCursor>(StringComparer.Ordinal);
         foreach (ReadCursor cur in existingList)
         {
-            if (!string.IsNullOrWhiteSpace(cur.Identity))
+            string existingKey = cur.Identity?.Trim() ?? string.Empty;
+            if (existingKey.Length > 0)
             {
-                map[cur.Identity] = cur;
+                map[existingKey] = cur;
             }
         }
 
@@ -6536,25 +6587,111 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             if (map.TryGetValue(reader, out ReadCursor? current))
             {
-                if (!ReadReceiptPolicy.ShouldAdvance(
-                        current.LastReadMessageId,
-                        current.LastReadSeq,
-                        candidate.LastReadMessageId,
-                        candidate.LastReadSeq))
+                MergedReaderMetadata mergedMeta = ReadReceiptPolicy.MergeReaderMetadata(
+                    existingDisplayName: current.DisplayName,
+                    existingHasAvatar: current.HasAvatar,
+                    existingAvatarETag: current.AvatarETag,
+                    incomingDisplayName: candidate.DisplayName,
+                    incomingHasAvatar: candidate.HasAvatar,
+                    incomingAvatarETag: candidate.AvatarETag);
+                bool advances = ReadReceiptPolicy.ShouldAdvance(
+                    current.LastReadMessageId,
+                    current.LastReadSeq,
+                    candidate.LastReadMessageId,
+                    candidate.LastReadSeq);
+                string mergedUpdatedAt = ReadReceiptPolicy.IsNewerTimestamp(candidate.UpdatedAt, current.UpdatedAt)
+                    ? candidate.UpdatedAt
+                    : current.UpdatedAt;
+
+                if (advances)
                 {
-                    continue;
+                    var merged = candidate with
+                    {
+                        Identity = reader,
+                        LastReadSeq = candidate.LastReadSeq ?? current.LastReadSeq,
+                        UpdatedAt = mergedUpdatedAt,
+                        DisplayName = mergedMeta.DisplayName,
+                        HasAvatar = mergedMeta.HasAvatar,
+                        AvatarETag = mergedMeta.AvatarETag,
+                    };
+                    if (merged != current)
+                    {
+                        map[reader] = merged;
+                        changed = true;
+                    }
+                }
+                else if (string.Equals(candidate.LastReadMessageId.Trim(), current.LastReadMessageId.Trim(), StringComparison.Ordinal))
+                {
+                    ulong? mergedSeq = (current.LastReadSeq, candidate.LastReadSeq) switch
+                    {
+                        (ulong l, ulong r) => Math.Max(l, r),
+                        (ulong l, null) => l,
+                        (null, ulong r) => r,
+                        _ => null,
+                    };
+                    var merged = current with
+                    {
+                        LastReadSeq = mergedSeq,
+                        UnreadCount = candidate.UnreadCount,
+                        UpdatedAt = mergedUpdatedAt,
+                        DisplayName = mergedMeta.DisplayName,
+                        HasAvatar = mergedMeta.HasAvatar,
+                        AvatarETag = mergedMeta.AvatarETag,
+                    };
+                    if (merged != current)
+                    {
+                        map[reader] = merged;
+                        changed = true;
+                    }
+                }
+                else
+                {
+                    // Never regress cursor position, but still absorb non-regressive metadata enrichment.
+                    var metaOnly = current with
+                    {
+                        DisplayName = mergedMeta.DisplayName,
+                        HasAvatar = mergedMeta.HasAvatar,
+                        AvatarETag = mergedMeta.AvatarETag,
+                    };
+                    if (metaOnly != current)
+                    {
+                        map[reader] = metaOnly;
+                        changed = true;
+                    }
                 }
             }
-
-            map[reader] = candidate;
-            changed = true;
+            else
+            {
+                map[reader] = candidate with
+                {
+                    Identity = reader,
+                    DisplayName = ReadReceiptPolicy.NonEmptyTrimmed(candidate.DisplayName),
+                    AvatarETag = candidate.HasAvatar == false
+                        ? null
+                        : ReadReceiptPolicy.NonEmptyTrimmed(candidate.AvatarETag),
+                };
+                changed = true;
+            }
         }
 
         if (changed)
         {
-            _channelReadCursorsByChannel[channelId] = map.Values
-                .OrderBy(c => c.Identity, StringComparer.Ordinal)
-                .ToList();
+            var sorted = map.Values.ToList();
+            sorted.Sort(static (lhs, rhs) =>
+            {
+                if (ReadReceiptPolicy.IsNewerTimestamp(lhs.UpdatedAt, rhs.UpdatedAt))
+                {
+                    return -1;
+                }
+
+                if (ReadReceiptPolicy.IsNewerTimestamp(rhs.UpdatedAt, lhs.UpdatedAt))
+                {
+                    return 1;
+                }
+
+                return string.Compare(lhs.Identity, rhs.Identity, StringComparison.Ordinal);
+            });
+            _channelReadCursorsByChannel[channelId] = sorted;
         }
 
         return changed;
@@ -6586,7 +6723,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 LastReadMessageId: payload.LastReadMessageId.Trim(),
                 UnreadCount: existingUnread,
                 UpdatedAt: payload.UpdatedAt,
-                LastReadSeq: payload.LastReadSeq);
+                LastReadSeq: payload.LastReadSeq,
+                DisplayName: ReadReceiptPolicy.NonEmptyTrimmed(payload.DisplayName),
+                HasAvatar: payload.HasAvatar,
+                AvatarETag: payload.HasAvatar == false ? null : ReadReceiptPolicy.NonEmptyTrimmed(payload.AvatarETag));
             return MergeChannelReadCursorsUnderLock(channelId, [cursor]);
         }
 
@@ -6625,26 +6765,115 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return true;
             }
 
-            PeerReadReceipt? existingPeer = _directPeerReceiptsByPeer.GetValueOrDefault(reader);
-            if (existingPeer is not null
-                && !ReadReceiptPolicy.ShouldAdvance(
-                    existingPeer.LastReadMessageId,
-                    existingPeer.LastReadSeq,
-                    payload.LastReadMessageId,
-                    payload.LastReadSeq))
-            {
-                return false;
-            }
-
-            _directPeerReceiptsByPeer[reader] = new PeerReadReceipt(
+            var incomingReceipt = new PeerReadReceipt(
                 Identity: reader,
                 LastReadMessageId: payload.LastReadMessageId.Trim(),
                 LastReadSeq: payload.LastReadSeq,
-                UpdatedAt: payload.UpdatedAt);
-            return true;
+                UpdatedAt: payload.UpdatedAt,
+                DisplayName: ReadReceiptPolicy.NonEmptyTrimmed(payload.DisplayName),
+                HasAvatar: payload.HasAvatar,
+                AvatarETag: payload.HasAvatar == false ? null : ReadReceiptPolicy.NonEmptyTrimmed(payload.AvatarETag));
+            return MergePeerReadReceiptUnderLock(reader, incomingReceipt);
         }
 
         return false;
+    }
+
+    private bool MergePeerReadReceiptUnderLock(string peerIdentity, PeerReadReceipt incoming)
+    {
+        if (string.IsNullOrWhiteSpace(incoming.LastReadMessageId))
+        {
+            return false;
+        }
+
+        if (_directPeerReceiptsByPeer.TryGetValue(peerIdentity, out PeerReadReceipt? existing))
+        {
+            MergedReaderMetadata mergedMeta = ReadReceiptPolicy.MergeReaderMetadata(
+                existingDisplayName: existing.DisplayName,
+                existingHasAvatar: existing.HasAvatar,
+                existingAvatarETag: existing.AvatarETag,
+                incomingDisplayName: incoming.DisplayName,
+                incomingHasAvatar: incoming.HasAvatar,
+                incomingAvatarETag: incoming.AvatarETag);
+            bool advances = ReadReceiptPolicy.ShouldAdvance(
+                existing.LastReadMessageId,
+                existing.LastReadSeq,
+                incoming.LastReadMessageId,
+                incoming.LastReadSeq);
+            string? mergedUpdatedAt = ReadReceiptPolicy.IsNewerTimestamp(incoming.UpdatedAt, existing.UpdatedAt)
+                ? incoming.UpdatedAt
+                : existing.UpdatedAt;
+
+            if (advances)
+            {
+                var merged = new PeerReadReceipt(
+                    Identity: incoming.Identity,
+                    LastReadMessageId: incoming.LastReadMessageId.Trim(),
+                    LastReadSeq: incoming.LastReadSeq ?? existing.LastReadSeq,
+                    UpdatedAt: mergedUpdatedAt,
+                    DisplayName: mergedMeta.DisplayName,
+                    HasAvatar: mergedMeta.HasAvatar,
+                    AvatarETag: mergedMeta.AvatarETag);
+                if (merged != existing)
+                {
+                    _directPeerReceiptsByPeer[peerIdentity] = merged;
+                    return true;
+                }
+
+                return false;
+            }
+
+            if (string.Equals(incoming.LastReadMessageId.Trim(), existing.LastReadMessageId.Trim(), StringComparison.Ordinal))
+            {
+                ulong? mergedSeq = (existing.LastReadSeq, incoming.LastReadSeq) switch
+                {
+                    (ulong l, ulong r) => Math.Max(l, r),
+                    (ulong l, null) => l,
+                    (null, ulong r) => r,
+                    _ => null,
+                };
+                var merged = existing with
+                {
+                    LastReadSeq = mergedSeq,
+                    UpdatedAt = mergedUpdatedAt,
+                    DisplayName = mergedMeta.DisplayName,
+                    HasAvatar = mergedMeta.HasAvatar,
+                    AvatarETag = mergedMeta.AvatarETag,
+                };
+                if (merged != existing)
+                {
+                    _directPeerReceiptsByPeer[peerIdentity] = merged;
+                    return true;
+                }
+
+                return false;
+            }
+
+            // Never regress cursor position, but still absorb non-regressive metadata enrichment.
+            var metaOnly = existing with
+            {
+                DisplayName = mergedMeta.DisplayName,
+                HasAvatar = mergedMeta.HasAvatar,
+                AvatarETag = mergedMeta.AvatarETag,
+            };
+            if (metaOnly != existing)
+            {
+                _directPeerReceiptsByPeer[peerIdentity] = metaOnly;
+                return true;
+            }
+
+            return false;
+        }
+
+        _directPeerReceiptsByPeer[peerIdentity] = incoming with
+        {
+            LastReadMessageId = incoming.LastReadMessageId.Trim(),
+            DisplayName = ReadReceiptPolicy.NonEmptyTrimmed(incoming.DisplayName),
+            AvatarETag = incoming.HasAvatar == false
+                ? null
+                : ReadReceiptPolicy.NonEmptyTrimmed(incoming.AvatarETag),
+        };
+        return true;
     }
 
     private bool ApplyDirectCursorUpdateUnderLock(
@@ -6683,19 +6912,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
         }
 
-        if (peerCursor is not null)
+        if (peerCursor is not null && MergePeerReadReceiptUnderLock(peerIdentity, peerCursor))
         {
-            PeerReadReceipt? existingPeer = _directPeerReceiptsByPeer.GetValueOrDefault(peerIdentity);
-            if (existingPeer is null
-                || ReadReceiptPolicy.ShouldAdvance(
-                    existingPeer.LastReadMessageId,
-                    existingPeer.LastReadSeq,
-                    peerCursor.LastReadMessageId,
-                    peerCursor.LastReadSeq))
-            {
-                _directPeerReceiptsByPeer[peerIdentity] = peerCursor;
-                changed = true;
-            }
+            changed = true;
         }
 
         return changed;
@@ -6796,9 +7015,254 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         return ReadReceiptPolicy.IsMessageReadByPeer(receipt, messageId, seq);
     }
 
+    private IReadOnlyDictionary<string, string>? BuildSocialAliasSnapshot(IEnumerable<string> identities)
+    {
+        Func<string, string?>? provider;
+        lock (_stateSync)
+        {
+            provider = _socialAliasProvider;
+        }
+
+        if (provider is null)
+        {
+            return null;
+        }
+
+        Dictionary<string, string>? aliases = null;
+        foreach (string id in identities)
+        {
+            string? trimmed = ReadReceiptPolicy.NonEmptyTrimmed(id);
+            if (trimmed is null)
+            {
+                continue;
+            }
+
+            string? alias = ReadReceiptPolicy.NonEmptyTrimmed(provider(trimmed));
+            if (alias is null)
+            {
+                continue;
+            }
+
+            aliases ??= new Dictionary<string, string>(StringComparer.Ordinal);
+            aliases[trimmed] = alias;
+        }
+
+        return aliases;
+    }
+
+    /// <summary>
+    /// Returns distinct resolved readers covering <paramref name="messageId"/> / <paramref name="messageSeq"/>,
+    /// sorted deterministically (<c>updated_at DESC -&gt; display_name ASC -&gt; identity ASC</c>).
+    /// </summary>
+    public IReadOnlyList<MessageReader> GetChannelReadersForMessage(
+        string channelId,
+        string messageId,
+        long? messageSeq = null,
+        string? excludingIdentity = null)
+    {
+        if (string.IsNullOrWhiteSpace(channelId) || string.IsNullOrWhiteSpace(messageId))
+        {
+            return [];
+        }
+
+        string trimmedChannel = channelId.Trim();
+        ulong? seq = messageSeq is > 0 ? (ulong)messageSeq.Value : null;
+        ReadCursor[] cursors;
+        PresenceParticipant[] presence;
+        IReadOnlyList<ParticipantState> participants;
+        Dictionary<string, string> historyNames;
+        string? defaultExclude;
+
+        lock (_stateSync)
+        {
+            if (!_channelReadCursorsByChannel.TryGetValue(trimmedChannel, out List<ReadCursor>? list) || list.Count == 0)
+            {
+                return [];
+            }
+
+            cursors = list.ToArray();
+            presence = _serverParticipants.ToArray();
+            participants = _participantsByChannel.TryGetValue(trimmedChannel, out IReadOnlyList<ParticipantState>? pList)
+                ? pList
+                : [];
+            historyNames = _chatMessagesByChannel.TryGetValue(trimmedChannel, out List<ChatMessage>? msgs)
+                ? ReadReceiptPolicy.BuildHistorySenderNames(msgs)
+                : new Dictionary<string, string>(StringComparer.Ordinal);
+            defaultExclude = excludingIdentity ?? _activeBookmark?.Identity;
+        }
+
+        IReadOnlyDictionary<string, string>? aliases = BuildSocialAliasSnapshot(cursors.Select(c => c.Identity));
+        return ReadReceiptPolicy.ReadersForMessage(
+            cursors: cursors,
+            messageId: messageId,
+            messageSeq: seq,
+            excludingIdentity: defaultExclude,
+            socialAliases: aliases,
+            presenceParticipants: presence,
+            channelParticipants: participants,
+            historySenderNames: historyNames);
+    }
+
+    /// <summary>
+    /// Computes per-message watermark reader stacks for a channel timeline (keyed by message ID).
+    /// Each non-local reader lands on the latest visible non-system message they did not author.
+    /// </summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> GetWatermarkReadersByMessage(
+        string channelId,
+        IReadOnlyList<ChatMessage> messages)
+    {
+        if (string.IsNullOrWhiteSpace(channelId) || messages is null || messages.Count == 0)
+        {
+            return new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal);
+        }
+
+        string trimmedChannel = channelId.Trim();
+        ReadCursor[] cursors;
+        PresenceParticipant[] presence;
+        IReadOnlyList<ParticipantState> participants;
+        string? localIdentity;
+
+        lock (_stateSync)
+        {
+            if (!_channelReadCursorsByChannel.TryGetValue(trimmedChannel, out List<ReadCursor>? list) || list.Count == 0)
+            {
+                return new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal);
+            }
+
+            cursors = list.ToArray();
+            presence = _serverParticipants.ToArray();
+            participants = _participantsByChannel.TryGetValue(trimmedChannel, out IReadOnlyList<ParticipantState>? pList)
+                ? pList
+                : [];
+            localIdentity = _activeBookmark?.Identity;
+        }
+
+        IReadOnlyDictionary<string, string>? aliases = BuildSocialAliasSnapshot(cursors.Select(c => c.Identity));
+        return ReadReceiptPolicy.WatermarkReadersByMessage(
+            messages: messages,
+            cursors: cursors,
+            excludingIdentity: localIdentity,
+            socialAliases: aliases,
+            presenceParticipants: presence,
+            channelParticipants: participants);
+    }
+
+    /// <summary>Builds a live <see cref="ReaderInspectorModel"/> snapshot for a channel or DM message.</summary>
+    public ReaderInspectorModel BuildReaderInspectorModel(
+        ChatMessage message,
+        bool isDirectMessage = false,
+        string? directPeerIdentity = null,
+        string? directPeerDisplayName = null)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+
+        string channelId = message.ChannelId?.Trim() ?? string.Empty;
+        ReadCursor[] cursors;
+        PeerReadReceipt? peerReceipt = null;
+        PresenceParticipant[] presence;
+        IReadOnlyList<ParticipantState> participants;
+        Dictionary<string, string> historyNames;
+        string? localIdentity;
+
+        lock (_stateSync)
+        {
+            presence = _serverParticipants.ToArray();
+            localIdentity = _activeBookmark?.Identity;
+
+            if (isDirectMessage)
+            {
+                string? peer = ReadReceiptPolicy.NonEmptyTrimmed(directPeerIdentity);
+                if (peer is not null)
+                {
+                    peerReceipt = _directPeerReceiptsByPeer.GetValueOrDefault(peer);
+                }
+
+                cursors = [];
+                participants = [];
+                historyNames = peer is not null && _directMessagesByPeer.TryGetValue(peer, out List<ChatMessage>? dmMsgs)
+                    ? ReadReceiptPolicy.BuildHistorySenderNames(dmMsgs)
+                    : new Dictionary<string, string>(StringComparer.Ordinal);
+            }
+            else
+            {
+                cursors = _channelReadCursorsByChannel.TryGetValue(channelId, out List<ReadCursor>? list)
+                    ? list.ToArray()
+                    : [];
+                participants = _participantsByChannel.TryGetValue(channelId, out IReadOnlyList<ParticipantState>? pList)
+                    ? pList
+                    : [];
+                historyNames = _chatMessagesByChannel.TryGetValue(channelId, out List<ChatMessage>? msgs)
+                    ? ReadReceiptPolicy.BuildHistorySenderNames(msgs)
+                    : new Dictionary<string, string>(StringComparer.Ordinal);
+            }
+        }
+
+        IEnumerable<string> aliasIds = isDirectMessage
+            ? (peerReceipt is not null ? [peerReceipt.Identity] : [])
+            : cursors.Select(c => c.Identity).Concat(participants.Select(p => p.Identity));
+        IReadOnlyDictionary<string, string>? aliases = BuildSocialAliasSnapshot(aliasIds);
+
+        return ReaderInspectorModel.Build(
+            message: message,
+            isDirectMessage: isDirectMessage,
+            channelReadCursors: cursors,
+            directPeerReceipt: peerReceipt,
+            directPeerDisplayName: directPeerDisplayName,
+            channelParticipants: participants,
+            presenceParticipants: presence,
+            localIdentity: localIdentity,
+            socialAliases: aliases,
+            historySenderNames: historyNames);
+    }
+
+    private async Task RefreshChannelReadCursorsPostJoinAsync(string joinedChannelId, ulong expectedSwitchGeneration)
+    {
+        try
+        {
+            if (!IsCurrentSwitchGeneration(expectedSwitchGeneration, CancellationToken.None))
+            {
+                return;
+            }
+
+            await RefreshChannelReadCursorsAsync(joinedChannelId, expectedSwitchGeneration).ConfigureAwait(false);
+            if (!IsCurrentSwitchGeneration(expectedSwitchGeneration, CancellationToken.None))
+            {
+                return;
+            }
+
+            string? selectedId;
+            string? focusedPeer;
+            lock (_stateSync)
+            {
+                selectedId = _selectedChannelId;
+                focusedPeer = _focusedDirectPeerIdentity;
+            }
+
+            if (!string.IsNullOrWhiteSpace(selectedId)
+                && !string.Equals(selectedId, joinedChannelId, StringComparison.Ordinal))
+            {
+                await RefreshChannelReadCursorsAsync(selectedId, expectedSwitchGeneration).ConfigureAwait(false);
+                if (!IsCurrentSwitchGeneration(expectedSwitchGeneration, CancellationToken.None))
+                {
+                    return;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(focusedPeer))
+            {
+                await RefreshDirectReadCursorAsync(focusedPeer, expectedSwitchGeneration).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Post-join cursor hydration is best-effort and never breaks a successful voice join.
+        }
+    }
+
     /// <summary>Refreshes all participants' read cursors for a channel with scope-generation guard.</summary>
     public async Task<bool> RefreshChannelReadCursorsAsync(
         string channelId,
+        ulong? expectedSwitchGeneration = null,
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(channelId))
@@ -6815,6 +7279,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return false;
             }
 
+            if (expectedSwitchGeneration is ulong expectedGen && _switchGeneration != expectedGen)
+            {
+                return false;
+            }
+
             scope = CaptureSessionScopeUnderLock(_activeJoinToken);
         }
 
@@ -6826,7 +7295,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             bool accepted;
             lock (_stateSync)
             {
-                accepted = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                accepted = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true)
+                    && (expectedSwitchGeneration is null || _switchGeneration == expectedSwitchGeneration.Value);
                 if (accepted)
                 {
                     changed = MergeChannelReadCursorsUnderLock(trimmedId, response.ReadCursors);
@@ -6846,8 +7316,143 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         catch (Exception)
         {
+            lock (_stateSync)
+            {
+                _ = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+            }
+
             return false;
         }
+    }
+
+    /// <summary>Backward-compatible overload refreshing channel read cursors with cancellation token.</summary>
+    public Task<bool> RefreshChannelReadCursorsAsync(
+        string channelId,
+        CancellationToken cancellationToken) =>
+        RefreshChannelReadCursorsAsync(channelId, expectedSwitchGeneration: null, cancellationToken);
+
+    /// <summary>
+    /// Fetches a user's avatar bytes using the active bearer join token and a bounded
+    /// session-scoped ETag cache. Cleared automatically on disconnect/token swap.
+    /// </summary>
+    public async Task<byte[]?> LoadUserAvatarBytesAsync(
+        string userId,
+        string? knownETag = null,
+        CancellationToken cancellationToken = default)
+    {
+        string? trimmedUser = ReadReceiptPolicy.NonEmptyTrimmed(userId);
+        if (trimmedUser is null)
+        {
+            return null;
+        }
+
+        SessionScopeSnapshot scope;
+        string cacheKey;
+        (byte[] Data, string? ETag)? cached = null;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return null;
+            }
+
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+            cacheKey = $"{scope.ServerKey}|{scope.Identity}|{trimmedUser}";
+            if (_userAvatarCacheByKey.TryGetValue(cacheKey, out var entry))
+            {
+                cached = entry;
+                string? normalizedKnown = ReadReceiptPolicy.NonEmptyTrimmed(knownETag);
+                if (normalizedKnown is not null
+                    && string.Equals(
+                        NormalizeWeakETag(entry.ETag),
+                        NormalizeWeakETag(normalizedKnown),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    return entry.Data;
+                }
+            }
+        }
+
+        // Only send If-None-Match when cached bytes actually exist locally; otherwise a 304 leaves us with no bytes.
+        string? ifNoneMatch = cached?.ETag;
+        try
+        {
+            AttachmentDownloadResult? result = await scope.Client!.DownloadUserAvatarAsync(
+                trimmedUser,
+                scope.JoinToken!,
+                ifNoneMatch: ifNoneMatch,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            lock (_stateSync)
+            {
+                if (!IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+                {
+                    return null;
+                }
+
+                if (result is null)
+                {
+                    _userAvatarCacheByKey.Remove(cacheKey);
+                    _userAvatarCacheLru.Remove(cacheKey);
+                    return null;
+                }
+
+                if (result.IsNotModified)
+                {
+                    return cached?.Data;
+                }
+
+                if (result.Data is { Length: > 0 } data)
+                {
+                    string? storedETag = ReadReceiptPolicy.NonEmptyTrimmed(result.ETag)
+                        ?? ReadReceiptPolicy.NonEmptyTrimmed(knownETag);
+                    _userAvatarCacheByKey[cacheKey] = (data, storedETag);
+                    _userAvatarCacheLru.Remove(cacheKey);
+                    _userAvatarCacheLru.AddLast(cacheKey);
+                    while (_userAvatarCacheLru.Count > MaxCachedUserAvatars && _userAvatarCacheLru.First is { } oldest)
+                    {
+                        _userAvatarCacheLru.RemoveFirst();
+                        _userAvatarCacheByKey.Remove(oldest.Value);
+                    }
+
+                    return data;
+                }
+
+                return null;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch (Exception)
+        {
+            lock (_stateSync)
+            {
+                if (!IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+                {
+                    return null;
+                }
+            }
+
+            return cached?.Data;
+        }
+    }
+
+    private static string? NormalizeWeakETag(string? etag)
+    {
+        string? trimmed = ReadReceiptPolicy.NonEmptyTrimmed(etag);
+        if (trimmed is null)
+        {
+            return null;
+        }
+
+        if (trimmed.StartsWith("W/", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[2..].Trim();
+        }
+
+        return trimmed.Trim('"');
     }
 
     /// <summary>Loads DM history and optional <c>self_cursor</c>/<c>peer_cursor</c> with strict scope guard.</summary>
@@ -6928,6 +7533,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     /// <summary>Refreshes DM read cursor &amp; peer receipt with strict scope guard and zero logging.</summary>
     public async Task<bool> RefreshDirectReadCursorAsync(
         string peerIdentity,
+        ulong? expectedSwitchGeneration = null,
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(peerIdentity))
@@ -6944,6 +7550,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return false;
             }
 
+            if (expectedSwitchGeneration is ulong expectedGen && _switchGeneration != expectedGen)
+            {
+                return false;
+            }
+
             scope = CaptureSessionScopeUnderLock(_activeJoinToken);
         }
 
@@ -6955,7 +7566,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             bool changed = false;
             lock (_stateSync)
             {
-                accepted = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                accepted = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true)
+                    && (expectedSwitchGeneration is null || _switchGeneration == expectedSwitchGeneration.Value);
                 if (accepted)
                 {
                     changed = ApplyDirectCursorUpdateUnderLock(
@@ -6979,9 +7591,20 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         catch (Exception)
         {
+            lock (_stateSync)
+            {
+                _ = IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+            }
+
             return false;
         }
     }
+
+    /// <summary>Backward-compatible overload refreshing DM read cursor with cancellation token.</summary>
+    public Task<bool> RefreshDirectReadCursorAsync(
+        string peerIdentity,
+        CancellationToken cancellationToken) =>
+        RefreshDirectReadCursorAsync(peerIdentity, expectedSwitchGeneration: null, cancellationToken);
 
     /// <summary>Schedules a debounced (350ms) monotonic channel read-cursor PUT.</summary>
     public void MarkChannelMessageRead(string channelId, string messageId, long? messageSeq = null)

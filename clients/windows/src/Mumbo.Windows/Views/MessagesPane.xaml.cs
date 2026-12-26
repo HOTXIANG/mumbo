@@ -142,6 +142,16 @@ public sealed partial class MessagesPane : UserControl
     private bool _animationsEnabled = true;
     private TextBlock? _latestDeliveryCaptionTextBlock;
     private ChatMessage? _latestDeliveryCaptionMessage;
+    private ContentControl? _latestDeliveryReceiptContainer;
+    private global::Windows.UI.Color _canvasRingColor;
+    private AvatarLoadScope? _readReceiptLoadScope;
+    private readonly Dictionary<string, ContentControl> _watermarkContainersByMessageId = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _watermarkSignatureByMessageId = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ChatMessage> _messageById = new(StringComparer.Ordinal);
+    private string? _latestDeliverySignature;
+    private string? _inspectedMessageId;
+    private Flyout? _openInspectorFlyout;
+    private MessageReaderInspectorFlyout? _openInspectorControl;
 
     /// <summary>Raised when the user submits a non-empty text message (legacy text-only event).</summary>
     public event EventHandler<string>? MessageSubmitted;
@@ -184,6 +194,30 @@ public sealed partial class MessagesPane : UserControl
 
     /// <summary>Optional callback returning the outgoing delivery caption ("Read", "Read by N", or "Delivered").</summary>
     public Func<ChatMessage, string>? ReadReceiptCaptionProvider { get; set; }
+
+    /// <summary>Optional callback returning watermark readers grouped by message ID for the active timeline.</summary>
+    public Func<IReadOnlyList<ChatMessage>, IReadOnlyDictionary<string, IReadOnlyList<MessageReader>>>? WatermarkReadersMapProvider { get; set; }
+
+    /// <summary>Optional callback returning all readers covering a specific message (used for outgoing inline summaries).</summary>
+    public Func<ChatMessage, IReadOnlyList<MessageReader>>? MessageReadersProvider { get; set; }
+
+    /// <summary>Optional callback returning a live <see cref="ReaderInspectorModel"/> snapshot for a message.</summary>
+    public Func<ChatMessage, ReaderInspectorModel>? ReaderInspectorModelProvider { get; set; }
+
+    /// <summary>Optional callback returning the DM peer read receipt for an outgoing DM message.</summary>
+    public Func<ChatMessage, PeerReadReceipt?>? DirectPeerReceiptProvider { get; set; }
+
+    /// <summary>Optional callback returning the DM peer display name fallback.</summary>
+    public Func<string, string?>? DirectPeerDisplayNameProvider { get; set; }
+
+    /// <summary>Optional callback loading authenticated user avatar bytes (reusing session ETag cache).</summary>
+    public Func<string, string?, CancellationToken, Task<byte[]?>>? LoadUserAvatarBytesAsync { get; set; }
+
+    /// <summary>When <see langword="true"/>, suppresses channel unread sections and renders DM peer receipt rows.</summary>
+    public bool IsDirectConversation { get; set; }
+
+    /// <summary>Active DM peer identity when <see cref="IsDirectConversation"/> is <see langword="true"/>.</summary>
+    public string? DirectPeerIdentity { get; set; }
 
     /// <summary>Provides the host window HWND required to initialize <c>FileOpenPicker</c>.</summary>
     public Func<nint>? WindowHandleProvider { get; set; }
@@ -287,6 +321,7 @@ public sealed partial class MessagesPane : UserControl
             ComposerFadeStopTop.Color = global::Windows.UI.Color.FromArgb(0x00, 0xF5, 0xF5, 0xF7);
             ComposerFadeStopMid.Color = global::Windows.UI.Color.FromArgb(0xBF, 0xF5, 0xF5, 0xF7);
             ComposerFadeStopBottom.Color = global::Windows.UI.Color.FromArgb(0xF2, 0xF5, 0xF5, 0xF7);
+            _canvasRingColor = global::Windows.UI.Color.FromArgb(0xFF, 0xF5, 0xF5, 0xF7);
         }
         else
         {
@@ -318,6 +353,7 @@ public sealed partial class MessagesPane : UserControl
             ComposerFadeStopTop.Color = global::Windows.UI.Color.FromArgb(0x00, 0x16, 0x16, 0x18);
             ComposerFadeStopMid.Color = global::Windows.UI.Color.FromArgb(0xBF, 0x16, 0x16, 0x18);
             ComposerFadeStopBottom.Color = global::Windows.UI.Color.FromArgb(0xF2, 0x16, 0x16, 0x18);
+            _canvasRingColor = global::Windows.UI.Color.FromArgb(0xFF, 0x16, 0x16, 0x18);
         }
 
         _whiteBrush = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF);
@@ -549,9 +585,10 @@ public sealed partial class MessagesPane : UserControl
         }
     }
 
-    /// <summary>Cancels active thumbnail/upload tasks and resets media stacks on channel or server switch.</summary>
+    /// <summary>Cancels active thumbnail/upload tasks, closes any open Reader Inspector, and resets media stacks on channel or server switch.</summary>
     public void ResetForChannelSwitch()
     {
+        CloseReaderInspector();
         CancelPendingLoads();
     }
 
@@ -604,12 +641,48 @@ public sealed partial class MessagesPane : UserControl
         UpdateSendButtonEnabled();
     }
 
-    /// <summary>Cancels active thumbnail downloads, typing animations, and pending uploads on teardown.</summary>
+    /// <summary>Cancels active thumbnail downloads, typing animations, reader inspector fetches, and pending uploads on teardown.</summary>
     public void CancelPendingLoads()
     {
+        CloseReaderInspector();
+        ReleaseReadReceiptLoadScope();
         StopTypingAnimation();
         DisposePhotoStacks();
         ClearPendingAttachments();
+    }
+
+    private void ReleaseReadReceiptLoadScope()
+    {
+        AvatarLoadScope? previous = Interlocked.Exchange(ref _readReceiptLoadScope, null);
+        previous?.CancelAndReleaseOwner();
+    }
+
+    private AvatarLoadScope ResetReadReceiptLoadScope()
+    {
+        var next = new AvatarLoadScope();
+        AvatarLoadScope? previous = Interlocked.Exchange(ref _readReceiptLoadScope, next);
+        previous?.CancelAndReleaseOwner();
+        return next;
+    }
+
+    private void CloseReaderInspector()
+    {
+        _inspectedMessageId = null;
+        Flyout? flyout = _openInspectorFlyout;
+        MessageReaderInspectorFlyout? control = _openInspectorControl;
+        _openInspectorFlyout = null;
+        _openInspectorControl = null;
+        control?.CancelPendingLoads();
+        if (flyout is not null)
+        {
+            try
+            {
+                flyout.Hide();
+            }
+            catch (Exception)
+            {
+            }
+        }
     }
 
     private void DisposePhotoStacks()
@@ -617,6 +690,11 @@ public sealed partial class MessagesPane : UserControl
         bool hadFocus = _focusedPhotoStacks.Count > 0;
         _latestDeliveryCaptionTextBlock = null;
         _latestDeliveryCaptionMessage = null;
+        _latestDeliveryReceiptContainer = null;
+        _latestDeliverySignature = null;
+        _watermarkContainersByMessageId.Clear();
+        _watermarkSignatureByMessageId.Clear();
+        _messageById.Clear();
         foreach (PhotoStackControl stack in _activePhotoStacks)
         {
             stack.GalleryRequested -= PhotoStack_GalleryRequested;
@@ -655,10 +733,21 @@ public sealed partial class MessagesPane : UserControl
         bool isRtl = FlowDirection == FlowDirection.RightToLeft;
         DateTimeOffset now = DateTimeOffset.Now;
         IReadOnlyList<BubbleGroupPosition> positions = BubbleGroupingHelper.ComputeGroupPositions(_messages);
+        IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap =
+            IsDirectConversation
+                ? new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal)
+                : (WatermarkReadersMapProvider?.Invoke(_messages)
+                    ?? new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal));
+        AvatarLoadScope loadScope = ResetReadReceiptLoadScope();
 
         for (int i = 0; i < _messages.Count; i++)
         {
             ChatMessage message = _messages[i];
+            if (!message.IsSystem && !string.IsNullOrEmpty(message.Id))
+            {
+                _messageById[message.Id] = message;
+            }
+
             ChatMessage? prev = i > 0 ? _messages[i - 1] : null;
             BubbleGroupPosition position = positions[i];
             bool isLocal = IsLocalMessage(message);
@@ -683,7 +772,11 @@ public sealed partial class MessagesPane : UserControl
                 MessagesListPanel.Children.Add(CreateSenderHeader(message, isLocal: false));
             }
 
-            UIElement rowElement = BuildMessageRow(message, position, isLocal, isRtl, i);
+            IReadOnlyList<MessageReader> watermarkReaders =
+                !string.IsNullOrEmpty(message.Id) && watermarkMap.TryGetValue(message.Id, out var list)
+                    ? list
+                    : [];
+            UIElement rowElement = BuildMessageRow(message, position, isLocal, isRtl, i, watermarkReaders, loadScope);
             MessagesListPanel.Children.Add(rowElement);
 
             if (animateLastMessage && i == _messages.Count - 1)
@@ -691,6 +784,8 @@ public sealed partial class MessagesPane : UserControl
                 PlayEntranceAnimation(rowElement, isLocal);
             }
         }
+
+        SyncOpenInspectorIfPresent();
     }
 
     private Border CreateUnjoinedAttachmentPlaceholder(int attachmentCount)
@@ -759,7 +854,9 @@ public sealed partial class MessagesPane : UserControl
         BubbleGroupPosition position,
         bool isLocal,
         bool isRtl,
-        int index)
+        int index,
+        IReadOnlyList<MessageReader> watermarkReaders,
+        AvatarLoadScope loadScope)
     {
         bool hasText = !string.IsNullOrEmpty(message.Body);
         IReadOnlyList<string>? attachmentIds = message.AttachmentIds;
@@ -770,13 +867,19 @@ public sealed partial class MessagesPane : UserControl
                 ? ov
                 : (ChatMessageDeliveryState.Sent, null);
         bool isFailed = deliveryState == ChatMessageDeliveryState.Failed;
+        bool isSent = deliveryState == ChatMessageDeliveryState.Sent && !message.IsSystem;
 
-        // Vertical stack for bubble + optional Photo Stack + optional delivery caption.
+        // Vertical stack for bubble + optional Photo Stack + optional watermark / delivery receipt row.
         var contentStack = new StackPanel
         {
             Spacing = 4,
             HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
         };
+
+        if (isSent)
+        {
+            contentStack.ContextFlyout = BuildMessageContextMenu(message);
+        }
 
         bool tailOnRight = isRtl ? !isLocal : isLocal;
         double topMargin = position is BubbleGroupPosition.First or BubbleGroupPosition.Single ? 2.0 : 0.0;
@@ -794,6 +897,11 @@ public sealed partial class MessagesPane : UserControl
                 tailOnRight,
                 isLocal,
                 isFailed);
+            if (isSent)
+            {
+                bubbleElement.ContextFlyout = BuildMessageContextMenu(message);
+            }
+
             contentStack.Children.Add(bubbleElement);
         }
 
@@ -835,28 +943,47 @@ public sealed partial class MessagesPane : UserControl
             }
         }
 
-        // Delivery caption beneath outgoing messages (Sent: "Delivered" on latest outgoing; Sending; Failed + Retry).
-        if (isLocal)
-        {
-            bool showDelivered = deliveryState == ChatMessageDeliveryState.Sent
-                && BubbleGroupingHelper.ShouldShowDeliveredCaption(_messages, index, _localIdentity);
+        // Delivery caption / who-read mini-avatar stack beneath sent messages.
+        bool isLatestOutgoingDelivered = isLocal
+            && deliveryState == ChatMessageDeliveryState.Sent
+            && BubbleGroupingHelper.ShouldShowDeliveredCaption(_messages, index, _localIdentity);
 
-            if (deliveryState == ChatMessageDeliveryState.Sending)
+        if (isLocal && deliveryState == ChatMessageDeliveryState.Sending)
+        {
+            contentStack.Children.Add(CreateSendingCaption());
+        }
+        else if (isLocal && deliveryState == ChatMessageDeliveryState.Failed)
+        {
+            contentStack.Children.Add(CreateFailedCaption(message.Id, errorReason));
+        }
+        else if (isLatestOutgoingDelivered)
+        {
+            var receiptHost = new ContentControl
             {
-                contentStack.Children.Add(CreateSendingCaption());
-            }
-            else if (deliveryState == ChatMessageDeliveryState.Failed)
+                HorizontalAlignment = HorizontalAlignment.Right,
+                HorizontalContentAlignment = HorizontalAlignment.Right,
+                IsTabStop = false,
+                Margin = new Thickness(0, 1, IMessageBubbleMetrics.TailWidth + 2, 0),
+            };
+            _latestDeliveryReceiptContainer = receiptHost;
+            _latestDeliveryCaptionMessage = message;
+            ApplyOutgoingReceiptContent(receiptHost, message, loadScope);
+            contentStack.Children.Add(receiptHost);
+        }
+        else if (isSent && !IsDirectConversation && !string.IsNullOrEmpty(message.Id))
+        {
+            var watermarkHost = new ContentControl
             {
-                contentStack.Children.Add(CreateFailedCaption(message.Id, errorReason));
-            }
-            else if (showDelivered)
-            {
-                string caption = ReadReceiptCaptionProvider?.Invoke(message) ?? "Delivered";
-                TextBlock captionBlock = CreateDeliveredCaption(caption);
-                _latestDeliveryCaptionTextBlock = captionBlock;
-                _latestDeliveryCaptionMessage = message;
-                contentStack.Children.Add(captionBlock);
-            }
+                HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                HorizontalContentAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                IsTabStop = false,
+                Margin = isLocal
+                    ? new Thickness(0, 1, IMessageBubbleMetrics.TailWidth + 2, 0)
+                    : new Thickness(IMessageBubbleMetrics.TailWidth + 2, 1, 0, 0),
+            };
+            _watermarkContainersByMessageId[message.Id] = watermarkHost;
+            ApplyWatermarkStackContent(watermarkHost, message, watermarkReaders, loadScope);
+            contentStack.Children.Add(watermarkHost);
         }
 
         // Hover-reveal / swipe-peek short monospaced timestamp beside the bubble row.
@@ -1243,17 +1370,354 @@ public sealed partial class MessagesPane : UserControl
         return geometry;
     }
 
-    /// <summary>Refreshes the latest outgoing read-receipt caption in place without rebuilding bubbles or Photo Stacks.</summary>
+    /// <summary>
+    /// Refreshes per-message watermark mini-avatar stacks, the latest outgoing inline reader summary
+    /// (or DM peer receipt row), and any open Reader Inspector Flyout reactively in place without
+    /// rebuilding message bubbles or Photo Stacks.
+    /// </summary>
     public void RefreshReadReceiptCaption()
     {
-        if (_latestDeliveryCaptionTextBlock is { } block && _latestDeliveryCaptionMessage is { } msg)
+        if (_messages.Count == 0)
         {
-            string next = ReadReceiptCaptionProvider?.Invoke(msg) ?? "Delivered";
+            return;
+        }
+
+        IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap =
+            IsDirectConversation
+                ? new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal)
+                : (WatermarkReadersMapProvider?.Invoke(_messages)
+                    ?? new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal));
+
+        AvatarLoadScope? scope = _readReceiptLoadScope;
+        if (scope is null)
+        {
+            scope = ResetReadReceiptLoadScope();
+        }
+
+        if (_latestDeliveryReceiptContainer is { } host && _latestDeliveryCaptionMessage is { } msg)
+        {
+            ApplyOutgoingReceiptContent(host, msg, scope);
+        }
+        else if (_latestDeliveryCaptionTextBlock is { } block && _latestDeliveryCaptionMessage is { } legacyMsg)
+        {
+            string next = ReadReceiptCaptionProvider?.Invoke(legacyMsg) ?? "Delivered";
             if (!string.Equals(block.Text, next, StringComparison.Ordinal))
             {
                 block.Text = next;
             }
         }
+
+        if (!IsDirectConversation)
+        {
+            foreach ((string messageId, ContentControl watermarkHost) in _watermarkContainersByMessageId)
+            {
+                if (!_messageById.TryGetValue(messageId, out ChatMessage? targetMsg))
+                {
+                    continue;
+                }
+
+                IReadOnlyList<MessageReader> readers = watermarkMap.TryGetValue(messageId, out var list) ? list : [];
+                ApplyWatermarkStackContent(watermarkHost, targetMsg, readers, scope);
+            }
+        }
+
+        SyncOpenInspectorIfPresent();
+    }
+
+    private MenuFlyout BuildMessageContextMenu(ChatMessage message)
+    {
+        var menu = new MenuFlyout();
+        var item = new MenuFlyoutItem
+        {
+            Text = ReadReceiptPolicy.FormatReadByMenuLabel(),
+            Icon = new FontIcon { Glyph = "\uE716" },
+        };
+        item.Click += (_, _) =>
+        {
+            FrameworkElement anchor = GetPreferredInspectorAnchor(message);
+            OpenReaderInspector(message, anchor);
+        };
+        menu.Items.Add(item);
+        return menu;
+    }
+
+    private FrameworkElement GetPreferredInspectorAnchor(ChatMessage message)
+    {
+        if (_latestDeliveryCaptionMessage is not null
+            && string.Equals(_latestDeliveryCaptionMessage.Id, message.Id, StringComparison.Ordinal)
+            && _latestDeliveryReceiptContainer is { Visibility: Visibility.Visible } latestAnchor)
+        {
+            return latestAnchor;
+        }
+
+        if (_watermarkContainersByMessageId.TryGetValue(message.Id, out ContentControl? wmAnchor)
+            && wmAnchor.Visibility == Visibility.Visible)
+        {
+            return wmAnchor;
+        }
+
+        return MessagesListPanel;
+    }
+
+    private void ApplyOutgoingReceiptContent(ContentControl host, ChatMessage message, AvatarLoadScope loadScope)
+    {
+        if (IsDirectConversation)
+        {
+            PeerReadReceipt? receipt = DirectPeerReceiptProvider?.Invoke(message);
+            ulong? msgSeq = message.Seq is > 0 ? (ulong)message.Seq.Value : null;
+            bool isRead = ReadReceiptPolicy.IsMessageReadByPeer(receipt, message.Id, msgSeq);
+            string sig = isRead && receipt is not null
+                ? $"dm:{receipt.Identity}:{receipt.LastReadMessageId}:{receipt.UpdatedAt}:{receipt.DisplayName}:{receipt.HasAvatar}:{receipt.AvatarETag}"
+                : "dm:delivered";
+            if (string.Equals(_latestDeliverySignature, sig, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _latestDeliverySignature = sig;
+            if (isRead && receipt is not null)
+            {
+                string peerId = receipt.Identity?.Trim() ?? DirectPeerIdentity?.Trim() ?? string.Empty;
+                string peerName = ReadReceiptPolicy.NonEmptyTrimmed(receipt.DisplayName)
+                    ?? DirectPeerDisplayNameProvider?.Invoke(peerId)
+                    ?? peerId;
+                string label = ReadReceiptPolicy.FormatDirectReceiptLabel(receipt.UpdatedAt);
+
+                var row = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 5,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                row.Children.Add(ReaderAvatarStackHelper.BuildSingleAvatar(
+                    userId: peerId,
+                    displayName: peerName,
+                    size: ReadReceiptUiTokens.MiniAvatarSize,
+                    hasAvatar: receipt.HasAvatar,
+                    avatarETag: receipt.AvatarETag,
+                    ringColor: _canvasRingColor,
+                    ringThickness: ReadReceiptUiTokens.MiniAvatarRingWidth,
+                    loadAvatarBytesAsync: LoadUserAvatarBytesAsync,
+                    loadScope: loadScope));
+                row.Children.Add(new TextBlock
+                {
+                    Text = label,
+                    FontSize = 10,
+                    FontWeight = FontWeights.Medium,
+                    FontFamily = _monoFontFamily,
+                    Foreground = _deliveredBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+
+                Button btn = CreateReceiptTriggerButton(message, row, $"{peerName}, {label}", HorizontalAlignment.Right);
+                host.Content = btn;
+            }
+            else
+            {
+                var deliveredBlock = CreateDeliveredCaption("Delivered");
+                _latestDeliveryCaptionTextBlock = deliveredBlock;
+                host.Content = CreateReceiptTriggerButton(message, deliveredBlock, "Delivered", HorizontalAlignment.Right);
+            }
+
+            host.Visibility = Visibility.Visible;
+            return;
+        }
+
+        IReadOnlyList<MessageReader> readers = MessageReadersProvider?.Invoke(message) ?? [];
+        if (readers.Count > 0)
+        {
+            string summary = ReadReceiptPolicy.FormatReaderSummary(readers);
+            string sig = BuildReadersSignature("ch", readers);
+            if (string.Equals(_latestDeliverySignature, sig, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _latestDeliverySignature = sig;
+            var row = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 5,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            row.Children.Add(ReaderAvatarStackHelper.BuildMiniAvatarStack(
+                readers: readers,
+                ringColor: _canvasRingColor,
+                isLightTheme: _isLightTheme,
+                loadAvatarBytesAsync: LoadUserAvatarBytesAsync,
+                loadScope: loadScope));
+            row.Children.Add(new TextBlock
+            {
+                Text = summary,
+                FontSize = 10,
+                FontWeight = FontWeights.Medium,
+                Foreground = _deliveredBrush,
+                MaxLines = 1,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            _latestDeliveryCaptionTextBlock = null;
+            host.Content = CreateReceiptTriggerButton(message, row, summary, HorizontalAlignment.Right);
+            host.Visibility = Visibility.Visible;
+            return;
+        }
+
+        string fallbackCaption = ReadReceiptCaptionProvider?.Invoke(message) ?? "Delivered";
+        string fallbackSig = $"legacy:{fallbackCaption}";
+        if (string.Equals(_latestDeliverySignature, fallbackSig, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _latestDeliverySignature = fallbackSig;
+        TextBlock captionBlock = CreateDeliveredCaption(fallbackCaption);
+        _latestDeliveryCaptionTextBlock = captionBlock;
+        host.Content = CreateReceiptTriggerButton(message, captionBlock, fallbackCaption, HorizontalAlignment.Right);
+        host.Visibility = Visibility.Visible;
+    }
+
+    private void ApplyWatermarkStackContent(
+        ContentControl host,
+        ChatMessage message,
+        IReadOnlyList<MessageReader> readers,
+        AvatarLoadScope loadScope)
+    {
+        if (readers.Count == 0)
+        {
+            _watermarkSignatureByMessageId[message.Id] = string.Empty;
+            host.Content = null;
+            host.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        string sig = BuildReadersSignature("wm", readers);
+        if (_watermarkSignatureByMessageId.TryGetValue(message.Id, out string? existingSig)
+            && string.Equals(existingSig, sig, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _watermarkSignatureByMessageId[message.Id] = sig;
+        StackPanel stack = ReaderAvatarStackHelper.BuildMiniAvatarStack(
+            readers: readers,
+            ringColor: _canvasRingColor,
+            isLightTheme: _isLightTheme,
+            loadAvatarBytesAsync: LoadUserAvatarBytesAsync,
+            loadScope: loadScope);
+        string a11y = ReadReceiptPolicy.FormatReaderSummary(readers);
+        host.Content = CreateReceiptTriggerButton(message, stack, a11y, host.HorizontalAlignment);
+        host.Visibility = Visibility.Visible;
+    }
+
+    private Button CreateReceiptTriggerButton(
+        ChatMessage message,
+        UIElement content,
+        string accessibleName,
+        HorizontalAlignment alignment)
+    {
+        var button = new Button
+        {
+            Padding = new Thickness(4, 2, 4, 2),
+            MinWidth = 0,
+            MinHeight = 0,
+            CornerRadius = new CornerRadius(10),
+            Content = content,
+            HorizontalAlignment = alignment,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        ReaderAvatarStackHelper.ApplyTransparentButtonResources(button, _isLightTheme);
+        AutomationProperties.SetName(button, accessibleName);
+        AutomationProperties.SetHelpText(button, ReadReceiptPolicy.FormatShowsWhoReadHint());
+        ToolTipService.SetToolTip(button, ReadReceiptPolicy.FormatShowsWhoReadHint());
+        button.Click += (_, _) => OpenReaderInspector(message, button);
+        return button;
+    }
+
+    private void OpenReaderInspector(ChatMessage message, FrameworkElement anchor)
+    {
+        CloseReaderInspector();
+        _inspectedMessageId = message.Id;
+
+        var inspector = new MessageReaderInspectorFlyout();
+        inspector.UpdateModel(BuildInspectorModel(message), LoadUserAvatarBytesAsync);
+
+        var presenterStyle = new Style(typeof(FlyoutPresenter));
+        presenterStyle.Setters.Add(new Setter(PaddingProperty, new Thickness(0)));
+        presenterStyle.Setters.Add(new Setter(CornerRadiusProperty, new CornerRadius(10)));
+        presenterStyle.Setters.Add(new Setter(MinWidthProperty, ReadReceiptUiTokens.PopoverWidth));
+        presenterStyle.Setters.Add(new Setter(MaxWidthProperty, ReadReceiptUiTokens.PopoverWidth));
+        presenterStyle.Setters.Add(new Setter(MaxHeightProperty, ReadReceiptUiTokens.PopoverMaxHeight));
+
+        var flyout = new Flyout
+        {
+            Content = inspector,
+            FlyoutPresenterStyle = presenterStyle,
+            Placement = FlyoutPlacementMode.BottomEdgeAlignedRight,
+        };
+        flyout.Closed += (_, _) =>
+        {
+            inspector.CancelPendingLoads();
+            if (ReferenceEquals(_openInspectorFlyout, flyout))
+            {
+                _openInspectorFlyout = null;
+                _openInspectorControl = null;
+                _inspectedMessageId = null;
+            }
+        };
+
+        _openInspectorFlyout = flyout;
+        _openInspectorControl = inspector;
+        flyout.ShowAt(anchor);
+    }
+
+    private void SyncOpenInspectorIfPresent()
+    {
+        if (_openInspectorFlyout is null || _openInspectorControl is null || _inspectedMessageId is null)
+        {
+            return;
+        }
+
+        if (_messageById.TryGetValue(_inspectedMessageId, out ChatMessage? message))
+        {
+            _openInspectorControl.UpdateModel(BuildInspectorModel(message), LoadUserAvatarBytesAsync);
+        }
+        else
+        {
+            CloseReaderInspector();
+        }
+    }
+
+    private ReaderInspectorModel BuildInspectorModel(ChatMessage message)
+    {
+        if (ReaderInspectorModelProvider is not null)
+        {
+            return ReaderInspectorModelProvider(message);
+        }
+
+        return ReaderInspectorModel.Build(
+            message,
+            isDirectMessage: IsDirectConversation,
+            directPeerReceipt: IsDirectConversation ? DirectPeerReceiptProvider?.Invoke(message) : null,
+            directPeerDisplayName: IsDirectConversation && !string.IsNullOrEmpty(DirectPeerIdentity)
+                ? DirectPeerDisplayNameProvider?.Invoke(DirectPeerIdentity)
+                : null,
+            localIdentity: _localIdentity);
+    }
+
+    private static string BuildReadersSignature(string prefix, IReadOnlyList<MessageReader> readers)
+    {
+        var sb = new System.Text.StringBuilder(prefix.Length + (readers.Count * 40));
+        sb.Append(prefix).Append(':').Append(readers.Count);
+        foreach (MessageReader r in readers)
+        {
+            sb.Append('|').Append(r.Identity)
+              .Append(':').Append(r.DisplayName)
+              .Append(':').Append(r.HasAvatar?.ToString() ?? "u")
+              .Append(':').Append(r.AvatarETag ?? string.Empty)
+              .Append(':').Append(r.ReadAt ?? string.Empty);
+        }
+
+        return sb.ToString();
     }
 
     private TextBlock CreateDeliveredCaption(string caption = "Delivered") => new()
@@ -1263,7 +1727,6 @@ public sealed partial class MessagesPane : UserControl
         FontWeight = FontWeights.Medium,
         Foreground = _deliveredBrush,
         HorizontalAlignment = HorizontalAlignment.Right,
-        Margin = new Thickness(0, 1, IMessageBubbleMetrics.TailWidth + 4, 0),
     };
 
     private StackPanel CreateSendingCaption()

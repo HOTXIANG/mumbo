@@ -376,7 +376,10 @@ public sealed record ReadCursor(
     [property: JsonPropertyName("last_read_message_id")] string LastReadMessageId,
     [property: JsonPropertyName("unread_count")] int UnreadCount,
     [property: JsonPropertyName("updated_at")] string UpdatedAt,
-    [property: JsonPropertyName("last_read_seq")] ulong? LastReadSeq = null);
+    [property: JsonPropertyName("last_read_seq")] ulong? LastReadSeq = null,
+    [property: JsonPropertyName("display_name")] string? DisplayName = null,
+    [property: JsonPropertyName("has_avatar")] bool? HasAvatar = null,
+    [property: JsonPropertyName("avatar_etag")] string? AvatarETag = null);
 
 /// <summary>Caller's own DM read cursor matching <c>protocol/openapi.yaml</c>.</summary>
 public sealed record DirectReadCursor(
@@ -395,7 +398,10 @@ public sealed record PeerReadReceipt(
     [property: JsonPropertyName("identity")] string Identity,
     [property: JsonPropertyName("last_read_message_id")] string LastReadMessageId,
     [property: JsonPropertyName("last_read_seq")] ulong? LastReadSeq = null,
-    [property: JsonPropertyName("updated_at")] string? UpdatedAt = null);
+    [property: JsonPropertyName("updated_at")] string? UpdatedAt = null,
+    [property: JsonPropertyName("display_name")] string? DisplayName = null,
+    [property: JsonPropertyName("has_avatar")] bool? HasAvatar = null,
+    [property: JsonPropertyName("avatar_etag")] string? AvatarETag = null);
 
 /// <summary>Response payload from GET /api/v1/channels/{id}/read-cursors.</summary>
 public sealed record ChannelReadCursorsResponse(
@@ -433,7 +439,178 @@ public sealed record ReadCursorUpdatedPayload(
     [property: JsonPropertyName("updated_at")] string UpdatedAt,
     [property: JsonPropertyName("channel_id")] string? ChannelId = null,
     [property: JsonPropertyName("peer_identity")] string? PeerIdentity = null,
-    [property: JsonPropertyName("last_read_seq")] ulong? LastReadSeq = null);
+    [property: JsonPropertyName("last_read_seq")] ulong? LastReadSeq = null,
+    [property: JsonPropertyName("display_name")] string? DisplayName = null,
+    [property: JsonPropertyName("has_avatar")] bool? HasAvatar = null,
+    [property: JsonPropertyName("avatar_etag")] string? AvatarETag = null);
+
+/// <summary>
+/// Resolved reader entry displayed in watermark avatar stacks, inline summaries,
+/// and the Reader Inspector flyout. Parity with Apple <c>MumboMessageReader</c>.
+/// </summary>
+public sealed record MessageReader(
+    string Identity,
+    string DisplayName,
+    bool? HasAvatar,
+    string? AvatarETag,
+    string? ReadAt,
+    DateTimeOffset? ReadAtUtc,
+    string LastReadMessageId,
+    ulong? LastReadSeq);
+
+/// <summary>Channel participant who has not yet read a given message.</summary>
+public sealed record UnreadChannelParticipant(
+    string Identity,
+    string DisplayName);
+
+/// <summary>
+/// Merged optional reader profile metadata preserving non-null fields from older/partial payloads.
+/// </summary>
+public readonly record struct MergedReaderMetadata(
+    string? DisplayName,
+    bool? HasAvatar,
+    string? AvatarETag);
+
+/// <summary>
+/// Pure, offline-testable data model for the Reader Inspector flyout.
+/// Parity with Apple <c>MumboReaderInspectorModel</c>.
+/// </summary>
+public sealed record ReaderInspectorModel(
+    IReadOnlyList<MessageReader> Readers,
+    IReadOnlyList<UnreadChannelParticipant> UnreadParticipants,
+    bool IsDirectMessage)
+{
+    public bool IsEmpty => Readers.Count == 0;
+
+    public static ReaderInspectorModel Empty(bool isDirectMessage = false) =>
+        new([], [], isDirectMessage);
+
+    public static ReaderInspectorModel Build(
+        ChatMessage message,
+        bool isDirectMessage = false,
+        IEnumerable<ReadCursor>? channelReadCursors = null,
+        PeerReadReceipt? directPeerReceipt = null,
+        string? directPeerDisplayName = null,
+        IEnumerable<ParticipantState>? channelParticipants = null,
+        IEnumerable<PresenceParticipant>? presenceParticipants = null,
+        string? localIdentity = null,
+        IReadOnlyDictionary<string, string>? socialAliases = null,
+        IReadOnlyDictionary<string, string>? historySenderNames = null)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+
+        string senderId = message.SenderIdentity?.Trim() ?? string.Empty;
+        string? localId = ReadReceiptPolicy.NonEmptyTrimmed(localIdentity);
+        string serverMsgId = ReadReceiptPolicy.NonEmptyTrimmed(message.Id) ?? string.Empty;
+        ulong? msgSeq = message.Seq is > 0 ? (ulong)message.Seq.Value : null;
+
+        if (isDirectMessage)
+        {
+            if (serverMsgId.Length == 0
+                || directPeerReceipt is null
+                || !ReadReceiptPolicy.IsMessageReadByPeer(directPeerReceipt, serverMsgId, msgSeq))
+            {
+                return Empty(isDirectMessage: true);
+            }
+
+            string peerId = directPeerReceipt.Identity?.Trim() ?? string.Empty;
+            string displayName = ReadReceiptPolicy.ResolveReaderDisplayName(
+                identity: peerId,
+                cursorDisplayName: ReadReceiptPolicy.NonEmptyTrimmed(directPeerReceipt.DisplayName) ?? directPeerDisplayName,
+                socialAliases: socialAliases,
+                presenceParticipants: presenceParticipants,
+                channelParticipants: channelParticipants,
+                historySenderNames: historySenderNames);
+            string? readAt = ReadReceiptPolicy.NonEmptyTrimmed(directPeerReceipt.UpdatedAt);
+            var reader = new MessageReader(
+                Identity: peerId,
+                DisplayName: displayName,
+                HasAvatar: directPeerReceipt.HasAvatar,
+                AvatarETag: directPeerReceipt.HasAvatar == false
+                    ? null
+                    : ReadReceiptPolicy.NonEmptyTrimmed(directPeerReceipt.AvatarETag),
+                ReadAt: readAt,
+                ReadAtUtc: ReadReceiptPolicy.ParseIso8601Timestamp(readAt),
+                LastReadMessageId: directPeerReceipt.LastReadMessageId,
+                LastReadSeq: directPeerReceipt.LastReadSeq);
+            return new ReaderInspectorModel(
+                Readers: [reader],
+                UnreadParticipants: [],
+                IsDirectMessage: true);
+        }
+
+        IReadOnlyList<MessageReader> readers = serverMsgId.Length == 0
+            ? []
+            : ReadReceiptPolicy.ReadersForMessage(
+                cursors: channelReadCursors,
+                messageId: serverMsgId,
+                messageSeq: msgSeq,
+                excludingIdentity: senderId,
+                socialAliases: socialAliases,
+                presenceParticipants: presenceParticipants,
+                channelParticipants: channelParticipants,
+                historySenderNames: historySenderNames);
+
+        var readerIds = new HashSet<string>(readers.Select(r => r.Identity), StringComparer.Ordinal);
+        var seenUnread = new HashSet<string>(StringComparer.Ordinal);
+        var unread = new List<UnreadChannelParticipant>();
+
+        if (channelParticipants is not null)
+        {
+            foreach (ParticipantState participant in channelParticipants)
+            {
+                string? pid = ReadReceiptPolicy.NonEmptyTrimmed(participant.Identity);
+                if (pid is null || string.Equals(pid, senderId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (localId is not null
+                    && string.Equals(senderId, localId, StringComparison.Ordinal)
+                    && string.Equals(pid, localId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (readerIds.Contains(pid) || !seenUnread.Add(pid))
+                {
+                    continue;
+                }
+
+                string resolvedName = ReadReceiptPolicy.ResolveReaderDisplayName(
+                    identity: pid,
+                    cursorDisplayName: null,
+                    socialAliases: socialAliases,
+                    presenceParticipants: presenceParticipants,
+                    channelParticipants: channelParticipants,
+                    historySenderNames: historySenderNames);
+                unread.Add(new UnreadChannelParticipant(pid, resolvedName));
+            }
+        }
+
+        unread.Sort(static (lhs, rhs) =>
+        {
+            int ci = string.Compare(lhs.DisplayName, rhs.DisplayName, StringComparison.OrdinalIgnoreCase);
+            if (ci != 0)
+            {
+                return ci;
+            }
+
+            int cs = string.Compare(lhs.DisplayName, rhs.DisplayName, StringComparison.Ordinal);
+            if (cs != 0)
+            {
+                return cs;
+            }
+
+            return string.Compare(lhs.Identity, rhs.Identity, StringComparison.Ordinal);
+        });
+
+        return new ReaderInspectorModel(
+            Readers: readers,
+            UnreadParticipants: unread,
+            IsDirectMessage: false);
+    }
+}
 
 /// <summary>
 /// Pure read-receipt policy helpers enforcing monotonic cursor advancement,
@@ -576,6 +753,617 @@ public static class ReadReceiptPolicy
         }
 
         return CursorCoversMessage(receipt.LastReadMessageId, receipt.LastReadSeq, messageId, messageSeq);
+    }
+
+    /// <summary>Trims a string and returns <see langword="null"/> when empty or whitespace.</summary>
+    public static string? NonEmptyTrimmed(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        return raw.Trim();
+    }
+
+    /// <summary>Parses an ISO-8601 timestamp string to UTC <see cref="DateTimeOffset"/>, or <see langword="null"/>.</summary>
+    public static DateTimeOffset? ParseIso8601Timestamp(string? raw)
+    {
+        string? trimmed = NonEmptyTrimmed(raw);
+        if (trimmed is null)
+        {
+            return null;
+        }
+
+        if (DateTimeOffset.TryParse(
+                trimmed,
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.RoundtripKind,
+                out DateTimeOffset parsed))
+        {
+            return parsed.ToUniversalTime();
+        }
+
+        return null;
+    }
+
+    /// <summary>Returns <see langword="true"/> when <paramref name="candidate"/> represents a strictly newer timestamp than <paramref name="current"/>.</summary>
+    public static bool IsNewerTimestamp(string? candidate, string? current)
+    {
+        string? cand = NonEmptyTrimmed(candidate);
+        if (cand is null)
+        {
+            return false;
+        }
+
+        string? cur = NonEmptyTrimmed(current);
+        if (cur is null)
+        {
+            return true;
+        }
+
+        DateTimeOffset? candDate = ParseIso8601Timestamp(cand);
+        DateTimeOffset? curDate = ParseIso8601Timestamp(cur);
+        if (candDate is DateTimeOffset cd && curDate is DateTimeOffset curd)
+        {
+            return cd > curd;
+        }
+
+        if (candDate is not null && curDate is null)
+        {
+            return true;
+        }
+
+        if (candDate is null && curDate is not null)
+        {
+            return false;
+        }
+
+        return string.Compare(cand, cur, StringComparison.Ordinal) > 0;
+    }
+
+    /// <summary>
+    /// Merges optional reader profile metadata without clobbering existing non-null fields
+    /// when omitted by an older server or partial SSE payload.
+    /// Explicitly clears <c>AvatarETag</c> when <paramref name="incomingHasAvatar"/> is <see langword="false"/>.
+    /// </summary>
+    public static MergedReaderMetadata MergeReaderMetadata(
+        string? existingDisplayName,
+        bool? existingHasAvatar,
+        string? existingAvatarETag,
+        string? incomingDisplayName,
+        bool? incomingHasAvatar,
+        string? incomingAvatarETag)
+    {
+        string? displayName = NonEmptyTrimmed(incomingDisplayName) ?? NonEmptyTrimmed(existingDisplayName);
+        bool? hasAvatar = incomingHasAvatar ?? existingHasAvatar;
+        string? avatarETag;
+        if (incomingHasAvatar == false)
+        {
+            avatarETag = null;
+        }
+        else if (hasAvatar == false)
+        {
+            avatarETag = null;
+        }
+        else
+        {
+            avatarETag = NonEmptyTrimmed(incomingAvatarETag) ?? NonEmptyTrimmed(existingAvatarETag);
+        }
+
+        return new MergedReaderMetadata(displayName, hasAvatar, avatarETag);
+    }
+
+    /// <summary>
+    /// Resolves a reader's display label using the exact 5-step fallback chain:
+    /// 1. Local social alias
+    /// 2. <paramref name="cursorDisplayName"/>
+    /// 3. Live presence display name (<paramref name="presenceParticipants"/> then <paramref name="channelParticipants"/>)
+    /// 4. History message sender display name
+    /// 5. Raw <paramref name="identity"/>
+    /// </summary>
+    public static string ResolveReaderDisplayName(
+        string? identity,
+        string? cursorDisplayName = null,
+        IReadOnlyDictionary<string, string>? socialAliases = null,
+        IEnumerable<PresenceParticipant>? presenceParticipants = null,
+        IEnumerable<ParticipantState>? channelParticipants = null,
+        IReadOnlyDictionary<string, string>? historySenderNames = null)
+    {
+        string trimmedId = identity?.Trim() ?? string.Empty;
+        if (trimmedId.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        if (socialAliases is not null
+            && socialAliases.TryGetValue(trimmedId, out string? rawAlias)
+            && NonEmptyTrimmed(rawAlias) is string alias)
+        {
+            return alias;
+        }
+
+        if (NonEmptyTrimmed(cursorDisplayName) is string cursorName)
+        {
+            return cursorName;
+        }
+
+        if (presenceParticipants is not null)
+        {
+            foreach (PresenceParticipant p in presenceParticipants)
+            {
+                if (string.Equals(p.Identity?.Trim(), trimmedId, StringComparison.Ordinal)
+                    && NonEmptyTrimmed(p.DisplayName) is string presenceName)
+                {
+                    return presenceName;
+                }
+            }
+        }
+
+        if (channelParticipants is not null)
+        {
+            foreach (ParticipantState p in channelParticipants)
+            {
+                if (string.Equals(p.Identity?.Trim(), trimmedId, StringComparison.Ordinal)
+                    && NonEmptyTrimmed(p.DisplayName) is string participantName)
+                {
+                    return participantName;
+                }
+            }
+        }
+
+        if (historySenderNames is not null
+            && historySenderNames.TryGetValue(trimmedId, out string? rawHistory)
+            && NonEmptyTrimmed(rawHistory) is string historyName)
+        {
+            return historyName;
+        }
+
+        return trimmedId;
+    }
+
+    /// <summary>
+    /// Builds a lookup of non-empty history sender display names keyed by trimmed identity.
+    /// Later messages take precedence so renamed senders reflect their most recent name.
+    /// </summary>
+    public static Dictionary<string, string> BuildHistorySenderNames(IEnumerable<ChatMessage>? messages)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (messages is null)
+        {
+            return result;
+        }
+
+        foreach (ChatMessage message in messages)
+        {
+            if (message.IsSystem)
+            {
+                continue;
+            }
+
+            string? id = NonEmptyTrimmed(message.SenderIdentity);
+            string? name = NonEmptyTrimmed(message.SenderDisplayName);
+            if (id is not null && name is not null)
+            {
+                result[id] = name;
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Deterministic reader sort order matching Apple:
+    /// <c>updated_at DESC -&gt; display_name ASC (case-insensitive, ordinal tie-break) -&gt; identity ASC</c>.
+    /// </summary>
+    public static int CompareReaders(MessageReader lhs, MessageReader rhs)
+    {
+        ArgumentNullException.ThrowIfNull(lhs);
+        ArgumentNullException.ThrowIfNull(rhs);
+
+        if (lhs.ReadAtUtc is DateTimeOffset lDate && rhs.ReadAtUtc is DateTimeOffset rDate && lDate != rDate)
+        {
+            return rDate.CompareTo(lDate);
+        }
+
+        if (lhs.ReadAtUtc is not null && rhs.ReadAtUtc is null)
+        {
+            return -1;
+        }
+
+        if (lhs.ReadAtUtc is null && rhs.ReadAtUtc is not null)
+        {
+            return 1;
+        }
+
+        if (IsNewerTimestamp(lhs.ReadAt, rhs.ReadAt))
+        {
+            return -1;
+        }
+
+        if (IsNewerTimestamp(rhs.ReadAt, lhs.ReadAt))
+        {
+            return 1;
+        }
+
+        int ci = string.Compare(lhs.DisplayName, rhs.DisplayName, StringComparison.OrdinalIgnoreCase);
+        if (ci != 0)
+        {
+            return ci;
+        }
+
+        int cs = string.Compare(lhs.DisplayName, rhs.DisplayName, StringComparison.Ordinal);
+        if (cs != 0)
+        {
+            return cs;
+        }
+
+        return string.Compare(lhs.Identity, rhs.Identity, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Returns distinct non-excluded readers whose cursor covers <paramref name="messageId"/> / <paramref name="messageSeq"/>,
+    /// sorted deterministically via <see cref="CompareReaders"/>.
+    /// </summary>
+    public static IReadOnlyList<MessageReader> ReadersForMessage(
+        IEnumerable<ReadCursor>? cursors,
+        string? messageId,
+        ulong? messageSeq,
+        string? excludingIdentity = null,
+        IReadOnlyDictionary<string, string>? socialAliases = null,
+        IEnumerable<PresenceParticipant>? presenceParticipants = null,
+        IEnumerable<ParticipantState>? channelParticipants = null,
+        IReadOnlyDictionary<string, string>? historySenderNames = null)
+    {
+        string? msgId = NonEmptyTrimmed(messageId);
+        if (cursors is null || msgId is null)
+        {
+            return [];
+        }
+
+        string? excluded = NonEmptyTrimmed(excludingIdentity);
+        var presenceList = presenceParticipants as IReadOnlyList<PresenceParticipant> ?? presenceParticipants?.ToList();
+        var participantList = channelParticipants as IReadOnlyList<ParticipantState> ?? channelParticipants?.ToList();
+        var byIdentity = new Dictionary<string, MessageReader>(StringComparer.Ordinal);
+
+        foreach (ReadCursor cursor in cursors)
+        {
+            string? readerId = NonEmptyTrimmed(cursor.Identity);
+            if (readerId is null || string.Equals(readerId, excluded, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (!CursorCoversMessage(cursor.LastReadMessageId, cursor.LastReadSeq, msgId, messageSeq))
+            {
+                continue;
+            }
+
+            string resolvedName = ResolveReaderDisplayName(
+                identity: readerId,
+                cursorDisplayName: cursor.DisplayName,
+                socialAliases: socialAliases,
+                presenceParticipants: presenceList,
+                channelParticipants: participantList,
+                historySenderNames: historySenderNames);
+            string? readAt = NonEmptyTrimmed(cursor.UpdatedAt);
+            var candidate = new MessageReader(
+                Identity: readerId,
+                DisplayName: resolvedName,
+                HasAvatar: cursor.HasAvatar,
+                AvatarETag: cursor.HasAvatar == false ? null : NonEmptyTrimmed(cursor.AvatarETag),
+                ReadAt: readAt,
+                ReadAtUtc: ParseIso8601Timestamp(readAt),
+                LastReadMessageId: cursor.LastReadMessageId,
+                LastReadSeq: cursor.LastReadSeq);
+
+            if (byIdentity.TryGetValue(readerId, out MessageReader? existing))
+            {
+                bool isFresher = ShouldAdvance(
+                    existing.LastReadMessageId,
+                    existing.LastReadSeq,
+                    candidate.LastReadMessageId,
+                    candidate.LastReadSeq)
+                    || (string.Equals(candidate.LastReadMessageId, existing.LastReadMessageId, StringComparison.Ordinal)
+                        && IsNewerTimestamp(candidate.ReadAt, existing.ReadAt));
+                if (isFresher)
+                {
+                    MergedReaderMetadata mergedMeta = MergeReaderMetadata(
+                        existing.DisplayName,
+                        existing.HasAvatar,
+                        existing.AvatarETag,
+                        candidate.DisplayName,
+                        candidate.HasAvatar,
+                        candidate.AvatarETag);
+                    byIdentity[readerId] = candidate with
+                    {
+                        DisplayName = mergedMeta.DisplayName ?? candidate.DisplayName,
+                        HasAvatar = mergedMeta.HasAvatar,
+                        AvatarETag = mergedMeta.AvatarETag,
+                    };
+                }
+            }
+            else
+            {
+                byIdentity[readerId] = candidate;
+            }
+        }
+
+        if (byIdentity.Count == 0)
+        {
+            return [];
+        }
+
+        var result = byIdentity.Values.ToList();
+        result.Sort(CompareReaders);
+        return result;
+    }
+
+    /// <summary>
+    /// Maps each non-excluded reader to the latest visible non-system, sent message they did NOT author
+    /// whose <c>(id, seq)</c> is covered by their cursor, keyed by message ID.
+    /// </summary>
+    public static IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> WatermarkReadersByMessage(
+        IReadOnlyList<ChatMessage>? messages,
+        IEnumerable<ReadCursor>? cursors,
+        string? excludingIdentity = null,
+        IReadOnlyDictionary<string, string>? socialAliases = null,
+        IEnumerable<PresenceParticipant>? presenceParticipants = null,
+        IEnumerable<ParticipantState>? channelParticipants = null,
+        IReadOnlyDictionary<string, string>? historySenderNames = null)
+    {
+        if (messages is null || messages.Count == 0 || cursors is null)
+        {
+            return new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal);
+        }
+
+        var candidateMessages = new List<ChatMessage>(messages.Count);
+        foreach (ChatMessage msg in messages)
+        {
+            if (!msg.IsSystem && NonEmptyTrimmed(msg.Id) is not null)
+            {
+                candidateMessages.Add(msg);
+            }
+        }
+
+        if (candidateMessages.Count == 0)
+        {
+            return new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal);
+        }
+
+        string? excluded = NonEmptyTrimmed(excludingIdentity);
+        IReadOnlyDictionary<string, string> resolvedHistory = historySenderNames ?? BuildHistorySenderNames(messages);
+        var presenceList = presenceParticipants as IReadOnlyList<PresenceParticipant> ?? presenceParticipants?.ToList();
+        var participantList = channelParticipants as IReadOnlyList<ParticipantState> ?? channelParticipants?.ToList();
+
+        var latestCursorByReader = new Dictionary<string, ReadCursor>(StringComparer.Ordinal);
+        foreach (ReadCursor cursor in cursors)
+        {
+            string? readerId = NonEmptyTrimmed(cursor.Identity);
+            if (readerId is null || string.Equals(readerId, excluded, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (NonEmptyTrimmed(cursor.LastReadMessageId) is null)
+            {
+                continue;
+            }
+
+            if (latestCursorByReader.TryGetValue(readerId, out ReadCursor? existing))
+            {
+                bool shouldReplace = ShouldAdvance(
+                    existing.LastReadMessageId,
+                    existing.LastReadSeq,
+                    cursor.LastReadMessageId,
+                    cursor.LastReadSeq)
+                    || (string.Equals(cursor.LastReadMessageId, existing.LastReadMessageId, StringComparison.Ordinal)
+                        && IsNewerTimestamp(cursor.UpdatedAt, existing.UpdatedAt));
+                if (shouldReplace)
+                {
+                    MergedReaderMetadata mergedMeta = MergeReaderMetadata(
+                        existing.DisplayName,
+                        existing.HasAvatar,
+                        existing.AvatarETag,
+                        cursor.DisplayName,
+                        cursor.HasAvatar,
+                        cursor.AvatarETag);
+                    latestCursorByReader[readerId] = cursor with
+                    {
+                        DisplayName = mergedMeta.DisplayName,
+                        HasAvatar = mergedMeta.HasAvatar,
+                        AvatarETag = mergedMeta.AvatarETag,
+                    };
+                }
+            }
+            else
+            {
+                latestCursorByReader[readerId] = cursor;
+            }
+        }
+
+        var buckets = new Dictionary<string, List<MessageReader>>(StringComparer.Ordinal);
+        foreach ((string readerId, ReadCursor cursor) in latestCursorByReader)
+        {
+            ChatMessage? landing = null;
+            for (int i = candidateMessages.Count - 1; i >= 0; i--)
+            {
+                ChatMessage candidate = candidateMessages[i];
+                if (string.Equals(candidate.SenderIdentity?.Trim(), readerId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                ulong? msgSeq = candidate.Seq is > 0 ? (ulong)candidate.Seq.Value : null;
+                if (CursorCoversMessage(cursor.LastReadMessageId, cursor.LastReadSeq, candidate.Id, msgSeq))
+                {
+                    landing = candidate;
+                    break;
+                }
+            }
+
+            if (landing is null)
+            {
+                continue;
+            }
+
+            string landingId = landing.Id.Trim();
+            string displayName = ResolveReaderDisplayName(
+                identity: readerId,
+                cursorDisplayName: cursor.DisplayName,
+                socialAliases: socialAliases,
+                presenceParticipants: presenceList,
+                channelParticipants: participantList,
+                historySenderNames: resolvedHistory);
+            string? readAt = NonEmptyTrimmed(cursor.UpdatedAt);
+            var reader = new MessageReader(
+                Identity: readerId,
+                DisplayName: displayName,
+                HasAvatar: cursor.HasAvatar,
+                AvatarETag: cursor.HasAvatar == false ? null : NonEmptyTrimmed(cursor.AvatarETag),
+                ReadAt: readAt,
+                ReadAtUtc: ParseIso8601Timestamp(readAt),
+                LastReadMessageId: cursor.LastReadMessageId,
+                LastReadSeq: cursor.LastReadSeq);
+
+            if (!buckets.TryGetValue(landingId, out List<MessageReader>? list))
+            {
+                list = [];
+                buckets[landingId] = list;
+            }
+
+            list.Add(reader);
+        }
+
+        var result = new Dictionary<string, IReadOnlyList<MessageReader>>(buckets.Count, StringComparer.Ordinal);
+        foreach ((string key, List<MessageReader> list) in buckets)
+        {
+            list.Sort(CompareReaders);
+            result[key] = list;
+        }
+
+        return result;
+    }
+
+    public static bool IsChineseCulture(System.Globalization.CultureInfo? culture = null)
+    {
+        System.Globalization.CultureInfo effective = culture ?? System.Globalization.CultureInfo.CurrentUICulture;
+        return effective.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
+            || effective.TwoLetterISOLanguageName.Equals("zh", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Formats a compact localized inline reader summary for channel messages.
+    /// EN: <c>"Read by Alice"</c>, <c>"Read by Alice, Bob"</c>, <c>"Read by Alice, Bob +2"</c>.
+    /// ZH: <c>"Alice 已读"</c>, <c>"Alice、Bob 已读"</c>, <c>"Alice、Bob 等 4 人已读"</c>.
+    /// </summary>
+    public static string FormatReaderSummary(
+        IReadOnlyList<MessageReader>? readers,
+        System.Globalization.CultureInfo? culture = null)
+    {
+        if (readers is null || readers.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        bool isZh = IsChineseCulture(culture);
+        string first = readers[0].DisplayName;
+        if (readers.Count == 1)
+        {
+            return isZh ? $"{first} 已读" : $"Read by {first}";
+        }
+
+        string second = readers[1].DisplayName;
+        if (readers.Count == 2)
+        {
+            return isZh ? $"{first}、{second} 已读" : $"Read by {first}, {second}";
+        }
+
+        if (isZh)
+        {
+            return string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"{first}、{second} 等 {readers.Count} 人已读");
+        }
+
+        int overflow = readers.Count - 2;
+        return string.Create(
+            System.Globalization.CultureInfo.InvariantCulture,
+            $"Read by {first}, {second} +{overflow}");
+    }
+
+    /// <summary>
+    /// Formats an ISO-8601 read timestamp as <c>HH:mm</c> in the specified timezone.
+    /// Returns <see langword="null"/> when absent or unparseable.
+    /// </summary>
+    public static string? FormatReadTimestamp(string? raw, TimeZoneInfo? timeZone = null)
+    {
+        DateTimeOffset? parsed = ParseIso8601Timestamp(raw);
+        if (parsed is null)
+        {
+            return null;
+        }
+
+        TimeZoneInfo tz = timeZone ?? TimeZoneInfo.Local;
+        DateTimeOffset local = TimeZoneInfo.ConvertTime(parsed.Value, tz);
+        return local.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Formats a DM read receipt label: <c>"Read · HH:mm"</c> (or plain <c>"Read"</c> if timestamp absent/unparseable).
+    /// </summary>
+    public static string FormatDirectReceiptLabel(
+        string? updatedAt,
+        System.Globalization.CultureInfo? culture = null,
+        TimeZoneInfo? timeZone = null)
+    {
+        bool isZh = IsChineseCulture(culture);
+        string? hhmm = FormatReadTimestamp(updatedAt, timeZone);
+        if (hhmm is null)
+        {
+            return isZh ? "已读" : "Read";
+        }
+
+        return isZh ? $"已读 · {hhmm}" : $"Read · {hhmm}";
+    }
+
+    public static string FormatReadByMenuLabel(System.Globalization.CultureInfo? culture = null) =>
+        IsChineseCulture(culture) ? "查看已读人员" : "Read by…";
+
+    public static string FormatReadBySectionHeader(int count, System.Globalization.CultureInfo? culture = null) =>
+        IsChineseCulture(culture)
+            ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"已读 ({Math.Max(0, count)})")
+            : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Read by ({Math.Max(0, count)})");
+
+    public static string FormatNotYetReadSectionHeader(int count, System.Globalization.CultureInfo? culture = null) =>
+        IsChineseCulture(culture)
+            ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"频道内未读 ({Math.Max(0, count)})")
+            : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Not yet read in channel ({Math.Max(0, count)})");
+
+    public static string FormatNoReadersYet(System.Globalization.CultureInfo? culture = null) =>
+        IsChineseCulture(culture) ? "暂无已读人员" : "No readers yet";
+
+    public static string FormatReadReceiptsTitle(System.Globalization.CultureInfo? culture = null) =>
+        IsChineseCulture(culture) ? "已读回执" : "Read receipts";
+
+    public static string FormatShowsWhoReadHint(System.Globalization.CultureInfo? culture = null) =>
+        IsChineseCulture(culture) ? "查看已读此消息的人员" : "Shows who has read this message";
+
+    public static string FormatCloseLabel(System.Globalization.CultureInfo? culture = null) =>
+        IsChineseCulture(culture) ? "关闭" : "Close";
+
+    /// <summary>Middle-truncates long handles (e.g. <c>@very-long-id...end</c>) to match Apple Reader Inspector.</summary>
+    public static string TruncateMiddle(string? text, int maxLength = 24)
+    {
+        if (string.IsNullOrEmpty(text) || maxLength < 5 || text.Length <= maxLength)
+        {
+            return text ?? string.Empty;
+        }
+
+        int keep = maxLength - 1;
+        int head = (keep + 1) / 2;
+        int tail = keep - head;
+        return string.Concat(text.AsSpan(0, head), "…", text.AsSpan(text.Length - tail, tail));
     }
 }
 
