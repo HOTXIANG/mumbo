@@ -2,6 +2,7 @@ package sqlstore_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/netip"
 	"os"
@@ -487,7 +488,136 @@ func runStoreContractSuite(t *testing.T, s storeSuite) {
 		if err != nil || bobReloaded.LastReadMessageID != dm2.ID || bobReloaded.UnreadCount != 0 {
 			t.Fatalf("GetDirectReadCursor after advance failed: %+v err=%v", bobReloaded, err)
 		}
+
+		// Structured mentions round-trip on channel, tree broadcast, and DM mention_all rejection.
+		mMention, _, err := s.messages.Create(message.CreateInput{
+			ClientMsgID:       "55555555-5555-4555-8555-555555555555",
+			Scope:             message.ScopeChannel,
+			ChannelID:         "root",
+			SenderIdentity:    "alice",
+			Body:              "hi @bob @all",
+			MentionIdentities: []string{" bob ", "carol", "bob"},
+			MentionAll:        true,
+		})
+		if err != nil {
+			t.Fatalf("Create mention channel message failed: %v", err)
+		}
+		if !mMention.MentionAll || len(mMention.MentionIdentities) != 2 || mMention.MentionIdentities[0] != "bob" || mMention.MentionIdentities[1] != "carol" {
+			t.Fatalf("unexpected mentions on created channel message: %+v", mMention)
+		}
+		chWithMentions, err := s.messages.ListChannelMessages("root", message.ListOptions{Limit: 1})
+		if err != nil || len(chWithMentions.Messages) != 1 {
+			t.Fatalf("ListChannelMessages mention reload failed: %+v err=%v", chWithMentions, err)
+		}
+		if !chWithMentions.Messages[0].MentionAll || len(chWithMentions.Messages[0].MentionIdentities) != 2 || chWithMentions.Messages[0].MentionIdentities[0] != "bob" {
+			t.Fatalf("reloaded channel message lost mentions: %+v", chWithMentions.Messages[0])
+		}
+
+		treeMentionMsgs, _, err := s.messages.CreateTreeBroadcast(message.TreeBroadcastInput{
+			ClientMsgID:       "66666666-6666-4666-8666-666666666666",
+			RootChannelID:     "root",
+			TargetChannelIDs:  []string{"root", "sub1"},
+			SenderIdentity:    "admin",
+			Body:              "tree @dave @all",
+			MentionIdentities: []string{" dave ", "eve", "dave"},
+			MentionAll:        true,
+		})
+		if err != nil || len(treeMentionMsgs) != 2 {
+			t.Fatalf("CreateTreeBroadcast with mentions failed: len=%d err=%v", len(treeMentionMsgs), err)
+		}
+		for _, tm := range treeMentionMsgs {
+			if !tm.MentionAll || len(tm.MentionIdentities) != 2 || tm.MentionIdentities[0] != "dave" || tm.MentionIdentities[1] != "eve" {
+				t.Fatalf("unexpected mentions on tree message: %+v", tm)
+			}
+		}
+
+		if _, _, err := s.messages.Create(message.CreateInput{
+			ClientMsgID:       "77777777-7777-4777-8777-777777777777",
+			Scope:             message.ScopeDirect,
+			SenderIdentity:    "alice",
+			RecipientIdentity: "bob",
+			Body:              "no @all in dm",
+			MentionAll:        true,
+		}); !errors.Is(err, message.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for DM mention_all=true, got %v", err)
+		}
+
+		// DM with optional mention_identities persists and reloads cleanly.
+		dmMention, _, err := s.messages.Create(message.CreateInput{
+			ClientMsgID:       "88888888-8888-4888-8888-888888888888",
+			Scope:             message.ScopeDirect,
+			SenderIdentity:    "alice",
+			RecipientIdentity: "bob",
+			Body:              "hey @bob",
+			MentionIdentities: []string{" bob "},
+		})
+		if err != nil {
+			t.Fatalf("Create DM with mention_identities failed: %v", err)
+		}
+		if dmMention.MentionAll || len(dmMention.MentionIdentities) != 1 || dmMention.MentionIdentities[0] != "bob" {
+			t.Fatalf("unexpected DM mention_identities: %+v", dmMention)
+		}
 	})
+}
+
+func TestMigrateV2ToV3_SQLitePreservesMessages(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v2.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// Simulate a pre-v3 schema (messages table without mention_identities_json / mention_all).
+	stmts := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`,
+		`CREATE TABLE messages (
+			seq INTEGER PRIMARY KEY,
+			id TEXT NOT NULL UNIQUE,
+			client_msg_id TEXT NOT NULL,
+			scope TEXT NOT NULL,
+			channel_id TEXT NOT NULL DEFAULT '',
+			sender_identity TEXT NOT NULL,
+			sender_display_name TEXT NOT NULL DEFAULT '',
+			recipient_identity TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL DEFAULT '',
+			format TEXT NOT NULL DEFAULT 'plain',
+			reply_to_id TEXT NOT NULL DEFAULT '',
+			tree_root_id TEXT NOT NULL DEFAULT '',
+			attachment_ids_json TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		)`,
+		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, 'initial_schema', '2026-06-01T00:00:00Z')`,
+		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (2, 'add_dm_read_cursors', '2026-06-02T00:00:00Z')`,
+		`INSERT INTO messages (seq, id, client_msg_id, scope, channel_id, sender_identity, body, format, created_at)
+		 VALUES (1, 'msg-legacy-1', '11111111-1111-4111-8111-111111111111', 'channel', 'root', 'alice', 'legacy msg', 'plain', '2026-06-02T12:00:00Z')`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("setup v2 stmt failed: %v", err)
+		}
+	}
+
+	if err := migrate.Up(ctx, db, sqlstore.DialectSQLite); err != nil {
+		t.Fatalf("migrate.Up v2->v3 failed: %v", err)
+	}
+	if err := migrate.Up(ctx, db, sqlstore.DialectSQLite); err != nil {
+		t.Fatalf("idempotent migrate.Up v3 failed: %v", err)
+	}
+	ver, err := migrate.AppliedVersion(ctx, db)
+	if err != nil || ver != 3 {
+		t.Fatalf("expected AppliedVersion=3, got %d (err=%v)", ver, err)
+	}
+
+	ms := sqlstore.NewMessageStore(db, sqlstore.DialectSQLite, nil)
+	res, err := ms.ListChannelMessages("root", message.ListOptions{})
+	if err != nil || len(res.Messages) != 1 {
+		t.Fatalf("ListChannelMessages after v3 migration failed: %+v err=%v", res, err)
+	}
+	if res.Messages[0].ID != "msg-legacy-1" || res.Messages[0].Body != "legacy msg" || res.Messages[0].MentionAll || len(res.Messages[0].MentionIdentities) != 0 {
+		t.Fatalf("unexpected legacy message after v3 migration: %+v", res.Messages[0])
+	}
 }
 
 func TestStoreContracts_JSON(t *testing.T) {

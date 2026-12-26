@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -322,7 +323,7 @@ func (h *PublicEventHub) PublishMessageCreated(msg message.Message, roomName str
 	if h == nil || msg.Scope == message.ScopeDirect || msg.RecipientIdentity != "" {
 		return
 	}
-	copied := msg
+	copied := cloneMessage(msg)
 	h.Publish(PublicEvent{
 		Type:      PublicEventMessageCreated,
 		ChannelID: msg.ChannelID,
@@ -654,7 +655,7 @@ func clonePublicEvent(ev PublicEvent) PublicEvent {
 		ev.Participants = &list
 	}
 	if ev.Message != nil {
-		m := *ev.Message
+		m := cloneMessage(*ev.Message)
 		ev.Message = &m
 	}
 	if ev.LiveStream != nil {
@@ -686,6 +687,12 @@ func clonePublicLiveStream(s presence.LiveStream) presence.LiveStream {
 		s.UpdatedAt = &v
 	}
 	return s
+}
+
+func cloneMessage(m message.Message) message.Message {
+	m.AttachmentIDs = slices.Clone(m.AttachmentIDs)
+	m.MentionIdentities = slices.Clone(m.MentionIdentities)
+	return m
 }
 
 func clonePublicChannel(ch channel.Channel) channel.Channel {

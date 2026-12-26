@@ -40,6 +40,17 @@ func WithTreeBroadcastRateLimiter(limitPerMin int) Option {
 	}
 }
 
+// defaultMentionAllRateLimitPerMin caps @all mention sends per sender identity per minute.
+const defaultMentionAllRateLimitPerMin = 6
+
+// WithMentionAllRateLimiter overrides the per-identity sliding-window limiter for
+// messages with mention_all=true. A non-positive limitPerMin disables @all limiting.
+func WithMentionAllRateLimiter(limitPerMin int) Option {
+	return func(s *Server) {
+		s.mentionAllLimiter = newClientRateLimiter(limitPerMin, defaultRateLimitWindow, nil)
+	}
+}
+
 type createMessageRequest struct {
 	ClientMsgID       string         `json:"client_msg_id"`
 	SenderIdentity    string         `json:"sender_identity,omitempty"`
@@ -48,6 +59,8 @@ type createMessageRequest struct {
 	Format            message.Format `json:"format,omitempty"`
 	ReplyToID         string         `json:"reply_to_id,omitempty"`
 	AttachmentIDs     []string       `json:"attachment_ids,omitempty"`
+	MentionIdentities []string       `json:"mention_identities,omitempty"`
+	MentionAll        bool           `json:"mention_all,omitempty"`
 }
 
 type messageMutationResponse struct {
@@ -354,6 +367,35 @@ func (s *Server) writeMessageError(w http.ResponseWriter, err error, op string) 
 	}
 }
 
+func (s *Server) checkMentionAllRateLimit(w http.ResponseWriter, r *http.Request, scope, authIdentity string) bool {
+	if s.mentionAllLimiter == nil || s.mentionAllLimiter.max <= 0 {
+		return true
+	}
+	key := strings.TrimSpace(authIdentity)
+	if key == "" {
+		key = adminauth.ClientIP(r, s.cfg.TrustedProxies)
+	}
+	allowed, retryAfter := s.mentionAllLimiter.Allow(key)
+	if allowed {
+		return true
+	}
+	secs := retryAfterSeconds(retryAfter)
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	if s.eventLog != nil {
+		s.eventLog.Record("rate_limited", "mention_all", map[string]any{
+			"scope":               "mention_all",
+			"target_scope":        scope,
+			"method":              r.Method,
+			"retry_after_seconds": secs,
+		})
+	}
+	if s.logger != nil {
+		s.logger.Warn("mention_all rate limit exceeded", "scope", scope, "retry_after_seconds", secs)
+	}
+	writeError(w, http.StatusTooManyRequests, "rate_limited", "too many @all mentions; retry later")
+	return false
+}
+
 func (s *Server) handleListChannelMessages(w http.ResponseWriter, r *http.Request) {
 	channelID := strings.TrimSpace(r.PathValue("id"))
 	if _, err := s.channels.Get(channelID); err != nil {
@@ -435,6 +477,9 @@ func (s *Server) handleCreateChannelMessage(w http.ResponseWriter, r *http.Reque
 	}) {
 		return
 	}
+	if req.MentionAll && !s.checkMentionAllRateLimit(w, r, string(message.ScopeChannel), authIdentity) {
+		return
+	}
 
 	msg, dup, err := s.messages.Create(message.CreateInput{
 		ClientMsgID:       req.ClientMsgID,
@@ -446,6 +491,8 @@ func (s *Server) handleCreateChannelMessage(w http.ResponseWriter, r *http.Reque
 		Format:            req.Format,
 		ReplyToID:         req.ReplyToID,
 		AttachmentIDs:     req.AttachmentIDs,
+		MentionIdentities: req.MentionIdentities,
+		MentionAll:        req.MentionAll,
 	})
 	if err != nil {
 		s.writeMessageError(w, err, "create channel message")
@@ -524,6 +571,9 @@ func (s *Server) handleCreateTreeBroadcastMessage(w http.ResponseWriter, r *http
 		writeError(w, http.StatusRequestEntityTooLarge, "tree_too_large", "target channel subtree exceeds broadcast limit")
 		return
 	}
+	if req.MentionAll && !s.checkMentionAllRateLimit(w, r, string(message.ScopeTree), authIdentity) {
+		return
+	}
 
 	msgs, dup, err := s.messages.CreateTreeBroadcast(message.TreeBroadcastInput{
 		ClientMsgID:       req.ClientMsgID,
@@ -535,6 +585,8 @@ func (s *Server) handleCreateTreeBroadcastMessage(w http.ResponseWriter, r *http
 		Format:            req.Format,
 		ReplyToID:         req.ReplyToID,
 		AttachmentIDs:     req.AttachmentIDs,
+		MentionIdentities: req.MentionIdentities,
+		MentionAll:        req.MentionAll,
 	})
 	if err != nil {
 		s.writeMessageError(w, err, "broadcast tree message")
@@ -643,6 +695,10 @@ func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Reques
 	if !verifyDirectMessageAccess(w, r, authIdentity, peerIdentity, req.SenderIdentity) {
 		return
 	}
+	if req.MentionAll {
+		writeError(w, http.StatusBadRequest, "invalid_message", "mention_all is not allowed on direct messages")
+		return
+	}
 	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeDirect), "direct", authIdentity) {
 		return
 	}
@@ -661,6 +717,8 @@ func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Reques
 		Format:            req.Format,
 		ReplyToID:         req.ReplyToID,
 		AttachmentIDs:     req.AttachmentIDs,
+		MentionIdentities: req.MentionIdentities,
+		MentionAll:        req.MentionAll,
 	})
 	if err != nil {
 		s.writeMessageError(w, err, "create direct message")

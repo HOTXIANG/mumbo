@@ -1096,7 +1096,11 @@ paths:
         valid `Authorization: Bearer <join JWT>` token and enforces ban/allowlist
         policy. Retrying with the same `client_msg_id` (UUID) for the same sender
         and channel returns HTTP `200` with `deduplicated: true` without duplicating
-        storage, advancing the read cursor, or emitting SSE events.
+        storage, advancing the read cursor, or emitting SSE events. Optional
+        structured mentions (`mention_identities` and `mention_all`) are validated,
+        deduplicated, persisted, and echoed on `message_created` SSE events;
+        `mention_all: true` is subject to a dedicated per-identity rate limit
+        returning HTTP `429 rate_limited` without blocking normal messages.
       parameters:
         - name: id
           in: path
@@ -1175,6 +1179,11 @@ paths:
         descendant channel in deterministic DFS order. Protected by a stricter
         per-IP rate limit and a maximum fan-out cap (64 channels) to prevent
         amplification attacks. Idempotent by `(sender_identity, root_channel_id, client_msg_id)`.
+        Optional structured mentions (`mention_identities` and `mention_all`) are
+        validated, deduplicated, persisted on each fanned-out message, and echoed
+        on `message_created` SSE events; `mention_all: true` is subject to a
+        dedicated per-identity rate limit returning HTTP `429 rate_limited`
+        without blocking normal messages.
       parameters:
         - name: id
           in: path
@@ -1437,6 +1446,9 @@ paths:
         Deduplicated HTTP `200` replays do not advance the cursor or emit SSE.
         Direct messages are persisted with `0600` file permissions and are never
         emitted to public SSE streams, diagnostic logs, or unprivileged MCP tools.
+        Setting `mention_all: true` on a direct message is forbidden and returns
+        HTTP `400 invalid_message`. Optional `mention_identities`, if supplied,
+        are validated and deduplicated.
       parameters:
         - name: identity
           in: path
@@ -8888,6 +8900,16 @@ components:
           items:
             type: string
             pattern: "^att_[0-9a-f]{32}$"
+        mention_identities:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            maxLength: 128
+          description: Optional trimmed, deduplicated list of structured `@user` mention identities (omitted when empty).
+        mention_all:
+          type: boolean
+          description: Optional flag indicating a structured `@all` mention (omitted when false; never set on direct messages).
         created_at:
           type: string
           format: date-time
@@ -8963,6 +8985,17 @@ components:
             type: string
             pattern: "^att_[0-9a-f]{32}$"
           description: Optional validated image attachment IDs uploaded via `POST /api/v1/attachments`.
+        mention_identities:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            maxLength: 128
+          description: Optional list of structured `@user` mention identities (trimmed, deduplicated preserving order, max 50; rejects empty/control/overlength entries with HTTP `400 invalid_message`).
+        mention_all:
+          type: boolean
+          default: false
+          description: Optional structured `@all` mention flag. Forbidden on `POST /api/v1/direct-messages/{identity}` (returns HTTP `400 invalid_message`). Subject to dedicated per-identity `@all` rate limiting returning HTTP `429 rate_limited` on channel/tree posts without blocking normal messages.
 
     MessageMutationResponse:
       type: object

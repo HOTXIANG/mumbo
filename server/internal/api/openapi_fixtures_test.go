@@ -339,3 +339,46 @@ func TestOpenAPIFixtures_SSEEventsRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAPIFixtures_MessageCreatedWithMentionsRoundTrip(t *testing.T) {
+	raw := []byte(`{
+		"id": 99,
+		"timestamp": "2026-12-26T01:00:00Z",
+		"type": "message_created",
+		"channel_id": "general",
+		"room_name": "mumbo-general",
+		"identity": "alice",
+		"message": {
+			"id": "msg-2001",
+			"seq": 50,
+			"client_msg_id": "00000000-0000-4000-8000-000000000099",
+			"scope": "channel",
+			"channel_id": "general",
+			"sender_identity": "alice",
+			"body": "Heads up @bob @all",
+			"format": "plain",
+			"mention_identities": ["bob", "carol"],
+			"mention_all": true,
+			"created_at": "2026-12-26T01:00:00Z"
+		}
+	}`)
+
+	var ev PublicEvent
+	decodeStrictJSON(t, "sse_message_created_mentions", raw, &ev)
+	if ev.Message == nil || !ev.Message.MentionAll || len(ev.Message.MentionIdentities) != 2 || ev.Message.MentionIdentities[0] != "bob" {
+		t.Fatalf("unexpected decoded mentions: %+v", ev.Message)
+	}
+
+	encoded, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal mention event: %v", err)
+	}
+	var roundTripped PublicEvent
+	decodeStrictJSON(t, "sse_message_created_mentions (round-trip)", encoded, &roundTripped)
+	if roundTripped.Message == nil || !roundTripped.Message.MentionAll ||
+		len(roundTripped.Message.MentionIdentities) != 2 ||
+		roundTripped.Message.MentionIdentities[0] != "bob" ||
+		roundTripped.Message.MentionIdentities[1] != "carol" {
+		t.Fatalf("mention event round-trip mismatch: %+v", roundTripped.Message)
+	}
+}
