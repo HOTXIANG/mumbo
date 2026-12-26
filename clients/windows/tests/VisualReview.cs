@@ -24,7 +24,9 @@ public sealed partial class MainWindow
         {
             await Task.Delay(700);
             _session.PropertyChanged -= OnSessionPropertyChanged;
-            RootGrid.ActualThemeChanged -= RootGrid_ActualThemeChanged;
+
+            RootGrid.RequestedTheme = ElementTheme.Dark;
+            AppWindow.ResizeClient(new global::Windows.Graphics.SizeInt32(1084, 781));
             WelcomeView.SetQuickConnectDefaults("https://example.test", "Guest");
             WelcomeView.SetFavouriteServers(new ServerBookmark[]
             {
@@ -60,7 +62,10 @@ public sealed partial class MainWindow
                 [voice] = [new("guest", "Guest", false, false, false, true)]
             };
             RootGrid.RequestedTheme = ElementTheme.Dark;
+            await Task.Delay(250);
             ChannelTreePane.UpdateTree(tree, selectedChannelId: "Root");
+            ConnectionStatusText.Text = "Guest · Studio";
+            HeaderLatencyText.Text = "28 ms";
             BottomChannelNameText.Text = "Not in a voice channel";
             MessagesPane.SetHeader("Root");
             MessagesPane.SetConnected(false);
@@ -72,6 +77,7 @@ public sealed partial class MainWindow
             BottomVoiceDot.Fill = HeaderLatencyDot.Fill;
             MessagesPane.SetHeader(voice);
             MessagesPane.SetConnected(true);
+            await Frame("joined-empty");
             var now = DateTimeOffset.Now;
             ChatMessage[] messages = [
                 new("1", voice, "guest", "Guest", "12" + new string('3', 146), now.AddMinutes(-7)),
@@ -80,6 +86,12 @@ public sealed partial class MainWindow
             foreach (var theme in new[] { ElementTheme.Light, ElementTheme.Dark })
             {
                 RootGrid.RequestedTheme = theme;
+                await Task.Delay(250);
+                LeaveVoiceButton.Visibility = Visibility.Visible;
+                LeaveVoiceButton.IsEnabled = true;
+                ConnectionStatusText.Text = "Guest · Studio";
+                HeaderLatencyText.Text = "28 ms";
+                HeaderLatencyDot.Fill = BottomVoiceDot.Fill;
                 ChannelTreePane.UpdateTree(tree, people, voice, voice, unreadCountsByChannel: new Dictionary<string, int> { [voice] = 1 });
                 MessagesPane.SetMessages(messages, "guest");
                 await Frame($"chat-{theme}");

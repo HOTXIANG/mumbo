@@ -1330,6 +1330,21 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private readonly JsonBookmarkStore _recentStore = new(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Mumbo", "recent-servers.json"));
+
+    private void RecordRecent(ServerBookmark server, bool remove = false)
+    {
+        try
+        {
+            _recentStore.Save(RecentServers.Update(_recentStore.Load(), server, remove));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ToastBanner.Show(ToastKind.Error, "Could not update recent servers", ex.Message);
+        }
+    }
+
     private void SyncWelcomeServers()
     {
         var items = _session.Bookmarks
@@ -1343,14 +1358,7 @@ public sealed partial class MainWindow : Window
 
         WelcomeView.SetFavouriteServers(items);
 
-        if (_session.ActiveBookmark is ServerBookmark active)
-        {
-            WelcomeView.SetRecentServers([new WelcomeServerItem(active, _session.LatencyMs)]);
-        }
-        else
-        {
-            WelcomeView.SetRecentServers(Array.Empty<WelcomeServerItem>());
-        }
+        WelcomeView.SetRecentServers(_recentStore.Load());
     }
 
     private void SyncToastBanner()
@@ -1828,6 +1836,7 @@ public sealed partial class MainWindow : Window
         try
         {
             await _session.ConnectAsync(bookmark);
+            RecordRecent(bookmark);
         }
         catch (Exception ex)
         {
@@ -1853,11 +1862,11 @@ public sealed partial class MainWindow : Window
             BaseUrl: request.BaseUrl,
             Identity: request.Identity,
             DisplayName: request.DisplayName);
-        _session.AddOrUpdateBookmark(bookmark);
 
         try
         {
             await _session.ConnectAsync(bookmark);
+            RecordRecent(bookmark);
         }
         catch (Exception ex)
         {
@@ -1892,15 +1901,27 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void WelcomeView_DeleteFavouriteRequested(object? sender, ServerBookmark bookmark)
+    private async void WelcomeView_DeleteFavouriteRequested(object? sender, ServerBookmark bookmark)
     {
+        var confirm = new ContentDialog
+        {
+            Title = "Remove favourite?",
+            Content = $"Remove “{bookmark.Name}” from your favourite servers?",
+            PrimaryButtonText = "Remove",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        if (await ShowDialogSafeAsync(confirm) != ContentDialogResult.Primary)
+        {
+            return;
+        }
         _session.RemoveBookmark(bookmark.Id);
         SyncWelcomeServers();
     }
 
     private void WelcomeView_DeleteRecentRequested(object? sender, ServerBookmark bookmark)
     {
-        _session.RemoveBookmark(bookmark.Id);
+        RecordRecent(bookmark, remove: true);
         SyncWelcomeServers();
     }
 

@@ -116,6 +116,11 @@ public sealed partial class ChannelTreePane : UserControl
 
     private static readonly IReadOnlyList<ParticipantState> EmptyParticipants = [];
 
+    private readonly ChannelTapTracker _channelTaps = new();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDoubleClickTime();
+
     private readonly HashSet<string> _collapsedChannelIds = new(StringComparer.Ordinal);
     private readonly Dictionary<(string ChannelId, string Identity), ParticipantRowVisual> _participantVisuals = new();
     private readonly SidebarSearchState _searchState = new();
@@ -1273,8 +1278,12 @@ public sealed partial class ChannelTreePane : UserControl
             }
 
             ChannelSelected?.Invoke(this, channel);
+            // Selecting can rebuild this card before the second tap arrives.
+            if (_channelTaps.ShouldJoin(channel.Id, Environment.TickCount64, GetDoubleClickTime()))
+            {
+                ChannelJoinRequested?.Invoke(this, channel);
+            }
         };
-        card.DoubleTapped += (_, _) => ChannelJoinRequested?.Invoke(this, channel);
 
         string tooltip = string.IsNullOrWhiteSpace(channel.Description)
             ? channel.Name

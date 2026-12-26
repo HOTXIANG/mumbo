@@ -70,7 +70,8 @@
         </Grid>
         <ScrollViewer x:Name="DetailScroll" Grid.Column="1" HorizontalContentAlignment="Stretch"
                       HorizontalScrollBarVisibility="Disabled" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
-            <StackPanel x:Name="DetailPanel" MaxWidth="720" Padding="28,24" Spacing="18">
+            <Grid>
+            <StackPanel x:Name="DetailPanel" MaxWidth="720" HorizontalAlignment="Stretch" Padding="28,24" Spacing="18">
                 <ComboBox x:Name="CompactNavigation" Visibility="Collapsed" HorizontalAlignment="Stretch"
                           AutomationProperties.Name="Server sections" SelectionChanged="CompactNavigationChanged">
                     <x:String>Favourites</x:String>
@@ -306,6 +307,7 @@
                         Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 </StackPanel>
             </StackPanel>
+            </Grid>
         </ScrollViewer>
     </Grid>
 </UserControl>

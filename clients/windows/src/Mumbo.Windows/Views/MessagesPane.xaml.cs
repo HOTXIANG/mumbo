@@ -1290,7 +1290,11 @@ public sealed partial class MessagesPane : UserControl
         {
             HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
         };
-        container.Children.Add(tailPath);
+        // The path follows the measured text. Keeping it out of measure prevents its
+        // stroke from growing the grid on every SizeChanged and blocking reflow.
+        var tailLayer = new Canvas { IsHitTestVisible = false };
+        tailLayer.Children.Add(tailPath);
+        container.Children.Add(tailLayer);
         container.Children.Add(bodyPadding);
 
         double lastW = -1.0;
