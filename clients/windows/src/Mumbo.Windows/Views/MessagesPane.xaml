@@ -10,11 +10,11 @@
         <ResourceDictionary>
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Light">
-                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#FFFFFFFF" />
                     <SolidColorBrush x:Key="PaneCanvasRingBrush" Color="#FFF5F5F7" />
                     <SolidColorBrush x:Key="PaneHeaderBgBrush" Color="#E6F5F5F7" />
-                    <SolidColorBrush x:Key="PaneComposerFieldBgBrush" Color="#E8EFEFF4" />
-                    <SolidColorBrush x:Key="PaneComposerButtonBgBrush" Color="#E8EFEFF4" />
+                    <SolidColorBrush x:Key="PaneComposerFieldBgBrush" Color="#F7FFFFFF" />
+                    <SolidColorBrush x:Key="PaneComposerButtonBgBrush" Color="#F7FFFFFF" />
                     <SolidColorBrush x:Key="PaneComposerBorderBrush" Color="#1A000000" />
                     <SolidColorBrush x:Key="PaneSubtleBorderBrush" Color="#14000000" />
                     <SolidColorBrush x:Key="PanePrimaryTextBrush" Color="#FF1C1C1E" />
@@ -33,7 +33,7 @@
                     <SolidColorBrush x:Key="PaneAttachIconBrush" Color="#FF1C1C1E" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Dark">
-                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#CC161618" />
+                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#FF1E1E1E" />
                     <SolidColorBrush x:Key="PaneCanvasRingBrush" Color="#FF161618" />
                     <SolidColorBrush x:Key="PaneHeaderBgBrush" Color="#CC1E1E22" />
                     <SolidColorBrush x:Key="PaneComposerFieldBgBrush" Color="#CC2C2C30" />
@@ -56,7 +56,7 @@
                     <SolidColorBrush x:Key="PaneAttachIconBrush" Color="#FFF5F5F7" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Default">
-                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#CC161618" />
+                    <SolidColorBrush x:Key="PaneCanvasBgBrush" Color="#FF1E1E1E" />
                     <SolidColorBrush x:Key="PaneCanvasRingBrush" Color="#FF161618" />
                     <SolidColorBrush x:Key="PaneHeaderBgBrush" Color="#CC1E1E22" />
                     <SolidColorBrush x:Key="PaneComposerFieldBgBrush" Color="#CC2C2C30" />

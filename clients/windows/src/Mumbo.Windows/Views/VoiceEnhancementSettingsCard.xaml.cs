@@ -52,6 +52,13 @@ public sealed partial class VoiceEnhancementSettingsCard : UserControl
         _isInitializing = true;
         InitializeComponent();
 
+        // Keep the picker in VoiceEnhancementTier order and share the card labels.
+        TierPicker.ItemsSource = new[]
+        {
+            TierOffTitle.Text, TierStandardTitle.Text, TierStudioAiTitle.Text,
+            TierVoiceLockTitle.Text, TierVoiceProTitle.Text,
+        };
+
         var nativeBackend = new NativeVoiceAiBackend();
         _ownsBackend = true;
         _backend = nativeBackend;
@@ -154,6 +161,15 @@ public sealed partial class VoiceEnhancementSettingsCard : UserControl
         {
             disposable.Dispose();
             _ownsBackend = false;
+        }
+    }
+
+    private void TierPicker_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_isInitializing && !_isUpdating && TierPicker.SelectedIndex >= 0)
+        {
+            _controller.SetRequestedTier((VoiceEnhancementTier)TierPicker.SelectedIndex);
+            RefreshAllVisuals();
         }
     }
 
@@ -371,6 +387,8 @@ public sealed partial class VoiceEnhancementSettingsCard : UserControl
             }
 
             UpdateBanners(status);
+            TierPicker.IsEnabled = !status.HiResBypassActive;
+            TierPicker.SelectedIndex = (int)status.RequestedTier;
             UpdateTierCards(status, statesById);
             UpdateVoiceprintSection(status.Voiceprint);
             UpdateModelManagerSection(models, statesById);
@@ -474,10 +492,21 @@ public sealed partial class VoiceEnhancementSettingsCard : UserControl
         button.IsEnabled = !status.HiResBypassActive;
         button.Background = isSelected ? _rowSelectedBg : _rowIdleBg;
         button.BorderBrush = isSelected ? _rowSelectedBorder : _rowIdleBorder;
-        dot.Fill = isSelected ? _dotSelectedBrush : _dotIdleBrush;
+        dot.Stroke = isSelected ? _dotSelectedBrush : _dotIdleBrush;
+        dot.Fill = isSelected ? _dotSelectedBrush : null;
         title.FontWeight = isSelected ? FontWeights.SemiBold : FontWeights.Normal;
 
         (string text, SolidColorBrush fg, SolidColorBrush bg) = ResolveTierBadge(tier, status, statesById);
+        if (badgeBorder.Child is StackPanel panel && panel.Children[0] is FontIcon icon)
+        {
+            icon.Foreground = fg;
+            icon.Glyph = text switch
+            {
+                "Not Downloaded" => "\uE896",
+                "Built-in" or "Ready" => "\uE73E",
+                _ => "\uE946",
+            };
+        }
         badgeText.Text = text;
         badgeText.Foreground = fg;
         badgeBorder.Background = bg;
@@ -549,7 +578,7 @@ public sealed partial class VoiceEnhancementSettingsCard : UserControl
         else
         {
             VoiceprintSummaryText.Text =
-                "Not enrolled. Required for Voice Lock BVC (L2a) and Voice Isolation Pro TSE (L2b). Stored on this device only.";
+                "Not enrolled · Stored on this device only, never uploaded";
             EnrollVoiceprintButton.Content = "Enroll Voiceprint (5–10s)";
             ClearVoiceprintButton.Visibility = Visibility.Collapsed;
         }

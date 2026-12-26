@@ -12,109 +12,137 @@
           Background="{ThemeResource NeoWindowBackgroundBrush}"
           PreviewKeyDown="RootGrid_PreviewKeyDown">
 
+        <Grid.Resources>
+            <ResourceDictionary>
+                <ResourceDictionary.ThemeDictionaries>
+                    <ResourceDictionary x:Key="Light">
+                        <SolidColorBrush x:Key="ConversationCanvas" Color="#FFFFFFFF" />
+                        <SolidColorBrush x:Key="SidebarSurface" Color="#FFECECEF" />
+                    </ResourceDictionary>
+                    <ResourceDictionary x:Key="Default">
+                        <SolidColorBrush x:Key="ConversationCanvas" Color="#FF1E1E1E" />
+                        <SolidColorBrush x:Key="SidebarSurface" Color="#FF252527" />
+                    </ResourceDictionary>
+                </ResourceDictionary.ThemeDictionaries>
+            </ResourceDictionary>
+        </Grid.Resources>
         <Grid x:Name="LayoutRoot" RowSpacing="0">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
-                <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
             <!-- Row 0: Apple/NeoMumble-style Top Toolbar + Hairline Switch Progress Bar + Phase Capsule -->
             <StackPanel Grid.Row="0" Spacing="0">
-                <Border Padding="12,8"
-                        Background="{ThemeResource NeoHeaderBackgroundBrush}"
-                        BorderThickness="0,0,0,1"
-                        BorderBrush="{ThemeResource NeoSubtleBorderBrush}">
-                <Grid ColumnSpacing="10">
+                <Grid Height="52" Background="{ThemeResource ConversationCanvas}">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-
-                    <!-- Left: Sidebar / Compact Switch + Brand Logo -->
-                    <StackPanel Grid.Column="0"
-                                Orientation="Horizontal"
-                                Spacing="8"
-                                VerticalAlignment="Center">
-                        <Button x:Name="SidebarToggleButton"
-                                Width="34"
-                                Height="28"
-                                Padding="0"
-                                CornerRadius="8"
-                                Visibility="Collapsed"
-                                ToolTipService.ToolTip="Toggle channel sidebar"
+                    <Grid x:Name="SidebarHeader" Background="{ThemeResource SidebarSurface}">
+                        <Button x:Name="SidebarToggleButton" HorizontalAlignment="Right"
+                                Width="36" Height="36" CornerRadius="18" Padding="0" Margin="8,0"
+                                Visibility="Collapsed" ToolTipService.ToolTip="Toggle channel sidebar"
                                 Click="SidebarToggleButton_Click">
-                            <FontIcon x:Name="SidebarToggleIcon"
-                                      Glyph="&#xE700;"
-                                      FontSize="14" />
+                            <FontIcon x:Name="SidebarToggleIcon" Glyph="&#xE8A0;" FontSize="17" />
                         </Button>
-
-                        <Border Width="26"
-                                Height="26"
-                                CornerRadius="7"
-                                Background="{ThemeResource NeoGlassCardBrush}"
-                                BorderBrush="{ThemeResource NeoGlassBorderBrush}"
-                                BorderThickness="1">
-                            <Image x:Name="HeaderLogoImage"
-                                   Width="20"
-                                   Height="20"
-                                   Stretch="Uniform"
-                                   HorizontalAlignment="Center"
-                                   VerticalAlignment="Center" />
-                        </Border>
-
-                        <TextBlock Text="Mumbo"
-                                   FontSize="15"
-                                   FontWeight="SemiBold"
-                                   Foreground="{ThemeResource NeoPrimaryTextBrush}"
-                                   VerticalAlignment="Center" />
-
-                        <TextBlock x:Name="CoreVersionText"
-                                   FontSize="11"
-                                   FontFamily="{StaticResource NeoMonoFontFamily}"
-                                   Foreground="{ThemeResource NeoSecondaryTextBrush}"
-                                   VerticalAlignment="Center" />
-                    </StackPanel>
-
-                    <!-- Center: Clickable Latency & Server Status Pill -->
-                    <Button x:Name="LatencyPillButton"
-                            Grid.Column="1"
-                            HorizontalAlignment="Center"
-                            VerticalAlignment="Center"
-                            Padding="12,5"
-                            CornerRadius="14"
-                            Background="{ThemeResource NeoGlassCardBrush}"
-                            BorderBrush="{ThemeResource NeoGlassBorderBrush}"
-                            BorderThickness="1"
-                            ToolTipService.ToolTip="View connection statistics and WebRTC QoS"
-                            Click="StatsButton_Click">
-                        <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                            <Ellipse x:Name="HeaderLatencyDot"
-                                     Width="7"
-                                     Height="7"
-                                     Fill="{ThemeResource NeoSystemGrayBrush}"
-                                     VerticalAlignment="Center" />
-                            <TextBlock x:Name="ConnectionStatusText"
-                                       Text="Disconnected"
-                                       FontSize="12"
-                                       FontWeight="Medium"
-                                       Foreground="{ThemeResource NeoPrimaryTextBrush}"
-                                       VerticalAlignment="Center" />
-                            <TextBlock x:Name="HeaderLatencyText"
-                                       FontSize="11"
-                                       FontFamily="{StaticResource NeoMonoFontFamily}"
-                                       Foreground="{ThemeResource NeoSecondaryTextBrush}"
-                                       VerticalAlignment="Center" />
-                        </StackPanel>
+                    </Grid>
+                    <Button x:Name="MoreButton" Grid.Column="1" HorizontalAlignment="Left"
+                            Margin="10,0,0,0" Padding="10,6" Background="Transparent" BorderThickness="0"
+                            ToolTipService.ToolTip="More actions" AutomationProperties.Name="Mumbo, more actions">
+                        <TextBlock Text="Mumbo" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <Button.Flyout>
+                            <MenuFlyout Placement="BottomEdgeAlignedLeft">
+                                <MenuFlyoutItem x:Name="MoreGoLiveMenuItem"
+                                                Text="Go Live…"
+                                                IsEnabled="False"
+                                                Click="GoLiveButton_Click">
+                                    <MenuFlyoutItem.Icon>
+                                        <FontIcon Glyph="&#xE93E;" Foreground="{ThemeResource NeoLiveRedBrush}" />
+                                    </MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutSeparator />
+                                <MenuFlyoutItem x:Name="MoreAudioMixerMenuItem"
+                                                Text="Audio Mixer"
+                                                Click="MixerButton_Click">
+                                    <MenuFlyoutItem.Icon>
+                                        <FontIcon Glyph="&#xE9E9;" />
+                                    </MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutItem x:Name="MorePreferencesMenuItem"
+                                                Text="Preferences"
+                                                Click="PreferencesButton_Click">
+                                    <MenuFlyoutItem.Icon>
+                                        <FontIcon Glyph="&#xE713;" />
+                                    </MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutItem x:Name="MoreStatsMenuItem"
+                                                Text="Connection Stats"
+                                                Click="StatsButton_Click">
+                                    <MenuFlyoutItem.Icon>
+                                        <FontIcon Glyph="&#xE9D2;" />
+                                    </MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutItem x:Name="MoreE2eeSettingsMenuItem"
+                                                Text="E2EE Settings…"
+                                                Click="E2eeSettingsButton_Click">
+                                    <MenuFlyoutItem.Icon>
+                                        <FontIcon Glyph="&#xE72E;" />
+                                    </MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutItem x:Name="MoreModerationConsoleMenuItem"
+                                                Text="Moderation Console…"
+                                                Click="ModerationConsoleButton_Click">
+                                    <MenuFlyoutItem.Icon>
+                                        <FontIcon Glyph="&#xEA18;" />
+                                    </MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutSeparator />
+                                <MenuFlyoutItem x:Name="MoreNewChannelMenuItem"
+                                                Text="Create Channel"
+                                                Click="NewChannelButton_Click">
+                                    <MenuFlyoutItem.Icon>
+                                        <FontIcon Glyph="&#xE710;" />
+                                    </MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutItem x:Name="MoreRefreshMenuItem"
+                                                Text="Refresh"
+                                                Click="RefreshButton_Click">
+                                    <MenuFlyoutItem.Icon>
+                                        <FontIcon Glyph="&#xE72C;" />
+                                    </MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                                <MenuFlyoutSeparator />
+                                <MenuFlyoutItem x:Name="MoreDisconnectMenuItem"
+                                                Text="Disconnect from Server"
+                                                Foreground="{ThemeResource NeoSemanticRedBrush}"
+                                                Click="DisconnectButton_Click">
+                                    <MenuFlyoutItem.Icon>
+                                        <FontIcon Glyph="&#xE7E8;" Foreground="{ThemeResource NeoSemanticRedBrush}" />
+                                    </MenuFlyoutItem.Icon>
+                                </MenuFlyoutItem>
+                            </MenuFlyout>
+                        </Button.Flyout>
                     </Button>
-
-                    <!-- Right: Concentric 3-Button Pill (Deafen | Mute | Leave) + Single Overflow Menu (#610) -->
-                    <StackPanel Grid.Column="2"
-                                Orientation="Horizontal"
-                                Spacing="8"
-                                VerticalAlignment="Center">
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="0,0,12,0"
+                                Spacing="8" VerticalAlignment="Center">
+                        <Button x:Name="JoinVoiceButton"
+                                Height="28" Visibility="Collapsed"
+                                Padding="11,0"
+                                CornerRadius="13"
+                                BorderThickness="0"
+                                Click="JoinVoiceButton_Click">
+                            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                <FontIcon x:Name="JoinVoiceIcon" Glyph="&#xE717;" FontSize="12" Foreground="White" />
+                                <TextBlock x:Name="JoinVoiceText"
+                                           Text="Join Voice"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="White" />
+                            </StackPanel>
+                        </Button>
                         <Border x:Name="ToolbarControlPill"
                                 Height="36"
                                 CornerRadius="18"
@@ -125,22 +153,6 @@
                             <StackPanel Orientation="Horizontal"
                                         Spacing="0"
                                         VerticalAlignment="Center">
-                                <ToggleButton x:Name="DeafenButton"
-                                              Width="36"
-                                              Height="36"
-                                              MinWidth="36"
-                                              MinHeight="36"
-                                              Padding="0"
-                                              CornerRadius="18"
-                                              Background="Transparent"
-                                              BorderThickness="0"
-                                              ToolTipService.ToolTip="Deafen / Undeafen"
-                                              Click="DeafenButton_Click">
-                                    <FontIcon x:Name="DeafenIcon"
-                                              Glyph="&#xE767;"
-                                              FontSize="15" />
-                                </ToggleButton>
-
                                 <ToggleButton x:Name="MuteButton"
                                               Width="36"
                                               Height="36"
@@ -154,6 +166,22 @@
                                               Click="MuteButton_Click">
                                     <FontIcon x:Name="MuteIcon"
                                               Glyph="&#xE720;"
+                                              FontSize="15" />
+                                </ToggleButton>
+
+                                <ToggleButton x:Name="DeafenButton"
+                                              Width="36"
+                                              Height="36"
+                                              MinWidth="36"
+                                              MinHeight="36"
+                                              Padding="0"
+                                              CornerRadius="18"
+                                              Background="Transparent"
+                                              BorderThickness="0"
+                                              ToolTipService.ToolTip="Deafen / Undeafen"
+                                              Click="DeafenButton_Click">
+                                    <FontIcon x:Name="DeafenIcon"
+                                              Glyph="&#xE767;"
                                               FontSize="15" />
                                 </ToggleButton>
 
@@ -176,91 +204,8 @@
                                 </Button>
                             </StackPanel>
                         </Border>
-
-                        <Button x:Name="MoreButton"
-                                Width="34"
-                                Height="36"
-                                Padding="0"
-                                CornerRadius="18"
-                                ToolTipService.ToolTip="More actions"
-                                AutomationProperties.Name="More actions">
-                            <FontIcon Glyph="&#xE712;" FontSize="14" />
-                            <Button.Flyout>
-                                <MenuFlyout Placement="BottomEdgeAlignedRight">
-                                    <MenuFlyoutItem x:Name="MoreGoLiveMenuItem"
-                                                    Text="Go Live…"
-                                                    IsEnabled="False"
-                                                    Click="GoLiveButton_Click">
-                                        <MenuFlyoutItem.Icon>
-                                            <FontIcon Glyph="&#xE93E;" Foreground="{ThemeResource NeoLiveRedBrush}" />
-                                        </MenuFlyoutItem.Icon>
-                                    </MenuFlyoutItem>
-                                    <MenuFlyoutSeparator />
-                                    <MenuFlyoutItem x:Name="MoreAudioMixerMenuItem"
-                                                    Text="Audio Mixer"
-                                                    Click="MixerButton_Click">
-                                        <MenuFlyoutItem.Icon>
-                                            <FontIcon Glyph="&#xE9E9;" />
-                                        </MenuFlyoutItem.Icon>
-                                    </MenuFlyoutItem>
-                                    <MenuFlyoutItem x:Name="MorePreferencesMenuItem"
-                                                    Text="Preferences"
-                                                    Click="PreferencesButton_Click">
-                                        <MenuFlyoutItem.Icon>
-                                            <FontIcon Glyph="&#xE713;" />
-                                        </MenuFlyoutItem.Icon>
-                                    </MenuFlyoutItem>
-                                    <MenuFlyoutItem x:Name="MoreStatsMenuItem"
-                                                    Text="Connection Stats"
-                                                    Click="StatsButton_Click">
-                                        <MenuFlyoutItem.Icon>
-                                            <FontIcon Glyph="&#xE9D2;" />
-                                        </MenuFlyoutItem.Icon>
-                                    </MenuFlyoutItem>
-                                    <MenuFlyoutItem x:Name="MoreE2eeSettingsMenuItem"
-                                                    Text="E2EE Settings…"
-                                                    Click="E2eeSettingsButton_Click">
-                                        <MenuFlyoutItem.Icon>
-                                            <FontIcon Glyph="&#xE72E;" />
-                                        </MenuFlyoutItem.Icon>
-                                    </MenuFlyoutItem>
-                                    <MenuFlyoutItem x:Name="MoreModerationConsoleMenuItem"
-                                                    Text="Moderation Console…"
-                                                    Click="ModerationConsoleButton_Click">
-                                        <MenuFlyoutItem.Icon>
-                                            <FontIcon Glyph="&#xEA18;" />
-                                        </MenuFlyoutItem.Icon>
-                                    </MenuFlyoutItem>
-                                    <MenuFlyoutSeparator />
-                                    <MenuFlyoutItem x:Name="MoreNewChannelMenuItem"
-                                                    Text="Create Channel"
-                                                    Click="NewChannelButton_Click">
-                                        <MenuFlyoutItem.Icon>
-                                            <FontIcon Glyph="&#xE710;" />
-                                        </MenuFlyoutItem.Icon>
-                                    </MenuFlyoutItem>
-                                    <MenuFlyoutItem x:Name="MoreRefreshMenuItem"
-                                                    Text="Refresh"
-                                                    Click="RefreshButton_Click">
-                                        <MenuFlyoutItem.Icon>
-                                            <FontIcon Glyph="&#xE72C;" />
-                                        </MenuFlyoutItem.Icon>
-                                    </MenuFlyoutItem>
-                                    <MenuFlyoutSeparator />
-                                    <MenuFlyoutItem x:Name="MoreDisconnectMenuItem"
-                                                    Text="Disconnect from Server"
-                                                    Foreground="{ThemeResource NeoSemanticRedBrush}"
-                                                    Click="DisconnectButton_Click">
-                                        <MenuFlyoutItem.Icon>
-                                            <FontIcon Glyph="&#xE7E8;" Foreground="{ThemeResource NeoSemanticRedBrush}" />
-                                        </MenuFlyoutItem.Icon>
-                                    </MenuFlyoutItem>
-                                </MenuFlyout>
-                            </Button.Flyout>
-                        </Button>
                     </StackPanel>
                 </Grid>
-            </Border>
 
                 <!-- Hairline Channel Switch Progress Bar (2.5px, Apple benchmark) -->
                 <ProgressBar x:Name="SwitchProgressBar"
@@ -440,13 +385,62 @@
                 <Grid x:Name="ConnectedWorkspaceGrid"
                       Visibility="Collapsed">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition x:Name="SidebarColumn" Width="300" MinWidth="240" />
+                        <ColumnDefinition x:Name="SidebarColumn" Width="275" MinWidth="240" />
                         <ColumnDefinition x:Name="DividerColumn" Width="1" />
                         <ColumnDefinition x:Name="MessagesColumn" Width="*" />
                     </Grid.ColumnDefinitions>
 
-                    <views:ChannelTreePane x:Name="ChannelTreePane"
-                                           Grid.Column="0" />
+                    <Grid x:Name="SidebarPane" Background="{ThemeResource SidebarSurface}">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <views:ChannelTreePane x:Name="ChannelTreePane" />
+                        <Border Grid.Row="1" BorderThickness="0,1,0,0" Padding="10,5"
+                                BorderBrush="{ThemeResource NeoSubtleBorderBrush}">
+                            <Grid ColumnSpacing="6" RowSpacing="2">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+                                <Grid ColumnSpacing="7" VerticalAlignment="Center">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <FontIcon Glyph="&#xE77B;" FontSize="11" />
+                                    <TextBlock x:Name="ConnectionStatusText" Grid.Column="1" FontSize="11"
+                                               FontFamily="{StaticResource NeoMonoFontFamily}" TextTrimming="CharacterEllipsis" />
+                                </Grid>
+                                <Button Grid.Column="1" HorizontalAlignment="Right" Background="Transparent"
+                                        Padding="4" BorderThickness="0" Click="DisconnectButton_Click"
+                                        ToolTipService.ToolTip="Disconnect from Server" AutomationProperties.Name="Disconnect from Server">
+                                    <FontIcon Glyph="&#xE7E8;" FontSize="12" />
+                                </Button>
+                                <Grid Grid.Row="1" ColumnSpacing="5" VerticalAlignment="Center">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Ellipse x:Name="BottomVoiceDot" Width="7" Height="7" />
+                                    <TextBlock x:Name="BottomChannelNameText" Grid.Column="1" FontSize="11"
+                                               FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                </Grid>
+                                <Button x:Name="LatencyPillButton" Grid.Row="1" Grid.Column="1" Padding="3,2"
+                                        Background="Transparent" BorderThickness="0" Click="StatsButton_Click"
+                                        ToolTipService.ToolTip="View connection statistics and WebRTC QoS">
+                                    <StackPanel Orientation="Horizontal" Spacing="4">
+                                        <Ellipse x:Name="HeaderLatencyDot" Width="6" Height="6" />
+                                        <TextBlock x:Name="HeaderLatencyText" FontSize="11" />
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+                        </Border>
+                    </Grid>
 
                     <Border x:Name="SplitDivider"
                             Grid.Column="1"
@@ -469,89 +463,6 @@
                 </Grid>
             </Grid>
 
-            <!-- Row 3: Compact Active-Voice Status Strip (visible when connected) -->
-            <Border x:Name="BottomVoiceStrip"
-                    Grid.Row="3"
-                    Visibility="Collapsed"
-                    Padding="14,7"
-                    Background="{ThemeResource NeoHeaderBackgroundBrush}"
-                    BorderThickness="0,1,0,0"
-                    BorderBrush="{ThemeResource NeoSubtleBorderBrush}">
-                <Grid ColumnSpacing="12">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-
-                    <!-- Active Voice Channel Status -->
-                    <StackPanel Grid.Column="0"
-                                Orientation="Horizontal"
-                                Spacing="8"
-                                VerticalAlignment="Center">
-                        <Ellipse x:Name="BottomVoiceDot"
-                                 Width="8"
-                                 Height="8"
-                                 Fill="{ThemeResource NeoSystemGrayBrush}"
-                                 VerticalAlignment="Center" />
-                        <TextBlock x:Name="BottomChannelNameText"
-                                   Text="Not in a voice channel"
-                                   FontSize="12"
-                                   FontWeight="SemiBold"
-                                   Foreground="{ThemeResource NeoPrimaryTextBrush}"
-                                   VerticalAlignment="Center" />
-                        <TextBlock x:Name="VoiceStateText"
-                                   FontSize="11"
-                                   Foreground="{ThemeResource NeoSecondaryTextBrush}"
-                                   VerticalAlignment="Center" />
-                    </StackPanel>
-
-                    <!-- Spacer (no volume meter bar on main workspace per #377) -->
-                    <Border Grid.Column="1" />
-
-                    <!-- Quick Workspace & Voice Actions -->
-                    <StackPanel Grid.Column="2"
-                                Orientation="Horizontal"
-                                Spacing="6"
-                                VerticalAlignment="Center">
-                        <Button x:Name="RefreshButton"
-                                Width="30"
-                                Height="26"
-                                Padding="0"
-                                CornerRadius="7"
-                                ToolTipService.ToolTip="Refresh channels and presence"
-                                Click="RefreshButton_Click">
-                            <FontIcon Glyph="&#xE72C;" FontSize="12" />
-                        </Button>
-
-                        <Button x:Name="NewChannelButton"
-                                Width="30"
-                                Height="26"
-                                Padding="0"
-                                CornerRadius="7"
-                                ToolTipService.ToolTip="Create a new channel"
-                                Click="NewChannelButton_Click">
-                            <FontIcon Glyph="&#xE710;" FontSize="12" />
-                        </Button>
-
-                        <Button x:Name="JoinVoiceButton"
-                                Height="26"
-                                Padding="11,0"
-                                CornerRadius="13"
-                                BorderThickness="0"
-                                Click="JoinVoiceButton_Click">
-                            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                <FontIcon x:Name="JoinVoiceIcon" Glyph="&#xE717;" FontSize="12" Foreground="White" />
-                                <TextBlock x:Name="JoinVoiceText"
-                                           Text="Join Voice"
-                                           FontSize="11"
-                                           FontWeight="SemiBold"
-                                           Foreground="White" />
-                            </StackPanel>
-                        </Button>
-                    </StackPanel>
-                </Grid>
-            </Border>
         </Grid>
 
         <!-- Floating Overlays -->

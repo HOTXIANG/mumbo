@@ -619,9 +619,12 @@ public sealed class ChatUxHelpersTests
         Assert.True(HoverTimestampPolicy.ShouldReveal(isPointerOver: true, elapsedMs: 250.0));
         Assert.False(HoverTimestampPolicy.ShouldReveal(isPointerOver: true, elapsedMs: double.NaN));
 
-        Assert.Equal(360.0, HoverTimestampPolicy.ComputeMaxBubbleWidth(400.0, hardCap: 520.0), precision: 4);
-        Assert.Equal(520.0, HoverTimestampPolicy.ComputeMaxBubbleWidth(900.0, hardCap: 520.0), precision: 4);
-        Assert.Equal(520.0, HoverTimestampPolicy.ComputeMaxBubbleWidth(double.NaN, hardCap: 520.0), precision: 4);
+        // 1100 DIP window, 275 sidebar, 1 divider, 32 padding and 48 opposite spacer.
+        Assert.Equal(728.0, HoverTimestampPolicy.ComputeMaxBubbleWidth(744, hovering: false));
+        Assert.Equal(655.2, HoverTimestampPolicy.ComputeMaxBubbleWidth(744, hovering: true), precision: 4);
+        Assert.Equal(250.0, HoverTimestampPolicy.ComputeMaxBubbleWidth(300, hovering: true));
+        Assert.Equal(0.0, HoverTimestampPolicy.ComputeMaxBubbleWidth(30, hovering: true));
+        Assert.Equal(0.0, HoverTimestampPolicy.ComputeMaxBubbleWidth(double.NaN, hovering: false));
     }
 
     [Fact]

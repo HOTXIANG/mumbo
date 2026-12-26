@@ -55,7 +55,7 @@ public sealed record SenderProfileRequestedEventArgs(
 public sealed partial class MessagesPane : UserControl
 {
     private const double AutoScrollThresholdPx = 24.0;
-    private const double MaxBubbleWidth = 520.0;
+    private const double SystemCaptionMaxWidth = 520.0;
     private const double PendingThumbMaxWidth = 84.0;
     private const double PendingThumbMaxHeight = 58.0;
     private const double PendingThumbMinTapDimension = 44.0;
@@ -344,10 +344,10 @@ public sealed partial class MessagesPane : UserControl
             _attachmentBorderBrush = BrushFromArgb(0x1A, 0x00, 0x00, 0x00);
             _composerDisabledButtonBg = BrushFromArgb(0xE8, 0xEF, 0xEF, 0xF4);
             _composerDisabledButtonBorder = BrushFromArgb(0x1A, 0x00, 0x00, 0x00);
-            ComposerFadeStopTop.Color = global::Windows.UI.Color.FromArgb(0x00, 0xF5, 0xF5, 0xF7);
-            ComposerFadeStopMid.Color = global::Windows.UI.Color.FromArgb(0xBF, 0xF5, 0xF5, 0xF7);
-            ComposerFadeStopBottom.Color = global::Windows.UI.Color.FromArgb(0xF2, 0xF5, 0xF5, 0xF7);
-            _canvasRingColor = global::Windows.UI.Color.FromArgb(0xFF, 0xF5, 0xF5, 0xF7);
+            ComposerFadeStopTop.Color = global::Windows.UI.Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF);
+            ComposerFadeStopMid.Color = global::Windows.UI.Color.FromArgb(0xBF, 0xFF, 0xFF, 0xFF);
+            ComposerFadeStopBottom.Color = global::Windows.UI.Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF);
+            _canvasRingColor = global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF);
         }
         else
         {
@@ -377,10 +377,10 @@ public sealed partial class MessagesPane : UserControl
             _attachmentBorderBrush = BrushFromArgb(0x24, 0xFF, 0xFF, 0xFF);
             _composerDisabledButtonBg = BrushFromArgb(0xCC, 0x2C, 0x2C, 0x30);
             _composerDisabledButtonBorder = BrushFromArgb(0x24, 0xFF, 0xFF, 0xFF);
-            ComposerFadeStopTop.Color = global::Windows.UI.Color.FromArgb(0x00, 0x16, 0x16, 0x18);
-            ComposerFadeStopMid.Color = global::Windows.UI.Color.FromArgb(0xBF, 0x16, 0x16, 0x18);
-            ComposerFadeStopBottom.Color = global::Windows.UI.Color.FromArgb(0xF2, 0x16, 0x16, 0x18);
-            _canvasRingColor = global::Windows.UI.Color.FromArgb(0xFF, 0x16, 0x16, 0x18);
+            ComposerFadeStopTop.Color = global::Windows.UI.Color.FromArgb(0x00, 0x1E, 0x1E, 0x1E);
+            ComposerFadeStopMid.Color = global::Windows.UI.Color.FromArgb(0xBF, 0x1E, 0x1E, 0x1E);
+            ComposerFadeStopBottom.Color = global::Windows.UI.Color.FromArgb(0xF2, 0x1E, 0x1E, 0x1E);
+            _canvasRingColor = global::Windows.UI.Color.FromArgb(0xFF, 0x1E, 0x1E, 0x1E);
         }
 
         _whiteBrush = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF);
@@ -1039,9 +1039,9 @@ public sealed partial class MessagesPane : UserControl
             FontSize = 10,
             FontFamily = _monoFontFamily,
             Foreground = _tertiaryTextBrush,
-            VerticalAlignment = VerticalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
             Opacity = 0.0,
-            Margin = new Thickness(8, 0, 8, 0),
+            Margin = new Thickness(5, 0, 5, 6),
             IsHitTestVisible = false,
             RenderTransform = timestampTransform,
         };
@@ -1075,20 +1075,28 @@ public sealed partial class MessagesPane : UserControl
             rowGrid.Children.Add(hoverTimestamp);
         }
 
-        rowGrid.SizeChanged += (_, args) =>
+        bool hovering = false;
+        void ResizeBubble(double rowWidth)
         {
-            if (args.NewSize.Width <= 0)
+            if (rowWidth > 0)
             {
-                return;
+                contentStack.MaxWidth = HoverTimestampPolicy.ComputeMaxBubbleWidth(rowWidth, hovering);
             }
+        }
 
-            double capped = HoverTimestampPolicy.ComputeMaxBubbleWidth(args.NewSize.Width, MaxBubbleWidth);
-            contentStack.MaxWidth = capped;
+        // Bound the Auto column on its first measure, before the row has an ActualWidth.
+        ResizeBubble(Math.Max(180, MessagesListPanel.ActualWidth - 48));
+        rowGrid.SizeChanged += (_, args) => ResizeBubble(args.NewSize.Width);
+        rowGrid.PointerEntered += (_, _) =>
+        {
+            hovering = true;
+            ResizeBubble(rowGrid.ActualWidth);
+            ScheduleHoverTimestampReveal(hoverTimestamp);
         };
-
-        rowGrid.PointerEntered += (_, _) => ScheduleHoverTimestampReveal(hoverTimestamp);
         rowGrid.PointerExited += (_, _) =>
         {
+            hovering = false;
+            ResizeBubble(rowGrid.ActualWidth);
             if (ReferenceEquals(_pendingHoverTimestamp, hoverTimestamp))
             {
                 CancelPendingHoverTimestamp();
@@ -1243,7 +1251,6 @@ public sealed partial class MessagesPane : UserControl
             return new Border
             {
                 HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-                MaxWidth = MaxBubbleWidth,
                 CornerRadius = new CornerRadius(radii.TopLeft, radii.TopRight, radii.BottomRight, radii.BottomLeft),
                 Padding = new Thickness(14, 8, 14, 8),
                 Margin = tailOnRight
@@ -1277,7 +1284,6 @@ public sealed partial class MessagesPane : UserControl
         var container = new Grid
         {
             HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-            MaxWidth = MaxBubbleWidth + tailGutter,
         };
         container.Children.Add(tailPath);
         container.Children.Add(bodyPadding);
@@ -1926,7 +1932,7 @@ public sealed partial class MessagesPane : UserControl
         return new Border
         {
             HorizontalAlignment = HorizontalAlignment.Center,
-            MaxWidth = MaxBubbleWidth,
+            MaxWidth = SystemCaptionMaxWidth,
             CornerRadius = new CornerRadius(14),
             Padding = new Thickness(13, 5, 13, 5),
             Margin = new Thickness(0, 6, 0, 6),

@@ -1059,16 +1059,20 @@ public static class HoverTimestampPolicy
     public static bool ShouldReveal(bool isPointerOver, double elapsedMs) =>
         isPointerOver && double.IsFinite(elapsedMs) && elapsedMs >= DwellMilliseconds;
 
-    /// <summary>Caps bubble width at <c>90%</c> of available row width (and <paramref name="hardCap"/>).</summary>
-    public static double ComputeMaxBubbleWidth(double availableRowWidth, double hardCap = 520.0)
+    /// <summary>The row already excludes timeline padding and the 48 DIP opposite spacer.
+    /// The stack includes the tail. Leave 16 DIP for the outer inset and reserve
+    /// enough space for a short timestamp even in a narrow split view.</summary>
+    public static double ComputeMaxBubbleWidth(double availableRowWidth, bool hovering)
     {
-        double safeCap = double.IsFinite(hardCap) && hardCap > 0.0 ? hardCap : 520.0;
-        if (!double.IsFinite(availableRowWidth) || availableRowWidth <= 0.0)
+        if (!double.IsFinite(availableRowWidth) || availableRowWidth <= 0)
         {
-            return safeCap;
+            return 0;
         }
 
-        return Math.Max(0.0, Math.Min(safeCap, availableRowWidth * MaxBubbleWidthFactor));
+        double normal = Math.Max(0, availableRowWidth - 16);
+        return hovering
+            ? Math.Max(0, Math.Min(normal * MaxBubbleWidthFactor, availableRowWidth - 50))
+            : normal;
     }
 }
 

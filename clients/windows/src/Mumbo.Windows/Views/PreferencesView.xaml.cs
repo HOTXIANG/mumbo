@@ -2602,6 +2602,11 @@ public sealed partial class PreferencesView : UserControl
         Brush accentBrush = ResolveBrush("PrefAccentBlueBrush", BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF));
         Brush mutedBrush = ResolveBrush("PrefSecondaryTextBrush", BrushFromArgb(0xA6, 0x8E, 0x8E, 0x93));
 
+        if (isSelected)
+        {
+            PreferencesTitle.Text = label.Text;
+        }
+
         button.Background = isSelected ? selectedBg : TransparentBrush;
         button.BorderBrush = isSelected ? selectedBorder : TransparentBrush;
         icon.Foreground = isSelected ? accentBrush : mutedBrush;

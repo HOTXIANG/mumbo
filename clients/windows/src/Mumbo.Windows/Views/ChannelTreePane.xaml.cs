@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text;
 using Microsoft.UI;
 using Microsoft.UI.Text;
@@ -61,41 +60,51 @@ public sealed class ParticipantProfileRequestedEventArgs(
 /// </summary>
 public sealed partial class ChannelTreePane : UserControl
 {
-    private const double DesktopIndentUnit = 12.0;
+    private const double DesktopIndentUnit = 14.0;
     private const double ParticipantExtraIndent = 18.0;
     private const int MaxVisualIndentDepth = 6;
     private const double RowCornerRadius = 12.0;
-    private const double RowMinHeight = 24.0;
+    private const double RowMinHeight = 32.0;
 
     // NeoMumble Apple HIG Dark semantic palette (ARGB)
-    private static readonly SolidColorBrush BrushGreen = BrushFromArgb(0xFF, 0x30, 0xD1, 0x58);
+    private static readonly SolidColorBrush BrushGreenLight = BrushFromArgb(0xFF, 0, 0x83, 0x45);
+    private SolidColorBrush BrushGreen => ActualTheme == ElementTheme.Light ? BrushGreenLight : BrushGreenDark;
+    private static readonly SolidColorBrush BrushGreenDark = BrushFromArgb(0xFF, 0x30, 0xD1, 0x58);
     private static readonly SolidColorBrush BrushYellow = BrushFromArgb(0xFF, 0xFF, 0xD6, 0x0A);
     private static readonly SolidColorBrush BrushOrange = BrushFromArgb(0xFF, 0xFF, 0x9F, 0x0A);
     private static readonly SolidColorBrush BrushRed = BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A);
     private static readonly SolidColorBrush BrushLiveRed = BrushFromArgb(0xFF, 0xEB, 0x38, 0x45);
     private static readonly SolidColorBrush BrushBlue = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushIndigo = BrushFromArgb(0xFF, 0x5E, 0x5C, 0xE6);
-    private static readonly SolidColorBrush BrushPrimaryText = BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7);
-    private static readonly SolidColorBrush BrushMuted = BrushFromArgb(0xFF, 0x8E, 0x8E, 0x93);
+    private static readonly SolidColorBrush BrushPrimaryTextLight = BrushFromArgb(0xFF, 0x19, 0x19, 0x1B);
+    private SolidColorBrush BrushPrimaryText => ActualTheme == ElementTheme.Light ? BrushPrimaryTextLight : BrushPrimaryTextDark;
+    private static readonly SolidColorBrush BrushPrimaryTextDark = BrushFromArgb(0xFF, 0xEC, 0xEC, 0xEF);
+    private static readonly SolidColorBrush BrushMutedLight = BrushFromArgb(0xFF, 0x68, 0x68, 0x70);
+    private SolidColorBrush BrushMuted => ActualTheme == ElementTheme.Light ? BrushMutedLight : BrushMutedDark;
+    private static readonly SolidColorBrush BrushMutedDark = BrushFromArgb(0xFF, 0x8E, 0x8E, 0x93);
 
     // Tinted glass pill surfaces matching NeoMumble TintedGlassRowModifier
-    private static readonly SolidColorBrush BrushIdleRowBg = BrushFromArgb(0x18, 0xFF, 0xFF, 0xFF);
-    private static readonly SolidColorBrush BrushIdleRowBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
-    private static readonly SolidColorBrush BrushActiveChannelBg = BrushFromArgb(0x2E, 0x30, 0xD1, 0x58);
-    private static readonly SolidColorBrush BrushActiveChannelBorder = BrushFromArgb(0x80, 0x30, 0xD1, 0x58);
-    private static readonly SolidColorBrush BrushSelectedChannelBg = BrushFromArgb(0x2E, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush BrushIdleRowBgLight = BrushFromArgb(0xED, 0xFF, 0xFF, 0xFF);
+    private SolidColorBrush BrushIdleRowBg => ActualTheme == ElementTheme.Light ? BrushIdleRowBgLight : BrushIdleRowBgDark;
+    private static readonly SolidColorBrush BrushIdleRowBgDark = BrushFromArgb(0x18, 0xFF, 0xFF, 0xFF);
+    private static readonly SolidColorBrush BrushIdleRowBorderLight = BrushFromArgb(0x19, 0, 0, 0);
+    private SolidColorBrush BrushIdleRowBorder => ActualTheme == ElementTheme.Light ? BrushIdleRowBorderLight : BrushIdleRowBorderDark;
+    private static readonly SolidColorBrush BrushIdleRowBorderDark = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
+    private static readonly SolidColorBrush BrushSelectedChannelBgLight = BrushFromArgb(0xFF, 0xB1, 0xDF, 0xFF);
+    private SolidColorBrush BrushSelectedChannelBg => ActualTheme == ElementTheme.Light ? BrushSelectedChannelBgLight : BrushSelectedChannelBgDark;
+    private static readonly SolidColorBrush BrushSelectedChannelBgDark = BrushFromArgb(0x2E, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushSelectedChannelBorder = BrushFromArgb(0x73, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushSwitchingChannelBg = BrushFromArgb(0x24, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushSwitchingChannelBorder = BrushFromArgb(0x80, 0x0A, 0x84, 0xFF);
 
-    private static readonly SolidColorBrush BrushLocalUserBg = BrushFromArgb(0x2E, 0x5E, 0x5C, 0xE6);
-    private static readonly SolidColorBrush BrushLocalUserBorder = BrushFromArgb(0x66, 0x5E, 0x5C, 0xE6);
     private static readonly SolidColorBrush BrushDropTargetBgDark = BrushFromArgb(0x28, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushDropTargetBorderDark = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushDropTargetBgLight = BrushFromArgb(0x24, 0x00, 0x7A, 0xFF);
     private static readonly SolidColorBrush BrushDropTargetBorderLight = BrushFromArgb(0xFF, 0x00, 0x7A, 0xFF);
 
-    private static readonly SolidColorBrush BrushPillBg = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
+    private static readonly SolidColorBrush BrushPillBgLight = BrushFromArgb(0x16, 0, 0, 0);
+    private SolidColorBrush BrushPillBg => ActualTheme == ElementTheme.Light ? BrushPillBgLight : BrushPillBgDark;
+    private static readonly SolidColorBrush BrushPillBgDark = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
     private static readonly SolidColorBrush BrushWhite = new(Colors.White);
     private static readonly SolidColorBrush BrushTransparent = new(Colors.Transparent);
     private static readonly global::Windows.UI.Color ColorSpeakingGlowDark = global::Windows.UI.Color.FromArgb(0xB8, 0x30, 0xD1, 0x58);
@@ -152,20 +161,14 @@ public sealed partial class ChannelTreePane : UserControl
     private void ApplyTreeEdgeThemeColor()
     {
         TreeEdgeOverlay.EdgeColor = ActualTheme == ElementTheme.Light
-            ? global::Windows.UI.Color.FromArgb(0xFF, 0xF5, 0xF5, 0xF7)
-            : global::Windows.UI.Color.FromArgb(0xFF, 0x1E, 0x1E, 0x22);
+            ? global::Windows.UI.Color.FromArgb(0xFF, 0xEC, 0xEC, 0xEF)
+            : global::Windows.UI.Color.FromArgb(0xFF, 0x25, 0x25, 0x27);
     }
 
     private SolidColorBrush GetSelfAccentBrush(bool isLight)
     {
         var rgb = MumboAccentPalette.GetSelfAccent(isLight);
         return BrushFromArgb(0xFF, rgb.R, rgb.G, rgb.B);
-    }
-
-    private SolidColorBrush GetSelfTagBgBrush(bool isLight)
-    {
-        var rgb = MumboAccentPalette.GetSelfAccent(isLight);
-        return BrushFromArgb(isLight ? (byte)0x20 : (byte)0x28, rgb.R, rgb.G, rgb.B);
     }
 
     private SolidColorBrush GetUnreadBadgeRedBrush(bool isLight)
@@ -747,7 +750,7 @@ public sealed partial class ChannelTreePane : UserControl
             AppendFilteredNode(root, depth: 0, query, isFiltering, ref visibleChannelCount);
         }
 
-        ChannelCountText.Text = visibleChannelCount.ToString(CultureInfo.InvariantCulture);
+        AutomationProperties.SetName(TreeScrollViewer, $"Channels ({visibleChannelCount})");
         UpdateEmptyState(visibleChannelCount);
     }
 
@@ -892,12 +895,12 @@ public sealed partial class ChannelTreePane : UserControl
         double leftIndent = Math.Min(depth, MaxVisualIndentDepth) * DesktopIndentUnit;
 
         SolidColorBrush normalBg = isActive
-            ? BrushActiveChannelBg
+            ? BrushSelectedChannelBg
             : (isSwitching
                 ? BrushSwitchingChannelBg
                 : (isSelected ? BrushSelectedChannelBg : BrushIdleRowBg));
         SolidColorBrush normalBorder = isActive
-            ? BrushActiveChannelBorder
+            ? BrushSelectedChannelBorder
             : (isSwitching
                 ? BrushSwitchingChannelBorder
                 : (isSelected ? BrushSelectedChannelBorder : BrushIdleRowBorder));
@@ -905,8 +908,7 @@ public sealed partial class ChannelTreePane : UserControl
 
         var card = new Border
         {
-            Margin = new Thickness(leftIndent, 0, 0, 0),
-            Padding = new Thickness(8, 4, 8, 4),
+            Padding = new Thickness(8 + leftIndent, 4, 8, 4),
             MinHeight = RowMinHeight,
             CornerRadius = new CornerRadius(RowCornerRadius),
             Background = normalBg,
@@ -1557,24 +1559,7 @@ public sealed partial class ChannelTreePane : UserControl
             namePanel.Children.Add(noteIcon);
         }
 
-        if (participant.IsLocal)
-        {
-            namePanel.Children.Add(new Border
-            {
-                Padding = new Thickness(5, 0, 5, 1),
-                CornerRadius = new CornerRadius(6),
-                Background = GetSelfTagBgBrush(isLight),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = "you",
-                    FontSize = 9,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = GetSelfAccentBrush(isLight),
-                },
-            });
-        }
-        else if (Math.Abs(participant.LocalVolume - ParticipantAudioPreference.DefaultVolume) > 0.01)
+        if (!participant.IsLocal && Math.Abs(participant.LocalVolume - ParticipantAudioPreference.DefaultVolume) > 0.01)
         {
             namePanel.Children.Add(new Border
             {
@@ -1902,17 +1887,8 @@ public sealed partial class ChannelTreePane : UserControl
         ParticipantState participant,
         bool speaking)
     {
-        // NeoMumble v3: ZERO full-row green background/border. Preserve subtle indigo tint on local row only when NOT speaking.
-        if (participant.IsLocal && !speaking)
-        {
-            visual.RowBorder.Background = BrushLocalUserBg;
-            visual.RowBorder.BorderBrush = BrushLocalUserBorder;
-        }
-        else
-        {
-            visual.RowBorder.Background = BrushTransparent;
-            visual.RowBorder.BorderBrush = BrushTransparent;
-        }
+        visual.RowBorder.Background = BrushTransparent;
+        visual.RowBorder.BorderBrush = BrushTransparent;
 
         if (_animationsEnabled)
         {
