@@ -1551,3 +1551,458 @@ func TestListDirectConversationsInboxAuthEnrichmentAndPrivacy(t *testing.T) {
 		}
 	}
 }
+
+func TestTypingRegistry_TTLPruningBoundsAndPairIndependence(t *testing.T) {
+	var nilReg *typingRegistry
+	if exp, changed := nilReg.setChannelTyping("c1", "alice", true, time.Now()); exp != nil || changed {
+		t.Fatalf("nil registry setChannelTyping = (%v, %v), want (nil, false)", exp, changed)
+	}
+	if nilReg.clearChannelTyping("c1", "alice") || nilReg.clearDirectTyping("alice", "bob") {
+		t.Fatal("nil registry clear must return false")
+	}
+
+	reg := newTypingRegistry()
+	base := time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC)
+	reg.now = func() time.Time { return base }
+
+	// Channel start, refresh, duplicate stop.
+	exp1, changed := reg.setChannelTyping("ch1", "alice", true, base)
+	if !changed || exp1 == nil || !exp1.Equal(base.Add(defaultTypingTTL)) {
+		t.Fatalf("unexpected channel start: exp=%v changed=%v", exp1, changed)
+	}
+	exp2, changed := reg.setChannelTyping("ch1", "alice", true, base.Add(2*time.Second))
+	if !changed || exp2 == nil || !exp2.Equal(base.Add(2*time.Second+defaultTypingTTL)) {
+		t.Fatalf("unexpected channel refresh: exp=%v changed=%v", exp2, changed)
+	}
+	if exp, changed := reg.setChannelTyping("ch1", "alice", false, base.Add(3*time.Second)); exp != nil || !changed {
+		t.Fatalf("expected active stop to report changed=true, exp=nil; got exp=%v changed=%v", exp, changed)
+	}
+	if exp, changed := reg.setChannelTyping("ch1", "alice", false, base.Add(3*time.Second)); exp != nil || changed {
+		t.Fatalf("expected duplicate stop to report changed=false; got exp=%v changed=%v", exp, changed)
+	}
+
+	// Expired entry reports changed=false on stop/clear.
+	if _, changed := reg.setChannelTyping("ch1", "bob", true, base); !changed {
+		t.Fatal("expected bob start changed=true")
+	}
+	if exp, changed := reg.setChannelTyping("ch1", "bob", false, base.Add(defaultTypingTTL)); exp != nil || changed {
+		t.Fatalf("expected expired stop changed=false, got exp=%v changed=%v", exp, changed)
+	}
+
+	// Symmetric DM pair key keeps alice and bob independent.
+	if _, changed := reg.setDirectTyping("alice", "bob", true, base); !changed {
+		t.Fatal("expected alice->bob start changed=true")
+	}
+	if _, changed := reg.setDirectTyping("bob", "alice", true, base); !changed {
+		t.Fatal("expected bob->alice start changed=true")
+	}
+	if !reg.clearDirectTyping("alice", "bob") {
+		t.Fatal("expected clearDirectTyping(alice, bob) = true")
+	}
+	if reg.clearDirectTyping("alice", "bob") {
+		t.Fatal("expected duplicate clearDirectTyping(alice, bob) = false")
+	}
+	if !reg.clearDirectTyping("bob", "alice") {
+		t.Fatal("clearing alice must not clear bob in same DM pair")
+	}
+
+	// Self DM typing is ignored.
+	if exp, changed := reg.setDirectTyping("alice", "alice", true, base); exp != nil || changed {
+		t.Fatalf("expected self DM typing ignored, got (%v, %v)", exp, changed)
+	}
+
+	// Bounded bucket cap refuses extra active buckets after lazy pruning.
+	capped := newTypingRegistry()
+	capped.maxBuckets = 2
+	capped.maxEntriesPerBucket = 1
+	if _, changed := capped.setChannelTyping("c1", "u1", true, base); !changed {
+		t.Fatal("c1/u1 should succeed")
+	}
+	if _, changed := capped.setChannelTyping("c1", "u2", true, base); changed {
+		t.Fatal("c1/u2 should fail at maxEntriesPerBucket=1")
+	}
+	if _, changed := capped.setChannelTyping("c2", "u1", true, base); !changed {
+		t.Fatal("c2/u1 should succeed")
+	}
+	if _, changed := capped.setChannelTyping("c3", "u1", true, base); changed {
+		t.Fatal("c3/u1 should fail at maxBuckets=2 while c1 and c2 are active")
+	}
+	// After TTL elapses, lazy pruning frees buckets so c3 succeeds.
+	if _, changed := capped.setChannelTyping("c3", "u1", true, base.Add(defaultTypingTTL+time.Second)); !changed {
+		t.Fatal("c3/u1 should succeed after expired buckets are pruned")
+	}
+}
+
+func TestTypingEndpoints_ValidationAuthProfileRateLimitAndPrivacy(t *testing.T) {
+	ctx := context.Background()
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	cfg := config.Config{
+		ListenAddr:       ":0",
+		LiveKitURL:       "ws://localhost:7880",
+		LiveKitAPIKey:    "devkey",
+		LiveKitAPISecret: "secret-test-key",
+		ServerName:       "Mumbo",
+		ServerVersion:    "0.1.0",
+		ProtocolVersion:  "1",
+		TokenTTL:         time.Hour,
+	}
+	chStore := channel.NewStore()
+	ch, err := chStore.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "General"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewPublicEventHub(64)
+	evLog := events.NewLog(128)
+	auditStore := audit.NewMemoryStore()
+	polStore := policy.NewMemoryStore()
+	profStore := profile.NewMemoryProfileStore()
+	presTracker := presence.NewTracker()
+	userStore := users.NewMemoryStore()
+
+	// Seed profile precedence: alice has profile (with avatar), bob has presence only, carol has user record only.
+	aliceName := "Alice Profile"
+	if _, err := profStore.Patch(ctx, "alice", profile.PatchInput{DisplayName: &aliceName}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := profStore.SetAvatarMeta(ctx, "alice", profile.AvatarMeta{
+		UserID:      "alice",
+		ContentType: "image/png",
+		ETag:        "etag-alice-typing",
+		SizeBytes:   16,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	presTracker.ApplyWebhookEvent("participant_joined", ch.RoomName(), "bob", "Bob Presence")
+	carolUser, err := userStore.Create(ctx, users.CreateInput{
+		Identity:    "carol",
+		DisplayName: "Carol User",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewHandlerWithOptions(
+		cfg, chStore, minter, minter, logger,
+		WithPublicEventHub(hub),
+		WithEventLog(evLog),
+		WithAuditStore(auditStore),
+		WithPolicyStore(polStore),
+		WithProfileStore(profStore),
+		WithPresenceTracker(presTracker),
+		WithUserStore(userStore),
+		WithMessageStore(message.NewMemoryStore()),
+	)
+	aliceAuth := mintBearerForTest(t, minter, "alice", ch.RoomName())
+	bobAuth := mintBearerForTest(t, minter, "bob", ch.RoomName())
+	carolAuth := mintBearerForTest(t, minter, carolUser.Identity, ch.RoomName())
+
+	_, _, pubSub := hub.subscribeWithReplayForIdentity(0, 32, []string{PublicEventTypingUpdated}, "")
+	defer pubSub.close()
+	_, _, aliceSub := hub.subscribeWithReplayForIdentity(0, 32, []string{PublicEventTypingUpdated}, "alice")
+	defer aliceSub.close()
+	_, _, bobSub := hub.subscribeWithReplayForIdentity(0, 32, []string{PublicEventTypingUpdated}, "bob")
+	defer bobSub.close()
+
+	// Channel typing: 404 missing channel, 401 unauth, 400 malformed/unknown/multi-object JSON.
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/channels/missing/typing", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("missing channel status=%d want 404", w.Code)
+	}
+
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+ch.ID+"/typing", nil))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth channel typing status=%d want 401", w.Code)
+	}
+
+	for _, badBody := range []string{`{"unknown":true}`, `{bad`, `{}{}`} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+ch.ID+"/typing", strings.NewReader(badBody))
+		req.Header.Set("Authorization", aliceAuth)
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("bad body %q status=%d want 400", badBody, w.Code)
+		}
+	}
+
+	// Default is_typing=true on empty body and {}.
+	for _, body := range []string{"", `{}`} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+ch.ID+"/typing", strings.NewReader(body))
+		req.Header.Set("Authorization", aliceAuth)
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("channel typing body=%q status=%d body=%s", body, w.Code, w.Body.String())
+		}
+		var resp typingStatusResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Scope != "channel" || resp.ChannelID != ch.ID || resp.Identity != "alice" || !resp.IsTyping || resp.ExpiresAt == nil {
+			t.Fatalf("unexpected channel typing response: %+v", resp)
+		}
+		ev := <-pubSub.events
+		if ev.ID != 0 || ev.Typing == nil || ev.Typing.DisplayName != "Alice Profile" || !ev.Typing.HasAvatar || ev.Typing.AvatarETag != "etag-alice-typing" {
+			t.Fatalf("unexpected alice channel typing event: %+v", ev)
+		}
+	}
+
+	// Profile precedence: bob -> presence, carol -> users.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+ch.ID+"/typing", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", bobAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("bob typing status=%d", w.Code)
+	}
+	bobEv := <-pubSub.events
+	if bobEv.Typing == nil || bobEv.Typing.DisplayName != "Bob Presence" || bobEv.Typing.HasAvatar || bobEv.Typing.AvatarETag != "" {
+		t.Fatalf("unexpected bob typing event enrichment: %+v", bobEv)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+ch.ID+"/typing", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", carolAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("carol typing status=%d", w.Code)
+	}
+	carolEv := <-pubSub.events
+	if carolEv.Typing == nil || carolEv.Typing.DisplayName != "Carol User" || carolEv.Typing.HasAvatar || carolEv.Typing.AvatarETag != "" {
+		t.Fatalf("unexpected carol typing event enrichment: %+v", carolEv)
+	}
+
+	// Explicit false stop emits event without expires_at; duplicate false does NOT emit.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+ch.ID+"/typing", strings.NewReader(`{"is_typing":false}`))
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("alice stop status=%d", w.Code)
+	}
+	if strings.Contains(w.Body.String(), "expires_at") {
+		t.Fatalf("stop response must omit expires_at: %s", w.Body.String())
+	}
+	stopEv := <-pubSub.events
+	if stopEv.Typing == nil || stopEv.Typing.IsTyping || stopEv.Typing.ExpiresAt != nil {
+		t.Fatalf("unexpected stop event: %+v", stopEv)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+ch.ID+"/typing", strings.NewReader(`{"is_typing":false}`))
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("alice duplicate stop status=%d", w.Code)
+	}
+	select {
+	case dupEv := <-pubSub.events:
+		t.Fatalf("duplicate stop emitted spurious SSE event: %+v", dupEv)
+	default:
+	}
+
+	// Default 60/min allows 3s heartbeats + stop comfortably (25 requests -> all 200).
+	for i := 0; i < 25; i++ {
+		req = httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+ch.ID+"/typing", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", aliceAuth)
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("default 60/min failed on request %d: status=%d", i, w.Code)
+		}
+	}
+
+	// Direct typing: Cache-Control: no-store, 401, 400 self-DM, 403 spoofed/third-party.
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/direct-messages/bob/typing", nil))
+	if w.Code != http.StatusUnauthorized || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unauth DM typing code=%d cache=%q", w.Code, w.Header().Get("Cache-Control"))
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/direct-messages/alice/typing", nil)
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("self DM typing code=%d cache=%q body=%s", w.Code, w.Header().Get("Cache-Control"), w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/direct-messages/bob/typing?peer=charlie", nil)
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("third-party DM typing code=%d cache=%q", w.Code, w.Header().Get("Cache-Control"))
+	}
+
+	// Drain earlier channel typing events before testing private DM typing delivery.
+	for _, sub := range []*publicEventSub{aliceSub, bobSub} {
+		for {
+			select {
+			case <-sub.events:
+			default:
+				goto drained
+			}
+		}
+	drained:
+	}
+
+	// Valid DM typing -> delivered to alice & bob only, zero logging.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/direct-messages/bob/typing", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("valid DM typing code=%d cache=%q body=%s", w.Code, w.Header().Get("Cache-Control"), w.Body.String())
+	}
+	var dmResp typingStatusResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &dmResp); err != nil {
+		t.Fatal(err)
+	}
+	if dmResp.Scope != "direct" || dmResp.PeerIdentity != "bob" || dmResp.Identity != "alice" || !dmResp.IsTyping || dmResp.ExpiresAt == nil {
+		t.Fatalf("unexpected DM typing response: %+v", dmResp)
+	}
+	select {
+	case ev := <-bobSub.events:
+		if ev.ID != 0 || ev.Typing == nil || ev.Typing.Scope != "direct" || ev.Typing.PeerIdentity != "bob" {
+			t.Fatalf("unexpected bob DM typing event: %+v", ev)
+		}
+	default:
+		t.Fatal("expected bob to receive DM typing event")
+	}
+	select {
+	case ev := <-aliceSub.events:
+		if ev.ID != 0 || ev.Typing == nil || ev.Typing.Scope != "direct" {
+			t.Fatalf("unexpected alice DM typing event: %+v", ev)
+		}
+	default:
+		t.Fatal("expected alice to receive DM typing event")
+	}
+
+	// Policy block -> 403 on both channel and DM typing.
+	if _, err := polStore.CreateBan(ctx, policy.CreateBanInput{
+		Identity: "banned-user",
+		Reason:   "spam",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bannedAuth := mintBearerForTest(t, minter, "banned-user", ch.RoomName())
+	for _, targetURL := range []string{"/api/v1/channels/" + ch.ID + "/typing", "/api/v1/direct-messages/bob/typing"} {
+		req = httptest.NewRequest(http.MethodPost, targetURL, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", bannedAuth)
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("banned typing %s status=%d want 403", targetURL, w.Code)
+		}
+	}
+
+	// Zero DM typing leakage in eventLog, auditStore, or handler slog output
+	// (loggingMiddleware emits generic msg="http request" access lines and is out of scope).
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		if line == "" || strings.Contains(line, `msg="http request"`) {
+			continue
+		}
+		if strings.Contains(line, "direct_typing") || strings.Contains(line, "typing_updated") || strings.Contains(line, "bob") || strings.Contains(line, "alice") || strings.Contains(line, "is_typing") {
+			t.Fatalf("slog leaked DM typing details: %s", line)
+		}
+	}
+	if strings.Contains(logBuf.String(), "direct_typing") || strings.Contains(logBuf.String(), "typing_updated") || strings.Contains(logBuf.String(), "is_typing") {
+		t.Fatalf("slog leaked DM typing state: %s", logBuf.String())
+	}
+	for _, entry := range evLog.List("", 200) {
+		raw, _ := json.Marshal(entry)
+		if strings.Contains(string(raw), "typing") {
+			t.Fatalf("eventLog leaked typing details: %s", raw)
+		}
+	}
+	auditPage, err := auditStore.Query(ctx, audit.Query{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range auditPage.Entries {
+		raw, _ := json.Marshal(entry)
+		if strings.Contains(string(raw), "typing") {
+			t.Fatalf("auditStore leaked typing details: %s", raw)
+		}
+	}
+}
+
+func TestTypingRateLimiter_OverrideAndDisable(t *testing.T) {
+	newServer := func(limit int) (http.Handler, *channel.Channel, *livekit.Minter, *bytes.Buffer, *events.Log) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		cfg := config.Config{
+			ListenAddr:       ":0",
+			LiveKitURL:       "ws://localhost:7880",
+			LiveKitAPIKey:    "devkey",
+			LiveKitAPISecret: "secret-test-key",
+			ServerName:       "Mumbo",
+			ServerVersion:    "0.1.0",
+			ProtocolVersion:  "1",
+			TokenTTL:         time.Hour,
+		}
+		chStore := channel.NewStore()
+		ch, err := chStore.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "RL"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evLog := events.NewLog(64)
+		h := NewHandlerWithOptions(cfg, chStore, minter, minter, logger,
+			WithEventLog(evLog),
+			WithTypingRateLimiter(limit),
+		)
+		return h, &ch, minter, &logBuf, evLog
+	}
+
+	// Tight limit returns 429 + Retry-After, and DM rate limit writes zero logs.
+	h, ch, minter, logBuf, evLog := newServer(2)
+	aliceAuth := mintBearerForTest(t, minter, "alice", ch.RoomName())
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/direct-messages/bob/typing", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", aliceAuth)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("DM typing #%d status=%d want 200", i+1, w.Code)
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/direct-messages/bob/typing", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", aliceAuth)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 + Retry-After on DM typing, got status=%d Retry-After=%q", w.Code, w.Header().Get("Retry-After"))
+	}
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		if line == "" || strings.Contains(line, `msg="http request"`) {
+			continue
+		}
+		t.Fatalf("DM typing rate limit leaked handler log: %s", line)
+	}
+	if strings.Contains(logBuf.String(), "rate_limit") || strings.Contains(logBuf.String(), "direct_typing") || strings.Contains(logBuf.String(), "is_typing") || len(evLog.List("", 50)) != 0 {
+		t.Fatalf("DM typing rate limit leaked logs: slog=%q events=%v", logBuf.String(), evLog.List("", 50))
+	}
+
+	// Non-positive disables limiting.
+	hDisabled, ch2, minter2, _, _ := newServer(0)
+	bobAuth := mintBearerForTest(t, minter2, "bob", ch2.RoomName())
+	for i := 0; i < 10; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/channels/"+ch2.ID+"/typing", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", bobAuth)
+		w := httptest.NewRecorder()
+		hDisabled.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("disabled limiter failed on req %d: status=%d", i, w.Code)
+		}
+	}
+}
