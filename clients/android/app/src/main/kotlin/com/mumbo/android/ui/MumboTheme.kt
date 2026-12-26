@@ -1,7 +1,7 @@
 package com.mumbo.android.ui
 
+import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
@@ -9,13 +9,33 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mumbo.feature.channels.ui.LiquidGlassTier
 import com.mumbo.feature.channels.ui.LocalNeoMumblePalette
+import com.mumbo.feature.channels.ui.LocalReducedTransparency
 import com.mumbo.feature.channels.ui.NeoMumbleTokens
+import com.mumbo.feature.channels.ui.resolveLiquidGlassTier
+import ui.feice.mochi.anim.mochiReduceMotion
+import ui.feice.mochi.shape.MochiCapsule
+import ui.feice.mochi.shape.MochiRoundedRectangle
+import ui.feice.mochi.theme.MochiColorScheme
+import ui.feice.mochi.theme.MochiGlass
+import ui.feice.mochi.theme.MochiGlassStyle
+import ui.feice.mochi.theme.MochiHostTheme
+import ui.feice.mochi.theme.MochiMaterials
+import ui.feice.mochi.theme.MochiScrollEdge
+import ui.feice.mochi.theme.MochiShadows
+import ui.feice.mochi.theme.MochiShapes
+import ui.feice.mochi.theme.MochiTopBarStyle
+import ui.feice.mochi.theme.darkColorScheme as mochiDarkColorScheme
+import ui.feice.mochi.theme.defaultTextStyles
+import ui.feice.mochi.theme.lightColorScheme as mochiLightColorScheme
+import ui.feice.mochi.theme.mochiGlassMaterials
 
 /**
  * Mumbo Android theme replicating `docs/ui-reference/neomumble/design-tokens.md`
@@ -124,11 +144,64 @@ private val NeoMumbleTypography = Typography(
 )
 
 private val NeoMumbleShapes = Shapes(
-    small = RoundedCornerShape(8.dp),
-    medium = RoundedCornerShape(13.dp),
-    large = RoundedCornerShape(18.dp),
-    extraLarge = RoundedCornerShape(27.dp),
+    small = MochiRoundedRectangle(8.dp),
+    medium = MochiRoundedRectangle(13.dp),
+    large = MochiRoundedRectangle(18.dp),
+    extraLarge = MochiRoundedRectangle(27.dp),
 )
+
+private val NeoMumbleMochiShapes = MochiShapes(
+    extraSmall = MochiRoundedRectangle(4.dp),
+    small = MochiRoundedRectangle(8.dp),
+    medium = MochiRoundedRectangle(13.dp),
+    large = MochiRoundedRectangle(18.dp),
+    largeIncreased = MochiRoundedRectangle(20.dp),
+    extraLarge = MochiRoundedRectangle(27.dp),
+    extraLargeIncreased = MochiRoundedRectangle(32.dp),
+    extraExtraLarge = MochiRoundedRectangle(48.dp),
+    full = MochiCapsule,
+)
+
+/**
+ * Bridge NeoMumble Light/Dark palette into [MochiColorScheme] so NeoMumble tokens
+ * remain the single WCAG AA source of truth (no Material You dynamic wallpaper override).
+ */
+private fun buildNeoMochiColorScheme(darkTheme: Boolean): MochiColorScheme {
+    val palette = NeoMumbleTokens.paletteFor(darkTheme)
+    val base = if (darkTheme) {
+        mochiDarkColorScheme(keyColor = palette.accentBlue, pureBlackDark = true)
+    } else {
+        mochiLightColorScheme(keyColor = palette.accentBlue)
+    }
+    return base.copy(
+        isDark = darkTheme,
+        primary = palette.accentBlue,
+        onPrimary = Color.White,
+        primaryContainer = palette.activeChannelTint,
+        onPrimaryContainer = palette.labelPrimary,
+        secondary = palette.accentPurple,
+        onSecondary = Color.White,
+        secondaryContainer = palette.userRowTint,
+        onSecondaryContainer = palette.labelPrimary,
+        tertiary = palette.activeGreen,
+        onTertiary = if (darkTheme) Color.Black else Color.White,
+        background = palette.background,
+        onBackground = palette.labelPrimary,
+        surface = palette.secondaryBackground,
+        onSurface = palette.labelPrimary,
+        surfaceVariant = palette.glassSurface,
+        onSurfaceVariant = palette.labelSecondary,
+        error = palette.dangerRed,
+        onError = Color.White,
+        errorContainer = palette.redGlassCapsule,
+        onErrorContainer = palette.dangerRed,
+        outline = palette.glassBorder,
+        outlineVariant = palette.systemGray4,
+        surfaceContainerLow = palette.clearGlassSurface,
+        surfaceContainer = palette.glassSurface,
+        surfaceContainerHigh = palette.glassElevated,
+    )
+}
 
 @Composable
 fun MumboTheme(
@@ -137,13 +210,63 @@ fun MumboTheme(
 ) {
     val palette = NeoMumbleTokens.paletteFor(darkTheme)
     val colorScheme = if (darkTheme) NeoDarkColorScheme else NeoLightColorScheme
+    val reducedMotion = mochiReduceMotion()
+    val reducedTransparency = LocalReducedTransparency.current
+    val glassTier = resolveLiquidGlassTier(
+        sdkInt = Build.VERSION.SDK_INT,
+        reducedMotion = reducedMotion,
+        reducedTransparency = reducedTransparency,
+        isScrollingRow = false,
+    )
+    val mochiColors = remember(darkTheme) { buildNeoMochiColorScheme(darkTheme) }
+    val mochiTextStyles = remember {
+        defaultTextStyles().copy(
+            headlineSmall = NeoMumbleTypography.headlineSmall,
+            titleLarge = NeoMumbleTypography.titleLarge,
+            titleMedium = NeoMumbleTypography.titleMedium,
+            bodyLarge = NeoMumbleTypography.bodyLarge,
+            bodyMedium = NeoMumbleTypography.bodyMedium,
+            bodySmall = NeoMumbleTypography.bodySmall,
+            labelMedium = NeoMumbleTypography.labelMedium,
+            labelSmall = NeoMumbleTypography.labelSmall,
+        )
+    }
+    val mochiMaterials = remember(darkTheme, glassTier, palette.glassElevated) {
+        when (glassTier) {
+            LiquidGlassTier.REFRACTIVE_AGSL -> mochiGlassMaterials(
+                glass = MochiGlass(
+                    style = MochiGlassStyle.Regular,
+                    adaptive = false,
+                    fallback = palette.glassElevated,
+                ),
+                scrollEdge = MochiScrollEdge.of(MochiTopBarStyle.GradientBlur),
+            )
+            LiquidGlassTier.FROSTED_BLUR -> mochiGlassMaterials(
+                glass = MochiGlass(
+                    style = MochiGlassStyle.Frosted,
+                    adaptive = false,
+                    fallback = palette.glassElevated,
+                ),
+                scrollEdge = MochiScrollEdge.of(MochiTopBarStyle.GradientBlur),
+            )
+            LiquidGlassTier.SOLID_FALLBACK -> MochiMaterials(scrollEdge = null)
+        }
+    }
 
     CompositionLocalProvider(LocalNeoMumblePalette provides palette) {
-        MaterialTheme(
-            colorScheme = colorScheme,
-            typography = NeoMumbleTypography,
-            shapes = NeoMumbleShapes,
-            content = content,
-        )
+        MochiHostTheme(
+            colors = mochiColors,
+            textStyles = mochiTextStyles,
+            shapes = NeoMumbleMochiShapes,
+            materials = mochiMaterials,
+            shadows = MochiShadows.None,
+        ) {
+            MaterialTheme(
+                colorScheme = colorScheme,
+                typography = NeoMumbleTypography,
+                shapes = NeoMumbleShapes,
+                content = content,
+            )
+        }
     }
 }

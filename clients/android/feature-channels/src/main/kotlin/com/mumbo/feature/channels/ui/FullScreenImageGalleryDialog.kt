@@ -199,7 +199,10 @@ fun FullScreenImageGalleryDialog(
         } else {
             transitionProgress.animateTo(
                 targetValue = 1f,
-                animationSpec = spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow),
+                animationSpec = resolveLiquidGlassSpringSpec(
+                    token = LiquidGlassMotionToken.PRESENT,
+                    reducedMotion = false,
+                ),
             )
         }
     }
@@ -267,20 +270,18 @@ fun FullScreenImageGalleryDialog(
 
     val animatedScale by animateFloatAsState(
         targetValue = scale,
-        animationSpec = if (reducedMotion) {
-            tween(durationMillis = 120)
-        } else {
-            spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow)
-        },
+        animationSpec = resolveLiquidGlassSpringSpec(
+            token = LiquidGlassMotionToken.CONTROL,
+            reducedMotion = reducedMotion,
+        ),
         label = "galleryScale",
     )
     val animatedDismissY by animateFloatAsState(
         targetValue = dismissDragY,
-        animationSpec = if (reducedMotion) {
-            tween(durationMillis = 120)
-        } else {
-            spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium)
-        },
+        animationSpec = resolveLiquidGlassSpringSpec(
+            token = LiquidGlassMotionToken.SETTLE,
+            reducedMotion = reducedMotion,
+        ),
         label = "galleryDismissY",
     )
 
@@ -302,7 +303,10 @@ fun FullScreenImageGalleryDialog(
                     } else {
                         transitionProgress.animateTo(
                             targetValue = 0f,
-                            animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMedium),
+                            animationSpec = resolveLiquidGlassSpringSpec(
+                                token = LiquidGlassMotionToken.QUICK_SETTLE,
+                                reducedMotion = false,
+                            ),
                         )
                     }
                 } catch (cancel: CancellationException) {
@@ -432,8 +436,10 @@ fun FullScreenImageGalleryDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        // Static fullscreen chrome outside LazyColumn uses G2 continuous capsule geometry
+                        // (kept translucent dark scrim without backdrop capture to preserve API 34+ HDR gainmaps).
                         Surface(
-                            shape = CircleShape,
+                            shape = g2CapsuleShape(),
                             color = Color.White.copy(alpha = 0.14f),
                         ) {
                             Text(
@@ -459,7 +465,7 @@ fun FullScreenImageGalleryDialog(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .size(32.dp)
-                            .background(Color.White.copy(alpha = 0.16f), CircleShape)
+                            .background(Color.White.copy(alpha = 0.16f), g2CapsuleShape())
                             .clickable(onClick = closeGallery)
                             .semantics { contentDescription = "Close gallery" },
                     ) {
@@ -824,7 +830,7 @@ fun FullScreenImageGalleryDialog(
                                 modifier = Modifier
                                     .size(40.dp)
                                     .alpha(if (canPrev) 0.9f else 0.25f)
-                                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.45f), g2CapsuleShape())
                                     .clickable(enabled = canPrev) {
                                         coroutineScope.launch {
                                             pagerState.animateScrollToPage(pagerState.currentPage - 1)
@@ -845,7 +851,7 @@ fun FullScreenImageGalleryDialog(
                                 modifier = Modifier
                                     .size(40.dp)
                                     .alpha(if (canNext) 0.9f else 0.25f)
-                                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.45f), g2CapsuleShape())
                                     .clickable(enabled = canNext) {
                                         coroutineScope.launch {
                                             pagerState.animateScrollToPage(pagerState.currentPage + 1)
@@ -912,7 +918,7 @@ fun FullScreenImageGalleryDialog(
                             )
                         }
                         Surface(
-                            shape = CircleShape,
+                            shape = g2CapsuleShape(),
                             color = Color.White.copy(alpha = 0.16f),
                             modifier = Modifier
                                 .clickable(onClick = playOrReplayLivePhoto)

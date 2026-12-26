@@ -3,6 +3,7 @@ package com.mumbo.feature.channels.ui
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -121,6 +122,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -134,8 +136,12 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import com.mumbo.feature.channels.ReadReceiptPolicy
+import ui.feice.mochi.effect.glass.LocalMochiBackdrop
+import ui.feice.mochi.effect.glass.mochiBackdropSource
+import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 import java.io.File
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -371,16 +377,14 @@ fun GlassToastBanner(
         FeedbackType.Success -> palette.activeGreen to Icons.Default.CheckCircle
         FeedbackType.Info -> palette.accentBlue to Icons.Default.Info
     }
-    val shape = glassRoundedShape(NeoMumbleTokens.ToastCornerRadius)
 
-    Surface(
-        shape = shape,
-        color = palette.glassElevated,
+    MochiStaticGlassChrome(
+        fallbackColor = palette.glassElevated,
+        cornerRadius = NeoMumbleTokens.ToastCornerRadius,
         border = palette.glassBorderStroke(tint.copy(alpha = if (palette.isDark) 0.45f else 0.30f)),
         modifier = modifier
             .widthIn(max = 620.dp)
-            .fillMaxWidth()
-            .neoGlassShadow(palette, shape),
+            .fillMaxWidth(),
     ) {
         Row(
             modifier = Modifier
@@ -427,13 +431,12 @@ fun FloatingGlassTabCapsule(
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
-    val capsuleShape = glassCapsuleShape()
 
-    Surface(
-        shape = capsuleShape,
-        color = palette.glassElevated,
+    MochiStaticGlassCapsule(
+        fallbackColor = palette.glassElevated,
         border = palette.glassBorderStroke(),
-        modifier = modifier.neoGlassShadow(palette, capsuleShape, elevation = 6.dp),
+        shadowElevation = 6.dp,
+        modifier = modifier,
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
@@ -464,16 +467,32 @@ private fun FloatingTabSegment(
     onClick: () -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
-    val containerColor = if (selected) {
+    val reducedMotion = rememberMochiReducedMotion()
+    val targetContainerColor = if (selected) {
         if (palette.isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f)
     } else {
         Color.Transparent
     }
-    val contentColor = if (selected) palette.accentBlue else palette.labelPrimary
+    val containerColor by animateColorAsState(
+        targetValue = targetContainerColor,
+        animationSpec = resolveLiquidGlassMotionSpec(
+            token = LiquidGlassMotionToken.CONTROL,
+            reducedMotion = reducedMotion,
+        ),
+        label = "floatingTabBg",
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (selected) palette.accentBlue else palette.labelPrimary,
+        animationSpec = resolveLiquidGlassMotionSpec(
+            token = LiquidGlassMotionToken.CONTROL,
+            reducedMotion = reducedMotion,
+        ),
+        label = "floatingTabFg",
+    )
 
     Column(
         modifier = Modifier
-            .clip(CircleShape)
+            .clip(g2CapsuleShape())
             .background(containerColor)
             .clickable(onClick = onClick)
             .padding(horizontal = 22.dp, vertical = 6.dp),
@@ -550,16 +569,20 @@ fun FloatingDraggablePttButton(
         }
     }
 
+    val reducedMotion = rememberMochiReducedMotion()
     val scale by animateFloatAsState(
         targetValue = if (isPressed) NeoMumbleTokens.PttPressedScale else 1f,
-        animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
+        animationSpec = resolveLiquidGlassSpringSpec(
+            token = if (isPressed) LiquidGlassMotionToken.PRESS_DOWN else LiquidGlassMotionToken.PRESS_RELEASE,
+            reducedMotion = reducedMotion,
+        ),
         label = "pttScale",
     )
 
     val bgColor = if (isPressed) palette.pttActive else palette.pttStandby
 
     Surface(
-        shape = CircleShape,
+        shape = g2CapsuleShape(),
         color = bgColor,
         border = BorderStrokeSafe(
             width = 1.5.dp,
@@ -1188,15 +1211,21 @@ fun RoomChatPane(
         0.dp
     }
 
+    val timelineBackdrop = rememberMochiBackdrop(background = palette.background)
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(palette.background),
     ) {
+        // Record ONLY the scrolling timeline into timelineBackdrop; all floating chrome
+        // (scroll-to-bottom button, mention popover, composer capsule) stay siblings outside
+        // to strictly prevent self-sampling feedback loops.
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(top = headerTopInset)
+                .mochiBackdropSource(timelineBackdrop)
                 .onGloballyPositioned { coords ->
                     if (coords.isAttached) {
                         timelineRootOffset = coords.positionInRoot()
@@ -1483,43 +1512,48 @@ fun RoomChatPane(
         }
 
         // Floating glass scroll-to-bottom pill (`36.dp`, unread badge when new messages arrive below).
-        AnimatedVisibility(
-            visible = !isAtBottom && messages.isNotEmpty(),
-            enter = if (reducedMotion) {
-                fadeIn(tween(150))
-            } else {
-                fadeIn(tween(150)) + scaleIn(
-                    initialScale = 0.85f,
-                    animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMedium),
-                )
-            },
-            exit = if (reducedMotion) {
-                fadeOut(tween(120))
-            } else {
-                fadeOut(tween(120)) + scaleOut(targetScale = 0.85f, animationSpec = tween(120))
-            },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .imePadding()
-                .padding(end = 16.dp, bottom = scrollJumpBottomPadding),
-        ) {
-            FloatingScrollToBottomButton(
-                unreadCount = unseenBelowCount,
-                onClick = {
-                    val targetIndex = if (typingEntries.isNotEmpty() || typingUsers.isNotEmpty()) {
-                        messages.size
-                    } else {
-                        (messages.size - 1).coerceAtLeast(0)
-                    }
-                    coroutineScope.launch {
-                        if (reducedMotion) {
-                            listState.scrollToItem(targetIndex)
-                        } else {
-                            listState.animateScrollToItem(targetIndex)
-                        }
-                    }
+        CompositionLocalProvider(LocalMochiBackdrop provides timelineBackdrop) {
+            AnimatedVisibility(
+                visible = !isAtBottom && messages.isNotEmpty(),
+                enter = if (reducedMotion) {
+                    fadeIn(tween(150))
+                } else {
+                    fadeIn(tween(150)) + scaleIn(
+                        initialScale = 0.85f,
+                        animationSpec = resolveLiquidGlassSpringSpec(
+                            token = LiquidGlassMotionToken.POP,
+                            reducedMotion = false,
+                        ),
+                    )
                 },
-            )
+                exit = if (reducedMotion) {
+                    fadeOut(tween(120))
+                } else {
+                    fadeOut(tween(120)) + scaleOut(targetScale = 0.85f, animationSpec = tween(120))
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .imePadding()
+                    .padding(end = 16.dp, bottom = scrollJumpBottomPadding),
+            ) {
+                FloatingScrollToBottomButton(
+                    unreadCount = unseenBelowCount,
+                    onClick = {
+                        val targetIndex = if (typingEntries.isNotEmpty() || typingUsers.isNotEmpty()) {
+                            messages.size
+                        } else {
+                            (messages.size - 1).coerceAtLeast(0)
+                        }
+                        coroutineScope.launch {
+                            if (reducedMotion) {
+                                listState.scrollToItem(targetIndex)
+                            } else {
+                                listState.animateScrollToItem(targetIndex)
+                            }
+                        }
+                    },
+                )
+            }
         }
 
         val safeBackChannel = directBackChannelName
@@ -1545,22 +1579,23 @@ fun RoomChatPane(
 
         // Floating rounded Liquid Glass composer bar with soft vertical fade (no hard divider).
         // Zero standalone "Paste image" button: rich images paste directly via `Modifier.contentReceiver`.
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .imePadding()
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            palette.background.copy(alpha = 0.86f),
-                            palette.background,
+        CompositionLocalProvider(LocalMochiBackdrop provides timelineBackdrop) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .imePadding()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                palette.background.copy(alpha = 0.86f),
+                                palette.background,
+                            ),
                         ),
-                    ),
-                )
-                .padding(top = 10.dp),
-        ) {
+                    )
+                    .padding(top = 10.dp),
+            ) {
             // Floating `@` mention autocomplete popover directly above the `#525` composer bar.
             AnimatedVisibility(
                 visible = isMentionPopoverOpen,
@@ -1627,14 +1662,13 @@ fun RoomChatPane(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Box {
-                    Surface(
-                        shape = CircleShape,
-                        color = palette.glassElevated,
+                    MochiStaticGlassCapsule(
+                        fallbackColor = palette.glassElevated,
                         border = palette.glassBorderStroke(palette.chatGlassPillBorder),
+                        shadowElevation = 3.dp,
                         modifier = Modifier
                             .size(NeoMumbleTokens.ChatComposerControlSize)
-                            .neoGlassShadow(palette, CircleShape, elevation = 3.dp)
-                            .clip(CircleShape)
+                            .clip(g2CapsuleShape())
                             .clickable { showPlusMenu = true }
                             .semantics {
                                 contentDescription = if (activeStreamCount > 0) {
@@ -1756,10 +1790,9 @@ fun RoomChatPane(
                     }
                 }
 
-                val fieldShape = RoundedCornerShape(NeoMumbleTokens.ChatComposerFieldCornerRadius)
-                Surface(
-                    shape = fieldShape,
-                    color = palette.glassElevated,
+                MochiStaticGlassChrome(
+                    fallbackColor = palette.glassElevated,
+                    cornerRadius = NeoMumbleTokens.ChatComposerFieldCornerRadius,
                     border = androidx.compose.foundation.BorderStroke(
                         width = if (isComposerFocused) 1.5.dp else 1.dp,
                         color = if (isComposerFocused) {
@@ -1768,10 +1801,11 @@ fun RoomChatPane(
                             palette.chatGlassPillBorder
                         },
                     ),
+                    shadowElevation = 3.dp,
+                    contentAlignment = Alignment.CenterStart,
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = NeoMumbleTokens.ChatComposerControlSize)
-                        .neoGlassShadow(palette, fieldShape, elevation = 3.dp),
+                        .heightIn(min = NeoMumbleTokens.ChatComposerControlSize),
                 ) {
                     Row(
                         verticalAlignment = Alignment.Bottom,
@@ -1932,6 +1966,7 @@ fun RoomChatPane(
                     }
                 }
             }
+        }
         }
     }
 
@@ -2210,14 +2245,13 @@ private fun FloatingScrollToBottomButton(
 ) {
     val palette = rememberNeoMumblePalette()
     Box(contentAlignment = Alignment.TopEnd) {
-        Surface(
-            shape = CircleShape,
-            color = palette.glassElevated,
+        MochiStaticGlassCapsule(
+            fallbackColor = palette.glassElevated,
             border = palette.glassBorderStroke(palette.chatGlassPillBorder),
+            shadowElevation = 5.dp,
             modifier = Modifier
                 .size(NeoMumbleTokens.IMessageScrollToBottomSize)
-                .neoGlassShadow(palette, CircleShape, elevation = 5.dp)
-                .clip(CircleShape)
+                .clip(g2CapsuleShape())
                 .clickable(onClick = onClick)
                 .semantics {
                     contentDescription = if (unreadCount > 0) {
@@ -3406,14 +3440,18 @@ fun ReaderInspectorBottomSheet(
     loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
 ) {
     val palette = rememberNeoMumblePalette()
+    val reducedTransparency = LocalReducedTransparency.current
     val locale = remember { Locale.getDefault() }
     val isChinese = ReadReceiptPolicy.isChineseLocale(locale)
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    val isExpanded = sheetState.currentValue == SheetValue.Expanded ||
+        sheetState.targetValue == SheetValue.Expanded
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = palette.secondaryBackground,
+        shape = mochiSheetShape(),
+        containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
     ) {
         LazyColumn(
@@ -3743,7 +3781,10 @@ fun AudioSettingsSheet(
     onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
 ) {
     val palette = rememberNeoMumblePalette()
+    val reducedTransparency = LocalReducedTransparency.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isExpanded = sheetState.currentValue == SheetValue.Expanded ||
+        sheetState.targetValue == SheetValue.Expanded
     val currentMonitorToggle by rememberUpdatedState(onLocalInputMonitorEnabledChange)
 
     // Keep zero-uplink local microphone monitor active only while Preferences sheet is open.
@@ -3757,7 +3798,8 @@ fun AudioSettingsSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = palette.secondaryBackground,
+        shape = mochiSheetShape(),
+        containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
     ) {
         val scrollState = rememberScrollState()
@@ -4003,7 +4045,10 @@ fun UserAudioSheet(
     onToggleIgnore: (() -> Unit)? = null,
 ) {
     val palette = rememberNeoMumblePalette()
+    val reducedTransparency = LocalReducedTransparency.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isExpanded = sheetState.currentValue == SheetValue.Expanded ||
+        sheetState.targetValue == SheetValue.Expanded
     var showMovePicker by remember { mutableStateOf(false) }
     val percent = (override.volume * 100).roundToInt()
     val isSnappedDefault = abs(override.volume - UserAudioOverride.DEFAULT_VOLUME) <= 0.001f
@@ -4011,7 +4056,8 @@ fun UserAudioSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = palette.secondaryBackground,
+        shape = mochiSheetShape(),
+        containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
     ) {
         val scrollState = rememberScrollState()
@@ -4563,12 +4609,16 @@ fun ConnectionStatsSheet(
     onDismiss: () -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
+    val reducedTransparency = LocalReducedTransparency.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isExpanded = sheetState.currentValue == SheetValue.Expanded ||
+        sheetState.targetValue == SheetValue.Expanded
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = palette.secondaryBackground,
+        shape = mochiSheetShape(),
+        containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
     ) {
         val scrollState = rememberScrollState()

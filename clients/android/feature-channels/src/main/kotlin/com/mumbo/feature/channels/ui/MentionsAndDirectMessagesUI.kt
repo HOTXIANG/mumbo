@@ -45,6 +45,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -134,17 +135,16 @@ fun MentionAutocompleteOverlay(
 ) {
     if (candidates.isEmpty()) return
     val palette = rememberNeoMumblePalette()
-    val cardShape = RoundedCornerShape(MentionTokens.PopoverCornerRadius)
     val clampedIndex = selectedIndex.coerceIn(0, candidates.lastIndex)
 
-    Surface(
-        shape = cardShape,
-        color = palette.glassElevated,
+    MochiStaticGlassChrome(
+        fallbackColor = palette.glassElevated,
+        cornerRadius = MentionTokens.PopoverCornerRadius,
         border = palette.glassBorderStroke(palette.chatGlassPillBorder),
+        shadowElevation = 6.dp,
         modifier = modifier
             .fillMaxWidth()
             .heightIn(max = MentionTokens.PopoverMaxHeight)
-            .neoGlassShadow(palette, cardShape, elevation = 6.dp)
             .semantics {
                 contentDescription = if (isChinese) "提及建议" else "Mention suggestions"
             },
@@ -786,14 +786,18 @@ fun NewDirectMessageSheet(
     loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
 ) {
     val palette = rememberNeoMumblePalette()
+    val reducedTransparency = LocalReducedTransparency.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isExpanded = sheetState.currentValue == SheetValue.Expanded ||
+        sheetState.targetValue == SheetValue.Expanded
     var query by remember { mutableStateOf("") }
     val people = remember(query, peopleProvider) { peopleProvider(query) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = palette.secondaryBackground,
+        shape = mochiSheetShape(),
+        containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
     ) {
         Column(
@@ -960,12 +964,16 @@ fun MentionProfileSheet(
     loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
 ) {
     val palette = rememberNeoMumblePalette()
+    val reducedTransparency = LocalReducedTransparency.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isExpanded = sheetState.currentValue == SheetValue.Expanded ||
+        sheetState.targetValue == SheetValue.Expanded
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = palette.secondaryBackground,
+        shape = mochiSheetShape(),
+        containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
     ) {
         Column(
@@ -1070,12 +1078,16 @@ fun NotificationPreferencesSheet(
     isChinese: Boolean = ReadReceiptPolicy.isChineseLocale(),
 ) {
     val palette = rememberNeoMumblePalette()
+    val reducedTransparency = LocalReducedTransparency.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isExpanded = sheetState.currentValue == SheetValue.Expanded ||
+        sheetState.targetValue == SheetValue.Expanded
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = palette.secondaryBackground,
+        shape = mochiSheetShape(),
+        containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
     ) {
         Column(

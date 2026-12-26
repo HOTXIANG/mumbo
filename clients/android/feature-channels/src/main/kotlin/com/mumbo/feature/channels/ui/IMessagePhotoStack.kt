@@ -409,10 +409,14 @@ fun IMessagePhotoStack(
             if (reducedMotion) {
                 fadeIn(tween(150)) togetherWith fadeOut(tween(150))
             } else {
-                (fadeIn(spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow)) +
+                val springSpec = resolveLiquidGlassSpringSpec(
+                    token = LiquidGlassMotionToken.CONTROL,
+                    reducedMotion = false,
+                )
+                (fadeIn(springSpec) +
                     scaleIn(
                         initialScale = 0.94f,
-                        animationSpec = spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow),
+                        animationSpec = springSpec,
                     )) togetherWith
                     (fadeOut(tween(120)) + scaleOut(targetScale = 0.96f, animationSpec = tween(120)))
             }
@@ -430,7 +434,7 @@ fun IMessagePhotoStack(
                     activeIndex = safeIndex,
                     maxLayers = NeoMumbleTokens.IMessageStackMaxLayers,
                 )
-                val deckShape = RoundedCornerShape(NeoMumbleTokens.IMessageStackCornerRadius)
+                val deckShape = g2RoundedShape(NeoMumbleTokens.IMessageStackCornerRadius)
 
                 // Outer padding leaves 18dp horizontal / 10dp vertical bleed room for fanned tilt.
                 Box(
@@ -462,38 +466,34 @@ fun IMessagePhotoStack(
                         key(id, attachmentIndex) {
                             val animAngle by animateFloatAsState(
                                 targetValue = targetAngle,
-                                animationSpec = if (reducedMotion) {
-                                    tween(150)
-                                } else {
-                                    spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
-                                },
+                                animationSpec = resolveLiquidGlassSpringSpec(
+                                    token = LiquidGlassMotionToken.SETTLE,
+                                    reducedMotion = reducedMotion,
+                                ),
                                 label = "stackAngle",
                             )
                             val animOffsetX by animateDpAsState(
                                 targetValue = targetOffsetX.dp,
-                                animationSpec = if (reducedMotion) {
-                                    tween(150)
-                                } else {
-                                    spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
-                                },
+                                animationSpec = resolveLiquidGlassMotionSpec(
+                                    token = LiquidGlassMotionToken.SETTLE,
+                                    reducedMotion = reducedMotion,
+                                ),
                                 label = "stackOffsetX",
                             )
                             val animOffsetY by animateDpAsState(
                                 targetValue = targetOffsetY.dp,
-                                animationSpec = if (reducedMotion) {
-                                    tween(150)
-                                } else {
-                                    spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
-                                },
+                                animationSpec = resolveLiquidGlassMotionSpec(
+                                    token = LiquidGlassMotionToken.SETTLE,
+                                    reducedMotion = reducedMotion,
+                                ),
                                 label = "stackOffsetY",
                             )
                             val animScale by animateFloatAsState(
                                 targetValue = targetScale,
-                                animationSpec = if (reducedMotion) {
-                                    tween(150)
-                                } else {
-                                    spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
-                                },
+                                animationSpec = resolveLiquidGlassSpringSpec(
+                                    token = LiquidGlassMotionToken.SETTLE,
+                                    reducedMotion = reducedMotion,
+                                ),
                                 label = "stackScale",
                             )
 
@@ -619,14 +619,10 @@ fun IMessagePhotoStack(
                                                                 coroutineScope.launch {
                                                                     dragOffsetX.animateTo(
                                                                         0f,
-                                                                        if (reducedMotion) {
-                                                                            tween(100)
-                                                                        } else {
-                                                                            spring(
-                                                                                dampingRatio = 0.82f,
-                                                                                stiffness = Spring.StiffnessMedium,
-                                                                            )
-                                                                        },
+                                                                        resolveLiquidGlassSpringSpec(
+                                                                            token = LiquidGlassMotionToken.CONTROL,
+                                                                            reducedMotion = reducedMotion,
+                                                                        ),
                                                                     )
                                                                 }
                                                             }
@@ -716,7 +712,7 @@ fun IMessagePhotoStack(
                                 .padding(10.dp),
                         ) {
                             Surface(
-                                shape = CircleShape,
+                                shape = g2CapsuleShape(),
                                 color = palette.imessagePhotoBadgeBg,
                                 border = BorderStroke(
                                     width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
@@ -753,7 +749,7 @@ fun IMessagePhotoStack(
                                 HdrBadgePill(compact = true)
                             }
                             Surface(
-                                shape = CircleShape,
+                                shape = g2CapsuleShape(),
                                 color = palette.imessagePhotoBadgeBg,
                                 border = BorderStroke(
                                     width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
@@ -761,7 +757,7 @@ fun IMessagePhotoStack(
                                 ),
                                 modifier = Modifier
                                     .size(30.dp)
-                                    .clip(CircleShape)
+                                    .clip(g2CapsuleShape())
                                     .clickable(onClick = toggleMode)
                                     .semantics {
                                         contentDescription = "Switch to grid view"
@@ -1410,7 +1406,7 @@ private fun OriginalDownloadBadgeOverlay(
         when (badgeKind) {
             OriginalBadgeKind.DOWNLOADING -> {
                 Surface(
-                    shape = CircleShape,
+                    shape = g2CapsuleShape(),
                     color = palette.imessageDownloadingBadgeBg,
                     border = BorderStroke(
                         width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
@@ -1445,14 +1441,14 @@ private fun OriginalDownloadBadgeOverlay(
 
             OriginalBadgeKind.RETRY -> {
                 Surface(
-                    shape = CircleShape,
+                    shape = g2CapsuleShape(),
                     color = palette.imessageRetryBadgeBg,
                     border = BorderStroke(
                         width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
                         color = palette.imessageRetryBadgeBorder,
                     ),
                     modifier = Modifier
-                        .clip(CircleShape)
+                        .clip(g2CapsuleShape())
                         .clickable(onClick = onRetry)
                         .semantics { contentDescription = "Retry downloading full-resolution image" },
                 ) {

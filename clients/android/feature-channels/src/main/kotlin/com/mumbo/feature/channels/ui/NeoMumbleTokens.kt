@@ -1,8 +1,8 @@
 package com.mumbo.feature.channels.ui
 
+import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -12,6 +12,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.kyant.capsule.ContinuousRoundedRectangle
+import ui.feice.mochi.anim.MochiMotionTokens
+import ui.feice.mochi.shape.MochiCapsule
+import ui.feice.mochi.shape.MochiContinuity
+import ui.feice.mochi.shape.MochiRoundedRectangle
+import ui.feice.mochi.theme.MochiGraphics
 
 /**
  * Design tokens faithfully replicated from `docs/ui-reference/neomumble/design-tokens.md`
@@ -485,8 +491,114 @@ fun Modifier.neoGlassShadow(
     this
 }
 
-fun glassCapsuleShape(): Shape = CircleShape
-fun glassRoundedShape(radius: Dp): Shape = RoundedCornerShape(radius)
+fun glassCapsuleShape(): Shape = MochiCapsule
+fun glassRoundedShape(radius: Dp): Shape = MochiRoundedRectangle(radius)
+fun g2CapsuleShape(): Shape = MochiCapsule
+fun g2RoundedShape(radius: Dp): Shape = MochiRoundedRectangle(radius)
+fun g2SheetTopShape(radius: Dp = 28.dp): Shape =
+    ContinuousRoundedRectangle(radius, radius, 0.dp, 0.dp, MochiContinuity)
+
+/**
+ * Cross-platform Liquid Glass material tier policy (`docs/ui-reference/liquid-glass-materials/README.md`).
+ *
+ * Strictly enforces the scroll-performance red line (`#669`): scrolling rows inside
+ * virtualized `LazyColumn`s MUST always resolve to [SOLID_FALLBACK] regardless of API level.
+ */
+enum class LiquidGlassTier {
+    /** API 33+ static floating chrome with real-time AGSL `RuntimeShader` refraction. */
+    REFRACTIVE_AGSL,
+
+    /** API 29–32 static floating chrome with frosted blur (`legacyFullLiquidGlass == false`). */
+    FROSTED_BLUR,
+
+    /** API 24–28, reduced transparency, or any scrolling row (zero shader / backdrop capture). */
+    SOLID_FALLBACK,
+}
+
+/**
+ * Pure-Kotlin material tier resolver (safe for offline JVM unit tests).
+ */
+fun resolveLiquidGlassTier(
+    sdkInt: Int,
+    reducedMotion: Boolean = false,
+    reducedTransparency: Boolean = false,
+    isScrollingRow: Boolean = false,
+): LiquidGlassTier = when {
+    isScrollingRow -> LiquidGlassTier.SOLID_FALLBACK
+    reducedTransparency -> LiquidGlassTier.SOLID_FALLBACK
+    sdkInt >= 33 -> LiquidGlassTier.REFRACTIVE_AGSL
+    sdkInt in 29..32 -> LiquidGlassTier.FROSTED_BLUR
+    else -> LiquidGlassTier.SOLID_FALLBACK
+}
+
+/**
+ * Returns whether soft scroll-edge blur (`RenderEffect` on API 31+) is permitted.
+ */
+fun resolveScrollEdgeUsesBlur(
+    sdkInt: Int,
+    reducedTransparency: Boolean = false,
+): Boolean = !reducedTransparency && sdkInt >= 31
+
+/**
+ * Default policy guard: per-frame GLSL refraction on API 29–32 MUST remain disabled
+ * by default so older devices avoid frame drops.
+ */
+const val DEFAULT_LEGACY_FULL_LIQUID_GLASS: Boolean = false
+
+fun isLegacyFullLiquidGlassDefaultDisabled(): Boolean =
+    MochiGraphics.legacyFullLiquidGlass == DEFAULT_LEGACY_FULL_LIQUID_GLASS
+
+/**
+ * iOS-matched spring motion presets mapped to [MochiMotionTokens].
+ */
+enum class LiquidGlassMotionToken {
+    CONTROL,
+    POP,
+    PRESENT,
+    SETTLE,
+    QUICK_SETTLE,
+    PRESS_DOWN,
+    PRESS_RELEASE,
+}
+
+/**
+ * Returns a [MochiMotionTokens] spring spec, or [snap] immediately when [reducedMotion] is true.
+ */
+fun resolveLiquidGlassSpringSpec(
+    token: LiquidGlassMotionToken,
+    reducedMotion: Boolean,
+): FiniteAnimationSpec<Float> {
+    if (reducedMotion) return snap()
+    return when (token) {
+        LiquidGlassMotionToken.CONTROL -> MochiMotionTokens.Control
+        LiquidGlassMotionToken.POP -> MochiMotionTokens.Pop
+        LiquidGlassMotionToken.PRESENT -> MochiMotionTokens.Present
+        LiquidGlassMotionToken.SETTLE -> MochiMotionTokens.Settle
+        LiquidGlassMotionToken.QUICK_SETTLE -> MochiMotionTokens.QuickSettle
+        LiquidGlassMotionToken.PRESS_DOWN -> MochiMotionTokens.PressDown
+        LiquidGlassMotionToken.PRESS_RELEASE -> MochiMotionTokens.PressRelease
+    }
+}
+
+/**
+ * Generic typed helper for Dp/Offset/Color animated state using [MochiMotionTokens]
+ * with immediate [snap] fallback when [reducedMotion] is enabled.
+ */
+fun <T> resolveLiquidGlassMotionSpec(
+    token: LiquidGlassMotionToken,
+    reducedMotion: Boolean,
+): FiniteAnimationSpec<T> {
+    if (reducedMotion) return snap()
+    val floatSpec = resolveLiquidGlassSpringSpec(token, reducedMotion = false)
+    return if (floatSpec is androidx.compose.animation.core.SpringSpec<Float>) {
+        androidx.compose.animation.core.spring(
+            dampingRatio = floatSpec.dampingRatio,
+            stiffness = floatSpec.stiffness,
+        )
+    } else {
+        snap()
+    }
+}
 
 /**
  * Exact layout metrics and WCAG AA semantic colors replicated from

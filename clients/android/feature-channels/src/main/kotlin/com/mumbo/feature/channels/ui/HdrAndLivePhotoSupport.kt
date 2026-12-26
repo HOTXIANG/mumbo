@@ -144,7 +144,7 @@ internal fun LivePhotoBadgePill(
 ) {
     val palette = rememberNeoMumblePalette()
     Surface(
-        shape = CircleShape,
+        shape = g2CapsuleShape(),
         color = palette.hdrLiveBadgeBg,
         border = BorderStroke(
             width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
@@ -192,7 +192,7 @@ internal fun HdrBadgePill(
 ) {
     val palette = rememberNeoMumblePalette()
     Surface(
-        shape = CircleShape,
+        shape = g2CapsuleShape(),
         color = palette.hdrLiveBadgeBg,
         border = BorderStroke(
             width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
@@ -233,7 +233,7 @@ internal fun LivePhotoAudioToggleButton(
     val iconSize = if (compact) 11.dp else 13.dp
     val label = IMessageChatPresentation.liveAudioToggleContentDescription(isMuted, isChinese)
     Surface(
-        shape = CircleShape,
+        shape = g2CapsuleShape(),
         color = palette.liveAudioToggleBg,
         border = BorderStroke(
             width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
@@ -241,7 +241,7 @@ internal fun LivePhotoAudioToggleButton(
         ),
         modifier = modifier
             .size(diameter)
-            .clip(CircleShape)
+            .clip(g2CapsuleShape())
             .clickable(onClick = onToggle)
             .semantics { contentDescription = label },
     ) {
