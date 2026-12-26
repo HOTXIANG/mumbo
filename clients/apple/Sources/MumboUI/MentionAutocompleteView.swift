@@ -65,7 +65,7 @@ public enum MumboMentionPalette {
     }
 
     public static func selfPillBackground(for colorScheme: ColorScheme, isOutgoing: Bool) -> Color {
-        if isOutgoing { return Color.white.opacity(0.26) }
+        if isOutgoing { return Color.black.opacity(0.26) }
         return colorScheme == .light
             ? Color(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0).opacity(0.22)
             : Color(red: 251.0 / 255.0, green: 191.0 / 255.0, blue: 36.0 / 255.0).opacity(0.24)
@@ -79,7 +79,7 @@ public enum MumboMentionPalette {
     }
 
     public static func userPillBackground(for colorScheme: ColorScheme, isOutgoing: Bool) -> Color {
-        if isOutgoing { return Color.white.opacity(0.22) }
+        if isOutgoing { return Color.black.opacity(0.22) }
         return colorScheme == .light
             ? Color(red: 37.0 / 255.0, green: 99.0 / 255.0, blue: 235.0 / 255.0).opacity(0.13)
             : Color(red: 96.0 / 255.0, green: 165.0 / 255.0, blue: 250.0 / 255.0).opacity(0.20)

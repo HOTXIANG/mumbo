@@ -2368,38 +2368,6 @@
           }
         }
       }
-    },
-    "Mentioned you" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mentioned you"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "提到了你"
-          }
-        }
-      }
-    },
-    "Mentioned everyone" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mentioned everyone"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "提到了所有人"
-          }
-        }
-      }
     }
   },
   "version" : "1.0"

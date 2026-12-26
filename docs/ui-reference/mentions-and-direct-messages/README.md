@@ -16,7 +16,7 @@
 
 > **Synthetic demo data (zero real credentials / zero PII):**
 > - Rendered directly from real `MumboUI` views (`MumboMentionAutocompletePopover`, `MumboMentionBadgeView`, `RestrictedMessageBodyView`, `UserProfileInspectorPopover`, `IMessageBubbleShape`, `MumboAvatarView`) at `scale = 2.0` via `ImageRenderer` with identical synthetic fixtures for both Light and Dark modes.
-> - All identities (`maya`, `alex`, `sam`, `lin`, `noah`, `priya`), channel (`Studio-Lobby`), and timestamps are 100% synthetic.
+> - All identities (`maya`, `alex`, `sam`, `noah`, `you` / display name `Jordan`), channels (`Studio-Lobby`, `Design-Review`, `Sound-Booth`, `General`), and timestamps are 100% synthetic.
 
 ---
 
@@ -47,7 +47,7 @@
 | Self/`@all` bubble border | `rgba(217, 119, 6, 0.42)` | `rgba(251, 191, 36, 0.46)` | Subtle hairline (`1 pt`) |
 | Self/`@all` inline pill text | `#92400E` (amber-800) | `#FCD34D` (amber-300) | **> 6:1** Light / **> 8:1** Dark |
 | `@user` inline pill text (incoming) | `#1D4ED8` (blue-700) | `#93C5FD` (blue-300) | **> 6:1** Light / **> 8:1** Dark |
-| `@user` / `@all` inline pill (outgoing blue bubble) | `#FFFFFF` on `white @ 22–26%` | `#FFFFFF` on `white @ 22–26%` | High contrast on blue gradient |
+| `@user` / `@all` inline pill (outgoing blue bubble) | `#FFFFFF` on `black @ 22–26%` | `#FFFFFF` on `black @ 22–26%` | **5.28:1–7.22:1** across outgoing blue gradient |
 | Active selection row in popover | `accentColor @ 14%` | `accentColor @ 28%` | Clear keyboard focus stop |
 | In-channel presence dot | `Color.green` (`6 pt`) | `Color.green` (`6 pt`) | Decorative (announced via VoiceOver hint) |
 
@@ -117,8 +117,6 @@
 | `Mention suggestions` | `提及建议` |
 | `Mention everyone (@all)` | `提及所有人（@所有人）` |
 | `In channel` | `当前频道` |
-| `Mentioned you` | `提到了你` |
-| `Mentioned everyone` | `提到了所有人` |
 
 ---
 
