@@ -921,6 +921,87 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-original-retry-btn-compact {
     padding: 3.5px 7px;
 }
+/* HDR & Live Photo frosted badges + audio toggle + expired-media placeholder
+   (docs/ui-reference/hdr-and-live-photos/README.md — WCAG AA >= 4.5:1) */
+.mumbo-live-badge-pill,
+.mumbo-hdr-badge-pill {
+    border-radius: 999px;
+    padding: 3.5px 7.5px;
+    font-size: 10px;
+    font-weight: 700;
+    background-color: rgba(0, 0, 0, 0.56);
+    border: 0.75px solid rgba(255, 255, 255, 0.28);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+    color: #ffffff;
+}
+.mumbo-hdr-badge-pill {
+    padding: 3.5px 6.5px;
+    font-size: 9.5px;
+    letter-spacing: 0.4px;
+}
+.mumbo-live-badge-pill-compact {
+    padding: 2.5px 6px;
+    font-size: 9px;
+}
+.mumbo-hdr-badge-pill-compact {
+    padding: 2.5px 5.5px;
+    font-size: 8.5px;
+}
+.mumbo-live-audio-btn {
+    border-radius: 999px;
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0;
+    background-color: rgba(0, 0, 0, 0.58);
+    border: 0.75px solid rgba(255, 255, 255, 0.28);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.26);
+    color: #ffffff;
+}
+.mumbo-live-audio-btn:hover {
+    background-color: rgba(0, 0, 0, 0.74);
+}
+.mumbo-live-audio-btn-compact {
+    min-width: 22px;
+    min-height: 22px;
+}
+.mumbo-expired-media-card {
+    border-radius: 16px;
+    padding: 14px;
+    background-color: #f0f2f5;
+    border: 0.75px solid rgba(0, 0, 0, 0.08);
+}
+.mumbo-expired-media-card-compact {
+    border-radius: 12px;
+    padding: 8px;
+}
+.mumbo-expired-media-icon {
+    color: #575c69;
+}
+.mumbo-expired-media-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #383d47;
+}
+.mumbo-expired-media-card-compact .mumbo-expired-media-title {
+    font-size: 11px;
+}
+.mumbo-expired-media-caption {
+    font-size: 11px;
+    color: #5c616e;
+}
+.mumbo-dark .mumbo-expired-media-card {
+    background-color: #292b30;
+    border: 0.75px solid rgba(255, 255, 255, 0.10);
+}
+.mumbo-dark .mumbo-expired-media-icon {
+    color: #bdc4d1;
+}
+.mumbo-dark .mumbo-expired-media-title {
+    color: #dbe0eb;
+}
+.mumbo-dark .mumbo-expired-media-caption {
+    color: #adb5c4;
+}
 .mumbo-composer-dock {
     padding: 0;
 }
@@ -7658,6 +7739,15 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
             }
 
             if !valid_ids.is_empty() {
+                let is_zh_hans = matches!(locale, ReaderLocale::ZhHans);
+                let is_voice_active = snapshot.is_voice_connected();
+                let is_deafened = snapshot.is_deafened;
+                let is_e2ee = snapshot.active_direct_target.is_none()
+                    && snapshot
+                        .selected_channel_id
+                        .as_deref()
+                        .is_some_and(|ch| snapshot.channel_is_e2ee(ch));
+                let retention_seconds = snapshot.attachment_retention_seconds();
                 let (server_url, identity, api_client, bearer_token, metadata) =
                     match ctx.session.lock() {
                         Ok(guard) => {
@@ -7678,18 +7768,38 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                 let ctx_open = Rc::clone(ctx);
                 let on_open: crate::photo_stack::OpenGalleryFn = Rc::new(
                     move |gallery_ids, initial_index, origin_rect, return_focus_widget| {
-                        let (url, id, client, token, meta) = match ctx_open.session.lock() {
+                        let (
+                            url,
+                            id,
+                            client,
+                            token,
+                            meta,
+                            open_voice_active,
+                            open_deafened,
+                            open_e2ee,
+                            open_retention,
+                        ) = match ctx_open.session.lock() {
                             Ok(guard) => {
                                 let (u, i) = guard
                                     .active_bookmark()
                                     .map(|b| (b.base_url.clone(), b.identity.clone()))
                                     .unwrap_or_default();
+                                let snap = guard.snapshot();
+                                let ch_e2ee = snap.active_direct_target.is_none()
+                                    && snap
+                                        .selected_channel_id
+                                        .as_deref()
+                                        .is_some_and(|ch| snap.channel_is_e2ee(ch));
                                 (
                                     u,
                                     i,
                                     guard.api_client(),
                                     guard.active_join_token().map(str::to_string),
                                     guard.attachment_metadata_map(),
+                                    guard.is_voice_connected(),
+                                    guard.is_deafened(),
+                                    ch_e2ee,
+                                    guard.attachment_retention_seconds(),
                                 )
                             }
                             Err(_) => return,
@@ -7707,6 +7817,11 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                                 bearer_token: token,
                                 origin_rect,
                                 reduced_motion: !animations_enabled(),
+                                is_voice_active: open_voice_active,
+                                is_deafened: open_deafened,
+                                is_e2ee: open_e2ee,
+                                is_zh_hans,
+                                attachment_retention_seconds: open_retention,
                                 return_focus_widget,
                             },
                             || {},
@@ -7726,6 +7841,11 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                         bearer_token,
                         is_outgoing: msg.is_local,
                         reduced_motion,
+                        is_voice_active,
+                        is_deafened,
+                        is_e2ee,
+                        is_zh_hans,
+                        attachment_retention_seconds: retention_seconds,
                         on_drag_active: Some(Rc::new(move |active| {
                             lock_slot.set(active);
                         })),
@@ -7895,7 +8015,12 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                 }
             }
         }
-        if !eager_ids.is_empty() {
+        let is_e2ee_channel = snapshot.active_direct_target.is_none()
+            && snapshot
+                .selected_channel_id
+                .as_deref()
+                .is_some_and(|ch| snapshot.channel_is_e2ee(ch));
+        if !eager_ids.is_empty() && !is_e2ee_channel {
             let (server_url, identity, api_client, bearer_token) = match ctx.session.lock() {
                 Ok(guard) => {
                     let (url, id) = guard
