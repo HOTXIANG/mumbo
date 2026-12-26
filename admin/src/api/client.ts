@@ -37,6 +37,8 @@ import type {
   AdminOverviewResponse,
   AdminResetUserBioRequest,
   AdminResetUserBioResponse,
+  AdminRetentionPolicyResponse,
+  AdminRetentionSweepStats,
   AdminRole,
   AdminRoomMetadataResponse,
   AdminRoomParticipantsResponse,
@@ -46,6 +48,7 @@ import type {
   AdminStartEgressRequest,
   AdminUpdateBanRequest,
   AdminUpdateInviteRequest,
+  AdminUpdateRetentionPolicyRequest,
   AdminUpdateRoomMetadataRequest,
   AdminUpdateSubscriptionsRequest,
   AdminUpdateSubscriptionsResponse,
@@ -207,6 +210,9 @@ export interface OpsAPIClient {
   ): Promise<AdminResetUserBioResponse>;
   getAttachmentStats(): Promise<AdminAttachmentStatsResponse>;
   deleteAttachment(id: string, reason?: string): Promise<AdminDeleteAttachmentResponse>;
+  getRetentionPolicy(): Promise<AdminRetentionPolicyResponse>;
+  updateRetentionPolicy(req: AdminUpdateRetentionPolicyRequest): Promise<AdminRetentionPolicyResponse>;
+  triggerRetentionSweep(): Promise<AdminRetentionSweepStats>;
   listInvites(includeRevoked?: boolean): Promise<AdminInviteListResponse>;
   createInvite(req: AdminCreateInviteRequest): Promise<AdminCreateInviteResponse>;
   updateInvite(
@@ -775,6 +781,20 @@ export class HttpOpsAPIClient implements OpsAPIClient {
       `/api/v1/admin/attachments/${encodedId}`,
       { body },
     );
+  }
+
+  getRetentionPolicy(): Promise<AdminRetentionPolicyResponse> {
+    return this.#request<AdminRetentionPolicyResponse>("GET", "/api/v1/admin/retention");
+  }
+
+  updateRetentionPolicy(req: AdminUpdateRetentionPolicyRequest): Promise<AdminRetentionPolicyResponse> {
+    return this.#request<AdminRetentionPolicyResponse>("PATCH", "/api/v1/admin/retention", {
+      body: req,
+    });
+  }
+
+  triggerRetentionSweep(): Promise<AdminRetentionSweepStats> {
+    return this.#request<AdminRetentionSweepStats>("POST", "/api/v1/admin/retention/sweep");
   }
 
   listInvites(includeRevoked = true): Promise<AdminInviteListResponse> {

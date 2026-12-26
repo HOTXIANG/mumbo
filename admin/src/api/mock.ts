@@ -39,6 +39,8 @@ import type {
   AdminParticipantSummary,
   AdminResetUserBioRequest,
   AdminResetUserBioResponse,
+  AdminRetentionPolicyResponse,
+  AdminRetentionSweepStats,
   AdminRole,
   AdminRoomMetadataResponse,
   AdminRoomParticipantsResponse,
@@ -49,6 +51,7 @@ import type {
   AdminStartEgressRequest,
   AdminUpdateBanRequest,
   AdminUpdateInviteRequest,
+  AdminUpdateRetentionPolicyRequest,
   AdminUpdateRoomMetadataRequest,
   AdminUpdateSubscriptionsRequest,
   AdminUpdateSubscriptionsResponse,
@@ -184,6 +187,11 @@ function buildConfig(scenario: MockScenario): AdminConfigResponse {
       masked: "min***",
     },
     attachment_s3_secret_access_key: { configured: true, redacted: true, source: "env" },
+    message_retention_ttl_seconds: { value: 2_592_000, source: "default" },
+    attachment_retention_ttl_seconds: { value: 2_592_000, source: "default" },
+    retention_max_ttl_seconds: { value: 31_536_000, source: "default" },
+    message_cleanup_interval_seconds: { value: 900, source: "default" },
+    attachment_cleanup_interval_seconds: { value: 900, source: "default" },
   };
 }
 
@@ -1161,6 +1169,18 @@ export class MockOpsAPIClient implements OpsAPIClient {
     usr_002: "Voice moderator",
     usr_003: "Community member",
   };
+  #retentionPolicy: AdminRetentionPolicyResponse = {
+    message_retention_seconds: 2_592_000,
+    attachment_retention_seconds: 2_592_000,
+    min_retention_seconds: 3_600,
+    max_retention_seconds: 31_536_000,
+    message_cleanup_interval_seconds: 900,
+    attachment_cleanup_interval_seconds: 900,
+    source: "default",
+    updated_at: MOCK_REFERENCE_TIME,
+    updated_by: "system",
+    last_sweep: null,
+  };
 
   constructor(options: MockOpsAPIClientOptions = {}) {
     this.#scenario = options.scenario ?? "healthy";
@@ -1247,7 +1267,28 @@ export class MockOpsAPIClient implements OpsAPIClient {
 
   async getConfig(): Promise<AdminConfigResponse> {
     this.#assertAuthorized();
-    return clone(buildConfig(this.#scenario));
+    const cfg = clone(buildConfig(this.#scenario));
+    cfg.message_retention_ttl_seconds = {
+      value: this.#retentionPolicy.message_retention_seconds,
+      source: this.#retentionPolicy.source,
+    };
+    cfg.attachment_retention_ttl_seconds = {
+      value: this.#retentionPolicy.attachment_retention_seconds,
+      source: this.#retentionPolicy.source,
+    };
+    cfg.retention_max_ttl_seconds = {
+      value: this.#retentionPolicy.max_retention_seconds,
+      source: "default",
+    };
+    cfg.message_cleanup_interval_seconds = {
+      value: this.#retentionPolicy.message_cleanup_interval_seconds,
+      source: "default",
+    };
+    cfg.attachment_cleanup_interval_seconds = {
+      value: this.#retentionPolicy.attachment_cleanup_interval_seconds,
+      source: "default",
+    };
+    return cfg;
   }
 
   async getReadiness(): Promise<ReadinessResponse> {
@@ -2944,6 +2985,130 @@ export class MockOpsAPIClient implements OpsAPIClient {
       id: removed.id,
       deleted: true,
     };
+  }
+
+  async getRetentionPolicy(): Promise<AdminRetentionPolicyResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("viewer");
+    return clone(this.#retentionPolicy);
+  }
+
+  async updateRetentionPolicy(
+    req: AdminUpdateRetentionPolicyRequest,
+  ): Promise<AdminRetentionPolicyResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+
+    const hasMsg = req.message_retention_seconds !== undefined;
+    const hasAtt = req.attachment_retention_seconds !== undefined;
+    if (!hasMsg && !hasAtt) {
+      throw new OpsAPIError(
+        400,
+        "invalid_retention_ttl",
+        "at least one of message_retention_seconds or attachment_retention_seconds is required",
+      );
+    }
+
+    const { min_retention_seconds: minSec, max_retention_seconds: maxSec } = this.#retentionPolicy;
+    let nextMsg = this.#retentionPolicy.message_retention_seconds;
+    let nextAtt = this.#retentionPolicy.attachment_retention_seconds;
+
+    if (hasMsg) {
+      const val = req.message_retention_seconds;
+      if (typeof val !== "number" || !Number.isInteger(val) || val < minSec || val > maxSec) {
+        throw new OpsAPIError(
+          400,
+          "invalid_retention_ttl",
+          "message_retention_seconds must be within [min_retention_seconds, max_retention_seconds]",
+        );
+      }
+      nextMsg = val;
+    }
+
+    if (hasAtt) {
+      const val = req.attachment_retention_seconds;
+      if (typeof val !== "number" || !Number.isInteger(val) || val < minSec || val > maxSec) {
+        throw new OpsAPIError(
+          400,
+          "invalid_retention_ttl",
+          "attachment_retention_seconds must be within [min_retention_seconds, max_retention_seconds]",
+        );
+      }
+      nextAtt = val;
+    }
+
+    this.#retentionPolicy = {
+      ...this.#retentionPolicy,
+      message_retention_seconds: nextMsg,
+      attachment_retention_seconds: nextAtt,
+      source: "admin",
+      updated_at: MOCK_REFERENCE_TIME,
+      updated_by: this.#session().subject,
+    };
+
+    this.#auditEntries.unshift({
+      id: `aud-ret-${this.#auditEntries.length + 1}`,
+      timestamp: MOCK_REFERENCE_TIME,
+      actor: this.#session().subject,
+      role: this.#role,
+      action: "admin.retention.update",
+      target: "retention_policy",
+      outcome: "success",
+      metadata: {
+        message_retention_seconds: this.#retentionPolicy.message_retention_seconds,
+        attachment_retention_seconds: this.#retentionPolicy.attachment_retention_seconds,
+        source: this.#retentionPolicy.source,
+      },
+    });
+
+    return clone(this.#retentionPolicy);
+  }
+
+  async triggerRetentionSweep(): Promise<AdminRetentionSweepStats> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+
+    let purgedAttachments = 0;
+    let freedBytes = 0;
+    this.#attachmentItems = this.#attachmentItems.filter((item) => {
+      if (!item.referenced) {
+        purgedAttachments += 1;
+        freedBytes += item.size_bytes + item.thumb_bytes;
+        return false;
+      }
+      return true;
+    });
+
+    const purgedMessages = purgedAttachments > 0 ? 12 : 0;
+    const stats: AdminRetentionSweepStats = {
+      purged_messages: purgedMessages,
+      purged_attachments: purgedAttachments,
+      freed_bytes: freedBytes,
+      swept_at: MOCK_REFERENCE_TIME,
+    };
+
+    this.#retentionPolicy = {
+      ...this.#retentionPolicy,
+      last_sweep: clone(stats),
+    };
+
+    this.#auditEntries.unshift({
+      id: `aud-ret-${this.#auditEntries.length + 1}`,
+      timestamp: MOCK_REFERENCE_TIME,
+      actor: this.#session().subject,
+      role: this.#role,
+      action: "admin.retention.sweep",
+      target: "retention_policy",
+      outcome: "success",
+      metadata: {
+        purged_messages: stats.purged_messages,
+        purged_attachments: stats.purged_attachments,
+        freed_bytes: stats.freed_bytes,
+        swept_at: stats.swept_at,
+      },
+    });
+
+    return clone(stats);
   }
 
   #mockFreshness(): {
