@@ -159,6 +159,9 @@ type ReadCursor struct {
 	LastReadSeq       uint64    `json:"last_read_seq,omitempty"`
 	UnreadCount       int       `json:"unread_count"`
 	UpdatedAt         time.Time `json:"updated_at"`
+	DisplayName       string    `json:"display_name,omitempty"`
+	HasAvatar         bool      `json:"has_avatar,omitempty"`
+	AvatarETag        string    `json:"avatar_etag,omitempty"`
 }
 
 // DirectReadCursor tracks the last read message for a participant inside a
@@ -178,6 +181,9 @@ type PeerReadReceipt struct {
 	LastReadMessageID string    `json:"last_read_message_id"`
 	LastReadSeq       uint64    `json:"last_read_seq,omitempty"`
 	UpdatedAt         time.Time `json:"updated_at,omitzero"`
+	DisplayName       string    `json:"display_name,omitempty"`
+	HasAvatar         bool      `json:"has_avatar,omitempty"`
+	AvatarETag        string    `json:"avatar_etag,omitempty"`
 }
 
 // MessageStore defines the pluggable persistence contract for control-plane messaging.
