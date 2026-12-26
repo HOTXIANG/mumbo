@@ -715,10 +715,6 @@ class AttachmentCache(
         val jobsToStart = mutableListOf<Job>()
 
         synchronized(lock) {
-            // Terminal Expired entries are never re-enqueued or retried.
-            if (originalStates[attId] is OriginalDownloadState.Expired) {
-                return@synchronized
-            }
             val activeEpoch = epoch
             for (rawId in attachmentIds) {
                 val attId = rawId.trim()
