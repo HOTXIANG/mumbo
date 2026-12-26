@@ -209,6 +209,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private const int MaxCachedUserAvatars = 128;
     private readonly Dictionary<string, (byte[] Data, string? ETag)> _userAvatarCacheByKey = new(StringComparer.Ordinal);
     private readonly LinkedList<string> _userAvatarCacheLru = new();
+    private readonly Dictionary<string, UserProfile> _userProfilesById = new(StringComparer.Ordinal);
     private string? _focusedDirectPeerIdentity;
     private Func<string, string?>? _socialAliasProvider;
     private readonly record struct SessionScopeSnapshot(
@@ -5373,6 +5374,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _lastSentDirectCursorByPeer.Clear();
             _userAvatarCacheByKey.Clear();
             _userAvatarCacheLru.Clear();
+            _userProfilesById.Clear();
             CancelAndClearDebounceCtsLocked(_channelCursorDebounceCts);
             CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
             _participantAudioPreferences.Clear();
@@ -6370,6 +6372,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _lastSentDirectCursorByPeer.Clear();
             _userAvatarCacheByKey.Clear();
             _userAvatarCacheLru.Clear();
+            _userProfilesById.Clear();
             CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
         }
 
@@ -7639,6 +7642,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _lastSentDirectCursorByPeer.Clear();
             _userAvatarCacheByKey.Clear();
             _userAvatarCacheLru.Clear();
+            _userProfilesById.Clear();
             CancelAndClearDebounceCtsLocked(_channelCursorDebounceCts);
             CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
         }
@@ -8516,7 +8520,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             scope = CaptureSessionScopeUnderLock(_activeJoinToken);
-            cacheKey = $"{scope.ServerKey}|{scope.Identity}|{trimmedUser}";
+            cacheKey = UserProfileValidation.BuildAvatarCacheKey(scope.ServerKey, scope.Identity, trimmedUser);
             if (_userAvatarCacheByKey.TryGetValue(cacheKey, out var entry))
             {
                 cached = entry;
@@ -8595,6 +8599,347 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             return cached?.Data;
+        }
+    }
+
+    /// <summary>Snapshot of session-scoped cached user profiles keyed by user ID.</summary>
+    public IReadOnlyDictionary<string, UserProfile> UserProfilesById
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return new Dictionary<string, UserProfile>(_userProfilesById, StringComparer.Ordinal);
+            }
+        }
+    }
+
+    /// <summary>Returns the cached profile for <paramref name="userId"/> if loaded in the active scope.</summary>
+    public UserProfile? GetCachedUserProfile(string? userId)
+    {
+        string? trimmedUser = ReadReceiptPolicy.NonEmptyTrimmed(userId);
+        if (trimmedUser is null)
+        {
+            return null;
+        }
+
+        lock (_stateSync)
+        {
+            return _userProfilesById.TryGetValue(trimmedUser, out UserProfile? profile) ? profile : null;
+        }
+    }
+
+    /// <summary>
+    /// Fetches a user's profile via <c>GET /api/v1/users/{id}/profile</c>, caching strictly within the
+    /// active <c>(serverKey, identity, joinToken)</c> scope and discarding stale cross-scope responses.
+    /// </summary>
+    public async Task<UserProfile?> FetchUserProfileAsync(
+        string userId,
+        bool forceRefresh = false,
+        CancellationToken cancellationToken = default)
+    {
+        string validatedUser = UserProfileValidation.RequireValidUserId(userId);
+        SessionScopeSnapshot scope;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return null;
+            }
+
+            if (!forceRefresh && _userProfilesById.TryGetValue(validatedUser, out UserProfile? cached))
+            {
+                return cached;
+            }
+
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        UserProfile profile = await scope.Client!.GetUserProfileAsync(
+            validatedUser,
+            scope.JoinToken!,
+            cancellationToken).ConfigureAwait(false);
+
+        bool stored = false;
+        lock (_stateSync)
+        {
+            if (IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+            {
+                _userProfilesById[validatedUser] = profile;
+                stored = true;
+            }
+        }
+
+        if (stored)
+        {
+            OnPropertyChanged(nameof(UserProfilesById));
+        }
+
+        return profile;
+    }
+
+    /// <summary>
+    /// Validates and updates the authenticated user's own profile (display name and/or bio)
+    /// via <c>PATCH /api/v1/users/{id}/profile</c>.
+    /// </summary>
+    public async Task<UserProfile> UpdateSelfProfileAsync(
+        string? displayName,
+        string? bio,
+        CancellationToken cancellationToken = default)
+    {
+        string? validatedDisplayName = null;
+        if (displayName is not null)
+        {
+            UserProfileValidationResult nameResult = UserProfileValidation.ValidateDisplayName(displayName);
+            if (!nameResult.IsValid)
+            {
+                throw new UserProfileValidationException(nameResult.Error, nameResult.Message ?? "Invalid display name.");
+            }
+
+            validatedDisplayName = nameResult.NormalizedValue;
+        }
+
+        string? validatedBio = null;
+        if (bio is not null)
+        {
+            UserProfileValidationResult bioResult = UserProfileValidation.ValidateBio(bio);
+            if (!bioResult.IsValid)
+            {
+                throw new UserProfileValidationException(bioResult.Error, bioResult.Message ?? "Invalid bio.");
+            }
+
+            validatedBio = bioResult.NormalizedValue;
+        }
+
+        SessionScopeSnapshot scope;
+        string selfId;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken) || string.IsNullOrWhiteSpace(_activeBookmark?.Identity))
+            {
+                throw new InvalidOperationException("Join a voice channel on a connected server to edit your profile.");
+            }
+
+            selfId = UserProfileValidation.RequireValidUserId(_activeBookmark.Identity);
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        UserProfile updated = await scope.Client!.UpdateUserProfileAsync(
+            selfId,
+            new UpdateUserProfileRequest(DisplayName: validatedDisplayName, Bio: validatedBio),
+            scope.JoinToken!,
+            cancellationToken).ConfigureAwait(false);
+
+        bool stored = false;
+        lock (_stateSync)
+        {
+            if (IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+            {
+                _userProfilesById[selfId] = updated;
+                stored = true;
+            }
+        }
+
+        if (stored)
+        {
+            OnPropertyChanged(nameof(UserProfilesById));
+        }
+
+        return updated;
+    }
+
+    /// <summary>
+    /// Validates and uploads the authenticated user's own avatar via <c>PUT /api/v1/users/{id}/avatar</c>,
+    /// updating both the profile cache and session-scoped avatar byte cache on success.
+    /// </summary>
+    public async Task<AvatarUploadResponse> UploadSelfAvatarAsync(
+        byte[] data,
+        string contentType,
+        CancellationToken cancellationToken = default)
+    {
+        UserProfileValidationResult validation = UserProfileValidation.ValidateAvatarUpload(data, contentType);
+        if (!validation.IsValid)
+        {
+            throw new UserProfileValidationException(validation.Error, validation.Message ?? "Invalid avatar upload.");
+        }
+
+        SessionScopeSnapshot scope;
+        string selfId;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken) || string.IsNullOrWhiteSpace(_activeBookmark?.Identity))
+            {
+                throw new InvalidOperationException("Join a voice channel on a connected server to update your avatar.");
+            }
+
+            selfId = UserProfileValidation.RequireValidUserId(_activeBookmark.Identity);
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        AvatarUploadResponse uploaded = await scope.Client!.UploadUserAvatarAsync(
+            selfId,
+            data,
+            validation.NormalizedValue,
+            scope.JoinToken!,
+            cancellationToken).ConfigureAwait(false);
+
+        bool stored = false;
+        lock (_stateSync)
+        {
+            if (IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+            {
+                UserProfile existing = _userProfilesById.TryGetValue(selfId, out UserProfile? current)
+                    ? current
+                    : new UserProfile(UserId: selfId);
+                _userProfilesById[selfId] = existing with
+                {
+                    HasAvatar = true,
+                    AvatarETag = uploaded.ETag,
+                    AvatarMimeType = uploaded.ContentType,
+                    AvatarSizeBytes = uploaded.SizeBytes,
+                    UpdatedAt = uploaded.UpdatedAt,
+                };
+
+                string cacheKey = UserProfileValidation.BuildAvatarCacheKey(scope.ServerKey, scope.Identity, selfId);
+                byte[] copy = new byte[data.Length];
+                Buffer.BlockCopy(data, 0, copy, 0, data.Length);
+                _userAvatarCacheByKey[cacheKey] = (copy, uploaded.ETag);
+                _userAvatarCacheLru.Remove(cacheKey);
+                _userAvatarCacheLru.AddLast(cacheKey);
+                while (_userAvatarCacheLru.Count > MaxCachedUserAvatars && _userAvatarCacheLru.First is { } oldest)
+                {
+                    _userAvatarCacheLru.RemoveFirst();
+                    _userAvatarCacheByKey.Remove(oldest.Value);
+                }
+
+                stored = true;
+            }
+        }
+
+        if (stored)
+        {
+            OnPropertyChanged(nameof(UserProfilesById));
+        }
+
+        return uploaded;
+    }
+
+    /// <summary>
+    /// Deletes the authenticated user's own avatar via <c>DELETE /api/v1/users/{id}/avatar</c>
+    /// and evicts cached avatar bytes for self.
+    /// </summary>
+    public async Task DeleteSelfAvatarAsync(CancellationToken cancellationToken = default)
+    {
+        SessionScopeSnapshot scope;
+        string selfId;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken) || string.IsNullOrWhiteSpace(_activeBookmark?.Identity))
+            {
+                throw new InvalidOperationException("Join a voice channel on a connected server to remove your avatar.");
+            }
+
+            selfId = UserProfileValidation.RequireValidUserId(_activeBookmark.Identity);
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        await scope.Client!.DeleteUserAvatarAsync(selfId, scope.JoinToken!, cancellationToken)
+            .ConfigureAwait(false);
+
+        bool stored = false;
+        lock (_stateSync)
+        {
+            if (IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+            {
+                if (_userProfilesById.TryGetValue(selfId, out UserProfile? existing))
+                {
+                    _userProfilesById[selfId] = existing with
+                    {
+                        HasAvatar = false,
+                        AvatarETag = null,
+                        AvatarMimeType = null,
+                        AvatarSizeBytes = null,
+                    };
+                }
+
+                string cacheKey = UserProfileValidation.BuildAvatarCacheKey(scope.ServerKey, scope.Identity, selfId);
+                _userAvatarCacheByKey.Remove(cacheKey);
+                _userAvatarCacheLru.Remove(cacheKey);
+                stored = true;
+            }
+        }
+
+        if (stored)
+        {
+            OnPropertyChanged(nameof(UserProfilesById));
+        }
+    }
+
+    /// <summary>
+    /// Resets a target user's bio via <c>DELETE /api/v1/admin/users/{id}/bio</c> using an explicit
+    /// memory-only moderator/admin bearer token. Never falls back to the caller's regular join JWT.
+    /// </summary>
+    public async Task<AdminResetUserBioResponse> AdminResetUserBioAsync(
+        string targetUserId,
+        string? reason,
+        string adminBearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        string validatedTarget = UserProfileValidation.RequireValidUserId(targetUserId);
+        string trimmedToken = (adminBearerToken ?? string.Empty).Trim();
+        if (trimmedToken.Length == 0)
+        {
+            throw new MumboApiException(
+                System.Net.HttpStatusCode.Unauthorized,
+                "unauthorized",
+                "Moderator or admin bearer token is required.");
+        }
+
+        SessionScopeSnapshot scope;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null)
+            {
+                throw new InvalidOperationException("Connect to a server before resetting a user bio.");
+            }
+
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        try
+        {
+            AdminResetUserBioResponse response = await scope.Client!.AdminResetUserBioAsync(
+                validatedTarget,
+                reason,
+                trimmedToken,
+                cancellationToken).ConfigureAwait(false);
+
+            bool stored = false;
+            lock (_stateSync)
+            {
+                if (IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: false))
+                {
+                    _userProfilesById[validatedTarget] = response.Profile;
+                    stored = true;
+                }
+            }
+
+            if (stored)
+            {
+                OnPropertyChanged(nameof(UserProfilesById));
+            }
+
+            return response;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            string redacted = UserProfileValidation.RedactSecrets(ex.Message, trimmedToken);
+            if (ex is MumboApiException apiEx)
+            {
+                throw new MumboApiException(apiEx.StatusCode, apiEx.ErrorCode, redacted);
+            }
+
+            throw new InvalidOperationException(redacted);
         }
     }
 

@@ -1006,6 +1006,161 @@ public sealed class MumboApiClient
         return AttachmentDownloadResult.FromData(bytes, normalizedMime, eTag);
     }
 
+    /// <summary>Fetches a user's profile via <c>GET /api/v1/users/{id}/profile</c>.</summary>
+    public async Task<UserProfile> GetUserProfileAsync(
+        string userId,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        string encodedId = EncodeValidatedUserId(userId);
+        string rawToken = ExtractBearerToken(bearerToken);
+        Uri targetUri = BuildUri($"api/v1/users/{encodedId}/profile");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<UserProfile>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Updates the authenticated user's own profile via <c>PATCH /api/v1/users/{id}/profile</c>.</summary>
+    public async Task<UserProfile> UpdateUserProfileAsync(
+        string userId,
+        UpdateUserProfileRequest request,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.DisplayName is null && request.Bio is null)
+        {
+            throw new UserProfileValidationException(
+                UserProfileValidationError.EmptyUpdate,
+                "No profile changes to save.");
+        }
+
+        string encodedId = EncodeValidatedUserId(userId);
+        string rawToken = ExtractBearerToken(bearerToken);
+        Uri targetUri = BuildUri($"api/v1/users/{encodedId}/profile");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Patch, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<UserProfile>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Uploads raw validated avatar bytes via <c>PUT /api/v1/users/{id}/avatar</c>.</summary>
+    public async Task<AvatarUploadResponse> UploadUserAvatarAsync(
+        string userId,
+        byte[] data,
+        string contentType,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        string encodedId = EncodeValidatedUserId(userId);
+        string rawToken = ExtractBearerToken(bearerToken);
+        UserProfileValidationResult validation = UserProfileValidation.ValidateAvatarUpload(data, contentType);
+        if (!validation.IsValid)
+        {
+            throw new UserProfileValidationException(
+                validation.Error,
+                validation.Message ?? "Invalid avatar upload.");
+        }
+
+        Uri targetUri = BuildUri($"api/v1/users/{encodedId}/avatar");
+        EnsureSameOrigin(targetUri);
+
+        using var content = new ByteArrayContent(data);
+        content.Headers.ContentType = new MediaTypeHeaderValue(validation.NormalizedValue);
+
+        using var request = new HttpRequestMessage(HttpMethod.Put, targetUri)
+        {
+            Content = content,
+        };
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<AvatarUploadResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes the authenticated user's own avatar via <c>DELETE /api/v1/users/{id}/avatar</c>.</summary>
+    public async Task DeleteUserAvatarAsync(
+        string userId,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        string encodedId = EncodeValidatedUserId(userId);
+        string rawToken = ExtractBearerToken(bearerToken);
+        Uri targetUri = BuildUri($"api/v1/users/{encodedId}/avatar");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Delete, targetUri);
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await BuildApiExceptionAsync(response, cancellationToken, rawToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Moderator/admin reset of a target user's bio via <c>DELETE /api/v1/admin/users/{id}/bio</c>.
+    /// Requires an explicit moderator/admin bearer token; never falls back to a regular join JWT.
+    /// </summary>
+    public async Task<AdminResetUserBioResponse> AdminResetUserBioAsync(
+        string userId,
+        string? reason,
+        string adminBearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        string encodedId = EncodeValidatedUserId(userId);
+        string rawAdminToken = ExtractBearerToken(adminBearerToken);
+        Uri targetUri = BuildUri($"api/v1/admin/users/{encodedId}/bio");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Delete, targetUri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawAdminToken);
+
+        string trimmedReason = (reason ?? string.Empty).Trim();
+        if (trimmedReason.Length > 0)
+        {
+            request.Content = JsonContent.Create(new AdminResetUserBioRequest(trimmedReason), options: JsonOptions);
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<AdminResetUserBioResponse>(response, cancellationToken, rawAdminToken)
+            .ConfigureAwait(false);
+    }
+
+    private static string EncodeValidatedUserId(string userId)
+    {
+        string validated = UserProfileValidation.RequireValidUserId(userId);
+        return Uri.EscapeDataString(validated);
+    }
+
     /// <summary>Fetches caller's read cursor and unread count for a channel (<c>GET /api/v1/channels/{id}/read-cursor</c>).</summary>
     public async Task<ReadCursor> GetChannelReadCursorAsync(
         string channelId,

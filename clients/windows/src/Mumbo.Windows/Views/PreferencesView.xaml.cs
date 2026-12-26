@@ -6,9 +6,12 @@ using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
+using Mumbo.Windows.Services;
 
 namespace Mumbo.Windows.Views;
 
@@ -16,11 +19,12 @@ namespace Mumbo.Windows.Views;
 public enum PreferencesTab
 {
     General = 0,
-    Input = 1,
-    Output = 2,
-    Notifications = 3,
-    Logging = 4,
-    About = 5,
+    Profile = 1,
+    Input = 2,
+    Output = 3,
+    Notifications = 4,
+    Logging = 5,
+    About = 6,
 }
 
 /// <summary>Transmit mode options presented in Preferences Input settings.</summary>
@@ -138,6 +142,13 @@ public sealed partial class PreferencesView : UserControl
     private bool _syncingLoopbackGain;
     private CancellationTokenSource? _refreshCts;
     private string _logFolderPath;
+    private string? _profileIdentity;
+    private string _profileFallbackDisplayName = string.Empty;
+    private bool _profileCanEdit;
+    private UserProfile? _loadedProfile;
+    private bool _profileBioPreviewMode;
+    private bool _isSavingProfile;
+    private int _profileLoadGeneration;
 
     public PreferencesView()
     {
@@ -180,6 +191,24 @@ public sealed partial class PreferencesView : UserControl
     /// device pickers, and surfaces any error inline.
     /// </summary>
     public Func<CancellationToken, Task<AudioDeviceList?>>? RefreshDevicesAsync { get; set; }
+
+    /// <summary>Provides the host window HWND required for <see cref="AvatarCropDialog"/> file pickers.</summary>
+    public Func<nint>? WindowHandleProvider { get; set; }
+
+    /// <summary>Async callback to fetch the signed-in user's profile from the server.</summary>
+    public Func<string, CancellationToken, Task<UserProfile?>>? LoadProfileAsync { get; set; }
+
+    /// <summary>Async callback to save display name and bio changes.</summary>
+    public Func<string?, string?, CancellationToken, Task<UserProfile>>? SaveProfileAsync { get; set; }
+
+    /// <summary>Async callback to upload cropped avatar bytes.</summary>
+    public Func<byte[], string, CancellationToken, Task<AvatarUploadResponse>>? UploadAvatarAsync { get; set; }
+
+    /// <summary>Async callback to remove the signed-in user's avatar.</summary>
+    public Func<CancellationToken, Task>? RemoveAvatarAsync { get; set; }
+
+    /// <summary>Async callback to load avatar bytes for the live preview.</summary>
+    public Func<string, string?, CancellationToken, Task<byte[]?>>? LoadAvatarAsync { get; set; }
 
     /// <summary>Raised when the user switches the active Preferences tab.</summary>
     public event EventHandler<PreferencesTab>? SelectedTabChanged;
@@ -962,11 +991,485 @@ public sealed partial class PreferencesView : UserControl
         }
     }
 
+    /// <summary>Updates the signed-in user context displayed on the Profile tab.</summary>
+    public void SetProfileContext(
+        string? identity,
+        string? displayName,
+        bool canEditOnServer,
+        UserProfile? cachedProfile = null)
+    {
+        bool identityChanged = !string.Equals(_profileIdentity, identity, StringComparison.Ordinal);
+        _profileIdentity = string.IsNullOrWhiteSpace(identity) ? null : identity.Trim();
+        _profileFallbackDisplayName = displayName?.Trim() ?? string.Empty;
+        _profileCanEdit = canEditOnServer && _profileIdentity is not null;
+        if (identityChanged)
+        {
+            _loadedProfile = null;
+        }
+
+        if (cachedProfile is not null)
+        {
+            _loadedProfile = cachedProfile;
+        }
+
+        ProfileDisconnectedCard.Visibility = _profileCanEdit ? Visibility.Collapsed : Visibility.Visible;
+        ProfileEditorContent.Visibility = _profileCanEdit ? Visibility.Visible : Visibility.Collapsed;
+
+        if (!_profileCanEdit)
+        {
+            return;
+        }
+
+        ProfileIdentityLabel.Text = $"@{_profileIdentity}";
+        SyncProfileDraftsFromLoaded();
+        UpdateProfileAvatarVisuals();
+        UpdateProfileBioTabVisuals();
+        UpdateProfileCountersAndValidation();
+
+        if (_selectedTab == PreferencesTab.Profile && (_loadedProfile is null || identityChanged))
+        {
+            _ = RefreshProfileFromServerAsync();
+        }
+    }
+
+    private async Task RefreshProfileFromServerAsync()
+    {
+        if (!_profileCanEdit || _profileIdentity is null || LoadProfileAsync is null)
+        {
+            return;
+        }
+
+        int gen = ++_profileLoadGeneration;
+        string identity = _profileIdentity;
+        SetProfileBusy(true);
+        ProfileStatusBanner.Visibility = Visibility.Collapsed;
+        try
+        {
+            UserProfile? profile = await LoadProfileAsync(identity, CancellationToken.None);
+            if (gen != _profileLoadGeneration)
+            {
+                return;
+            }
+
+            if (profile is not null)
+            {
+                _loadedProfile = profile;
+                SyncProfileDraftsFromLoaded();
+                UpdateProfileAvatarVisuals();
+                UpdateProfileCountersAndValidation();
+                _ = LoadProfileAvatarPreviewAsync(gen, identity, profile.AvatarETag);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (gen == _profileLoadGeneration)
+            {
+                ShowProfileStatus($"Failed to load profile: {ex.Message}", isError: true);
+            }
+        }
+        finally
+        {
+            if (gen == _profileLoadGeneration)
+            {
+                SetProfileBusy(false);
+            }
+        }
+    }
+
+    private async Task LoadProfileAvatarPreviewAsync(int generation, string identity, string? knownETag)
+    {
+        if (LoadAvatarAsync is null)
+        {
+            return;
+        }
+
+        try
+        {
+            byte[]? bytes = await LoadAvatarAsync(identity, knownETag, CancellationToken.None);
+            if (generation != _profileLoadGeneration)
+            {
+                return;
+            }
+
+            if (bytes is not { Length: > 0 })
+            {
+                ProfileAvatarImageEllipse.Visibility = Visibility.Collapsed;
+                ProfileAvatarFallbackCircle.Visibility = Visibility.Visible;
+                return;
+            }
+
+            BitmapImage bitmap = await WindowsImageCompressor.DecodeBitmapImageAsync(bytes);
+            if (generation != _profileLoadGeneration)
+            {
+                return;
+            }
+
+            ProfileAvatarImageEllipse.Fill = new ImageBrush
+            {
+                ImageSource = bitmap,
+                Stretch = Stretch.UniformToFill,
+            };
+            ProfileAvatarImageEllipse.Visibility = Visibility.Visible;
+            ProfileAvatarFallbackCircle.Visibility = Visibility.Collapsed;
+        }
+        catch
+        {
+            if (generation == _profileLoadGeneration)
+            {
+                ProfileAvatarImageEllipse.Visibility = Visibility.Collapsed;
+                ProfileAvatarFallbackCircle.Visibility = Visibility.Visible;
+            }
+        }
+    }
+
+    private void SyncProfileDraftsFromLoaded()
+    {
+        _isUpdatingControls = true;
+        try
+        {
+            ProfileDisplayNameTextBox.Text = _loadedProfile?.DisplayName ?? _profileFallbackDisplayName;
+            ProfileBioTextBox.Text = _loadedProfile?.Bio ?? string.Empty;
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+
+        RenderProfileBioPreview();
+    }
+
+    private void UpdateProfileAvatarVisuals()
+    {
+        string effectiveName = !string.IsNullOrWhiteSpace(ProfileDisplayNameTextBox.Text)
+            ? ProfileDisplayNameTextBox.Text.Trim()
+            : (_loadedProfile?.DisplayName ?? _profileFallbackDisplayName);
+        string seed = _profileIdentity ?? effectiveName;
+        (byte r, byte g, byte b) = AvatarFallbackStyle.GetColorForSeed(seed);
+        ProfileAvatarFallbackCircle.Background = new SolidColorBrush(global::Windows.UI.Color.FromArgb(0xFF, r, g, b));
+        ProfileAvatarInitialsText.Text = UserProfileValidation.GetInitials(effectiveName, _profileIdentity);
+        ProfileRemoveAvatarButton.Visibility = _loadedProfile?.HasAvatar == true
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        if (_loadedProfile?.HasAvatar == true && _profileIdentity is not null)
+        {
+            _ = LoadProfileAvatarPreviewAsync(_profileLoadGeneration, _profileIdentity, _loadedProfile.AvatarETag);
+        }
+        else
+        {
+            ProfileAvatarImageEllipse.Visibility = Visibility.Collapsed;
+            ProfileAvatarFallbackCircle.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void UpdateProfileBioTabVisuals()
+    {
+        ApplySegmentedStyle(ProfileBioEditTabButton, !_profileBioPreviewMode);
+        ApplySegmentedStyle(ProfileBioPreviewTabButton, _profileBioPreviewMode);
+        ProfileBioTextBox.Visibility = _profileBioPreviewMode ? Visibility.Collapsed : Visibility.Visible;
+        ProfileBioPreviewBorder.Visibility = _profileBioPreviewMode ? Visibility.Visible : Visibility.Collapsed;
+
+        if (_profileBioPreviewMode)
+        {
+            RenderProfileBioPreview();
+        }
+    }
+
+    private void RenderProfileBioPreview()
+    {
+        ProfileBioPreviewRichText.Blocks.Clear();
+        string bio = (ProfileBioTextBox.Text ?? string.Empty).Trim();
+        var paragraph = new Paragraph();
+        if (bio.Length == 0)
+        {
+            paragraph.Inlines.Add(new Run
+            {
+                Text = "Nothing to preview.",
+                Foreground = ResolveBrush("PrefSecondaryTextBrush", BrushFromArgb(0xA6, 0x8E, 0x8E, 0x93)),
+            });
+        }
+        else
+        {
+            foreach ((string text, Uri? safeLink) in UserProfileValidation.SplitBioSegments(bio))
+            {
+                if (safeLink is not null)
+                {
+                    var link = new Hyperlink { NavigateUri = safeLink };
+                    link.Inlines.Add(new Run { Text = text });
+                    paragraph.Inlines.Add(link);
+                }
+                else
+                {
+                    paragraph.Inlines.Add(new Run { Text = text });
+                }
+            }
+        }
+
+        ProfileBioPreviewRichText.Blocks.Add(paragraph);
+    }
+
+    private void UpdateProfileCountersAndValidation()
+    {
+        int nameCount = UserProfileValidation.GetDisplayNameCharCount(ProfileDisplayNameTextBox.Text);
+        int bioBytes = UserProfileValidation.GetBioUtf8ByteCount(ProfileBioTextBox.Text);
+
+        Brush secondaryBrush = ResolveBrush("PrefSecondaryTextBrush", BrushFromArgb(0xA6, 0x8E, 0x8E, 0x93));
+        Brush redBrush = ResolveBrush("PrefRedBrush", BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A));
+
+        ProfileDisplayNameCounterText.Text = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{nameCount} / {UserProfileLimits.MaxDisplayNameLength}");
+        ProfileDisplayNameCounterText.Foreground = nameCount > UserProfileLimits.MaxDisplayNameLength
+            ? redBrush
+            : secondaryBrush;
+
+        ProfileBioByteCounterText.Text = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{bioBytes} / {UserProfileLimits.MaxBioBytes} bytes");
+        ProfileBioByteCounterText.Foreground = bioBytes > UserProfileLimits.MaxBioBytes
+            ? redBrush
+            : secondaryBrush;
+
+        UserProfileValidationResult nameResult = UserProfileValidation.ValidateDisplayName(ProfileDisplayNameTextBox.Text);
+        UserProfileValidationResult bioResult = UserProfileValidation.ValidateBio(ProfileBioTextBox.Text);
+        string? validationError = !nameResult.IsValid
+            ? nameResult.Message
+            : (!bioResult.IsValid ? bioResult.Message : null);
+
+        ProfileSaveButton.IsEnabled = !_isSavingProfile && validationError is null;
+        if (validationError is not null)
+        {
+            ShowProfileStatus(validationError, isError: true);
+        }
+        else if (ProfileStatusBanner.Visibility == Visibility.Visible
+            && ProfileStatusText.Foreground is SolidColorBrush scb
+            && scb.Color == global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x45, 0x3A))
+        {
+            ProfileStatusBanner.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void ProfileDraft_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        UpdateProfileDraftVisuals();
+        UpdateProfileCountersAndValidation();
+        if (_profileBioPreviewMode)
+        {
+            RenderProfileBioPreview();
+        }
+    }
+
+    private void UpdateProfileDraftVisuals()
+    {
+        string effectiveName = !string.IsNullOrWhiteSpace(ProfileDisplayNameTextBox.Text)
+            ? ProfileDisplayNameTextBox.Text.Trim()
+            : (_loadedProfile?.DisplayName ?? _profileFallbackDisplayName);
+        string seed = _profileIdentity ?? effectiveName;
+        (byte r, byte g, byte b) = AvatarFallbackStyle.GetColorForSeed(seed);
+        ProfileAvatarFallbackCircle.Background = new SolidColorBrush(global::Windows.UI.Color.FromArgb(0xFF, r, g, b));
+        ProfileAvatarInitialsText.Text = UserProfileValidation.GetInitials(effectiveName, _profileIdentity);
+    }
+
+    private void ProfileBioEditTabButton_Click(object sender, RoutedEventArgs e)
+    {
+        _profileBioPreviewMode = false;
+        UpdateProfileBioTabVisuals();
+    }
+
+    private void ProfileBioPreviewTabButton_Click(object sender, RoutedEventArgs e)
+    {
+        _profileBioPreviewMode = true;
+        UpdateProfileBioTabVisuals();
+    }
+
+    private void ProfileRevertButton_Click(object sender, RoutedEventArgs e)
+    {
+        SyncProfileDraftsFromLoaded();
+        ProfileStatusBanner.Visibility = Visibility.Collapsed;
+        UpdateProfileAvatarVisuals();
+        UpdateProfileCountersAndValidation();
+    }
+
+    private async void ProfileSaveButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isSavingProfile || SaveProfileAsync is null)
+        {
+            return;
+        }
+
+        UserProfileValidationResult nameResult = UserProfileValidation.ValidateDisplayName(ProfileDisplayNameTextBox.Text);
+        if (!nameResult.IsValid)
+        {
+            ShowProfileStatus(nameResult.Message ?? "Invalid display name.", isError: true);
+            return;
+        }
+
+        UserProfileValidationResult bioResult = UserProfileValidation.ValidateBio(ProfileBioTextBox.Text);
+        if (!bioResult.IsValid)
+        {
+            ShowProfileStatus(bioResult.Message ?? "Invalid bio.", isError: true);
+            return;
+        }
+
+        SetProfileBusy(true);
+        ProfileStatusBanner.Visibility = Visibility.Collapsed;
+        try
+        {
+            UserProfile updated = await SaveProfileAsync(
+                nameResult.NormalizedValue,
+                bioResult.NormalizedValue,
+                CancellationToken.None);
+            _loadedProfile = updated;
+            SyncProfileDraftsFromLoaded();
+            UpdateProfileCountersAndValidation();
+            ShowProfileStatus("Profile saved.", isError: false);
+        }
+        catch (Exception ex)
+        {
+            ShowProfileStatus(ex.Message, isError: true);
+        }
+        finally
+        {
+            SetProfileBusy(false);
+        }
+    }
+
+    private async void ProfileChangeAvatarButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (XamlRoot is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var dialog = new AvatarCropDialog
+            {
+                XamlRoot = XamlRoot,
+                WindowHandleProvider = WindowHandleProvider,
+                UploadAvatarAsync = UploadAvatarAsync,
+                RemoveAvatarAsync = RemoveAvatarAsync,
+            };
+            dialog.Configure(_loadedProfile?.HasAvatar == true);
+
+            ContentDialogResult result = await dialog.ShowAsync();
+            if (dialog.AvatarRemoved)
+            {
+                if (_loadedProfile is not null)
+                {
+                    _loadedProfile = _loadedProfile with { HasAvatar = false, AvatarETag = null, AvatarMimeType = null, AvatarSizeBytes = null };
+                }
+
+                ProfileAvatarSummaryText.Text = "Avatar removed.";
+                UpdateProfileAvatarVisuals();
+                ShowProfileStatus("Avatar removed.", isError: false);
+                return;
+            }
+
+            if (result == ContentDialogResult.Primary && dialog.Result is { } cropResult)
+            {
+                if (cropResult.UploadResponse is { } upload)
+                {
+                    UserProfile baseline = _loadedProfile ?? new UserProfile(
+                        UserId: _profileIdentity ?? upload.UserId,
+                        DisplayName: string.IsNullOrWhiteSpace(ProfileDisplayNameTextBox.Text)
+                            ? _profileFallbackDisplayName
+                            : ProfileDisplayNameTextBox.Text.Trim(),
+                        Bio: ProfileBioTextBox.Text ?? string.Empty);
+                    _loadedProfile = baseline with
+                    {
+                        HasAvatar = true,
+                        AvatarETag = upload.ETag,
+                        AvatarMimeType = upload.ContentType,
+                        AvatarSizeBytes = upload.SizeBytes,
+                        UpdatedAt = upload.UpdatedAt,
+                    };
+                }
+
+                string formatLabel = cropResult.MimeType.Equals("image/png", StringComparison.OrdinalIgnoreCase)
+                    ? "PNG"
+                    : "JPEG";
+                ProfileAvatarSummaryText.Text = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Uploaded {cropResult.Width}×{cropResult.Height} · {UserProfileValidation.FormatFileSize(cropResult.Data.Length)} {formatLabel}");
+                UpdateProfileAvatarVisuals();
+                ShowProfileStatus("Avatar updated.", isError: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowProfileStatus($"Failed to update avatar: {ex.Message}", isError: true);
+        }
+    }
+
+    private async void ProfileRemoveAvatarButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isSavingProfile || RemoveAvatarAsync is null)
+        {
+            return;
+        }
+
+        SetProfileBusy(true);
+        ProfileStatusBanner.Visibility = Visibility.Collapsed;
+        try
+        {
+            await RemoveAvatarAsync(CancellationToken.None);
+            if (_loadedProfile is not null)
+            {
+                _loadedProfile = _loadedProfile with
+                {
+                    HasAvatar = false,
+                    AvatarETag = null,
+                    AvatarMimeType = null,
+                    AvatarSizeBytes = null,
+                };
+            }
+
+            ProfileAvatarSummaryText.Text = "Avatar removed.";
+            UpdateProfileAvatarVisuals();
+            ShowProfileStatus("Avatar removed.", isError: false);
+        }
+        catch (Exception ex)
+        {
+            ShowProfileStatus($"Failed to remove avatar: {ex.Message}", isError: true);
+        }
+        finally
+        {
+            SetProfileBusy(false);
+        }
+    }
+
+    private void SetProfileBusy(bool busy)
+    {
+        _isSavingProfile = busy;
+        ProfileBusyRing.IsActive = busy;
+        ProfileBusyRing.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        ProfileSaveButton.IsEnabled = !busy;
+        ProfileRevertButton.IsEnabled = !busy;
+        ProfileChangeAvatarButton.IsEnabled = !busy;
+        ProfileRemoveAvatarButton.IsEnabled = !busy;
+    }
+
+    private void ShowProfileStatus(string message, bool isError)
+    {
+        ProfileStatusBanner.Background = isError ? StatusErrorBgBrush : StatusSuccessBgBrush;
+        ProfileStatusBanner.BorderBrush = isError ? StatusErrorBorderBrush : StatusSuccessBorderBrush;
+        ProfileStatusText.Foreground = isError ? StatusErrorIconBrush : StatusSuccessIconBrush;
+        ProfileStatusText.Text = message;
+        ProfileStatusBanner.Visibility = Visibility.Visible;
+    }
+
     private void PreferencesView_ActualThemeChanged(FrameworkElement sender, object args)
     {
         UpdateTabSelectionVisuals();
         UpdateTransmitModeVisuals();
         UpdateVadDetectionModeVisuals();
+        UpdateProfileBioTabVisuals();
     }
 
     private void PreferencesView_Unloaded(object sender, RoutedEventArgs e)
@@ -1546,6 +2049,7 @@ public sealed partial class PreferencesView : UserControl
     private void UpdateTabSelectionVisuals()
     {
         GeneralPanel.Visibility = _selectedTab == PreferencesTab.General ? Visibility.Visible : Visibility.Collapsed;
+        ProfilePanel.Visibility = _selectedTab == PreferencesTab.Profile ? Visibility.Visible : Visibility.Collapsed;
         InputPanel.Visibility = _selectedTab == PreferencesTab.Input ? Visibility.Visible : Visibility.Collapsed;
         OutputPanel.Visibility = _selectedTab == PreferencesTab.Output ? Visibility.Visible : Visibility.Collapsed;
         NotificationsPanel.Visibility = _selectedTab == PreferencesTab.Notifications ? Visibility.Visible : Visibility.Collapsed;
@@ -1553,11 +2057,17 @@ public sealed partial class PreferencesView : UserControl
         AboutPanel.Visibility = _selectedTab == PreferencesTab.About ? Visibility.Visible : Visibility.Collapsed;
 
         ApplyTabStyle(GeneralTabButton, GeneralTabIcon, GeneralTabLabel, _selectedTab == PreferencesTab.General);
+        ApplyTabStyle(ProfileTabButton, ProfileTabIcon, ProfileTabLabel, _selectedTab == PreferencesTab.Profile);
         ApplyTabStyle(InputTabButton, InputTabIcon, InputTabLabel, _selectedTab == PreferencesTab.Input);
         ApplyTabStyle(OutputTabButton, OutputTabIcon, OutputTabLabel, _selectedTab == PreferencesTab.Output);
         ApplyTabStyle(NotificationsTabButton, NotificationsTabIcon, NotificationsTabLabel, _selectedTab == PreferencesTab.Notifications);
         ApplyTabStyle(LoggingTabButton, LoggingTabIcon, LoggingTabLabel, _selectedTab == PreferencesTab.Logging);
         ApplyTabStyle(AboutTabButton, AboutTabIcon, AboutTabLabel, _selectedTab == PreferencesTab.About);
+
+        if (_selectedTab == PreferencesTab.Profile && _profileCanEdit && _loadedProfile is null)
+        {
+            _ = RefreshProfileFromServerAsync();
+        }
     }
 
     private void ApplyTabStyle(Button button, FontIcon icon, TextBlock label, bool isSelected)

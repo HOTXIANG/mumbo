@@ -215,6 +215,7 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ChannelDeleteRequested += ChannelTreePane_ChannelDeleteRequested;
         ChannelTreePane.ParticipantAudioSettingsRequested += ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested += ChannelTreePane_ParticipantMuteToggleRequested;
+        ChannelTreePane.ParticipantProfileRequested += ChannelTreePane_ParticipantProfileRequested;
         ChannelTreePane.ParticipantFriendToggleRequested += ChannelTreePane_ParticipantFriendToggleRequested;
         ChannelTreePane.ParticipantIgnoreToggleRequested += ChannelTreePane_ParticipantIgnoreToggleRequested;
         ChannelTreePane.ParticipantEditAliasNoteRequested += ChannelTreePane_ParticipantEditAliasNoteRequested;
@@ -294,6 +295,7 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ChannelDeleteRequested -= ChannelTreePane_ChannelDeleteRequested;
         ChannelTreePane.ParticipantAudioSettingsRequested -= ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested -= ChannelTreePane_ParticipantMuteToggleRequested;
+        ChannelTreePane.ParticipantProfileRequested -= ChannelTreePane_ParticipantProfileRequested;
         ChannelTreePane.ParticipantFriendToggleRequested -= ChannelTreePane_ParticipantFriendToggleRequested;
         ChannelTreePane.ParticipantIgnoreToggleRequested -= ChannelTreePane_ParticipantIgnoreToggleRequested;
         ChannelTreePane.ParticipantEditAliasNoteRequested -= ChannelTreePane_ParticipantEditAliasNoteRequested;
@@ -2149,46 +2151,130 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        bool isLocal = string.Equals(e.SenderIdentity, _session.ActiveBookmark?.Identity, StringComparison.Ordinal);
-        if (isLocal)
+        ShowUserProfileInspectorFlyout(e.SenderIdentity, e.SenderDisplayName, e.AnchorElement);
+    }
+
+    private void ChannelTreePane_ParticipantProfileRequested(
+        object? sender,
+        ParticipantProfileRequestedEventArgs e)
+    {
+        if (_isClosed || e.Participant is null || string.IsNullOrWhiteSpace(e.Participant.Identity))
         {
-            var selfContent = new StackPanel { Spacing = 6, Width = 240, Padding = new Thickness(4) };
-            selfContent.Children.Add(new TextBlock
-            {
-                Text = string.IsNullOrWhiteSpace(e.SenderDisplayName) ? e.SenderIdentity : e.SenderDisplayName,
-                FontSize = 14,
-                FontWeight = FontWeights.SemiBold,
-            });
-            selfContent.Children.Add(new TextBlock
-            {
-                Text = "This is you",
-                FontSize = 12,
-                Foreground = NeoMumbleThemeHelper.CreateBrush(
-                    NeoMumbleThemeHelper.GetNeutralGray(1)),
-            });
-            var selfFlyout = new Flyout { Content = selfContent };
-            selfFlyout.ShowAt(e.AnchorElement);
             return;
         }
 
-        ParticipantAudioPreference pref = _session.GetParticipantAudioPreference(e.SenderIdentity);
-        var flyoutContent = new UserAudioSettingsFlyout();
-        flyoutContent.Configure(e.SenderIdentity, e.SenderDisplayName, pref.Volume, pref.IsLocalMuted);
+        ShowUserProfileInspectorFlyout(
+            e.Participant.Identity,
+            e.Participant.DisplayName,
+            e.AnchorElement,
+            e.Participant);
+    }
 
-        var flyout = new Flyout { Content = flyoutContent };
-        flyoutContent.VolumeChanged += (_, args) =>
+    private void ShowUserProfileInspectorFlyout(
+        string userId,
+        string? fallbackDisplayName,
+        FrameworkElement anchorElement,
+        ParticipantState? knownParticipant = null)
+    {
+        bool isSelf = string.Equals(userId, _session.ActiveBookmark?.Identity, StringComparison.Ordinal);
+        ParticipantState? participant = knownParticipant ?? FindParticipantByIdentity(userId);
+        ParticipantAudioPreference pref = _session.GetParticipantAudioPreference(userId);
+        UserProfile? cachedProfile = _session.GetCachedUserProfile(userId);
+
+        string displayName = !string.IsNullOrWhiteSpace(fallbackDisplayName)
+            ? fallbackDisplayName
+            : (participant?.DisplayName ?? userId);
+
+        var inspector = new UserProfileInspectorFlyout
+        {
+            ShowMessageAction = false,
+            ShowMixerAction = !isSelf,
+            ShowResetBioAction = !isSelf && _session.IsConnected,
+            LoadProfileAsync = (id, ct) => _session.FetchUserProfileAsync(id, forceRefresh: false, ct),
+            LoadAvatarAsync = (id, etag, ct) => _session.LoadUserAvatarBytesAsync(id, etag, ct),
+        };
+
+        var flyout = new Flyout { Content = inspector };
+
+        inspector.VolumeChanged += (_, args) =>
             _session.SetParticipantVolume(args.ParticipantIdentity, args.VolumeLinear);
-        flyoutContent.LocalMuteChanged += (_, args) =>
+        inspector.LocalMuteChanged += (_, args) =>
             _session.SetParticipantLocalMuted(args.ParticipantIdentity, args.IsLocalMuted);
-        flyoutContent.ResetRequested += (_, args) =>
-            _session.ResetParticipantAudio(args.ParticipantIdentity);
-        flyoutContent.OpenInMixerRequested += (_, args) =>
+        inspector.OpenInMixerRequested += (_, args) =>
         {
             flyout.Hide();
             OpenAudioMixerWindow(args.ParticipantIdentity);
         };
+        inspector.ResetBioRequested += async (_, args) =>
+        {
+            flyout.Hide();
+            await OpenAdminResetBioDialogAsync(args.ParticipantIdentity, args.DisplayName);
+        };
 
-        flyout.ShowAt(e.AnchorElement);
+        inspector.Configure(new UserProfileInspectorTarget(
+            UserId: userId,
+            DisplayName: displayName,
+            IsSelf: isSelf,
+            IsTalking: participant?.IsSpeaking == true && participant.IsMuted == false && participant.IsServerMuted == false && participant.IsServerDeafened == false,
+            IsPrioritySpeaker: false,
+            IsMuted: participant?.IsMuted == true || participant?.IsServerMuted == true,
+            IsDeafened: participant?.IsDeafened == true || participant?.IsServerDeafened == true,
+            VolumeLinear: pref.Volume,
+            IsLocalMuted: pref.IsLocalMuted,
+            AvatarETag: cachedProfile?.AvatarETag,
+            InitialProfile: cachedProfile));
+
+        flyout.ShowAt(anchorElement);
+    }
+
+    private ParticipantState? FindParticipantByIdentity(string identity)
+    {
+        foreach (IReadOnlyList<ParticipantState> list in _session.ParticipantsByChannel.Values)
+        {
+            foreach (ParticipantState p in list)
+            {
+                if (string.Equals(p.Identity, identity, StringComparison.Ordinal))
+                {
+                    return p;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private async Task OpenAdminResetBioDialogAsync(string targetUserId, string targetDisplayName)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        _isDialogOpen = true;
+        try
+        {
+            var dialog = new AdminResetBioDialog
+            {
+                XamlRoot = RootGrid.XamlRoot,
+                ResetHandler = (id, reason, adminToken, ct) =>
+                    _session.AdminResetUserBioAsync(id, reason, adminToken, ct),
+            };
+            dialog.Configure(targetUserId, targetDisplayName);
+
+            ContentDialogResult result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary && dialog.ResultResponse is not null)
+            {
+                ToastBanner.Show(ToastKind.Success, "Bio reset", $"Cleared bio for @{targetUserId}.");
+            }
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Bio reset error", ex.Message);
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
     }
 
     private void AttachmentCache_OriginalDownloadStateChanged(
@@ -2385,6 +2471,20 @@ public sealed partial class MainWindow : Window
                 SelectedOutputId: _session.SelectedOutputDeviceId);
         };
 
+        string? selfIdentity = _session.ActiveBookmark?.Identity;
+        bool canEditProfile = _session.IsConnected && !string.IsNullOrWhiteSpace(_session.ActiveChannelId) && !string.IsNullOrWhiteSpace(selfIdentity);
+        view.WindowHandleProvider = () => WindowNative.GetWindowHandle(window);
+        view.LoadProfileAsync = (id, ct) => _session.FetchUserProfileAsync(id, forceRefresh: true, ct);
+        view.SaveProfileAsync = (name, bio, ct) => _session.UpdateSelfProfileAsync(name, bio, ct);
+        view.UploadAvatarAsync = (data, mime, ct) => _session.UploadSelfAvatarAsync(data, mime, ct);
+        view.RemoveAvatarAsync = ct => _session.DeleteSelfAvatarAsync(ct);
+        view.LoadAvatarAsync = (id, etag, ct) => _session.LoadUserAvatarBytesAsync(id, etag, ct);
+        view.SetProfileContext(
+            selfIdentity,
+            _session.ActiveBookmark?.DisplayName,
+            canEditProfile,
+            selfIdentity is not null ? _session.GetCachedUserProfile(selfIdentity) : null);
+
         view.SelectedTabChanged += PreferencesView_SelectedTabChanged;
         view.InputDeviceSelected += PreferencesView_InputDeviceSelected;
         view.OutputDeviceSelected += PreferencesView_OutputDeviceSelected;
@@ -2406,6 +2506,12 @@ public sealed partial class MainWindow : Window
         window.Closed += (_, _) =>
         {
             view.RefreshDevicesAsync = null;
+            view.WindowHandleProvider = null;
+            view.LoadProfileAsync = null;
+            view.SaveProfileAsync = null;
+            view.UploadAvatarAsync = null;
+            view.RemoveAvatarAsync = null;
+            view.LoadAvatarAsync = null;
             view.SelectedTabChanged -= PreferencesView_SelectedTabChanged;
             view.InputDeviceSelected -= PreferencesView_InputDeviceSelected;
             view.OutputDeviceSelected -= PreferencesView_OutputDeviceSelected;
