@@ -10,12 +10,14 @@ pub mod channel_switch;
 pub mod credentials;
 pub mod mcp;
 pub mod mcp_http;
+pub mod mentions;
 pub mod model_registry;
 pub mod preset_v2;
 pub mod recovery;
 pub mod vad;
 
 pub use attachments::*;
+pub use mentions::*;
 pub use model_registry::{
     constant_time_eq, is_valid_https_mirror_url, is_valid_model_family, is_valid_model_id,
     is_valid_semver, is_valid_sha256_hex, parse_and_validate_manifest_json, sha256_bytes,
@@ -249,6 +251,13 @@ fn default_message_format() -> MessageFormat {
     MessageFormat::Plain
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// SSE event type name for ephemeral private direct-message delivery.
+pub const DIRECT_MESSAGE_CREATED_EVENT_TYPE: &str = "direct_message_created";
+
 /// Persisted control-plane chat message aligned with `protocol/openapi.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -272,6 +281,10 @@ pub struct ChatMessage {
     pub tree_root_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mention_identities: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mention_all: bool,
     pub created_at: String,
 }
 
@@ -290,6 +303,87 @@ pub struct CreateMessageRequest {
     pub reply_to_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mention_identities: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mention_all: bool,
+}
+
+/// Summary of a caller's active direct-message thread with a peer.
+///
+/// Implements a privacy-safe [`std::fmt::Debug`] that redacts peer identity,
+/// peer profile metadata, sender identity, and message preview text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectConversation {
+    pub peer_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_has_avatar: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_avatar_etag: Option<String>,
+    pub last_message_id: String,
+    pub last_message_seq: u64,
+    pub last_message_preview: String,
+    pub last_message_sender_identity: String,
+    pub last_message_at: String,
+    pub unread_count: usize,
+}
+
+impl std::fmt::Debug for DirectConversation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectConversation")
+            .field("peer_identity", &"<redacted>")
+            .field(
+                "peer_display_name",
+                &self.peer_display_name.as_ref().map(|_| "<redacted>"),
+            )
+            .field("peer_has_avatar", &self.peer_has_avatar)
+            .field(
+                "peer_avatar_etag",
+                &self.peer_avatar_etag.as_ref().map(|_| "<redacted>"),
+            )
+            .field("last_message_id", &self.last_message_id)
+            .field("last_message_seq", &self.last_message_seq)
+            .field("last_message_preview", &"<redacted>")
+            .field("last_message_sender_identity", &"<redacted>")
+            .field("last_message_at", &self.last_message_at)
+            .field("unread_count", &self.unread_count)
+            .finish()
+    }
+}
+
+/// Response payload from `GET /api/v1/direct-messages/conversations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectConversationListResponse {
+    pub conversations: Vec<DirectConversation>,
+}
+
+/// Ephemeral private SSE event delivered exclusively to DM participants.
+///
+/// Always carries `id == 0` (SSE `id:` line omitted) and redacts `identity` and
+/// `message` details in [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectMessageCreatedEvent {
+    pub id: u64,
+    pub timestamp: String,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    pub message: ChatMessage,
+}
+
+impl std::fmt::Debug for DirectMessageCreatedEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectMessageCreatedEvent")
+            .field("id", &self.id)
+            .field("timestamp", &self.timestamp)
+            .field("event_type", &self.event_type)
+            .field("identity", &self.identity.as_ref().map(|_| "<redacted>"))
+            .field("message", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Response payload from posting a channel or direct message.
@@ -3217,11 +3311,158 @@ mod tests {
             format: MessageFormat::Plain,
             reply_to_id: None,
             attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: false,
         };
         let v = serde_json::to_value(&req).expect("serialize CreateMessageRequest");
         assert_eq!(v["format"], "plain");
         assert!(v.get("sender_identity").is_none());
         assert!(v.get("attachment_ids").is_none());
+        assert!(v.get("mention_identities").is_none());
+        assert!(v.get("mention_all").is_none());
+    }
+
+    #[test]
+    fn message_mention_fields_and_dm_dtos_round_trip_and_redact_debug() {
+        let legacy_msg: ChatMessage = serde_json::from_str(
+            r#"{
+                "id": "msg-legacy",
+                "seq": 1,
+                "client_msg_id": "11111111-2222-4333-8444-555555555555",
+                "scope": "channel",
+                "channel_id": "root",
+                "sender_identity": "alice",
+                "body": "hello",
+                "created_at": "2026-12-26T00:00:00Z"
+            }"#,
+        )
+        .expect("legacy ChatMessage");
+        assert!(legacy_msg.mention_identities.is_empty());
+        assert!(!legacy_msg.mention_all);
+        let legacy_val = serde_json::to_value(&legacy_msg).expect("serialize legacy ChatMessage");
+        assert!(legacy_val.get("mention_identities").is_none());
+        assert!(legacy_val.get("mention_all").is_none());
+
+        let mut mentioned = legacy_msg.clone();
+        mentioned.mention_identities = vec!["bob".to_string(), "carol".to_string()];
+        mentioned.mention_all = true;
+        let mentioned_val = serde_json::to_value(&mentioned).expect("serialize mentioned");
+        assert_eq!(
+            mentioned_val["mention_identities"],
+            serde_json::json!(["bob", "carol"])
+        );
+        assert_eq!(mentioned_val["mention_all"], true);
+        let mentioned_rt: ChatMessage =
+            serde_json::from_value(mentioned_val).expect("round-trip ChatMessage");
+        assert_eq!(mentioned_rt, mentioned);
+
+        let req_with_mentions = CreateMessageRequest {
+            client_msg_id: "11111111-2222-4333-8444-555555555559".to_string(),
+            sender_identity: None,
+            sender_display_name: None,
+            body: "hi @bob @all".to_string(),
+            format: MessageFormat::Plain,
+            reply_to_id: None,
+            attachment_ids: Vec::new(),
+            mention_identities: vec!["bob".to_string()],
+            mention_all: true,
+        };
+        let req_val = serde_json::to_value(&req_with_mentions).expect("serialize req");
+        assert_eq!(req_val["mention_identities"], serde_json::json!(["bob"]));
+        assert_eq!(req_val["mention_all"], true);
+        let req_rt: CreateMessageRequest =
+            serde_json::from_value(req_val).expect("round-trip CreateMessageRequest");
+        assert_eq!(req_rt, req_with_mentions);
+
+        let min_conv: DirectConversation = serde_json::from_str(
+            r#"{
+                "peer_identity": "secret-peer-id",
+                "last_message_id": "dm-001",
+                "last_message_seq": 7,
+                "last_message_preview": "top secret preview text",
+                "last_message_sender_identity": "secret-sender-id",
+                "last_message_at": "2026-12-26T01:00:00Z",
+                "unread_count": 2
+            }"#,
+        )
+        .expect("minimal DirectConversation");
+        assert_eq!(min_conv.peer_display_name, None);
+        assert_eq!(min_conv.peer_has_avatar, None);
+        assert_eq!(min_conv.peer_avatar_etag, None);
+        let min_conv_val = serde_json::to_value(&min_conv).expect("serialize min conv");
+        assert!(min_conv_val.get("peer_display_name").is_none());
+        assert!(min_conv_val.get("peer_has_avatar").is_none());
+        assert!(min_conv_val.get("peer_avatar_etag").is_none());
+
+        let conv_dbg = format!("{min_conv:?}");
+        assert!(!conv_dbg.contains("secret-peer-id"));
+        assert!(!conv_dbg.contains("top secret preview text"));
+        assert!(!conv_dbg.contains("secret-sender-id"));
+        assert!(conv_dbg.contains("<redacted>"));
+
+        let enriched_conv = DirectConversation {
+            peer_identity: "peer-alice".to_string(),
+            peer_display_name: Some("Alice SecretName".to_string()),
+            peer_has_avatar: Some(true),
+            peer_avatar_etag: Some("deadbeef01234567".to_string()),
+            last_message_id: "dm-002".to_string(),
+            last_message_seq: 8,
+            last_message_preview: "private DM preview".to_string(),
+            last_message_sender_identity: "peer-alice".to_string(),
+            last_message_at: "2026-12-26T01:05:00Z".to_string(),
+            unread_count: 1,
+        };
+        let enriched_dbg = format!("{enriched_conv:?}");
+        assert!(!enriched_dbg.contains("peer-alice"));
+        assert!(!enriched_dbg.contains("Alice SecretName"));
+        assert!(!enriched_dbg.contains("deadbeef01234567"));
+        assert!(!enriched_dbg.contains("private DM preview"));
+
+        let list = DirectConversationListResponse {
+            conversations: vec![enriched_conv.clone()],
+        };
+        let list_json = serde_json::to_string(&list).expect("serialize list");
+        let list_rt: DirectConversationListResponse =
+            serde_json::from_str(&list_json).expect("deserialize list");
+        assert_eq!(list_rt, list);
+
+        let dm_event = DirectMessageCreatedEvent {
+            id: 0,
+            timestamp: "2026-12-26T01:05:00Z".to_string(),
+            event_type: DIRECT_MESSAGE_CREATED_EVENT_TYPE.to_string(),
+            identity: Some("secret-event-sender".to_string()),
+            message: ChatMessage {
+                id: "dm-003".to_string(),
+                seq: 9,
+                client_msg_id: "11111111-2222-4333-8444-555555555560".to_string(),
+                scope: MessageScope::Direct,
+                channel_id: None,
+                sender_identity: "secret-event-sender".to_string(),
+                sender_display_name: Some("Secret Sender".to_string()),
+                recipient_identity: Some("secret-event-recipient".to_string()),
+                body: "ultra private DM body".to_string(),
+                format: MessageFormat::Plain,
+                reply_to_id: None,
+                tree_root_id: None,
+                attachment_ids: Vec::new(),
+                mention_identities: Vec::new(),
+                mention_all: false,
+                created_at: "2026-12-26T01:05:00Z".to_string(),
+            },
+        };
+        let ev_val = serde_json::to_value(&dm_event).expect("serialize dm_event");
+        assert_eq!(ev_val["id"], 0);
+        assert_eq!(ev_val["type"], "direct_message_created");
+        let ev_rt: DirectMessageCreatedEvent =
+            serde_json::from_value(ev_val).expect("round-trip dm_event");
+        assert_eq!(ev_rt, dm_event);
+
+        let ev_dbg = format!("{dm_event:?}");
+        assert!(!ev_dbg.contains("secret-event-sender"));
+        assert!(!ev_dbg.contains("secret-event-recipient"));
+        assert!(!ev_dbg.contains("Secret Sender"));
+        assert!(!ev_dbg.contains("ultra private DM body"));
+        assert!(ev_dbg.contains("<redacted>"));
     }
 
     fn test_message(id: &str, seq: u64, sender_identity: &str) -> ChatMessage {
@@ -3239,6 +3480,8 @@ mod tests {
             reply_to_id: None,
             tree_root_id: None,
             attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: false,
             created_at: "2026-12-25T00:00:00Z".to_string(),
         }
     }

@@ -273,6 +273,8 @@ mod tests {
             reply_to_id: None,
             tree_root_id: None,
             attachment_ids: vec![att_id.clone()],
+            mention_identities: Vec::new(),
+            mention_all: false,
             created_at: "2026-12-25T00:00:01Z".to_string(),
         };
         let encoded_with_att = serde_json::to_value(&msg_with_att).unwrap();
@@ -303,6 +305,8 @@ mod tests {
             format: MessageFormat::Plain,
             reply_to_id: None,
             attachment_ids: vec![valid_id_with_suffix(2), valid_id_with_suffix(3)],
+            mention_identities: Vec::new(),
+            mention_all: false,
         };
         let req_val = serde_json::to_value(&req_with_att).unwrap();
         assert_eq!(req_val["attachment_ids"].as_array().unwrap().len(), 2);
