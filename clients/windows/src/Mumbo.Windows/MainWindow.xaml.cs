@@ -58,6 +58,7 @@ public sealed partial class MainWindow : Window
     private int _uiUpdatePending;
     private int _needsFullUiUpdate;
     private int _needsChatUpdate;
+    private int _needsTypingUpdate;
     private int _needsAudioDeviceSync;
 
     private bool _isCompactLayout;
@@ -288,6 +289,8 @@ public sealed partial class MainWindow : Window
         MessagesPane.MentionCandidatesProvider = BuildMentionCandidates;
         MessagesPane.LoadUserAvatarBytesAsync = (userId, knownETag, ct) =>
             _session.LoadUserAvatarBytesAsync(userId, knownETag, ct);
+        MessagesPane.SendTypingAsync = (isTyping, channelId, peerIdentity, ct) =>
+            _session.SendTypingAsync(isTyping, channelId, peerIdentity, ct);
         MessagesPane.MessageWithAttachmentsSubmitted += MessagesPane_MessageWithAttachmentsSubmitted;
         MessagesPane.DirectMessageRequested += MessagesPane_DirectMessageRequested;
         MessagesPane.BackToChannelRequested += MessagesPane_BackToChannelRequested;
@@ -370,7 +373,9 @@ public sealed partial class MainWindow : Window
         MessagesPane.DirectPeerReceiptProvider = null;
         MessagesPane.DirectPeerDisplayNameProvider = null;
         MessagesPane.LoadUserAvatarBytesAsync = null;
+        MessagesPane.SendTypingAsync = null;
         MessagesPane.CancelPendingLoads();
+        MessagesPane.DisposeTypingEmitter();
 
         ToastBanner.Dismissed -= ToastBanner_Dismissed;
         FloatingPtt.PttPressed -= FloatingPtt_PttPressed;
@@ -624,6 +629,10 @@ public sealed partial class MainWindow : Window
         {
             Interlocked.Exchange(ref _needsChatUpdate, 1);
         }
+        else if (e.PropertyName == "TypingIndicators")
+        {
+            Interlocked.Exchange(ref _needsTypingUpdate, 1);
+        }
         else if (e.PropertyName is nameof(MumboSessionStore.InputDevices)
             or nameof(MumboSessionStore.OutputDevices)
             or nameof(MumboSessionStore.SelectedInputDeviceId)
@@ -659,6 +668,7 @@ public sealed partial class MainWindow : Window
 
             bool fullUpdate = Interlocked.Exchange(ref _needsFullUiUpdate, 0) != 0;
             bool chatUpdate = Interlocked.Exchange(ref _needsChatUpdate, 0) != 0;
+            bool typingUpdate = Interlocked.Exchange(ref _needsTypingUpdate, 0) != 0;
             bool deviceSync = Interlocked.Exchange(ref _needsAudioDeviceSync, 0) != 0;
 
             if (fullUpdate)
@@ -671,6 +681,10 @@ public sealed partial class MainWindow : Window
                 if (chatUpdate)
                 {
                     UpdateMessagesPane();
+                }
+                else if (typingUpdate)
+                {
+                    UpdateTypingIndicators();
                 }
 
                 if (deviceSync)
@@ -1105,6 +1119,7 @@ public sealed partial class MainWindow : Window
             bool canSendDm = _session.HasActiveJoinToken;
 
             MessagesPane.LocalIdentity = _session.ActiveBookmark?.Identity;
+            MessagesPane.ActiveChannelId = null;
             MessagesPane.SetDirectConversationHeader(
                 isDirect: true,
                 peerIdentity: peerId,
@@ -1144,6 +1159,7 @@ public sealed partial class MainWindow : Window
                 MessagesPane.RefreshReadReceiptCaption();
             }
 
+            UpdateTypingIndicators();
             return;
         }
 
@@ -1159,6 +1175,7 @@ public sealed partial class MainWindow : Window
         if (selected is null)
         {
             _wasMessagesJoined = false;
+            MessagesPane.ActiveChannelId = null;
             MessagesPane.SetHeader(string.Empty, null);
             MessagesPane.SetConnected(false, "Select a channel to chat...");
             if (_lastMessagesChannelId is not null || _lastMessagesCount != 0)
@@ -1170,6 +1187,7 @@ public sealed partial class MainWindow : Window
                 MessagesPane.SetMessages(Array.Empty<ChatMessage>(), _session.ActiveBookmark?.Identity);
             }
 
+            UpdateTypingIndicators();
             return;
         }
 
@@ -1179,6 +1197,7 @@ public sealed partial class MainWindow : Window
         _wasMessagesJoined = isJoined;
 
         MessagesPane.LocalIdentity = _session.ActiveBookmark?.Identity;
+        MessagesPane.ActiveChannelId = selected.Id;
         MessagesPane.SetHeader(selected.Name, selected.Description);
         MessagesPane.SetLiveStreamState(
             _session.GetLiveStreamsForChannel(selected.Id).Count,
@@ -1230,6 +1249,33 @@ public sealed partial class MainWindow : Window
         {
             MessagesPane.RefreshReadReceiptCaption();
         }
+
+        UpdateTypingIndicators();
+    }
+
+    private void UpdateTypingIndicators()
+    {
+        if (!_session.IsConnected)
+        {
+            MessagesPane.SetTypingParticipants(Array.Empty<TypingParticipant>());
+            return;
+        }
+
+        string? focusedPeer = _session.FocusedDirectPeerIdentity;
+        if (!string.IsNullOrWhiteSpace(focusedPeer))
+        {
+            MessagesPane.SetTypingParticipants(_session.GetActiveTypingEntries(channelId: null, focusedPeer.Trim()));
+            return;
+        }
+
+        Channel? selected = _session.SelectedChannel;
+        if (selected is null)
+        {
+            MessagesPane.SetTypingParticipants(Array.Empty<TypingParticipant>());
+            return;
+        }
+
+        MessagesPane.SetTypingParticipants(_session.GetActiveTypingEntries(selected.Id, directPeerIdentity: null));
     }
 
     private void UpdateBottomVoiceStrip()

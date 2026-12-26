@@ -28,6 +28,7 @@
                     <SolidColorBrush x:Key="PaneTypingCapsuleBgBrush" Color="#E6FFFFFF" />
                     <SolidColorBrush x:Key="PaneTypingCapsuleBorderBrush" Color="#14000000" />
                     <SolidColorBrush x:Key="PaneTypingDotBrush" Color="#FF3A3A3C" />
+                    <SolidColorBrush x:Key="PaneTypingCaptionBrush" Color="#FF52525B" />
                     <SolidColorBrush x:Key="PaneEmptyBadgeBgBrush" Color="#14000000" />
                     <SolidColorBrush x:Key="PaneDropOverlayBgBrush" Color="#D90A84FF" />
                     <SolidColorBrush x:Key="PaneAttachIconBrush" Color="#FF1C1C1E" />
@@ -57,6 +58,7 @@
                     <SolidColorBrush x:Key="PaneTypingCapsuleBgBrush" Color="#CC2C2C30" />
                     <SolidColorBrush x:Key="PaneTypingCapsuleBorderBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="PaneTypingDotBrush" Color="#FFEBEBF5" />
+                    <SolidColorBrush x:Key="PaneTypingCaptionBrush" Color="#FFB8B8C2" />
                     <SolidColorBrush x:Key="PaneEmptyBadgeBgBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="PaneDropOverlayBgBrush" Color="#D90A84FF" />
                     <SolidColorBrush x:Key="PaneAttachIconBrush" Color="#FFF5F5F7" />
@@ -86,6 +88,7 @@
                     <SolidColorBrush x:Key="PaneTypingCapsuleBgBrush" Color="#CC2C2C30" />
                     <SolidColorBrush x:Key="PaneTypingCapsuleBorderBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="PaneTypingDotBrush" Color="#FFEBEBF5" />
+                    <SolidColorBrush x:Key="PaneTypingCaptionBrush" Color="#FFB8B8C2" />
                     <SolidColorBrush x:Key="PaneEmptyBadgeBgBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="PaneDropOverlayBgBrush" Color="#D90A84FF" />
                     <SolidColorBrush x:Key="PaneAttachIconBrush" Color="#FFF5F5F7" />
@@ -288,11 +291,11 @@
                         <StackPanel x:Name="MessagesListPanel"
                                     Spacing="3" />
 
-                        <!-- 3-dot iMessage typing indicator capsule (0.45 static opacity under reduced motion) -->
+                        <!-- Apple-benchmark who-is-typing capsule: overlapping 18px mini-avatars, 3-dot wave, localized caption -->
                         <Border x:Name="TypingIndicatorContainer"
                                 HorizontalAlignment="Left"
                                 Margin="7,6,0,2"
-                                Padding="12,9,12,9"
+                                Padding="12,8,12,8"
                                 CornerRadius="16"
                                 Background="{ThemeResource PaneTypingCapsuleBgBrush}"
                                 BorderBrush="{ThemeResource PaneTypingCapsuleBorderBrush}"
@@ -302,9 +305,15 @@
                             <StackPanel Orientation="Horizontal"
                                         Spacing="6"
                                         VerticalAlignment="Center">
+                                <StackPanel x:Name="TypingAvatarStackPanel"
+                                            Orientation="Horizontal"
+                                            VerticalAlignment="Center"
+                                            Visibility="Collapsed"
+                                            AutomationProperties.AccessibilityView="Raw" />
                                 <StackPanel Orientation="Horizontal"
                                             Spacing="4"
-                                            VerticalAlignment="Center">
+                                            VerticalAlignment="Center"
+                                            AutomationProperties.AccessibilityView="Raw">
                                     <Ellipse x:Name="TypingDot1"
                                              Width="6.5"
                                              Height="6.5"
@@ -333,11 +342,13 @@
                                         </Ellipse.RenderTransform>
                                     </Ellipse>
                                 </StackPanel>
-                                <TextBlock x:Name="TypingReducedMotionLabel"
-                                           Text="Typing…"
+                                <TextBlock x:Name="TypingSummaryTextBlock"
+                                           Text=""
                                            FontSize="11"
-                                           Foreground="{ThemeResource PaneSecondaryTextBrush}"
-                                           Visibility="Collapsed"
+                                           FontWeight="Medium"
+                                           Foreground="{ThemeResource PaneTypingCaptionBrush}"
+                                           TextTrimming="CharacterEllipsis"
+                                           MaxWidth="260"
                                            VerticalAlignment="Center" />
                             </StackPanel>
                         </Border>
@@ -592,6 +603,7 @@
                                          IsEnabled="False"
                                          VerticalAlignment="Center"
                                          TextChanged="ComposerTextBox_TextChanged"
+                                         LostFocus="ComposerTextBox_LostFocus"
                                          PreviewKeyDown="ComposerTextBox_PreviewKeyDown">
                                     <TextBox.Resources>
                                         <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />

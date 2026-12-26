@@ -131,6 +131,10 @@ public sealed partial class MessagesPane : UserControl
     private readonly Dictionary<string, (ChatMessageDeliveryState State, string? ErrorReason)> _deliveryOverrides =
         new(StringComparer.Ordinal);
     private readonly List<string> _typingUsers = new();
+    private readonly List<TypingParticipant> _typingParticipants = new();
+    private string? _typingAvatarSignature;
+    private AvatarLoadScope? _typingLoadScope;
+    private TypingComposerEmitter? _typingEmitter;
     private readonly HashSet<PhotoStackControl> _focusedPhotoStacks = new();
     private readonly HashSet<PhotoStackControl> _hoveredPhotoStacks = new();
     private readonly HashSet<PhotoStackControl> _draggingPhotoStacks = new();
@@ -268,6 +272,12 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Optional callback loading authenticated user avatar bytes (reusing session ETag cache).</summary>
     public Func<string, string?, CancellationToken, Task<byte[]?>>? LoadUserAvatarBytesAsync { get; set; }
 
+    /// <summary>Optional callback emitting outgoing ephemeral typing state for channels or 1:1 DMs.</summary>
+    public Func<bool, string?, string?, CancellationToken, Task>? SendTypingAsync { get; set; }
+
+    /// <summary>Active channel identifier used when emitting channel typing indicators.</summary>
+    public string? ActiveChannelId { get; set; }
+
     /// <summary>When <see langword="true"/>, suppresses channel unread sections and renders DM peer receipt rows.</summary>
     public bool IsDirectConversation { get; set; }
 
@@ -329,9 +339,11 @@ public sealed partial class MessagesPane : UserControl
         }
 
         ApplyThemeBrushes();
+        _typingAvatarSignature = null;
         RebuildMessageList();
         RebuildPendingAttachmentsStrip();
         UpdateSendButtonEnabled();
+        UpdateTypingIndicatorVisual();
     }
 
     private void ApplyThemeBrushes()
@@ -509,9 +521,10 @@ public sealed partial class MessagesPane : UserControl
         UpdateTypingIndicatorVisual();
     }
 
-    /// <summary>Updates active typing users to display the 3-dot iMessage typing indicator capsule.</summary>
+    /// <summary>Updates active typing users to display the 3-dot iMessage typing indicator capsule (legacy name-only API).</summary>
     public void SetTypingUsers(IReadOnlyList<string>? displayNames)
     {
+        _typingParticipants.Clear();
         _typingUsers.Clear();
         if (displayNames is not null)
         {
@@ -520,6 +533,25 @@ public sealed partial class MessagesPane : UserControl
                 if (!string.IsNullOrWhiteSpace(name))
                 {
                     _typingUsers.Add(name.Trim());
+                }
+            }
+        }
+
+        UpdateTypingIndicatorVisual();
+    }
+
+    /// <summary>Updates active rich typing participants (mini-avatars, 3-dot wave, and localized caption).</summary>
+    public void SetTypingParticipants(IReadOnlyList<TypingParticipant>? participants)
+    {
+        _typingParticipants.Clear();
+        _typingUsers.Clear();
+        if (participants is not null)
+        {
+            foreach (TypingParticipant p in participants)
+            {
+                if (!string.IsNullOrWhiteSpace(p.Identity))
+                {
+                    _typingParticipants.Add(p);
                 }
             }
         }
@@ -745,6 +777,7 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Cancels active thumbnail/upload tasks, closes any open Reader Inspector, and resets media stacks on channel or server switch.</summary>
     public void ResetForChannelSwitch()
     {
+        _typingEmitter?.OnTargetChanged();
         DismissMentionAutocomplete();
         CancelPendingHoverTimestamp();
         CloseReaderInspector();
@@ -806,11 +839,79 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Cancels active thumbnail downloads, typing animations, reader inspector fetches, and pending uploads on teardown.</summary>
     public void CancelPendingLoads()
     {
+        _typingEmitter?.StopImmediately();
         CloseReaderInspector();
         ReleaseReadReceiptLoadScope();
+        ReleaseTypingLoadScope();
         StopTypingAnimation();
         DisposePhotoStacks();
         ClearPendingAttachments();
+    }
+
+    private void ReleaseTypingLoadScope()
+    {
+        AvatarLoadScope? previous = Interlocked.Exchange(ref _typingLoadScope, null);
+        previous?.CancelAndReleaseOwner();
+    }
+
+    private AvatarLoadScope ResetTypingLoadScope()
+    {
+        var next = new AvatarLoadScope();
+        AvatarLoadScope? previous = Interlocked.Exchange(ref _typingLoadScope, next);
+        previous?.CancelAndReleaseOwner();
+        return next;
+    }
+
+    private TypingComposerEmitter EnsureTypingEmitter()
+    {
+        if (_typingEmitter is null)
+        {
+            _typingEmitter = new TypingComposerEmitter(DispatchTypingUpdateAsync);
+        }
+
+        return _typingEmitter;
+    }
+
+    private TypingTarget? GetCurrentTypingTarget()
+    {
+        if (!_isConnected)
+        {
+            return null;
+        }
+
+        if (IsDirectConversation && !string.IsNullOrWhiteSpace(DirectPeerIdentity))
+        {
+            return new TypingTarget(IsDirect: true, DirectPeerIdentity.Trim());
+        }
+
+        if (!IsDirectConversation && !string.IsNullOrWhiteSpace(ActiveChannelId))
+        {
+            return new TypingTarget(IsDirect: false, ActiveChannelId.Trim());
+        }
+
+        return null;
+    }
+
+    private Task DispatchTypingUpdateAsync(TypingTarget target, bool isTyping, CancellationToken cancellationToken)
+    {
+        Func<bool, string?, string?, CancellationToken, Task>? callback = SendTypingAsync;
+        if (callback is null || string.IsNullOrWhiteSpace(target.TargetId))
+        {
+            return Task.CompletedTask;
+        }
+
+        return target.IsDirect
+            ? callback(isTyping, null, target.TargetId, cancellationToken)
+            : callback(isTyping, target.TargetId, null, cancellationToken);
+    }
+
+    /// <summary>Releases the typing emitter cleanly during host teardown.</summary>
+    public void DisposeTypingEmitter()
+    {
+        TypingComposerEmitter? emitter = _typingEmitter;
+        _typingEmitter = null;
+        emitter?.Dispose();
+        ReleaseTypingLoadScope();
     }
 
     private void ReleaseReadReceiptLoadScope()
@@ -2443,18 +2544,48 @@ public sealed partial class MessagesPane : UserControl
 
     private void UpdateTypingIndicatorVisual()
     {
-        if (_typingUsers.Count == 0)
+        bool hasRich = _typingParticipants.Count > 0;
+        bool hasLegacy = _typingUsers.Count > 0;
+        if (!hasRich && !hasLegacy)
         {
             StopTypingAnimation();
+            ReleaseTypingLoadScope();
+            _typingAvatarSignature = null;
+            TypingAvatarStackPanel.Children.Clear();
+            TypingAvatarStackPanel.Visibility = Visibility.Collapsed;
+            TypingSummaryTextBlock.Text = string.Empty;
             TypingIndicatorContainer.Visibility = Visibility.Collapsed;
             return;
         }
 
         TypingIndicatorContainer.Visibility = Visibility.Visible;
-        string summary = _typingUsers.Count == 1
-            ? $"{_typingUsers[0]} is typing"
-            : $"{_typingUsers.Count} people are typing";
+        string summary = hasRich
+            ? TypingSummaryFormatter.Format(_typingParticipants)
+            : TypingSummaryFormatter.Format(_typingUsers);
+        TypingSummaryTextBlock.Text = summary;
         AutomationProperties.SetName(TypingIndicatorContainer, summary);
+
+        if (hasRich)
+        {
+            TypingAvatarSlice slice = TypingSummaryFormatter.SliceAvatars(_typingParticipants);
+            string signature = BuildTypingAvatarSignature(slice.Visible);
+            if (!string.Equals(_typingAvatarSignature, signature, StringComparison.Ordinal))
+            {
+                _typingAvatarSignature = signature;
+                RebuildTypingAvatarStack(slice.Visible);
+            }
+
+            TypingAvatarStackPanel.Visibility = slice.Visible.Count > 0
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
+        else
+        {
+            ReleaseTypingLoadScope();
+            _typingAvatarSignature = null;
+            TypingAvatarStackPanel.Children.Clear();
+            TypingAvatarStackPanel.Visibility = Visibility.Collapsed;
+        }
 
         if (!_animationsEnabled)
         {
@@ -2465,12 +2596,61 @@ public sealed partial class MessagesPane : UserControl
             TypingDot1Transform.Y = 0;
             TypingDot2Transform.Y = 0;
             TypingDot3Transform.Y = 0;
-            TypingReducedMotionLabel.Visibility = Visibility.Visible;
             return;
         }
 
-        TypingReducedMotionLabel.Visibility = Visibility.Collapsed;
         StartTypingAnimation();
+    }
+
+    private string BuildTypingAvatarSignature(IReadOnlyList<TypingParticipant> visible)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append(_isLightTheme ? 'L' : 'D').Append('|');
+        foreach (TypingParticipant p in visible)
+        {
+            sb.Append(p.Identity).Append(':')
+              .Append(p.DisplayName).Append(':')
+              .Append(p.HasAvatar == false ? '0' : (p.HasAvatar == true ? '1' : '?')).Append(':')
+              .Append(p.AvatarETag ?? string.Empty).Append(';');
+        }
+
+        return sb.ToString();
+    }
+
+    private void RebuildTypingAvatarStack(IReadOnlyList<TypingParticipant> visible)
+    {
+        TypingAvatarStackPanel.Children.Clear();
+        if (visible.Count == 0)
+        {
+            ReleaseTypingLoadScope();
+            return;
+        }
+
+        AvatarLoadScope scope = ResetTypingLoadScope();
+        for (int i = 0; i < visible.Count; i++)
+        {
+            TypingParticipant participant = visible[i];
+            Func<string, string?, CancellationToken, Task<byte[]?>>? avatarLoader =
+                participant.HasAvatar == false ? null : LoadUserAvatarBytesAsync;
+
+            Grid avatar = ReaderAvatarStackHelper.BuildSingleAvatar(
+                userId: participant.Identity,
+                displayName: participant.DisplayName,
+                size: TypingUiTokens.MiniAvatarSize,
+                hasAvatar: participant.HasAvatar,
+                avatarETag: participant.AvatarETag,
+                ringColor: _canvasRingColor,
+                ringThickness: TypingUiTokens.MiniAvatarRingWidth,
+                loadAvatarBytesAsync: avatarLoader,
+                loadScope: scope);
+            if (i > 0)
+            {
+                avatar.Margin = new Thickness(TypingUiTokens.MiniAvatarOverlap, 0, 0, 0);
+            }
+
+            Canvas.SetZIndex(avatar, visible.Count - i);
+            TypingAvatarStackPanel.Children.Add(avatar);
+        }
     }
 
     private void StartTypingAnimation()
@@ -3056,6 +3236,8 @@ public sealed partial class MessagesPane : UserControl
         {
             return;
         }
+
+        _typingEmitter?.OnMessageSent();
 
         if (MessageWithAttachmentsSubmitted is not null)
         {
@@ -3733,6 +3915,12 @@ public sealed partial class MessagesPane : UserControl
     {
         UpdateSendButtonEnabled();
         UpdateMentionAutocomplete();
+        EnsureTypingEmitter().OnTextChanged(GetCurrentTypingTarget(), ComposerTextBox.Text);
+    }
+
+    private void ComposerTextBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        _typingEmitter?.OnLostFocus();
     }
 
     private void ComposerTextBox_PreviewKeyDown(object sender, KeyRoutedEventArgs e)

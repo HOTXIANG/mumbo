@@ -209,6 +209,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private bool _notifyChatMention = true;
     private readonly Dictionary<string, CancellationTokenSource> _channelCursorDebounceCts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CancellationTokenSource> _directCursorDebounceCts = new(StringComparer.Ordinal);
+    private readonly TypingIndicatorTracker _typingTracker = new();
+    private CancellationTokenSource? _typingExpiryCts;
     private readonly Dictionary<string, string> _lastSentChannelCursorByChannel = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _lastSentDirectCursorByPeer = new(StringComparer.Ordinal);
     private const int MaxCachedUserAvatars = 128;
@@ -5451,6 +5453,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _userAvatarCacheByKey.Clear();
             _userAvatarCacheLru.Clear();
             _userProfilesById.Clear();
+            _typingTracker.ClearAll();
+            CancelTypingExpiryLocked();
             CancelAndClearDebounceCtsLocked(_channelCursorDebounceCts);
             CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
             _participantAudioPreferences.Clear();
@@ -5625,13 +5629,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     .ConfigureAwait(false))
                 {
                     attempt = 0;
-                    // Never overwrite _lastEventId when an SSE frame omits id: or is an ephemeral private DM event.
-                    bool isDirectCursor = string.Equals(ev.Type, "read_cursor_updated", StringComparison.Ordinal)
-                        && string.Equals(ev.ReadCursor?.Scope, "direct", StringComparison.Ordinal);
-                    bool isDirectMessageEvent = string.Equals(ev.Type, "direct_message_created", StringComparison.Ordinal);
-                    if (ev.HasWireEventId && ev.Id is { } eventId && eventId > 0 && !isDirectCursor && !isDirectMessageEvent)
+                    // Never overwrite _lastEventId when an SSE frame omits id: or is an ephemeral event.
+                    if (ShouldAdvanceLastEventId(ev))
                     {
-                        _lastEventId = eventId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        _lastEventId = ev.Id!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
                     }
 
                     if (string.Equals(ev.Type, "lag", StringComparison.Ordinal))
@@ -5836,6 +5837,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         {
                             bool changed = false;
                             bool unreadChanged = false;
+                            bool typingCleared = false;
                             bool shouldNotifyMention = false;
                             string notifyChannelName = targetChannelId;
                             lock (_stateSync)
@@ -5845,13 +5847,19 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                                     && _sessionScopeGeneration == expectedScopeGen)
                                 {
                                     _eventSequenceApplied++;
+                                    typingCleared = _typingTracker.ClearSenderForChannel(targetChannelId, incoming.SenderIdentity);
+                                    if (typingCleared)
+                                    {
+                                        ScheduleTypingExpiryLocked(uiContext);
+                                    }
+
                                     changed = UpsertChatMessageUnderLock(incoming);
                                     if (changed)
                                     {
                                         string? localId = _activeBookmark?.Identity;
                                         bool isSelf = !string.IsNullOrWhiteSpace(localId)
                                             && string.Equals(incoming.SenderIdentity, localId, StringComparison.Ordinal);
-                                        bool isIgnored = _ignoredIdentities.Contains(incoming.SenderIdentity);
+                                        bool isIgnored = IsIdentityIgnoredForTypingLocked(incoming.SenderIdentity);
                                         bool isViewingChannel = string.IsNullOrWhiteSpace(_focusedDirectPeerIdentity)
                                             && string.Equals(_selectedChannelId, targetChannelId, StringComparison.Ordinal)
                                             && string.Equals(_transport.ActiveChannelId, targetChannelId, StringComparison.Ordinal);
@@ -5887,6 +5895,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                                 OnPropertyChanged("ChatMessages");
                             }
 
+                            if (typingCleared)
+                            {
+                                OnPropertyChanged("TypingIndicators");
+                            }
+
                             if (unreadChanged)
                             {
                                 OnPropertyChanged("ReadReceipts");
@@ -5911,6 +5924,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     {
                         bool dmChanged = false;
                         bool unreadChanged = false;
+                        bool typingCleared = false;
                         bool shouldNotifyDm = false;
                         lock (_stateSync)
                         {
@@ -5926,7 +5940,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                                     string recipient = dmDto.RecipientIdentity!.Trim();
                                     bool isSelf = string.Equals(sender, local, StringComparison.Ordinal);
                                     string peerId = isSelf ? recipient : sender;
-                                    bool isIgnored = !isSelf && _ignoredIdentities.Contains(peerId);
+                                    bool isIgnored = !isSelf && IsIdentityIgnoredForTypingLocked(peerId);
                                     bool isFocused = string.Equals(_focusedDirectPeerIdentity, peerId, StringComparison.Ordinal);
 
                                     ChatMessage mapped = MapMessageDtoToChatMessage(dmDto, peerId) with
@@ -5936,6 +5950,15 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                                     };
 
                                     _eventSequenceApplied++;
+                                    if (!isSelf)
+                                    {
+                                        typingCleared = _typingTracker.ClearSenderForDirect(peerId, sender);
+                                        if (typingCleared)
+                                        {
+                                            ScheduleTypingExpiryLocked(uiContext);
+                                        }
+                                    }
+
                                     dmChanged = UpsertDirectMessageUnderLock(peerId, mapped);
                                     if (dmChanged)
                                     {
@@ -5966,6 +5989,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         {
                             OnPropertyChanged("DirectConversations");
                             OnPropertyChanged("ChatMessages");
+                        }
+
+                        if (typingCleared)
+                        {
+                            OnPropertyChanged("TypingIndicators");
                         }
 
                         if (unreadChanged)
@@ -6005,6 +6033,42 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         OnPropertyChanged("ReadReceipts");
                     }
                 });
+                break;
+            }
+
+            case "typing_updated":
+            {
+                if (ev.Typing is { } typingPayload)
+                {
+                    long expectedEpoch = ReadChatSessionEpoch();
+                    ulong expectedScopeGen = SessionScopeGeneration;
+                    DispatchStateUpdate(uiContext, () =>
+                    {
+                        bool changed = false;
+                        lock (_stateSync)
+                        {
+                            if (!_disposed
+                                && _chatSessionEpoch == expectedEpoch
+                                && _sessionScopeGeneration == expectedScopeGen)
+                            {
+                                changed = _typingTracker.ApplyEvent(
+                                    typingPayload,
+                                    _activeBookmark?.Identity,
+                                    IsIdentityIgnoredForTypingLocked);
+                                if (changed)
+                                {
+                                    ScheduleTypingExpiryLocked(uiContext);
+                                }
+                            }
+                        }
+
+                        if (changed)
+                        {
+                            OnPropertyChanged("TypingIndicators");
+                        }
+                    });
+                }
+
                 break;
             }
 
@@ -6562,6 +6626,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _userAvatarCacheByKey.Clear();
             _userAvatarCacheLru.Clear();
             _userProfilesById.Clear();
+            _typingTracker.ClearAll();
+            CancelTypingExpiryLocked();
             CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
         }
 
@@ -7847,8 +7913,342 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _userAvatarCacheByKey.Clear();
             _userAvatarCacheLru.Clear();
             _userProfilesById.Clear();
+            _typingTracker.ClearAll();
+            CancelTypingExpiryLocked();
             CancelAndClearDebounceCtsLocked(_channelCursorDebounceCts);
             CancelAndClearDebounceCtsLocked(_directCursorDebounceCts);
+        }
+    }
+
+    private void CancelTypingExpiryLocked()
+    {
+        CancellationTokenSource? prev = _typingExpiryCts;
+        _typingExpiryCts = null;
+        if (prev is null)
+        {
+            return;
+        }
+
+        try
+        {
+            prev.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private void ScheduleTypingExpiryLocked(SynchronizationContext? uiContext)
+    {
+        CancelTypingExpiryLocked();
+        DateTimeOffset? nextExpiry = _typingTracker.GetNextExpiryUtc();
+        if (nextExpiry is null || _disposed)
+        {
+            return;
+        }
+
+        TimeSpan delay = nextExpiry.Value - DateTimeOffset.UtcNow;
+        if (delay < TimeSpan.FromMilliseconds(50))
+        {
+            delay = TimeSpan.FromMilliseconds(50);
+        }
+
+        var cts = new CancellationTokenSource();
+        _typingExpiryCts = cts;
+        CancellationToken token = cts.Token;
+        long expectedEpoch = _chatSessionEpoch;
+        ulong expectedScopeGen = _sessionScopeGeneration;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delay, token).ConfigureAwait(false);
+                DispatchStateUpdate(uiContext, () =>
+                {
+                    bool pruned = false;
+                    lock (_stateSync)
+                    {
+                        if (!_disposed
+                            && ReferenceEquals(_typingExpiryCts, cts)
+                            && _chatSessionEpoch == expectedEpoch
+                            && _sessionScopeGeneration == expectedScopeGen)
+                        {
+                            pruned = _typingTracker.PruneExpired();
+                            ScheduleTypingExpiryLocked(uiContext);
+                        }
+                    }
+
+                    if (pruned)
+                    {
+                        OnPropertyChanged("TypingIndicators");
+                    }
+                });
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                lock (_stateSync)
+                {
+                    if (ReferenceEquals(_typingExpiryCts, cts))
+                    {
+                        _typingExpiryCts = null;
+                    }
+                }
+
+                cts.Dispose();
+            }
+        });
+    }
+
+    internal static bool ShouldAdvanceLastEventId(ServerEvent ev)
+    {
+        if (!ev.HasWireEventId || ev.Id is not { } eventId || eventId == 0)
+        {
+            return false;
+        }
+
+        bool isDirectCursor = string.Equals(ev.Type, "read_cursor_updated", StringComparison.Ordinal)
+            && string.Equals(ev.ReadCursor?.Scope, "direct", StringComparison.Ordinal);
+        bool isDirectMessageEvent = string.Equals(ev.Type, "direct_message_created", StringComparison.Ordinal);
+        bool isTypingUpdated = string.Equals(ev.Type, "typing_updated", StringComparison.Ordinal);
+        return !isDirectCursor && !isDirectMessageEvent && !isTypingUpdated;
+    }
+
+    private bool IsIdentityIgnoredForTypingLocked(string identity)
+    {
+        if (string.IsNullOrWhiteSpace(identity))
+        {
+            return true;
+        }
+
+        string trimmed = identity.Trim();
+        return _ignoredIdentities.Contains(trimmed) || _socialLists.IsIgnored(trimmed);
+    }
+
+    private string? ResolvePresenceDisplayNameUnderLock(string identity)
+    {
+        foreach (PresenceParticipant p in _serverParticipants)
+        {
+            if (string.Equals(p.Identity, identity, StringComparison.Ordinal)
+                && !string.IsNullOrWhiteSpace(p.DisplayName))
+            {
+                return p.DisplayName.Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private string? ResolveHistoryDisplayNameUnderLock(string identity, string? channelId, string? directPeerIdentity)
+    {
+        if (!string.IsNullOrWhiteSpace(directPeerIdentity))
+        {
+            if (_directMessagesByPeer.TryGetValue(directPeerIdentity.Trim(), out List<ChatMessage>? dmList))
+            {
+                for (int i = dmList.Count - 1; i >= 0; i--)
+                {
+                    if (string.Equals(dmList[i].SenderIdentity, identity, StringComparison.Ordinal)
+                        && !string.IsNullOrWhiteSpace(dmList[i].SenderDisplayName))
+                    {
+                        return dmList[i].SenderDisplayName.Trim();
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(channelId)
+            && _chatMessagesByChannel.TryGetValue(channelId.Trim(), out List<ChatMessage>? chList))
+        {
+            for (int i = chList.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(chList[i].SenderIdentity, identity, StringComparison.Ordinal)
+                    && !string.IsNullOrWhiteSpace(chList[i].SenderDisplayName))
+                {
+                    return chList[i].SenderDisplayName.Trim();
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Returns active typing participants for either the specified channel or 1:1 DM peer.
+    /// Applies ignored-user filtering and fallback display-name resolution
+    /// (local alias -&gt; payload display_name -&gt; live presence -&gt; history -&gt; identity).
+    /// </summary>
+    public IReadOnlyList<TypingParticipant> GetActiveTypingEntries(
+        string? channelId,
+        string? directPeerIdentity)
+    {
+        Func<string, string?>? aliasProvider;
+        IReadOnlyList<TypingParticipant> raw;
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                return Array.Empty<TypingParticipant>();
+            }
+
+            aliasProvider = _socialAliasProvider;
+            if (!string.IsNullOrWhiteSpace(directPeerIdentity))
+            {
+                string peer = directPeerIdentity.Trim();
+                raw = _typingTracker.GetActiveDirectTypers(
+                    peer,
+                    IsIdentityIgnoredForTypingLocked,
+                    aliasProvider: null,
+                    presenceNameProvider: ResolvePresenceDisplayNameUnderLock,
+                    historyNameProvider: id => ResolveHistoryDisplayNameUnderLock(id, channelId: null, peer));
+            }
+            else if (!string.IsNullOrWhiteSpace(channelId))
+            {
+                string ch = channelId.Trim();
+                raw = _typingTracker.GetActiveChannelTypers(
+                    ch,
+                    IsIdentityIgnoredForTypingLocked,
+                    aliasProvider: null,
+                    presenceNameProvider: ResolvePresenceDisplayNameUnderLock,
+                    historyNameProvider: id => ResolveHistoryDisplayNameUnderLock(id, ch, directPeerIdentity: null));
+            }
+            else
+            {
+                return Array.Empty<TypingParticipant>();
+            }
+        }
+
+        if (raw.Count == 0)
+        {
+            return raw;
+        }
+
+        // Apply social list / external alias overrides outside _stateSync to prevent lock inversion.
+        var result = new List<TypingParticipant>(raw.Count);
+        foreach (TypingParticipant entry in raw)
+        {
+            string? socialAlias = null;
+            if (aliasProvider is not null)
+            {
+                string? candidate = aliasProvider(entry.Identity);
+                if (!string.IsNullOrWhiteSpace(candidate))
+                {
+                    socialAlias = candidate.Trim();
+                }
+            }
+
+            if (socialAlias is null)
+            {
+                lock (_stateSync)
+                {
+                    string resolved = _socialLists.ResolveDisplayName(entry.Identity, string.Empty);
+                    if (!string.IsNullOrWhiteSpace(resolved)
+                        && !string.Equals(resolved, entry.Identity, StringComparison.Ordinal))
+                    {
+                        socialAlias = resolved.Trim();
+                    }
+                }
+            }
+
+            result.Add(socialAlias is not null ? entry with { DisplayName = socialAlias } : entry);
+        }
+
+        if (result.Count > 1)
+        {
+            result.Sort((a, b) =>
+            {
+                int updatedCmp = b.UpdatedAtUtc.CompareTo(a.UpdatedAtUtc);
+                if (updatedCmp != 0)
+                {
+                    return updatedCmp;
+                }
+
+                int nameCmp = string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase);
+                if (nameCmp != 0)
+                {
+                    return nameCmp;
+                }
+
+                return string.Compare(a.Identity, b.Identity, StringComparison.Ordinal);
+            });
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Sends an ephemeral typing indicator update for the active channel or 1:1 DM peer.
+    /// Enforces 4-field session scope guards and never logs DM peer identities or typing state.
+    /// </summary>
+    public async Task SendTypingAsync(
+        bool isTyping,
+        string? channelId,
+        string? directPeerIdentity,
+        CancellationToken cancellationToken = default)
+    {
+        SessionScopeSnapshot scope;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return;
+            }
+
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+        }
+
+        if (scope.Client is null || string.IsNullOrEmpty(scope.JoinToken))
+        {
+            return;
+        }
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(directPeerIdentity))
+            {
+                string peer = directPeerIdentity.Trim();
+                if (!string.IsNullOrWhiteSpace(scope.Identity)
+                    && string.Equals(peer, scope.Identity, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                lock (_stateSync)
+                {
+                    if (!IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+                    {
+                        return;
+                    }
+                }
+
+                await scope.Client.SetDirectTypingAsync(peer, isTyping, scope.JoinToken, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else if (!string.IsNullOrWhiteSpace(channelId))
+            {
+                string ch = channelId.Trim();
+                lock (_stateSync)
+                {
+                    if (!IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true))
+                    {
+                        return;
+                    }
+                }
+
+                await scope.Client.SetChannelTypingAsync(ch, isTyping, scope.JoinToken, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+            // Ephemeral typing updates fail silently and never log DM peer identities or state.
         }
     }
 
