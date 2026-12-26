@@ -487,16 +487,16 @@ class IMessageChatPresentationTest {
         assertTrue(contrastRatio(whiteLum, toggleBg) >= 4.5)
 
         // Expired card Light: #383D47 title / #5C616E caption / #575C69 icon on #F0F2F5
-        val lightBg = relativeLuminance(0xF0 / 255.0, 0xF2 / 255.0, 0xF5 / 255.0)
-        assertTrue(contrastRatio(relativeLuminance(0x38 / 255.0, 0x3D / 255.0, 0x47 / 255.0), lightBg) >= 4.5)
-        assertTrue(contrastRatio(relativeLuminance(0x5C / 255.0, 0x61 / 255.0, 0x6E / 255.0), lightBg) >= 4.5)
-        assertTrue(contrastRatio(relativeLuminance(0x57 / 255.0, 0x5C / 255.0, 0x69 / 255.0), lightBg) >= 4.5)
+        val lightBg = relativeLuminance(0xF0.toDouble(), 0xF2.toDouble(), 0xF5.toDouble())
+        assertTrue(contrastRatio(relativeLuminance(0x38.toDouble(), 0x3D.toDouble(), 0x47.toDouble()), lightBg) >= 4.5)
+        assertTrue(contrastRatio(relativeLuminance(0x5C.toDouble(), 0x61.toDouble(), 0x6E.toDouble()), lightBg) >= 4.5)
+        assertTrue(contrastRatio(relativeLuminance(0x57.toDouble(), 0x5C.toDouble(), 0x69.toDouble()), lightBg) >= 4.5)
 
         // Expired card Dark: #DBE0EB title / #ADB5C4 caption / #BDC4D1 icon on #292B30
-        val darkBg = relativeLuminance(0x29 / 255.0, 0x2B / 255.0, 0x30 / 255.0)
-        assertTrue(contrastRatio(relativeLuminance(0xDB / 255.0, 0xE0 / 255.0, 0xEB / 255.0), darkBg) >= 4.5)
-        assertTrue(contrastRatio(relativeLuminance(0xAD / 255.0, 0xB5 / 255.0, 0xC4 / 255.0), darkBg) >= 4.5)
-        assertTrue(contrastRatio(relativeLuminance(0xBD / 255.0, 0xC4 / 255.0, 0xD1 / 255.0), darkBg) >= 4.5)
+        val darkBg = relativeLuminance(0x29.toDouble(), 0x2B.toDouble(), 0x30.toDouble())
+        assertTrue(contrastRatio(relativeLuminance(0xDB.toDouble(), 0xE0.toDouble(), 0xEB.toDouble()), darkBg) >= 4.5)
+        assertTrue(contrastRatio(relativeLuminance(0xAD.toDouble(), 0xB5.toDouble(), 0xC4.toDouble()), darkBg) >= 4.5)
+        assertTrue(contrastRatio(relativeLuminance(0xBD.toDouble(), 0xC4.toDouble(), 0xD1.toDouble()), darkBg) >= 4.5)
     }
 
     private fun srgbChannelToLinear(channel: Double): Double {
