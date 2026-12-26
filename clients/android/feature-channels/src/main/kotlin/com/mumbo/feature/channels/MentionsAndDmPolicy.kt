@@ -1,5 +1,6 @@
 package com.mumbo.feature.channels
 
+import androidx.compose.runtime.Immutable
 import com.mumbo.core.network.DirectConversation
 import com.mumbo.core.network.MessageDto
 import com.mumbo.core.network.PresenceParticipant
@@ -9,6 +10,7 @@ import java.util.Locale
 /**
  * Active `@` mention token located immediately before the composer caret (UTF-16 offsets).
  */
+@Immutable
 data class ActiveMentionQuery(
     val query: String,
     val startIndex: Int,
@@ -18,6 +20,7 @@ data class ActiveMentionQuery(
 /**
  * Unified autocomplete candidate row for `@user` / `@all` mentions.
  */
+@Immutable
 data class MentionCandidate(
     val identity: String,
     val displayName: String,
@@ -61,6 +64,7 @@ sealed class MentionToken {
 /**
  * Searchable entry inside the `+ New Direct Message` picker.
  */
+@Immutable
 data class DirectPickerPerson(
     val identity: String,
     val displayName: String,

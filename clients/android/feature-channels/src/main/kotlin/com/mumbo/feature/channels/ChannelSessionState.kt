@@ -1,5 +1,6 @@
 package com.mumbo.feature.channels
 
+import androidx.compose.runtime.Immutable
 import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.Channel
@@ -50,8 +51,29 @@ enum class GoLiveTab {
 }
 
 /**
+ * High-frequency local microphone monitor telemetry emitted outside monolithic
+ * [ChannelSessionUiState] so PCM callbacks never recompose root or scroll panes.
+ */
+@Immutable
+data class LocalInputMonitorState(
+    val level: Float = 0f,
+    val dbfs: Float = -60f,
+)
+
+/**
+ * High-frequency active speaker ID set emitted outside monolithic [ChannelSessionUiState]
+ * using structural set equality so voice activity pulses only invalidate affected avatars.
+ */
+@Immutable
+data class SpeakingState(
+    val activeSpeakerIds: Set<String> = emptySet(),
+    val isLocalSpeaking: Boolean = false,
+)
+
+/**
  * Per-channel LiveStage capability & concurrency metadata derived from `GET /api/v1/channels/{id}/live`.
  */
+@Immutable
 data class ChannelLiveConfig(
     val channelId: String,
     val roomName: String = "",
@@ -193,6 +215,7 @@ enum class FeedbackType {
     Error,
 }
 
+@Immutable
 data class FeedbackMessage(
     val type: FeedbackType,
     val message: String,
@@ -202,6 +225,7 @@ data class FeedbackMessage(
  * Audio / VAD settings state replicated from `docs/ui-reference/neomumble/design-tokens.md` §3.3
  * and `screens-catalog.md` §§2, 9.
  */
+@Immutable
 data class AudioSettingsState(
     val detectionMode: VadDetectionMode = VadDetectionMode.AMPLITUDE,
     val lowerThreshold: Float = 0.30f,
@@ -228,6 +252,7 @@ data class AudioSettingsState(
 /**
  * Per-user local audio override (`design-tokens.md` §5: `0.0..3.0`, magnetic snap at `1.0 ± 0.025`).
  */
+@Immutable
 data class UserAudioOverride(
     val volume: Float = DEFAULT_VOLUME,
     val isLocallyMuted: Boolean = false,
@@ -260,6 +285,7 @@ enum class PendingAttachmentStatus {
     Failed,
 }
 
+@Immutable
 data class PendingAttachment(
     val localId: String,
     val displayName: String,
@@ -305,6 +331,7 @@ enum class MessageDeliveryState {
 /**
  * Local in-channel chat message model for the replicated NeoMumble Messages pane.
  */
+@Immutable
 data class ChannelChatMessage(
     val id: String,
     val channelId: String,
@@ -324,6 +351,7 @@ data class ChannelChatMessage(
     val mentionAll: Boolean = false,
 )
 
+@Immutable
 data class MovePasswordPromptState(
     val participant: VoiceParticipant,
     val targetChannel: Channel,
@@ -336,6 +364,7 @@ data class MovePasswordPromptState(
  * Pure geometry metrics for concentric chat sender header pills (`D = H - 2p`),
  * aligned with `docs/ui-reference/neomumble-chrome-v3/README.md` §4.
  */
+@Immutable
 data class ConcentricPillMetrics(
     val heightDp: Float,
     val paddingDp: Float,
@@ -393,6 +422,7 @@ fun resolveToolbarControlOrder(isInChannel: Boolean): List<ToolbarControlSlot> =
  * - Dismiss threshold `>= 18.0dp` pull-up when `query.isBlank() && !isFocused`
  * - Transition cooldown `280ms` preventing open/close oscillation (when clock uptime is supplied).
  */
+@Immutable
 data class SidebarSearchState(
     val isRevealed: Boolean = false,
     val isFocused: Boolean = false,
@@ -534,6 +564,7 @@ data class SidebarSearchState(
     }
 }
 
+@Immutable
 data class ChannelSessionUiState(
     val bookmarks: List<ServerBookmark> = listOf(ServerBookmark.LOCAL_DEV_DEFAULT),
     val activeBookmark: ServerBookmark? = null,
@@ -601,7 +632,8 @@ data class ChannelSessionUiState(
     val ignoredIdentities: Set<String> = emptySet(),
     val notifyChatMention: Boolean = true,
     val isDmSectionExpanded: Boolean = true,
-    // Live local microphone input monitor (zero SFU uplink, stays live while muted).
+    // Frozen legacy compatibility fields; live mic telemetry flows exclusively through
+    // `ChannelSessionViewModel.localInputMonitor` so PCM ticks never recompose `_uiState`.
     val localInputMonitorLevel: Float = 0f,
     val localInputMonitorDbfs: Float = -60f,
     // NeoMumble v3 participant move & moderator fallback state (never stores plaintext passwords/tokens).

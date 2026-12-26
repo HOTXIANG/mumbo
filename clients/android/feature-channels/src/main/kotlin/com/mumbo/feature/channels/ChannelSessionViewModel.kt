@@ -39,9 +39,11 @@ import com.mumbo.core.voice.E2EEConfig
 import com.mumbo.core.voice.JoinTimingDiagnostics
 import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.StreamAudioOverride
+import com.mumbo.core.voice.TalkingState
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceForegroundService
 import com.mumbo.core.voice.VoiceParticipant
+import com.mumbo.core.voice.VoiceSessionSnapshot
 import com.mumbo.core.voice.VoiceTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -109,6 +111,14 @@ class ChannelSessionViewModel(
     private val _uiState = MutableStateFlow(ChannelSessionUiState(bookmarks = initialBookmarks))
     val uiState: StateFlow<ChannelSessionUiState> = _uiState.asStateFlow()
 
+    /** High-frequency local microphone monitor telemetry isolated from [uiState]. */
+    private val _localInputMonitor = MutableStateFlow(LocalInputMonitorState())
+    val localInputMonitor: StateFlow<LocalInputMonitorState> = _localInputMonitor.asStateFlow()
+
+    /** Distinct-until-changed active speaker ID set isolated from [uiState]. */
+    private val _speakingState = MutableStateFlow(SpeakingState())
+    val speakingState: StateFlow<SpeakingState> = _speakingState.asStateFlow()
+
     /** Per-attachment eager `.original` download states driven by [attachmentCache]. */
     val originalDownloadStates: StateFlow<Map<String, OriginalDownloadState>> =
         attachmentCache.originalStatesFlow
@@ -143,6 +153,7 @@ class ChannelSessionViewModel(
     private var speculativeTokenEntry: SpeculativeTokenEntry? = null
     private var lastServerConnectMs: Double? = null
     private var lastSeenMicPublishError: String? = null
+    private var lastNormalizedTransportSnapshot: VoiceSessionSnapshot? = null
     private var whipRequestGen: Long = 0L
     private var lastEventId: String? = null
     private var muteBeforePtt: Boolean = false
@@ -150,13 +161,29 @@ class ChannelSessionViewModel(
     init {
         viewModelScope.launch {
             voiceTransport.state.collect { snapshot ->
+                val normalizedSnapshot = normalizeSnapshotForUiState(snapshot)
+                val previousNormalized = lastNormalizedTransportSnapshot
+                val incomingMicError = snapshot.micPublishError
+
+                // Fast path: high-frequency monitor ticks and speaking-state pulses
+                // never touch `_uiState` so root screens and LazyColumns stay idle.
+                if (previousNormalized != null &&
+                    normalizedSnapshot == previousNormalized &&
+                    incomingMicError == lastSeenMicPublishError
+                ) {
+                    updateLocalInputMonitor(snapshot.localInputMonitorLevel, snapshot.localInputMonitorDbfs)
+                    updateSpeakingState(snapshot.participants, _uiState.value.activeBookmark?.identity)
+                    return@collect
+                }
+                lastNormalizedTransportSnapshot = normalizedSnapshot
+
                 var disconnectedFromActive = false
                 var previousSubscribed = emptySet<String>()
                 var newMicPublishError: String? = null
-                val transportTiming = snapshot.switchStatus.timing
+                val transportTiming = normalizedSnapshot.switchStatus.timing
                 _uiState.update { current ->
                     val suppressDisconnect = current.switchStatus.isActive || current.switchStatus.isFailed
-                    disconnectedFromActive = !suppressDisconnect && when (snapshot.connectionState) {
+                    disconnectedFromActive = !suppressDisconnect && when (normalizedSnapshot.connectionState) {
                         is VoiceConnectionState.Disconnected,
                         is VoiceConnectionState.Failed,
                         -> current.connectionState is VoiceConnectionState.Connected
@@ -176,7 +203,7 @@ class ChannelSessionViewModel(
                     val nextSwitchStatus = if (
                         !disconnectedFromActive &&
                         transportTiming != null &&
-                        snapshot.switchStatus.phase == ChannelSwitchPhase.READY &&
+                        normalizedSnapshot.switchStatus.phase == ChannelSwitchPhase.READY &&
                         current.switchStatus.phase == ChannelSwitchPhase.IDLE &&
                         currentTiming != null
                     ) {
@@ -191,19 +218,19 @@ class ChannelSessionViewModel(
                         current.switchStatus
                     }
                     current.copy(
-                        connectionState = snapshot.connectionState,
-                        mediaQoS = snapshot.mediaQoS,
-                        isMuted = snapshot.isMuted,
-                        isDeafened = snapshot.isDeafened,
-                        isScreenSharing = snapshot.isScreenSharing,
-                        isRecording = snapshot.isRecording,
-                        e2eeEnabled = snapshot.e2eeEnabled,
-                        availableAudioDevices = snapshot.availableAudioDevices,
-                        selectedAudioDeviceId = snapshot.selectedAudioDeviceId,
-                        voiceParticipants = snapshot.participants,
-                        liveVideoTracks = snapshot.liveVideoTracks,
-                        videoQoSByTrackSid = snapshot.videoQoSByTrackSid,
-                        screenSharePreset = snapshot.screenSharePreset,
+                        connectionState = normalizedSnapshot.connectionState,
+                        mediaQoS = normalizedSnapshot.mediaQoS,
+                        isMuted = normalizedSnapshot.isMuted,
+                        isDeafened = normalizedSnapshot.isDeafened,
+                        isScreenSharing = normalizedSnapshot.isScreenSharing,
+                        isRecording = normalizedSnapshot.isRecording,
+                        e2eeEnabled = normalizedSnapshot.e2eeEnabled,
+                        availableAudioDevices = normalizedSnapshot.availableAudioDevices,
+                        selectedAudioDeviceId = normalizedSnapshot.selectedAudioDeviceId,
+                        voiceParticipants = normalizedSnapshot.participants,
+                        liveVideoTracks = normalizedSnapshot.liveVideoTracks,
+                        videoQoSByTrackSid = normalizedSnapshot.videoQoSByTrackSid,
+                        screenSharePreset = normalizedSnapshot.screenSharePreset,
                         activeChannelId = nextActiveChannelId,
                         switchStatus = nextSwitchStatus,
                         pendingAttachments = if (disconnectedFromActive) {
@@ -219,8 +246,6 @@ class ChannelSessionViewModel(
                         isStoppingWhip = if (disconnectedFromActive) false else current.isStoppingWhip,
                         goLiveError = if (disconnectedFromActive) null else current.goLiveError,
                         ephemeralWhipSession = if (disconnectedFromActive) null else current.ephemeralWhipSession,
-                        localInputMonitorLevel = if (disconnectedFromActive) 0f else snapshot.localInputMonitorLevel,
-                        localInputMonitorDbfs = if (disconnectedFromActive) -60f else snapshot.localInputMonitorDbfs,
                         directUnreadCountsByPeer = if (disconnectedFromActive) emptyMap() else current.directUnreadCountsByPeer,
                         directSelfCursorsByPeer = if (disconnectedFromActive) emptyMap() else current.directSelfCursorsByPeer,
                         directPeerReceiptsByPeer = if (disconnectedFromActive) emptyMap() else current.directPeerReceiptsByPeer,
@@ -233,7 +258,13 @@ class ChannelSessionViewModel(
                         typingByDirectPeer = if (disconnectedFromActive) emptyMap() else current.typingByDirectPeer,
                     )
                 }
-                val incomingMicError = snapshot.micPublishError
+                if (disconnectedFromActive) {
+                    _localInputMonitor.value = LocalInputMonitorState()
+                    _speakingState.value = SpeakingState()
+                } else {
+                    updateLocalInputMonitor(snapshot.localInputMonitorLevel, snapshot.localInputMonitorDbfs)
+                    updateSpeakingState(snapshot.participants, _uiState.value.activeBookmark?.identity)
+                }
                 newMicPublishError = if (incomingMicError == null) {
                     lastSeenMicPublishError = null
                     null
@@ -301,6 +332,8 @@ class ChannelSessionViewModel(
         stopEventSync()
         cancelActiveSwitch(resetStatus = true)
         adminBearerToken = null
+        _localInputMonitor.value = LocalInputMonitorState()
+        _speakingState.value = SpeakingState()
         clearLiveStageState(clearCatalog = true)
         clearAllReadReceiptState()
         clearAllTypingState(emitStop = false)
@@ -529,6 +562,8 @@ class ChannelSessionViewModel(
         releasePtt()
         adminBearerToken = null
         voiceTransport.setLocalInputMonitorEnabled(false)
+        _localInputMonitor.value = LocalInputMonitorState()
+        _speakingState.value = SpeakingState()
         clearLiveStageState(clearCatalog = true)
         clearAllReadReceiptState()
         cancelAllAttachmentUploads()
@@ -1784,7 +1819,7 @@ class ChannelSessionViewModel(
     fun setLocalInputMonitorEnabled(enabled: Boolean) {
         voiceTransport.setLocalInputMonitorEnabled(enabled)
         if (!enabled) {
-            _uiState.update { it.copy(localInputMonitorLevel = 0f, localInputMonitorDbfs = -60f) }
+            _localInputMonitor.value = LocalInputMonitorState()
         }
     }
 
@@ -2891,6 +2926,8 @@ class ChannelSessionViewModel(
         cancelActiveSwitch(resetStatus = false)
         stopEventSync()
         voiceTransport.setLocalInputMonitorEnabled(false)
+        _localInputMonitor.value = LocalInputMonitorState()
+        _speakingState.value = SpeakingState()
         clearLiveStageState(clearCatalog = true)
         clearAllReadReceiptState()
         clearAllTypingState(emitStop = false)
@@ -3001,6 +3038,58 @@ class ChannelSessionViewModel(
     private fun clearSensitiveAttachmentState() {
         activeJoinToken = null
         attachmentCache.clear()
+        SharedBitmapCacheRegistry.clearAll()
+    }
+
+    private fun updateLocalInputMonitor(level: Float, dbfs: Float) {
+        val safeLevel = if (level.isFinite()) level.coerceIn(0f, 1f) else 0f
+        val safeDbfs = if (dbfs.isFinite()) dbfs.coerceIn(-60f, 0f) else -60f
+        val next = LocalInputMonitorState(level = safeLevel, dbfs = safeDbfs)
+        if (_localInputMonitor.value != next) {
+            _localInputMonitor.value = next
+        }
+    }
+
+    private fun updateSpeakingState(participants: List<VoiceParticipant>, localIdentity: String?) {
+        val activeIds = buildSet {
+            for (participant in participants) {
+                if (participant.talkingState == TalkingState.Talking) {
+                    add(participant.id)
+                }
+            }
+        }
+        val cleanLocal = localIdentity?.trim()
+        val isLocal = !cleanLocal.isNullOrEmpty() && cleanLocal in activeIds
+        val next = SpeakingState(
+            activeSpeakerIds = activeIds,
+            isLocalSpeaking = isLocal,
+        )
+        if (_speakingState.value != next) {
+            _speakingState.value = next
+        }
+    }
+
+    private fun normalizeSnapshotForUiState(snapshot: VoiceSessionSnapshot): VoiceSessionSnapshot {
+        val needsParticipantNormalize = snapshot.participants.any { it.talkingState != TalkingState.Passive }
+        return if (
+            snapshot.localInputMonitorLevel == 0f &&
+            snapshot.localInputMonitorDbfs == -60f &&
+            !needsParticipantNormalize
+        ) {
+            snapshot
+        } else {
+            snapshot.copy(
+                localInputMonitorLevel = 0f,
+                localInputMonitorDbfs = -60f,
+                participants = if (needsParticipantNormalize) {
+                    snapshot.participants.map { p ->
+                        if (p.talkingState == TalkingState.Passive) p else p.copy(talkingState = TalkingState.Passive)
+                    }
+                } else {
+                    snapshot.participants
+                },
+            )
+        }
     }
 
     private fun wipeEphemeralWhipSession() {
@@ -3471,6 +3560,7 @@ class ChannelSessionViewModel(
         speculativeTokenEntry = null
         lastServerConnectMs = null
         lastSeenMicPublishError = null
+        lastNormalizedTransportSnapshot = null
     }
 
     private fun consumeSpeculativeToken(

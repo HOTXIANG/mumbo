@@ -103,8 +103,11 @@ import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.OriginalDownloadState
+import com.mumbo.feature.channels.BoundedBitmapCache
 import com.mumbo.feature.channels.PhotoStackGestureAxis
 import com.mumbo.feature.channels.ReadReceiptPolicy
+import com.mumbo.feature.channels.SharedBitmapCacheRegistry
+import com.mumbo.feature.channels.computeDefaultBitmapCacheMaxBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -517,11 +520,17 @@ fun IMessagePhotoStack(
                                             Modifier
                                         },
                                     )
-                                    .shadow(
-                                        elevation = if (isFront) 10.dp else 5.dp,
-                                        shape = deckShape,
-                                        ambientColor = palette.imessagePhotoStackShadow,
-                                        spotColor = palette.imessagePhotoStackShadow,
+                                    .then(
+                                        if (isFront) {
+                                            Modifier.shadow(
+                                                elevation = 4.dp,
+                                                shape = deckShape,
+                                                ambientColor = palette.imessagePhotoStackShadow,
+                                                spotColor = palette.imessagePhotoStackShadow,
+                                            )
+                                        } else {
+                                            Modifier
+                                        },
                                     )
                                     .clip(deckShape)
                                     .background(palette.clearGlassSurface)
@@ -1408,12 +1417,6 @@ private fun OriginalDownloadBadgeOverlay(
                         color = palette.imessageDownloadingBadgeBorder,
                     ),
                     modifier = Modifier
-                        .shadow(
-                            elevation = 4.dp,
-                            shape = CircleShape,
-                            ambientColor = Color.Black.copy(alpha = 0.24f),
-                            spotColor = Color.Black.copy(alpha = 0.24f),
-                        )
                         .semantics { contentDescription = "Downloading full-resolution image" },
                 ) {
                     Row(
@@ -1449,12 +1452,6 @@ private fun OriginalDownloadBadgeOverlay(
                         color = palette.imessageRetryBadgeBorder,
                     ),
                     modifier = Modifier
-                        .shadow(
-                            elevation = 4.dp,
-                            shape = CircleShape,
-                            ambientColor = Color.Black.copy(alpha = 0.28f),
-                            spotColor = Color.Black.copy(alpha = 0.28f),
-                        )
                         .clip(CircleShape)
                         .clickable(onClick = onRetry)
                         .semantics { contentDescription = "Retry downloading full-resolution image" },
@@ -1669,26 +1666,54 @@ private fun AttachmentThumbnailImage(
             didFail = true
             return@LaunchedEffect
         }
+        val thumbKey = AttachmentBitmapCache.cacheKey(AttachmentVariant.THUMB, attachmentId)
+        val cachedThumb = AttachmentBitmapCache.get(thumbKey)
+        if (cachedThumb != null) {
+            if (bitmap == null) {
+                bitmap = cachedThumb.imageBitmap
+            }
+            if (sampleTailOnRight != null) {
+                val sampled = withContext(Dispatchers.Default) {
+                    sampleBottomCornerGradient(cachedThumb.bitmap, sampleTailOnRight)
+                }
+                if (sampled != null) {
+                    currentOnSampledTailColors?.invoke(sampled)
+                }
+            }
+            currentOnDecoded?.invoke(cachedThumb.width, cachedThumb.height)
+            isLoading = false
+            didFail = false
+            return@LaunchedEffect
+        }
+        val cacheGen = SharedBitmapCacheRegistry.generation
         isLoading = true
         didFail = false
         try {
             val bytes = loadAttachmentBytes(attachmentId, AttachmentVariant.THUMB)
             val result = withContext(Dispatchers.Default) {
-                val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@withContext null
+                val raw = decodeBoundedByteArrayBitmap(bytes, maxDimensionPx = THUMB_MAX_DECODE_DIMENSION_PX)
+                    ?: return@withContext null
                 val sampled = sampleTailOnRight?.let { right ->
                     sampleBottomCornerGradient(raw, right)
                 }
-                raw.asImageBitmap() to sampled
+                CachedBitmapEntry(
+                    bitmap = raw,
+                    imageBitmap = raw.asImageBitmap(),
+                    byteCount = raw.allocationByteCount.coerceAtLeast(1),
+                ) to sampled
             }
             if (result != null) {
-                val (decoded, sampled) = result
+                val (entry, sampled) = result
+                if (SharedBitmapCacheRegistry.generation == cacheGen) {
+                    AttachmentBitmapCache.put(thumbKey, entry)
+                }
                 if (bitmap == null) {
-                    bitmap = decoded
+                    bitmap = entry.imageBitmap
                 }
                 if (sampled != null) {
                     currentOnSampledTailColors?.invoke(sampled)
                 }
-                currentOnDecoded?.invoke(decoded.width, decoded.height)
+                currentOnDecoded?.invoke(entry.width, entry.height)
             } else {
                 didFail = true
             }
@@ -1712,9 +1737,17 @@ private fun AttachmentThumbnailImage(
     // Upgrade inline preview from cached local `.original` file off UI thread once Ready.
     LaunchedEffect(attachmentId, readyOriginalFile?.path, sampleTailOnRight) {
         val file = readyOriginalFile ?: return@LaunchedEffect
+        val originalKey = AttachmentBitmapCache.cacheKey(AttachmentVariant.ORIGINAL, attachmentId)
+        val cacheGen = SharedBitmapCacheRegistry.generation
         try {
             val result = withContext(Dispatchers.IO) {
-                decodeBoundedFileBitmap(file, maxDimensionPx = 1024, sampleTailOnRight = sampleTailOnRight)
+                decodeBoundedFileBitmap(
+                    file = file,
+                    cacheKey = originalKey,
+                    cacheGeneration = cacheGen,
+                    maxDimensionPx = ORIGINAL_INLINE_MAX_DECODE_DIMENSION_PX,
+                    sampleTailOnRight = sampleTailOnRight,
+                )
             }
             if (result != null) {
                 val (upgraded, sampled) = result
@@ -1787,11 +1820,75 @@ private fun AttachmentThumbnailImage(
     }
 }
 
+private const val THUMB_MAX_DECODE_DIMENSION_PX = 768
+private const val ORIGINAL_INLINE_MAX_DECODE_DIMENSION_PX = 1024
+
+internal class CachedBitmapEntry(
+    val bitmap: Bitmap,
+    val imageBitmap: ImageBitmap,
+    val byteCount: Int,
+) {
+    val width: Int get() = bitmap.width
+    val height: Int get() = bitmap.height
+}
+
+/**
+ * Shared byte-budgeted LRU cache for decoded inline `.thumb` and `.original` attachment bitmaps.
+ * Automatically clears on session scope reset / disconnect and trims on `Application.onTrimMemory`
+ * via [SharedBitmapCacheRegistry] (never recycling in-use Compose bitmaps).
+ */
+internal object AttachmentBitmapCache {
+    private val cache = BoundedBitmapCache<String, CachedBitmapEntry>(
+        maxBytes = computeDefaultBitmapCacheMaxBytes(),
+        sizeOf = { it.byteCount },
+    )
+
+    init {
+        SharedBitmapCacheRegistry.register(
+            token = this,
+            onClear = { cache.evictAll() },
+            onTrim = { level -> cache.onTrimMemory(level) },
+        )
+    }
+
+    fun cacheKey(variant: AttachmentVariant, attachmentId: String): String =
+        "${variant.name}:$attachmentId"
+
+    fun get(key: String): CachedBitmapEntry? = cache.get(key)
+
+    fun put(key: String, entry: CachedBitmapEntry) {
+        cache.put(key, entry)
+    }
+}
+
+private fun decodeBoundedByteArrayBitmap(
+    bytes: ByteArray,
+    maxDimensionPx: Int,
+): Bitmap? {
+    if (bytes.isEmpty()) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val sampleSize = IMessageChatPresentation.computeInSampleSize(
+        sourceWidth = bounds.outWidth,
+        sourceHeight = bounds.outHeight,
+        maxDimensionPx = maxDimensionPx,
+    )
+    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+}
+
 private fun decodeBoundedFileBitmap(
     file: File,
+    cacheKey: String,
+    cacheGeneration: Long,
     maxDimensionPx: Int,
     sampleTailOnRight: Boolean? = null,
 ): Pair<ImageBitmap, SampledTailGradientColors?>? {
+    val cached = AttachmentBitmapCache.get(cacheKey)
+    if (cached != null) {
+        val sampled = sampleTailOnRight?.let { right -> sampleBottomCornerGradient(cached.bitmap, right) }
+        return cached.imageBitmap to sampled
+    }
     if (!file.isFile) return null
     val path = file.absolutePath
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -1803,6 +1900,14 @@ private fun decodeBoundedFileBitmap(
     )
     val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
     val raw = BitmapFactory.decodeFile(path, opts) ?: return null
+    val entry = CachedBitmapEntry(
+        bitmap = raw,
+        imageBitmap = raw.asImageBitmap(),
+        byteCount = raw.allocationByteCount.coerceAtLeast(1),
+    )
+    if (SharedBitmapCacheRegistry.generation == cacheGeneration) {
+        AttachmentBitmapCache.put(cacheKey, entry)
+    }
     val sampled = sampleTailOnRight?.let { right -> sampleBottomCornerGradient(raw, right) }
-    return raw.asImageBitmap() to sampled
+    return entry.imageBitmap to sampled
 }
