@@ -194,6 +194,7 @@ public struct MessagesView: View {
     public let directPeerReceipt: MumboPeerReadReceipt?
     public let channelParticipants: [MumboParticipant]
     public let presenceParticipants: [PresenceParticipant]
+    public let mentionCandidates: [MumboMentionCandidate]
     public let avatarServerKey: String
     public let avatarIdentity: String
     public let sessionScopeGeneration: UInt64
@@ -215,11 +216,16 @@ public struct MessagesView: View {
     public let onLoadMoreHistory: (() async -> Void)?
     public let onSendMessage: (String) async -> Bool
     public let onSendMessageWithAttachments: ((String, [String]) async -> Bool)?
+    public let onSendMessageWithMentions: ((String, [String], [String], Bool) async -> Bool)?
     public let onSendDirectMessage: ((DirectMessageTarget, String, [String]) async -> Bool)?
+    public let onSendDirectMessageWithMentions: ((DirectMessageTarget, String, [String], [String]) async -> Bool)?
+    public let onStartDirectMessage: ((DirectMessageTarget) -> Void)?
     public let onRetryMessage: ((MumboChatMessage) async -> Bool)?
     public let onUploadImage: ((Data, String, String, String?) async throws -> MumboAttachment)?
     public let onLoadAttachmentData: ((String, MumboAttachmentVariant) async throws -> Data)?
+    public let onLoadUserProfile: ((String) async throws -> MumboUserProfile)?
     public let onLoadUserAvatar: ((String, String?) async throws -> Data?)?
+    public let onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)?
     public let onCleanupGalleryPreviews: (() -> Void)?
 
     @State private var draftText: String = ""
@@ -230,6 +236,14 @@ public struct MessagesView: View {
     @State private var scrollViewportHeight: CGFloat = 0
     @State private var hoveredMessageID: UUID?
     @State private var inspectedMessageID: UUID?
+    @State private var inspectedMentionParticipant: MumboParticipant?
+    @State private var inspectedMentionMessageID: UUID?
+    @State private var caretUTF16Offset: Int = 0
+    @State private var pendingCaretUTF16Offset: Int?
+    @State private var activeMentionQuery: MumboActiveMentionQuery?
+    @State private var mentionSelectedIndex: Int = 0
+    @State private var selectedMentionIdentities: [String] = []
+    @State private var dismissedMentionToken: String?
     @State private var swipeRevealOffset: CGFloat = 0
     @State private var isDraggingPhotoStack: Bool = false
     @State private var hoveredPhotoStackIDs: Set<String> = []
@@ -287,6 +301,7 @@ public struct MessagesView: View {
         directPeerReceipt: MumboPeerReadReceipt? = nil,
         channelParticipants: [MumboParticipant] = [],
         presenceParticipants: [PresenceParticipant] = [],
+        mentionCandidates: [MumboMentionCandidate] = [],
         avatarServerKey: String = "",
         avatarIdentity: String = "",
         sessionScopeGeneration: UInt64 = 0,
@@ -308,11 +323,16 @@ public struct MessagesView: View {
         onLoadMoreHistory: (() async -> Void)? = nil,
         onSendMessage: @escaping (String) async -> Bool,
         onSendMessageWithAttachments: ((String, [String]) async -> Bool)? = nil,
+        onSendMessageWithMentions: ((String, [String], [String], Bool) async -> Bool)? = nil,
         onSendDirectMessage: ((DirectMessageTarget, String, [String]) async -> Bool)? = nil,
+        onSendDirectMessageWithMentions: ((DirectMessageTarget, String, [String], [String]) async -> Bool)? = nil,
+        onStartDirectMessage: ((DirectMessageTarget) -> Void)? = nil,
         onRetryMessage: ((MumboChatMessage) async -> Bool)? = nil,
         onUploadImage: ((Data, String, String, String?) async throws -> MumboAttachment)? = nil,
         onLoadAttachmentData: ((String, MumboAttachmentVariant) async throws -> Data)? = nil,
+        onLoadUserProfile: ((String) async throws -> MumboUserProfile)? = nil,
         onLoadUserAvatar: ((String, String?) async throws -> Data?)? = nil,
+        onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)? = nil,
         onCleanupGalleryPreviews: (() -> Void)? = nil
     ) {
         self.channel = channel
@@ -329,6 +349,7 @@ public struct MessagesView: View {
         self.directPeerReceipt = directPeerReceipt
         self.channelParticipants = channelParticipants
         self.presenceParticipants = presenceParticipants
+        self.mentionCandidates = mentionCandidates
         self.avatarServerKey = avatarServerKey
         self.avatarIdentity = avatarIdentity
         self.sessionScopeGeneration = sessionScopeGeneration
@@ -350,11 +371,16 @@ public struct MessagesView: View {
         self.onLoadMoreHistory = onLoadMoreHistory
         self.onSendMessage = onSendMessage
         self.onSendMessageWithAttachments = onSendMessageWithAttachments
+        self.onSendMessageWithMentions = onSendMessageWithMentions
         self.onSendDirectMessage = onSendDirectMessage
+        self.onSendDirectMessageWithMentions = onSendDirectMessageWithMentions
+        self.onStartDirectMessage = onStartDirectMessage
         self.onRetryMessage = onRetryMessage
         self.onUploadImage = onUploadImage
         self.onLoadAttachmentData = onLoadAttachmentData
+        self.onLoadUserProfile = onLoadUserProfile
         self.onLoadUserAvatar = onLoadUserAvatar
+        self.onResetUserBio = onResetUserBio
         self.onCleanupGalleryPreviews = onCleanupGalleryPreviews
         #if os(macOS)
         self._macQuickLookController = StateObject(
@@ -735,10 +761,16 @@ public struct MessagesView: View {
                     }
                     .onChange(of: channel.id) { _, _ in
                         inspectedMessageID = nil
+                        inspectedMentionParticipant = nil
+                        inspectedMentionMessageID = nil
+                        resetMentionAutocompleteState()
                         reportLatestReadIfVisible()
                     }
                     .onChange(of: directMessageTarget?.identity) { _, _ in
                         inspectedMessageID = nil
+                        inspectedMentionParticipant = nil
+                        inspectedMentionMessageID = nil
+                        resetMentionAutocompleteState()
                         reportLatestReadIfVisible()
                     }
                     .onChange(of: isJoined) { wasJoined, nowJoined in
@@ -1211,6 +1243,13 @@ public struct MessagesView: View {
         let isFriend = !isMine && (socialPreferences[message.senderID]?.isFriend ?? false)
         let isFailed = (message.deliveryState == .failed)
         let usesOutgoingAccentText = isOutgoingSide && !isFailed
+        let mentionHighlight = MumboMentionBubbleHighlight.resolve(
+            for: message,
+            localIdentity: localIdentity,
+            isMine: isMine,
+            isDirectMessage: isPM,
+            isFailed: isFailed
+        )
         let hasTrailingAttachments = !message.attachmentIDs.isEmpty
         let showsTail = IMessageBubblePosition.effectiveShowsTail(
             position: position,
@@ -1220,10 +1259,13 @@ public struct MessagesView: View {
         let bubbleStyle: ChatBubbleGlassModifier.Style = {
             if isFailed { return .failed }
             if isPM { return .directMessage }
+            if mentionHighlight == .selfMention { return .mentionedSelf }
+            if mentionHighlight == .mentionAll { return .mentionedAll }
             if isFriend { return .friend }
             if isMine { return .outgoing }
             return .incoming
         }()
+        let mentionNamesByID = makeMentionDisplayNames(historySenderNames: historySenderNames)
         let readerSummary: String? = {
             guard isMine, !isPM,
                   let serverMsgID = message.serverMessageID,
@@ -1292,9 +1334,27 @@ public struct MessagesView: View {
                         RestrictedMessageBodyView(
                             text: message.body,
                             isMarkdown: message.format == .markdown,
-                            isOutgoing: usesOutgoingAccentText
+                            isOutgoing: usesOutgoingAccentText,
+                            mentionIdentities: message.mentionIdentities,
+                            mentionAll: message.mentionAll,
+                            localIdentity: localIdentity,
+                            mentionDisplayNames: mentionNamesByID,
+                            isDirectMessage: isPM,
+                            onTapMention: { tappedID in
+                                openMentionProfile(
+                                    identity: tappedID,
+                                    messageID: message.id,
+                                    historySenderNames: historySenderNames
+                                )
+                            }
                         )
-                        .padding(.horizontal, MumboChatStyle.bubbleHorizontalPadding)
+                        .padding(
+                            .leading,
+                            (mentionHighlight.isHighlighted && side == .leading)
+                                ? MumboChatStyle.bubbleHorizontalPadding + 6
+                                : MumboChatStyle.bubbleHorizontalPadding
+                        )
+                        .padding(.trailing, MumboChatStyle.bubbleHorizontalPadding)
                         .padding(.vertical, MumboChatStyle.bubbleVerticalPadding)
                         .modifier(
                             ChatBubbleGlassModifier(
@@ -1305,6 +1365,33 @@ public struct MessagesView: View {
                                 layoutDirection: layoutDirection
                             )
                         )
+                        .popover(
+                            isPresented: mentionProfilePopoverBinding(for: message.id),
+                            attachmentAnchor: .rect(.bounds),
+                            arrowEdge: .bottom
+                        ) {
+                            if let targetParticipant = inspectedMentionParticipant {
+                                UserProfileInspectorPopover(
+                                    participant: targetParticipant,
+                                    serverKey: avatarServerKey,
+                                    identity: effectiveAvatarLocalIdentity,
+                                    sessionScopeGeneration: sessionScopeGeneration,
+                                    avatarVersionKey: avatarVersionsByID[targetParticipant.id],
+                                    onLoadProfile: onLoadUserProfile,
+                                    onLoadAvatar: onLoadUserAvatar,
+                                    onSendDirectMessage: (targetParticipant.isSelf || onStartDirectMessage == nil) ? nil : {
+                                        let dmTarget = DirectMessageTarget(
+                                            identity: targetParticipant.id,
+                                            displayName: targetParticipant.displayName
+                                        )
+                                        inspectedMentionParticipant = nil
+                                        inspectedMentionMessageID = nil
+                                        onStartDirectMessage?(dmTarget)
+                                    },
+                                    onResetUserBio: onResetUserBio
+                                )
+                            }
+                        }
                         .padding(
                             side == .trailing ? .trailing : .leading,
                             IMessageBubbleMetrics.tailWidth
@@ -1711,6 +1798,27 @@ public struct MessagesView: View {
                 .mumboScrollEdgeEffect(edges: [.leading, .trailing], style: .soft, hasContent: !attachmentQueue.items.isEmpty)
             }
 
+            if isMentionPopoverVisible {
+                MumboMentionAutocompletePopover(
+                    candidates: filteredMentionCandidates,
+                    selectedIndex: mentionSelectedIndex,
+                    serverKey: avatarServerKey,
+                    localIdentity: effectiveAvatarLocalIdentity,
+                    sessionScopeGeneration: sessionScopeGeneration,
+                    avatarVersionsByID: avatarVersionsByID,
+                    loadAvatar: onLoadUserAvatar,
+                    onSelect: { candidate in
+                        acceptMentionCandidate(candidate)
+                    }
+                )
+                .padding(.bottom, MumboMentionUIStyle.popoverBottomSpacing - 8)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .move(edge: .bottom).combined(with: .opacity)
+                )
+            }
+
             HStack(alignment: .bottom, spacing: 8) {
                 composerPlusMenuButton
 
@@ -1721,6 +1829,8 @@ public struct MessagesView: View {
                         isEnabled: isJoined && !isSending,
                         isFocused: $isComposerFocused,
                         isQuickLookOpen: isQuickLookOpen,
+                        isMentionPopoverOpen: isMentionPopoverVisible,
+                        pendingCaretUTF16Offset: pendingCaretUTF16Offset,
                         maxLines: 5,
                         minHeight: max(18, MumboChatStyle.composerButtonSize - 16),
                         accessibilityLabel: composerPlaceholder,
@@ -1734,8 +1844,26 @@ public struct MessagesView: View {
                         },
                         onDismissFocus: {
                             dismissComposerFocus()
+                        },
+                        onCaretChange: { offset in
+                            caretUTF16Offset = offset
+                            refreshActiveMentionQuery(caret: offset)
+                        },
+                        onMentionKeyAction: { action in
+                            handleMentionKeyAction(action)
+                        },
+                        onConsumePendingCaret: {
+                            pendingCaretUTF16Offset = nil
                         }
                     )
+                    .onChange(of: draftText) { _, newValue in
+                        if !isComposerFocused {
+                            refreshActiveMentionQuery(caret: newValue.utf16.count)
+                        } else if caretUTF16Offset > newValue.utf16.count {
+                            caretUTF16Offset = newValue.utf16.count
+                            refreshActiveMentionQuery(caret: caretUTF16Offset)
+                        }
+                    }
                     .padding(.vertical, 8)
                     .frame(maxWidth: .infinity, minHeight: MumboChatStyle.composerButtonSize, alignment: .leading)
 
@@ -2246,21 +2374,235 @@ public struct MessagesView: View {
         )
     }
 
+    private var effectiveMentionCandidates: [MumboMentionCandidate] {
+        if !mentionCandidates.isEmpty {
+            return mentionCandidates
+        }
+        let localLower = localIdentity?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var built: [MumboMentionCandidate] = []
+        for p in channelParticipants where p.id.lowercased() != localLower {
+            let label = socialPreferences[p.id]?.resolvedDisplayLabel(serverDisplayName: p.displayName) ?? p.displayName
+            built.append(
+                MumboMentionCandidate(
+                    identity: p.id,
+                    displayName: label,
+                    alias: socialPreferences[p.id]?.note,
+                    isAll: false,
+                    isInActiveChannel: true,
+                    isOnline: true,
+                    hasAvatar: avatarVersionsByID[p.id] != nil,
+                    avatarETag: avatarVersionsByID[p.id]
+                )
+            )
+        }
+        for p in presenceParticipants where p.identity.lowercased() != localLower {
+            let label = socialPreferences[p.identity]?.resolvedDisplayLabel(serverDisplayName: p.displayName) ?? p.displayName
+            built.append(
+                MumboMentionCandidate(
+                    identity: p.identity,
+                    displayName: label,
+                    alias: socialPreferences[p.identity]?.note,
+                    isAll: false,
+                    isInActiveChannel: p.channelID == channel.id,
+                    isOnline: true,
+                    hasAvatar: avatarVersionsByID[p.identity] != nil,
+                    avatarETag: avatarVersionsByID[p.identity]
+                )
+            )
+        }
+        return built
+    }
+
+    private var filteredMentionCandidates: [MumboMentionCandidate] {
+        guard let activeMentionQuery else { return [] }
+        return MumboMentionParser.rankCandidates(
+            effectiveMentionCandidates,
+            query: activeMentionQuery.query,
+            isDirectMessage: directMessageTarget != nil,
+            allDisplayName: MumboMentionUIStyle.localizedAllTokenLabel
+        )
+    }
+
+    private var isMentionPopoverVisible: Bool {
+        isJoined && !isSending && activeMentionQuery != nil && !filteredMentionCandidates.isEmpty
+    }
+
+    private func refreshActiveMentionQuery(caret: Int) {
+        guard isJoined && !isSending else {
+            activeMentionQuery = nil
+            return
+        }
+        guard let detected = MumboMentionParser.activeQuery(in: draftText, caretUTF16Offset: caret) else {
+            activeMentionQuery = nil
+            dismissedMentionToken = nil
+            mentionSelectedIndex = 0
+            return
+        }
+        if dismissedMentionToken == "@\(detected.query)" {
+            activeMentionQuery = nil
+            return
+        }
+        let previousQuery = activeMentionQuery?.query
+        activeMentionQuery = detected
+        if previousQuery != detected.query {
+            mentionSelectedIndex = 0
+        } else {
+            mentionSelectedIndex = MumboMentionNavigation.clampedIndex(
+                mentionSelectedIndex,
+                count: filteredMentionCandidates.count
+            )
+        }
+    }
+
+    private func handleMentionKeyAction(_ action: MumboComposerKeyAction) {
+        let candidates = filteredMentionCandidates
+        guard isMentionPopoverVisible else { return }
+        switch action {
+        case .moveSelectionUp:
+            mentionSelectedIndex = MumboMentionNavigation.moveIndex(
+                current: mentionSelectedIndex,
+                delta: -1,
+                count: candidates.count
+            )
+        case .moveSelectionDown:
+            mentionSelectedIndex = MumboMentionNavigation.moveIndex(
+                current: mentionSelectedIndex,
+                delta: 1,
+                count: candidates.count
+            )
+        case .acceptCompletion:
+            let idx = MumboMentionNavigation.clampedIndex(mentionSelectedIndex, count: candidates.count)
+            if candidates.indices.contains(idx) {
+                acceptMentionCandidate(candidates[idx])
+            }
+        case .dismissCompletion:
+            if let q = activeMentionQuery {
+                dismissedMentionToken = "@\(q.query)"
+            }
+            activeMentionQuery = nil
+        case .submit, .insertNewline, .passThrough, .dismissFocus:
+            break
+        }
+    }
+
+    private func acceptMentionCandidate(_ candidate: MumboMentionCandidate) {
+        guard let activeMentionQuery else { return }
+        let replaced = MumboMentionParser.replaceActiveQuery(
+            activeMentionQuery,
+            in: draftText,
+            with: candidate,
+            insertTrailingSpace: true
+        )
+        draftText = replaced.text
+        caretUTF16Offset = replaced.newCaretUTF16Offset
+        pendingCaretUTF16Offset = replaced.newCaretUTF16Offset
+        if !candidate.isAll {
+            selectedMentionIdentities.append(candidate.identity)
+        }
+        self.activeMentionQuery = nil
+        self.dismissedMentionToken = nil
+        self.mentionSelectedIndex = 0
+        self.isComposerFocused = true
+    }
+
+    private func resetMentionAutocompleteState() {
+        activeMentionQuery = nil
+        dismissedMentionToken = nil
+        mentionSelectedIndex = 0
+        selectedMentionIdentities = []
+        pendingCaretUTF16Offset = nil
+    }
+
+    private func makeMentionDisplayNames(historySenderNames: [String: String]) -> [String: String] {
+        var names: [String: String] = historySenderNames
+        for p in presenceParticipants {
+            let resolved = socialPreferences[p.identity]?.resolvedDisplayLabel(serverDisplayName: p.displayName) ?? p.displayName
+            names[p.identity] = resolved
+        }
+        for p in channelParticipants {
+            let resolved = socialPreferences[p.id]?.resolvedDisplayLabel(serverDisplayName: p.displayName) ?? p.displayName
+            names[p.id] = resolved
+        }
+        for c in mentionCandidates where !c.isAll {
+            names[c.identity] = c.displayName
+        }
+        return names
+    }
+
+    private func openMentionProfile(
+        identity: String,
+        messageID: UUID,
+        historySenderNames: [String: String]
+    ) {
+        let isSelf = (identity.lowercased() == localIdentity?.lowercased())
+        if let existing = channelParticipants.first(where: { $0.id.lowercased() == identity.lowercased() }) {
+            inspectedMentionParticipant = existing
+        } else if let present = presenceParticipants.first(where: { $0.identity.lowercased() == identity.lowercased() }) {
+            let label = socialPreferences[present.identity]?.resolvedDisplayLabel(serverDisplayName: present.displayName) ?? present.displayName
+            inspectedMentionParticipant = MumboParticipant(
+                id: present.identity,
+                displayName: label,
+                channelID: present.channelID,
+                isSelf: isSelf
+            )
+        } else {
+            let fallbackName = historySenderNames[identity]
+                ?? mentionCandidates.first(where: { $0.identity.lowercased() == identity.lowercased() })?.displayName
+                ?? identity
+            inspectedMentionParticipant = MumboParticipant(
+                id: identity,
+                displayName: fallbackName,
+                channelID: channel.id,
+                isSelf: isSelf
+            )
+        }
+        inspectedMentionMessageID = messageID
+    }
+
+    private func mentionProfilePopoverBinding(for messageID: UUID) -> Binding<Bool> {
+        Binding(
+            get: { inspectedMentionMessageID == messageID && inspectedMentionParticipant != nil },
+            set: { isPresented in
+                if !isPresented && inspectedMentionMessageID == messageID {
+                    inspectedMentionMessageID = nil
+                    inspectedMentionParticipant = nil
+                }
+            }
+        )
+    }
+
     private func submit() {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSubmit else { return }
+        let isPM = (directMessageTarget != nil)
+        let extracted = MumboMentionParser.extractMentions(
+            from: text,
+            selectedIdentities: selectedMentionIdentities,
+            knownCandidates: effectiveMentionCandidates,
+            isDirectMessage: isPM
+        )
         isSending = true
         let submitChannelID = channel.id
         let savedDraft = draftText
+        let savedSelectedMentions = selectedMentionIdentities
         let savedItems = attachmentQueue.takeReadyItems()
         let attachments = savedItems.compactMap { $0.status.uploadedAttachment?.id }
         draftText = ""
+        resetMentionAutocompleteState()
         uploadNotice = nil
 
         Task {
             let sent: Bool
-            if let pmTarget = directMessageTarget, let onSendDirectMessage {
-                sent = await onSendDirectMessage(pmTarget, text, attachments)
+            if let pmTarget = directMessageTarget {
+                if let onSendDirectMessageWithMentions {
+                    sent = await onSendDirectMessageWithMentions(pmTarget, text, attachments, extracted.mentionIdentities)
+                } else if let onSendDirectMessage {
+                    sent = await onSendDirectMessage(pmTarget, text, attachments)
+                } else {
+                    sent = false
+                }
+            } else if let onSendMessageWithMentions {
+                sent = await onSendMessageWithMentions(text, attachments, extracted.mentionIdentities, extracted.mentionAll)
             } else if let onSendMessageWithAttachments {
                 sent = await onSendMessageWithAttachments(text, attachments)
             } else {
@@ -2268,6 +2610,7 @@ public struct MessagesView: View {
             }
             if !sent && channel.id == submitChannelID {
                 draftText = savedDraft
+                selectedMentionIdentities = savedSelectedMentions
                 attachmentQueue.restoreItems(savedItems)
             }
             isSending = false
@@ -2663,6 +3006,8 @@ private struct ChatBubbleGlassModifier: ViewModifier {
         case incoming
         case friend
         case directMessage
+        case mentionedSelf
+        case mentionedAll
         case failed
     }
 
@@ -2706,6 +3051,15 @@ private struct ChatBubbleGlassModifier: ViewModifier {
                         }
                     }
                     .glassEffect(liquidGlassSpec, in: shape)
+                    .overlay(alignment: .leading) {
+                        if style == .mentionedSelf || style == .mentionedAll {
+                            MumboMentionAccentBarOverlay(
+                                side: side,
+                                showsTail: showsTail,
+                                layoutDirection: layoutDirection
+                            )
+                        }
+                    }
                     .overlay(
                         shape.strokeBorder(borderColor, lineWidth: borderWidth)
                     )
@@ -2742,6 +3096,8 @@ private struct ChatBubbleGlassModifier: ViewModifier {
             return Color.pink.opacity(colorScheme == .light ? 0.14 : 0.22)
         case .directMessage:
             return Color.purple.opacity(colorScheme == .light ? 0.14 : 0.22)
+        case .mentionedSelf, .mentionedAll:
+            return MumboMentionPalette.highlightWash(for: colorScheme)
         case .failed:
             return Color.red.opacity(colorScheme == .light ? 0.12 : 0.20)
         }
@@ -2759,6 +3115,8 @@ private struct ChatBubbleGlassModifier: ViewModifier {
             return .regular.tint(Color.pink.opacity(colorScheme == .light ? 0.18 : 0.24))
         case .directMessage:
             return .regular.tint(Color.purple.opacity(colorScheme == .light ? 0.18 : 0.24))
+        case .mentionedSelf, .mentionedAll:
+            return .regular.tint(MumboMentionPalette.highlightWash(for: colorScheme))
         case .failed:
             return .regular.tint(Color.red.opacity(colorScheme == .light ? 0.16 : 0.24))
         }
@@ -2770,6 +3128,15 @@ private struct ChatBubbleGlassModifier: ViewModifier {
             .background {
                 fallbackBackground
                     .clipShape(shape)
+            }
+            .overlay(alignment: .leading) {
+                if style == .mentionedSelf || style == .mentionedAll {
+                    MumboMentionAccentBarOverlay(
+                        side: side,
+                        showsTail: showsTail,
+                        layoutDirection: layoutDirection
+                    )
+                }
             }
             .overlay(shape.strokeBorder(borderColor, lineWidth: borderWidth))
             .shadow(color: shadowColor, radius: shadowRadius, y: shadowYOffset)
@@ -2789,6 +3156,9 @@ private struct ChatBubbleGlassModifier: ViewModifier {
         case .directMessage:
             Rectangle().fill(.ultraThinMaterial)
                 .overlay(Color.purple.opacity(colorScheme == .light ? 0.14 : 0.22))
+        case .mentionedSelf, .mentionedAll:
+            Rectangle().fill(.regularMaterial)
+                .overlay(MumboMentionPalette.highlightWash(for: colorScheme))
         case .failed:
             Rectangle().fill(.ultraThinMaterial)
                 .overlay(Color.red.opacity(colorScheme == .light ? 0.12 : 0.20))
@@ -2805,6 +3175,8 @@ private struct ChatBubbleGlassModifier: ViewModifier {
             return Color.pink.opacity(0.36)
         case .directMessage:
             return Color.purple.opacity(0.42)
+        case .mentionedSelf, .mentionedAll:
+            return MumboMentionPalette.highlightBorder(for: colorScheme)
         case .failed:
             return Color.red.opacity(0.48)
         }

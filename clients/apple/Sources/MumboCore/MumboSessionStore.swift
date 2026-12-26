@@ -245,7 +245,12 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var directHistoryCursorByPeer: [String: String] = [:]
     @Published public private(set) var directHistoryHasMoreByPeer: [String: Bool] = [:]
     @Published public private(set) var unreadCountsByChannel: [String: Int] = [:]
+    @Published public private(set) var unreadMentionCountsByChannel: [String: Int] = [:]
     @Published public private(set) var directUnreadCountsByPeer: [String: Int] = [:]
+    /// Optional hook invoked when an incoming channel message mentions the local user or `@all`,
+    /// gated by `preferences.notificationsEnabled && preferences.notificationPreferences.chatMention`,
+    /// self-suppression, and `ignoredParticipantIDs`.
+    public var onMentionNotification: ((MumboChatMessage, String) -> Void)?
     @Published public private(set) var channelReadCursorsByChannel: [String: [MumboReadCursor]] = [:]
     @Published public private(set) var directReadCursorsByPeer: [String: MumboDirectReadCursor] = [:]
     @Published public private(set) var directPeerReceiptsByPeer: [String: MumboPeerReadReceipt] = [:]
@@ -1305,6 +1310,97 @@ public final class MumboSessionStore: ObservableObject {
         unreadCountsByChannel[channelID] ?? 0
     }
 
+    public func unreadMentionCount(forChannel channelID: String) -> Int {
+        unreadMentionCountsByChannel[channelID] ?? 0
+    }
+
+    public func mentionCandidates(
+        for channelID: String,
+        isDirectMessage: Bool,
+        allDisplayName: String = "All"
+    ) -> [MumboMentionCandidate] {
+        let localID = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        var rawCandidates: [MumboMentionCandidate] = []
+
+        func makeCandidate(
+            identity: String,
+            serverDisplayName: String?,
+            isInActiveChannel: Bool,
+            isOnline: Bool,
+            profile: MumboUserProfile?
+        ) -> MumboMentionCandidate? {
+            let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedID.isEmpty else { return nil }
+            if let localID, !localID.isEmpty, trimmedID.lowercased() == localID.lowercased() {
+                return nil
+            }
+            let social = participantSocialPreferences[trimmedID]
+            let trimmedServer = serverDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let baseName = trimmedServer.isEmpty ? (profile?.displayName ?? trimmedID) : trimmedServer
+            let resolvedDisplay = social?.resolvedDisplayLabel(serverDisplayName: baseName) ?? baseName
+            let resolvedETag = avatarVersionsByID[trimmedID] ?? profile?.avatarETag
+            let hasAvatar = (profile?.hasAvatar == true) || (resolvedETag != nil)
+            return MumboMentionCandidate(
+                identity: trimmedID,
+                displayName: resolvedDisplay,
+                alias: social?.note,
+                isAll: false,
+                isInActiveChannel: isInActiveChannel,
+                isOnline: isOnline,
+                hasAvatar: hasAvatar,
+                avatarETag: resolvedETag
+            )
+        }
+
+        // 1. Active channel participants
+        for participant in participantsByChannel[channelID] ?? [] {
+            if let candidate = makeCandidate(
+                identity: participant.id,
+                serverDisplayName: participant.displayName,
+                isInActiveChannel: true,
+                isOnline: true,
+                profile: userProfilesByID[participant.id]
+            ) {
+                rawCandidates.append(candidate)
+            }
+        }
+
+        // 2. Other online server participants
+        for participant in serverParticipants {
+            let inChannel = (participant.channelID == channelID)
+            if let candidate = makeCandidate(
+                identity: participant.identity,
+                serverDisplayName: participant.displayName,
+                isInActiveChannel: inChannel,
+                isOnline: true,
+                profile: userProfilesByID[participant.identity]
+            ) {
+                rawCandidates.append(candidate)
+            }
+        }
+
+        // 3. Recent senders from loaded channel history
+        for message in (chatMessagesByChannel[channelID] ?? []).reversed() where message.kind != .systemEvent {
+            if let candidate = makeCandidate(
+                identity: message.senderID,
+                serverDisplayName: message.senderName,
+                isInActiveChannel: false,
+                isOnline: false,
+                profile: userProfilesByID[message.senderID]
+            ) {
+                rawCandidates.append(candidate)
+            }
+        }
+
+        return MumboMentionParser.rankCandidates(
+            rawCandidates,
+            query: "",
+            isDirectMessage: isDirectMessage,
+            allDisplayName: allDisplayName,
+            maxResults: 200
+        )
+    }
+
     public func unreadCount(forDirectPeer peerIdentity: String) -> Int {
         directUnreadCountsByPeer[peerIdentity] ?? 0
     }
@@ -1894,6 +1990,7 @@ public final class MumboSessionStore: ObservableObject {
 
     private func syncUnreadCounts() {
         unreadCountsByChannel = unreadTracker.channelCounts
+        unreadMentionCountsByChannel = unreadTracker.channelMentionCounts
         directUnreadCountsByPeer = unreadTracker.directPeerCounts
     }
 
@@ -2384,6 +2481,7 @@ public final class MumboSessionStore: ObservableObject {
         directHistoryCursorByPeer = [:]
         directHistoryHasMoreByPeer = [:]
         unreadCountsByChannel = [:]
+        unreadMentionCountsByChannel = [:]
         directUnreadCountsByPeer = [:]
         channelReadCursorsByChannel = [:]
         directReadCursorsByPeer = [:]
@@ -3547,7 +3645,9 @@ public final class MumboSessionStore: ObservableObject {
         _ text: String,
         channelID: String? = nil,
         attachmentIDs: [String] = [],
-        format: MumboMessageFormat = .plain
+        format: MumboMessageFormat = .plain,
+        mentionIdentities: [String] = [],
+        mentionAll: Bool = false
     ) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachmentIDs.isEmpty else { return false }
@@ -3572,6 +3672,7 @@ public final class MumboSessionStore: ObservableObject {
         let clientMsgID = clientUUID.uuidString.lowercased()
         let senderID = activeBookmark?.identity ?? "local"
         let senderName = activeBookmark?.displayName ?? senderID
+        let sanitizedMentions = MumboMentionParser.sanitizeIdentities(mentionIdentities)
         let optimistic = MumboChatMessage(
             id: clientUUID,
             clientMsgID: clientMsgID,
@@ -3583,6 +3684,8 @@ public final class MumboSessionStore: ObservableObject {
             deliveryState: .sending,
             kind: .channel,
             attachmentIDs: attachmentIDs,
+            mentionIdentities: sanitizedMentions,
+            mentionAll: mentionAll,
             sentAt: Date()
         )
         upsertChannelMessage(optimistic, fromHistory: false)
@@ -3619,7 +3722,9 @@ public final class MumboSessionStore: ObservableObject {
             senderDisplayName: optimistic.senderName,
             body: optimistic.body,
             format: optimistic.format,
-            attachmentIDs: optimistic.attachmentIDs.isEmpty ? nil : optimistic.attachmentIDs
+            attachmentIDs: optimistic.attachmentIDs.isEmpty ? nil : optimistic.attachmentIDs,
+            mentionIdentities: optimistic.mentionIdentities.isEmpty ? nil : optimistic.mentionIdentities,
+            mentionAll: optimistic.mentionAll ? true : nil
         )
         do {
             let response = try await apiClient.sendChannelMessage(
@@ -3745,7 +3850,8 @@ public final class MumboSessionStore: ObservableObject {
         displayName: String? = nil,
         body: String,
         attachmentIDs: [String] = [],
-        format: MumboMessageFormat = .plain
+        format: MumboMessageFormat = .plain,
+        mentionIdentities: [String] = []
     ) async -> Bool {
         let trimmedPeer = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3761,6 +3867,7 @@ public final class MumboSessionStore: ObservableObject {
         let peerLabel = (displayName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
             $0.isEmpty ? nil : $0
         } ?? trimmedPeer
+        let sanitizedMentions = MumboMentionParser.sanitizeIdentities(mentionIdentities)
         let optimistic = MumboChatMessage(
             id: clientUUID,
             clientMsgID: clientMsgID,
@@ -3774,6 +3881,8 @@ public final class MumboSessionStore: ObservableObject {
             deliveryState: .sending,
             kind: .directMessage,
             attachmentIDs: attachmentIDs,
+            mentionIdentities: sanitizedMentions,
+            mentionAll: false,
             sentAt: Date()
         )
         upsertDirectMessage(optimistic, peerIdentity: trimmedPeer, fromHistory: false)
@@ -3806,7 +3915,9 @@ public final class MumboSessionStore: ObservableObject {
             senderDisplayName: optimistic.senderName,
             body: optimistic.body,
             format: optimistic.format,
-            attachmentIDs: optimistic.attachmentIDs.isEmpty ? nil : optimistic.attachmentIDs
+            attachmentIDs: optimistic.attachmentIDs.isEmpty ? nil : optimistic.attachmentIDs,
+            mentionIdentities: optimistic.mentionIdentities.isEmpty ? nil : optimistic.mentionIdentities,
+            mentionAll: nil
         )
         do {
             let response = try await apiClient.sendDirectMessage(
@@ -5013,6 +5124,8 @@ public final class MumboSessionStore: ObservableObject {
                     body: message.body,
                     format: message.format,
                     attachmentIDs: message.attachmentIDs.isEmpty ? nil : message.attachmentIDs,
+                    mentionIdentities: message.mentionIdentities.isEmpty ? nil : message.mentionIdentities,
+                    mentionAll: message.mentionAll ? true : nil,
                     createdAt: tsFormatter.string(from: message.sentAt)
                 ))
                 chatMessagesByChannel[targetChannelID] = list
@@ -5048,17 +5161,42 @@ public final class MumboSessionStore: ObservableObject {
             let isFromSelf = (message.senderID == activeBookmark?.identity)
             let isFocused = (focusedChannelID == targetChannelID)
             let isIgnored = ignoredParticipantIDs.contains(message.senderID)
+            let isMentioningMe = MumboMentionParser.isMentioning(
+                message: message,
+                localIdentity: activeBookmark?.identity
+            )
             unreadTracker.recordChannelMessage(
                 channelID: targetChannelID,
                 isFocused: isFocused,
                 isFromSelf: isFromSelf,
                 isIgnored: isIgnored
             )
+            if isMentioningMe {
+                unreadTracker.recordChannelMention(
+                    channelID: targetChannelID,
+                    isFocused: isFocused,
+                    isFromSelf: isFromSelf,
+                    isIgnored: isIgnored
+                )
+            }
             syncUnreadCounts()
             if !isFromSelf && message.senderID != "local" && !isIgnored {
                 let sender = message.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
                 let announcementText = sender.isEmpty ? message.body : "\(sender): \(message.body)"
-                ttsAnnouncer.announce(.chatMessageReceived, text: announcementText)
+                if isMentioningMe {
+                    if MumboMentionParser.shouldNotifyMention(
+                        notificationsEnabled: preferences.notificationsEnabled,
+                        chatMentionEnabled: preferences.notificationPreferences.chatMention,
+                        isFromSelf: isFromSelf,
+                        isIgnored: isIgnored,
+                        isMentioningSelf: isMentioningMe
+                    ) {
+                        onMentionNotification?(message, targetChannelID)
+                        ttsAnnouncer.announce(.chatMessageReceived, text: announcementText)
+                    }
+                } else {
+                    ttsAnnouncer.announce(.chatMessageReceived, text: announcementText)
+                }
             }
         }
     }

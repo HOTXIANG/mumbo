@@ -1012,14 +1012,40 @@ public struct QuickLookPreviewSheet: UIViewControllerRepresentable {
 /// Supports safe auto-links (`http`, `https`, `mailto`, `mumbo`) while leaving raw HTML
 /// tags as literal escaped text and rejecting dangerous URL schemes.
 public struct RestrictedMessageBodyView: View {
+    public static let mentionLinkScheme = "mumbo-mention"
+
     public let text: String
     public let isMarkdown: Bool
     public let isOutgoing: Bool
+    public let mentionIdentities: [String]
+    public let mentionAll: Bool
+    public let localIdentity: String?
+    public let mentionDisplayNames: [String: String]
+    public let isDirectMessage: Bool
+    public let onTapMention: ((String) -> Void)?
 
-    public init(text: String, isMarkdown: Bool = true, isOutgoing: Bool = false) {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        text: String,
+        isMarkdown: Bool = true,
+        isOutgoing: Bool = false,
+        mentionIdentities: [String] = [],
+        mentionAll: Bool = false,
+        localIdentity: String? = nil,
+        mentionDisplayNames: [String: String] = [:],
+        isDirectMessage: Bool = false,
+        onTapMention: ((String) -> Void)? = nil
+    ) {
         self.text = text
         self.isMarkdown = isMarkdown
         self.isOutgoing = isOutgoing
+        self.mentionIdentities = mentionIdentities
+        self.mentionAll = mentionAll
+        self.localIdentity = localIdentity
+        self.mentionDisplayNames = mentionDisplayNames
+        self.isDirectMessage = isDirectMessage
+        self.onTapMention = onTapMention
     }
 
     /// Builds a styled `AttributedString` with high-contrast legible links and inline code
@@ -1043,51 +1069,145 @@ public struct RestrictedMessageBodyView: View {
         return result
     }
 
+    /// Builds a styled `AttributedString` overlaying interactive `@user` and `@all` mention pills
+    /// onto restricted-Markdown inline runs without disturbing existing auto-links or code styling.
+    public static func attributedStringWithMentions(
+        from runs: [MumboRestrictedMarkdown.InlineRun],
+        isOutgoing: Bool = false,
+        colorScheme: ColorScheme = .light,
+        mentionIdentities: [String] = [],
+        mentionAll: Bool = false,
+        localIdentity: String? = nil,
+        mentionDisplayNames: [String: String] = [:],
+        isDirectMessage: Bool = false,
+        allDisplayLabel: String? = nil
+    ) -> AttributedString {
+        guard !mentionIdentities.isEmpty || (mentionAll && !isDirectMessage) else {
+            return attributedString(from: runs, isOutgoing: isOutgoing)
+        }
+        var combined = AttributedString()
+        for run in runs {
+            switch run {
+            case let .text(content):
+                let segments = MumboMentionParser.segments(
+                    for: content,
+                    mentionIdentities: mentionIdentities,
+                    mentionAll: mentionAll,
+                    localIdentity: localIdentity,
+                    candidateNamesByID: mentionDisplayNames,
+                    isDirectMessage: isDirectMessage,
+                    allDisplayLabel: allDisplayLabel
+                )
+                for segment in segments {
+                    switch segment {
+                    case let .text(plain):
+                        combined.append(attributedString(from: [.text(plain)], isOutgoing: isOutgoing))
+                    case let .mentionAll(label):
+                        var pill = AttributedString(" \(label) ")
+                        pill.font = .body.weight(.semibold)
+                        pill.foregroundColor = MumboMentionPalette.selfPillForeground(for: colorScheme, isOutgoing: isOutgoing)
+                        pill.backgroundColor = MumboMentionPalette.selfPillBackground(for: colorScheme, isOutgoing: isOutgoing)
+                        combined.append(pill)
+                    case let .mentionUser(identity, label, isSelf):
+                        var pill = AttributedString(" \(label) ")
+                        pill.font = .body.weight(.semibold)
+                        if isSelf {
+                            pill.foregroundColor = MumboMentionPalette.selfPillForeground(for: colorScheme, isOutgoing: isOutgoing)
+                            pill.backgroundColor = MumboMentionPalette.selfPillBackground(for: colorScheme, isOutgoing: isOutgoing)
+                        } else {
+                            pill.foregroundColor = MumboMentionPalette.userPillForeground(for: colorScheme, isOutgoing: isOutgoing)
+                            pill.backgroundColor = MumboMentionPalette.userPillBackground(for: colorScheme, isOutgoing: isOutgoing)
+                        }
+                        if let encodedID = identity.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+                           let url = URL(string: "\(mentionLinkScheme)://user/\(encodedID)") {
+                            pill.link = url
+                        }
+                        combined.append(pill)
+                    }
+                }
+            default:
+                combined.append(attributedString(from: [run], isOutgoing: isOutgoing))
+            }
+        }
+        return combined
+    }
+
+    /// Safely extracts the target identity from an internal `mumbo-mention://user/<id>` link.
+    public static func mentionIdentity(from url: URL) -> String? {
+        guard url.scheme == mentionLinkScheme, url.host == "user" else { return nil }
+        let raw = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let decoded = raw.removingPercentEncoding ?? raw
+        return MumboMentionParser.sanitizeIdentity(decoded)
+    }
+
+    private func styledText(for runs: [MumboRestrictedMarkdown.InlineRun]) -> AttributedString {
+        Self.attributedStringWithMentions(
+            from: runs,
+            isOutgoing: isOutgoing,
+            colorScheme: colorScheme,
+            mentionIdentities: mentionIdentities,
+            mentionAll: mentionAll,
+            localIdentity: localIdentity,
+            mentionDisplayNames: mentionDisplayNames,
+            isDirectMessage: isDirectMessage,
+            allDisplayLabel: MumboMentionUIStyle.localizedAllTokenLabel
+        )
+    }
+
     public var body: some View {
-        if isMarkdown {
-            let blocks = MumboRestrictedMarkdown.parse(text, detectAutoLinks: true)
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                    switch block {
-                    case let .heading(level, runs):
-                        Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
-                            .font(level == 1 ? .headline : .subheadline.weight(.semibold))
-                            .foregroundStyle(isOutgoing ? Color.white : Color.primary)
-                            .textSelection(.enabled)
-                    case let .bullet(runs):
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text("•")
-                                .foregroundStyle(isOutgoing ? Color.white.opacity(0.8) : Color.secondary)
-                            Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
+        Group {
+            if isMarkdown {
+                let blocks = MumboRestrictedMarkdown.parse(text, detectAutoLinks: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                        switch block {
+                        case let .heading(level, runs):
+                            Text(styledText(for: runs))
+                                .font(level == 1 ? .headline : .subheadline.weight(.semibold))
+                                .foregroundStyle(isOutgoing ? Color.white : Color.primary)
+                                .textSelection(.enabled)
+                        case let .bullet(runs):
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text("•")
+                                    .foregroundStyle(isOutgoing ? Color.white.opacity(0.8) : Color.secondary)
+                                Text(styledText(for: runs))
+                                    .font(.body)
+                                    .foregroundStyle(isOutgoing ? Color.white : Color.primary)
+                                    .textSelection(.enabled)
+                            }
+                        case let .quote(runs):
+                            HStack(spacing: 6) {
+                                RoundedRectangle(cornerRadius: 1.5)
+                                    .fill(isOutgoing ? Color.white.opacity(0.7) : Color.accentColor.opacity(0.6))
+                                    .frame(width: 2.5)
+                                Text(styledText(for: runs))
+                                    .font(.callout)
+                                    .foregroundStyle(isOutgoing ? Color.white.opacity(0.88) : Color.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        case let .paragraph(runs):
+                            Text(styledText(for: runs))
                                 .font(.body)
                                 .foregroundStyle(isOutgoing ? Color.white : Color.primary)
                                 .textSelection(.enabled)
                         }
-                    case let .quote(runs):
-                        HStack(spacing: 6) {
-                            RoundedRectangle(cornerRadius: 1.5)
-                                .fill(isOutgoing ? Color.white.opacity(0.7) : Color.accentColor.opacity(0.6))
-                                .frame(width: 2.5)
-                            Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
-                                .font(.callout)
-                                .foregroundStyle(isOutgoing ? Color.white.opacity(0.88) : Color.secondary)
-                                .textSelection(.enabled)
-                        }
-                    case let .paragraph(runs):
-                        Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
-                            .font(.body)
-                            .foregroundStyle(isOutgoing ? Color.white : Color.primary)
-                            .textSelection(.enabled)
                     }
                 }
+            } else {
+                let runs = MumboRestrictedMarkdown.expandAutoLinks(in: [.text(text)])
+                Text(styledText(for: runs))
+                    .font(.body)
+                    .foregroundStyle(isOutgoing ? Color.white : Color.primary)
+                    .textSelection(.enabled)
             }
-        } else {
-            let runs = MumboRestrictedMarkdown.expandAutoLinks(in: [.text(text)])
-            Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
-                .font(.body)
-                .foregroundStyle(isOutgoing ? Color.white : Color.primary)
-                .textSelection(.enabled)
         }
+        .environment(\.openURL, OpenURLAction { url in
+            if let mentionID = Self.mentionIdentity(from: url) {
+                onTapMention?(mentionID)
+                return .handled
+            }
+            return .systemAction
+        })
     }
 }
 
