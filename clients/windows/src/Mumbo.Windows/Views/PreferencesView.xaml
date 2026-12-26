@@ -295,6 +295,85 @@
                                     Click="OpenAboutButton_Click" />
                         </Grid>
                     </Border>
+
+                    <!-- Social Lists Card (Local-Only: Friends, Ignored, Aliases & Notes) -->
+                    <Border x:Name="SocialListsCard"
+                            CornerRadius="12"
+                            Padding="20,16"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1">
+                        <StackPanel Spacing="12">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="Social Lists"
+                                               FontSize="14"
+                                               FontWeight="SemiBold"
+                                               Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                    <TextBlock Text="Friends, ignored users, local aliases, and private notes stored only on this device."
+                                               FontSize="11"
+                                               TextWrapping="Wrap"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="1"
+                                            Orientation="Horizontal"
+                                            Spacing="6"
+                                            VerticalAlignment="Center">
+                                    <Border CornerRadius="999"
+                                            Padding="8,3"
+                                            Background="{ThemeResource PrefSubCardBrush}"
+                                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                            BorderThickness="1">
+                                        <TextBlock x:Name="SocialFriendsCountText"
+                                                   Text="0 Friends"
+                                                   FontSize="11"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="#FFFF375F" />
+                                    </Border>
+                                    <Border CornerRadius="999"
+                                            Padding="8,3"
+                                            Background="{ThemeResource PrefSubCardBrush}"
+                                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                            BorderThickness="1">
+                                        <TextBlock x:Name="SocialIgnoredCountText"
+                                                   Text="0 Ignored"
+                                                   FontSize="11"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                    </Border>
+                                    <Border CornerRadius="999"
+                                            Padding="8,3"
+                                            Background="{ThemeResource PrefSubCardBrush}"
+                                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                                            BorderThickness="1">
+                                        <TextBlock x:Name="SocialAliasesCountText"
+                                                   Text="0 Aliases"
+                                                   FontSize="11"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{ThemeResource PrefAccentIndigoBrush}" />
+                                    </Border>
+                                </StackPanel>
+                            </Grid>
+
+                            <Border Height="1" Background="{ThemeResource PrefDividerBrush}" />
+
+                            <TextBlock x:Name="SocialEmptyStateText"
+                                       Text="No friends, ignored users, or local aliases yet. Right-click a user in the channel tree to manage them."
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+
+                            <StackPanel x:Name="SocialEntriesListPanel"
+                                        Spacing="8"
+                                        Visibility="Collapsed" />
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
 
                 <!-- 2. INPUT TAB -->

@@ -215,6 +215,9 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ChannelDeleteRequested += ChannelTreePane_ChannelDeleteRequested;
         ChannelTreePane.ParticipantAudioSettingsRequested += ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested += ChannelTreePane_ParticipantMuteToggleRequested;
+        ChannelTreePane.ParticipantFriendToggleRequested += ChannelTreePane_ParticipantFriendToggleRequested;
+        ChannelTreePane.ParticipantIgnoreToggleRequested += ChannelTreePane_ParticipantIgnoreToggleRequested;
+        ChannelTreePane.ParticipantEditAliasNoteRequested += ChannelTreePane_ParticipantEditAliasNoteRequested;
         ChannelTreePane.ParticipantMoveRequested += ChannelTreePane_ParticipantMoveRequested;
         ChannelTreePane.ParticipantMovePickerRequested += ChannelTreePane_ParticipantMovePickerRequested;
         ChannelTreePane.GoLiveRequested += ChannelTreePane_GoLiveRequested;
@@ -286,6 +289,9 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ChannelDeleteRequested -= ChannelTreePane_ChannelDeleteRequested;
         ChannelTreePane.ParticipantAudioSettingsRequested -= ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested -= ChannelTreePane_ParticipantMuteToggleRequested;
+        ChannelTreePane.ParticipantFriendToggleRequested -= ChannelTreePane_ParticipantFriendToggleRequested;
+        ChannelTreePane.ParticipantIgnoreToggleRequested -= ChannelTreePane_ParticipantIgnoreToggleRequested;
+        ChannelTreePane.ParticipantEditAliasNoteRequested -= ChannelTreePane_ParticipantEditAliasNoteRequested;
         ChannelTreePane.ParticipantMoveRequested -= ChannelTreePane_ParticipantMoveRequested;
         ChannelTreePane.ParticipantMovePickerRequested -= ChannelTreePane_ParticipantMovePickerRequested;
         ChannelTreePane.GoLiveRequested -= ChannelTreePane_GoLiveRequested;
@@ -679,7 +685,8 @@ public sealed partial class MainWindow : Window
                 _session.GetChannelUnreadCountsSnapshot(),
                 _session.CanDeleteChannel,
                 _session.HasActiveJoinToken,
-                _session.CanModerateParticipants);
+                _session.CanModerateParticipants,
+                _session.SocialLists);
 
             LiveStageView.RefreshFromSession(_session.ActiveChannelId ?? _session.SelectedChannelId);
             UpdateMessagesPane();
@@ -691,6 +698,7 @@ public sealed partial class MainWindow : Window
         UpdateAudioMeterTimerState();
         SyncToastBanner();
         SyncMixerParticipants();
+        SyncPreferencesSocialLists();
     }
 
     private void ApplyWorkspaceSplitLayout()
@@ -1386,6 +1394,16 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void SyncPreferencesSocialLists()
+    {
+        if (_preferencesWindow is null || _isClosed)
+        {
+            return;
+        }
+
+        _preferencesWindow.View.UpdateSocialLists(_session.SocialLists);
+    }
+
     private void SyncMixerParticipants()
     {
         if (_audioMixerWindow is null || _isClosed)
@@ -1979,6 +1997,85 @@ public sealed partial class MainWindow : Window
         _session.SetParticipantLocalMuted(participant.Identity, !participant.IsLocalMuted);
     }
 
+    private void ChannelTreePane_ParticipantFriendToggleRequested(object? sender, ParticipantState participant)
+    {
+        if (_isClosed || participant.IsLocal)
+        {
+            return;
+        }
+
+        _session.ToggleFriend(participant.Identity, participant.DisplayName);
+    }
+
+    private void ChannelTreePane_ParticipantIgnoreToggleRequested(object? sender, ParticipantState participant)
+    {
+        if (_isClosed || participant.IsLocal)
+        {
+            return;
+        }
+
+        _session.ToggleIgnored(participant.Identity, participant.DisplayName);
+    }
+
+    private async void ChannelTreePane_ParticipantEditAliasNoteRequested(object? sender, ParticipantState participant)
+    {
+        if (_isClosed || participant.IsLocal)
+        {
+            return;
+        }
+
+        await OpenSocialEditAliasDialogAsync(participant.Identity, participant.DisplayName, preferredXamlRoot: null);
+    }
+
+    private async Task OpenSocialEditAliasDialogAsync(
+        string userIdentity,
+        string? displayName,
+        XamlRoot? preferredXamlRoot)
+    {
+        if (_isClosed || _isDialogOpen)
+        {
+            return;
+        }
+
+        XamlRoot? targetRoot = preferredXamlRoot ?? RootGrid.XamlRoot;
+        if (targetRoot is null)
+        {
+            return;
+        }
+
+        SocialEntry? existing = _session.GetSocialEntry(userIdentity);
+        var dialog = new SocialEditAliasDialog(
+            userIdentity: userIdentity,
+            displayName: displayName ?? existing?.LastKnownDisplayName ?? userIdentity,
+            currentAlias: existing?.Alias,
+            currentNote: existing?.Note)
+        {
+            XamlRoot = targetRoot,
+        };
+
+        _isDialogOpen = true;
+        try
+        {
+            ContentDialogResult result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary && dialog.ShouldSave)
+            {
+                _session.SetLocalAliasAndNote(userIdentity, dialog.ResultAlias, dialog.ResultNote, displayName);
+            }
+            else if (result == ContentDialogResult.Secondary && dialog.ShouldClear)
+            {
+                _session.SetLocalAliasAndNote(userIdentity, null, null, displayName);
+            }
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Alias dialog error", ex.Message);
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
+    }
+
     private async void MessagesPane_MessageWithAttachmentsSubmitted(object? sender, MessageSubmitRequest request)
     {
         string? channelId = _session.SelectedChannelId;
@@ -2254,6 +2351,7 @@ public sealed partial class MainWindow : Window
             _session.AudioQualityProfile);
         view.UpdateInputDevices(_session.InputDevices, _session.SelectedInputDeviceId);
         view.UpdateOutputDevices(_session.OutputDevices, _session.SelectedOutputDeviceId);
+        view.UpdateSocialLists(_session.SocialLists);
         view.UpdateLoopbackState(
             mode: _session.LoopbackMode,
             gain: _session.LoopbackGain,
@@ -2287,6 +2385,10 @@ public sealed partial class MainWindow : Window
         view.LoopbackModeChanged += PreferencesView_LoopbackModeChanged;
         view.LoopbackStopRequested += PreferencesView_LoopbackStopRequested;
         view.LoopbackGainChanged += PreferencesView_LoopbackGainChanged;
+        view.SocialRemoveFriendRequested += PreferencesView_SocialRemoveFriendRequested;
+        view.SocialUnignoreRequested += PreferencesView_SocialUnignoreRequested;
+        view.SocialEditAliasNoteRequested += PreferencesView_SocialEditAliasNoteRequested;
+        view.SocialRemoveEntryRequested += PreferencesView_SocialRemoveEntryRequested;
 
         window.Closed += (_, _) =>
         {
@@ -2304,6 +2406,10 @@ public sealed partial class MainWindow : Window
             view.LoopbackModeChanged -= PreferencesView_LoopbackModeChanged;
             view.LoopbackStopRequested -= PreferencesView_LoopbackStopRequested;
             view.LoopbackGainChanged -= PreferencesView_LoopbackGainChanged;
+            view.SocialRemoveFriendRequested -= PreferencesView_SocialRemoveFriendRequested;
+            view.SocialUnignoreRequested -= PreferencesView_SocialUnignoreRequested;
+            view.SocialEditAliasNoteRequested -= PreferencesView_SocialEditAliasNoteRequested;
+            view.SocialRemoveEntryRequested -= PreferencesView_SocialRemoveEntryRequested;
 
             if (ReferenceEquals(_preferencesWindow, window))
             {
@@ -2370,6 +2476,49 @@ public sealed partial class MainWindow : Window
         }
 
         SyncPreferencesMicPreviewLease(_preferencesWindow.View);
+    }
+
+    private void PreferencesView_SocialRemoveFriendRequested(object? sender, string userId)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _session.SetFriend(userId, isFriend: false);
+    }
+
+    private void PreferencesView_SocialUnignoreRequested(object? sender, string userId)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _session.SetIgnored(userId, isIgnored: false);
+    }
+
+    private async void PreferencesView_SocialEditAliasNoteRequested(object? sender, SocialEntry entry)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        await OpenSocialEditAliasDialogAsync(
+            entry.UserId,
+            entry.LastKnownDisplayName ?? entry.UserId,
+            preferredXamlRoot: _preferencesWindow?.View.XamlRoot);
+    }
+
+    private void PreferencesView_SocialRemoveEntryRequested(object? sender, string userId)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _session.RemoveSocialEntry(userId);
     }
 
     private async void PreferencesView_LoopbackModeChanged(object? sender, LoopbackMode mode)
