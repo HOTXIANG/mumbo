@@ -51,11 +51,45 @@ public interface IAudioDeviceEnumerator
 public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 {
     internal static readonly TimeSpan DefaultPresencePollInterval = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan SpeculativeTokenTtl = TimeSpan.FromSeconds(30);
     internal const int MaxChatMessagesPerChannel = 200;
+
+    private sealed record SpeculativeTokenResult(
+        JoinTokenResponse Token,
+        ServerTimingMetrics ServerTiming,
+        double ElapsedMs);
+
+    private sealed record PendingSpeculativeJoinToken(
+        ulong ScopeGeneration,
+        string ChannelId,
+        CancellationTokenSource Cts,
+        Task<SpeculativeTokenResult?> Task,
+        DateTimeOffset CreatedAtUtc);
 
     private static readonly AsyncLocal<bool> InPresencePoll = new();
 
     private readonly object _stateSync = new();
+    private readonly object _audioRefreshSync = new();
+    private readonly object _audioRestoreSync = new();
+    private Task? _inFlightAudioRefreshTask;
+    private CancellationTokenSource? _audioRefreshCts;
+    private Task? _inFlightAudioRestoreTask;
+    private CancellationTokenSource? _prewarmCts;
+    private CancellationTokenSource? _micPublishCts;
+    private PendingSpeculativeJoinToken? _speculativeJoinToken;
+    private JoinTimingDiagnostics _lastJoinTimingDiagnostics = JoinTimingDiagnostics.Empty;
+    private double? _lastServerConnectMs;
+    internal Func<MumboApiClient, string, CancellationToken, Task<bool>>? LiveKitPrewarmHandler { get; set; }
+    internal bool HasSpeculativeJoinToken
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _speculativeJoinToken is not null;
+            }
+        }
+    }
     private readonly IVoiceTransport _transport;
     private readonly IBookmarkStore? _bookmarkStore;
     private readonly IAudioDevicePreferenceStore? _audioDevicePreferenceStore;
@@ -426,6 +460,21 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     /// <summary>Current phase of the channel switch transition.</summary>
     public ChannelSwitchPhase SwitchPhase => ChannelSwitchStatus.Phase;
+
+    /// <summary>
+    /// Privacy-safe per-phase timing breakdown (in milliseconds) for the most recent
+    /// connect and channel-join flow. Never contains JWTs, identities, passwords, or URLs.
+    /// </summary>
+    public JoinTimingDiagnostics LastJoinTimingDiagnostics
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _lastJoinTimingDiagnostics;
+            }
+        }
+    }
 
     public bool IsSidebarCollapsed
     {
@@ -850,11 +899,65 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     /// <summary>
     /// Asynchronously refreshes available audio input and output devices off the caller thread,
     /// falling back to the optional <see cref="IAudioDeviceEnumerator"/> when the native transport
-    /// returns empty lists or throws.
+    /// returns empty lists or throws. Concurrent calls are deduplicated into a single refresh.
     /// </summary>
     public async Task RefreshAudioDevicesAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (IsDisposed())
+        {
+            return;
+        }
+
+        Task sharedTask;
+        lock (_audioRefreshSync)
+        {
+            if (IsDisposed())
+            {
+                return;
+            }
+
+            if (_inFlightAudioRefreshTask is { IsCompleted: false } existing)
+            {
+                sharedTask = existing;
+            }
+            else
+            {
+                _audioRefreshCts?.Dispose();
+                var cts = new CancellationTokenSource();
+                _audioRefreshCts = cts;
+                Task started = RunRefreshAudioDevicesCoreAsync(cts.Token);
+                _inFlightAudioRefreshTask = started;
+                sharedTask = started;
+                _ = started.ContinueWith(
+                    completed =>
+                    {
+                        lock (_audioRefreshSync)
+                        {
+                            if (ReferenceEquals(_inFlightAudioRefreshTask, completed))
+                            {
+                                _inFlightAudioRefreshTask = null;
+                            }
+
+                            if (ReferenceEquals(_audioRefreshCts, cts))
+                            {
+                                _audioRefreshCts = null;
+                            }
+                        }
+
+                        cts.Dispose();
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+        }
+
+        await sharedTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task RunRefreshAudioDevicesCoreAsync(CancellationToken cancellationToken)
+    {
         if (IsDisposed())
         {
             return;
@@ -943,8 +1046,53 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     /// </summary>
     public async Task RestoreAudioDevicePreferencesAsync(CancellationToken cancellationToken = default)
     {
-        _audioPreferencesRestored = true;
+        cancellationToken.ThrowIfCancellationRequested();
+        if (IsDisposed())
+        {
+            return;
+        }
+
+        Task restoreTask;
+        lock (_audioRestoreSync)
+        {
+            if (_inFlightAudioRestoreTask is { IsCompleted: false } existing)
+            {
+                restoreTask = existing;
+            }
+            else
+            {
+                Task started = RestoreAudioDevicePreferencesCoreAsync(CancellationToken.None);
+                _inFlightAudioRestoreTask = started;
+                restoreTask = started;
+                _ = started.ContinueWith(
+                    completed =>
+                    {
+                        lock (_audioRestoreSync)
+                        {
+                            if (ReferenceEquals(_inFlightAudioRestoreTask, completed))
+                            {
+                                _inFlightAudioRestoreTask = null;
+                            }
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+        }
+
+        await restoreTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task RestoreAudioDevicePreferencesCoreAsync(CancellationToken cancellationToken)
+    {
         await RefreshAudioDevicesAsync(cancellationToken).ConfigureAwait(false);
+        if (IsDisposed())
+        {
+            return;
+        }
+
+        _audioPreferencesRestored = true;
 
         AudioDevicePreferences? prefs = _audioDevicePreferenceStore?.Load();
         if (prefs is null)
@@ -3307,10 +3455,25 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
-    public async Task ConnectAsync(ServerBookmark bookmark, CancellationToken cancellationToken = default)
+    public Task ConnectAsync(ServerBookmark bookmark, CancellationToken cancellationToken = default) =>
+        ConnectAsync(bookmark, autoJoinChannelId: null, cancellationToken);
+
+    /// <summary>
+    /// Connects to the control plane by executing <c>GetHealthAsync</c>, <c>GetServerInfoAsync</c>,
+    /// <c>ListChannelsAsync</c>, and <c>TryListPresenceAsync</c> concurrently, triggering best-effort
+    /// SFU DNS/TLS pre-warming as soon as <c>info.LiveKitUrl</c> is returned.
+    /// When an explicit <paramref name="autoJoinChannelId"/> is supplied, speculatively fetches its
+    /// join token in parallel without touching microphone/audio hardware while idle.
+    /// </summary>
+    public async Task ConnectAsync(
+        ServerBookmark bookmark,
+        string? autoJoinChannelId,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(bookmark);
         CancelActiveSwitch();
+        CancelPrewarm();
+        CancelAndClearSpeculativeJoinToken();
         WipeEphemeralWhipSession();
         ResetLiveStageLocalState(clearChannelStreams: true);
         ClearJoinTokenAndAttachmentState();
@@ -3322,34 +3485,88 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        string? normalizedAutoJoinTarget = string.IsNullOrWhiteSpace(autoJoinChannelId)
+            ? null
+            : autoJoinChannelId.Trim();
+        CancellationTokenSource? speculativeCts = null;
+        Task<SpeculativeTokenResult?>? speculativeTask = null;
+
         IsBusy = true;
         try
         {
             MumboApiClient client = _clientFactory(bookmark.BaseUrl);
-            var stopwatch = Stopwatch.StartNew();
-            _ = await client.GetHealthAsync(cancellationToken).ConfigureAwait(false);
-            stopwatch.Stop();
+            var connectStopwatch = Stopwatch.StartNew();
 
-            ServerInfo info = await client.GetServerInfoAsync(cancellationToken).ConfigureAwait(false);
-            IReadOnlyList<Channel> channels = await client.ListChannelsAsync(cancellationToken).ConfigureAwait(false);
-            IReadOnlyList<PresenceParticipant>? presence = await TryListPresenceAsync(client, cancellationToken)
-                .ConfigureAwait(false);
+            CancellationTokenSource prewarmCts = ResetPrewarmCts(cancellationToken);
+            Task<long> healthTask = MeasureHealthAsync(client, cancellationToken);
+            Task<ServerInfo> infoTask = FetchServerInfoAndPrewarmAsync(client, prewarmCts.Token, cancellationToken);
+            Task<IReadOnlyList<Channel>> channelsTask = client.ListChannelsAsync(cancellationToken);
+            Task<IReadOnlyList<PresenceParticipant>?> presenceTask = TryListPresenceAsync(client, cancellationToken);
+
+            if (normalizedAutoJoinTarget is not null)
+            {
+                speculativeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                speculativeTask = TryFetchSpeculativeJoinTokenAsync(
+                    client, bookmark, normalizedAutoJoinTarget, speculativeCts.Token);
+            }
+
+            await Task.WhenAll(healthTask, infoTask, channelsTask, presenceTask).ConfigureAwait(false);
+            connectStopwatch.Stop();
+
+            long healthLatencyMs = await healthTask.ConfigureAwait(false);
+            ServerInfo info = await infoTask.ConfigureAwait(false);
+            IReadOnlyList<Channel> channels = await channelsTask.ConfigureAwait(false);
+            IReadOnlyList<PresenceParticipant>? presence = await presenceTask.ConfigureAwait(false);
+            double serverConnectMs = connectStopwatch.Elapsed.TotalMilliseconds;
 
             await StopEventStreamAsync().ConfigureAwait(false);
 
             ResetChatHistoryTracking();
             ClearReadReceiptAndDirectState(bumpScopeGeneration: true);
+            ulong connectedScopeGen;
+            lock (_stateSync)
+            {
+                connectedScopeGen = _sessionScopeGeneration;
+                _lastServerConnectMs = serverConnectMs;
+            }
+
             _apiClient = client;
             _lastEventId = null;
             ActiveBookmark = bookmark;
             ServerInfo = info;
-            LatencyMs = stopwatch.ElapsedMilliseconds;
+            LatencyMs = healthLatencyMs;
             IsConnected = true;
+
+            SetJoinTimingDiagnostics(new JoinTimingDiagnostics(ServerConnectMs: serverConnectMs));
 
             ApplyServerParticipants(presence ?? []);
             ApplyChannels(channels);
             string? initialChannelId = SelectedChannelId ?? info.RootChannelId;
             SelectedChannelId ??= info.RootChannelId;
+
+            if (normalizedAutoJoinTarget is not null && speculativeCts is not null && speculativeTask is not null)
+            {
+                bool targetExists = channels.Any(c =>
+                    string.Equals(c.Id, normalizedAutoJoinTarget, StringComparison.Ordinal));
+                if (targetExists)
+                {
+                    SetSpeculativeJoinToken(new PendingSpeculativeJoinToken(
+                        ScopeGeneration: connectedScopeGen,
+                        ChannelId: normalizedAutoJoinTarget,
+                        Cts: speculativeCts,
+                        Task: speculativeTask,
+                        CreatedAtUtc: DateTimeOffset.UtcNow));
+                    speculativeCts = null;
+                }
+                else
+                {
+                    // Target channel deleted/missing: cancel speculative fetch and stay in browsing state.
+                    TryCancel(speculativeCts);
+                    speculativeCts.Dispose();
+                    speculativeCts = null;
+                }
+            }
+
             StartPresencePolling(client);
             StartEventStream(client);
             PushToast("Connected", $"Connected to {info.Name} ({LatencyMs} ms).", ToastSeverity.Success);
@@ -3360,8 +3577,28 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            CancelPrewarm();
+            if (speculativeCts is not null)
+            {
+                TryCancel(speculativeCts);
+                speculativeCts.Dispose();
+                speculativeCts = null;
+            }
+
             IsConnected = false;
             PushToast("Connection failed", ex.Message, ToastSeverity.Error);
+            throw;
+        }
+        catch
+        {
+            CancelPrewarm();
+            if (speculativeCts is not null)
+            {
+                TryCancel(speculativeCts);
+                speculativeCts.Dispose();
+                speculativeCts = null;
+            }
+
             throw;
         }
         finally
@@ -3370,9 +3607,191 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
+    private static async Task<long> MeasureHealthAsync(MumboApiClient client, CancellationToken cancellationToken)
+    {
+        var sw = Stopwatch.StartNew();
+        _ = await client.GetHealthAsync(cancellationToken).ConfigureAwait(false);
+        sw.Stop();
+        return sw.ElapsedMilliseconds;
+    }
+
+    private async Task<ServerInfo> FetchServerInfoAndPrewarmAsync(
+        MumboApiClient client,
+        CancellationToken prewarmToken,
+        CancellationToken cancellationToken)
+    {
+        ServerInfo info = await client.GetServerInfoAsync(cancellationToken).ConfigureAwait(false);
+        TriggerLiveKitPrewarm(client, info.LiveKitUrl, prewarmToken);
+        return info;
+    }
+
+    private CancellationTokenSource ResetPrewarmCts(CancellationToken callerToken)
+    {
+        var next = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
+        CancellationTokenSource? previous;
+        lock (_stateSync)
+        {
+            previous = _prewarmCts;
+            _prewarmCts = next;
+        }
+
+        TryCancel(previous);
+        previous?.Dispose();
+        return next;
+    }
+
+    private void CancelPrewarm()
+    {
+        CancellationTokenSource? previous;
+        lock (_stateSync)
+        {
+            previous = _prewarmCts;
+            _prewarmCts = null;
+        }
+
+        TryCancel(previous);
+        previous?.Dispose();
+    }
+
+    private void TriggerLiveKitPrewarm(MumboApiClient client, string? liveKitUrl, CancellationToken prewarmToken)
+    {
+        if (string.IsNullOrWhiteSpace(liveKitUrl) || prewarmToken.IsCancellationRequested || IsDisposed())
+        {
+            return;
+        }
+
+        if (!MumboApiClient.TryValidatePrewarmEndpoint(liveKitUrl, out _, out _))
+        {
+            return;
+        }
+
+        Func<MumboApiClient, string, CancellationToken, Task<bool>>? handler = LiveKitPrewarmHandler;
+        _ = RunLiveKitPrewarmSafeAsync(client, liveKitUrl, handler, prewarmToken);
+    }
+
+    private static async Task RunLiveKitPrewarmSafeAsync(
+        MumboApiClient client,
+        string liveKitUrl,
+        Func<MumboApiClient, string, CancellationToken, Task<bool>>? handler,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (handler is not null)
+            {
+                _ = await handler(client, liveKitUrl, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                _ = await client.PrewarmLiveKitEndpointAsync(liveKitUrl, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Best-effort non-fatal SFU pre-warm.
+        }
+    }
+
+    private static async Task<SpeculativeTokenResult?> TryFetchSpeculativeJoinTokenAsync(
+        MumboApiClient client,
+        ServerBookmark bookmark,
+        string channelId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var tokenRequest = new JoinTokenRequest(
+                Identity: bookmark.Identity,
+                DisplayName: string.IsNullOrWhiteSpace(bookmark.DisplayName)
+                    ? bookmark.Identity
+                    : bookmark.DisplayName);
+            var sw = Stopwatch.StartNew();
+            (JoinTokenResponse token, ServerTimingMetrics timing) = await client
+                .RequestJoinTokenWithTimingAsync(channelId, tokenRequest, cancellationToken)
+                .ConfigureAwait(false);
+            sw.Stop();
+            return new SpeculativeTokenResult(token, timing, sw.Elapsed.TotalMilliseconds);
+        }
+        catch
+        {
+            // Speculative token fetch must never fail idle connect or touch audio hardware.
+            return null;
+        }
+    }
+
+    private void SetSpeculativeJoinToken(PendingSpeculativeJoinToken pending)
+    {
+        PendingSpeculativeJoinToken? previous;
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                previous = pending;
+            }
+            else
+            {
+                previous = _speculativeJoinToken;
+                _speculativeJoinToken = pending;
+            }
+        }
+
+        if (previous is not null)
+        {
+            TryCancel(previous.Cts);
+            previous.Cts.Dispose();
+        }
+    }
+
+    private void CancelAndClearSpeculativeJoinToken()
+    {
+        PendingSpeculativeJoinToken? previous;
+        lock (_stateSync)
+        {
+            previous = _speculativeJoinToken;
+            _speculativeJoinToken = null;
+        }
+
+        if (previous is not null)
+        {
+            TryCancel(previous.Cts);
+            previous.Cts.Dispose();
+        }
+    }
+
+    private PendingSpeculativeJoinToken? ConsumeMatchingSpeculativeJoinToken(string channelId)
+    {
+        PendingSpeculativeJoinToken? taken;
+        ulong currentScopeGen;
+        lock (_stateSync)
+        {
+            taken = _speculativeJoinToken;
+            _speculativeJoinToken = null;
+            currentScopeGen = _sessionScopeGeneration;
+        }
+
+        if (taken is null)
+        {
+            return null;
+        }
+
+        bool matches = taken.ScopeGeneration == currentScopeGen
+            && string.Equals(taken.ChannelId, channelId, StringComparison.Ordinal)
+            && DateTimeOffset.UtcNow - taken.CreatedAtUtc <= SpeculativeTokenTtl;
+        if (matches)
+        {
+            return taken;
+        }
+
+        TryCancel(taken.Cts);
+        taken.Cts.Dispose();
+        return null;
+    }
+
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
         CancelActiveSwitch();
+        CancelPrewarm();
+        CancelAndClearSpeculativeJoinToken();
         WipeEphemeralWhipSession();
         ResetLiveStageLocalState(clearChannelStreams: true);
         await StopEventStreamAsync().ConfigureAwait(false);
@@ -3572,6 +3991,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         ulong generation;
         CancellationTokenSource linkedCts;
         CancellationTokenSource? previousCts;
+        CancellationTokenSource? previousMicCts;
+        double? serverConnectMs;
         bool hasActiveConnection = _transport.ConnectionState != VoiceConnectionState.Disconnected;
         bool sameServerHint = hasActiveConnection
             && !string.IsNullOrWhiteSpace(targetServerUrl)
@@ -3580,6 +4001,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         lock (_stateSync)
         {
             previousCts = _switchCts;
+            previousMicCts = _micPublishCts;
+            _micPublishCts = null;
+            serverConnectMs = _lastServerConnectMs;
             generation = ++_switchGeneration;
             linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             _switchCts = linkedCts;
@@ -3597,19 +4021,25 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         TryCancel(previousCts);
+        TryCancel(previousMicCts);
         NotifyChannelSwitchStatusChanged();
 
         ulong transportGen = 0UL;
         CancellationToken switchToken = linkedCts.Token;
+        var joinStopwatch = Stopwatch.StartNew();
+        Task<double>? audioPrepTask = null;
+        double? audioPrepMs = null;
+        double? tokenMintMs = null;
+        double? mediaConnectMs = null;
+        ServerTimingMetrics serverTiming = ServerTimingMetrics.Empty;
+        PendingSpeculativeJoinToken? pendingSpeculative = ConsumeMatchingSpeculativeJoinToken(channelId);
         try
         {
+            // Overlap audio device enumeration/restore with BeginChannelSwitchAsync + token fetch.
+            // Never starts mic capture or preview while entering a room.
             if (!_audioPreferencesRestored && _audioDevicePreferenceStore is not null)
             {
-                await RestoreAudioDevicePreferencesAsync(switchToken).ConfigureAwait(false);
-                if (!IsCurrentSwitchGeneration(generation, switchToken))
-                {
-                    return;
-                }
+                audioPrepTask = MeasureAudioPrepAsync(switchToken);
             }
 
             transportGen = await _transport.BeginChannelSwitchAsync(
@@ -3627,14 +4057,44 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return;
             }
 
-            var tokenRequest = new JoinTokenRequest(
-                Identity: bookmark.Identity,
-                DisplayName: string.IsNullOrWhiteSpace(bookmark.DisplayName)
-                    ? bookmark.Identity
-                    : bookmark.DisplayName);
+            JoinTokenResponse? token = null;
+            if (pendingSpeculative is not null)
+            {
+                try
+                {
+                    SpeculativeTokenResult? specResult = await pendingSpeculative.Task
+                        .WaitAsync(switchToken)
+                        .ConfigureAwait(false);
+                    if (specResult is not null)
+                    {
+                        token = specResult.Token;
+                        serverTiming = specResult.ServerTiming;
+                        tokenMintMs = specResult.ElapsedMs;
+                    }
+                }
+                finally
+                {
+                    pendingSpeculative.Cts.Dispose();
+                    pendingSpeculative = null;
+                }
+            }
 
-            JoinTokenResponse token = await client.RequestJoinTokenAsync(channelId, tokenRequest, switchToken)
-                .ConfigureAwait(false);
+            if (token is null)
+            {
+                var tokenRequest = new JoinTokenRequest(
+                    Identity: bookmark.Identity,
+                    DisplayName: string.IsNullOrWhiteSpace(bookmark.DisplayName)
+                        ? bookmark.Identity
+                        : bookmark.DisplayName);
+
+                var tokenSw = Stopwatch.StartNew();
+                (token, serverTiming) = await client
+                    .RequestJoinTokenWithTimingAsync(channelId, tokenRequest, switchToken)
+                    .ConfigureAwait(false);
+                tokenSw.Stop();
+                tokenMintMs = tokenSw.Elapsed.TotalMilliseconds;
+            }
+
             if (!IsCurrentSwitchGeneration(generation, switchToken))
             {
                 if (transportGen != 0UL)
@@ -3643,6 +4103,20 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 }
 
                 return;
+            }
+
+            if (audioPrepTask is not null)
+            {
+                audioPrepMs = await audioPrepTask.ConfigureAwait(false);
+                if (!IsCurrentSwitchGeneration(generation, switchToken))
+                {
+                    if (transportGen != 0UL)
+                    {
+                        await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                    }
+
+                    return;
+                }
             }
 
             bool isSameServerOrigin = hasActiveConnection
@@ -3681,10 +4155,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             bool warmSwitchAllowed = hasActiveConnection && transportGen > 0UL && isSameServerOrigin;
+            var mediaSw = Stopwatch.StartNew();
             if (warmSwitchAllowed)
             {
                 bool committed = await _transport.ConnectChannelSwitchAsync(transportGen, token, switchToken)
                     .ConfigureAwait(false);
+                mediaSw.Stop();
+                mediaConnectMs = mediaSw.Elapsed.TotalMilliseconds;
                 if (!committed || !IsCurrentSwitchGeneration(generation, switchToken))
                 {
                     return;
@@ -3709,7 +4186,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     }
                 }
 
+                mediaSw.Restart();
                 await _transport.ConnectAsync(token, switchToken).ConfigureAwait(false);
+                mediaSw.Stop();
+                mediaConnectMs = mediaSw.Elapsed.TotalMilliseconds;
                 if (!IsCurrentSwitchGeneration(generation, switchToken))
                 {
                     if (transportGen != 0UL)
@@ -3739,38 +4219,48 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             SelectedChannelId = channelId;
 
             string displayChannelName = ActiveChannel?.Name ?? targetDisplayName;
-            if (_transmitMode == TransmitMode.VoiceActivity && !_transport.IsMuted && !_transport.IsDeafened)
-            {
-                if (await TrySetTransmittingAsync(
-                        true,
-                        switchToken,
-                        context: $"Joined {displayChannelName}.").ConfigureAwait(false))
-                {
-                    if (!IsCurrentSwitchGeneration(generation, switchToken))
-                    {
-                        return;
-                    }
+            double timeToEnterMs = joinStopwatch.Elapsed.TotalMilliseconds;
+            bool shouldEnableMicAsync = _transmitMode == TransmitMode.VoiceActivity
+                && !_transport.IsMuted
+                && !_transport.IsDeafened;
 
-                    AppendSystemChatMessage(channelId, $"Joined #{displayChannelName}.");
-                    PushToast("Joined channel", $"Joined {displayChannelName}.", ToastSeverity.Success);
+            if (!shouldEnableMicAsync && _transport.IsTransmitting)
+            {
+                await TrySetTransmittingAsync(
+                    false,
+                    switchToken,
+                    isCurrentGuard: () => IsCurrentSwitchGeneration(generation, switchToken)).ConfigureAwait(false);
+                if (!IsCurrentSwitchGeneration(generation, switchToken))
+                {
+                    return;
                 }
             }
-            else
-            {
-                if (_transport.IsTransmitting)
-                {
-                    await TrySetTransmittingAsync(false, switchToken).ConfigureAwait(false);
-                    if (!IsCurrentSwitchGeneration(generation, switchToken))
-                    {
-                        return;
-                    }
-                }
 
-                AppendSystemChatMessage(channelId, $"Joined #{displayChannelName}.");
-                PushToast("Joined channel", $"Joined {displayChannelName}.", ToastSeverity.Success);
+            var diagnostics = new JoinTimingDiagnostics(
+                ServerConnectMs: JoinTimingDiagnostics.NormalizeDurationMs(serverConnectMs),
+                TokenMintMs: JoinTimingDiagnostics.NormalizeDurationMs(tokenMintMs),
+                ServerAclMs: JoinTimingDiagnostics.NormalizeDurationMs(serverTiming.AclMs),
+                ServerConflictMs: JoinTimingDiagnostics.NormalizeDurationMs(serverTiming.ConflictMs),
+                ServerMintMs: JoinTimingDiagnostics.NormalizeDurationMs(serverTiming.MintMs),
+                AudioPrepMs: JoinTimingDiagnostics.NormalizeDurationMs(audioPrepMs),
+                MediaConnectMs: JoinTimingDiagnostics.NormalizeDurationMs(mediaConnectMs),
+                MicPublishMs: null,
+                TimeToEnterMs: JoinTimingDiagnostics.NormalizeDurationMs(timeToEnterMs),
+                TotalReadyMs: shouldEnableMicAsync ? null : JoinTimingDiagnostics.NormalizeDurationMs(timeToEnterMs));
+
+            SetJoinTimingDiagnostics(diagnostics, generation);
+            AppendSystemChatMessage(channelId, $"Joined #{displayChannelName}.");
+            PushToast("Joined channel", $"Joined {displayChannelName}.", ToastSeverity.Success);
+            CompleteChannelSwitch(generation, diagnostics);
+
+            if (shouldEnableMicAsync)
+            {
+                // Run mic publish without blocking Ready transition or JoinChannelAsync completion.
+                // Synchronous prefix executes immediately for fast/mock transports while async hardware
+                // activation completes under the switch generation guard.
+                _ = EnableTransmittingInBackgroundAsync(generation, displayChannelName, joinStopwatch, diagnostics);
             }
 
-            CompleteChannelSwitch(generation);
             _ = RefreshChannelsSilentAsync(client, generation);
             _ = RefreshChannelLiveStreamsSilentAsync(channelId, generation);
             _ = LoadChannelHistorySilentAsync(channelId);
@@ -3778,6 +4268,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         catch (OperationCanceledException)
         {
+            if (pendingSpeculative is not null)
+            {
+                TryCancel(pendingSpeculative.Cts);
+                pendingSpeculative.Cts.Dispose();
+                pendingSpeculative = null;
+            }
+
             if (transportGen != 0UL)
             {
                 await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
@@ -3787,6 +4284,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         catch (Exception ex)
         {
+            if (pendingSpeculative is not null)
+            {
+                TryCancel(pendingSpeculative.Cts);
+                pendingSpeculative.Cts.Dispose();
+                pendingSpeculative = null;
+            }
+
             if (!IsCurrentSwitchGeneration(generation, CancellationToken.None))
             {
                 return;
@@ -3805,6 +4309,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         finally
         {
+            if (pendingSpeculative is not null)
+            {
+                TryCancel(pendingSpeculative.Cts);
+                pendingSpeculative.Cts.Dispose();
+            }
+
             bool disposeCts = false;
             lock (_stateSync)
             {
@@ -3823,9 +4333,112 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
+    private async Task<double> MeasureAudioPrepAsync(CancellationToken cancellationToken)
+    {
+        var sw = Stopwatch.StartNew();
+        await RestoreAudioDevicePreferencesAsync(cancellationToken).ConfigureAwait(false);
+        sw.Stop();
+        return sw.Elapsed.TotalMilliseconds;
+    }
+
+    private async Task EnableTransmittingInBackgroundAsync(
+        ulong generation,
+        string displayChannelName,
+        Stopwatch joinStopwatch,
+        JoinTimingDiagnostics baseDiagnostics)
+    {
+        var micCts = new CancellationTokenSource();
+        lock (_stateSync)
+        {
+            if (_disposed || _switchGeneration != generation)
+            {
+                micCts.Dispose();
+                return;
+            }
+
+            _micPublishCts = micCts;
+        }
+
+        try
+        {
+            CancellationToken micToken = micCts.Token;
+            if (!IsCurrentSwitchGeneration(generation, micToken))
+            {
+                return;
+            }
+
+            var micSw = Stopwatch.StartNew();
+            await TrySetTransmittingAsync(
+                true,
+                micToken,
+                context: $"Joined {displayChannelName}.",
+                isCurrentGuard: () => IsCurrentSwitchGeneration(generation, micToken)).ConfigureAwait(false);
+            micSw.Stop();
+
+            if (!IsCurrentSwitchGeneration(generation, micToken))
+            {
+                return;
+            }
+
+            JoinTimingDiagnostics updated = baseDiagnostics with
+            {
+                MicPublishMs = JoinTimingDiagnostics.NormalizeDurationMs(micSw.Elapsed.TotalMilliseconds),
+                TotalReadyMs = JoinTimingDiagnostics.NormalizeDurationMs(joinStopwatch.Elapsed.TotalMilliseconds),
+            };
+            SetJoinTimingDiagnostics(updated, generation);
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelled by a newer switch, leave, disconnect, or dispose.
+        }
+        finally
+        {
+            lock (_stateSync)
+            {
+                if (ReferenceEquals(_micPublishCts, micCts))
+                {
+                    _micPublishCts = null;
+                }
+            }
+
+            micCts.Dispose();
+        }
+    }
+
+    private void SetJoinTimingDiagnostics(JoinTimingDiagnostics diagnostics, ulong? expectedSwitchGeneration = null)
+    {
+        bool updated = false;
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (expectedSwitchGeneration.HasValue && _switchGeneration != expectedSwitchGeneration.Value)
+            {
+                return;
+            }
+
+            _lastJoinTimingDiagnostics = diagnostics;
+            if (_channelSwitchStatus.SwitchGeneration == expectedSwitchGeneration)
+            {
+                _channelSwitchStatus = _channelSwitchStatus with { TimingDiagnostics = diagnostics };
+            }
+
+            updated = true;
+        }
+
+        if (updated)
+        {
+            OnPropertyChanged(nameof(LastJoinTimingDiagnostics));
+        }
+    }
+
     public async Task LeaveChannelAsync(CancellationToken cancellationToken = default)
     {
         CancelActiveSwitch();
+        CancelAndClearSpeculativeJoinToken();
         WipeEphemeralWhipSession();
         ResetLiveStageLocalState(clearChannelStreams: false);
         ClearJoinTokenAndAttachmentState();
@@ -4201,6 +4814,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         CancellationTokenSource? pollCts;
         Task? pollTask;
         CancellationTokenSource? switchCts;
+        CancellationTokenSource? micCts;
+        CancellationTokenSource? prewarmCts;
+        CancellationTokenSource? audioRefreshCts;
+        PendingSpeculativeJoinToken? speculative;
         lock (_stateSync)
         {
             if (_disposed)
@@ -4215,6 +4832,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _presencePollTask = null;
             switchCts = _switchCts;
             _switchCts = null;
+            micCts = _micPublishCts;
+            _micPublishCts = null;
+            prewarmCts = _prewarmCts;
+            _prewarmCts = null;
+            speculative = _speculativeJoinToken;
+            _speculativeJoinToken = null;
             _switchGeneration++;
             _channelSwitchStatus = ChannelSwitchStatus.Idle;
             _activeVoiceServerUrl = null;
@@ -4252,6 +4875,22 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _streamAudioOverrides.Clear();
             _liveTracksSnapshot = LiveTracksSnapshot.Empty;
         }
+        lock (_audioRefreshSync)
+        {
+            audioRefreshCts = _audioRefreshCts;
+            _audioRefreshCts = null;
+        }
+
+        TryCancel(micCts);
+        TryCancel(prewarmCts);
+        TryCancel(audioRefreshCts);
+        if (speculative is not null)
+        {
+            TryCancel(speculative.Cts);
+            speculative.Cts.Dispose();
+        }
+        prewarmCts?.Dispose();
+
         Interlocked.Increment(ref _attachmentSessionEpoch);
         _attachmentCache.Clear();
 
@@ -5266,7 +5905,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private async Task<bool> TrySetTransmittingAsync(
         bool transmitting,
         CancellationToken cancellationToken = default,
-        string? context = null)
+        string? context = null,
+        Func<bool>? isCurrentGuard = null)
     {
         try
         {
@@ -5275,6 +5915,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            if (isCurrentGuard is not null && !isCurrentGuard())
+            {
+                return false;
+            }
+
             string action = transmitting ? "start microphone transmission" : "stop microphone transmission";
             string message = string.IsNullOrWhiteSpace(context)
                 ? $"Failed to {action}: {ex.Message}"
@@ -5303,11 +5948,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private void CancelActiveSwitch()
     {
         CancellationTokenSource? ctsToCancel;
+        CancellationTokenSource? micCtsToCancel;
         bool hadStatus;
         lock (_stateSync)
         {
             ctsToCancel = _switchCts;
             _switchCts = null;
+            micCtsToCancel = _micPublishCts;
+            _micPublishCts = null;
             _switchGeneration++;
             hadStatus = !_channelSwitchStatus.IsIdle;
             _channelSwitchStatus = ChannelSwitchStatus.Idle with
@@ -5318,6 +5966,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         TryCancel(ctsToCancel);
+        TryCancel(micCtsToCancel);
         if (hadStatus || _transport.ChannelSwitchStatus.IsInFlight)
         {
             _ = CancelChannelSwitchSafeAsync(0UL);
@@ -5381,7 +6030,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private void CompleteChannelSwitch(ulong generation)
+    private void CompleteChannelSwitch(ulong generation, JoinTimingDiagnostics? timingDiagnostics = null)
     {
         bool changed = false;
         lock (_stateSync)
@@ -5396,6 +6045,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 SwitchGeneration = generation,
                 Progress = 1.0f,
                 UpdatedAtMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                TimingDiagnostics = timingDiagnostics ?? _lastJoinTimingDiagnostics,
             };
             changed = true;
         }

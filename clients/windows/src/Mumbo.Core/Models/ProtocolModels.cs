@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -1668,6 +1669,221 @@ public static class ChannelSwitchPhaseExtensions
 }
 
 /// <summary>
+/// Privacy-safe parsed durations (in milliseconds) from the control-plane
+/// <c>Server-Timing</c> header emitted by <c>POST /api/v1/channels/{id}/token</c>.
+/// Stores finite non-negative numeric durations only; never stores raw headers,
+/// descriptions, tokens, or identities.
+/// </summary>
+public sealed record ServerTimingMetrics(
+    double? AclMs = null,
+    double? ConflictMs = null,
+    double? MintMs = null)
+{
+    public static readonly ServerTimingMetrics Empty = new();
+
+    [JsonIgnore]
+    public bool HasAny => AclMs.HasValue || ConflictMs.HasValue || MintMs.HasValue;
+
+    public static ServerTimingMetrics Parse(string? headerValue) =>
+        string.IsNullOrWhiteSpace(headerValue) ? Empty : Parse([headerValue]);
+
+    public static ServerTimingMetrics Parse(IEnumerable<string>? headerValues)
+    {
+        if (headerValues is null)
+        {
+            return Empty;
+        }
+
+        double? acl = null;
+        double? conflict = null;
+        double? mint = null;
+
+        foreach (string rawLine in headerValues)
+        {
+            if (string.IsNullOrWhiteSpace(rawLine))
+            {
+                continue;
+            }
+
+            foreach (string entry in SplitUnquoted(rawLine, ','))
+            {
+                string trimmedEntry = entry.Trim();
+                if (trimmedEntry.Length == 0)
+                {
+                    continue;
+                }
+
+                List<string> segments = SplitUnquoted(trimmedEntry, ';');
+                string metricName = segments[0].Trim().ToLowerInvariant();
+                if (metricName is not ("acl" or "conflict" or "mint"))
+                {
+                    continue;
+                }
+
+                double? duration = null;
+                for (int i = 1; i < segments.Count; i++)
+                {
+                    string param = segments[i].Trim();
+                    int eq = param.IndexOf('=');
+                    if (eq <= 0)
+                    {
+                        continue;
+                    }
+
+                    string key = param[..eq].Trim();
+                    if (!string.Equals(key, "dur", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    string rawValue = param[(eq + 1)..].Trim().Trim('"');
+                    if (double.TryParse(
+                            rawValue,
+                            NumberStyles.Float,
+                            CultureInfo.InvariantCulture,
+                            out double parsed)
+                        && double.IsFinite(parsed)
+                        && parsed >= 0d)
+                    {
+                        duration = parsed;
+                        break;
+                    }
+                }
+
+                if (!duration.HasValue)
+                {
+                    continue;
+                }
+
+                switch (metricName)
+                {
+                    case "acl":
+                        acl = duration;
+                        break;
+                    case "conflict":
+                        conflict = duration;
+                        break;
+                    case "mint":
+                        mint = duration;
+                        break;
+                }
+            }
+        }
+
+        return acl.HasValue || conflict.HasValue || mint.HasValue
+            ? new ServerTimingMetrics(acl, conflict, mint)
+            : Empty;
+    }
+
+    public override string ToString()
+    {
+        var parts = new List<string>(3);
+        if (AclMs is double acl && double.IsFinite(acl) && acl >= 0d)
+        {
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"acl={acl:F1}ms"));
+        }
+
+        if (ConflictMs is double conflict && double.IsFinite(conflict) && conflict >= 0d)
+        {
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"conflict={conflict:F1}ms"));
+        }
+
+        if (MintMs is double mint && double.IsFinite(mint) && mint >= 0d)
+        {
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"mint={mint:F1}ms"));
+        }
+
+        return parts.Count == 0 ? "none" : string.Join(' ', parts);
+    }
+
+    private static List<string> SplitUnquoted(string input, char separator)
+    {
+        var parts = new List<string>();
+        bool inQuotes = false;
+        bool escaped = false;
+        int start = 0;
+
+        for (int i = 0; i < input.Length; i++)
+        {
+            char c = input[i];
+            if (escaped)
+            {
+                escaped = false;
+                continue;
+            }
+
+            if (c == '\\' && inQuotes)
+            {
+                escaped = true;
+                continue;
+            }
+
+            if (c == '"')
+            {
+                inQuotes = !inQuotes;
+                continue;
+            }
+
+            if (c == separator && !inQuotes)
+            {
+                parts.Add(input[start..i]);
+                start = i + 1;
+            }
+        }
+
+        parts.Add(input[start..]);
+        return parts;
+    }
+}
+
+/// <summary>
+/// Privacy-safe per-phase timing breakdown (in milliseconds) for server connect and channel join.
+/// <see cref="ToString"/> emits durations only and never contains JWTs, identities, passwords,
+/// raw headers, or URLs with query strings.
+/// </summary>
+public sealed record JoinTimingDiagnostics(
+    double? ServerConnectMs = null,
+    double? TokenMintMs = null,
+    double? ServerAclMs = null,
+    double? ServerConflictMs = null,
+    double? ServerMintMs = null,
+    double? AudioPrepMs = null,
+    double? MediaConnectMs = null,
+    double? MicPublishMs = null,
+    double? TimeToEnterMs = null,
+    double? TotalReadyMs = null)
+{
+    public static readonly JoinTimingDiagnostics Empty = new();
+
+    public static double? NormalizeDurationMs(double? value) =>
+        value is double ms && double.IsFinite(ms) && ms >= 0d ? ms : null;
+
+    public override string ToString()
+    {
+        var parts = new List<string>(10);
+        Append(parts, "connect", ServerConnectMs);
+        Append(parts, "token", TokenMintMs);
+        Append(parts, "srv_acl", ServerAclMs);
+        Append(parts, "srv_conflict", ServerConflictMs);
+        Append(parts, "srv_mint", ServerMintMs);
+        Append(parts, "audio_prep", AudioPrepMs);
+        Append(parts, "media", MediaConnectMs);
+        Append(parts, "mic_pub", MicPublishMs);
+        Append(parts, "enter", TimeToEnterMs);
+        Append(parts, "total", TotalReadyMs);
+        return parts.Count == 0 ? "JoinTiming(none)" : $"JoinTiming({string.Join(' ', parts)})";
+    }
+
+    private static void Append(List<string> parts, string label, double? value)
+    {
+        if (value is double ms && double.IsFinite(ms) && ms >= 0d)
+        {
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{label}={ms:F1}ms"));
+        }
+    }
+}
+
+/// <summary>
 /// Strictly redacted snapshot of a client-initiated warm channel switch transition.
 /// Matches <c>ChannelSwitchTransitionSnapshot</c> returned by <c>mumbo_voice_switch_status_json</c>.
 /// Never carries raw JWTs, E2EE keys, URL query strings, or secrets.
@@ -1682,7 +1898,8 @@ public sealed partial record ChannelSwitchStatus(
     [property: JsonPropertyName("same_server")] bool SameServer = false,
     [property: JsonPropertyName("error")] string? Error = null,
     [property: JsonPropertyName("updated_at_ms")] ulong UpdatedAtMs = 0,
-    [property: JsonIgnore] string? TargetDisplayName = null)
+    [property: JsonIgnore] string? TargetDisplayName = null,
+    [property: JsonIgnore] JoinTimingDiagnostics? TimingDiagnostics = null)
 {
     public const int MaxErrorLength = 240;
 
