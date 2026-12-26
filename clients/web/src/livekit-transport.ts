@@ -20,6 +20,8 @@ import {
   isValidMumboTopic,
 } from "./index.ts";
 import type { E2EEMode, MumboTextMessagePayload, ScreenSharePreset } from "./index.ts";
+import { MicrophoneUplink } from "./microphone-uplink.ts";
+import type { MicrophoneSender } from "./microphone-uplink.ts";
 import type {
   MediaConnectionQuality,
   MediaICEState,
@@ -87,6 +89,18 @@ export const DEFAULT_AUDIO_QUALITY_SETTINGS: Readonly<AudioQualitySettings> = Ob
 export function clampBitrateBps(raw: number): number {
   if (!Number.isFinite(raw)) return DEFAULT_VOICE_BITRATE_BPS;
   return Math.max(MIN_OPUS_BITRATE_BPS, Math.min(MAX_OPUS_BITRATE_BPS, Math.round(raw)));
+}
+
+// Match Apple AudioProfilePreset.policyMaxBitrateBps. Voice and music preset
+// defaults are recommendations. A lower custom value is a channel ceiling.
+function roomBitrateCeiling(params: WebVoiceJoinParams): number {
+  const profile = params.audio_preset?.profile ?? params.audio_profile;
+  if (profile === "low_bandwidth") return MIN_OPUS_BITRATE_BPS;
+  const preset = params.audio_preset?.max_bitrate_bps;
+  const standard = profile === "music_hifi" ? 256_000 : DEFAULT_VOICE_BITRATE_BPS;
+  return typeof preset === "number" && Number.isFinite(preset) && preset < standard
+    ? clampBitrateBps(preset)
+    : MAX_OPUS_BITRATE_BPS;
 }
 
 /**
@@ -488,6 +502,8 @@ export interface LiveKitRemoteVideoTrackLike extends LiveKitTrackLike {
 }
 
 export interface LiveKitLocalAudioTrackLike extends LiveKitTrackLike {
+  // Optional on SDK versions that do not expose the underlying sender.
+  readonly sender?: MicrophoneSender;
   setProcessor?(processor: unknown): Promise<void>;
   setAudioContext?(audioContext: WebAudioContextLike): void;
 }
@@ -1480,6 +1496,13 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   private isProcessorActive = true;
   private isGateOpen = false;
   private audioQuality: AudioQualitySettings = { ...DEFAULT_AUDIO_QUALITY_SETTINGS };
+  private roomCeiling = MAX_OPUS_BITRATE_BPS;
+  private musicRoom = false;
+  private publishedBps = DEFAULT_VOICE_BITRATE_BPS;
+  private uplink?: MicrophoneUplink;
+  private micWrite?: Promise<void>;
+  private micRevision = 0;
+  private qosInFlight?: Promise<MediaQoSSnapshot>;
   private selectedInputDeviceId: string | null = null;
   private qosTimer: ReturnType<typeof setInterval> | null = null;
   private connectGeneration = 0;
@@ -1668,6 +1691,11 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     }
     if (enabled) {
       const { captureOptions, publishOptions } = buildScreenShareCaptureOptions(options);
+      // LiveKit shares room publish defaults between microphone and system audio.
+      if (captureOptions.audio) {
+        publishOptions.audioPreset = this.baseRoomOptions.audioPublishDefaults?.audioPreset
+          ?? buildAudioPublishDefaults(this.audioQuality).audioPreset;
+      }
       await local.setScreenShareEnabled(true, captureOptions, publishOptions);
       this.isScreenSharing = true;
     } else {
@@ -1797,13 +1825,26 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   }
 
   getAudioPublishDefaults(): LiveKitAudioPublishDefaults {
-    return buildAudioPublishDefaults(this.audioQuality);
+    const defaults = buildAudioPublishDefaults(this.audioQuality);
+    const overrides = this.baseRoomOptions.audioPublishDefaults;
+    const preset = overrides?.audioPreset;
+    const custom = preset && typeof preset === "object" ? preset : {};
+    const limit = "maxBitrate" in custom && typeof custom.maxBitrate === "number"
+      ? clampBitrateBps(custom.maxBitrate)
+      : MAX_OPUS_BITRATE_BPS;
+    return {
+      ...defaults,
+      ...overrides,
+      audioPreset: {
+        ...custom,
+        maxBitrate: Math.min(this.roomCeiling, defaults.audioPreset.maxBitrate, limit),
+      },
+    };
   }
 
   /**
    * Updates target bitrate, Hi-Res Audio mode, voice processing, and post-VAD AGC
-   * preferences dynamically. If currently connected and unmuted with changed publish
-   * options, republishes the local microphone track with the updated settings.
+   * preferences dynamically. A bitrate-only update can use the active sender.
    */
   async setAudioQuality(
     partial: Partial<AudioQualitySettings>,
@@ -1823,26 +1864,29 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
         partial.voiceProcessingEnabled ?? this.audioQuality.voiceProcessingEnabled ?? true,
     };
     const nextPublish = this.getAudioPublishDefaults();
+    const bitrateChanged = prevPublish.audioPreset.maxBitrate !== nextPublish.audioPreset.maxBitrate;
     const needsRepublish =
-      prevPublish.audioPreset.maxBitrate !== nextPublish.audioPreset.maxBitrate ||
       prevPublish.dtx !== nextPublish.dtx ||
       prevPublish.red !== nextPublish.red ||
       prevPublish.stereo !== nextPublish.stereo ||
       prevPublish.inBandFEC !== nextPublish.inBandFEC;
 
+    const local = this.room?.localParticipant;
     if (
-      needsRepublish &&
+      (bitrateChanged || needsRepublish) &&
       this.snapshot.connection_state.status === "connected" &&
       !this.snapshot.is_muted &&
       !this.snapshot.is_deafened &&
-      typeof this.room?.localParticipant?.setMicrophoneEnabled === "function"
+      typeof local?.setMicrophoneEnabled === "function"
     ) {
-      await this.room.localParticipant.setMicrophoneEnabled(false);
-      await this.room.localParticipant.setMicrophoneEnabled(
-        true,
-        this.getAudioCaptureDefaults(),
-        nextPublish,
-      );
+      const revision = ++this.micRevision;
+      this.uplink?.resetFeedback();
+      if (needsRepublish || !this.microphone()?.sender) {
+        await local.setMicrophoneEnabled(false);
+        if (revision !== this.micRevision) return this.getAudioQuality();
+        await local.setMicrophoneEnabled(true, this.getAudioCaptureDefaults(), nextPublish);
+      }
+      if (revision === this.micRevision) await this.updateMicrophone();
     }
 
     return this.getAudioQuality();
@@ -1922,6 +1966,10 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     this.switchPhase = "connecting_media";
     this.switchTargetChannelId = params.channel_id;
 
+    this.roomCeiling = roomBitrateCeiling(params);
+    this.musicRoom = (params.audio_preset?.profile ?? params.audio_profile) === "music_hifi";
+    const audioPublishDefaults = this.getAudioPublishDefaults();
+    this.publishedBps = audioPublishDefaults.audioPreset.maxBitrate;
     const roomOptions = buildLiveKitRoomOptions({
       ...this.baseRoomOptions,
       audioCaptureDefaults: {
@@ -1929,10 +1977,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
         ...(this.baseRoomOptions.audioCaptureDefaults ?? {}),
         autoGainControl: false,
       },
-      audioPublishDefaults: {
-        ...this.getAudioPublishDefaults(),
-        ...(this.baseRoomOptions.audioPublishDefaults ?? {}),
-      },
+      audioPublishDefaults,
     });
 
     // Enforce strict E2EE key provider isolation: never reuse a keyProvider across rooms.
@@ -2072,6 +2117,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   }
 
   async setMuted(muted: boolean): Promise<void> {
+    const revision = ++this.micRevision;
+    this.uplink?.resetFeedback();
     this.snapshot = { ...this.snapshot, is_muted: muted };
     if (muted) {
       this.isGateOpen = false;
@@ -2079,7 +2126,10 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     this.syncActiveSpeakers();
     if (!muted && typeof this.room?.localParticipant?.setMicrophoneEnabled === "function") {
       const micStartMs = performance.now();
-      await this.room.localParticipant.setMicrophoneEnabled(true);
+      await this.room.localParticipant.setMicrophoneEnabled(true, undefined, this.getAudioPublishDefaults());
+      if (revision !== this.micRevision) return;
+      await this.updateMicrophone();
+      if (revision !== this.micRevision) return;
       this.transportTiming = {
         ...this.transportTiming,
         micPublishMs: Math.max(0, Math.round(performance.now() - micStartMs)),
@@ -2092,6 +2142,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   }
 
   async setDeafened(deafened: boolean): Promise<void> {
+    ++this.micRevision;
+    this.uplink?.resetFeedback();
     this.snapshot = {
       ...this.snapshot,
       is_deafened: deafened,
@@ -2142,9 +2194,59 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     }
   }
 
-  async collectMediaQoS(): Promise<MediaQoSSnapshot> {
+  private microphone(): LiveKitLocalAudioTrackLike | undefined {
+    if (this.snapshot.connection_state.status !== "connected" ||
+        this.snapshot.is_muted || this.snapshot.is_deafened || this.isChannelUplinkPaused ||
+        this.isServerMuted || this.isServerDeafened || this.loopbackMode !== "off") return;
+    const pubs = this.room?.localParticipant?.audioTrackPublications;
+    if (!pubs) return;
+    for (const pub of pubs.values()) {
+      const track = pub.track;
+      if (track?.kind === "audio" && (pub.source ?? track.source) === "microphone" &&
+          !pub.isMuted && !track.isMuted) return track;
+    }
+  }
+
+  private async updateMicrophone(report?: RTCStatsReportLike): Promise<void> {
+    const sender = this.microphone()?.sender;
+    if (!sender?.getParameters || !sender.setParameters) return;
+    // A preference edit can land while a QoS write is awaiting WebRTC.
+    // Only start a fresh getParameters transaction for the latest intent.
+    const revision = this.micRevision;
+    while (this.micWrite && this.uplink?.sender === sender) {
+      await this.micWrite;
+      if (revision !== this.micRevision || this.microphone()?.sender !== sender) return;
+    }
+    if (this.uplink?.sender !== sender) {
+      this.uplink = new MicrophoneUplink(sender, this.publishedBps);
+    }
+    const publish = this.getAudioPublishDefaults();
+    const speech = !this.musicRoom && !this.audioQuality.hiResAudioEnabled && !publish.forceStereo;
+    const write = this.uplink.update(publish.audioPreset.maxBitrate, speech, report).catch(() => {
+      // Optional WebRTC control. An unsupported or renegotiating sender must
+      // never interrupt the call, trigger a republish or hide the QoS snapshot.
+    });
+    this.micWrite = write;
+    await write;
+    if (this.micWrite === write) this.micWrite = undefined;
+  }
+
+  collectMediaQoS(): Promise<MediaQoSSnapshot> {
+    // A manual refresh and the periodic poll can overlap on a slow device.
+    if (this.qosInFlight) return this.qosInFlight;
+    const request = this.readMediaQoS().finally(() => {
+      if (this.qosInFlight === request) this.qosInFlight = undefined;
+    });
+    this.qosInFlight = request;
+    return request;
+  }
+
+  private async readMediaQoS(): Promise<MediaQoSSnapshot> {
     const room = this.room;
     const generation = this.connectGeneration;
+    const revision = this.micRevision;
+    const mic = this.microphone();
+    const sender = mic?.sender;
     const tracks = new Set<LiveKitTrackLike>([
       ...this.subscribedTracks.values(),
       ...this.localTracks.values(),
@@ -2156,11 +2258,17 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       }
     }
 
-    const reports: (RTCStatsReportLike | undefined)[] = [];
-    for (const track of tracks) {
-      if (typeof track.getRTCStatsReport === "function") {
-        reports.push(await track.getRTCStatsReport());
+    const sources = Array.from(tracks);
+    const reports = await Promise.all(sources.map(async (track) => {
+      try {
+        return await track.getRTCStatsReport?.();
+      } catch {
+        return undefined; // Tracks can disappear during a poll.
       }
+    }));
+    if (mic && sender && revision === this.micRevision && mic === this.microphone() &&
+        mic.sender === sender) {
+      await this.updateMicrophone(reports[sources.indexOf(mic)]);
     }
 
     const snapshot = aggregateRtcStatsReports(reports, {
@@ -2297,6 +2405,9 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
 
     on("reconnecting", () => {
       if (this.duplicateIdentityKicked) return;
+      ++this.micRevision;
+      this.qosInFlight = undefined;
+      this.uplink?.resetFeedback();
       if (this.snapshot.room_name) {
         this.snapshot = {
           ...this.snapshot,
@@ -2601,6 +2712,12 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
 
   private detachActiveRoom(): LiveKitRoomLike | null {
     this.stopQoSPolling();
+    ++this.micRevision;
+    this.qosInFlight = undefined;
+    this.uplink = undefined;
+    this.micWrite = undefined;
+    this.roomCeiling = MAX_OPUS_BITRATE_BPS;
+    this.musicRoom = false;
     const room = this.room;
     if (room && typeof room.off === "function") {
       for (const { event, handler } of this.boundHandlers) {
@@ -2785,7 +2902,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       if (this.room !== room || this.connectGeneration !== generation) {
         return;
       }
-      void this.collectMediaQoS();
+      void this.collectMediaQoS().catch(() => undefined);
     }, this.qosPollIntervalMs);
   }
 
