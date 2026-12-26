@@ -139,6 +139,21 @@ export function sanitizeReadCursorPayload(raw: unknown): ReadCursorUpdatedPayloa
   ) {
     sanitized.last_read_seq = Math.floor(obj.last_read_seq);
   }
+  if (typeof obj.display_name === "string") {
+    const trimmedName = obj.display_name.trim();
+    if (trimmedName.length > 0) {
+      sanitized.display_name = trimmedName;
+    }
+  }
+  if (typeof obj.has_avatar === "boolean") {
+    sanitized.has_avatar = obj.has_avatar;
+  }
+  if (sanitized.has_avatar !== false && typeof obj.avatar_etag === "string") {
+    const trimmedEtag = obj.avatar_etag.trim();
+    if (trimmedEtag.length > 0) {
+      sanitized.avatar_etag = trimmedEtag;
+    }
+  }
   if (scope === "channel" && !sanitized.channel_id) {
     return null;
   }

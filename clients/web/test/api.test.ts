@@ -669,6 +669,106 @@ test("MumboAPIClient #523 persistent history and read-cursor endpoints use Beare
   assert.equal("unread_count" in (dmPut.peer_cursor ?? {}), false);
 });
 
+test("MumboAPIClient preserves optional reader metadata on PeerReadReceipt (omitting unread_count) and fetches user avatars with header-only Bearer + ETag", async () => {
+  const { fetchImpl, requests } = createMockFetch((req) => {
+    const url = req.url;
+    if (url.includes("/api/v1/direct-messages/maya/read-cursor")) {
+      return new Response(
+        JSON.stringify({
+          peer_identity: "maya",
+          self_cursor: {
+            identity: "alice",
+            peer_identity: "maya",
+            last_read_message_id: "dm_1",
+            unread_count: 0,
+          },
+          peer_cursor: {
+            identity: "maya",
+            last_read_message_id: "dm_2",
+            last_read_seq: 2,
+            updated_at: "2026-12-26T17:42:00Z",
+            display_name: " Maya ",
+            has_avatar: true,
+            avatar_etag: " sha-1 ",
+            unread_count: 42,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/v1/direct-messages/alex/read-cursor")) {
+      return new Response(
+        JSON.stringify({
+          peer_identity: "alex",
+          self_cursor: {
+            identity: "alice",
+            peer_identity: "alex",
+            last_read_message_id: "dm_1",
+            unread_count: 0,
+          },
+          peer_cursor: {
+            identity: "alex",
+            last_read_message_id: "dm_2",
+            has_avatar: false,
+            avatar_etag: "should-drop",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/v1/users/maya/avatar")) {
+      const h = new Headers(req.headers);
+      if (h.get("if-none-match") === '"sha-1"') {
+        return new Response(null, { status: 304, headers: { ETag: '"sha-1"' } });
+      }
+      return new Response(new Uint8Array([137, 80, 78, 71]), {
+        status: 200,
+        headers: { "Content-Type": "image/png", ETag: '"sha-1"' },
+      });
+    }
+    if (url.includes("/api/v1/users/ghost/avatar")) {
+      return new Response(null, { status: 404 });
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+  const mayaCursor = await client.getDirectReadCursor("maya", "join-jwt-999");
+  assert.deepEqual(mayaCursor.peer_cursor, {
+    identity: "maya",
+    last_read_message_id: "dm_2",
+    last_read_seq: 2,
+    updated_at: "2026-12-26T17:42:00Z",
+    display_name: "Maya",
+    has_avatar: true,
+    avatar_etag: "sha-1",
+  });
+  assert.equal("unread_count" in (mayaCursor.peer_cursor ?? {}), false);
+
+  const alexCursor = await client.getDirectReadCursor("alex", "join-jwt-999");
+  assert.equal(alexCursor.peer_cursor?.has_avatar, false);
+  assert.equal("avatar_etag" in (alexCursor.peer_cursor ?? {}), false);
+
+  const av1 = await client.getUserAvatar("maya", { token: "join-jwt-999" });
+  assert.equal(av1.status, "ok");
+  if (av1.status === "ok") {
+    assert.equal(av1.eTag, '"sha-1"');
+    assert.equal(av1.mimeType, "image/png");
+  }
+  const avReq = requests.find((r) => r.url.includes("/api/v1/users/maya/avatar"));
+  assert.equal(avReq?.url.includes("join-jwt-999"), false);
+  assert.equal(new Headers(avReq?.headers).get("authorization"), "Bearer join-jwt-999");
+
+  const av304 = await client.getUserAvatar("maya", {
+    token: "join-jwt-999",
+    ifNoneMatch: '"sha-1"',
+  });
+  assert.equal(av304.status, "not_modified");
+
+  const av404 = await client.getUserAvatar("ghost", { token: "join-jwt-999" });
+  assert.equal(av404.status, "not_found");
+});
+
 test("hasEffectiveMovePermission defaults to false when omitted", () => {
   assert.equal(hasEffectiveMovePermission(undefined), false);
   assert.equal(hasEffectiveMovePermission(null), false);

@@ -493,3 +493,12 @@ export function IconPhone({ size = 14, className }: IconProps) {
     </svg>
   );
 }
+
+export function IconMessageCheck({ size = 15, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" className={className} aria-hidden="true">
+      <path d="M21 12a8 8 0 0 1-8 8H7l-4 2 1.2-3.6A8 8 0 1 1 21 12Z" />
+      <polyline points="8.5 12.2 10.9 14.6 15.5 9.8" />
+    </svg>
+  );
+}

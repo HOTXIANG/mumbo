@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import {
   AUDIO_PREFS_STORAGE_KEY,
+  AVATAR_INITIAL_FALLBACK_PALETTE,
   CHANNEL_SWITCH_ERROR_MAX_LEN,
   CHAT_IMAGE_MAX_HEIGHT_PX,
   CHAT_IMAGE_MAX_WIDTH_PX,
@@ -14,6 +17,7 @@ import {
   INITIAL_CHANNEL_SWITCH_STATE,
   INITIAL_SIDEBAR_SEARCH_STATE,
   INITIAL_WEB_APP_STATE,
+  READ_RECEIPT_UI_STYLE,
   SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX,
   SPLIT_ACTIVATE_WIDTH_PX,
   SPLIT_DEACTIVATE_WIDTH_PX,
@@ -24,13 +28,17 @@ import {
   applyReadCursorUpdatedEvent,
   audioDevicePickerSelection,
   buildFilteredChannelTree,
+  buildHistorySenderNames,
   buildParticipantMapByChannel,
+  buildReaderInspectorModel,
   canMoveParticipant,
   canSendComposerDraft,
   classifyLatencyTone,
   collectChannelGalleryAttachmentIds,
+  compareReaders,
   computeImagePreviewSize,
   computeSplitViewEnabled,
+  computeWatermarkReadersByMessage,
   dbfsToNormalized,
   dedupeAndMergeMessages,
   describeMoveError,
@@ -39,24 +47,34 @@ import {
   formatChannelSwitchPhaseLabel,
   formatQoSRows,
   formatReadReceiptCaption,
+  formatReadTimestampHHmm,
+  formatReaderSummary,
   formattedDbfs,
+  getAvatarInitialFallbackColor,
+  getAvatarSingleInitial,
   getConcentricSenderPillMetrics,
   getInitials,
+  getReadReceiptLabels,
   getUploadedAttachmentIds,
   groupChatMessages,
   hasChannelMovePermission,
   hasInFlightPendingAttachments,
   isChannelFull,
   loadAudioPreferences,
+  mergeChannelReadCursors,
+  mergeReadReceiptMetadata,
   normalizedToDbfs,
+  readersForMessage,
   reduceSidebarSearchState,
   resolveParticipantDragMove,
+  resolveReaderDisplayName,
   resolveSelectedDeviceId,
   sanitizeAvatarUrl,
   sanitizeIdentity,
   sanitizeSwitchErrorMessage,
   saveAudioPreferences,
   shouldFallbackToAdminMove,
+  sliceReaderAvatarStack,
   snapVolumeGain,
   systemDefaultDeviceLabel,
   tokenizeSafeMessageLinks,
@@ -1942,6 +1960,418 @@ test("moveParticipant moderator fallback (no token + 403 move_permission_denied)
     const staleRes = await stalePromise;
     assert.deepEqual(staleRes, { ok: false, stale: true });
     assert.equal(controller.getState().toasts.length, toastCountBefore);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("Issue #565 who-read receipts: tokens, 6-color WCAG AA palette, 5-step name fallback, non-regressive metadata merge, watermarks, summaries, and inspector", () => {
+  // 1. Exact Apple #562 layout metrics.
+  assert.equal(READ_RECEIPT_UI_STYLE.miniAvatarSize, 16);
+  assert.equal(READ_RECEIPT_UI_STYLE.miniAvatarOverlap, -4);
+  assert.equal(READ_RECEIPT_UI_STYLE.miniAvatarRingWidth, 1.5);
+  assert.equal(READ_RECEIPT_UI_STYLE.maxVisibleMiniAvatars, 5);
+  assert.equal(READ_RECEIPT_UI_STYLE.overflowCapsuleHeight, 16);
+  assert.equal(READ_RECEIPT_UI_STYLE.overflowCapsuleMinWidth, 20);
+  assert.equal(READ_RECEIPT_UI_STYLE.inspectorAvatarSize, 28);
+  assert.equal(READ_RECEIPT_UI_STYLE.popoverWidth, 280);
+  assert.equal(READ_RECEIPT_UI_STYLE.popoverMaxHeight, 340);
+
+  // 2. Exact 6-color WCAG AA (>= 4.5:1 with #FFFFFF) initial fallback palette.
+  assert.deepEqual(AVATAR_INITIAL_FALLBACK_PALETTE, [
+    "#1E62D0",
+    "#2E7D32",
+    "#6A1B9A",
+    "#B7472A",
+    "#00695C",
+    "#455A64",
+  ]);
+  const relLum = (hex: string) => {
+    const r = parseInt(hex.slice(1, 3), 16) / 255;
+    const g = parseInt(hex.slice(3, 5), 16) / 255;
+    const b = parseInt(hex.slice(5, 7), 16) / 255;
+    const lin = (v: number) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  };
+  for (const hex of AVATAR_INITIAL_FALLBACK_PALETTE) {
+    const ratio = (1.0 + 0.05) / (relLum(hex) + 0.05);
+    assert.ok(ratio >= 4.5, `${hex} white-text contrast must be >= 4.5:1 (got ${ratio.toFixed(2)})`);
+  }
+  assert.equal(
+    getAvatarInitialFallbackColor("maya"),
+    getAvatarInitialFallbackColor("maya"),
+  );
+  assert.equal(getAvatarSingleInitial("maya"), "M");
+  assert.equal(getAvatarSingleInitial("", "alex"), "A");
+  assert.equal(getAvatarSingleInitial("", ""), "?");
+
+  // 3. 5-step display name fallback chain.
+  const presence: PresenceParticipant[] = [
+    { identity: "maya", display_name: "Maya Presence", channel_id: "lobby", room_name: "r", is_muted: false, joined_at: "" },
+  ];
+  const entries: ChatMessageEntry[] = [
+    { id: "m1", channelId: "lobby", kind: "chat", senderId: "maya", senderName: "Maya History", body: "hi", sentAtIso: "2026-12-26T17:30:00Z", status: "sent", seq: 1 },
+    { id: "m2", channelId: "lobby", kind: "chat", senderId: "alice", senderName: "Alice", body: "yo", sentAtIso: "2026-12-26T17:31:00Z", status: "sent", seq: 2 },
+    { id: "m3", channelId: "lobby", kind: "chat", senderId: "alex", senderName: "Alex", body: "cool", sentAtIso: "2026-12-26T17:32:00Z", status: "sent", seq: 3 },
+    { id: "m4", channelId: "lobby", kind: "system", senderId: "sys", senderName: "System", body: "joined", sentAtIso: "2026-12-26T17:33:00Z", status: "sent", seq: 4 },
+  ];
+  const historyNames = buildHistorySenderNames(entries);
+  assert.equal(
+    resolveReaderDisplayName({
+      identity: "maya",
+      cursorDisplayName: "Maya Cursor",
+      socialAliases: { maya: "Maya Alias" },
+      presenceParticipants: presence,
+      historySenderNames: historyNames,
+    }),
+    "Maya Alias",
+  );
+  assert.equal(
+    resolveReaderDisplayName({
+      identity: "maya",
+      cursorDisplayName: "Maya Cursor",
+      presenceParticipants: presence,
+      historySenderNames: historyNames,
+    }),
+    "Maya Cursor",
+  );
+  assert.equal(
+    resolveReaderDisplayName({
+      identity: "maya",
+      presenceParticipants: presence,
+      historySenderNames: historyNames,
+    }),
+    "Maya Presence",
+  );
+  assert.equal(
+    resolveReaderDisplayName({
+      identity: "maya",
+      historySenderNames: historyNames,
+    }),
+    "Maya History",
+  );
+  assert.equal(resolveReaderDisplayName({ identity: "raw_id" }), "raw_id");
+
+  // 4. Non-regressive metadata merge (clears avatar_etag when has_avatar === false).
+  const preserved = mergeReadReceiptMetadata(
+    { display_name: "Maya", has_avatar: true, avatar_etag: "etag-1" },
+    { display_name: "  ", avatar_etag: undefined },
+  );
+  assert.equal(preserved.changed, false);
+  assert.equal(preserved.display_name, "Maya");
+  assert.equal(preserved.has_avatar, true);
+  assert.equal(preserved.avatar_etag, "etag-1");
+
+  const cleared = mergeReadReceiptMetadata(
+    { display_name: "Maya", has_avatar: true, avatar_etag: "etag-1" },
+    { has_avatar: false, avatar_etag: "stale" },
+  );
+  assert.equal(cleared.changed, true);
+  assert.equal(cleared.has_avatar, false);
+  assert.equal(cleared.avatar_etag, undefined);
+
+  const mergedCursors = mergeChannelReadCursors(
+    [{ identity: "maya", channel_id: "lobby", last_read_message_id: "m2", last_read_seq: 2, unread_count: 0, updated_at: "2026-12-26T17:40:00Z", display_name: "Maya", has_avatar: true, avatar_etag: "etag-1" }],
+    [{ identity: "maya", channel_id: "lobby", last_read_message_id: "m1", last_read_seq: 1, unread_count: 0, updated_at: "2026-12-26T17:39:00Z", has_avatar: false }],
+  );
+  assert.equal(mergedCursors[0].last_read_message_id, "m2", "must never regress cursor position");
+  assert.equal(mergedCursors[0].display_name, "Maya", "must preserve display_name");
+  assert.equal(mergedCursors[0].has_avatar, false, "must apply has_avatar: false");
+  assert.equal("avatar_etag" in mergedCursors[0], false, "must clear avatar_etag when has_avatar is false");
+
+  // 5. Watermark placement & deterministic sorting (updatedAt DESC -> displayName ASC -> identity ASC).
+  const cursors = [
+    { identity: "zoe", channel_id: "lobby", last_read_message_id: "m1", last_read_seq: 1, unread_count: 0, updated_at: "2026-12-26T17:35:00Z", display_name: "Zoe" },
+    { identity: "bob", channel_id: "lobby", last_read_message_id: "m3", last_read_seq: 3, unread_count: 0, updated_at: "2026-12-26T17:42:00Z", display_name: "Bob" },
+    { identity: "alex", channel_id: "lobby", last_read_message_id: "m3", last_read_seq: 3, unread_count: 0, updated_at: "2026-12-26T17:42:00Z", display_name: "Alex" },
+    { identity: "kai", channel_id: "lobby", last_read_message_id: "m2", last_read_seq: 2, unread_count: 0, updated_at: "2026-12-26T17:40:00Z", display_name: "Kai" },
+    { identity: "alice", channel_id: "lobby", last_read_message_id: "m3", last_read_seq: 3, unread_count: 0, updated_at: "2026-12-26T17:45:00Z", display_name: "Alice" },
+  ];
+  const watermarks = computeWatermarkReadersByMessage({
+    entries,
+    cursors,
+    excludingIdentity: "alice",
+    presenceParticipants: presence,
+    historySenderNames: historyNames,
+  });
+  assert.deepEqual(watermarks.m1?.map((r) => r.identity), ["zoe"]);
+  // alex authored m3, so alex's watermark (17:42) lands on m2 ahead of kai (17:40)!
+  assert.deepEqual(watermarks.m2?.map((r) => r.identity), ["alex", "kai"]);
+  assert.deepEqual(watermarks.m3?.map((r) => r.identity), ["bob"]);
+  assert.equal(compareReaders({ identity: "b", displayName: "Bob", lastReadMessageID: "m1", readAt: "2026-12-26T17:42:00Z" }, { identity: "a", displayName: "Alex", lastReadMessageID: "m1", readAt: "2026-12-26T17:42:00Z" }) > 0, true);
+
+  // 6. Stack slicing (max 5 + +N) & localized EN/zh-Hans summaries.
+  const sevenReaders = ["Maya", "Alex", "Sam", "Lin", "Noah", "Priya", "Zoe"].map((n, i) => ({
+    identity: n.toLowerCase(),
+    displayName: n,
+    lastReadMessageID: "m3",
+    readAt: `2026-12-26T17:4${i}:00Z`,
+  }));
+  const slice = sliceReaderAvatarStack(sevenReaders);
+  assert.equal(slice.visible.length, 5);
+  assert.equal(slice.overflowCount, 2);
+  assert.equal(formatReaderSummary([], "en"), "");
+  assert.equal(formatReaderSummary(sevenReaders.slice(0, 1), "en"), "Read by Maya");
+  assert.equal(formatReaderSummary(sevenReaders.slice(0, 2), "en"), "Read by Maya, Alex");
+  assert.equal(formatReaderSummary(sevenReaders, "en"), "Read by Maya, Alex +5");
+  assert.equal(formatReaderSummary(sevenReaders.slice(0, 1), "zh-Hans"), "Maya 已读");
+  assert.equal(formatReaderSummary(sevenReaders.slice(0, 2), "zh-Hans"), "Maya、Alex 已读");
+  assert.equal(formatReaderSummary(sevenReaders, "zh-Hans"), "Maya、Alex 等 7 人已读");
+
+  const zhLabels = getReadReceiptLabels("zh-Hans");
+  assert.equal(zhLabels.readByMenuItem, "查看已读人员");
+  assert.equal(zhLabels.emptyReaders, "暂无已读人员");
+  assert.equal(zhLabels.readBySection(4), "已读 (4)");
+  assert.equal(zhLabels.notYetReadSection(2), "频道内未读 (2)");
+  assert.equal(formatReadTimestampHHmm(undefined), null);
+  assert.equal(formatReadTimestampHHmm("not-a-date"), null);
+  assert.match(formatReadTimestampHHmm("2026-12-26T17:42:00Z") ?? "", /^\d{2}:\d{2}$/);
+
+  // 7. Inspector model: channel includes unreadParticipants; DM strictly omits unreadParticipants.
+  const channelModel = buildReaderInspectorModel({
+    entry: entries[1], // m2 by alice
+    channelReadCursors: cursors,
+    channelParticipants: [
+      { identity: "alice", display_name: "Alice", channel_id: "lobby", room_name: "r", is_muted: false, joined_at: "" },
+      { identity: "bob", display_name: "Bob", channel_id: "lobby", room_name: "r", is_muted: false, joined_at: "" },
+      { identity: "omar", display_name: "Omar", channel_id: "lobby", room_name: "r", is_muted: false, joined_at: "" },
+    ],
+    localIdentity: "alice",
+    presenceParticipants: presence,
+    historySenderNames: historyNames,
+  });
+  assert.equal(channelModel.isDirectMessage, false);
+  assert.deepEqual(channelModel.unreadParticipants.map((p) => p.identity), ["omar"]);
+  assert.ok(readersForMessage({ cursors, messageId: "m2", messageSeq: 2, excludingIdentity: "alice" }).length >= 2);
+
+  const dmEntry: ChatMessageEntry = {
+    id: "dm_1",
+    channelId: "lobby",
+    kind: "chat",
+    senderId: "alice",
+    senderName: "Alice",
+    recipientIdentity: "maya",
+    body: "secret",
+    sentAtIso: "2026-12-26T17:37:00Z",
+    status: "sent",
+    variant: "pm",
+    seq: 1,
+  };
+  const dmModel = buildReaderInspectorModel({
+    entry: dmEntry,
+    directPeerReceipt: {
+      identity: "maya",
+      last_read_message_id: "dm_1",
+      last_read_seq: 1,
+      updated_at: "2026-12-26T17:42:00Z",
+      display_name: "Maya",
+      has_avatar: false,
+    },
+    channelParticipants: [
+      { identity: "omar", display_name: "Omar", channel_id: "lobby", room_name: "r", is_muted: false, joined_at: "" },
+    ],
+    localIdentity: "alice",
+  });
+  assert.equal(dmModel.isDirectMessage, true);
+  assert.equal(dmModel.readers.length, 1);
+  assert.equal(dmModel.unreadParticipants.length, 0, "DM must never show Not yet read in channel");
+
+  // 8. Static anti-regression invariants on new/updated Web UI files.
+  const webRoot = join(import.meta.dirname, "..");
+  const compSrc = readFileSync(join(webRoot, "src/app/ReadReceiptComponents.tsx"), "utf8");
+  const chatSrc = readFileSync(join(webRoot, "src/app/ChatPane.tsx"), "utf8");
+  const cssSrc = readFileSync(join(webRoot, "src/styles/theme.css"), "utf8");
+  assert.equal(/dangerouslySetInnerHTML/.test(compSrc), false);
+  assert.equal(/dangerouslySetInnerHTML/.test(chatSrc), false);
+  assert.equal(/https?:\/\//.test(compSrc), false, "zero CDN URLs in ReadReceiptComponents");
+  assert.equal(/https?:\/\/fonts\.googleapis|cdn\.jsdelivr|unpkg\.com|cdnjs\.cloudflare/i.test(cssSrc), false);
+  assert.ok(compSrc.includes('role="dialog"'));
+  assert.ok(compSrc.includes('"Escape"'));
+  assert.ok(cssSrc.includes(".reader-inspector-popover"));
+  assert.ok(cssSrc.includes(".reader-overflow-capsule"));
+});
+
+test("Issue #565 join-time cursor refresh, mark-read re-fire on selected channel, and scoped avatar cache", async () => {
+  const putReadCalls: Array<{ channelId: string; msgId: string }> = [];
+  let cursorGetCount = 0;
+  let avatarFetchCount = 0;
+  let ghostAvatarCount = 0;
+  const avatarAuthHeaders: Array<string | null> = [];
+  const revokedUrls: string[] = [];
+  let nextObjId = 1;
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(init?.headers);
+    if (url.endsWith("/healthz")) return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+    if (url.endsWith("/api/v1/server")) {
+      return new Response(
+        JSON.stringify({ name: "Test", version: "1", protocol_version: "1", livekit_url: "ws://127.0.0.1:7880", root_channel_id: "root", channel_count: 1 }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return new Response(
+        JSON.stringify({
+          channels: [
+            { id: "lobby", parent_id: null, name: "Lobby", description: "", position: 0, max_users: 0, room_name: "m-lobby", created_at: "2026-12-26T00:00:00Z" },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/presence")) return new Response(JSON.stringify({ participants: [] }), { status: 200 });
+    if (url.includes("/live")) {
+      return new Response(
+        JSON.stringify({ channel_id: "lobby", room_name: "m-lobby", e2ee_enabled: false, whip_available: false, max_concurrent_streams: 2, active_count: 0, streams: [] }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/token")) {
+      return new Response(
+        JSON.stringify({ url: "ws://127.0.0.1:7880", token: "jwt-565", channel_id: "lobby", room_name: "m-lobby", identity: "alice", display_name: "Alice", expires_at: "2027-01-01T00:00:00Z" }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/api/v1/events")) {
+      const stream = new ReadableStream<Uint8Array>({ start() {} });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    if (url.includes("/messages")) {
+      return new Response(
+        JSON.stringify({
+          messages: [
+            {
+              id: "msg_42",
+              seq: 42,
+              client_msg_id: "c42",
+              scope: "channel",
+              channel_id: "lobby",
+              sender_identity: "maya",
+              sender_display_name: "Maya",
+              body: "Welcome!",
+              format: "plain",
+              created_at: "2026-12-26T17:30:00Z",
+            },
+          ],
+          has_more: false,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/read-cursors")) {
+      cursorGetCount += 1;
+      return new Response(
+        JSON.stringify({
+          channel_id: "lobby",
+          read_cursors: [
+            {
+              identity: "maya",
+              channel_id: "lobby",
+              last_read_message_id: "msg_42",
+              last_read_seq: 42,
+              unread_count: 0,
+              updated_at: "2026-12-26T17:42:00Z",
+              display_name: "Maya",
+              has_avatar: true,
+              avatar_etag: "etag-maya",
+            },
+          ],
+          total_readers: 1,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/read-cursor") && init?.method === "PUT") {
+      const parsed = JSON.parse(String(init.body)) as { last_read_message_id: string };
+      putReadCalls.push({ channelId: "lobby", msgId: parsed.last_read_message_id });
+      return new Response(
+        JSON.stringify({
+          identity: "alice",
+          channel_id: "lobby",
+          last_read_message_id: parsed.last_read_message_id,
+          last_read_seq: 42,
+          unread_count: 0,
+          updated_at: "2026-12-26T17:43:00Z",
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/api/v1/users/maya/avatar")) {
+      avatarFetchCount += 1;
+      avatarAuthHeaders.push(headers.get("authorization"));
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { "Content-Type": "image/png", ETag: '"etag-maya"' },
+      });
+    }
+    if (url.includes("/api/v1/users/ghost/avatar")) {
+      ghostAvatarCount += 1;
+      return new Response(null, { status: 404 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const fakeRoom: LiveKitRoomLike = {
+    localParticipant: {
+      identity: "alice",
+      setMicrophoneEnabled: async () => undefined,
+      sendText: async () => undefined,
+    },
+    remoteParticipants: new Map(),
+    on: () => fakeRoom,
+    off: () => fakeRoom,
+    connect: async () => undefined,
+    disconnect: async () => undefined,
+    registerTextStreamHandler: () => undefined,
+    unregisterTextStreamHandler: () => undefined,
+  };
+  const roomFactory: LiveKitRoomFactory = {
+    createRoom: () => fakeRoom,
+  };
+  const controller = new MumboWebClientController({
+    transport: new LiveKitWebVoiceTransport({ roomFactory }),
+    fetchImpl,
+    readCursorDebounceMs: 5,
+    createObjectUrl: () => `blob:test-avatar-${nextObjId++}`,
+    revokeObjectUrl: (url) => {
+      revokedUrls.push(url);
+    },
+  });
+
+  try {
+    controller.setIdentity("alice");
+    assert.equal(await controller.connectToServer("http://srv-565.test"), true);
+    // Channel is already selected before joining; history loaded without token.
+    controller.selectChannel("lobby");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(putReadCalls.length, 0, "must not PUT read cursor without join token");
+
+    // Joining the already-selected channel refreshes read cursors AND re-fires mark-read.
+    assert.equal(await controller.joinChannel("lobby"), true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(cursorGetCount >= 1, "joinChannel must refresh channel read cursors");
+    assert.ok(putReadCalls.some((c) => c.msgId === "msg_42"), "joinChannel must re-fire mark-read on latest message");
+    const mayaCursor = controller.getState().readCursorsByChannel.lobby?.find((c) => c.identity === "maya");
+    assert.equal(mayaCursor?.display_name, "Maya");
+    assert.equal(mayaCursor?.has_avatar, true);
+    assert.equal(mayaCursor?.avatar_etag, "etag-maya");
+
+    // Avatar cache uses Bearer header, deduplicates cached fetches, negative-caches 404s, and revokes on identity switch.
+    const url1 = await controller.loadUserAvatarUrl("maya", "etag-maya");
+    const url2 = await controller.loadUserAvatarUrl("maya", "etag-maya");
+    assert.equal(url1, "blob:test-avatar-1");
+    assert.equal(url2, "blob:test-avatar-1");
+    assert.equal(avatarFetchCount, 1);
+    assert.equal(avatarAuthHeaders[0], "Bearer jwt-565");
+
+    assert.equal(await controller.loadUserAvatarUrl("ghost"), null);
+    assert.equal(await controller.loadUserAvatarUrl("ghost"), null);
+    assert.equal(ghostAvatarCount, 1, "404 avatar should be negative-cached");
+
+    controller.setIdentity("bob");
+    assert.ok(revokedUrls.includes("blob:test-avatar-1"), "switching identity must revoke cached avatar URLs");
+    assert.equal(controller.getCachedUserAvatarUrl("maya"), null);
   } finally {
     controller.dispose();
   }
