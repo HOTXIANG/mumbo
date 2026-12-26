@@ -35,6 +35,7 @@ public sealed partial class ModerationConsoleDialog : ContentDialog
     private ConsoleTab _activeTab = ConsoleTab.Bans;
     private bool _isUpdating = true;
     private bool _isBusy;
+    private bool _isClosed;
 
     // Loaded state
     private List<AdminBan> _bans = [];
@@ -131,11 +132,13 @@ public sealed partial class ModerationConsoleDialog : ContentDialog
 
     private void ContentDialog_CloseButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
     {
+        _isClosed = true;
         ClearSensitiveState();
     }
 
     private void ContentDialog_Closing(ContentDialog sender, ContentDialogClosingEventArgs args)
     {
+        _isClosed = true;
         ClearSensitiveState();
     }
 
@@ -191,6 +194,13 @@ public sealed partial class ModerationConsoleDialog : ContentDialog
         try
         {
             AdminSessionResponse session = await _apiClient.AdminLoginAsync(enteredToken);
+            if (_isClosed)
+            {
+                enteredToken = string.Empty;
+                ClearSensitiveState();
+                return;
+            }
+
             _activeAdminToken = enteredToken;
             _csrfToken = session.CsrfToken;
             _adminSession = session;
@@ -200,6 +210,12 @@ public sealed partial class ModerationConsoleDialog : ContentDialog
         }
         catch (Exception ex)
         {
+            if (_isClosed)
+            {
+                ClearSensitiveState();
+                return;
+            }
+
             _activeAdminToken = string.Empty;
             _csrfToken = null;
             _adminSession = null;
@@ -760,7 +776,9 @@ public sealed partial class ModerationConsoleDialog : ContentDialog
         }
 
         string? identity = string.IsNullOrWhiteSpace(BanIdentityBox.Text) ? null : BanIdentityBox.Text.Trim();
-        string? rawCidr = string.IsNullOrWhiteSpace(BanCidrBox.Text) ? null : BanCidrBox.Text.Trim();
+        string? rawCidr = _role.CanManageIpBans() && !string.IsNullOrWhiteSpace(BanCidrBox.Text)
+            ? BanCidrBox.Text.Trim()
+            : null;
         string? canonicalCidr = null;
         if (rawCidr is not null)
         {
@@ -787,7 +805,7 @@ public sealed partial class ModerationConsoleDialog : ContentDialog
             {
                 var req = new AdminCreateBanRequest(
                     Identity: identity,
-                    IpCidr: canonicalCidr,
+                    IpCidr: _role.CanManageIpBans() ? canonicalCidr : null,
                     Reason: reason,
                     ExpiresAt: preset.ComputeExpiresAtIso8601(),
                     DisconnectActive: BanDisconnectActiveCheckBox.IsChecked == true);
