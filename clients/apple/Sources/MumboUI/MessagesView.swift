@@ -307,6 +307,7 @@ public struct MessagesView: View {
     @State private var isComposerFocused: Bool = false
     @State private var suppressTypingOnNextDraftChange: Bool = false
     @StateObject private var quickLookFrameStore = MumboQuickLookFrameStore()
+    @State private var timelineMemoizer = MumboMessageTimelineMemoizer()
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
@@ -728,21 +729,22 @@ public struct MessagesView: View {
 
     public var body: some View {
         let currentVisible = visibleMessages
-        let timeline = MumboMessageGrouper.group(currentVisible)
-        let separatorIDs = computeTimeSeparatorIDs(for: timeline)
-        let latestSentMineID = latestSentOutgoingMessageID
-        let latestReadChannelMineID = latestReadChannelOutgoingMessageID
-        let latestReadDMMineID = latestReadDMOutgoingMessageID
-        let historySenderNames = MumboReadReceiptPolicy.historySenderNames(from: currentVisible)
-        let watermarksByMessageID = MumboReadReceiptPolicy.watermarkReadersByMessage(
+        let memoSnapshot = timelineMemoizer.resolve(
             messages: currentVisible,
             cursors: channelReadCursors,
             excludingIdentity: localIdentity,
             socialPreferences: socialPreferences,
             presenceParticipants: presenceParticipants,
-            channelParticipants: channelParticipants,
-            historySenderNames: historySenderNames
+            channelParticipants: channelParticipants
         )
+        let timeline = memoSnapshot.timeline
+        let separatorIDs = memoSnapshot.separatorIDs
+        let latestSentMineID = latestSentOutgoingMessageID
+        let latestReadChannelMineID = latestReadChannelOutgoingMessageID
+        let latestReadDMMineID = latestReadDMOutgoingMessageID
+        let historySenderNames = memoSnapshot.historySenderNames
+        let watermarksByMessageID = memoSnapshot.watermarksByMessageID
+        let positionsByGroupID = memoSnapshot.positionsByGroupID
 
         let isDedicatedDM = (directMessageTarget != nil)
 
@@ -771,115 +773,45 @@ public struct MessagesView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(spacing: 0) {
-                            VStack(alignment: .leading, spacing: MumboChatStyle.timelineGroupSpacing) {
-                            if hasMoreHistory || foldedOlderCount > 0 {
-                                loadEarlierHeader
-                            }
-
-                            if timeline.isEmpty {
-                                if let pmTarget = directMessageTarget {
-                                    let isPeerOnline = presenceParticipants.contains { $0.identity == pmTarget.identity }
-                                        || channelParticipants.contains { $0.id == pmTarget.identity }
-                                    MumboDirectMessageEmptyStateView(
-                                        peerIdentity: pmTarget.identity,
-                                        displayName: pmTarget.displayName,
-                                        isOnline: isPeerOnline,
-                                        serverKey: avatarServerKey,
-                                        localIdentity: effectiveAvatarLocalIdentity,
-                                        sessionScopeGeneration: sessionScopeGeneration,
-                                        avatarVersionKey: avatarVersionsByID[pmTarget.identity],
-                                        onLoadAvatar: onLoadUserAvatar
-                                    )
-                                } else {
-                                    emptyStateView
-                                }
-                            } else {
-                                ForEach(timeline) { item in
-                                    switch item {
-                                    case let .systemEvent(event):
-                                        VStack(spacing: 6) {
-                                            if separatorIDs.contains(item.id) {
-                                                timeSeparatorHeader(for: event.sentAt)
-                                            }
-                                            systemEventPill(event)
-                                        }
-                                        .id(event.id)
-                                    case let .group(group):
-                                        let isMine = (group.senderID == localIdentity)
-                                        let isPM = (group.kind == .directMessage)
-                                        let showsGroupHeader = isDedicatedDM ? !isMine : (!isMine || isPM)
-                                        let showSeparator = separatorIDs.contains(item.id)
-                                        let positions = IMessageBubblePosition.classifyGroup(group.messages)
-
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            if showSeparator {
-                                                timeSeparatorHeader(for: group.startedAt)
-                                            }
-                                            if showsGroupHeader {
-                                                stickyGroupHeader(group)
-                                            }
-                                            VStack(alignment: .leading, spacing: MumboChatStyle.timelineMessageSpacing) {
-                                                ForEach(Array(group.messages.enumerated()), id: \.element.id) { idx, message in
-                                                    let pos = positions.indices.contains(idx) ? positions[idx] : .single
-                                                    let isNewArrival = hasSeededInitialMessages && !knownMessageIDs.contains(message.id)
-                                                    let scopedLatestReadID = (message.kind == .directMessage)
-                                                        ? latestReadDMMineID
-                                                        : latestReadChannelMineID
-                                                    messageRow(
-                                                        message,
-                                                        position: pos,
-                                                        latestSentOutgoingMessageID: latestSentMineID,
-                                                        latestReadOutgoingMessageID: scopedLatestReadID,
-                                                        historySenderNames: historySenderNames,
-                                                        watermarkReaders: message.serverMessageID.flatMap { watermarksByMessageID[$0] } ?? []
-                                                    )
-                                                    .modifier(
-                                                        IMessageEntranceModifier(
-                                                            isOutgoing: isDedicatedDM ? (message.senderID == localIdentity) : (message.senderID == localIdentity && message.kind != .directMessage),
-                                                            shouldAnimate: isNewArrival,
-                                                            reduceMotion: reduceMotion
-                                                        )
-                                                    )
-                                                    .id(message.id)
-                                                }
-                                            }
-                                            .padding(.bottom, 4)
-                                        }
-                                        .id(item.id)
-                                    }
-                                }
-                            }
-
-                            if hasActiveTypingIndicator {
-                                HStack {
-                                    if !typingParticipantItems.isEmpty {
-                                        IMessageTypingIndicatorBubble(
-                                            typingParticipants: typingParticipantItems,
-                                            ringColor: .secondarySystemBackground,
-                                            serverKey: avatarServerKey,
-                                            localIdentity: effectiveAvatarLocalIdentity,
-                                            sessionScopeGeneration: sessionScopeGeneration,
-                                            avatarVersionsByID: avatarVersionsByID,
-                                            locale: effectiveReaderLocale,
-                                            loadAvatar: onLoadUserAvatar
-                                        )
-                                    } else {
-                                        IMessageTypingIndicatorBubble(participants: typingParticipants)
-                                    }
-                                    Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
-                                }
-                                .padding(.top, 2)
-                                .transition(
-                                    reduceMotion
-                                        ? .opacity
-                                        : .scale(scale: 0.90, anchor: .bottomLeading).combined(with: .opacity)
+                            #if os(iOS)
+                            // iOS / iPadOS: LazyVStack cell recycling for ProMotion 120 Hz scrolling & memory hygiene.
+                            LazyVStack(alignment: .leading, spacing: MumboChatStyle.timelineGroupSpacing) {
+                                timelineItemsContent(
+                                    timeline: timeline,
+                                    separatorIDs: separatorIDs,
+                                    positionsByGroupID: positionsByGroupID,
+                                    latestSentMineID: latestSentMineID,
+                                    latestReadChannelMineID: latestReadChannelMineID,
+                                    latestReadDMMineID: latestReadDMMineID,
+                                    historySenderNames: historySenderNames,
+                                    watermarksByMessageID: watermarksByMessageID,
+                                    isDedicatedDM: isDedicatedDM
                                 )
                             }
-                        }
-                        .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
-                        .padding(.top, MumboChatStyle.timelineVerticalPadding)
-                        .padding(.bottom, 4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
+                            .padding(.top, MumboChatStyle.timelineVerticalPadding)
+                            .padding(.bottom, 4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            #else
+                            // macOS: Strictly preserve bounded non-lazy VStack fixed-length scrollbar guarantee (#610).
+                            VStack(alignment: .leading, spacing: MumboChatStyle.timelineGroupSpacing) {
+                                timelineItemsContent(
+                                    timeline: timeline,
+                                    separatorIDs: separatorIDs,
+                                    positionsByGroupID: positionsByGroupID,
+                                    latestSentMineID: latestSentMineID,
+                                    latestReadChannelMineID: latestReadChannelMineID,
+                                    latestReadDMMineID: latestReadDMMineID,
+                                    historySenderNames: historySenderNames,
+                                    watermarksByMessageID: watermarksByMessageID,
+                                    isDedicatedDM: isDedicatedDM
+                                )
+                            }
+                            .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
+                            .padding(.top, MumboChatStyle.timelineVerticalPadding)
+                            .padding(.bottom, 4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            #endif
 
                         Color.clear
                             .frame(height: 1)
@@ -903,6 +835,9 @@ public struct MessagesView: View {
                                 }
                         }
                     }
+                    #if os(iOS)
+                    .scrollDismissesKeyboard(.interactively)
+                    #endif
                     .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft, hasContent: !timeline.isEmpty)
                     .frame(minWidth: 0, maxWidth: .infinity)
                     .defaultScrollAnchor(.bottom)
@@ -1283,11 +1218,15 @@ public struct MessagesView: View {
             .presentationDragIndicator(.visible)
         }
         #endif
+        .onChange(of: sessionScopeGeneration) { _, _ in
+            timelineMemoizer.clearAll()
+        }
         .onDisappear {
             emitTypingChanged(false)
             hoverDelayTask?.cancel()
             hoverDelayTask = nil
             hoveredMessageID = nil
+            timelineMemoizer.clearAll()
             interactionStore.resetForConversationChange()
             #if os(iOS)
             // Presenting `.fullScreenCover` can trigger `onDisappear` on the underlying
@@ -1567,30 +1506,124 @@ public struct MessagesView: View {
     }
 
     private func computeTimeSeparatorIDs(for timeline: [MumboMessageTimelineItem]) -> Set<String> {
-        var ids = Set<String>()
-        var previousDate: Date?
-        for item in timeline {
-            let itemDate: Date
-            switch item {
-            case let .systemEvent(event):
-                itemDate = event.sentAt
-            case let .group(group):
-                itemDate = group.startedAt
+        MumboMessageTimelineMemoizer.computeTimeSeparatorIDs(for: timeline)
+    }
+
+    @ViewBuilder
+    private func timelineItemsContent(
+        timeline: [MumboMessageTimelineItem],
+        separatorIDs: Set<String>,
+        positionsByGroupID: [String: [IMessageBubblePosition]],
+        latestSentMineID: UUID?,
+        latestReadChannelMineID: UUID?,
+        latestReadDMMineID: UUID?,
+        historySenderNames: [String: String],
+        watermarksByMessageID: [String: [MumboMessageReader]],
+        isDedicatedDM: Bool
+    ) -> some View {
+        if hasMoreHistory || foldedOlderCount > 0 {
+            loadEarlierHeader
+        }
+
+        if timeline.isEmpty {
+            if let pmTarget = directMessageTarget {
+                let isPeerOnline = presenceParticipants.contains { $0.identity == pmTarget.identity }
+                    || channelParticipants.contains { $0.id == pmTarget.identity }
+                MumboDirectMessageEmptyStateView(
+                    peerIdentity: pmTarget.identity,
+                    displayName: pmTarget.displayName,
+                    isOnline: isPeerOnline,
+                    serverKey: avatarServerKey,
+                    localIdentity: effectiveAvatarLocalIdentity,
+                    sessionScopeGeneration: sessionScopeGeneration,
+                    avatarVersionKey: avatarVersionsByID[pmTarget.identity],
+                    onLoadAvatar: onLoadUserAvatar
+                )
+            } else {
+                emptyStateView
             }
-            if IMessageTimeSeparatorHelper.shouldShowSeparator(
-                previousDate: previousDate,
-                currentDate: itemDate
-            ) {
-                ids.insert(item.id)
-            }
-            switch item {
-            case let .systemEvent(event):
-                previousDate = event.sentAt
-            case let .group(group):
-                previousDate = group.lastSentAt
+        } else {
+            ForEach(timeline) { item in
+                switch item {
+                case let .systemEvent(event):
+                    VStack(spacing: 6) {
+                        if separatorIDs.contains(item.id) {
+                            timeSeparatorHeader(for: event.sentAt)
+                        }
+                        systemEventPill(event)
+                    }
+                    .id(event.id)
+                case let .group(group):
+                    let isMine = (group.senderID == localIdentity)
+                    let isPM = (group.kind == .directMessage)
+                    let showsGroupHeader = isDedicatedDM ? !isMine : (!isMine || isPM)
+                    let showSeparator = separatorIDs.contains(item.id)
+                    let positions = positionsByGroupID[group.id] ?? IMessageBubblePosition.classifyGroup(group.messages)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        if showSeparator {
+                            timeSeparatorHeader(for: group.startedAt)
+                        }
+                        if showsGroupHeader {
+                            stickyGroupHeader(group)
+                        }
+                        VStack(alignment: .leading, spacing: MumboChatStyle.timelineMessageSpacing) {
+                            ForEach(Array(group.messages.enumerated()), id: \.element.id) { idx, message in
+                                let pos = positions.indices.contains(idx) ? positions[idx] : .single
+                                let isNewArrival = hasSeededInitialMessages && !knownMessageIDs.contains(message.id)
+                                let scopedLatestReadID = (message.kind == .directMessage)
+                                    ? latestReadDMMineID
+                                    : latestReadChannelMineID
+                                messageRow(
+                                    message,
+                                    position: pos,
+                                    latestSentOutgoingMessageID: latestSentMineID,
+                                    latestReadOutgoingMessageID: scopedLatestReadID,
+                                    historySenderNames: historySenderNames,
+                                    watermarkReaders: message.serverMessageID.flatMap { watermarksByMessageID[$0] } ?? []
+                                )
+                                .modifier(
+                                    IMessageEntranceModifier(
+                                        isOutgoing: isDedicatedDM ? (message.senderID == localIdentity) : (message.senderID == localIdentity && message.kind != .directMessage),
+                                        shouldAnimate: isNewArrival,
+                                        reduceMotion: reduceMotion
+                                    )
+                                )
+                                .id(message.id)
+                            }
+                        }
+                        .padding(.bottom, 4)
+                    }
+                    .id(item.id)
+                }
             }
         }
-        return ids
+
+        if hasActiveTypingIndicator {
+            HStack {
+                if !typingParticipantItems.isEmpty {
+                    IMessageTypingIndicatorBubble(
+                        typingParticipants: typingParticipantItems,
+                        ringColor: .secondarySystemBackground,
+                        serverKey: avatarServerKey,
+                        localIdentity: effectiveAvatarLocalIdentity,
+                        sessionScopeGeneration: sessionScopeGeneration,
+                        avatarVersionsByID: avatarVersionsByID,
+                        locale: effectiveReaderLocale,
+                        loadAvatar: onLoadUserAvatar
+                    )
+                } else {
+                    IMessageTypingIndicatorBubble(participants: typingParticipants)
+                }
+                Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
+            }
+            .padding(.top, 2)
+            .transition(
+                reduceMotion
+                    ? .opacity
+                    : .scale(scale: 0.90, anchor: .bottomLeading).combined(with: .opacity)
+            )
+        }
     }
 
     private func timeSeparatorHeader(for date: Date) -> some View {
@@ -3556,10 +3589,12 @@ private struct ChatGlassCapsuleModifier: ViewModifier {
         if #available(iOS 26.0, macOS 26.0, *) {
             content
                 .glassEffect(.regular.interactive(), in: Capsule())
-                .shadow(
-                    color: colorScheme == .light ? .black.opacity(isElevated ? 0.12 : 0.06) : .clear,
-                    radius: isElevated ? 8 : 4,
-                    y: isElevated ? 3 : 1
+                .modifier(
+                    ConditionalShadowModifier(
+                        color: colorScheme == .light ? .black.opacity(isElevated ? 0.12 : 0.06) : nil,
+                        radius: isElevated ? 8 : 4,
+                        y: isElevated ? 3 : 1
+                    )
                 )
         } else {
             fallbackBody(content)
@@ -3579,10 +3614,12 @@ private struct ChatGlassCapsuleModifier: ViewModifier {
                         lineWidth: 1
                     )
             )
-            .shadow(
-                color: colorScheme == .light ? .black.opacity(isElevated ? 0.12 : 0.05) : .clear,
-                radius: isElevated ? 7 : 3,
-                y: isElevated ? 2 : 1
+            .modifier(
+                ConditionalShadowModifier(
+                    color: colorScheme == .light ? .black.opacity(isElevated ? 0.12 : 0.05) : nil,
+                    radius: isElevated ? 7 : 3,
+                    y: isElevated ? 2 : 1
+                )
             )
     }
 }
@@ -3668,7 +3705,7 @@ private struct ChatBubbleGlassModifier: ViewModifier {
                         lineWidth: 0.75
                     )
                 )
-                .shadow(color: shadowColor, radius: shadowRadius, y: shadowYOffset)
+                .modifier(ConditionalShadowModifier(color: shadowColor, radius: shadowRadius, y: shadowYOffset))
         } else {
             #if compiler(>=6.2)
             if #available(iOS 26.0, macOS 26.0, *) {
@@ -3691,10 +3728,12 @@ private struct ChatBubbleGlassModifier: ViewModifier {
                     .overlay(
                         shape.strokeBorder(borderColor, lineWidth: borderWidth)
                     )
-                    .shadow(
-                        color: shadowColor,
-                        radius: shadowRadius,
-                        y: shadowYOffset
+                    .modifier(
+                        ConditionalShadowModifier(
+                            color: shadowColor,
+                            radius: shadowRadius,
+                            y: shadowYOffset
+                        )
                     )
             } else {
                 fallbackBody(content, shape: shape)
@@ -3767,7 +3806,7 @@ private struct ChatBubbleGlassModifier: ViewModifier {
                 }
             }
             .overlay(shape.strokeBorder(borderColor, lineWidth: borderWidth))
-            .shadow(color: shadowColor, radius: shadowRadius, y: shadowYOffset)
+            .modifier(ConditionalShadowModifier(color: shadowColor, radius: shadowRadius, y: shadowYOffset))
     }
 
     @ViewBuilder
@@ -3814,11 +3853,11 @@ private struct ChatBubbleGlassModifier: ViewModifier {
         style == .outgoing ? 0.5 : 1
     }
 
-    private var shadowColor: Color {
+    private var shadowColor: Color? {
         if style == .outgoing {
             return Color.blue.opacity(colorScheme == .light ? 0.26 : 0.22)
         }
-        return colorScheme == .light ? Color.black.opacity(0.06) : .clear
+        return colorScheme == .light ? Color.black.opacity(0.06) : nil
     }
 
     private var shadowRadius: CGFloat {
@@ -3838,10 +3877,12 @@ private struct ChatCircularGlassButtonModifier: ViewModifier {
         if #available(iOS 26.0, macOS 26.0, *) {
             content
                 .glassEffect(.regular.interactive(), in: Circle())
-                .shadow(
-                    color: colorScheme == .light ? .black.opacity(0.08) : .clear,
-                    radius: 5,
-                    y: 2
+                .modifier(
+                    ConditionalShadowModifier(
+                        color: colorScheme == .light ? .black.opacity(0.08) : nil,
+                        radius: 5,
+                        y: 2
+                    )
                 )
         } else {
             fallbackBody(content)
@@ -3861,10 +3902,12 @@ private struct ChatCircularGlassButtonModifier: ViewModifier {
                         lineWidth: 1
                     )
             )
-            .shadow(
-                color: colorScheme == .light ? .black.opacity(0.07) : .clear,
-                radius: 4,
-                y: 1
+            .modifier(
+                ConditionalShadowModifier(
+                    color: colorScheme == .light ? .black.opacity(0.07) : nil,
+                    radius: 4,
+                    y: 1
+                )
             )
     }
 }
@@ -3885,10 +3928,12 @@ private struct ChatComposerFieldGlassModifier: ViewModifier {
                         lineWidth: isFocused ? 1.5 : 0
                     )
                 )
-                .shadow(
-                    color: colorScheme == .light ? .black.opacity(0.07) : .clear,
-                    radius: 6,
-                    y: 2
+                .modifier(
+                    ConditionalShadowModifier(
+                        color: colorScheme == .light ? .black.opacity(0.07) : nil,
+                        radius: 6,
+                        y: 2
+                    )
                 )
         } else {
             fallbackBody(content, shape: shape)
@@ -3909,10 +3954,12 @@ private struct ChatComposerFieldGlassModifier: ViewModifier {
                     lineWidth: isFocused ? 1.5 : 1
                 )
             )
-            .shadow(
-                color: colorScheme == .light ? .black.opacity(0.06) : .clear,
-                radius: 5,
-                y: 2
+            .modifier(
+                ConditionalShadowModifier(
+                    color: colorScheme == .light ? .black.opacity(0.06) : nil,
+                    radius: 5,
+                    y: 2
+                )
             )
     }
 }
@@ -4350,3 +4397,178 @@ private struct MacComposerPlusMenuButton: NSViewRepresentable {
     }
 }
 #endif
+
+// MARK: - Memoized Timeline Grouping & Read-Receipt Computation (#637)
+
+/// Bounded LRU memoizer for `MessagesView`'s expensive per-body derivations:
+/// `MumboMessageGrouper.group`, time separator IDs, `historySenderNames`,
+/// `watermarkReadersByMessage`, and per-group `IMessageBubblePosition` arrays.
+///
+/// Intentionally NOT an `ObservableObject` so reading/updating inside `body`
+/// never triggers SwiftUI "Publishing changes from within view updates" warnings.
+@MainActor
+public final class MumboMessageTimelineMemoizer {
+    public struct Snapshot {
+        public let timeline: [MumboMessageTimelineItem]
+        public let separatorIDs: Set<String>
+        public let historySenderNames: [String: String]
+        public let watermarksByMessageID: [String: [MumboMessageReader]]
+        public let positionsByGroupID: [String: [IMessageBubblePosition]]
+    }
+
+    private struct Inputs: Equatable {
+        let messages: [MumboChatMessage]
+        let cursors: [MumboReadCursor]
+        let excludingIdentity: String?
+        let socialPreferences: [String: ParticipantSocialPreference]
+        let presenceParticipants: [PresenceParticipant]
+        let channelParticipants: [MumboParticipant]
+    }
+
+    private struct Entry {
+        let inputs: Inputs
+        let snapshot: Snapshot
+    }
+
+    public static let defaultCapacity = 16
+    public let capacity: Int
+    private var entries: [Entry] = []
+    public private(set) var hits: Int = 0
+    public private(set) var misses: Int = 0
+    public private(set) var evictions: Int = 0
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    public var count: Int { entries.count }
+
+    public init(capacity: Int = MumboMessageTimelineMemoizer.defaultCapacity) {
+        self.capacity = max(1, capacity)
+        #if os(iOS)
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleMemoryWarning()
+            }
+        }
+        #endif
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+
+    public func handleMemoryWarning() {
+        clearAll()
+    }
+
+    public func resolve(
+        messages: [MumboChatMessage],
+        cursors: [MumboReadCursor],
+        excludingIdentity: String?,
+        socialPreferences: [String: ParticipantSocialPreference],
+        presenceParticipants: [PresenceParticipant],
+        channelParticipants: [MumboParticipant]
+    ) -> Snapshot {
+        let inputs = Inputs(
+            messages: messages,
+            cursors: cursors,
+            excludingIdentity: excludingIdentity,
+            socialPreferences: socialPreferences,
+            presenceParticipants: presenceParticipants,
+            channelParticipants: channelParticipants
+        )
+
+        if let matchIndex = entries.firstIndex(where: { $0.inputs == inputs }) {
+            hits += 1
+            let entry = entries[matchIndex]
+            if matchIndex != entries.count - 1 {
+                entries.remove(at: matchIndex)
+                entries.append(entry)
+            }
+            return entry.snapshot
+        }
+
+        misses += 1
+        let timeline = MumboMessageGrouper.group(messages)
+        let separatorIDs = Self.computeTimeSeparatorIDs(for: timeline)
+        let historySenderNames = MumboReadReceiptPolicy.historySenderNames(from: messages)
+        let watermarksByMessageID = MumboReadReceiptPolicy.watermarkReadersByMessage(
+            messages: messages,
+            cursors: cursors,
+            excludingIdentity: excludingIdentity,
+            socialPreferences: socialPreferences,
+            presenceParticipants: presenceParticipants,
+            channelParticipants: channelParticipants,
+            historySenderNames: historySenderNames
+        )
+        var positionsByGroupID: [String: [IMessageBubblePosition]] = [:]
+        for item in timeline {
+            if case let .group(group) = item {
+                positionsByGroupID[group.id] = IMessageBubblePosition.classifyGroup(group.messages)
+            }
+        }
+        let snapshot = Snapshot(
+            timeline: timeline,
+            separatorIDs: separatorIDs,
+            historySenderNames: historySenderNames,
+            watermarksByMessageID: watermarksByMessageID,
+            positionsByGroupID: positionsByGroupID
+        )
+        entries.append(Entry(inputs: inputs, snapshot: snapshot))
+        while entries.count > capacity {
+            entries.removeFirst()
+            evictions += 1
+        }
+        return snapshot
+    }
+
+    public func clearAll() {
+        entries.removeAll(keepingCapacity: false)
+    }
+
+    public static func computeTimeSeparatorIDs(for timeline: [MumboMessageTimelineItem]) -> Set<String> {
+        var ids = Set<String>()
+        var previousDate: Date?
+        for item in timeline {
+            let itemDate: Date
+            switch item {
+            case let .systemEvent(event):
+                itemDate = event.sentAt
+            case let .group(group):
+                itemDate = group.startedAt
+            }
+            if IMessageTimeSeparatorHelper.shouldShowSeparator(
+                previousDate: previousDate,
+                currentDate: itemDate
+            ) {
+                ids.insert(item.id)
+            }
+            switch item {
+            case let .systemEvent(event):
+                previousDate = event.sentAt
+            case let .group(group):
+                previousDate = group.lastSentAt
+            }
+        }
+        return ids
+    }
+}
+
+private struct ConditionalShadowModifier: ViewModifier {
+    let color: Color?
+    let radius: CGFloat
+    let y: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let color {
+            content.shadow(color: color, radius: radius, y: y)
+        } else {
+            content
+        }
+    }
+}

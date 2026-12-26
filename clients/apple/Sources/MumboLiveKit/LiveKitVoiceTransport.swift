@@ -192,7 +192,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var loopbackTelemetry: MumboLoopbackTelemetry? {
         didSet {
             onLoopbackTelemetryUpdate?(loopbackTelemetry)
-            onStateChange?()
+            onTelemetryChange?()
         }
     }
     public var onLoopbackTelemetryUpdate: ((MumboLoopbackTelemetry?) -> Void)?
@@ -264,6 +264,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var e2eePeerCount: Int = 0
     public private(set) var e2eeLastRotationReason: E2EEKeyEnvelope.RotationReason?
     public var onStateChange: (() -> Void)?
+    public var onTelemetryChange: (() -> Void)?
     public var onMediaStateChange: (() -> Void)?
     public var onRecordingStateChange: ((Bool) -> Void)?
     public var onSDKReconnecting: (() -> Void)?
@@ -3866,7 +3867,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 )
                 if smoothed.levelChanged || abs(self.loopbackAudioLevel - smoothed.level) >= 0.01 {
                     self.loopbackAudioLevel = smoothed.level
-                    self.onStateChange?()
+                    self.onTelemetryChange?()
                 }
             }
         }
@@ -4791,7 +4792,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     changed = true
                 }
                 if changed {
-                    onStateChange?()
+                    onTelemetryChange?()
                 }
             }
         }
@@ -4861,7 +4862,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             if monitorChanged {
                 localInputMonitorLevel = monitorResult.level
             }
-            onStateChange?()
+            onTelemetryChange?()
         }
     }
     #endif
@@ -5053,7 +5054,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             if talkingChanged {
                 updateDuckingAndPlayoutVolumes(in: room)
             }
-            onStateChange?()
+            onTelemetryChange?()
         }
     }
 

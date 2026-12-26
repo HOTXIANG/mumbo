@@ -218,12 +218,21 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var connectionState: VoiceConnectionState = .disconnected
     @Published public private(set) var controlPlaneState: ControlPlaneState = .disconnected
     @Published public private(set) var mediaPlaneState: MediaPlaneState = .disconnected
+    // MARK: - Leaf-Only High-Frequency Sub-Stores (#637)
+
+    /// Isolates ~30 Hz audio level, loopback metering, and speaking-state updates so
+    /// scroll containers (`NavigationSplitView`, `MessagesView`, `ChannelTreeView`, sheets)
+    /// are never invalidated on metering ticks.
+    public let audioTelemetry = MumboAudioTelemetryStore()
+    /// Isolates ping tracking and active server RTT latency updates from root invalidations.
+    public let latencyStore = MumboLatencyStore()
+
     @Published public private(set) var liveParticipants: [MumboParticipant] = []
-    @Published public private(set) var localAudioLevel: Float = 0.0
-    @Published public private(set) var localInputMonitorLevel: Float = 0.0
+    public var localAudioLevel: Float { audioTelemetry.localAudioLevel }
+    public var localInputMonitorLevel: Float { audioTelemetry.localInputMonitorLevel }
     @Published public private(set) var isLocalInputCaptureActive: Bool = false
     public var localInputMonitorDBFS: Float {
-        MumboAudioDSPHelpers.normalizedToDBFS(localInputMonitorLevel)
+        audioTelemetry.localInputMonitorDBFS
     }
     @Published public private(set) var inputDevices: [MumboAudioDevice] = []
     @Published public private(set) var outputDevices: [MumboAudioDevice] = []
@@ -349,12 +358,12 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var isLoopbackActive: Bool = false
     @Published public private(set) var isLoopbackStarting: Bool = false
     @Published public private(set) var activeLoopbackSessionID: String?
-    @Published public private(set) var loopbackAudioLevel: Float = 0.0
+    public var loopbackAudioLevel: Float { audioTelemetry.loopbackAudioLevel }
     @Published public private(set) var loopbackAudioProfile: ChannelAudioProfile?
-    @Published public private(set) var loopbackTelemetry: MumboLoopbackTelemetry?
+    public var loopbackTelemetry: MumboLoopbackTelemetry? { audioTelemetry.loopbackTelemetry }
     @Published public private(set) var loopbackError: String?
     @Published public private(set) var isChannelUplinkPausedForLoopback: Bool = false
-    @Published public private(set) var pingTracker = MumboServerPingTracker()
+    public var pingTracker: MumboServerPingTracker { latencyStore.pingTracker }
     @Published public var pendingServerSwitch: MumboPendingDeepLinkSwitch?
     @Published public private(set) var isMuted: Bool = false
     @Published public private(set) var isDeafened: Bool = false
@@ -368,7 +377,7 @@ public final class MumboSessionStore: ObservableObject {
             }
             if transmitMode == .ptt && oldValue != .ptt {
                 isMuted = true
-                localAudioLevel = 0.0
+                audioTelemetry.updateLocalAudioLevel(0.0)
             }
         }
     }
@@ -383,7 +392,7 @@ public final class MumboSessionStore: ObservableObject {
     @Published public var toast: MumboToast?
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var channelSwitchTransition: ChannelSwitchTransition = .idle
-    @Published public private(set) var serverLatencyMs: Int?
+    public var serverLatencyMs: Int? { latencyStore.serverLatencyMs }
     private var channelSwitchGeneration: UInt64 = 0
     private var activeSwitchTask: Task<Bool, Never>?
     private var activeSwitchProgressTask: Task<Void, Never>?
@@ -400,10 +409,7 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public var activeServerLatencyTier: MumboLatencyTier {
-        if let activeID = activeBookmark?.id, pingTracker.activeGeneration(for: activeID) != nil || pingTracker.latencyMs(for: activeID) != nil || pingTracker.isFailed(for: activeID) {
-            return pingTracker.latencyTier(for: activeID)
-        }
-        return MumboLatencyTier.classify(latencyMs: serverLatencyMs)
+        latencyStore.activeServerLatencyTier(activeBookmarkID: activeBookmark?.id)
     }
 
     public var isConnectedToServer: Bool {
@@ -638,6 +644,9 @@ public final class MumboSessionStore: ObservableObject {
         self.voiceTransport.onStateChange = { [weak self] in
             self?.syncFromTransport()
         }
+        self.voiceTransport.onTelemetryChange = { [weak self] in
+            self?.syncTelemetryFromTransport()
+        }
         self.voiceTransport.onMediaStateChange = { [weak self] in
             self?.syncMediaFromTransport()
         }
@@ -671,7 +680,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         self.voiceTransport.onLoopbackTelemetryUpdate = { [weak self] telemetry in
             guard let self else { return }
-            self.loopbackTelemetry = telemetry
+            self.audioTelemetry.updateLoopbackTelemetry(telemetry)
         }
         if ttsAnnouncer == nil {
             self.ttsAnnouncer.setSessionStateProvider { [weak self] in
@@ -1219,7 +1228,10 @@ public final class MumboSessionStore: ObservableObject {
                 let effectiveDeafened = participant.isDeafened || serverDeafened
                 let effectiveTalking: MumboTalkingState = (effectiveMuted || effectiveDeafened || serverMuted || serverDeafened)
                     ? .passive
-                    : participant.talkingState
+                    : (audioTelemetry.isSpeaking(participant.id) ? .talking : .passive)
+                let effectiveAudioLevel: Float = (effectiveTalking == .passive && effectiveMuted)
+                    ? 0.0
+                    : audioTelemetry.audioLevel(for: participant.id)
                 let isPriority = moderatorPrioritySpeakerOverrides[participant.id]
                     ?? (participant.isPrioritySpeaker || (presencePriorityByID[participant.id] ?? false))
                 return MumboParticipant(
@@ -1234,7 +1246,7 @@ public final class MumboSessionStore: ObservableObject {
                     isSelf: isSelf,
                     isLocalMuted: isSelf ? false : (locallyMutedParticipantIDs.contains(participant.id) || participant.isLocalMuted),
                     localVolume: isSelf ? 1.0 : (participantVolumes[participant.id] ?? participant.localVolume),
-                    audioLevel: effectiveTalking == .passive && effectiveMuted ? 0.0 : participant.audioLevel,
+                    audioLevel: effectiveAudioLevel,
                     attributes: participant.attributes,
                     isHidden: participant.isHidden,
                     isAgent: participant.isAgent,
@@ -2251,19 +2263,19 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func latencyMs(for bookmarkID: UUID) -> Int? {
-        pingTracker.latencyMs(for: bookmarkID)
+        latencyStore.latencyMs(for: bookmarkID)
     }
 
     public func latencyTier(for bookmarkID: UUID) -> MumboLatencyTier {
-        pingTracker.latencyTier(for: bookmarkID)
+        latencyStore.latencyTier(for: bookmarkID)
     }
 
     public func isPingFailed(for bookmarkID: UUID) -> Bool {
-        pingTracker.isFailed(for: bookmarkID)
+        latencyStore.isFailed(for: bookmarkID)
     }
 
     public func cancelPing(for bookmarkID: UUID) {
-        pingTracker.cancel(id: bookmarkID)
+        latencyStore.cancel(id: bookmarkID)
     }
 
     // MARK: - Server Connection & Health
@@ -2272,7 +2284,7 @@ public final class MumboSessionStore: ObservableObject {
     public func pingServer(baseURL: URL) async -> Int? {
         let activeID = activeBookmark?.id
         let urlKey = (try? MumboServerURLNormalizer.canonicalKey(for: baseURL)) ?? baseURL.absoluteString
-        let generation = activeID.map { pingTracker.beginPing(for: $0, urlKey: urlKey) }
+        let generation = activeID.map { latencyStore.beginPing(for: $0, urlKey: urlKey) }
         let client = apiClientFactory(baseURL)
         let clock = ContinuousClock()
         let start = clock.now
@@ -2287,19 +2299,19 @@ public final class MumboSessionStore: ObservableObject {
                 )
             )
             if let activeID, let generation {
-                guard pingTracker.completePing(id: activeID, generation: generation, latencyMs: ms, urlKey: urlKey) else {
-                    return pingTracker.latencyMs(for: activeID)
+                guard latencyStore.completePing(id: activeID, generation: generation, latencyMs: ms, urlKey: urlKey) else {
+                    return latencyStore.latencyMs(for: activeID)
                 }
             }
-            serverLatencyMs = ms
+            latencyStore.setServerLatencyMs(ms)
             return ms
         } catch {
             if let activeID, let generation {
-                guard pingTracker.failPing(id: activeID, generation: generation, urlKey: urlKey) else {
-                    return pingTracker.latencyMs(for: activeID)
+                guard latencyStore.failPing(id: activeID, generation: generation, urlKey: urlKey) else {
+                    return latencyStore.latencyMs(for: activeID)
                 }
             }
-            serverLatencyMs = nil
+            latencyStore.setServerLatencyMs(nil)
             return nil
         }
     }
@@ -2311,12 +2323,12 @@ public final class MumboSessionStore: ObservableObject {
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               url.host != nil else {
-            let gen = pingTracker.beginPing(for: bookmark.id, urlKey: trimmed)
-            _ = pingTracker.failPing(id: bookmark.id, generation: gen, urlKey: trimmed)
+            let gen = latencyStore.beginPing(for: bookmark.id, urlKey: trimmed)
+            _ = latencyStore.failPing(id: bookmark.id, generation: gen, urlKey: trimmed)
             return nil
         }
         let urlKey = (try? MumboServerURLNormalizer.canonicalKey(for: url)) ?? trimmed
-        let generation = pingTracker.beginPing(for: bookmark.id, urlKey: urlKey)
+        let generation = latencyStore.beginPing(for: bookmark.id, urlKey: urlKey)
         let client = apiClientFactory(url)
         let clock = ContinuousClock()
         let start = clock.now
@@ -2330,15 +2342,15 @@ public final class MumboSessionStore: ObservableObject {
                         + elapsed.components.attoseconds / 1_000_000_000_000_000
                 )
             )
-            let accepted = pingTracker.completePing(id: bookmark.id, generation: generation, latencyMs: ms, urlKey: urlKey)
+            let accepted = latencyStore.completePing(id: bookmark.id, generation: generation, latencyMs: ms, urlKey: urlKey)
             if accepted, activeBookmark?.id == bookmark.id {
-                serverLatencyMs = ms
+                latencyStore.setServerLatencyMs(ms)
             }
-            return accepted ? ms : pingTracker.latencyMs(for: bookmark.id)
+            return accepted ? ms : latencyStore.latencyMs(for: bookmark.id)
         } catch {
-            let accepted = pingTracker.failPing(id: bookmark.id, generation: generation, urlKey: urlKey)
+            let accepted = latencyStore.failPing(id: bookmark.id, generation: generation, urlKey: urlKey)
             if accepted, activeBookmark?.id == bookmark.id {
-                serverLatencyMs = nil
+                latencyStore.setServerLatencyMs(nil)
             }
             return nil
         }
@@ -2464,13 +2476,13 @@ public final class MumboSessionStore: ObservableObject {
             let elapsed = start.duration(to: clock.now)
             let nowNs = mumboMonotonicNowNs()
             let serverConnectMs = nowNs >= startNs ? Double(nowNs - startNs) / 1_000_000.0 : 0.0
-            serverLatencyMs = max(
+            latencyStore.setServerLatencyMs(max(
                 0,
                 Int(
                     elapsed.components.seconds * 1000
                         + elapsed.components.attoseconds / 1_000_000_000_000_000
                 )
-            )
+            ))
 
             let previousServerKey = currentServerKey
             let previousIdentity = activeBookmark?.identity
@@ -2623,8 +2635,7 @@ public final class MumboSessionStore: ObservableObject {
         serverParticipants = []
         activeChannelID = nil
         liveParticipants = []
-        localAudioLevel = 0.0
-        localInputMonitorLevel = 0.0
+        audioTelemetry.resetAll()
         isLocalInputCaptureActive = false
         isServerMuted = false
         isServerDeafened = false
@@ -3267,7 +3278,7 @@ public final class MumboSessionStore: ObservableObject {
                 isLoopbackActive = true
                 activeLoopbackSessionID = nil
                 loopbackAudioProfile = nil
-                loopbackTelemetry = nil
+                audioTelemetry.updateLoopbackTelemetry(nil)
                 syncFromTransport()
             } catch {
                 guard expectedGeneration == loopbackOperationGeneration else { return }
@@ -3327,7 +3338,7 @@ public final class MumboSessionStore: ObservableObject {
                 }
                 isLoopbackStarting = false
                 isLoopbackActive = true
-                loopbackTelemetry = voiceTransport.loopbackTelemetry
+                audioTelemetry.updateLoopbackTelemetry(voiceTransport.loopbackTelemetry)
                 startLoopbackTelemetryPolling()
                 syncFromTransport()
             } catch {
@@ -3356,8 +3367,7 @@ public final class MumboSessionStore: ObservableObject {
 
         activeLoopbackSessionID = nil
         loopbackAudioProfile = nil
-        loopbackTelemetry = nil
-        loopbackAudioLevel = 0.0
+        audioTelemetry.resetLoopback()
         isLoopbackStarting = false
         isLoopbackActive = false
         loopbackMode = .off
@@ -3388,7 +3398,7 @@ public final class MumboSessionStore: ObservableObject {
     public func refreshLoopbackTelemetry() async {
         guard loopbackMode == .server, isLoopbackActive else { return }
         if let snapshot = await voiceTransport.fetchLoopbackTelemetry() {
-            loopbackTelemetry = snapshot
+            audioTelemetry.updateLoopbackTelemetry(snapshot)
         }
     }
 
@@ -3407,8 +3417,7 @@ public final class MumboSessionStore: ObservableObject {
         stopLoopbackTelemetryPolling()
         activeLoopbackSessionID = nil
         loopbackAudioProfile = nil
-        loopbackTelemetry = nil
-        loopbackAudioLevel = 0.0
+        audioTelemetry.resetLoopback()
         isLoopbackStarting = false
         isLoopbackActive = false
         loopbackMode = .off
@@ -3600,7 +3609,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         persistAudioIntent(muted: isMuted, deafened: isDeafened)
         if isLoopbackOutputMuted {
-            loopbackAudioLevel = 0.0
+            audioTelemetry.updateLoopbackAudioLevel(0.0)
         }
         await applyAudioStateToTransport(
             previousMuted: previousMuted,
@@ -3628,7 +3637,7 @@ public final class MumboSessionStore: ObservableObject {
         }
         persistAudioIntent(muted: isMuted, deafened: isDeafened)
         if isLoopbackOutputMuted {
-            loopbackAudioLevel = 0.0
+            audioTelemetry.updateLoopbackAudioLevel(0.0)
         }
         await applyAudioStateToTransport(
             previousMuted: previousMuted,
@@ -6055,10 +6064,10 @@ public final class MumboSessionStore: ObservableObject {
         if nextServerDeafened {
             isDeafened = true
             isMuted = true
-            localAudioLevel = 0.0
+            audioTelemetry.updateLocalAudioLevel(0.0)
         } else if nextServerMuted {
             isMuted = true
-            localAudioLevel = 0.0
+            audioTelemetry.updateLocalAudioLevel(0.0)
         }
         if (nextServerMuted || nextServerDeafened) && !wasEnforced {
             let enforcedDeafened = isDeafened || nextServerDeafened
@@ -6072,61 +6081,85 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
+    /// High-frequency (~30 Hz) telemetry sync path. Only mutates the leaf-only
+    /// `audioTelemetry` store so `MumboSessionStore.objectWillChange` never fires on metering ticks.
+    private func syncTelemetryFromTransport() {
+        let isLocalMonitorOnly = (audioSessionCoordinator.currentMode == .localMonitor)
+        let suppressLocalLevel = !isLocalMonitorOnly && (isMuted || isDeafened || isServerMuted || isServerDeafened || isChannelUplinkPausedForLoopback)
+        audioTelemetry.updateLocalAudioLevel(suppressLocalLevel ? Float(0.0) : voiceTransport.localAudioLevel)
+        audioTelemetry.updateLocalInputMonitorLevel(voiceTransport.localInputMonitorLevel)
+        audioTelemetry.updateLoopbackAudioLevel((isLoopbackActive && !isDeafened) ? voiceTransport.loopbackAudioLevel : Float(0.0))
+        if voiceTransport.loopbackTelemetry != nil || loopbackMode == .server {
+            audioTelemetry.updateLoopbackTelemetry(voiceTransport.loopbackTelemetry)
+        }
+        audioTelemetry.updateParticipants(voiceTransport.participants)
+    }
+
     private func syncFromTransport() {
-        connectionState = voiceTransport.connectionState
-        mediaPlaneState = voiceTransport.mediaPlaneState
-        if liveParticipants != voiceTransport.participants {
-            liveParticipants = voiceTransport.participants
+        if connectionState != voiceTransport.connectionState {
+            connectionState = voiceTransport.connectionState
+        }
+        if mediaPlaneState != voiceTransport.mediaPlaneState {
+            mediaPlaneState = voiceTransport.mediaPlaneState
+        }
+        let nextStructuralParticipants = voiceTransport.participants.map(MumboAudioTelemetryStore.stripTelemetry(from:))
+        if !MumboAudioTelemetryStore.structuralParticipantsEqual(liveParticipants, nextStructuralParticipants) {
+            liveParticipants = nextStructuralParticipants
         }
         let presenceMod = selfServerModerationFromPresence()
         let nextServerDeafened = voiceTransport.isServerDeafened || presenceMod.deafened
         let nextServerMuted = voiceTransport.isServerMuted || presenceMod.muted || nextServerDeafened
-        isServerDeafened = nextServerDeafened
-        isServerMuted = nextServerMuted
+        if isServerDeafened != nextServerDeafened {
+            isServerDeafened = nextServerDeafened
+        }
+        if isServerMuted != nextServerMuted {
+            isServerMuted = nextServerMuted
+        }
         let previousDeafened = isDeafened
         let preservingIntent = isRestoringOrReconnecting
+        let nextDeafened: Bool
+        let nextMuted: Bool
         if preservingIntent {
             // Do not let transient transport/OS mute callbacks during reconnect clobber saved user intent.
-            isDeafened = savedIntentDeafened || nextServerDeafened
-            isMuted = savedIntentMuted || nextServerMuted || isDeafened
+            nextDeafened = savedIntentDeafened || nextServerDeafened
+            nextMuted = savedIntentMuted || nextServerMuted || nextDeafened
         } else {
-            isDeafened = voiceTransport.isDeafened || nextServerDeafened
-            isMuted = voiceTransport.isMuted || nextServerMuted || isDeafened
+            nextDeafened = voiceTransport.isDeafened || nextServerDeafened
+            nextMuted = voiceTransport.isMuted || nextServerMuted || nextDeafened
+        }
+        if isDeafened != nextDeafened {
+            isDeafened = nextDeafened
+        }
+        if isMuted != nextMuted {
+            isMuted = nextMuted
         }
         if isDeafened != previousDeafened {
             voiceTransport.setLoopbackOutputMuted(isDeafened)
         }
         let isLocalMonitorOnly = (audioSessionCoordinator.currentMode == .localMonitor)
-        let suppressLocalLevel = !isLocalMonitorOnly && (isMuted || isDeafened || isServerMuted || isServerDeafened || isChannelUplinkPausedForLoopback)
-        let nextLocalAudioLevel = suppressLocalLevel ? Float(0.0) : voiceTransport.localAudioLevel
-        if localAudioLevel != nextLocalAudioLevel {
-            localAudioLevel = nextLocalAudioLevel
-        }
-        let nextLocalInputMonitorLevel = voiceTransport.localInputMonitorLevel
-        if localInputMonitorLevel != nextLocalInputMonitorLevel {
-            localInputMonitorLevel = nextLocalInputMonitorLevel
-        }
         let nextCaptureActive = isLocalMonitorOnly || voiceTransport.isLocalInputCaptureActive
         if isLocalInputCaptureActive != nextCaptureActive {
             isLocalInputCaptureActive = nextCaptureActive
         }
-        let nextLoopbackLevel = (isLoopbackActive && !isDeafened) ? voiceTransport.loopbackAudioLevel : Float(0.0)
-        if loopbackAudioLevel != nextLoopbackLevel {
-            loopbackAudioLevel = nextLoopbackLevel
+        syncTelemetryFromTransport()
+        if inputDevices != voiceTransport.inputDevices {
+            inputDevices = voiceTransport.inputDevices
         }
-        if voiceTransport.loopbackTelemetry != nil || loopbackMode == .server {
-            if loopbackTelemetry != voiceTransport.loopbackTelemetry {
-                loopbackTelemetry = voiceTransport.loopbackTelemetry
-            }
+        if outputDevices != voiceTransport.outputDevices {
+            outputDevices = voiceTransport.outputDevices
         }
-        inputDevices = voiceTransport.inputDevices
-        outputDevices = voiceTransport.outputDevices
-        selectedInputDeviceID = voiceTransport.selectedInputDeviceID
-        selectedOutputDeviceID = voiceTransport.selectedOutputDeviceID
+        if selectedInputDeviceID != voiceTransport.selectedInputDeviceID {
+            selectedInputDeviceID = voiceTransport.selectedInputDeviceID
+        }
+        if selectedOutputDeviceID != voiceTransport.selectedOutputDeviceID {
+            selectedOutputDeviceID = voiceTransport.selectedOutputDeviceID
+        }
         if selectedInputDeviceChannelCount > 0 {
             preferences.clampInputChannelMapping(forDeviceChannelCount: selectedInputDeviceChannelCount)
         }
-        isRecording = voiceTransport.isRecording
+        if isRecording != voiceTransport.isRecording {
+            isRecording = voiceTransport.isRecording
+        }
         syncMediaFromTransport()
         syncE2EEFromTransport()
         if case .disconnected = voiceTransport.connectionState,

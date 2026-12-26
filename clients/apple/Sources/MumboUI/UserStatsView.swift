@@ -127,7 +127,7 @@ public struct UserStatsView: View {
                 }
 
                 if let info = store.serverInfo {
-                    ServerInfoSection(info: info, latencyMs: store.serverLatencyMs)
+                    LiveServerInfoSection(info: info, latencyStore: store.latencyStore)
                 }
             }
             #if os(macOS)
@@ -217,5 +217,14 @@ public struct ServerInfoView: View {
         .formStyle(.grouped)
         #endif
         .navigationTitle("Server Info")
+    }
+}
+
+private struct LiveServerInfoSection: View {
+    let info: MumboServerInfo
+    @ObservedObject var latencyStore: MumboLatencyStore
+
+    var body: some View {
+        ServerInfoSection(info: info, latencyMs: latencyStore.serverLatencyMs)
     }
 }
