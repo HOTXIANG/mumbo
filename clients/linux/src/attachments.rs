@@ -307,17 +307,8 @@ pub struct MessageMutationResponse {
 }
 
 /// Optional read cursor included on authenticated `GET /api/v1/channels/{id}/messages`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadCursorDto {
-    pub identity: String,
-    pub channel_id: String,
-    pub last_read_message_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_read_seq: Option<u64>,
-    #[serde(default)]
-    pub unread_count: u64,
-    pub updated_at: String,
-}
+/// Reuses `mumbo_core::ReadCursor` directly (including optional profile metadata).
+pub type ReadCursorDto = mumbo_core::ReadCursor;
 
 /// Response payload for `GET /api/v1/channels/{id}/messages`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -11,6 +11,7 @@ pub mod attachments;
 pub mod chat_presentation;
 pub mod hotkey;
 pub mod mcp_bridge;
+pub mod read_receipts;
 pub mod state;
 pub mod voice;
 pub mod voice_ai;
