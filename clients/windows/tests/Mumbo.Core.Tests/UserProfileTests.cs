@@ -350,7 +350,14 @@ public sealed class UserProfileTests
         var handler = new StubHttpMessageHandler((_, _) =>
             Task.FromResult(JsonResponse(
                 HttpStatusCode.Forbidden,
-                $$"""{"error":{"code":"forbidden","message":"bad token {{AdminToken}}"}}""")));
+                JsonSerializer.Serialize(new
+                {
+                    error = new
+                    {
+                        code = "forbidden",
+                        message = $"bad token {AdminToken}",
+                    },
+                }))));
 
         using var http = new HttpClient(handler);
         var client = new MumboApiClient(ServerUrl, http);
@@ -395,18 +402,41 @@ public sealed class UserProfileTests
 
             if (req.Method == HttpMethod.Post && path == "/api/v1/channels/ch1/token")
             {
-                return Task.FromResult(JsonResponse(HttpStatusCode.OK, $$"""{"url":"wss://lk.example.test","token":"{{JoinToken}}","channel_id":"ch1","room_name":"room-1","identity":"maya","display_name":"Maya","expires_at":"2026-12-27T00:00:00Z"}"""));
+                return Task.FromResult(JsonResponse(
+                    HttpStatusCode.OK,
+                    JsonSerializer.Serialize(new
+                    {
+                        url = "wss://lk.example.test",
+                        token = JoinToken,
+                        channel_id = "ch1",
+                        room_name = "room-1",
+                        identity = "maya",
+                        display_name = "Maya",
+                        expires_at = "2026-12-27T00:00:00Z",
+                    })));
             }
 
             if (req.Method == HttpMethod.Get && path == "/api/v1/users/maya/profile")
             {
-                return Task.FromResult(JsonResponse(HttpStatusCode.OK, $$"""{"user_id":"maya","display_name":"Maya","bio":"{{currentBio}}","has_avatar":{{(hasAvatar ? "true" : "false")}}}"""));
+                return Task.FromResult(JsonResponse(
+                    HttpStatusCode.OK,
+                    JsonSerializer.Serialize(new UserProfile(
+                        UserId: "maya",
+                        DisplayName: "Maya",
+                        Bio: currentBio,
+                        HasAvatar: hasAvatar))));
             }
 
             if (req.Method == HttpMethod.Patch && path == "/api/v1/users/maya/profile")
             {
                 currentBio = "Saved";
-                return Task.FromResult(JsonResponse(HttpStatusCode.OK, $$"""{"user_id":"maya","display_name":"Maya C","bio":"{{currentBio}}","has_avatar":{{(hasAvatar ? "true" : "false")}}}"""));
+                return Task.FromResult(JsonResponse(
+                    HttpStatusCode.OK,
+                    JsonSerializer.Serialize(new UserProfile(
+                        UserId: "maya",
+                        DisplayName: "Maya C",
+                        Bio: currentBio,
+                        HasAvatar: hasAvatar))));
             }
 
             if (req.Method == HttpMethod.Put && path == "/api/v1/users/maya/avatar")
