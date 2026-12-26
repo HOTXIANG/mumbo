@@ -190,6 +190,29 @@ interface MumboControlPlaneClient {
     }
 
     /**
+     * Lists the authenticated caller's direct-message conversations sorted by recency
+     * via `GET /api/v1/direct-messages`.
+     */
+    suspend fun listDirectConversations(
+        bearerToken: String,
+        limit: Int? = null,
+    ): DirectConversationListResponse {
+        throw UnsupportedOperationException("listDirectConversations is not implemented")
+    }
+
+    /**
+     * Sends a cross-channel direct message via `POST /api/v1/direct-messages/{identity}`.
+     * Must fail closed client-side if `request.mentionAll == true`.
+     */
+    suspend fun sendDirectMessage(
+        peerIdentity: String,
+        request: CreateMessageRequest,
+        bearerToken: String,
+    ): MessageMutationResponse {
+        throw UnsupportedOperationException("sendDirectMessage is not implemented")
+    }
+
+    /**
      * Lists paginated direct messages via `GET /api/v1/direct-messages/{identity}`.
      */
     suspend fun listDirectMessages(
@@ -606,6 +629,54 @@ class MumboApiClient(
         return decode(ChannelReadCursorsResponse.serializer(), body)
     }
 
+    override suspend fun listDirectConversations(
+        bearerToken: String,
+        limit: Int?,
+    ): DirectConversationListResponse {
+        val cleanToken = bearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        val urlBuilder = buildUrl("api", "v1", "direct-messages").newBuilder()
+        if (limit != null) {
+            urlBuilder.addQueryParameter("limit", limit.coerceIn(1, 100).toString())
+        }
+        val request = Request.Builder()
+            .url(urlBuilder.build())
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .get()
+            .build()
+        val body = execute(request, cleanToken)
+        return decode(DirectConversationListResponse.serializer(), body)
+    }
+
+    override suspend fun sendDirectMessage(
+        peerIdentity: String,
+        request: CreateMessageRequest,
+        bearerToken: String,
+    ): MessageMutationResponse {
+        val cleanPeer = peerIdentity.trim()
+        require(cleanPeer.isNotEmpty()) { "Peer identity must not be blank" }
+        require(!request.mentionAll) { "mention_all is forbidden on direct messages" }
+        val cleanToken = bearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        val sanitizedRequest = request.copy(mentionAll = false)
+        val encoded = json.encodeToString(CreateMessageRequest.serializer(), sanitizedRequest)
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "direct-messages", cleanPeer))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val extraRedactions = listOfNotNull(
+            sanitizedRequest.body.takeIf { it.isNotEmpty() },
+            cleanPeer,
+        )
+        val body = execute(httpRequest, redactSecret = cleanToken, extraSecrets = extraRedactions)
+        return decode(MessageMutationResponse.serializer(), body)
+    }
+
     override suspend fun listDirectMessages(
         peerIdentity: String,
         before: String?,
@@ -896,16 +967,19 @@ class MumboApiClient(
                             frameLines.clear()
                             if (frame != null) {
                                 frame.retryMillis?.let { retryDelayMs = it.coerceIn(250L, MAX_SSE_BACKOFF_MS) }
-                                // Preserve existing cursor when an SSE frame omits `id:` (e.g. DM read_cursor_updated).
-                                frame.id?.takeIf { it.isNotBlank() }?.let { cursor = it }
                                 if (frame.data.isNotBlank()) {
                                     val event = decode(PublicEvent.serializer(), frame.data)
-                                    val isDirectReceipt = event.type == PublicEvent.TYPE_READ_CURSOR_UPDATED &&
-                                        event.readCursor?.scope == "direct"
-                                    if (!isDirectReceipt && frame.id.isNullOrBlank() && cursor == null && event.id > 0L) {
-                                        cursor = event.id.toString()
+                                    val isEphemeralPrivate = isEphemeralPrivateEvent(event)
+                                    if (!isEphemeralPrivate) {
+                                        // Preserve existing cursor when an SSE frame omits `id:` or emits private ephemeral events.
+                                        frame.id?.takeIf { it.isNotBlank() && it != "0" }?.let { cursor = it }
+                                        if (frame.id.isNullOrBlank() && cursor == null && event.id > 0L) {
+                                            cursor = event.id.toString()
+                                        }
                                     }
                                     emit(event)
+                                } else {
+                                    frame.id?.takeIf { it.isNotBlank() && it != "0" }?.let { cursor = it }
                                 }
                             }
                         } else {
@@ -915,8 +989,13 @@ class MumboApiClient(
                     if (frameLines.isNotEmpty()) {
                         val trailing = parseSseEventLines(frameLines)
                         if (trailing != null && trailing.data.isNotBlank()) {
-                            trailing.id?.takeIf { it.isNotBlank() }?.let { cursor = it }
                             val event = decode(PublicEvent.serializer(), trailing.data)
+                            if (!isEphemeralPrivateEvent(event)) {
+                                trailing.id?.takeIf { it.isNotBlank() && it != "0" }?.let { cursor = it }
+                                if (trailing.id.isNullOrBlank() && cursor == null && event.id > 0L) {
+                                    cursor = event.id.toString()
+                                }
+                            }
                             emit(event)
                         }
                     }
@@ -1306,6 +1385,14 @@ class MumboApiClient(
                 retryMillis = retryMillis,
             )
         }
+
+        /**
+         * Returns `true` for ephemeral private SSE events that must never advance the public
+         * `Last-Event-ID` replay cursor (`direct_message_created` and direct `read_cursor_updated`).
+         */
+        internal fun isEphemeralPrivateEvent(event: PublicEvent): Boolean =
+            event.type == PublicEvent.TYPE_DIRECT_MESSAGE_CREATED ||
+                (event.type == PublicEvent.TYPE_READ_CURSOR_UPDATED && event.readCursor?.scope == "direct")
 
         internal fun computeBackoffMs(attempt: Int): Long {
             val clampedShift = attempt.coerceIn(0, 5)

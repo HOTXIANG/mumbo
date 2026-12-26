@@ -265,7 +265,20 @@ class MainActivity : ComponentActivity() {
                         bindVideoRenderer = { sid, view -> app.voiceTransport.bindVideoRenderer(sid, view) },
                         releaseVideoRendererView = { view -> app.voiceTransport.releaseVideoRendererView(view) },
                         onSelectTab = viewModel::setActiveTab,
-                        onSendChatMessage = viewModel::sendChatMessage,
+                        onSendChatMessage = { body -> viewModel.sendChatMessage(body) },
+                        onSendChatMessageWithMentions = { body, mentions, mentionAll ->
+                            viewModel.sendChatMessage(body, mentions, mentionAll)
+                        },
+                        onOpenDirectConversation = { peerIdentity, displayName ->
+                            viewModel.openDirectConversation(peerIdentity, displayName)
+                        },
+                        onCloseDirectConversation = viewModel::closeDirectConversation,
+                        onSendDirectMessage = { body, mentions ->
+                            viewModel.sendDirectMessage(body, mentions)
+                        },
+                        onToggleDmSectionExpanded = viewModel::toggleDmSectionExpanded,
+                        onSetNotifyChatMention = viewModel::setNotifyChatMention,
+                        onToggleIgnoreUser = viewModel::toggleIgnoreUser,
                         onPickImages = {
                             pickImagesLauncher.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
