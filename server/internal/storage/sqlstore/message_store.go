@@ -757,27 +757,31 @@ func (s *MessageStore) SetReadCursor(identity, channelID, lastReadMessageID stri
 
 	var (
 		prevMsgID   string
+		prevSeq     uint64
 		prevUpdated string
 	)
 	prevErr := tx.QueryRowContext(ctx, s.dialect.Rebind(`
-		SELECT last_read_message_id, updated_at
+		SELECT last_read_message_id, last_read_seq, updated_at
 		FROM message_read_cursors
 		WHERE identity = ? AND channel_id = ?
-	`), id, cid).Scan(&prevMsgID, &prevUpdated)
+	`), id, cid).Scan(&prevMsgID, &prevSeq, &prevUpdated)
 	if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
 		return message.ReadCursor{}, fmt.Errorf("query existing read cursor: %w", prevErr)
 	}
 	if prevErr == nil {
-		var prevSeq uint64
+		var resolvedSeq uint64
 		seqErr := tx.QueryRowContext(ctx, s.dialect.Rebind(`
 			SELECT seq
 			FROM messages
 			WHERE id = ? AND scope IN ('channel', 'tree') AND channel_id = ?
-		`), prevMsgID, cid).Scan(&prevSeq)
+		`), prevMsgID, cid).Scan(&resolvedSeq)
 		if seqErr != nil && !errors.Is(seqErr, sql.ErrNoRows) {
 			return message.ReadCursor{}, fmt.Errorf("resolve existing read cursor seq: %w", seqErr)
 		}
-		if seqErr == nil && prevSeq > msgSeq {
+		if resolvedSeq > prevSeq {
+			prevSeq = resolvedSeq
+		}
+		if prevSeq > msgSeq {
 			updatedAt, err := parseTime(prevUpdated)
 			if err != nil {
 				return message.ReadCursor{}, err
@@ -799,12 +803,13 @@ func (s *MessageStore) SetReadCursor(identity, channelID, lastReadMessageID stri
 
 	now := s.now()
 	if _, err := tx.ExecContext(ctx, s.dialect.Rebind(`
-		INSERT INTO message_read_cursors (identity, channel_id, last_read_message_id, updated_at)
-		VALUES (?, ?, ?, ?)
+		INSERT INTO message_read_cursors (identity, channel_id, last_read_message_id, last_read_seq, updated_at)
+		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(identity, channel_id) DO UPDATE SET
 			last_read_message_id = excluded.last_read_message_id,
+			last_read_seq = excluded.last_read_seq,
 			updated_at = excluded.updated_at
-	`), id, cid, msgID, formatTime(now)); err != nil {
+	`), id, cid, msgID, msgSeq, formatTime(now)); err != nil {
 		return message.ReadCursor{}, fmt.Errorf("upsert read cursor: %w", err)
 	}
 
@@ -839,13 +844,14 @@ func (s *MessageStore) GetReadCursor(identity, channelID string) (message.ReadCu
 	ctx := context.Background()
 	var (
 		lastReadMsgID string
+		storedSeq     uint64
 		updatedRaw    string
 	)
 	err = s.db.QueryRowContext(ctx, s.dialect.Rebind(`
-		SELECT last_read_message_id, updated_at
+		SELECT last_read_message_id, last_read_seq, updated_at
 		FROM message_read_cursors
 		WHERE identity = ? AND channel_id = ?
-	`), id, cid).Scan(&lastReadMsgID, &updatedRaw)
+	`), id, cid).Scan(&lastReadMsgID, &storedSeq, &updatedRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		unread, err := s.countUnread(ctx, cid, 0)
 		if err != nil {
@@ -866,14 +872,18 @@ func (s *MessageStore) GetReadCursor(identity, channelID string) (message.ReadCu
 		return message.ReadCursor{}, err
 	}
 
-	var afterSeq uint64
+	afterSeq := storedSeq
+	var resolvedSeq uint64
 	err = s.db.QueryRowContext(ctx, s.dialect.Rebind(`
 		SELECT seq
 		FROM messages
 		WHERE id = ? AND scope IN ('channel', 'tree') AND channel_id = ?
-	`), lastReadMsgID, cid).Scan(&afterSeq)
+	`), lastReadMsgID, cid).Scan(&resolvedSeq)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return message.ReadCursor{}, fmt.Errorf("resolve read cursor seq: %w", err)
+	}
+	if resolvedSeq > afterSeq {
+		afterSeq = resolvedSeq
 	}
 
 	unread, err := s.countUnread(ctx, cid, afterSeq)
@@ -900,7 +910,8 @@ func (s *MessageStore) ListChannelReadCursors(channelID string) ([]message.ReadC
 
 	ctx := context.Background()
 	rows, err := s.db.QueryContext(ctx, s.dialect.Rebind(`
-		SELECT c.identity, c.last_read_message_id, c.updated_at, COALESCE(m.seq, 0)
+		SELECT c.identity, c.last_read_message_id, c.updated_at,
+		       CASE WHEN c.last_read_seq > COALESCE(m.seq, 0) THEN c.last_read_seq ELSE COALESCE(m.seq, 0) END
 		FROM message_read_cursors c
 		LEFT JOIN messages m
 		  ON m.id = c.last_read_message_id
@@ -1009,26 +1020,30 @@ func (s *MessageStore) SetDirectReadCursor(identity, peerIdentity, lastReadMessa
 		hadPrev     bool
 	)
 	prevErr := tx.QueryRowContext(ctx, s.dialect.Rebind(`
-		SELECT last_read_message_id, updated_at
+		SELECT last_read_message_id, last_read_seq, updated_at
 		FROM dm_read_cursors
 		WHERE identity = ? AND peer_identity = ?
-	`), id, peerID).Scan(&prevMsgID, &prevUpdated)
+	`), id, peerID).Scan(&prevMsgID, &existingSeq, &prevUpdated)
 	if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
 		return message.DirectReadCursor{}, false, fmt.Errorf("query existing direct read cursor: %w", prevErr)
 	}
 	if prevErr == nil {
 		hadPrev = true
+		var resolvedSeq uint64
 		seqErr := tx.QueryRowContext(ctx, s.dialect.Rebind(`
 			SELECT seq
 			FROM messages
 			WHERE id = ?
 			  AND scope = 'direct'
 			  AND ((sender_identity = ? AND recipient_identity = ?) OR (sender_identity = ? AND recipient_identity = ?))
-		`), prevMsgID, id, peerID, peerID, id).Scan(&existingSeq)
+		`), prevMsgID, id, peerID, peerID, id).Scan(&resolvedSeq)
 		if seqErr != nil && !errors.Is(seqErr, sql.ErrNoRows) {
 			return message.DirectReadCursor{}, false, fmt.Errorf("resolve existing direct read cursor seq: %w", seqErr)
 		}
-		if seqErr == nil && existingSeq > msgSeq {
+		if resolvedSeq > existingSeq {
+			existingSeq = resolvedSeq
+		}
+		if existingSeq > msgSeq {
 			updatedAt, err := parseTime(prevUpdated)
 			if err != nil {
 				return message.DirectReadCursor{}, false, err
@@ -1050,12 +1065,13 @@ func (s *MessageStore) SetDirectReadCursor(identity, peerIdentity, lastReadMessa
 
 	now := s.now()
 	if _, err := tx.ExecContext(ctx, s.dialect.Rebind(`
-		INSERT INTO dm_read_cursors (identity, peer_identity, last_read_message_id, updated_at)
-		VALUES (?, ?, ?, ?)
+		INSERT INTO dm_read_cursors (identity, peer_identity, last_read_message_id, last_read_seq, updated_at)
+		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(identity, peer_identity) DO UPDATE SET
 			last_read_message_id = excluded.last_read_message_id,
+			last_read_seq = excluded.last_read_seq,
 			updated_at = excluded.updated_at
-	`), id, peerID, msgID, formatTime(now)); err != nil {
+	`), id, peerID, msgID, msgSeq, formatTime(now)); err != nil {
 		return message.DirectReadCursor{}, false, fmt.Errorf("upsert direct read cursor: %w", err)
 	}
 
@@ -1092,13 +1108,14 @@ func (s *MessageStore) GetDirectReadCursor(identity, peerIdentity string) (messa
 	ctx := context.Background()
 	var (
 		lastReadMsgID string
+		storedSeq     uint64
 		updatedRaw    string
 	)
 	err = s.db.QueryRowContext(ctx, s.dialect.Rebind(`
-		SELECT last_read_message_id, updated_at
+		SELECT last_read_message_id, last_read_seq, updated_at
 		FROM dm_read_cursors
 		WHERE identity = ? AND peer_identity = ?
-	`), id, peerID).Scan(&lastReadMsgID, &updatedRaw)
+	`), id, peerID).Scan(&lastReadMsgID, &storedSeq, &updatedRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		unread, err := s.countDirectUnread(ctx, id, peerID, 0)
 		if err != nil {
@@ -1119,16 +1136,20 @@ func (s *MessageStore) GetDirectReadCursor(identity, peerIdentity string) (messa
 		return message.DirectReadCursor{}, err
 	}
 
-	var afterSeq uint64
+	afterSeq := storedSeq
+	var resolvedSeq uint64
 	err = s.db.QueryRowContext(ctx, s.dialect.Rebind(`
 		SELECT seq
 		FROM messages
 		WHERE id = ?
 		  AND scope = 'direct'
 		  AND ((sender_identity = ? AND recipient_identity = ?) OR (sender_identity = ? AND recipient_identity = ?))
-	`), lastReadMsgID, id, peerID, peerID, id).Scan(&afterSeq)
+	`), lastReadMsgID, id, peerID, peerID, id).Scan(&resolvedSeq)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return message.DirectReadCursor{}, fmt.Errorf("resolve direct read cursor seq: %w", err)
+	}
+	if resolvedSeq > afterSeq {
+		afterSeq = resolvedSeq
 	}
 
 	unread, err := s.countDirectUnread(ctx, id, peerID, afterSeq)
@@ -1160,7 +1181,8 @@ func (s *MessageStore) ListDirectConversations(identity string, limit int) ([]me
 	ctx := context.Background()
 	cursorSeqByPeer := make(map[string]uint64)
 	curRows, err := s.db.QueryContext(ctx, s.dialect.Rebind(`
-		SELECT c.peer_identity, COALESCE(m.seq, 0)
+		SELECT c.peer_identity,
+		       CASE WHEN c.last_read_seq > COALESCE(m.seq, 0) THEN c.last_read_seq ELSE COALESCE(m.seq, 0) END
 		FROM dm_read_cursors c
 		LEFT JOIN messages m
 		  ON m.id = c.last_read_message_id
@@ -1254,6 +1276,111 @@ func (s *MessageStore) ListDirectConversations(identity string, limit int) ([]me
 		out = out[:normLimit]
 	}
 	return out, nil
+}
+
+// PruneExpired atomically deletes all channel, tree, and direct messages created
+// strictly before the cutoff timestamp. It parses RFC3339Nano created_at values
+// accurately (avoiding naive string comparison issues where 'Z' > '.') and
+// persists last_read_seq on affected cursors before deletion so unread counts
+// never regress.
+func (s *MessageStore) PruneExpired(before time.Time) (int, error) {
+	cutoff := before.UTC()
+	// Conservative SQL upper bound: RFC3339Nano strips trailing fractional zeros,
+	// so rows in the same whole second as cutoff can sort lexicographically after
+	// fractional strings. Selecting < (cutoff truncated to whole second + 1s)
+	// captures every possible expired row in UTC RFC3339/RFC3339Nano format.
+	upperBound := cutoff.Truncate(time.Second).Add(time.Second).Format(time.RFC3339)
+
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin prune expired messages tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, s.dialect.Rebind(`
+		SELECT seq, id, created_at
+		FROM messages
+		WHERE created_at < ?
+	`), upperBound)
+	if err != nil {
+		return 0, fmt.Errorf("query expired message candidates: %w", err)
+	}
+
+	type expiredRef struct {
+		seq uint64
+		id  string
+	}
+	var expired []expiredRef
+	for rows.Next() {
+		var (
+			seq        uint64
+			id         string
+			createdRaw string
+		)
+		if err := rows.Scan(&seq, &id, &createdRaw); err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("scan expired message candidate: %w", err)
+		}
+		ts, err := parseTime(createdRaw)
+		if err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("parse candidate created_at: %w", err)
+		}
+		if ts.Before(cutoff) {
+			expired = append(expired, expiredRef{seq: seq, id: id})
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("iterate expired message candidates: %w", err)
+	}
+	if len(expired) == 0 {
+		return 0, nil
+	}
+
+	// Preserve resolved sequence numbers on affected channel and DM read cursors
+	// before deleting referenced message rows.
+	updateChanCursorSQL := s.dialect.Rebind(`
+		UPDATE message_read_cursors
+		SET last_read_seq = CASE WHEN last_read_seq > ? THEN last_read_seq ELSE ? END
+		WHERE last_read_message_id = ?
+	`)
+	updateDMCursorSQL := s.dialect.Rebind(`
+		UPDATE dm_read_cursors
+		SET last_read_seq = CASE WHEN last_read_seq > ? THEN last_read_seq ELSE ? END
+		WHERE last_read_message_id = ?
+	`)
+	for _, ref := range expired {
+		if _, err := tx.ExecContext(ctx, updateChanCursorSQL, ref.seq, ref.seq, ref.id); err != nil {
+			return 0, fmt.Errorf("preserve channel read cursor seq: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, updateDMCursorSQL, ref.seq, ref.seq, ref.id); err != nil {
+			return 0, fmt.Errorf("preserve direct read cursor seq: %w", err)
+		}
+	}
+
+	const batchSize = 500
+	for start := 0; start < len(expired); start += batchSize {
+		end := min(start+batchSize, len(expired))
+		placeholders := make([]string, end-start)
+		args := make([]any, end-start)
+		for i := start; i < end; i++ {
+			placeholders[i-start] = "?"
+			args[i-start] = expired[i].seq
+		}
+		delQuery := `DELETE FROM messages WHERE seq IN (` + strings.Join(placeholders, ",") + `)`
+		if _, err := tx.ExecContext(ctx, s.dialect.Rebind(delQuery), args...); err != nil {
+			return 0, fmt.Errorf("delete expired messages: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit prune expired messages tx: %w", err)
+	}
+	return len(expired), nil
 }
 
 type queryRower interface {

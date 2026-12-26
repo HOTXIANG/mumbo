@@ -22,6 +22,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/profile"
 	"github.com/HOTXIANG/mumbo/server/internal/rbac"
+	"github.com/HOTXIANG/mumbo/server/internal/retention"
 	"github.com/HOTXIANG/mumbo/server/internal/users"
 )
 
@@ -157,9 +158,25 @@ func NewAdminHandlerWithOptions(
 	if s.attachments == nil {
 		s.attachments = attachments.NewMemoryStore(attachments.StoreOptions{
 			OrphanTTL:        cfg.AttachmentOrphanTTL,
-			RetentionTTL:     cfg.AttachmentRetentionTTL,
+			RetentionTTL:     s.defaultAttachmentRetentionTTL(),
 			MaxTotalBytes:    cfg.AttachmentMaxTotalBytes,
 			MaxUploaderBytes: cfg.AttachmentMaxUploaderBytes,
+		})
+	}
+	if s.retention == nil {
+		s.retention = retention.NewMemoryStore(retention.StoreOptions{
+			MaxTTL: s.retentionMaxTTL(),
+			Logger: logger,
+		})
+	}
+	if s.retentionCoord == nil {
+		s.retentionCoord = retention.NewCoordinator(retention.CoordinatorOptions{
+			Messages:               s.messages,
+			Attachments:            s.attachments,
+			MessageRetentionTTL:    s.defaultMessageRetentionTTL(),
+			AttachmentRetentionTTL: s.defaultAttachmentRetentionTTL(),
+			MaxTTL:                 s.retentionMaxTTL(),
+			Logger:                 logger,
 		})
 	}
 	if s.startedAt.IsZero() {

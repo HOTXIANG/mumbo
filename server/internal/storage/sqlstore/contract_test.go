@@ -645,6 +645,20 @@ func TestMigrateV2ToV3_SQLitePreservesMessages(t *testing.T) {
 			attachment_ids_json TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE message_read_cursors (
+			identity TEXT NOT NULL,
+			channel_id TEXT NOT NULL,
+			last_read_message_id TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (identity, channel_id)
+		)`,
+		`CREATE TABLE dm_read_cursors (
+			identity TEXT NOT NULL,
+			peer_identity TEXT NOT NULL,
+			last_read_message_id TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (identity, peer_identity)
+		)`,
 		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, 'initial_schema', '2026-06-01T00:00:00Z')`,
 		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (2, 'add_dm_read_cursors', '2026-06-02T00:00:00Z')`,
 		`INSERT INTO messages (seq, id, client_msg_id, scope, channel_id, sender_identity, body, format, created_at)
@@ -663,8 +677,8 @@ func TestMigrateV2ToV3_SQLitePreservesMessages(t *testing.T) {
 		t.Fatalf("idempotent migrate.Up v3 failed: %v", err)
 	}
 	ver, err := migrate.AppliedVersion(ctx, db)
-	if err != nil || ver != 3 {
-		t.Fatalf("expected AppliedVersion=3, got %d (err=%v)", ver, err)
+	if err != nil || ver != migrate.CurrentVersion() {
+		t.Fatalf("expected AppliedVersion=%d, got %d (err=%v)", migrate.CurrentVersion(), ver, err)
 	}
 
 	ms := sqlstore.NewMessageStore(db, sqlstore.DialectSQLite, nil)

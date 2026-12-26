@@ -47,6 +47,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	s.registerAdminDiagnosticRoutes(mux)
 	s.registerAdminMediaRoutes(mux)
 	s.registerAdminAttachmentRoutes(mux)
+	s.registerAdminRetentionRoutes(mux)
 }
 
 func adminSecurityHeadersMiddleware(next http.Handler) http.Handler {

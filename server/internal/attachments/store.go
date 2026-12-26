@@ -141,6 +141,18 @@ func isExpiredAt(meta Metadata, now time.Time, retentionTTL time.Duration) bool 
 	return false
 }
 
+func applyBoundExpiry(meta *Metadata, now time.Time, retentionTTL time.Duration) {
+	if retentionTTL <= 0 {
+		meta.ExpiresAt = time.Time{}
+		return
+	}
+	base := meta.CreatedAt
+	if base.IsZero() {
+		base = now
+	}
+	meta.ExpiresAt = base.Add(retentionTTL)
+}
+
 func newEmptyStats(backend string, opts StoreOptions) Stats {
 	return Stats{
 		Backend:          backend,
@@ -190,9 +202,15 @@ func accumulateMetaStats(stats *Stats, meta Metadata, dedupAware bool) {
 }
 
 var (
-	_ StatsProvider = (*MemoryStore)(nil)
-	_ StatsProvider = (*LocalDiskStore)(nil)
-	_ StatsProvider = (*ObjectStore)(nil)
+	_ StatsProvider       = (*MemoryStore)(nil)
+	_ StatsProvider       = (*LocalDiskStore)(nil)
+	_ StatsProvider       = (*ObjectStore)(nil)
+	_ RetentionController = (*MemoryStore)(nil)
+	_ RetentionController = (*LocalDiskStore)(nil)
+	_ RetentionController = (*ObjectStore)(nil)
+	_ SweepBytesCleaner   = (*MemoryStore)(nil)
+	_ SweepBytesCleaner   = (*LocalDiskStore)(nil)
+	_ SweepBytesCleaner   = (*ObjectStore)(nil)
 )
 
 func validateBindCompatibility(meta Metadata, req BindRequest, now time.Time, retentionTTL time.Duration) error {
@@ -289,6 +307,21 @@ func (s *MemoryStore) Put(_ context.Context, meta Metadata, original, thumb []by
 	return meta, nil
 }
 
+// SetRetentionTTL updates the referenced attachment retention TTL safely at runtime.
+func (s *MemoryStore) SetRetentionTTL(ttl time.Duration) {
+	s.mu.Lock()
+	s.opts.RetentionTTL = ttl
+	s.mu.Unlock()
+}
+
+// RetentionTTL returns the current referenced attachment retention TTL.
+func (s *MemoryStore) RetentionTTL() time.Duration {
+	s.mu.RLock()
+	ttl := s.opts.RetentionTTL
+	s.mu.RUnlock()
+	return ttl
+}
+
 func (s *MemoryStore) GetMetadata(_ context.Context, id string) (Metadata, error) {
 	if !IsValidID(id) {
 		return Metadata{}, ErrInvalidID
@@ -296,12 +329,13 @@ func (s *MemoryStore) GetMetadata(_ context.Context, id string) (Metadata, error
 	now := s.opts.Now()
 	s.mu.RLock()
 	rec, ok := s.records[id]
+	retentionTTL := s.opts.RetentionTTL
 	s.mu.RUnlock()
 	if !ok {
 		return Metadata{}, ErrNotFound
 	}
-	if isExpiredAt(rec.meta, now, s.opts.RetentionTTL) {
-		return Metadata{}, ErrNotFound
+	if isExpiredAt(rec.meta, now, retentionTTL) {
+		return Metadata{}, ErrExpired
 	}
 	return rec.meta, nil
 }
@@ -313,12 +347,13 @@ func (s *MemoryStore) Open(_ context.Context, id string, variant Variant) (Metad
 	now := s.opts.Now()
 	s.mu.RLock()
 	rec, ok := s.records[id]
+	retentionTTL := s.opts.RetentionTTL
 	s.mu.RUnlock()
 	if !ok {
 		return Metadata{}, nil, ErrNotFound
 	}
-	if isExpiredAt(rec.meta, now, s.opts.RetentionTTL) {
-		return Metadata{}, nil, ErrNotFound
+	if isExpiredAt(rec.meta, now, retentionTTL) {
+		return Metadata{}, nil, ErrExpired
 	}
 	data := rec.original
 	if variant == VariantThumb {
@@ -374,7 +409,7 @@ func (s *MemoryStore) BindMessage(_ context.Context, req BindRequest) error {
 		if rec.meta.MessageID == "" {
 			rec.meta.MessageID = req.MessageID
 		}
-		rec.meta.ExpiresAt = time.Time{}
+		applyBoundExpiry(&rec.meta, now, s.opts.RetentionTTL)
 		s.records[id] = rec
 	}
 	return nil
@@ -393,23 +428,32 @@ func (s *MemoryStore) Delete(_ context.Context, id string) error {
 	return nil
 }
 
-func (s *MemoryStore) CleanupOrphans(_ context.Context, now time.Time) (int, error) {
+func (s *MemoryStore) CleanupOrphans(ctx context.Context, now time.Time) (int, error) {
+	removed, _, err := s.CleanupOrphansWithBytes(ctx, now)
+	return removed, err
+}
+
+func (s *MemoryStore) CleanupOrphansWithBytes(_ context.Context, now time.Time) (int, int64, error) {
 	if now.IsZero() {
 		now = s.opts.Now()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	removed := 0
+	var freedBytes int64
 	for id, rec := range s.records {
 		if isExpiredAt(rec.meta, now, s.opts.RetentionTTL) {
-			delete(s.records, id)
 			if entry, ok := s.usage[id]; ok {
+				freedBytes += entry.bytes
 				removeUsageLocked(&s.totalBytes, s.perUploaderBytes, s.usage, id, entry)
+			} else {
+				freedBytes += metaChargedBytes(rec.meta)
 			}
+			delete(s.records, id)
 			removed++
 		}
 	}
-	return removed, nil
+	return removed, freedBytes, nil
 }
 
 // Stats returns privacy-safe aggregate storage counts and byte totals for MemoryStore.
@@ -726,16 +770,32 @@ func (s *LocalDiskStore) openBlobLocked(id, suffix string) (*os.File, error) {
 	return f, nil
 }
 
+// SetRetentionTTL updates the referenced attachment retention TTL safely at runtime.
+func (s *LocalDiskStore) SetRetentionTTL(ttl time.Duration) {
+	s.mu.Lock()
+	s.opts.RetentionTTL = ttl
+	s.mu.Unlock()
+}
+
+// RetentionTTL returns the current referenced attachment retention TTL.
+func (s *LocalDiskStore) RetentionTTL() time.Duration {
+	s.mu.RLock()
+	ttl := s.opts.RetentionTTL
+	s.mu.RUnlock()
+	return ttl
+}
+
 func (s *LocalDiskStore) GetMetadata(_ context.Context, id string) (Metadata, error) {
 	now := s.opts.Now()
 	s.mu.RLock()
 	meta, err := s.readMetaLocked(id)
+	retentionTTL := s.opts.RetentionTTL
 	s.mu.RUnlock()
 	if err != nil {
 		return Metadata{}, err
 	}
-	if isExpiredAt(meta, now, s.opts.RetentionTTL) {
-		return Metadata{}, ErrNotFound
+	if isExpiredAt(meta, now, retentionTTL) {
+		return Metadata{}, ErrExpired
 	}
 	return meta, nil
 }
@@ -753,7 +813,7 @@ func (s *LocalDiskStore) Open(_ context.Context, id string, variant Variant) (Me
 		return Metadata{}, nil, err
 	}
 	if isExpiredAt(meta, now, s.opts.RetentionTTL) {
-		return Metadata{}, nil, ErrNotFound
+		return Metadata{}, nil, ErrExpired
 	}
 	if variant == VariantThumb {
 		if meta.Encrypted {
@@ -819,7 +879,7 @@ func (s *LocalDiskStore) BindMessage(_ context.Context, req BindRequest) error {
 		if meta.MessageID == "" {
 			meta.MessageID = req.MessageID
 		}
-		meta.ExpiresAt = time.Time{}
+		applyBoundExpiry(&meta, now, s.opts.RetentionTTL)
 		encoded, err := json.Marshal(meta)
 		if err != nil {
 			return fmt.Errorf("marshal bound attachment metadata: %w", err)
@@ -838,8 +898,13 @@ func (s *LocalDiskStore) Delete(_ context.Context, id string) error {
 }
 
 func (s *LocalDiskStore) deleteLocked(id string) error {
+	_, err := s.deleteLockedWithBytes(id)
+	return err
+}
+
+func (s *LocalDiskStore) deleteLockedWithBytes(id string) (int64, error) {
 	if !IsValidID(id) {
-		return ErrInvalidID
+		return 0, ErrInvalidID
 	}
 	entry, hasUsage := s.usage[id]
 	if !hasUsage {
@@ -848,30 +913,45 @@ func (s *LocalDiskStore) deleteLocked(id string) error {
 			hasUsage = true
 		}
 	}
+	var freed int64
 	for _, suffix := range []string{".meta.json", ".orig", ".thumb"} {
 		shardedPath, err := s.safeShardedPath(id, suffix)
 		if err != nil {
-			return err
+			return 0, err
+		}
+		if fi, statErr := os.Stat(shardedPath); statErr == nil && suffix != ".meta.json" {
+			freed += fi.Size()
 		}
 		if err := os.Remove(shardedPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove attachment file %s: %w", filepath.Base(shardedPath), err)
+			return 0, fmt.Errorf("remove attachment file %s: %w", filepath.Base(shardedPath), err)
 		}
 		legacyPath, err := s.safeLegacyPath(id, suffix)
 		if err != nil {
-			return err
+			return 0, err
+		}
+		if fi, statErr := os.Stat(legacyPath); statErr == nil && suffix != ".meta.json" {
+			freed += fi.Size()
 		}
 		if err := os.Remove(legacyPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove attachment file %s: %w", filepath.Base(legacyPath), err)
+			return 0, fmt.Errorf("remove attachment file %s: %w", filepath.Base(legacyPath), err)
 		}
 	}
 	s.pruneEmptyShardDirs(id)
 	if hasUsage {
 		removeUsageLocked(&s.totalBytes, s.perUploaderBytes, s.usage, id, entry)
+		if freed == 0 && entry.bytes > 0 {
+			freed = entry.bytes
+		}
 	}
-	return nil
+	return freed, nil
 }
 
-func (s *LocalDiskStore) CleanupOrphans(_ context.Context, now time.Time) (int, error) {
+func (s *LocalDiskStore) CleanupOrphans(ctx context.Context, now time.Time) (int, error) {
+	removed, _, err := s.CleanupOrphansWithBytes(ctx, now)
+	return removed, err
+}
+
+func (s *LocalDiskStore) CleanupOrphansWithBytes(_ context.Context, now time.Time) (int, int64, error) {
 	if now.IsZero() {
 		now = s.opts.Now()
 	}
@@ -880,22 +960,24 @@ func (s *LocalDiskStore) CleanupOrphans(_ context.Context, now time.Time) (int, 
 
 	ids, err := s.listMetaIDsLocked()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	removed := 0
+	var freedBytes int64
 	for _, id := range ids {
 		meta, err := s.readMetaLocked(id)
 		if err != nil {
 			continue
 		}
 		if isExpiredAt(meta, now, s.opts.RetentionTTL) {
-			if err := s.deleteLocked(id); err == nil {
+			if freed, err := s.deleteLockedWithBytes(id); err == nil {
 				removed++
+				freedBytes += freed
 			}
 		}
 	}
 	s.pruneAllEmptyShardDirsLocked()
-	return removed, nil
+	return removed, freedBytes, nil
 }
 
 // Stats returns privacy-safe aggregate storage counts and byte totals for LocalDiskStore,
@@ -989,9 +1071,25 @@ func atomicWriteFile(path string, data []byte) error {
 
 // ObjectStore adapts any S3-compatible ObjectBackend to the AttachmentStore interface.
 type ObjectStore struct {
+	mu      sync.RWMutex
 	backend ObjectBackend
 	prefix  string
 	opts    StoreOptions
+}
+
+// SetRetentionTTL updates the referenced attachment retention TTL safely at runtime.
+func (s *ObjectStore) SetRetentionTTL(ttl time.Duration) {
+	s.mu.Lock()
+	s.opts.RetentionTTL = ttl
+	s.mu.Unlock()
+}
+
+// RetentionTTL returns the current referenced attachment retention TTL.
+func (s *ObjectStore) RetentionTTL() time.Duration {
+	s.mu.RLock()
+	ttl := s.opts.RetentionTTL
+	s.mu.RUnlock()
+	return ttl
 }
 
 // NewObjectStore wraps an S3-compatible ObjectBackend as an AttachmentStore.
@@ -1086,8 +1184,8 @@ func (s *ObjectStore) GetMetadata(ctx context.Context, id string) (Metadata, err
 	if err != nil {
 		return Metadata{}, err
 	}
-	if isExpiredAt(meta, s.opts.Now(), s.opts.RetentionTTL) {
-		return Metadata{}, ErrNotFound
+	if isExpiredAt(meta, s.opts.Now(), s.RetentionTTL()) {
+		return Metadata{}, ErrExpired
 	}
 	return meta, nil
 }
@@ -1117,12 +1215,13 @@ func (s *ObjectStore) Open(ctx context.Context, id string, variant Variant) (Met
 
 func (s *ObjectStore) ValidateForMessage(ctx context.Context, req BindRequest) error {
 	now := s.opts.Now()
+	retentionTTL := s.RetentionTTL()
 	for _, id := range req.AttachmentIDs {
 		meta, err := s.loadMeta(ctx, id)
 		if err != nil {
 			return err
 		}
-		if err := validateBindCompatibility(meta, req, now, s.opts.RetentionTTL); err != nil {
+		if err := validateBindCompatibility(meta, req, now, retentionTTL); err != nil {
 			return err
 		}
 	}
@@ -1131,13 +1230,14 @@ func (s *ObjectStore) ValidateForMessage(ctx context.Context, req BindRequest) e
 
 func (s *ObjectStore) BindMessage(ctx context.Context, req BindRequest) error {
 	now := s.opts.Now()
+	retentionTTL := s.RetentionTTL()
 	metas := make([]Metadata, 0, len(req.AttachmentIDs))
 	for _, id := range req.AttachmentIDs {
 		meta, err := s.loadMeta(ctx, id)
 		if err != nil {
 			return err
 		}
-		if err := validateBindCompatibility(meta, req, now, s.opts.RetentionTTL); err != nil {
+		if err := validateBindCompatibility(meta, req, now, retentionTTL); err != nil {
 			return err
 		}
 		metas = append(metas, meta)
@@ -1150,7 +1250,7 @@ func (s *ObjectStore) BindMessage(ctx context.Context, req BindRequest) error {
 		if meta.MessageID == "" {
 			meta.MessageID = req.MessageID
 		}
-		meta.ExpiresAt = time.Time{}
+		applyBoundExpiry(&meta, now, retentionTTL)
 		metaKey, _ := s.objectKey(meta.ID, ".meta.json")
 		encoded, err := json.Marshal(meta)
 		if err != nil {
@@ -1177,14 +1277,21 @@ func (s *ObjectStore) Delete(ctx context.Context, id string) error {
 }
 
 func (s *ObjectStore) CleanupOrphans(ctx context.Context, now time.Time) (int, error) {
+	removed, _, err := s.CleanupOrphansWithBytes(ctx, now)
+	return removed, err
+}
+
+func (s *ObjectStore) CleanupOrphansWithBytes(ctx context.Context, now time.Time) (int, int64, error) {
 	if now.IsZero() {
 		now = s.opts.Now()
 	}
+	retentionTTL := s.RetentionTTL()
 	keys, err := s.backend.ListKeys(ctx, s.prefix)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	removed := 0
+	var freedBytes int64
 	for _, key := range keys {
 		if !strings.HasSuffix(key, ".meta.json") {
 			continue
@@ -1198,13 +1305,14 @@ func (s *ObjectStore) CleanupOrphans(ctx context.Context, now time.Time) (int, e
 		if err != nil {
 			continue
 		}
-		if isExpiredAt(meta, now, s.opts.RetentionTTL) {
+		if isExpiredAt(meta, now, retentionTTL) {
 			if err := s.Delete(ctx, id); err == nil {
 				removed++
+				freedBytes += metaChargedBytes(meta)
 			}
 		}
 	}
-	return removed, nil
+	return removed, freedBytes, nil
 }
 
 // Stats returns privacy-safe aggregate storage counts and byte totals for ObjectStore.
@@ -1213,6 +1321,7 @@ func (s *ObjectStore) Stats(ctx context.Context) (Stats, error) {
 		return Stats{}, err
 	}
 	now := s.opts.Now()
+	retentionTTL := s.RetentionTTL()
 	stats := newEmptyStats("s3", s.opts)
 
 	keys, err := s.backend.ListKeys(ctx, s.prefix)
@@ -1241,7 +1350,7 @@ func (s *ObjectStore) Stats(ctx context.Context) (Stats, error) {
 		if err != nil {
 			continue
 		}
-		if isExpiredAt(meta, now, s.opts.RetentionTTL) {
+		if isExpiredAt(meta, now, retentionTTL) {
 			continue
 		}
 		accumulateMetaStats(&stats, meta, false)
@@ -1255,6 +1364,15 @@ type Cleaner struct {
 	interval time.Duration
 	now      func() time.Time
 	logger   *slog.Logger
+	onSweep  func(removed int, freedBytes int64, sweptAt time.Time)
+}
+
+// SetOnSweep registers an optional callback invoked after each successful sweep pass.
+func (c *Cleaner) SetOnSweep(fn func(removed int, freedBytes int64, sweptAt time.Time)) {
+	if c == nil {
+		return
+	}
+	c.onSweep = fn
 }
 
 // NewCleaner creates a background orphan attachment cleaner.
@@ -1278,13 +1396,26 @@ func (c *Cleaner) Sweep(ctx context.Context) int {
 	if c == nil || c.store == nil {
 		return 0
 	}
-	removed, err := c.store.CleanupOrphans(ctx, c.now())
+	sweptAt := c.now().UTC()
+	var (
+		removed    int
+		freedBytes int64
+		err        error
+	)
+	if bc, ok := c.store.(SweepBytesCleaner); ok {
+		removed, freedBytes, err = bc.CleanupOrphansWithBytes(ctx, sweptAt)
+	} else {
+		removed, err = c.store.CleanupOrphans(ctx, sweptAt)
+	}
 	if err != nil {
-		c.logger.Warn("attachment orphan cleanup sweep failed", "error", err)
+		c.logger.Warn("attachment cleanup sweep failed", "error", "attachment cleanup error")
 		return 0
 	}
 	if removed > 0 {
-		c.logger.Info("attachment orphan cleanup removed expired uploads", "removed", removed)
+		c.logger.Info("attachment cleanup sweep removed expired attachments", "purged_attachments", removed, "freed_bytes", freedBytes)
+	}
+	if c.onSweep != nil {
+		c.onSweep(removed, freedBytes, sweptAt)
 	}
 	return removed
 }

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 type adminStringField struct {
@@ -34,58 +35,73 @@ type adminSecretField struct {
 }
 
 type adminConfigResponse struct {
-	ServerName                  adminStringField  `json:"server_name"`
-	ServerVersion               adminStringField  `json:"server_version"`
-	ProtocolVersion             adminStringField  `json:"protocol_version"`
-	ListenAddr                  adminStringField  `json:"listen_addr"`
-	DataPath                    adminStringField  `json:"data_path"`
-	DBDriver                    adminStringField  `json:"db_driver"`
-	DBDSN                       adminSecretField  `json:"db_dsn"`
-	TokenTTLSeconds             adminIntField     `json:"token_ttl_seconds"`
-	IdentityConflictPolicy      adminStringField  `json:"identity_conflict_policy"`
-	ShutdownTimeoutSeconds      adminIntField     `json:"shutdown_timeout_seconds"`
-	LiveKitURL                  adminStringField  `json:"livekit_url"`
-	LiveKitAPIKey               adminSecretField  `json:"livekit_api_key"`
-	LiveKitAPISecret            adminSecretField  `json:"livekit_api_secret"`
-	LiveKitRPCTimeoutSeconds    adminIntField     `json:"livekit_rpc_timeout_seconds"`
-	LiveKitRPCMaxAttempts       adminIntField     `json:"livekit_rpc_max_attempts"`
-	LiveKitRPCRetryBaseMS       adminIntField     `json:"livekit_rpc_retry_base_ms"`
-	LiveKitRPCRetryMaxMS        adminIntField     `json:"livekit_rpc_retry_max_ms"`
-	MCPEnabled                  adminBoolField    `json:"mcp_enabled"`
-	MCPPath                     adminStringField  `json:"mcp_path"`
-	MCPAllowDebugTools          adminBoolField    `json:"mcp_allow_debug_tools"`
-	MCPAllowAdminTools          adminBoolField    `json:"mcp_allow_admin_tools"`
-	MCPAuthToken                adminSecretField  `json:"mcp_auth_token"`
-	AdminEnabled                adminBoolField    `json:"admin_enabled"`
-	AdminListenAddr             adminStringField  `json:"admin_listen_addr"`
-	AdminMountPath              adminStringField  `json:"admin_mount_path"`
-	AdminCookieSecure           adminBoolField    `json:"admin_cookie_secure"`
-	AdminBootstrapToken         adminSecretField  `json:"admin_bootstrap_token"`
-	MetricsAddr                 adminStringField  `json:"metrics_addr"`
-	RedisAddr                   adminStringField  `json:"redis_addr"`
-	ServerLoopbackEnabled       adminBoolField    `json:"server_loopback_enabled"`
-	PublicStatsEnabled          adminBoolField    `json:"public_stats_enabled"`
-	AuthMode                    adminStringField  `json:"auth_mode"`
-	InstancePassphraseHash      adminSecretField  `json:"instance_passphrase_hash"`
-	AuthAccessTokenTTLSecs      adminIntField     `json:"auth_access_token_ttl_seconds"`
-	AuthRefreshTokenTTLSecs     adminIntField     `json:"auth_refresh_token_ttl_seconds"`
-	AuthAllowLocalAccounts      adminBoolField    `json:"auth_allow_local_accounts"`
-	TrustedProxies              adminStringsField `json:"trusted_proxies"`
-	AttachmentBackend           adminStringField  `json:"attachment_backend"`
-	AttachmentS3Bucket          adminStringField  `json:"attachment_s3_bucket"`
-	AttachmentS3Region          adminStringField  `json:"attachment_s3_region"`
-	AttachmentS3Prefix          adminStringField  `json:"attachment_s3_prefix"`
-	AttachmentS3Endpoint        adminStringField  `json:"attachment_s3_endpoint"`
-	AttachmentS3PathStyle       adminBoolField    `json:"attachment_s3_path_style"`
-	AttachmentS3AccessKeyID     adminSecretField  `json:"attachment_s3_access_key_id"`
-	AttachmentS3SecretAccessKey adminSecretField  `json:"attachment_s3_secret_access_key"`
-	IngressPublicWHIPURL        adminStringField  `json:"ingress_public_whip_url"`
-	LiveMaxConcurrentStreams    adminIntField     `json:"live_max_concurrent_streams"`
-	LiveWHIPIdleTTLSeconds      adminIntField     `json:"live_whip_idle_ttl_seconds"`
+	ServerName                       adminStringField  `json:"server_name"`
+	ServerVersion                    adminStringField  `json:"server_version"`
+	ProtocolVersion                  adminStringField  `json:"protocol_version"`
+	ListenAddr                       adminStringField  `json:"listen_addr"`
+	DataPath                         adminStringField  `json:"data_path"`
+	DBDriver                         adminStringField  `json:"db_driver"`
+	DBDSN                            adminSecretField  `json:"db_dsn"`
+	TokenTTLSeconds                  adminIntField     `json:"token_ttl_seconds"`
+	IdentityConflictPolicy           adminStringField  `json:"identity_conflict_policy"`
+	ShutdownTimeoutSeconds           adminIntField     `json:"shutdown_timeout_seconds"`
+	LiveKitURL                       adminStringField  `json:"livekit_url"`
+	LiveKitAPIKey                    adminSecretField  `json:"livekit_api_key"`
+	LiveKitAPISecret                 adminSecretField  `json:"livekit_api_secret"`
+	LiveKitRPCTimeoutSeconds         adminIntField     `json:"livekit_rpc_timeout_seconds"`
+	LiveKitRPCMaxAttempts            adminIntField     `json:"livekit_rpc_max_attempts"`
+	LiveKitRPCRetryBaseMS            adminIntField     `json:"livekit_rpc_retry_base_ms"`
+	LiveKitRPCRetryMaxMS             adminIntField     `json:"livekit_rpc_retry_max_ms"`
+	MCPEnabled                       adminBoolField    `json:"mcp_enabled"`
+	MCPPath                          adminStringField  `json:"mcp_path"`
+	MCPAllowDebugTools               adminBoolField    `json:"mcp_allow_debug_tools"`
+	MCPAllowAdminTools               adminBoolField    `json:"mcp_allow_admin_tools"`
+	MCPAuthToken                     adminSecretField  `json:"mcp_auth_token"`
+	AdminEnabled                     adminBoolField    `json:"admin_enabled"`
+	AdminListenAddr                  adminStringField  `json:"admin_listen_addr"`
+	AdminMountPath                   adminStringField  `json:"admin_mount_path"`
+	AdminCookieSecure                adminBoolField    `json:"admin_cookie_secure"`
+	AdminBootstrapToken              adminSecretField  `json:"admin_bootstrap_token"`
+	MetricsAddr                      adminStringField  `json:"metrics_addr"`
+	RedisAddr                        adminStringField  `json:"redis_addr"`
+	ServerLoopbackEnabled            adminBoolField    `json:"server_loopback_enabled"`
+	PublicStatsEnabled               adminBoolField    `json:"public_stats_enabled"`
+	AuthMode                         adminStringField  `json:"auth_mode"`
+	InstancePassphraseHash           adminSecretField  `json:"instance_passphrase_hash"`
+	AuthAccessTokenTTLSecs           adminIntField     `json:"auth_access_token_ttl_seconds"`
+	AuthRefreshTokenTTLSecs          adminIntField     `json:"auth_refresh_token_ttl_seconds"`
+	AuthAllowLocalAccounts           adminBoolField    `json:"auth_allow_local_accounts"`
+	TrustedProxies                   adminStringsField `json:"trusted_proxies"`
+	AttachmentBackend                adminStringField  `json:"attachment_backend"`
+	AttachmentS3Bucket               adminStringField  `json:"attachment_s3_bucket"`
+	AttachmentS3Region               adminStringField  `json:"attachment_s3_region"`
+	AttachmentS3Prefix               adminStringField  `json:"attachment_s3_prefix"`
+	AttachmentS3Endpoint             adminStringField  `json:"attachment_s3_endpoint"`
+	AttachmentS3PathStyle            adminBoolField    `json:"attachment_s3_path_style"`
+	AttachmentS3AccessKeyID          adminSecretField  `json:"attachment_s3_access_key_id"`
+	AttachmentS3SecretAccessKey      adminSecretField  `json:"attachment_s3_secret_access_key"`
+	IngressPublicWHIPURL             adminStringField  `json:"ingress_public_whip_url"`
+	LiveMaxConcurrentStreams         adminIntField     `json:"live_max_concurrent_streams"`
+	LiveWHIPIdleTTLSeconds           adminIntField     `json:"live_whip_idle_ttl_seconds"`
+	MessageRetentionTTLSeconds       adminIntField     `json:"message_retention_ttl_seconds"`
+	AttachmentRetentionTTLSeconds    adminIntField     `json:"attachment_retention_ttl_seconds"`
+	RetentionMaxTTLSeconds           adminIntField     `json:"retention_max_ttl_seconds"`
+	MessageCleanupIntervalSeconds    adminIntField     `json:"message_cleanup_interval_seconds"`
+	AttachmentCleanupIntervalSeconds adminIntField     `json:"attachment_cleanup_interval_seconds"`
 }
 
-func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfg
+	effectiveRetention, retErr := s.resolveEffectiveRetention(r.Context())
+	if retErr != nil {
+		effectiveRetention = resolvedRetentionPolicy{
+			msgTTL:    s.defaultMessageRetentionTTL(),
+			attTTL:    s.defaultAttachmentRetentionTTL(),
+			maxTTL:    s.retentionMaxTTL(),
+			msgSource: cfg.FieldSource("MUMBO_MESSAGE_RETENTION_TTL"),
+			attSource: cfg.FieldSource("MUMBO_ATTACHMENT_RETENTION_TTL"),
+		}
+	}
 
 	proxies := make([]string, 0, len(cfg.TrustedProxies))
 	for _, p := range cfg.TrustedProxies {
@@ -312,6 +328,26 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
 		LiveWHIPIdleTTLSeconds: adminIntField{
 			Value:  int64(cfg.LiveWHIPIdleTTL.Seconds()),
 			Source: cfg.FieldSource("MUMBO_LIVE_WHIP_IDLE_TTL"),
+		},
+		MessageRetentionTTLSeconds: adminIntField{
+			Value:  int64(effectiveRetention.msgTTL / time.Second),
+			Source: effectiveRetention.msgSource,
+		},
+		AttachmentRetentionTTLSeconds: adminIntField{
+			Value:  int64(effectiveRetention.attTTL / time.Second),
+			Source: effectiveRetention.attSource,
+		},
+		RetentionMaxTTLSeconds: adminIntField{
+			Value:  int64(effectiveRetention.maxTTL / time.Second),
+			Source: cfg.FieldSource("MUMBO_RETENTION_MAX_TTL"),
+		},
+		MessageCleanupIntervalSeconds: adminIntField{
+			Value:  int64(cfg.MessageCleanupInterval / time.Second),
+			Source: cfg.FieldSource("MUMBO_MESSAGE_CLEANUP_INTERVAL"),
+		},
+		AttachmentCleanupIntervalSeconds: adminIntField{
+			Value:  int64(cfg.AttachmentCleanupInterval / time.Second),
+			Source: cfg.FieldSource("MUMBO_ATTACHMENT_CLEANUP_INTERVAL"),
 		},
 	})
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 	"github.com/HOTXIANG/mumbo/server/internal/profile"
 	"github.com/HOTXIANG/mumbo/server/internal/rbac"
+	"github.com/HOTXIANG/mumbo/server/internal/retention"
 	"github.com/HOTXIANG/mumbo/server/internal/users"
 )
 
@@ -47,6 +48,8 @@ type Server struct {
 	profiles                profile.ProfileStore
 	avatars                 profile.AvatarStorage
 	attachments             attachments.Store
+	retention               retention.Store
+	retentionCoord          *retention.Coordinator
 	minter                  livekit.TokenMinter
 	webhooks                livekit.WebhookVerifier
 	rooms                   livekit.RoomManager
@@ -355,9 +358,25 @@ func NewHandlerWithOptions(
 	if s.attachments == nil {
 		s.attachments = attachments.NewMemoryStore(attachments.StoreOptions{
 			OrphanTTL:        cfg.AttachmentOrphanTTL,
-			RetentionTTL:     cfg.AttachmentRetentionTTL,
+			RetentionTTL:     s.defaultAttachmentRetentionTTL(),
 			MaxTotalBytes:    cfg.AttachmentMaxTotalBytes,
 			MaxUploaderBytes: cfg.AttachmentMaxUploaderBytes,
+		})
+	}
+	if s.retention == nil {
+		s.retention = retention.NewMemoryStore(retention.StoreOptions{
+			MaxTTL: s.retentionMaxTTL(),
+			Logger: logger,
+		})
+	}
+	if s.retentionCoord == nil {
+		s.retentionCoord = retention.NewCoordinator(retention.CoordinatorOptions{
+			Messages:               s.messages,
+			Attachments:            s.attachments,
+			MessageRetentionTTL:    s.defaultMessageRetentionTTL(),
+			AttachmentRetentionTTL: s.defaultAttachmentRetentionTTL(),
+			MaxTTL:                 s.retentionMaxTTL(),
+			Logger:                 logger,
 		})
 	}
 	if s.acl == nil {
@@ -592,14 +611,15 @@ type healthResponse struct {
 }
 
 type serverInfoResponse struct {
-	Name                  string `json:"name"`
-	Version               string `json:"version"`
-	ProtocolVersion       string `json:"protocol_version"`
-	LiveKitURL            string `json:"livekit_url"`
-	RootChannelID         string `json:"root_channel_id"`
-	ChannelCount          int    `json:"channel_count"`
-	MCPEndpoint           string `json:"mcp_endpoint,omitempty"`
-	ServerLoopbackEnabled bool   `json:"server_loopback_enabled"`
+	Name                  string               `json:"name"`
+	Version               string               `json:"version"`
+	ProtocolVersion       string               `json:"protocol_version"`
+	LiveKitURL            string               `json:"livekit_url"`
+	RootChannelID         string               `json:"root_channel_id"`
+	ChannelCount          int                  `json:"channel_count"`
+	MCPEndpoint           string               `json:"mcp_endpoint,omitempty"`
+	ServerLoopbackEnabled bool                 `json:"server_loopback_enabled"`
+	RetentionPolicy       *retentionPolicyInfo `json:"retention_policy,omitempty"`
 }
 
 type publicStatusResponse struct {
@@ -675,12 +695,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, healthResponse{Status: "ok"})
 }
 
-func (s *Server) handleServerInfo(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleServerInfo(w http.ResponseWriter, r *http.Request) {
 	mcpEndpoint := ""
 	if s.cfg.MCPEnabled {
 		mcpEndpoint = s.cfg.MCPPath
 		if strings.TrimSpace(mcpEndpoint) == "" {
 			mcpEndpoint = config.DefaultMCPPath
+		}
+	}
+	var retPolicy *retentionPolicyInfo
+	if resolved, err := s.resolveEffectiveRetention(r.Context()); err == nil {
+		retPolicy = &retentionPolicyInfo{
+			MessageRetentionSeconds:    int64(resolved.msgTTL / time.Second),
+			AttachmentRetentionSeconds: int64(resolved.attTTL / time.Second),
+			MaxRetentionSeconds:        int64(resolved.maxTTL / time.Second),
 		}
 	}
 	writeJSON(w, http.StatusOK, serverInfoResponse{
@@ -692,6 +720,7 @@ func (s *Server) handleServerInfo(w http.ResponseWriter, _ *http.Request) {
 		ChannelCount:          s.channels.Count(),
 		MCPEndpoint:           mcpEndpoint,
 		ServerLoopbackEnabled: s.cfg.ServerLoopbackEnabled,
+		RetentionPolicy:       retPolicy,
 	})
 }
 

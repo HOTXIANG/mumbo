@@ -132,7 +132,9 @@ func (s *Server) handleAdminDeleteAttachment(w http.ResponseWriter, r *http.Requ
 		switch {
 		case errors.Is(err, attachments.ErrInvalidID):
 			writeError(w, http.StatusBadRequest, "invalid_attachment_id", "invalid attachment id")
-		case errors.Is(err, attachments.ErrNotFound), errors.Is(err, attachments.ErrExpired):
+		case errors.Is(err, attachments.ErrExpired):
+			writeError(w, http.StatusGone, "attachment_expired", "attachment has expired")
+		case errors.Is(err, attachments.ErrNotFound):
 			writeError(w, http.StatusNotFound, "attachment_not_found", "attachment not found")
 		default:
 			s.logger.Error("failed to read attachment metadata for admin takedown", "attachment_id", id)

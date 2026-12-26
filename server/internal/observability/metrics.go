@@ -97,6 +97,8 @@ var allowedRouteTemplates = map[string]struct{}{
 	"/api/v1/admin/ingress":                           {},
 	"/api/v1/admin/ingress/{ingressID}":               {},
 	"/api/v1/admin/live":                              {},
+	"/api/v1/admin/retention":                         {},
+	"/api/v1/admin/retention/sweep":                   {},
 	"/api/v1/admin/users/{id}/bio":                    {},
 	"/api/v1/admin/attachments/stats":                 {},
 	"/api/v1/admin/attachments/{id}":                  {},

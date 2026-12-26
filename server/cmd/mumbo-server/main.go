@@ -32,6 +32,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 	"github.com/HOTXIANG/mumbo/server/internal/profile"
 	"github.com/HOTXIANG/mumbo/server/internal/rbac"
+	"github.com/HOTXIANG/mumbo/server/internal/retention"
 	"github.com/HOTXIANG/mumbo/server/internal/storage/migrate"
 	"github.com/HOTXIANG/mumbo/server/internal/storage/postgres"
 	"github.com/HOTXIANG/mumbo/server/internal/storage/sqlite"
@@ -78,6 +79,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	var (
 		store             *channel.Store
 		messageStore      message.MessageStore
+		retentionStore    retention.Store
 		policyStore       policy.Store
 		aclStore          acl.Store
 		auditStore        audit.Store
@@ -129,6 +131,10 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			return err
 		}
 		messageStore = bundle.MessageStore()
+		retentionStore = bundle.RetentionStore(retention.StoreOptions{
+			MaxTTL: cfg.RetentionMaxTTL,
+			Logger: logger,
+		})
 		policyStore = bundle.PolicyStore()
 		aclStore = bundle.ACLStore()
 		sqlAuditStore := bundle.AuditStore()
@@ -168,6 +174,25 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		} else {
 			messageStore = message.NewMemoryStore()
 			logger.Info("message persistence disabled; using in-memory store")
+		}
+
+		if cfg.DataPath != "" {
+			retentionPath := filepath.Join(filepath.Dir(cfg.DataPath), "retention.json")
+			jsonRetention, err := retention.NewJSONFileStore(retentionPath, retention.StoreOptions{
+				MaxTTL: cfg.RetentionMaxTTL,
+				Logger: logger,
+			})
+			if err != nil {
+				return err
+			}
+			retentionStore = jsonRetention
+			logger.Info("retention policy persistence enabled", "retention_path", retentionPath)
+		} else {
+			retentionStore = retention.NewMemoryStore(retention.StoreOptions{
+				MaxTTL: cfg.RetentionMaxTTL,
+				Logger: logger,
+			})
+			logger.Info("retention policy persistence disabled; using in-memory store")
 		}
 
 		if cfg.PolicyPath != "" {
@@ -249,10 +274,25 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		avatarStorage = profile.NewMemoryAvatarStorage(cfg.AvatarMaxBytes)
 		logger.Info("avatar file storage disabled; using in-memory storage", "max_bytes", cfg.AvatarMaxBytes)
 	}
+	effectiveMsgRetentionTTL := cfg.MessageRetentionTTL
+	effectiveAttRetentionTTL := cfg.AttachmentRetentionTTL
+	if retentionStore != nil {
+		if persistedPolicy, found, err := retentionStore.Get(context.Background()); err != nil {
+			return err
+		} else if found {
+			effectiveMsgRetentionTTL = persistedPolicy.MessageRetentionTTL
+			effectiveAttRetentionTTL = persistedPolicy.AttachmentRetentionTTL
+			logger.Info("loaded persisted retention policy",
+				"message_retention_seconds", int64(effectiveMsgRetentionTTL/time.Second),
+				"attachment_retention_seconds", int64(effectiveAttRetentionTTL/time.Second),
+			)
+		}
+	}
+
 	var attachmentStore attachments.Store
 	attachmentOpts := attachments.StoreOptions{
 		OrphanTTL:        cfg.AttachmentOrphanTTL,
-		RetentionTTL:     cfg.AttachmentRetentionTTL,
+		RetentionTTL:     effectiveAttRetentionTTL,
 		MaxTotalBytes:    cfg.AttachmentMaxTotalBytes,
 		MaxUploaderBytes: cfg.AttachmentMaxUploaderBytes,
 	}
@@ -418,8 +458,39 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		logger.Info("temporary channel reaper disabled")
 	}
 
+	retentionCoord := retention.NewCoordinator(retention.CoordinatorOptions{
+		Messages:               messageStore,
+		Attachments:            attachmentStore,
+		MessageRetentionTTL:    effectiveMsgRetentionTTL,
+		AttachmentRetentionTTL: effectiveAttRetentionTTL,
+		MaxTTL:                 cfg.RetentionMaxTTL,
+		Logger:                 logger,
+	})
+
+	if cfg.MessageCleanupInterval > 0 {
+		msgSweepCtx, cancelMsgSweep := context.WithCancel(ctx)
+		msgSweepDone := make(chan struct{})
+		go func() {
+			defer close(msgSweepDone)
+			retentionCoord.RunMessageSweeper(msgSweepCtx, cfg.MessageCleanupInterval)
+		}()
+		defer func() {
+			cancelMsgSweep()
+			<-msgSweepDone
+		}()
+		logger.Info("message retention sweeper enabled",
+			"interval", cfg.MessageCleanupInterval.String(),
+			"retention_ttl", effectiveMsgRetentionTTL.String(),
+		)
+	} else {
+		logger.Info("message retention sweeper disabled")
+	}
+
 	if cfg.AttachmentCleanupInterval > 0 {
 		attachmentCleaner := attachments.NewCleaner(attachmentStore, cfg.AttachmentCleanupInterval, logger)
+		attachmentCleaner.SetOnSweep(func(removed int, freedBytes int64, sweptAt time.Time) {
+			retentionCoord.RecordAttachmentSweep(removed, freedBytes, sweptAt)
+		})
 		cleanerCtx, cancelCleaner := context.WithCancel(ctx)
 		cleanerDone := make(chan struct{})
 		go func() {
@@ -430,9 +501,10 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			cancelCleaner()
 			<-cleanerDone
 		}()
-		logger.Info("attachment orphan cleaner enabled",
+		logger.Info("attachment retention cleaner enabled",
 			"interval", cfg.AttachmentCleanupInterval.String(),
 			"orphan_ttl", cfg.AttachmentOrphanTTL.String(),
+			"retention_ttl", effectiveAttRetentionTTL.String(),
 		)
 	}
 
@@ -548,6 +620,8 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithProfileStore(profileStore),
 		api.WithAvatarStorage(avatarStorage),
 		api.WithAttachmentStore(attachmentStore),
+		api.WithRetentionStore(retentionStore),
+		api.WithRetentionCoordinator(retentionCoord),
 		api.WithTokenMinter(minter),
 		api.WithRoomManager(roomManager),
 		api.WithAgentDispatcher(roomManager),

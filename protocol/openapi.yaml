@@ -1934,7 +1934,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
-          description: Attachment not found or expired (`attachment_not_found`), or requested variant unavailable for encrypted attachment (`variant_unavailable`)
+          description: Attachment not found after deletion/purge (`attachment_not_found`), or requested variant unavailable for encrypted attachment (`variant_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "410":
+          description: Attachment has expired past its orphan or retention TTL (`attachment_expired`) and has not yet been purged
           content:
             application/json:
               schema:
@@ -5608,11 +5614,135 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
-          description: Attachment not found or already expired
+          description: Attachment not found after deletion/purge (`attachment_not_found`)
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "410":
+          description: Attachment has expired past its orphan or retention TTL (`attachment_expired`) and has not yet been purged
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/retention:
+    get:
+      tags: [admin]
+      operationId: getAdminRetention
+      summary: Get effective message and attachment retention policy
+      description: |
+        Requires `viewer` role or higher. Returns the active retention TTLs,
+        hard floor/ceiling bounds, cleanup intervals, source metadata, and
+        the most recent aggregate sweep summary (`last_sweep`, nullable until
+        the first sweep completes).
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Effective retention policy and last sweep summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminRetentionResponse"
+        "401":
+          description: Missing or invalid admin credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+    patch:
+      tags: [admin]
+      operationId: patchAdminRetention
+      summary: Update message and/or attachment retention TTLs
+      description: |
+        Requires `admin` role and CSRF validation on cookie sessions. Rejects
+        `0`, negative values, values below `min_retention_seconds` (`3600`),
+        or values above `max_retention_seconds` with `400 invalid_retention_ttl`.
+        Persists the updated policy, propagates the new attachment TTL live to
+        the active attachment store, and records a redacted `admin.retention.update`
+        audit entry.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminRetentionPatchRequest"
+      responses:
+        "200":
+          description: Updated effective retention policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminRetentionResponse"
+        "400":
+          description: Invalid retention TTL (`invalid_retention_ttl`) or malformed JSON body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid admin credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role or CSRF failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+
+  /api/v1/admin/retention/sweep:
+    post:
+      tags: [admin]
+      operationId: runAdminRetentionSweep
+      summary: Trigger an immediate message and attachment retention sweep
+      description: |
+        Requires `admin` role and CSRF validation on cookie sessions. Executes
+        an immediate retention prune across expired messages (channel, tree,
+        and direct) and expired attachments, updates `last_sweep`, records a
+        redacted `admin.retention.sweep` audit entry with aggregate counts/bytes
+        only, and returns the sweep summary.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Aggregate retention sweep result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminRetentionSweepResponse"
+        "401":
+          description: Missing or invalid admin credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role or CSRF failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
 
   /api/v1/auth/session:
     post:
@@ -5987,6 +6117,29 @@ components:
         server_loopback_enabled:
           type: boolean
           description: Whether private server audio loopback sessions (`POST /api/v1/loopback/session`) are enabled.
+        retention_policy:
+          $ref: "#/components/schemas/RetentionPolicyInfo"
+
+    RetentionPolicyInfo:
+      type: object
+      additionalProperties: false
+      required:
+        - message_retention_seconds
+        - attachment_retention_seconds
+        - max_retention_seconds
+      properties:
+        message_retention_seconds:
+          type: integer
+          format: int64
+          minimum: 3600
+        attachment_retention_seconds:
+          type: integer
+          format: int64
+          minimum: 3600
+        max_retention_seconds:
+          type: integer
+          format: int64
+          minimum: 3600
 
     E2EEMode:
       type: string
@@ -6998,6 +7151,16 @@ components:
         live_max_concurrent_streams:
           $ref: "#/components/schemas/AdminIntField"
         live_whip_idle_ttl_seconds:
+          $ref: "#/components/schemas/AdminIntField"
+        message_retention_ttl_seconds:
+          $ref: "#/components/schemas/AdminIntField"
+        attachment_retention_ttl_seconds:
+          $ref: "#/components/schemas/AdminIntField"
+        retention_max_ttl_seconds:
+          $ref: "#/components/schemas/AdminIntField"
+        message_cleanup_interval_seconds:
+          $ref: "#/components/schemas/AdminIntField"
+        attachment_cleanup_interval_seconds:
           $ref: "#/components/schemas/AdminIntField"
 
     PublicStatusResponse:
@@ -9957,6 +10120,93 @@ components:
           pattern: "^att_[0-9a-f]{32}$"
         deleted:
           type: boolean
+
+    AdminRetentionSweepResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - purged_messages
+        - purged_attachments
+        - freed_bytes
+        - swept_at
+      properties:
+        purged_messages:
+          type: integer
+          minimum: 0
+        purged_attachments:
+          type: integer
+          minimum: 0
+        freed_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        swept_at:
+          type: string
+          format: date-time
+
+    AdminRetentionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - message_retention_seconds
+        - attachment_retention_seconds
+        - min_retention_seconds
+        - max_retention_seconds
+        - message_cleanup_interval_seconds
+        - attachment_cleanup_interval_seconds
+        - source
+        - last_sweep
+      properties:
+        message_retention_seconds:
+          type: integer
+          format: int64
+          minimum: 3600
+        attachment_retention_seconds:
+          type: integer
+          format: int64
+          minimum: 3600
+        min_retention_seconds:
+          type: integer
+          format: int64
+          minimum: 3600
+        max_retention_seconds:
+          type: integer
+          format: int64
+          minimum: 3600
+        message_cleanup_interval_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+        attachment_cleanup_interval_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+        source:
+          type: string
+          enum: [default, env, persisted, admin]
+        updated_at:
+          type: string
+          format: date-time
+        updated_by:
+          type: string
+        last_sweep:
+          oneOf:
+            - $ref: "#/components/schemas/AdminRetentionSweepResponse"
+            - type: "null"
+
+    AdminRetentionPatchRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        message_retention_seconds:
+          type: integer
+          format: int64
+          minimum: 3600
+        attachment_retention_seconds:
+          type: integer
+          format: int64
+          minimum: 3600
 
     AuthIdentityProvider:
       type: string
