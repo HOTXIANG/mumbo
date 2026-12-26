@@ -285,6 +285,124 @@ public struct MumboAudioHealthSnapshot: Equatable, Sendable {
 /// Abstraction boundary between Mumbo's SwiftUI client and the underlying voice transport.
 /// `LiveKitVoiceTransport` (in `MumboLiveKit`) conforms to this protocol using `livekit/client-sdk-swift`,
 /// while unit tests and SwiftUI previews use `MockVoiceTransport` offline.
+/// Privacy-safe monotonic per-phase timing breakdown for a cold connect or warm channel switch.
+/// Intentionally contains zero tokens, JWTs, secrets, participant identities, passwords, or URLs.
+public struct MumboJoinTimingSnapshot: Codable, Equatable, Sendable {
+    public let mode: String
+    public let alwaysPreparedAction: String
+    public let serverConnectMs: Double
+    public let tokenMintMs: Double
+    public let micPermissionMs: Double
+    public let audioPrepareMs: Double
+    public let roomConnectMs: Double
+    public let audioSubscribeMs: Double
+    public let micPublishMs: Double
+    public let timeToEnterMs: Double
+    public let totalReadyMs: Double
+    public let serverTimingACLMs: Double?
+    public let serverTimingConflictMs: Double?
+    public let serverTimingMintMs: Double?
+    public let reusedCaptureOptions: Bool
+    public let skippedRackAttach: Bool
+    public let skippedNCAttach: Bool
+
+    public init(
+        mode: String,
+        alwaysPreparedAction: String,
+        serverConnectMs: Double = 0,
+        tokenMintMs: Double = 0,
+        micPermissionMs: Double = 0,
+        audioPrepareMs: Double = 0,
+        roomConnectMs: Double = 0,
+        audioSubscribeMs: Double = 0,
+        micPublishMs: Double = 0,
+        timeToEnterMs: Double = 0,
+        totalReadyMs: Double = 0,
+        serverTimingACLMs: Double? = nil,
+        serverTimingConflictMs: Double? = nil,
+        serverTimingMintMs: Double? = nil,
+        reusedCaptureOptions: Bool = false,
+        skippedRackAttach: Bool = false,
+        skippedNCAttach: Bool = false
+    ) {
+        self.mode = mode
+        self.alwaysPreparedAction = alwaysPreparedAction
+        self.serverConnectMs = Self.sanitizeNonNegative(serverConnectMs)
+        self.tokenMintMs = Self.sanitizeNonNegative(tokenMintMs)
+        self.micPermissionMs = Self.sanitizeNonNegative(micPermissionMs)
+        self.audioPrepareMs = Self.sanitizeNonNegative(audioPrepareMs)
+        self.roomConnectMs = Self.sanitizeNonNegative(roomConnectMs)
+        self.audioSubscribeMs = Self.sanitizeNonNegative(audioSubscribeMs)
+        self.micPublishMs = Self.sanitizeNonNegative(micPublishMs)
+        self.timeToEnterMs = Self.sanitizeNonNegative(timeToEnterMs)
+        self.totalReadyMs = Self.sanitizeNonNegative(totalReadyMs)
+        self.serverTimingACLMs = serverTimingACLMs.map(Self.sanitizeNonNegative)
+        self.serverTimingConflictMs = serverTimingConflictMs.map(Self.sanitizeNonNegative)
+        self.serverTimingMintMs = serverTimingMintMs.map(Self.sanitizeNonNegative)
+        self.reusedCaptureOptions = reusedCaptureOptions
+        self.skippedRackAttach = skippedRackAttach
+        self.skippedNCAttach = skippedNCAttach
+    }
+
+    public func redactedSummary() -> String {
+        var parts = [
+            "mumbo.audio.switch",
+            "mode=\(mode)",
+            "alwaysPrepared=\(alwaysPreparedAction)",
+            String(format: "serverConnectMs=%.2f", serverConnectMs),
+            String(format: "tokenMintMs=%.2f", tokenMintMs),
+            String(format: "micPermissionMs=%.2f", micPermissionMs),
+            String(format: "audioPrepareMs=%.2f", audioPrepareMs),
+            String(format: "roomConnectMs=%.2f", roomConnectMs),
+            String(format: "audioSubscribeMs=%.2f", audioSubscribeMs),
+            String(format: "micPublishMs=%.2f", micPublishMs),
+            String(format: "timeToEnterMs=%.2f", timeToEnterMs),
+            String(format: "totalReadyMs=%.2f", totalReadyMs)
+        ]
+        if let serverTimingACLMs {
+            parts.append(String(format: "serverTimingAclMs=%.2f", serverTimingACLMs))
+        }
+        if let serverTimingConflictMs {
+            parts.append(String(format: "serverTimingConflictMs=%.2f", serverTimingConflictMs))
+        }
+        if let serverTimingMintMs {
+            parts.append(String(format: "serverTimingMintMs=%.2f", serverTimingMintMs))
+        }
+        parts.append("reusedCaptureOptions=\(reusedCaptureOptions ? "true" : "false")")
+        parts.append("skippedRackAttach=\(skippedRackAttach ? "true" : "false")")
+        parts.append("skippedNCAttach=\(skippedNCAttach ? "true" : "false")")
+        return parts.joined(separator: " ")
+    }
+
+    public func jsonValue() -> JSONValue {
+        var serverTimingFields: [String: JSONValue] = [:]
+        serverTimingFields["acl_ms"] = serverTimingACLMs.map { .double($0) } ?? .null
+        serverTimingFields["conflict_ms"] = serverTimingConflictMs.map { .double($0) } ?? .null
+        serverTimingFields["mint_ms"] = serverTimingMintMs.map { .double($0) } ?? .null
+        return .object([
+            "mode": .string(mode),
+            "always_prepared_action": .string(alwaysPreparedAction),
+            "server_connect_ms": .double(serverConnectMs),
+            "token_mint_ms": .double(tokenMintMs),
+            "mic_permission_ms": .double(micPermissionMs),
+            "audio_prepare_ms": .double(audioPrepareMs),
+            "room_connect_ms": .double(roomConnectMs),
+            "audio_subscribe_ms": .double(audioSubscribeMs),
+            "mic_publish_ms": .double(micPublishMs),
+            "time_to_enter_ms": .double(timeToEnterMs),
+            "total_ready_ms": .double(totalReadyMs),
+            "server_timing": .object(serverTimingFields),
+            "reused_capture_options": .bool(reusedCaptureOptions),
+            "skipped_rack_attach": .bool(skippedRackAttach),
+            "skipped_nc_attach": .bool(skippedNCAttach)
+        ])
+    }
+
+    private static func sanitizeNonNegative(_ value: Double) -> Double {
+        value.isFinite && value >= 0.0 ? value : 0.0
+    }
+}
+
 @MainActor
 public protocol VoiceTransport: AnyObject {
     var connectionState: VoiceConnectionState { get }
@@ -334,6 +452,8 @@ public protocol VoiceTransport: AnyObject {
     var onRecordingStateChange: ((Bool) -> Void)? { get set }
     var onAudioRouteFallback: ((String) -> Void)? { get set }
     var onAudioHealthWarning: ((String) -> Void)? { get set }
+    var lastJoinTimingSnapshot: MumboJoinTimingSnapshot? { get }
+    var onJoinTimingSnapshot: ((MumboJoinTimingSnapshot) -> Void)? { get set }
     var onSDKReconnecting: (() -> Void)? { get set }
     var onSDKReconnected: (() -> Void)? { get set }
     var onDisconnectedWithReason: ((MumboDisconnectReason) -> Void)? { get set }
@@ -354,6 +474,12 @@ public protocol VoiceTransport: AnyObject {
         preserveParticipantAudioSettings: Bool
     ) async throws
     func prepareAudioIntent(muted: Bool, deafened: Bool)
+    func prewarmConnection(url: String)
+    func setJoinContextTiming(
+        serverConnectMs: Double?,
+        tokenMintMs: Double?,
+        serverTiming: MumboTokenServerTiming?
+    )
     func disconnect() async
     func configureE2EE(_ configuration: MumboE2EEConfiguration, initialKey: MumboE2EEKeyMaterial?) async throws
     func rotateE2EEKey(keyData: Data, keyIndex: Int32?) async throws -> MumboE2EEKeyRotationEvent
@@ -490,6 +616,21 @@ public extension VoiceTransport {
         get { nil }
         set {}
     }
+
+    var lastJoinTimingSnapshot: MumboJoinTimingSnapshot? { nil }
+
+    var onJoinTimingSnapshot: ((MumboJoinTimingSnapshot) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    func prewarmConnection(url: String) {}
+
+    func setJoinContextTiming(
+        serverConnectMs: Double?,
+        tokenMintMs: Double?,
+        serverTiming: MumboTokenServerTiming?
+    ) {}
 
     func setGlobalOutputVolume(_ volume: Double) {}
 
@@ -688,6 +829,12 @@ public final class MockVoiceTransport: VoiceTransport {
     public var onRecordingStateChange: ((Bool) -> Void)?
     public var onAudioRouteFallback: ((String) -> Void)?
     public var onAudioHealthWarning: ((String) -> Void)?
+    public var lastJoinTimingSnapshot: MumboJoinTimingSnapshot?
+    public var onJoinTimingSnapshot: ((MumboJoinTimingSnapshot) -> Void)?
+    public private(set) var prewarmedURLs: [String] = []
+    public private(set) var lastServerConnectMs: Double?
+    public private(set) var lastTokenMintMs: Double?
+    public private(set) var lastTokenServerTiming: MumboTokenServerTiming?
     public var onSDKReconnecting: (() -> Void)?
     public var onSDKReconnected: (() -> Void)?
     public var onDisconnectedWithReason: ((MumboDisconnectReason) -> Void)?
@@ -784,6 +931,20 @@ public final class MockVoiceTransport: VoiceTransport {
             localAudioLevel = 0.0
         }
         setLoopbackOutputMuted(effectiveDeafened)
+    }
+
+    public func prewarmConnection(url: String) {
+        prewarmedURLs.append(url)
+    }
+
+    public func setJoinContextTiming(
+        serverConnectMs: Double?,
+        tokenMintMs: Double?,
+        serverTiming: MumboTokenServerTiming?
+    ) {
+        lastServerConnectMs = serverConnectMs
+        lastTokenMintMs = tokenMintMs
+        lastTokenServerTiming = serverTiming
     }
 
     public func switchChannel(

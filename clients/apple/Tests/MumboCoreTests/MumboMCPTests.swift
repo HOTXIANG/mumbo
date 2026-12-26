@@ -504,10 +504,54 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertEqual(liveSC["watchdog"]?.objectValue?["alert_emitted"]?.boolValue, true)
         XCTAssertEqual(liveSC["latency"]?.objectValue?["input"]?.objectValue?["sample_count"]?.intValue, 2)
         XCTAssertEqual(liveSC["latency"]?.objectValue?["input"]?.objectValue?["buckets"]?.arrayValue?.count, 32)
+        XCTAssertEqual(liveSC["join_timing"], .null)
+
+        let timingSnapshot = MumboJoinTimingSnapshot(
+            mode: "cold",
+            alwaysPreparedAction: "enabled",
+            serverConnectMs: 18.2,
+            tokenMintMs: 9.4,
+            micPermissionMs: 1.1,
+            audioPrepareMs: 12.0,
+            roomConnectMs: 85.0,
+            audioSubscribeMs: 6.5,
+            micPublishMs: 28.0,
+            timeToEnterMs: 112.0,
+            totalReadyMs: 140.0,
+            serverTimingACLMs: 2.3,
+            serverTimingConflictMs: 0.0,
+            serverTimingMintMs: 4.5,
+            reusedCaptureOptions: false,
+            skippedRackAttach: false,
+            skippedNCAttach: false
+        )
+        transport.lastJoinTimingSnapshot = timingSnapshot
+        transport.onJoinTimingSnapshot?(timingSnapshot)
+        let timedResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"get_audio_health","arguments":{}}}"#)
+        let timedSC = try XCTUnwrap(timedResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        let joinTiming = try XCTUnwrap(timedSC["join_timing"]?.objectValue)
+        for field in [
+            "server_connect_ms", "token_mint_ms", "mic_permission_ms", "audio_prepare_ms",
+            "room_connect_ms", "audio_subscribe_ms", "mic_publish_ms", "time_to_enter_ms", "total_ready_ms"
+        ] {
+            let isNumeric: Bool
+            switch joinTiming[field] {
+            case .double, .int:
+                isNumeric = true
+            default:
+                isNumeric = false
+            }
+            XCTAssertTrue(isNumeric, "missing numeric \(field)")
+        }
+        let timedRaw = timedResp?.prettyJSONString() ?? ""
+        XCTAssertFalse(timedRaw.contains("fake-join-jwt"))
+        XCTAssertFalse(timedRaw.contains("ws://"))
+        XCTAssertFalse(timedRaw.contains("alice"))
 
         let resourceResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"mumbo-client://audio-health"}}"#)
         let resourceText = try XCTUnwrap(resourceResp?.objectValue?["result"]?.objectValue?["contents"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
         XCTAssertTrue(resourceText.contains("\"stalled_directions\""))
+        XCTAssertTrue(resourceText.contains("\"join_timing\""))
 
         // Diagnostics log filtering & strict redaction (JWT, Bearer, password, secret, turn_credential, audio samples, raw IPv4/IPv6).
         let fakeJWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.secretSignatureXYZ"

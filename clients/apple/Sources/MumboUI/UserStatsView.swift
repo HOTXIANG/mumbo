@@ -183,8 +183,14 @@ public struct ServerInfoSection: View {
             LabeledContent("Version") { Text(info.version) }
             LabeledContent("Protocol") { Text(info.protocolVersion) }
             LabeledContent("LiveKit URL") {
-                Text(info.livekitURL)
-                    .font(.caption.monospaced())
+                if let livekitURL = info.livekitURL, !livekitURL.isEmpty {
+                    Text(livekitURL)
+                        .font(.caption.monospaced())
+                } else {
+                    Text("—")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
             }
             LabeledContent("Channels") { Text("\(info.channelCount)") }
             if let latencyMs {

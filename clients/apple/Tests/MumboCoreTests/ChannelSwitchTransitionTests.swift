@@ -497,4 +497,343 @@ final class ChannelSwitchTransitionTests: XCTestCase {
         XCTAssertEqual(transport.e2eeState, .keyMismatch)
         await store.disconnectFromServer()
     }
+
+    @MainActor
+    func testSpeculativeTokenFetchPrewarmsAndReusesSingleTokenCallWithServerTiming() async throws {
+        let root = makeChannel(id: "root", name: "Lobby")
+        let lounge = makeChannel(id: "lounge", name: "Lounge")
+        let serverInfo = MumboServerInfo(
+            name: "Fast Server",
+            version: "1.0.0",
+            protocolVersion: "1",
+            livekitURL: "wss://sfu.mumbo.example",
+            rootChannelID: "root",
+            channelCount: 2,
+            serverID: "srv-fast"
+        )
+
+        let lock = NSLock()
+        var tokenRequestPaths: [String] = []
+        var serverInfoResolved = false
+        var tokenStartedBeforeServerFinished = false
+
+        // Dispatch /api/v1/server asynchronously so we never block URLSession's loader queue.
+        ChannelSwitchStubURLProtocol.asyncDelayByPathPrefix = ["/api/v1/server": 0.15]
+        ChannelSwitchStubURLProtocol.handler = { [weak self] request in
+            guard let self else { throw URLError(.cancelled) }
+            let path = request.url?.path ?? ""
+            let encoder = JSONEncoder()
+            if path == "/api/v1/server" {
+                lock.lock()
+                serverInfoResolved = true
+                lock.unlock()
+                return (self.makeJSONResponse(for: request), try encoder.encode(serverInfo))
+            }
+            if path == "/api/v1/channels" {
+                return (self.makeJSONResponse(for: request), try encoder.encode(["channels": [root, lounge]]))
+            }
+            if path == "/api/v1/presence" {
+                return (self.makeJSONResponse(for: request), try encoder.encode(["participants": [PresenceParticipant]()]))
+            }
+            if path.hasSuffix("/token") {
+                lock.lock()
+                tokenRequestPaths.append(path)
+                if !serverInfoResolved {
+                    tokenStartedBeforeServerFinished = true
+                }
+                lock.unlock()
+                let join = JoinTokenResponse(
+                    url: "wss://sfu.mumbo.example",
+                    token: "jwt-speculative-secret",
+                    channelID: "root",
+                    roomName: "mumbo-root",
+                    identity: "alice",
+                    displayName: "Alice",
+                    expiresAt: "2026-12-31T00:00:00Z"
+                )
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: [
+                        "Content-Type": "application/json",
+                        "Server-Timing": "acl;dur=5.2, conflict;dur=0.0, mint;dur=1.8"
+                    ]
+                )!
+                return (resp, try encoder.encode(join))
+            }
+            return (self.makeJSONResponse(for: request, status: 404), Data())
+        }
+
+        let transport = MockVoiceTransport()
+        let suiteName = "mumbo.speculative.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            apiClientFactory: { [self] url in self.makeStubClient(baseURL: url) }
+        )
+        let bookmark = MumboServerBookmark(
+            name: "Fast Server",
+            baseURLString: "https://mumbo.example",
+            identity: "alice",
+            displayName: "Alice"
+        )
+
+        await store.connect(to: bookmark, autoJoinRoot: true)
+        XCTAssertEqual(store.activeChannelID, "root")
+        XCTAssertEqual(transport.prewarmedURLs, ["wss://sfu.mumbo.example"])
+        XCTAssertEqual(tokenRequestPaths, ["/api/v1/channels/root/token"])
+        XCTAssertTrue(tokenStartedBeforeServerFinished, "speculative token fetch must overlap fetchServerInfo()")
+        XCTAssertEqual(transport.lastTokenServerTiming?.aclMs, 5.2)
+        XCTAssertEqual(transport.lastTokenServerTiming?.conflictMs, 0.0)
+        XCTAssertEqual(transport.lastTokenServerTiming?.mintMs, 1.8)
+        XCTAssertNotNil(transport.lastServerConnectMs)
+        XCTAssertNotNil(transport.lastTokenMintMs)
+        await store.disconnectFromServer()
+    }
+
+    @MainActor
+    func testSpeculativeTokenFallsBackToRootOnDeletedOrPasswordGatedSavedChannelWithoutJWTLeak() async throws {
+        let root = makeChannel(id: "root", name: "Lobby")
+        let serverInfo = MumboServerInfo(
+            name: "Fallback Server",
+            version: "1.0.0",
+            protocolVersion: "1",
+            livekitURL: nil,
+            rootChannelID: "root",
+            channelCount: 1,
+            serverID: "srv-fallback"
+        )
+
+        let lock = NSLock()
+        var requestedPaths: [String] = []
+        let secretJWT = "eyJhbGciOiJIUzI1NiJ9.supersecret.signature"
+
+        ChannelSwitchStubURLProtocol.handler = { [weak self] request in
+            guard let self else { throw URLError(.cancelled) }
+            let path = request.url?.path ?? ""
+            let encoder = JSONEncoder()
+            if path == "/api/v1/server" {
+                return (self.makeJSONResponse(for: request), try encoder.encode(serverInfo))
+            }
+            if path == "/api/v1/channels" {
+                return (self.makeJSONResponse(for: request), try encoder.encode(["channels": [root]]))
+            }
+            if path == "/api/v1/presence" {
+                return (self.makeJSONResponse(for: request), try encoder.encode(["participants": [PresenceParticipant]()]))
+            }
+            if path == "/api/v1/channels/deleted-chan/token" {
+                lock.lock(); requestedPaths.append(path); lock.unlock()
+                let err = Data("{\"error\":{\"code\":\"not_found\",\"message\":\"gone token=\(secretJWT)\"}}".utf8)
+                return (self.makeJSONResponse(for: request, status: 404), err)
+            }
+            if path == "/api/v1/channels/root/token" {
+                lock.lock(); requestedPaths.append(path); lock.unlock()
+                let join = JoinTokenResponse(
+                    url: "wss://sfu.fallback.example",
+                    token: secretJWT,
+                    channelID: "root",
+                    roomName: "mumbo-root",
+                    identity: "alice",
+                    displayName: "Alice",
+                    expiresAt: "2026-12-31T00:00:00Z"
+                )
+                return (self.makeJSONResponse(for: request), try encoder.encode(join))
+            }
+            return (self.makeJSONResponse(for: request, status: 404), Data())
+        }
+
+        let transport = MockVoiceTransport()
+        let suiteName = "mumbo.speculative.fallback.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let restoreStore = MumboSessionRestoreStore(userDefaults: defaults)
+        restoreStore.save(
+            MumboSessionRestoreTarget(
+                canonicalServerURL: "https://mumbo.example",
+                serverKey: "srv-fallback",
+                identity: "alice",
+                channelID: "deleted-chan",
+                displayName: "Alice",
+                wasMuted: false,
+                wasDeafened: false
+            ),
+            serverKey: "srv-fallback",
+            identity: "alice"
+        )
+
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            apiClientFactory: { [self] url in self.makeStubClient(baseURL: url) }
+        )
+        let bookmark = MumboServerBookmark(
+            name: "Fallback Server",
+            baseURLString: "https://mumbo.example",
+            identity: "alice",
+            displayName: "Alice"
+        )
+
+        await store.connect(to: bookmark, autoJoinRoot: true)
+        XCTAssertEqual(store.activeChannelID, "root")
+        XCTAssertTrue(transport.prewarmedURLs.isEmpty)
+        XCTAssertTrue(requestedPaths.contains("/api/v1/channels/deleted-chan/token"))
+        XCTAssertTrue(requestedPaths.contains("/api/v1/channels/root/token"))
+        XCTAssertFalse(store.toast?.message.contains(secretJWT) ?? false)
+        await store.disconnectFromServer()
+    }
+
+    @MainActor
+    func testSpeculativeTokenSkippedWhenAutoJoinRootFalse() async throws {
+        let root = makeChannel(id: "root", name: "Lobby")
+        let serverInfo = MumboServerInfo(
+            name: "Browse Server",
+            version: "1.0.0",
+            protocolVersion: "1",
+            livekitURL: "wss://sfu.browse.example",
+            rootChannelID: "root",
+            channelCount: 1,
+            serverID: "srv-browse"
+        )
+
+        let lock = NSLock()
+        var tokenCallCount = 0
+
+        ChannelSwitchStubURLProtocol.handler = { [weak self] request in
+            guard let self else { throw URLError(.cancelled) }
+            let path = request.url?.path ?? ""
+            let encoder = JSONEncoder()
+            if path == "/api/v1/server" {
+                return (self.makeJSONResponse(for: request), try encoder.encode(serverInfo))
+            }
+            if path == "/api/v1/channels" {
+                return (self.makeJSONResponse(for: request), try encoder.encode(["channels": [root]]))
+            }
+            if path == "/api/v1/presence" {
+                return (self.makeJSONResponse(for: request), try encoder.encode(["participants": [PresenceParticipant]()]))
+            }
+            if path.hasSuffix("/token") {
+                lock.lock(); tokenCallCount += 1; lock.unlock()
+                return (self.makeJSONResponse(for: request, status: 500), Data())
+            }
+            return (self.makeJSONResponse(for: request, status: 404), Data())
+        }
+
+        let transport = MockVoiceTransport()
+        let suiteName = "mumbo.speculative.browse.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            apiClientFactory: { [self] url in self.makeStubClient(baseURL: url) }
+        )
+        let bookmark = MumboServerBookmark(
+            name: "Browse Server",
+            baseURLString: "https://mumbo.example",
+            identity: "alice",
+            displayName: "Alice"
+        )
+
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        XCTAssertNil(store.activeChannelID)
+        XCTAssertEqual(tokenCallCount, 0)
+        XCTAssertEqual(transport.prewarmedURLs, ["wss://sfu.browse.example"])
+        await store.disconnectFromServer()
+    }
+
+    @MainActor
+    func testSpeculativeTokenFallsBackOnPasswordGatedChannelWithoutJWTLeak() async throws {
+        let root = makeChannel(id: "root", name: "Lobby")
+        let locked = makeChannel(id: "locked", name: "Locked", isPasswordProtected: true)
+        let serverInfo = MumboServerInfo(
+            name: "Locked Server",
+            version: "1.0.0",
+            protocolVersion: "1",
+            livekitURL: "wss://sfu.locked.example",
+            rootChannelID: "root",
+            channelCount: 2,
+            serverID: "srv-locked"
+        )
+
+        let lock = NSLock()
+        var requestedPaths: [String] = []
+        let secretJWT = "eyJhbGciOiJIUzI1NiJ9.lockedsecret.signature"
+
+        ChannelSwitchStubURLProtocol.handler = { [weak self] request in
+            guard let self else { throw URLError(.cancelled) }
+            let path = request.url?.path ?? ""
+            let encoder = JSONEncoder()
+            if path == "/api/v1/server" {
+                return (self.makeJSONResponse(for: request), try encoder.encode(serverInfo))
+            }
+            if path == "/api/v1/channels" {
+                return (self.makeJSONResponse(for: request), try encoder.encode(["channels": [root, locked]]))
+            }
+            if path == "/api/v1/presence" {
+                return (self.makeJSONResponse(for: request), try encoder.encode(["participants": [PresenceParticipant]()]))
+            }
+            if path == "/api/v1/channels/locked/token" {
+                lock.lock(); requestedPaths.append(path); lock.unlock()
+                let err = Data("{\"error\":{\"code\":\"channel_password_required\",\"message\":\"pw needed token=\(secretJWT)\"}}".utf8)
+                return (self.makeJSONResponse(for: request, status: 403), err)
+            }
+            if path == "/api/v1/channels/root/token" {
+                lock.lock(); requestedPaths.append(path); lock.unlock()
+                let join = JoinTokenResponse(
+                    url: "wss://sfu.locked.example",
+                    token: secretJWT,
+                    channelID: "root",
+                    roomName: "mumbo-root",
+                    identity: "alice",
+                    displayName: "Alice",
+                    expiresAt: "2026-12-31T00:00:00Z"
+                )
+                return (self.makeJSONResponse(for: request), try encoder.encode(join))
+            }
+            return (self.makeJSONResponse(for: request, status: 404), Data())
+        }
+
+        let transport = MockVoiceTransport()
+        let suiteName = "mumbo.speculative.locked.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let restoreStore = MumboSessionRestoreStore(userDefaults: defaults)
+        restoreStore.save(
+            MumboSessionRestoreTarget(
+                canonicalServerURL: "https://mumbo.example",
+                serverKey: "srv-locked",
+                identity: "alice",
+                channelID: "locked",
+                displayName: "Alice",
+                wasMuted: false,
+                wasDeafened: false
+            ),
+            serverKey: "srv-locked",
+            identity: "alice"
+        )
+
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            apiClientFactory: { [self] url in self.makeStubClient(baseURL: url) }
+        )
+        let bookmark = MumboServerBookmark(
+            name: "Locked Server",
+            baseURLString: "https://mumbo.example",
+            identity: "alice",
+            displayName: "Alice"
+        )
+
+        await store.connect(to: bookmark, autoJoinRoot: true)
+        XCTAssertEqual(store.activeChannelID, "root")
+        XCTAssertTrue(requestedPaths.contains("/api/v1/channels/locked/token"))
+        XCTAssertTrue(requestedPaths.contains("/api/v1/channels/root/token"))
+        XCTAssertFalse(store.toast?.message.contains(secretJWT) ?? false)
+        await store.disconnectFromServer()
+    }
 }

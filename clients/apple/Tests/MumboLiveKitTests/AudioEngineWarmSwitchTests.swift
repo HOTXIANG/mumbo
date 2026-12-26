@@ -476,10 +476,16 @@ final class AudioEngineWarmSwitchTests: XCTestCase {
         let diag = AudioEngineSwitchDiagnostics(
             mode: .warm,
             alwaysPreparedAction: .reused,
+            serverConnectMs: 12.30,
+            tokenMintMs: 6.40,
+            micPermissionMs: 0.80,
             prepareMs: 0.04,
             connectMs: 42.15,
+            audioSubscribeMs: 5.10,
             micPublishMs: 3.20,
-            totalMs: 45.39,
+            timeToEnterMs: 47.25,
+            totalMs: 50.45,
+            serverTiming: MumboTokenServerTiming(aclMs: 1.5, conflictMs: 0.0, mintMs: 2.4),
             reusedCaptureOptions: true,
             skippedRackAttach: true,
             skippedNCAttach: true
@@ -487,14 +493,137 @@ final class AudioEngineWarmSwitchTests: XCTestCase {
         let summary = diag.redactedSummary()
         XCTAssertTrue(summary.contains("mode=warm"))
         XCTAssertTrue(summary.contains("alwaysPrepared=reused"))
+        XCTAssertTrue(summary.contains("serverConnectMs=12.30"))
+        XCTAssertTrue(summary.contains("tokenMintMs=6.40"))
+        XCTAssertTrue(summary.contains("micPermissionMs=0.80"))
+        XCTAssertTrue(summary.contains("audioPrepareMs=0.04"))
+        XCTAssertTrue(summary.contains("roomConnectMs=42.15"))
+        XCTAssertTrue(summary.contains("audioSubscribeMs=5.10"))
+        XCTAssertTrue(summary.contains("micPublishMs=3.20"))
+        XCTAssertTrue(summary.contains("timeToEnterMs=47.25"))
+        XCTAssertTrue(summary.contains("totalReadyMs=50.45"))
+        XCTAssertTrue(summary.contains("serverTimingAclMs=1.50"))
+        XCTAssertTrue(summary.contains("serverTimingConflictMs=0.00"))
+        XCTAssertTrue(summary.contains("serverTimingMintMs=2.40"))
         XCTAssertTrue(summary.contains("reusedCaptureOptions=true"))
         XCTAssertTrue(summary.contains("skippedRackAttach=true"))
         XCTAssertTrue(summary.contains("skippedNCAttach=true"))
-        XCTAssertFalse(summary.contains("token"))
+        XCTAssertFalse(summary.contains("token="))
         XCTAssertFalse(summary.contains("secret"))
         XCTAssertFalse(summary.contains("wss://"))
 
         // Read-only accessor must be safe to query while detached.
         XCTAssertFalse(LiveKitAudioRackBridge.shared.isAttached)
+    }
+
+    func testSameGenerationDisableDuringInFlightPrepareRollsBackPrivacyIndicator() async {
+        let driver = MockAlwaysPreparedDriver()
+        let enableStarted = expectation(description: "enable started")
+        var releaseEnable: CheckedContinuation<Void, Never>?
+
+        driver.onBeforeSetMode = { enabled in
+            if enabled {
+                enableStarted.fulfill()
+                await withCheckedContinuation { continuation in
+                    releaseEnable = continuation
+                }
+            }
+        }
+
+        let coordinator = AudioEngineLifecycleCoordinator(driver: driver)
+        coordinator.beginGeneration(1)
+
+        let prepareTask = Task {
+            await coordinator.prepareIfNeeded(
+                generation: 1,
+                shouldEnableMic: true,
+                config: .preset(.voice),
+                isWarmSwitch: false
+            )
+        }
+
+        await fulfillment(of: [enableStarted], timeout: 2.0)
+
+        // Same-generation error rollback runs while setRecordingAlwaysPreparedMode(true) is still in flight.
+        _ = await coordinator.disable(generation: 1, reason: "connect_error_rollback")
+        driver.onBeforeSetMode = nil
+        releaseEnable?.resume()
+
+        let result = await prepareTask.value
+        XCTAssertEqual(result, .disabled)
+        XCTAssertFalse(coordinator.isAlwaysPreparedEnabled)
+        XCTAssertFalse(driver.isRecordingAlwaysPreparedMode)
+        XCTAssertEqual(driver.calls.map(\.enabled), [true, false])
+    }
+
+    func testSubscribeAudioPublicationsConcurrentlyRunsInParallelAndFiltersAudioOnly() async {
+        struct FakePub: Sendable {
+            let id: String
+            let isAudio: Bool
+            let isSubscribed: Bool
+        }
+        let items = [
+            FakePub(id: "a1", isAudio: true, isSubscribed: false),
+            FakePub(id: "a2", isAudio: true, isSubscribed: false),
+            FakePub(id: "a3", isAudio: true, isSubscribed: true),
+            FakePub(id: "v1", isAudio: false, isSubscribed: false)
+        ]
+        let filtered = LiveKitVoiceTransport.filterUnsubscribedAudioItems(
+            items,
+            isAudio: \.isAudio,
+            isSubscribed: \.isSubscribed
+        )
+        XCTAssertEqual(filtered.map(\.id), ["a1", "a2"])
+
+        let tracker = ParallelTracker()
+        await LiveKitVoiceTransport.subscribeAudioPublicationsConcurrently(filtered) { item in
+            await tracker.markEntered(item.id)
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            await tracker.markExited(item.id)
+        }
+        let snapshot = await tracker.snapshot()
+        XCTAssertEqual(Set(snapshot.entered), Set(["a1", "a2"]))
+        XCTAssertEqual(snapshot.maxConcurrency, 2)
+    }
+
+    func testPrewarmConnectionSanitizesAndDeduplicatesWithoutTouchingAudioManager() {
+        var prewarmed: [String] = []
+        let transport = LiveKitVoiceTransport(
+            audioEngineAlwaysPreparedDriver: MockAlwaysPreparedDriver(),
+            prewarmConnectionHandler: { origin in
+                prewarmed.append(origin)
+            }
+        )
+        XCTAssertTrue(transport.overlapAudioPrepareWithRoomConnect)
+
+        // Reject userinfo/credentials and invalid schemes.
+        transport.prewarmConnection(url: "wss://user:pass@sfu.example.com:7880/rtc?access_token=jwt")
+        transport.prewarmConnection(url: "ftp://sfu.example.com")
+        XCTAssertTrue(prewarmed.isEmpty)
+
+        // Valid URL sanitized to scheme://host:port and deduplicated.
+        transport.prewarmConnection(url: "wss://sfu.example.com/rtc?access_token=jwt")
+        transport.prewarmConnection(url: "wss://sfu.example.com:443/other")
+        XCTAssertEqual(prewarmed, ["wss://sfu.example.com:443"])
+    }
+}
+
+private actor ParallelTracker {
+    var entered: [String] = []
+    var current = 0
+    var maxConcurrency = 0
+
+    func markEntered(_ id: String) {
+        entered.append(id)
+        current += 1
+        maxConcurrency = max(maxConcurrency, current)
+    }
+
+    func markExited(_ id: String) {
+        current -= 1
+    }
+
+    func snapshot() -> (entered: [String], maxConcurrency: Int) {
+        (entered, maxConcurrency)
     }
 }

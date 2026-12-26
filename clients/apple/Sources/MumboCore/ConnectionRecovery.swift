@@ -795,6 +795,27 @@ public final class MumboSessionRestoreStore: @unchecked Sendable {
         return entriesByCompositeKey[key]
     }
 
+    /// Best-effort lookup by canonical server URL and identity when `server_id` is not yet known
+    /// (for example, to launch a speculative join-token request in parallel with `fetchServerInfo()`).
+    /// Returns a match only when exactly one entry matches so ambiguous bookmarks fail safe.
+    public func load(canonicalServerURL: String, identity: String) -> MumboSessionRestoreTarget? {
+        let trimmedURL = canonicalServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIdentity = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty, !trimmedIdentity.isEmpty else { return nil }
+        let normalizedKey = ChannelSwitchTransition.normalizedServerOriginKey(for: trimmedURL)
+        lock.lock()
+        defer { lock.unlock() }
+        let matches = entriesByCompositeKey.values.filter { entry in
+            guard entry.identity == trimmedIdentity else { return false }
+            if let normalizedKey,
+               let entryKey = ChannelSwitchTransition.normalizedServerOriginKey(for: entry.canonicalServerURL) {
+                return entryKey == normalizedKey
+            }
+            return entry.canonicalServerURL == trimmedURL
+        }
+        return matches.count == 1 ? matches.first : nil
+    }
+
     public func save(_ target: MumboSessionRestoreTarget, serverKey: String, identity: String) {
         guard let key = Self.compositeKey(serverKey: serverKey, identity: identity) else {
             return

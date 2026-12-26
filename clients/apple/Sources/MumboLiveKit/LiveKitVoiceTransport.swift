@@ -269,10 +269,24 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public var onE2EEDecryptionFailure: ((MumboE2EEDecryptionFailureEvent) -> Void)?
     public var onAudioHealthWarning: ((String) -> Void)?
     public var onAudioRouteFallback: ((String) -> Void)?
+    public private(set) var lastJoinTimingSnapshot: MumboJoinTimingSnapshot?
+    public var onJoinTimingSnapshot: ((MumboJoinTimingSnapshot) -> Void)?
+    /// When `true` (default), cold connects run `setRecordingAlwaysPreparedMode(true)` off `@MainActor`
+    /// concurrently with `Room.connect(...)` after acquiring `.activeCall`.
+    /// Set to `false` as a safety-valve fallback if iOS hardware exhibits `AVAudioSession` / WebRTC worker
+    /// contention; warm-up still runs off `@MainActor` before `Room.connect(...)`.
+    public var overlapAudioPrepareWithRoomConnect: Bool = true
     public var onAudioEngineSwitchDiagnostics: ((AudioEngineSwitchDiagnostics) -> Void)? {
         get { audioEngineLifecycle.onDiagnostics }
         set { audioEngineLifecycle.onDiagnostics = newValue }
     }
+    internal private(set) var audioDeviceRefreshCount: Int = 0
+    private var pendingServerConnectMs: Double = 0
+    private var pendingTokenMintMs: Double = 0
+    private var pendingTokenServerTiming: MumboTokenServerTiming?
+    private var activeMicPublishTask: Task<Void, Never>?
+    private var lastPrewarmedOrigin: String?
+    private let prewarmConnectionHandler: (@Sendable (String) -> Void)?
     public private(set) var globalOutputVolume: Double = MumboPreferencesStore.globalOutputVolumeDefault
     public private(set) var isSpeakerOutputPreferred: Bool = true
     public var audioHealthLatencySnapshot: (input: MumboAudioLatencyHistogramSnapshot, output: MumboAudioLatencyHistogramSnapshot) {
@@ -440,9 +454,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         connectionOptions: VoiceConnectionOptions = .default,
         audioSessionCoordinator: MumboAudioSessionCoordinator? = nil,
         backgroundTaskDriver: (any MumboBackgroundTaskDriver)? = nil,
-        audioEngineAlwaysPreparedDriver: (any AudioEngineAlwaysPreparedDriver)? = nil
+        audioEngineAlwaysPreparedDriver: (any AudioEngineAlwaysPreparedDriver)? = nil,
+        prewarmConnectionHandler: (@Sendable (String) -> Void)? = nil
     ) {
         self.connectionOptions = connectionOptions
+        self.prewarmConnectionHandler = prewarmConnectionHandler
         self.audioEngineLifecycle = AudioEngineLifecycleCoordinator(
             driver: audioEngineAlwaysPreparedDriver ?? LiveKitAudioEngineAlwaysPreparedDriver()
         )
@@ -541,6 +557,40 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
     }
 
+    public func setJoinContextTiming(
+        serverConnectMs: Double?,
+        tokenMintMs: Double?,
+        serverTiming: MumboTokenServerTiming?
+    ) {
+        pendingServerConnectMs = serverConnectMs.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil } ?? 0
+        pendingTokenMintMs = tokenMintMs.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil } ?? 0
+        pendingTokenServerTiming = serverTiming
+    }
+
+    /// Best-effort DNS/TCP/TLS pre-warm for the LiveKit endpoint origin without touching `AudioManager.shared`.
+    public func prewarmConnection(url: String) {
+        guard let origin = ChannelSwitchTransition.normalizedServerOriginKey(for: url),
+              origin != lastPrewarmedOrigin else {
+            return
+        }
+        lastPrewarmedOrigin = origin
+        if let prewarmConnectionHandler {
+            prewarmConnectionHandler(origin)
+            return
+        }
+        Task.detached(priority: .utility) {
+            let dummyRoom = Room()
+            try? await dummyRoom.prepareConnection(url: origin)
+        }
+    }
+
+    private func recordSwitchDiagnostics(_ diagnostics: AudioEngineSwitchDiagnostics) {
+        audioEngineLifecycle.recordSwitchDiagnostics(diagnostics)
+        let snapshot = diagnostics.toJoinTimingSnapshot()
+        lastJoinTimingSnapshot = snapshot
+        onJoinTimingSnapshot?(snapshot)
+    }
+
     // MARK: - Microphone Authorization Preflight
 
     public static func currentMicrophonePermissionStatus() -> MicrophonePermissionStatus {
@@ -609,8 +659,19 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         preserveAudioSession: Bool = false
     ) async throws {
         let connectFlowStartNs = mumboMonotonicNowNs()
+        let serverConnectMs = pendingServerConnectMs
+        let tokenMintMs = pendingTokenMintMs
+        let serverTiming = pendingTokenServerTiming
+        pendingServerConnectMs = 0
+        pendingTokenMintMs = 0
+        pendingTokenServerTiming = nil
+
+        activeMicPublishTask?.cancel()
+        activeMicPublishTask = nil
+
         isIdleHardwareMuted = false
         let shouldEnableMic = shouldEnableMicrophoneCapture()
+        let micPermissionStartNs = mumboMonotonicNowNs()
         if shouldEnableMic {
             let preflightGeneration = connectionGeneration
             try await ensureMicrophoneAuthorization(requestIfNeeded: true)
@@ -618,6 +679,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 return
             }
         }
+        let micPermissionMs = shouldEnableMic
+            ? AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: micPermissionStartNs)
+            : 0.0
 
         connectionGeneration &+= 1
         let expectedGeneration = connectionGeneration
@@ -664,18 +728,24 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
         }()
 
-        // Pre-warm (or keep warm) always-prepared recording BEFORE spawning previousRoom teardown
-        // so the 1 -> 0 -> 1 track transition never stops CoreAudio / AVAudioEngine on warm switches.
-        let prepareStartNs = mumboMonotonicNowNs()
-        let alwaysPreparedAction = await audioEngineLifecycle.prepareIfNeeded(
-            generation: expectedGeneration,
-            shouldEnableMic: shouldEnableMic,
-            config: effectiveConfig,
-            isWarmSwitch: isSameOriginWarmSwitch
-        )
-        let prepareMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: prepareStartNs)
-        guard expectedGeneration == connectionGeneration else {
-            return
+        // On same-origin warm switches, keep always-prepared recording warm BEFORE spawning previousRoom
+        // teardown so the 1 -> 0 -> 1 track transition never stops CoreAudio / AVAudioEngine.
+        // On cold connects, defer prepareIfNeeded until after acquiring `.activeCall` so it runs off
+        // `@MainActor` concurrently with `newRoom.connect(...)` (without touching AudioManager while idle).
+        var warmPrepareAction: AudioEngineAlwaysPreparedAction?
+        var warmPrepareMs: Double = 0
+        if isSameOriginWarmSwitch {
+            let prepareStartNs = mumboMonotonicNowNs()
+            warmPrepareAction = await audioEngineLifecycle.prepareIfNeeded(
+                generation: expectedGeneration,
+                shouldEnableMic: shouldEnableMic,
+                config: effectiveConfig,
+                isWarmSwitch: true
+            )
+            warmPrepareMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: prepareStartNs)
+            guard expectedGeneration == connectionGeneration else {
+                return
+            }
         }
 
         // Keep OS .activeCall lease and LiveKitAudioRackBridge delegates warm on same-server switches;
@@ -857,6 +927,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         AudioManager.shared.isSpeakerOutputPreferred = isSpeakerOutputPreferred
         #endif
 
+        var coldPrepareTask: Task<(action: AudioEngineAlwaysPreparedAction, prepareMs: Double), Never>?
         do {
             // 4-whitelist serial ownership handoff: reclaim any local monitor engine BEFORE LiveKit owns AudioManager.
             // On warm same-server switches, consume the preserve token to retain `.activeCall` without stop/reopen.
@@ -883,6 +954,43 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 throw error
             }
 
+            if !isSameOriginWarmSwitch {
+                let lifecycle = self.audioEngineLifecycle
+                if overlapAudioPrepareWithRoomConnect {
+                    coldPrepareTask = Task { @MainActor in
+                        let prepareStartNs = mumboMonotonicNowNs()
+                        let action = await lifecycle.prepareIfNeeded(
+                            generation: expectedGeneration,
+                            shouldEnableMic: shouldEnableMic,
+                            config: effectiveConfig,
+                            isWarmSwitch: false
+                        )
+                        return (
+                            action: action,
+                            prepareMs: AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: prepareStartNs)
+                        )
+                    }
+                } else {
+                    // Safety-valve fallback: serialize warm-up before `newRoom.connect(...)`
+                    // (still off `@MainActor` inside `LiveKitAudioEngineAlwaysPreparedDriver`).
+                    let prepareStartNs = mumboMonotonicNowNs()
+                    let action = await lifecycle.prepareIfNeeded(
+                        generation: expectedGeneration,
+                        shouldEnableMic: shouldEnableMic,
+                        config: effectiveConfig,
+                        isWarmSwitch: false
+                    )
+                    warmPrepareAction = action
+                    warmPrepareMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: prepareStartNs)
+                    guard expectedGeneration == connectionGeneration, self.room === newRoom else {
+                        _ = await audioEngineLifecycle.disableIfOwned(generation: expectedGeneration, reason: "superseded_after_prepare")
+                        newRoom.remove(delegate: proxy)
+                        await newRoom.disconnect()
+                        return
+                    }
+                }
+            }
+
             try await newRoom.registerRpcMethod(Self.channelSwitchRPCMethod) { [weak self, weak sourceRoom = newRoom] data in
                 guard let self else {
                     return Self.rejectedAckJSON(requestID: data.requestId, errorCode: "transport_released", message: "Transport released")
@@ -895,6 +1003,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     expectedGeneration: expectedGeneration
                 )
             }
+            // Register text/byte streams & custom RPC handlers BEFORE connect so early events never drop
+            // and handler registration leaves the post-connect critical path.
+            try await registerStructuredHandlers(on: newRoom)
 
             let roomConnectStartNs = mumboMonotonicNowNs()
             try await newRoom.connect(
@@ -905,17 +1016,28 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             let connectMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: roomConnectStartNs)
 
             guard expectedGeneration == connectionGeneration, self.room === newRoom else {
+                coldPrepareTask?.cancel()
+                if let coldPrepareTask {
+                    _ = await coldPrepareTask.value
+                }
                 _ = await audioEngineLifecycle.disableIfOwned(generation: expectedGeneration, reason: "superseded_after_room_connect")
                 newRoom.remove(delegate: proxy)
-                await newRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
+                await Self.unregisterRoomHandlersOnly(
+                    on: newRoom,
+                    textTopics: MumboRealtimeTopics.defaultTextTopics,
+                    byteTopics: MumboRealtimeTopics.defaultByteTopics,
+                    rpcMethods: Array(pendingRPCHandlers.keys),
+                    switchMethod: Self.channelSwitchRPCMethod
+                )
                 await newRoom.disconnect()
                 return
             }
 
-            // Enforce on-demand video subscription: auto-subscribe audio tracks only.
+            // Enforce on-demand video subscription: auto-subscribe audio tracks concurrently (audio only).
+            let audioSubscribeStartNs = mumboMonotonicNowNs()
             await subscribeExistingAudioTracks(in: newRoom)
+            let audioSubscribeMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: audioSubscribeStartNs)
 
-            try await registerStructuredHandlers(on: newRoom)
             let skippedRackAttach: Bool
             if isSameOriginWarmSwitch && LiveKitAudioRackBridge.shared.isAttached {
                 skippedRackAttach = true
@@ -928,26 +1050,6 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             let skippedNCAttach = (ncDecision == .keepExisting || ncDecision == .none)
             applyLocalServerModeration(from: newRoom.localParticipant.permissions)
             applyAllRemoteAudioPlayoutVolumes(in: newRoom)
-
-            let shouldEnableMicNow = shouldEnableMicrophoneCapture()
-            if !shouldEnableMicNow && audioEngineLifecycle.isAlwaysPreparedEnabled {
-                _ = await audioEngineLifecycle.disable(
-                    generation: expectedGeneration,
-                    reason: "post_connect_mic_ineligible"
-                )
-                guard expectedGeneration == connectionGeneration, self.room === newRoom else {
-                    newRoom.remove(delegate: proxy)
-                    await Self.unregisterRoomHandlersOnly(
-                        on: newRoom,
-                        textTopics: MumboRealtimeTopics.defaultTextTopics,
-                        byteTopics: MumboRealtimeTopics.defaultByteTopics,
-                        rpcMethods: Array(pendingRPCHandlers.keys),
-                        switchMethod: Self.channelSwitchRPCMethod
-                    )
-                    await newRoom.disconnect()
-                    return
-                }
-            }
 
             let reusedCaptureOptions = AudioEngineLifecycleCoordinator.shouldReuseCaptureOptions(
                 isWarmSwitch: isSameOriginWarmSwitch,
@@ -966,46 +1068,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     policyCeilingBps: activePolicyCeilingBps
                 )
 
-            let micPublishStartNs = mumboMonotonicNowNs()
-            try await newRoom.localParticipant.setMicrophone(
-                enabled: shouldEnableMicNow,
-                captureOptions: captureOptionsToPass,
-                publishOptions: publishOptionsToPass
-            )
-            let micPublishMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: micPublishStartNs)
-
-            // Generation isolation: if superseded during setMicrophone, tear down ONLY `newRoom`
-            // without touching `self`, the active room's data tracks, rack processors, or audio lease.
-            guard expectedGeneration == connectionGeneration, self.room === newRoom else {
-                _ = await audioEngineLifecycle.disableIfOwned(generation: expectedGeneration, reason: "superseded_after_mic_publish")
-                newRoom.remove(delegate: proxy)
-                await Self.unregisterRoomHandlersOnly(
-                    on: newRoom,
-                    textTopics: MumboRealtimeTopics.defaultTextTopics,
-                    byteTopics: MumboRealtimeTopics.defaultByteTopics,
-                    rpcMethods: Array(pendingRPCHandlers.keys),
-                    switchMethod: Self.channelSwitchRPCMethod
-                )
-                await newRoom.disconnect()
-                return
-            }
-            lastPublishedAudioConfig = effectiveConfig
-
-            let totalMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: connectFlowStartNs)
-            audioEngineLifecycle.recordSwitchDiagnostics(
-                AudioEngineSwitchDiagnostics(
-                    mode: isSameOriginWarmSwitch ? .warm : .cold,
-                    alwaysPreparedAction: alwaysPreparedAction,
-                    prepareMs: prepareMs,
-                    connectMs: connectMs,
-                    micPublishMs: micPublishMs,
-                    totalMs: totalMs,
-                    reusedCaptureOptions: reusedCaptureOptions,
-                    skippedRackAttach: skippedRackAttach,
-                    skippedNCAttach: skippedNCAttach
-                )
-            )
-
+            // Mark room entered immediately (timeToEnterMs) while microphone capture/publish runs
+            // in a generation-guarded background task.
+            let timeToEnterMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: connectFlowStartNs)
             endReconnectBackgroundTask()
             mediaPlaneState = .connected
             connectionState = .connected(roomName: joinToken.roomName)
@@ -1023,7 +1088,6 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 e2eeState = .disabled
             }
             sfuChannelMediaACL = Self.channelMediaACL(from: newRoom.localParticipant.permissions)
-            refreshAudioDevices()
             routeChangeDebouncer.setBaseline(currentRouteFingerprint())
             hardwareMuteSync.setCallActive(true, effectiveMuted: isEffectiveInputMuted)
             startObservingRouteChanges()
@@ -1033,8 +1097,158 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             startMeteringLoop()
             startQoSSamplingLoop()
             rebuildParticipants()
+
+            let capturedWarmAction = warmPrepareAction
+            let capturedWarmPrepareMs = warmPrepareMs
+            let capturedColdPrepareTask = coldPrepareTask
+            let capturedTextTopics = MumboRealtimeTopics.defaultTextTopics
+            let capturedByteTopics = MumboRealtimeTopics.defaultByteTopics
+            let capturedRPCMethods = Array(pendingRPCHandlers.keys)
+            let capturedSwitchMethod = Self.channelSwitchRPCMethod
+            let capturedRoom = newRoom
+            let capturedProxy = proxy
+
+            activeMicPublishTask = Task { @MainActor [weak self] in
+                guard let self else {
+                    capturedColdPrepareTask?.cancel()
+                    return
+                }
+                defer {
+                    if self.connectionGeneration == expectedGeneration {
+                        self.activeMicPublishTask = nil
+                    }
+                }
+
+                let resolvedAction: AudioEngineAlwaysPreparedAction
+                let resolvedPrepareMs: Double
+                if let capturedColdPrepareTask {
+                    let result = await capturedColdPrepareTask.value
+                    resolvedAction = result.action
+                    resolvedPrepareMs = result.prepareMs
+                } else {
+                    resolvedAction = capturedWarmAction ?? .unchangedDisabled
+                    resolvedPrepareMs = capturedWarmPrepareMs
+                }
+
+                guard !Task.isCancelled, expectedGeneration == self.connectionGeneration, self.room === capturedRoom else {
+                    _ = await self.audioEngineLifecycle.disableIfOwned(
+                        generation: expectedGeneration,
+                        reason: "superseded_before_mic_publish"
+                    )
+                    capturedRoom.remove(delegate: capturedProxy)
+                    await Self.unregisterRoomHandlersOnly(
+                        on: capturedRoom,
+                        textTopics: capturedTextTopics,
+                        byteTopics: capturedByteTopics,
+                        rpcMethods: capturedRPCMethods,
+                        switchMethod: capturedSwitchMethod
+                    )
+                    await capturedRoom.disconnect()
+                    return
+                }
+
+                let shouldEnableMicNow = self.shouldEnableMicrophoneCapture()
+                if !shouldEnableMicNow && self.audioEngineLifecycle.isAlwaysPreparedEnabled {
+                    _ = await self.audioEngineLifecycle.disable(
+                        generation: expectedGeneration,
+                        reason: "post_connect_mic_ineligible"
+                    )
+                    guard !Task.isCancelled, expectedGeneration == self.connectionGeneration, self.room === capturedRoom else {
+                        return
+                    }
+                }
+
+                let micPublishStartNs = mumboMonotonicNowNs()
+                do {
+                    try await capturedRoom.localParticipant.setMicrophone(
+                        enabled: shouldEnableMicNow,
+                        captureOptions: captureOptionsToPass,
+                        publishOptions: publishOptionsToPass
+                    )
+                    let micPublishMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: micPublishStartNs)
+                    let totalReadyMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: connectFlowStartNs)
+
+                    guard !Task.isCancelled, expectedGeneration == self.connectionGeneration, self.room === capturedRoom else {
+                        _ = await self.audioEngineLifecycle.disableIfOwned(
+                            generation: expectedGeneration,
+                            reason: "superseded_after_mic_publish"
+                        )
+                        capturedRoom.remove(delegate: capturedProxy)
+                        await Self.unregisterRoomHandlersOnly(
+                            on: capturedRoom,
+                            textTopics: capturedTextTopics,
+                            byteTopics: capturedByteTopics,
+                            rpcMethods: capturedRPCMethods,
+                            switchMethod: capturedSwitchMethod
+                        )
+                        await capturedRoom.disconnect()
+                        return
+                    }
+
+                    self.lastPublishedAudioConfig = effectiveConfig
+                    self.recordSwitchDiagnostics(
+                        AudioEngineSwitchDiagnostics(
+                            mode: isSameOriginWarmSwitch ? .warm : .cold,
+                            alwaysPreparedAction: resolvedAction,
+                            serverConnectMs: serverConnectMs,
+                            tokenMintMs: tokenMintMs,
+                            micPermissionMs: micPermissionMs,
+                            prepareMs: resolvedPrepareMs,
+                            connectMs: connectMs,
+                            audioSubscribeMs: audioSubscribeMs,
+                            micPublishMs: micPublishMs,
+                            timeToEnterMs: timeToEnterMs,
+                            totalMs: totalReadyMs,
+                            serverTiming: serverTiming,
+                            reusedCaptureOptions: reusedCaptureOptions,
+                            skippedRackAttach: skippedRackAttach,
+                            skippedNCAttach: skippedNCAttach
+                        )
+                    )
+                    self.rebuildParticipants()
+                } catch {
+                    let micPublishMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: micPublishStartNs)
+                    let totalReadyMs = AudioEngineLifecycleCoordinator.elapsedMilliseconds(since: connectFlowStartNs)
+                    let isStillOwner = !Task.isCancelled && expectedGeneration == self.connectionGeneration && self.room === capturedRoom
+                    _ = await self.audioEngineLifecycle.disableIfOwned(
+                        generation: expectedGeneration,
+                        reason: isStillOwner ? "mic_publish_error" : "superseded_mic_publish_error"
+                    )
+                    guard isStillOwner else {
+                        return
+                    }
+                    let mappedError = Self.mapMicrophoneErrorIfNeeded(error)
+                    let rawMessage = Self.mapClientError(mappedError).errorDescription ?? "Microphone could not be enabled."
+                    let redactedMessage = ChannelSwitchTransition.sanitizeFailureMessage(rawMessage)
+                    self.recordSwitchDiagnostics(
+                        AudioEngineSwitchDiagnostics(
+                            mode: isSameOriginWarmSwitch ? .warm : .cold,
+                            alwaysPreparedAction: resolvedAction,
+                            serverConnectMs: serverConnectMs,
+                            tokenMintMs: tokenMintMs,
+                            micPermissionMs: micPermissionMs,
+                            prepareMs: resolvedPrepareMs,
+                            connectMs: connectMs,
+                            audioSubscribeMs: audioSubscribeMs,
+                            micPublishMs: micPublishMs,
+                            timeToEnterMs: timeToEnterMs,
+                            totalMs: totalReadyMs,
+                            serverTiming: serverTiming,
+                            reusedCaptureOptions: reusedCaptureOptions,
+                            skippedRackAttach: skippedRackAttach,
+                            skippedNCAttach: skippedNCAttach
+                        )
+                    )
+                    self.onAudioHealthWarning?(redactedMessage)
+                    self.onStateChange?()
+                }
+            }
         } catch {
             // Generation isolation: never let a stale connection failure mutate `self` or wipe a newer room's state.
+            coldPrepareTask?.cancel()
+            if let coldPrepareTask {
+                _ = await coldPrepareTask.value
+            }
             let isCurrentRoom = (expectedGeneration == connectionGeneration && self.room === newRoom)
             if isCurrentRoom {
                 await cleanupStructuredHandlers(on: newRoom)
@@ -1108,6 +1322,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         connectionGeneration &+= 1
         let expectedGeneration = connectionGeneration
         audioEngineLifecycle.beginGeneration(expectedGeneration)
+        activeMicPublishTask?.cancel()
+        activeMicPublishTask = nil
         endReconnectBackgroundTask()
         switchTask?.cancel()
         switchTask = nil
@@ -2373,14 +2589,40 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         enqueueRemoteVolumeUpdates(updates)
     }
 
+    static func filterUnsubscribedAudioItems<T>(
+        _ items: [T],
+        isAudio: (T) -> Bool,
+        isSubscribed: (T) -> Bool
+    ) -> [T] {
+        items.filter { isAudio($0) && !isSubscribed($0) }
+    }
+
+    static func subscribeAudioPublicationsConcurrently<T: Sendable>(
+        _ items: [T],
+        subscribe: @escaping @Sendable (T) async -> Void
+    ) async {
+        guard !items.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for item in items {
+                group.addTask {
+                    await subscribe(item)
+                }
+            }
+        }
+    }
+
     private func subscribeExistingAudioTracks(in room: Room) async {
+        var targets: [RemoteTrackPublication] = []
         for remote in room.remoteParticipants.values {
             for publication in remote.trackPublications.values {
                 guard publication.kind == .audio, !publication.isSubscribed else { continue }
                 if let remotePub = publication as? RemoteTrackPublication {
-                    try? await remotePub.set(subscribed: true)
+                    targets.append(remotePub)
                 }
             }
+        }
+        await Self.subscribeAudioPublicationsConcurrently(targets) { remotePub in
+            try? await remotePub.set(subscribed: true)
         }
     }
 
@@ -4147,6 +4389,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func refreshAudioDevices() {
+        audioDeviceRefreshCount += 1
         let manager = AudioManager.shared
         refreshAudioDeviceListsOnly()
 

@@ -21,6 +21,7 @@ public protocol AudioEngineAlwaysPreparedDriver: AnyObject {
 ///
 /// Obeys Mumbo's Strict Audio Lifecycle Rule: never accesses `AudioManager.shared`
 /// during initialization; only reads/mutates it when an active call requests it.
+/// Dispatches blocking ADM calls off `@MainActor` so UI and signaling startup never stall.
 @MainActor
 public final class LiveKitAudioEngineAlwaysPreparedDriver: AudioEngineAlwaysPreparedDriver {
     public init() {}
@@ -33,10 +34,22 @@ public final class LiveKitAudioEngineAlwaysPreparedDriver: AudioEngineAlwaysPrep
         _ enabled: Bool,
         audioProcessingOptions: AudioProcessingOptions?
     ) async throws {
-        try await AudioManager.shared.setRecordingAlwaysPreparedMode(
+        try await Self.performSetRecordingAlwaysPreparedModeOffMainActor(
             enabled,
             audioProcessingOptions: audioProcessingOptions
         )
+    }
+
+    private nonisolated static func performSetRecordingAlwaysPreparedModeOffMainActor(
+        _ enabled: Bool,
+        audioProcessingOptions: AudioProcessingOptions?
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try await AudioManager.shared.setRecordingAlwaysPreparedMode(
+                enabled,
+                audioProcessingOptions: audioProcessingOptions
+            )
+        }.value
     }
 }
 
@@ -59,49 +72,87 @@ public enum AudioEngineAlwaysPreparedAction: String, Sendable, Equatable {
 public struct AudioEngineSwitchDiagnostics: Sendable, Equatable {
     public let mode: AudioEngineSwitchMode
     public let alwaysPreparedAction: AudioEngineAlwaysPreparedAction
-    public let prepareMs: Double
-    public let connectMs: Double
+    public let serverConnectMs: Double
+    public let tokenMintMs: Double
+    public let micPermissionMs: Double
+    public let audioPrepareMs: Double
+    public let roomConnectMs: Double
+    public let audioSubscribeMs: Double
     public let micPublishMs: Double
-    public let totalMs: Double
+    public let timeToEnterMs: Double
+    public let totalReadyMs: Double
+    public let serverTiming: MumboTokenServerTiming?
     public let reusedCaptureOptions: Bool
     public let skippedRackAttach: Bool
     public let skippedNCAttach: Bool
 
+    /// Backward-compatible aliases.
+    public var prepareMs: Double { audioPrepareMs }
+    public var connectMs: Double { roomConnectMs }
+    public var totalMs: Double { totalReadyMs }
+
     public init(
         mode: AudioEngineSwitchMode,
         alwaysPreparedAction: AudioEngineAlwaysPreparedAction,
+        serverConnectMs: Double = 0,
+        tokenMintMs: Double = 0,
+        micPermissionMs: Double = 0,
         prepareMs: Double,
         connectMs: Double,
+        audioSubscribeMs: Double = 0,
         micPublishMs: Double,
+        timeToEnterMs: Double = 0,
         totalMs: Double,
+        serverTiming: MumboTokenServerTiming? = nil,
         reusedCaptureOptions: Bool,
         skippedRackAttach: Bool,
         skippedNCAttach: Bool
     ) {
         self.mode = mode
         self.alwaysPreparedAction = alwaysPreparedAction
-        self.prepareMs = prepareMs
-        self.connectMs = connectMs
-        self.micPublishMs = micPublishMs
-        self.totalMs = totalMs
+        self.serverConnectMs = Self.sanitizeNonNegative(serverConnectMs)
+        self.tokenMintMs = Self.sanitizeNonNegative(tokenMintMs)
+        self.micPermissionMs = Self.sanitizeNonNegative(micPermissionMs)
+        self.audioPrepareMs = Self.sanitizeNonNegative(prepareMs)
+        self.roomConnectMs = Self.sanitizeNonNegative(connectMs)
+        self.audioSubscribeMs = Self.sanitizeNonNegative(audioSubscribeMs)
+        self.micPublishMs = Self.sanitizeNonNegative(micPublishMs)
+        self.timeToEnterMs = Self.sanitizeNonNegative(timeToEnterMs)
+        self.totalReadyMs = Self.sanitizeNonNegative(totalMs)
+        self.serverTiming = serverTiming
         self.reusedCaptureOptions = reusedCaptureOptions
         self.skippedRackAttach = skippedRackAttach
         self.skippedNCAttach = skippedNCAttach
     }
 
-    public func redactedSummary() -> String {
-        String(
-            format: "mumbo.audio.switch mode=%@ alwaysPrepared=%@ prepareMs=%.2f connectMs=%.2f micPublishMs=%.2f totalMs=%.2f reusedCaptureOptions=%@ skippedRackAttach=%@ skippedNCAttach=%@",
-            mode.rawValue,
-            alwaysPreparedAction.rawValue,
-            prepareMs,
-            connectMs,
-            micPublishMs,
-            totalMs,
-            reusedCaptureOptions ? "true" : "false",
-            skippedRackAttach ? "true" : "false",
-            skippedNCAttach ? "true" : "false"
+    public func toJoinTimingSnapshot() -> MumboJoinTimingSnapshot {
+        MumboJoinTimingSnapshot(
+            mode: mode.rawValue,
+            alwaysPreparedAction: alwaysPreparedAction.rawValue,
+            serverConnectMs: serverConnectMs,
+            tokenMintMs: tokenMintMs,
+            micPermissionMs: micPermissionMs,
+            audioPrepareMs: audioPrepareMs,
+            roomConnectMs: roomConnectMs,
+            audioSubscribeMs: audioSubscribeMs,
+            micPublishMs: micPublishMs,
+            timeToEnterMs: timeToEnterMs,
+            totalReadyMs: totalReadyMs,
+            serverTimingACLMs: serverTiming?.aclMs,
+            serverTimingConflictMs: serverTiming?.conflictMs,
+            serverTimingMintMs: serverTiming?.mintMs,
+            reusedCaptureOptions: reusedCaptureOptions,
+            skippedRackAttach: skippedRackAttach,
+            skippedNCAttach: skippedNCAttach
         )
+    }
+
+    public func redactedSummary() -> String {
+        toJoinTimingSnapshot().redactedSummary()
+    }
+
+    private static func sanitizeNonNegative(_ value: Double) -> Double {
+        value.isFinite && value >= 0.0 ? value : 0.0
     }
 }
 
@@ -162,6 +213,7 @@ public final class AudioEngineLifecycleCoordinator {
     public var onWarning: ((String) -> Void)?
 
     private var desiredEnabled: Bool = false
+    private var intentSequence: UInt64 = 0
     private var scheduledDisableTask: Task<Void, Never>?
 
     public init(driver: any AudioEngineAlwaysPreparedDriver) {
@@ -218,6 +270,8 @@ public final class AudioEngineLifecycleCoordinator {
         let wasAlreadyPrepared = isAlwaysPreparedEnabled
         let driverCurrentlyPrepared = driver.isRecordingAlwaysPreparedMode
         desiredEnabled = true
+        intentSequence &+= 1
+        let capturedIntent = intentSequence
 
         if wasAlreadyPrepared && driverCurrentlyPrepared && lastPreparedOptions == targetOptions {
             preparedProcessingConfig = config
@@ -251,13 +305,14 @@ public final class AudioEngineLifecycleCoordinator {
             return .fallbackOnError
         }
 
-        // Privacy safety belt: if a newer disconnect/idle generation took over while enabling
-        // was in flight and expects alwaysPrepared == false, immediately roll back the dangling enable.
-        guard generation == activeGeneration else {
+        // Privacy safety belt: if a newer disconnect/idle generation OR a same-generation
+        // disable() rollback ran while enabling was in flight and expects alwaysPrepared == false,
+        // immediately roll back the dangling enable so the OS mic indicator never leaks.
+        guard generation == activeGeneration, desiredEnabled, intentSequence == capturedIntent else {
             if !desiredEnabled && driver.isRecordingAlwaysPreparedMode {
                 try? await driver.setRecordingAlwaysPreparedMode(false, audioProcessingOptions: nil)
             }
-            return .skippedStaleGeneration
+            return generation == activeGeneration ? .disabled : .skippedStaleGeneration
         }
 
         lastErrorDescription = nil
@@ -283,6 +338,7 @@ public final class AudioEngineLifecycleCoordinator {
         }
 
         desiredEnabled = false
+        intentSequence &+= 1
         let needsDriverCall = isAlwaysPreparedEnabled || driver.isRecordingAlwaysPreparedMode
         guard needsDriverCall else {
             preparedProcessingConfig = nil
@@ -325,6 +381,7 @@ public final class AudioEngineLifecycleCoordinator {
     public func scheduleDisable(generation: UInt64, reason: String) {
         guard generation == activeGeneration else { return }
         desiredEnabled = false
+        intentSequence &+= 1
         scheduledDisableTask?.cancel()
         scheduledDisableTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
