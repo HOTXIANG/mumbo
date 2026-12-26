@@ -726,10 +726,12 @@ class ReadReceiptPolicyAndSyncTest {
         assertEquals(countBeforeSelect + 1, fakeApi.getChannelCursorsCalls.size)
     }
 
-    private fun isoOffset(baseMs: Long, offsetMs: Long): String =
-        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date(baseMs + offsetMs))
+    companion object {
+        private fun isoOffset(baseMs: Long, offsetMs: Long): String =
+            SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }.format(Date(baseMs + offsetMs))
+    }
 
     private class FakeSyncApiClient : MumboControlPlaneClient {
         val sseEvents = MutableSharedFlow<PublicEvent>(extraBufferCapacity = 32)
