@@ -29,6 +29,238 @@ export const IMESSAGE_BUBBLE_METRICS = Object.freeze({
   hoverBubbleMaxWidthRatio: 0.9,
 });
 
+export const TYPING_UI_TOKENS = Object.freeze({
+  miniAvatarSizePx: 18,
+  miniAvatarOverlapPx: -4,
+  miniAvatarRingWidthPx: 1.5,
+  maxVisibleMiniAvatars: 3,
+  heartbeatIntervalMs: 3000,
+  idleTimeoutMs: 4000,
+  defaultTtlMs: 6000,
+  minTtlMs: 2000,
+  maxTtlMs: 10000,
+});
+
+export interface TypingTarget {
+  scope: "channel" | "direct";
+  id: string;
+}
+
+export type TypingStopReason =
+  | "send"
+  | "empty"
+  | "switch"
+  | "blur"
+  | "idle"
+  | "disconnect";
+
+export interface TypingComposerEmitterOptions {
+  onEmit: (target: TypingTarget, isTyping: boolean) => void;
+  heartbeatIntervalMs?: number;
+  idleTimeoutMs?: number;
+  nowMs?: () => number;
+  setTimeoutFn?: (fn: () => void, delayMs: number) => unknown;
+  clearTimeoutFn?: (handle: unknown) => void;
+}
+
+/**
+ * Clock-injectable composer typing emitter:
+ * - Immediate `true` on first non-empty edit for a target
+ * - `3.0s` heartbeat while active (no per-keystroke flood)
+ * - Immediate `false` on send, clearing to empty, channel/DM switch, blur,
+ *   disconnect, or `4.0s` idle after the last edit (no duplicate stops)
+ */
+export class TypingComposerEmitter {
+  private readonly onEmit: (target: TypingTarget, isTyping: boolean) => void;
+  private readonly heartbeatIntervalMs: number;
+  private readonly idleTimeoutMs: number;
+  private readonly nowMs: () => number;
+  private readonly setTimeoutFn: (fn: () => void, delayMs: number) => unknown;
+  private readonly clearTimeoutFn: (handle: unknown) => void;
+
+  private activeTarget: TypingTarget | null = null;
+  private isActive = false;
+  private lastEmitMs = 0;
+  private heartbeatTimer: unknown = null;
+  private idleTimer: unknown = null;
+
+  constructor(options: TypingComposerEmitterOptions) {
+    this.onEmit = options.onEmit;
+    this.heartbeatIntervalMs = Math.max(
+      1,
+      options.heartbeatIntervalMs ?? TYPING_UI_TOKENS.heartbeatIntervalMs,
+    );
+    this.idleTimeoutMs = Math.max(
+      1,
+      options.idleTimeoutMs ?? TYPING_UI_TOKENS.idleTimeoutMs,
+    );
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.setTimeoutFn =
+      options.setTimeoutFn ?? ((fn: () => void, delayMs: number) => setTimeout(fn, delayMs));
+    this.clearTimeoutFn =
+      options.clearTimeoutFn ??
+      ((handle: unknown) => {
+        clearTimeout(handle as ReturnType<typeof setTimeout>);
+      });
+  }
+
+  getActiveTarget(): TypingTarget | null {
+    return this.activeTarget ? { ...this.activeTarget } : null;
+  }
+
+  isTypingActive(): boolean {
+    return this.isActive;
+  }
+
+  notifyChanged(text: string, target: TypingTarget | null): void {
+    const trimmedId = target?.id.trim() ?? "";
+    if (!target || !trimmedId) {
+      this.stop("switch");
+      return;
+    }
+    const normalized: TypingTarget = { scope: target.scope, id: trimmedId };
+    if (text.trim().length === 0) {
+      if (this.isActive && this.activeTarget) {
+        const sameTarget =
+          this.activeTarget.scope === normalized.scope &&
+          this.activeTarget.id === normalized.id;
+        this.stop(sameTarget ? "empty" : "switch");
+      }
+      return;
+    }
+
+    if (
+      this.isActive &&
+      this.activeTarget &&
+      (this.activeTarget.scope !== normalized.scope ||
+        this.activeTarget.id !== normalized.id)
+    ) {
+      this.stop("switch");
+    }
+
+    const now = this.nowMs();
+    if (!this.isActive) {
+      this.activeTarget = normalized;
+      this.isActive = true;
+      this.lastEmitMs = now;
+      this.onEmit(normalized, true);
+      this.scheduleHeartbeat();
+    } else if (now - this.lastEmitMs >= this.heartbeatIntervalMs) {
+      this.lastEmitMs = now;
+      this.onEmit(normalized, true);
+      this.scheduleHeartbeat();
+    }
+    this.scheduleIdle();
+  }
+
+  stop(_reason: TypingStopReason = "empty"): void {
+    if (!this.isActive || !this.activeTarget) {
+      this.clearTimers();
+      return;
+    }
+    const prev = this.activeTarget;
+    this.activeTarget = null;
+    this.isActive = false;
+    this.lastEmitMs = 0;
+    this.clearTimers();
+    this.onEmit(prev, false);
+  }
+
+  dispose(): void {
+    this.activeTarget = null;
+    this.isActive = false;
+    this.lastEmitMs = 0;
+    this.clearTimers();
+  }
+
+  private scheduleHeartbeat(): void {
+    this.clearHeartbeatTimer();
+    this.heartbeatTimer = this.setTimeoutFn(() => {
+      this.heartbeatTimer = null;
+      if (!this.isActive || !this.activeTarget) return;
+      this.lastEmitMs = this.nowMs();
+      this.onEmit(this.activeTarget, true);
+      this.scheduleHeartbeat();
+    }, this.heartbeatIntervalMs);
+  }
+
+  private scheduleIdle(): void {
+    this.clearIdleTimer();
+    this.idleTimer = this.setTimeoutFn(() => {
+      this.idleTimer = null;
+      this.stop("idle");
+    }, this.idleTimeoutMs);
+  }
+
+  private clearHeartbeatTimer(): void {
+    if (this.heartbeatTimer !== null) {
+      this.clearTimeoutFn(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      this.clearTimeoutFn(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private clearTimers(): void {
+    this.clearHeartbeatTimer();
+    this.clearIdleTimer();
+  }
+}
+
+/**
+ * Slices typing participants to at most `maxVisible` (default `3`) mini-avatars
+ * and computes the overflow count.
+ */
+export function sliceTypingAvatarStack<T>(
+  participants: readonly T[],
+  maxVisible: number = TYPING_UI_TOKENS.maxVisibleMiniAvatars,
+): { visible: T[]; overflowCount: number } {
+  const cap = Math.max(1, Math.floor(maxVisible));
+  if (participants.length <= cap) {
+    return { visible: [...participants], overflowCount: 0 };
+  }
+  return {
+    visible: participants.slice(0, cap),
+    overflowCount: participants.length - cap,
+  };
+}
+
+/**
+ * Formats a localized who-is-typing caption matching Apple
+ * `IMessageTypingIndicatorBubble.localizedCaption`:
+ * - ZH: `Alice 正在输入…` / `Alice、Bob 正在输入…` / `Alice、Bob 等 4 人正在输入…`
+ * - EN: `Alice is typing…` / `Alice and Bob are typing…` / `Alice, Bob, and 2 more are typing…`
+ */
+export function formatTypingSummary(
+  names: readonly string[],
+  locale: string = "en",
+): string {
+  const cleaned = names
+    .map((n) => n.trim())
+    .filter((n) => n.length > 0);
+  if (cleaned.length === 0) return "";
+
+  const tag = (locale ?? "").trim().toLowerCase();
+  const isZh = tag === "zh" || tag.startsWith("zh-") || tag.startsWith("zh_");
+
+  if (cleaned.length === 1) {
+    return isZh ? `${cleaned[0]} 正在输入…` : `${cleaned[0]} is typing…`;
+  }
+  if (cleaned.length === 2) {
+    return isZh
+      ? `${cleaned[0]}、${cleaned[1]} 正在输入…`
+      : `${cleaned[0]} and ${cleaned[1]} are typing…`;
+  }
+  return isZh
+    ? `${cleaned[0]}、${cleaned[1]} 等 ${cleaned.length} 人正在输入…`
+    : `${cleaned[0]}, ${cleaned[1]}, and ${cleaned.length - 2} more are typing…`;
+}
+
 export const CHAT_HOVER_TIMESTAMP_DELAY_MS = IMESSAGE_BUBBLE_METRICS.hoverTimestampDelayMs;
 export const CHAT_HOVER_BUBBLE_MAX_WIDTH_RATIO = IMESSAGE_BUBBLE_METRICS.hoverBubbleMaxWidthRatio;
 

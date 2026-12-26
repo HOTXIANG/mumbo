@@ -37,6 +37,7 @@ import {
   isMessageMentioningUser,
   readersForMessage,
   resolveReaderDisplayName,
+  resolveTypingDisplayName,
   tokenizeMessageMentions,
   tokenizeSafeMessageLinks,
 } from "./state.ts";
@@ -45,21 +46,25 @@ import type {
   ChatMessageEntry,
   MentionCandidate,
   ToastTone,
+  TypingParticipantEntry,
   WebAppViewState,
 } from "./state.ts";
 import type { PresenceParticipant } from "../index.ts";
 import {
+  TYPING_UI_TOKENS,
   clampTimestampSwipeOffset,
   classifyClipboardPaste,
+  formatTypingSummary,
   getBubbleCornerRadii,
   isBlankAreaDomTarget,
   shouldAllowTimelineSwipeStart,
   shouldBlurOnBlankAreaClick,
   shouldShowInlineSendButton,
   shouldTrackTimestampSwipe,
+  sliceTypingAvatarStack,
   validateSendFileSelection,
 } from "./imessage.ts";
-import type { RectLike } from "./imessage.ts";
+import type { RectLike, TypingStopReason } from "./imessage.ts";
 import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 import { ImageGalleryModal } from "./ImageGalleryModal.tsx";
 import { PhotoStackView } from "./PhotoStackView.tsx";
@@ -90,6 +95,8 @@ import {
 interface ChatPaneProps {
   state: WebAppViewState;
   typingNames?: readonly string[];
+  onComposerTypingActivity?: (text: string, isDirect: boolean, targetId: string | null) => void;
+  onComposerTypingStop?: (reason?: TypingStopReason) => void;
   onJoinChannel?: (channelId: string) => void;
   onOpenGoLive?: () => void;
   onWatchStream?: (streamId: string) => void;
@@ -191,24 +198,72 @@ function BubbleTail({ isSelf }: { isSelf: boolean }) {
   );
 }
 
-function TypingIndicatorBubble({ names }: { names: readonly string[] }) {
-  const label =
-    names.length === 1
-      ? `${names[0]} is typing`
-      : names.length > 1
-        ? `${names.join(", ")} are typing`
-        : "Typing";
+function TypingIndicatorBubble({
+  participants,
+  locale,
+  presenceAvatarUrlByIdentity,
+  getCachedUserAvatarUrl,
+  onLoadUserAvatarUrl,
+}: {
+  participants: readonly TypingParticipantEntry[];
+  locale: string;
+  presenceAvatarUrlByIdentity: Readonly<Record<string, string | undefined>>;
+  getCachedUserAvatarUrl?: (userId: string, knownETag?: string) => string | null;
+  onLoadUserAvatarUrl?: (userId: string, knownETag?: string) => Promise<string | null>;
+}) {
+  const names = participants.map((p) => p.displayName.trim() || p.identity);
+  const caption = formatTypingSummary(names, locale);
+  const { visible } = sliceTypingAvatarStack(
+    participants,
+    TYPING_UI_TOKENS.maxVisibleMiniAvatars,
+  );
 
   return (
-    <div class="chat-group peer chat-typing-group" role="status" aria-live="polite" aria-label={label}>
+    <div
+      class="chat-group peer chat-typing-group"
+      role="status"
+      aria-live="polite"
+      aria-label={caption || (locale.toLowerCase().startsWith("zh") ? "正在输入…" : "Typing…")}
+    >
       <div class="chat-item peer has-tail">
         <div class="chat-typing-bubble">
+          {visible.length > 0 && (
+            <span class="chat-typing-avatar-stack" aria-hidden="true">
+              {visible.map((participant, idx) => (
+                <span
+                  key={participant.identity}
+                  class="chat-typing-avatar-slot"
+                  style={{
+                    marginLeft:
+                      idx === 0 ? "0px" : `${TYPING_UI_TOKENS.miniAvatarOverlapPx}px`,
+                    zIndex: visible.length - idx,
+                  }}
+                >
+                  <ReaderAvatar
+                    identity={participant.identity}
+                    displayName={participant.displayName}
+                    size={TYPING_UI_TOKENS.miniAvatarSizePx}
+                    hasAvatar={participant.hasAvatar}
+                    avatarETag={participant.avatarETag}
+                    presenceAvatarUrl={presenceAvatarUrlByIdentity[participant.identity]}
+                    withRing
+                    getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+                    onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+                  />
+                </span>
+              ))}
+            </span>
+          )}
           <span class="chat-typing-dots" aria-hidden="true">
             <span class="chat-typing-dot" style={{ animationDelay: "0s" }} />
             <span class="chat-typing-dot" style={{ animationDelay: "0.16s" }} />
             <span class="chat-typing-dot" style={{ animationDelay: "0.32s" }} />
           </span>
-          <span class="chat-typing-reduced-label">Typing…</span>
+          {caption && (
+            <span class="chat-typing-caption" aria-hidden="true">
+              {caption}
+            </span>
+          )}
           <BubbleTail isSelf={false} />
         </div>
       </div>
@@ -228,6 +283,8 @@ function formatPasteHint(): string {
 export function ChatPane({
   state,
   typingNames,
+  onComposerTypingActivity,
+  onComposerTypingStop,
   onOpenGoLive,
   onWatchStream,
   onSendMessage,
@@ -345,12 +402,54 @@ export function ChatPane({
   const canSend = canCompose && canSendComposerDraft(draft, pendingAttachments);
   const channelGalleryIds = collectChannelGalleryAttachmentIds(entries);
 
-  const activeTypingNames = isDirectMode
-    ? []
-    : (
-        typingNames ??
-        (activeChannelId ? (state.typingParticipantsByChannel?.[activeChannelId] ?? []) : [])
-      ).filter((name) => name.trim().length > 0 && name !== state.identity);
+  const historySenderNamesForTyping = buildHistorySenderNames(entries);
+  const rawTypingEntries: TypingParticipantEntry[] = isDirectMode
+    ? (activeDirectPeer ? (state.typingByDirectPeer?.[activeDirectPeer] ?? []) : [])
+    : (() => {
+        const typed = activeChannelId ? (state.typingByChannel?.[activeChannelId] ?? []) : [];
+        if (typed.length > 0) return typed;
+        const legacyNames =
+          typingNames ??
+          (activeChannelId ? (state.typingParticipantsByChannel?.[activeChannelId] ?? []) : []);
+        return legacyNames
+          .map((name) => name.trim())
+          .filter((name) => name.length > 0 && name !== state.identity)
+          .map((name) => ({
+            identity: name,
+            displayName: name,
+            hasAvatar: false,
+            updatedAt: "",
+            expiresAtMs: Number.MAX_SAFE_INTEGER,
+          }));
+      })();
+  const activeTypingParticipants = rawTypingEntries
+    .filter(
+      (entry) =>
+        entry.identity.trim().length > 0 &&
+        entry.identity !== state.identity &&
+        !ignoredSet.has(entry.identity),
+    )
+    .map((entry) => ({
+      ...entry,
+      displayName: resolveTypingDisplayName({
+        identity: entry.identity,
+        payloadDisplayName: entry.displayName,
+        socialAliases: state.socialAliasesByIdentity,
+        presenceParticipants: state.participants,
+        historySenderNames: historySenderNamesForTyping,
+      }),
+    }));
+  const typingTargetId = isDirectMode
+    ? activeDirectPeer
+    : isInVoiceChannel
+      ? activeChannelId
+      : null;
+
+  useEffect(() => {
+    return () => {
+      onComposerTypingStop?.("switch");
+    };
+  }, [viewKey, onComposerTypingStop]);
 
   // Mention autocomplete candidates: ranked channel participants -> online -> history senders.
   // `@all` is strictly hidden in 1:1 DM mode.
@@ -382,7 +481,7 @@ export function ChatPane({
     scrollRef,
     {
       hasContent: groups.length > 0,
-      deps: [viewKey, entries.length, activeTypingNames.length, pendingAttachments.length],
+      deps: [viewKey, entries.length, activeTypingParticipants.length, pendingAttachments.length],
     },
   );
 
@@ -740,6 +839,7 @@ export function ChatPane({
     const nextDraft = `${before}${inserted}${after}`;
     const nextCaret = before.length + inserted.length;
     setDraft(nextDraft);
+    onComposerTypingActivity?.(nextDraft, isDirectMode, typingTargetId);
     setMentionQueryState(null);
     setMentionDismissedAt(null);
     setMentionActiveIdx(0);
@@ -758,6 +858,7 @@ export function ChatPane({
 
   const submitDraft = () => {
     if (!canSend) return;
+    onComposerTypingStop?.("send");
     const text = draft.trim();
     const knownIds = mentionCandidatePool.map((c) => c.identity);
     const extracted = extractMentionsFromBody(text, knownIds, isDirectMode);
@@ -1563,7 +1664,15 @@ export function ChatPane({
           })
         )}
 
-        {activeTypingNames.length > 0 && <TypingIndicatorBubble names={activeTypingNames} />}
+        {activeTypingParticipants.length > 0 && (
+          <TypingIndicatorBubble
+            participants={activeTypingParticipants}
+            locale={locale}
+            presenceAvatarUrlByIdentity={presenceAvatarUrlByIdentity}
+            getCachedUserAvatarUrl={getCachedUserAvatarUrl}
+            onLoadUserAvatarUrl={onLoadUserAvatarUrl}
+          />
+        )}
         </div>
         <ScrollEdgeOverlays edges={chatScrollEdges} />
       </div>
@@ -1900,6 +2009,10 @@ export function ChatPane({
                 const target = e.currentTarget as HTMLTextAreaElement;
                 setDraft(target.value);
                 syncMentionQuery(target.value, target.selectionStart);
+                onComposerTypingActivity?.(target.value, isDirectMode, typingTargetId);
+              }}
+              onBlur={() => {
+                onComposerTypingStop?.("blur");
               }}
               onClick={(e) => {
                 const target = e.currentTarget as HTMLTextAreaElement;

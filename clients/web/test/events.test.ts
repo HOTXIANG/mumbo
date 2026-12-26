@@ -6,6 +6,8 @@ import {
   SseLineParser,
   buildEventsStreamUrl,
   sanitizeReadCursorPayload,
+  sanitizeTypingUpdatedPayload,
+  shouldAdvancePublicEventID,
 } from "../src/events.ts";
 import type {
   EventSourceFactoryContext,
@@ -413,4 +415,169 @@ test("MumboEventStreamClient uses header-only Bearer fetch streaming, parses mes
   assert.equal(clearedAvatar?.has_avatar, false);
   assert.equal("avatar_etag" in (clearedAvatar ?? {}), false);
   assert.equal("unread_count" in (clearedAvatar ?? {}), false);
+});
+
+test("sanitizeTypingUpdatedPayload and shouldAdvancePublicEventID protect replay cursor and reject secrets", async () => {
+  assert.throws(
+    () =>
+      sanitizeTypingUpdatedPayload({
+        scope: "channel",
+        identity: "alice",
+        channel_id: "lobby",
+        is_typing: true,
+        updated_at: "2026-12-26T12:00:00Z",
+        token: "leak",
+      }),
+    /forbidden key/,
+  );
+
+  assert.equal(
+    sanitizeTypingUpdatedPayload({
+      scope: "unknown",
+      identity: "alice",
+      channel_id: "lobby",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    }),
+    null,
+  );
+
+  assert.equal(
+    sanitizeTypingUpdatedPayload({
+      scope: "channel",
+      identity: "alice",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    }),
+    null,
+  );
+
+  assert.equal(
+    sanitizeTypingUpdatedPayload({
+      scope: "direct",
+      identity: "alice",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    }),
+    null,
+  );
+
+  const sanitized = sanitizeTypingUpdatedPayload({
+    scope: "direct",
+    identity: "  bob  ",
+    peer_identity: "  alice  ",
+    is_typing: true,
+    expires_at: "  2026-12-26T12:00:06Z  ",
+    updated_at: "2026-12-26T12:00:00Z",
+    display_name: "  Bob  ",
+    has_avatar: false,
+    avatar_etag: "should-be-dropped",
+  });
+  assert.deepEqual(sanitized, {
+    scope: "direct",
+    identity: "bob",
+    peer_identity: "alice",
+    is_typing: true,
+    expires_at: "2026-12-26T12:00:06Z",
+    updated_at: "2026-12-26T12:00:00Z",
+    display_name: "Bob",
+    has_avatar: false,
+  });
+
+  // Never advance public SSE cursor for typing_updated (channel OR direct), even with proxy-injected id:.
+  assert.equal(
+    shouldAdvancePublicEventID({ id: 99, type: "typing_updated" }, "99"),
+    false,
+  );
+  assert.equal(
+    shouldAdvancePublicEventID({ id: 0, type: "typing_updated" }, null),
+    false,
+  );
+  assert.equal(
+    shouldAdvancePublicEventID({ id: 42, type: "channel_updated" }, "42"),
+    true,
+  );
+
+  // Verify MumboEventStreamClient keeps lastEventId intact across typing_updated frames.
+  const created: FakeEventSource[] = [];
+  const received: PublicEvent[] = [];
+  const client = new MumboEventStreamClient({
+    baseUrl: "https://mumbo.example.com",
+    eventSourceFactory: (url, ctx) => {
+      const es = new FakeEventSource(url, ctx);
+      created.push(es);
+      return es;
+    },
+  });
+  client.subscribeTypingEvents((ev) => received.push(ev));
+  client.start();
+  const es = created[0];
+  es.emitOpen();
+
+  es.emitNamed(
+    "channel_updated",
+    JSON.stringify({
+      id: 17,
+      timestamp: "2026-12-26T12:00:00Z",
+      type: "channel_updated",
+      channel: {
+        id: "lobby",
+        parent_id: null,
+        name: "Lobby",
+        description: "",
+        position: 0,
+        max_users: 0,
+        room_name: "mumbo-lobby",
+        created_at: "2026-12-26T11:00:00Z",
+      },
+    }),
+    "17",
+  );
+  assert.equal(client.getLastEventId(), "17");
+
+  es.emitNamed(
+    "typing_updated",
+    JSON.stringify({
+      id: 0,
+      timestamp: "2026-12-26T12:00:01Z",
+      type: "typing_updated",
+      channel_id: "lobby",
+      typing: {
+        scope: "channel",
+        identity: "bob",
+        channel_id: "lobby",
+        is_typing: true,
+        updated_at: "2026-12-26T12:00:01Z",
+        display_name: "Bob",
+      },
+    }),
+    "999",
+  );
+  es.emitNamed(
+    "typing_updated",
+    JSON.stringify({
+      id: 0,
+      timestamp: "2026-12-26T12:00:02Z",
+      type: "typing_updated",
+      channel_id: "should-strip",
+      room_name: "should-strip",
+      typing: {
+        scope: "direct",
+        identity: "bob",
+        peer_identity: "alice",
+        is_typing: true,
+        updated_at: "2026-12-26T12:00:02Z",
+      },
+    }),
+  );
+
+  assert.equal(client.getLastEventId(), "17");
+  assert.equal(received.length, 2);
+  assert.equal(received[0].id, 0);
+  assert.equal(received[0].typing?.scope, "channel");
+  assert.equal(received[1].id, 0);
+  assert.equal(received[1].typing?.scope, "direct");
+  assert.equal(received[1].channel_id, undefined);
+  assert.equal(received[1].room_name, undefined);
+  client.stop();
 });

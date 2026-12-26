@@ -288,6 +288,18 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   const handleCloseDirectMessage = useCallback(() => {
     controller.closeDirectMessage();
   }, [controller]);
+  const handleComposerTypingActivity = useCallback(
+    (text: string, isDirect: boolean, targetId: string | null) => {
+      controller.notifyComposerTypingChanged(text, isDirect, targetId);
+    },
+    [controller],
+  );
+  const handleComposerTypingStop = useCallback(
+    (reason?: "send" | "empty" | "switch" | "blur" | "idle" | "disconnect") => {
+      controller.notifyComposerTypingStopped(reason);
+    },
+    [controller],
+  );
   const handleToggleDirectSection = useCallback(() => {
     controller.toggleDirectSectionCollapsed();
   }, [controller]);
@@ -801,6 +813,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                 )}
                 <ChatPane
                   state={state}
+                  onComposerTypingActivity={handleComposerTypingActivity}
+                  onComposerTypingStop={handleComposerTypingStop}
                   onJoinChannel={handleJoinChannel}
                   onOpenGoLive={() => controller.openGoLiveModal()}
                   onWatchStream={(streamId) => void controller.watchStream(streamId)}
