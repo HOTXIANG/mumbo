@@ -2129,22 +2129,6 @@
         }
       }
     },
-    "Read by %@, %@ +%lld" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Read by %@, %@ +%lld"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@、%@ 等 +%lld 人已读"
-          }
-        }
-      }
-    },
     "Read by (%lld)" : {
       "localizations" : {
         "en" : {
@@ -2221,22 +2205,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "查看已读此消息的人员"
-          }
-        }
-      }
-    },
-    "%@、%@ 等 %lld 人已读" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@、%@ 等 %lld 人已读"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@、%@ 等 %lld 人已读"
           }
         }
       }

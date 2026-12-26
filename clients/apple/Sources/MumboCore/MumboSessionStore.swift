@@ -1698,7 +1698,9 @@ public final class MumboSessionStore: ObservableObject {
         guard !incoming.isEmpty else { return }
         var map = [String: MumboReadCursor]()
         for existing in channelReadCursorsByChannel[channelID] ?? [] {
-            map[existing.identity] = existing
+            let key = existing.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            map[key] = existing
         }
         var didChange = false
         for cursor in incoming {

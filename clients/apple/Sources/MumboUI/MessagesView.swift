@@ -1563,6 +1563,7 @@ public struct MessagesView: View {
             localIdentity: effectiveAvatarLocalIdentity,
             sessionScopeGeneration: sessionScopeGeneration,
             avatarVersionsByID: avatarVersionsByID,
+            locale: effectiveReaderLocale,
             loadAvatar: onLoadUserAvatar
         )
     }

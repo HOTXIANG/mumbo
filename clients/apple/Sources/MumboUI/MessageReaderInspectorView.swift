@@ -184,6 +184,7 @@ public struct MumboReaderAvatarStackView: View {
     public let localIdentity: String
     public let sessionScopeGeneration: UInt64
     public let avatarVersionsByID: [String: String]
+    public let locale: Locale
     public let loadAvatar: ((String, String?) async throws -> Data?)?
 
     public init(
@@ -193,6 +194,7 @@ public struct MumboReaderAvatarStackView: View {
         localIdentity: String = "",
         sessionScopeGeneration: UInt64 = 0,
         avatarVersionsByID: [String: String] = [:],
+        locale: Locale = .current,
         loadAvatar: ((String, String?) async throws -> Data?)? = nil
     ) {
         self.readers = readers
@@ -201,6 +203,7 @@ public struct MumboReaderAvatarStackView: View {
         self.localIdentity = localIdentity
         self.sessionScopeGeneration = sessionScopeGeneration
         self.avatarVersionsByID = avatarVersionsByID
+        self.locale = locale
         self.loadAvatar = loadAvatar
     }
 
@@ -248,7 +251,7 @@ public struct MumboReaderAvatarStackView: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(MumboReadReceiptPolicy.formatReaderSummary(readers: readers))
+        .accessibilityLabel(MumboReadReceiptPolicy.formatReaderSummary(readers: readers, locale: locale))
     }
 }
 
@@ -415,7 +418,6 @@ public struct MumboMessageReaderInspectorView: View {
                 usesInitialFallback: true,
                 loadAvatar: loadAvatar
             )
-            .opacity(0.75)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(member.displayName)

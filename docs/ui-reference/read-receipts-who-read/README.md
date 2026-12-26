@@ -14,8 +14,8 @@
 | Reader Inspector popover & states (`280pt × <=340pt` macOS/iPadOS popover; `.medium`/`.large` sheet on compact iOS): `Read by (4)` with `28pt` avatars, display names, muted `@identity`, timestamps, `Not yet read in channel (2)`, and empty state `No readers yet` | ![Reader Inspector Light](screenshots/macos-who-read-inspector-light.png) | ![Reader Inspector Dark](screenshots/macos-who-read-inspector-dark.png) | `640 × 380` |
 
 > **Synthetic demo data (zero real credentials / zero PII):**
-> - Rendered directly from real `MumboUI` views (`MessagesView`, `MumboReaderAvatarStackView`, `MumboMessageReaderInspectorView`, `MumboAvatarView`, `IMessageBubbleShape`) at 2× Retina on macOS (offscreen `NSHostingView` for Light timeline and Light/Dark Inspector; `ImageRenderer` at `scale = 2.0` for Dark timeline to avoid offscreen `ScrollView` backing-layer loss).
-> - All identities (`maya`, `alex`, `sam`, `lin`, `noah`, `priya`, `zoe`, `kai`), channel (`Studio-Lobby`), and timestamps are 100% synthetic.
+> - Rendered directly from real `MumboUI` views (`MumboReaderAvatarStackView`, `MumboMessageReaderInspectorView`, `MumboAvatarView`, `IMessageBubbleShape`) at 2× Retina on macOS (`ImageRenderer` at `scale = 2.0` for both Light and Dark timelines with identical synthetic fixtures including `PM to Maya`; offscreen `NSHostingView` for both Light and Dark Inspector panels).
+> - All identities (`maya`, `alex`, `sam`, `lin`, `noah`, `priya`, `zoe`, `kai`, `omar`), channel (`Studio-Lobby`), and timestamps are 100% synthetic.
 
 ---
 
