@@ -1,8 +1,7 @@
 # Mentions (`@user` / `@all`) & Unread `@` Badges — Apple-First Benchmark Reference (Part 1)
 
 > **Source baseline:** `clients/apple/Sources/MumboCore/{Models.swift,MumboMentionParser.swift,MumboPreferences.swift,MumboSessionStore.swift}` and `clients/apple/Sources/MumboUI/{MentionAutocompleteView.swift,PasteInterceptingTextInput.swift,MessagesView.swift,ImageAttachmentSupport.swift,ChannelTreeView.swift,PreferencesView.swift,MumboRootView.swift,Resources/Localizable.xcstrings}` (macOS 14+ / iOS 17+, SwiftUI + Liquid Glass / system materials).
-> **Related Issues:** `#570` (Apple benchmark — Part 1: mentions), `#568` (server structured mention metadata & `@all` rate limit).
-> **Part 2 note:** Dedicated 1:1 DM inbox sidebar section and `direct_message_created` SSE separation will extend this directory in the follow-up Apple DM Issue (`#569`).
+> **Related Issues:** `#570` (Apple benchmark — Part 1: mentions), `#572` (Apple benchmark — Part 2: dedicated 1:1 DM inbox & thread view), `#568` (server structured mention metadata & `@all` rate limit), `#569` (server `GET /api/v1/direct-messages` & private `direct_message_created` SSE).
 > **Cross-platform rule:** Android (Jetpack Compose), Windows (WinUI 3), Linux (GTK4/libadwaita), and Web must follow [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md) and faithfully replicate these layout metrics, color tokens, keyboard precedence, pill/bubble highlight states, and privacy invariants on their native UI SDKs.
 
 ---
@@ -126,3 +125,102 @@
 - **Candidate rows:** Combined single accessible stop (`"DisplayName, @identity"` with hint `"In channel"`, or `"Mention everyone (@all)"`) with `.isSelected` trait on the highlighted keyboard row.
 - **Sidebar `@` badge:** Announces `"1 unread mention"` / `"<N> unread mentions"` independently alongside the numeric unread badge.
 - **Motion:** Respects `@Environment(\.accessibilityReduceMotion)` for popover entrance/dismissal transitions.
+
+---
+
+# Part 2 — Dedicated 1:1 Direct Messaging Inbox, Private SSE & Thread View (`#572`)
+
+> **Source baseline:** `clients/apple/Sources/MumboCore/{Models.swift,MumboAPIClient.swift,MumboSessionStore.swift}` and `clients/apple/Sources/MumboUI/{DirectMessagesUI.swift,ChannelTreeView.swift,MessagesView.swift,MumboRootView.swift,UserProfileSupport.swift,Resources/Localizable.xcstrings}` (macOS 14+ / iOS 17+, SwiftUI + system materials).
+> **Related Issues:** `#572` (Apple DM benchmark), `#569` (server `GET /api/v1/direct-messages` & ephemeral private `direct_message_created` SSE).
+
+---
+
+## 7. Part 2 Screenshots (Light & Dark Synthetic Captures, 2× Retina)
+
+| View / State | Light Mode | Dark Mode | Dimensions (pt) |
+| --- | :---: | :---: | :---: |
+| Collapsible sidebar **Direct Messages** inbox (expanded with online dots, relative timestamps, `"You: "` prefix, `"[Image]"` fallback, and blue unread badge; collapsed strip showing summed unread badge) alongside the `+` **New Direct Message** searchable picker popover (self excluded, ignored user pill) | ![DM Inbox Sidebar Light](screenshots/macos-dm-inbox-sidebar-light.png) | ![DM Inbox Sidebar Dark](screenshots/macos-dm-inbox-sidebar-dark.png) | `640 × 365` |
+| Dedicated **1:1 Direct Message** thread view: peer header (`Maya Chen`, `@maya · Online`) with trailing `"← Back to #Studio-Lobby"` capsule, incoming/outgoing bubbles, dark translucent `@maya` mention pill on outgoing blue gradient, `#562` peer read receipt (`Read · 10:42`), privacy footer (`@all` disabled), and `#525` single `+` composer & inline Send button | ![DM Thread Light](screenshots/macos-dm-thread-light.png) | ![DM Thread Dark](screenshots/macos-dm-thread-dark.png) | `640 × 460` |
+
+> **Synthetic demo data (identical fixtures across Light & Dark, zero real credentials / zero PII):**
+> - Rendered at `scale = 2.0` via `ImageRenderer` directly from `MumboDirectMessageSectionView`, `MumboDirectMessageHeaderView`, `MumboDirectAvatarWithPresenceView`, and `MumboAvatarView` (for the `+ New DM Picker Popover` preview, `TextField` / `ScrollView` are rendered with identical layout tokens because `ImageRenderer` cannot snapshot AppKit controls).
+> - Synthetic identities: `Maya Chen` (`@maya`, online, 3 unread), `Alex Rivera` (`@alex`, online, outgoing preview `"You: Ready for design review!"`), `Sam Patel` (`@sam`, online, `Ignored`), `Noah Park` (`@noah`, offline, attachment-only `"[Image]"`), and local self `Jordan` (`you`, strictly excluded from picker).
+> - Synthetic channel: `#Studio-Lobby`.
+
+---
+
+## 8. Part 2 Layout Metrics & Design Tokens (`MumboDirectMessageUIStyle`)
+
+| Token | Value | Notes |
+| --- | :---: | --- |
+| `sectionHeaderHeight` | **`28 pt`** | Collapsible sidebar header with chevron, title, collapsed unread pill, and `+` button |
+| `rowCornerRadius` | **`10 pt`** | Continuous rounded rectangle selection highlight |
+| `rowHorizontalPadding` / `vertical` | **`8 pt` / `6 pt`** | Comfortable pointer & touch row inset |
+| `rowAvatarSize` | **`32 pt`** | Circular `MumboAvatarView(usesInitialFallback: true)` |
+| `headerAvatarSize` | **`30 pt`** | Dedicated 1:1 DM thread header avatar |
+| `headerHeight` | **`52 pt`** | Minimum height inside detail pane (leaves `#472` 3-button titlebar untouched) |
+| `onlineDotSize` / `borderWidth` | **`8 pt` / `1.5 pt`** | Green presence dot at bottom-trailing with platform surface ring |
+| `badgeMinWidth` / `height` | **`18 pt` / `18 pt`** | Unread capsule (`99+` cap), `10 pt` bold monospaced digit |
+| `pickerWidth` / `maxHeight` | **`280 pt` / `340 pt`** | Searchable `+` New Direct Message popover |
+| `pickerAvatarSize` / `rowHeight` | **`28 pt` / `44 pt`** | Consistent row target inside picker scroll view |
+| `backButtonHeight` / `horizontalPadding` | **`28 pt` / `11 pt`** | Trailing `"Back to #<Channel>"` capsule button |
+| `emptyStateAvatarSize` | **`56 pt`** | Centered avatar in `MumboDirectMessageEmptyStateView` |
+
+### Measured WCAG AA Contrast Ratios (`>= 4.5:1` in Light & Dark)
+
+| Role | Light Mode | Dark Mode | Measured Contrast |
+| --- | :---: | :---: | :---: |
+| DM unread badge fill + text | `#FFFFFF` on `#1D4ED8` | `#FFFFFF` on `#1D4ED8` | **6.70:1** |
+| `"Back to #<Channel>"` capsule | `#1D4ED8` on `#DDEAF7` | `#93C5FD` on `#1F354D` | **5.48:1** (Light) / **6.95:1** (Dark) |
+| Outgoing blue bubble `@user` pill | `#FFFFFF` on `black @ 24%` | `#FFFFFF` on `black @ 24%` | **5.28:1–7.22:1** |
+| `MumboAvatarView` fallback white initials | `#FFFFFF` on `#1E62D0` | same | **5.66:1** |
+| `MumboAvatarView` fallback white initials | `#FFFFFF` on `#2E7D32` | same | **5.13:1** |
+| `MumboAvatarView` fallback white initials | `#FFFFFF` on `#6A1B9A` | same | **9.39:1** |
+| `MumboAvatarView` fallback white initials | `#FFFFFF` on `#B7472A` | same | **5.32:1** |
+| `MumboAvatarView` fallback white initials | `#FFFFFF` on `#00695C` | same | **6.61:1** |
+| `MumboAvatarView` fallback white initials | `#FFFFFF` on `#455A64` | same | **7.24:1** |
+| Selected inbox row highlight | `accentColor @ 14%` | `accentColor @ 28%` | Preserves `.primary` label legibility |
+
+---
+
+## 9. Interaction, Data Separation, Privacy & Unified Entrypoints
+
+- **Strict timeline separation:** `MumboSessionStore.timelineMessages(for:)` returns **only** channel messages (`chatMessages(for:)`). 1:1 DMs live exclusively in `directMessages(for:)` (filtering ignored senders).
+- **Canonical API & zero cache:** `listDirectConversations`, `listDirectMessages`, `sendDirectMessage`, `getDirectReadCursor`, and `setDirectReadCursor` all target `/api/v1/direct-messages*` (never `/api/v1/dm/`) with header-only `Authorization: Bearer <join JWT>`, `cachePolicy: .reloadIgnoringLocalCacheData`, and `Cache-Control: no-store`.
+- **Fail-closed real-time private SSE:** `direct_message_created` frames require `scope == .direct`, non-empty `localIdentity`/`senderIdentity`/`recipientIdentity`, and `localIdentity == senderIdentity || localIdentity == recipientIdentity`. Ephemeral private frames (`id: 0` or omitted) never advance public `Last-Event-ID`.
+- **In-flight refresh race safety:** `refreshDirectConversations()` tracks `directConversationsMutationGeneration` so an in-flight GET never overwrites a newer live SSE or optimistic DM row received while the request was pending.
+- **Session scope & zero leakage:** Full 4-field scope checks `(sessionScopeGeneration, currentServerKey, activeBookmark?.identity, activeJoinToken)` guard async awaits and catches. Zero DM bodies, peer identities, cursors, or JWTs are ever written to `MumboDiagnosticsLogBuffer`, `os.Logger`, `print`, or error toasts (`"Direct message could not be sent."`).
+- **4 unified DM entrypoints (all route to `openDirectMessage(identity:displayName:)`):**
+  1. Sidebar participant context menu `"Direct Message"` (`ChannelTreeView.swift`)
+  2. `UserProfileInspectorPopover` `"Message"` button (`UserProfileSupport.swift`)
+  3. Chat sender pill/avatar right-click `"Direct Message"` (`MessagesView.swift`)
+  4. `@mention` chip tap → `UserProfileInspectorPopover` `"Message"` button (`MessagesView.swift`)
+- **Voice continuity:** Clicking `"Back to #<Channel>"` clears `directMessageTarget` and `focusedDirectPeerID` without touching LiveKit voice transport.
+- **Preserved baselines:** `#472` 3-button titlebar, `#525` single `+` composer & inline Send button, `#532` NeoMumble v3 chrome, `#533` unconditional `.mumboScrollEdgeEffect`, `#554` composer delegate teardown, `#555` eager `.original` guards, `#562` who-read receipts, and `#570` mentions (`@all` strictly disabled in DM mode).
+
+---
+
+## 10. Part 2 Localization & VoiceOver
+
+| English (`en`) | Simplified Chinese (`zh-Hans`) |
+| --- | --- |
+| `Direct Messages` | `私信` |
+| `New Direct Message` | `发起私信` |
+| `Search people…` | `搜索成员…` |
+| `No direct messages yet` | `暂无私信会话` |
+| `No matching people` | `未找到匹配的成员` |
+| `Back to #%@` | `返回 #%@` |
+| `Back to channel` | `返回频道` |
+| `Start a conversation with %@` | `开始与 %@ 对话` |
+| `Messages are private between you and %@.` | `仅你与 %@ 可见此私信会话。` |
+| `You: %@` | `你：%@` |
+| `Online` / `Offline` | `在线` / `离线` |
+| `Ignored` | `已忽略` |
+| `1 unread direct message` | `1 条未读私信` |
+| `%lld unread direct messages` | `%lld 条未读私信` |
+| `Open direct messages` / `Collapse direct messages` | `展开私信` / `收起私信` |
+
+- **Section header:** Announces `"Direct Messages"` with hint `"Open direct messages"` / `"Collapse direct messages"`, and independent badge count (`"1 unread direct message"` / `"<N> unread direct messages"`) when collapsed.
+- **Conversation rows:** Combined single accessible stop: `"<Name>, <Online/Offline>, <preview>, <unread count>"` with `.isSelected` trait when active.
+- **Thread header back button:** Announces `"Back to #<Channel>"` with hint `"Back to channel"`.
+- **Avatar dots:** Online presence dot is marked `.accessibilityHidden(true)` because online/offline status is already included in the row and header labels.

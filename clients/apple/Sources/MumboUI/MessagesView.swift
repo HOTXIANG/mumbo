@@ -673,7 +673,29 @@ public struct MessagesView: View {
             historySenderNames: historySenderNames
         )
 
+        let isDedicatedDM = (directMessageTarget != nil)
+
         VStack(spacing: 0) {
+            if let pmTarget = directMessageTarget {
+                let isPeerOnline = presenceParticipants.contains { $0.identity == pmTarget.identity }
+                    || channelParticipants.contains { $0.id == pmTarget.identity }
+                MumboDirectMessageHeaderView(
+                    peerIdentity: pmTarget.identity,
+                    displayName: pmTarget.displayName,
+                    channelName: channel.name,
+                    isOnline: isPeerOnline,
+                    serverKey: avatarServerKey,
+                    localIdentity: effectiveAvatarLocalIdentity,
+                    sessionScopeGeneration: sessionScopeGeneration,
+                    avatarVersionKey: avatarVersionsByID[pmTarget.identity],
+                    onLoadAvatar: onLoadUserAvatar,
+                    onBackToChannel: {
+                        onClearDirectMessageTarget?()
+                    }
+                )
+                Divider()
+            }
+
             ZStack(alignment: .bottom) {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -684,7 +706,22 @@ public struct MessagesView: View {
                             }
 
                             if timeline.isEmpty {
-                                emptyStateView
+                                if let pmTarget = directMessageTarget {
+                                    let isPeerOnline = presenceParticipants.contains { $0.identity == pmTarget.identity }
+                                        || channelParticipants.contains { $0.id == pmTarget.identity }
+                                    MumboDirectMessageEmptyStateView(
+                                        peerIdentity: pmTarget.identity,
+                                        displayName: pmTarget.displayName,
+                                        isOnline: isPeerOnline,
+                                        serverKey: avatarServerKey,
+                                        localIdentity: effectiveAvatarLocalIdentity,
+                                        sessionScopeGeneration: sessionScopeGeneration,
+                                        avatarVersionKey: avatarVersionsByID[pmTarget.identity],
+                                        onLoadAvatar: onLoadUserAvatar
+                                    )
+                                } else {
+                                    emptyStateView
+                                }
                             } else {
                                 ForEach(timeline) { item in
                                     switch item {
@@ -699,7 +736,7 @@ public struct MessagesView: View {
                                     case let .group(group):
                                         let isMine = (group.senderID == localIdentity)
                                         let isPM = (group.kind == .directMessage)
-                                        let showsGroupHeader = !isMine || isPM
+                                        let showsGroupHeader = isDedicatedDM ? !isMine : (!isMine || isPM)
                                         let showSeparator = separatorIDs.contains(item.id)
                                         let positions = IMessageBubblePosition.classifyGroup(group.messages)
 
@@ -727,7 +764,7 @@ public struct MessagesView: View {
                                                     )
                                                     .modifier(
                                                         IMessageEntranceModifier(
-                                                            isOutgoing: message.senderID == localIdentity && message.kind != .directMessage,
+                                                            isOutgoing: isDedicatedDM ? (message.senderID == localIdentity) : (message.senderID == localIdentity && message.kind != .directMessage),
                                                             shouldAnimate: isNewArrival,
                                                             reduceMotion: reduceMotion
                                                         )
@@ -1266,7 +1303,8 @@ public struct MessagesView: View {
 
     private func stickyGroupHeader(_ group: MumboMessageGroup) -> some View {
         let isMine = (group.senderID == localIdentity)
-        let isPM = (group.kind == .directMessage)
+        let isDedicatedDM = (directMessageTarget != nil)
+        let isLegacyPMCard = (group.kind == .directMessage) && !isDedicatedDM
         let social = isMine ? nil : socialPreferences[group.senderID]
         let isFriend = social?.isFriend ?? false
         let customNote = social?.note
@@ -1284,7 +1322,7 @@ public struct MessagesView: View {
             }
         )
         return HStack(spacing: 8) {
-            if isMine && !isPM {
+            if isMine && !isLegacyPMCard {
                 Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
                     .contentShape(Rectangle())
                     .onTapGesture { dismissComposerFocus() }
@@ -1294,7 +1332,7 @@ public struct MessagesView: View {
                 inspectingProfileGroupID = group.id
             } label: {
                 HStack(spacing: 7) {
-                    if isPM {
+                    if isLegacyPMCard {
                         Image(systemName: "envelope.fill")
                             .font(.caption)
                             .foregroundStyle(.purple)
@@ -1338,10 +1376,10 @@ public struct MessagesView: View {
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                 }
-                .padding(.leading, isPM ? MumboChatStyle.headerHorizontalPadding : headerMetrics.avatarInset)
+                .padding(.leading, isLegacyPMCard ? MumboChatStyle.headerHorizontalPadding : headerMetrics.avatarInset)
                 .padding(.trailing, MumboChatStyle.headerHorizontalPadding)
-                .padding(.vertical, isPM ? MumboChatStyle.headerVerticalPadding : headerMetrics.avatarInset)
-                .frame(height: isPM ? nil : headerMetrics.capsuleHeight)
+                .padding(.vertical, isLegacyPMCard ? MumboChatStyle.headerVerticalPadding : headerMetrics.avatarInset)
+                .frame(height: isLegacyPMCard ? nil : headerMetrics.capsuleHeight)
                 .contentShape(Capsule())
                 .modifier(ChatGlassCapsuleModifier(isElevated: false))
             }
@@ -1357,15 +1395,38 @@ public struct MessagesView: View {
                     avatarVersionKey: avatarVersionsByID[targetParticipant.id],
                     onLoadProfile: onLoadUserProfile,
                     onLoadAvatar: onLoadUserAvatar,
-                    onSendDirectMessage: (!targetParticipant.isSelf && onStartDirectMessageFromProfile != nil) ? {
+                    onSendDirectMessage: (!targetParticipant.isSelf && (onStartDirectMessageFromProfile != nil || onStartDirectMessage != nil)) ? {
                         inspectingProfileGroupID = nil
-                        onStartDirectMessageFromProfile?(targetParticipant)
+                        if let onStartDirectMessageFromProfile {
+                            onStartDirectMessageFromProfile(targetParticipant)
+                        } else {
+                            onStartDirectMessage?(
+                                DirectMessageTarget(
+                                    identity: targetParticipant.id,
+                                    displayName: targetParticipant.displayName
+                                )
+                            )
+                        }
                     } : nil,
                     onResetUserBio: onResetUserBio
                 )
             }
+            .contextMenu {
+                if !isMine, let onStartDirectMessage {
+                    Button {
+                        onStartDirectMessage(
+                            DirectMessageTarget(
+                                identity: group.senderID,
+                                displayName: group.senderName
+                            )
+                        )
+                    } label: {
+                        Label(String(localized: "Direct Message"), systemImage: "envelope")
+                    }
+                }
+            }
 
-            if !isMine || isPM {
+            if !isMine || isLegacyPMCard {
                 Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
                     .contentShape(Rectangle())
                     .onTapGesture { dismissComposerFocus() }
@@ -1465,7 +1526,8 @@ public struct MessagesView: View {
     ) -> some View {
         let isMine = (message.senderID == localIdentity)
         let isPM = (message.kind == .directMessage)
-        let isOutgoingSide = isMine && !isPM
+        let isDedicatedDM = (directMessageTarget != nil)
+        let isOutgoingSide = isDedicatedDM ? isMine : (isMine && !isPM)
         let isFriend = !isMine && (socialPreferences[message.senderID]?.isFriend ?? false)
         let isFailed = (message.deliveryState == .failed)
         let usesOutgoingAccentText = isOutgoingSide && !isFailed
@@ -1481,6 +1543,11 @@ public struct MessagesView: View {
         let side: IMessageBubbleSide = isOutgoingSide ? .trailing : .leading
         let bubbleStyle: ChatBubbleGlassModifier.Style = {
             if isFailed { return .failed }
+            if isDedicatedDM {
+                if isMine { return .outgoing }
+                if isFriend { return .friend }
+                return .incoming
+            }
             if isPM { return .directMessage }
             if mentionHighlight == .selfMention { return .mentionedSelf }
             if mentionHighlight == .mentionAll { return .mentionedAll }
@@ -1967,31 +2034,6 @@ public struct MessagesView: View {
 
     private var composerArea: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let pmTarget = directMessageTarget {
-                HStack(spacing: 6) {
-                    Image(systemName: "envelope.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.purple)
-                    Text("PM to \(pmTarget.displayName)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.purple)
-                    Spacer()
-                    Button {
-                        onClearDirectMessageTarget?()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Cancel direct message")
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Color.purple.opacity(0.14), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.purple.opacity(0.32), lineWidth: 1))
-            }
-
             if let activeNotice = activePreviewNotice ?? uploadNotice {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")

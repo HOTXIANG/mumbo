@@ -130,6 +130,9 @@ final class PersistentChatAndAttachmentsTests: XCTestCase {
             if path.hasSuffix("/read-cursors") {
                 return (self.httpResponse(url: req.url!, status: 200), Data(#"{"channel_id":"root","read_cursors":[],"total_readers":0}"#.utf8))
             }
+            if path.hasSuffix("/direct-messages") {
+                return (self.httpResponse(url: req.url!, status: 200), Data(#"{"conversations":[]}"#.utf8))
+            }
             if path.hasSuffix("/events") {
                 return (self.httpResponse(url: req.url!, status: 404), Data(#"{"error":{"code":"not_found","message":"no sse"}}"#.utf8))
             }
@@ -271,7 +274,8 @@ final class PersistentChatAndAttachmentsTests: XCTestCase {
         let pms = store.directMessages(for: "bob")
         XCTAssertEqual(pms.count, 2)
         XCTAssertEqual(pms.map(\.body), ["secret hi", "hey back"])
-        XCTAssertEqual(store.timelineMessages(for: "root").filter { $0.kind == .directMessage }.count, 2)
+        // #572 timeline separation: direct messages never leak into public channel timelines.
+        XCTAssertEqual(store.timelineMessages(for: "root").filter { $0.kind == .directMessage }.count, 0)
     }
 
     // MARK: - Ignored users filtering & unread state
