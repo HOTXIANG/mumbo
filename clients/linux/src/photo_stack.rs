@@ -1129,6 +1129,7 @@ struct LayerCardWeak {
     expired_box: glib::WeakRef<gtk::Box>,
 }
 
+#[derive(Clone)]
 struct GridTileVisuals {
     live_pill: glib::WeakRef<gtk::Box>,
     hdr_pill: glib::WeakRef<gtk::Label>,
