@@ -77,6 +77,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private ulong _localNextSwitchGeneration;
     private string? _activeServerUrl;
     private ChannelSwitchStatus _switchStatus = ChannelSwitchStatus.Idle;
+    private double _lastMediaConnectMs = double.NaN;
+    private Action<string, double>? _mediaConnectTimingHook;
     private VoiceConnectionState _connectionState = VoiceConnectionState.Disconnected;
     private string? _activeChannelId;
     private string? _activeRoomName;
@@ -795,6 +797,43 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         return gen;
     }
 
+    /// <summary>
+    /// Elapsed milliseconds of the most recent media connect or warm channel switch attempt.
+    /// Null before the first connect attempt.
+    /// </summary>
+    public double? LastMediaConnectMs
+    {
+        get
+        {
+            double value = Volatile.Read(ref _lastMediaConnectMs);
+            return double.IsFinite(value) && value >= 0d ? value : null;
+        }
+    }
+
+    /// <summary>
+    /// Optional timing hook invoked after a media connect attempt with <c>(operation, elapsedMs)</c>
+    /// where <c>operation</c> is <c>"connect"</c> or <c>"warm_switch"</c>. Never receives tokens or URLs.
+    /// </summary>
+    public Action<string, double>? MediaConnectTimingHook
+    {
+        get => Volatile.Read(ref _mediaConnectTimingHook);
+        set => Volatile.Write(ref _mediaConnectTimingHook, value);
+    }
+
+    private void RecordMediaConnectTiming(string operation, long startTimestamp)
+    {
+        double elapsedMs = Math.Max(0d, System.Diagnostics.Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+        Volatile.Write(ref _lastMediaConnectMs, elapsedMs);
+        try
+        {
+            Volatile.Read(ref _mediaConnectTimingHook)?.Invoke(operation, elapsedMs);
+        }
+        catch
+        {
+            // Timing observers must never interfere with media transport operations.
+        }
+    }
+
     public async Task<bool> ConnectChannelSwitchAsync(
         ulong generation,
         JoinTokenResponse token,
@@ -806,8 +845,15 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
         if (_fallback is not null)
         {
-            return await _fallback.ConnectChannelSwitchAsync(generation, token, cancellationToken)
+            long fallbackStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool fallbackCommitted = await _fallback.ConnectChannelSwitchAsync(generation, token, cancellationToken)
                 .ConfigureAwait(false);
+            if (fallbackCommitted)
+            {
+                RecordMediaConnectTiming("warm_switch", fallbackStartTs);
+            }
+
+            return fallbackCommitted;
         }
 
         bool useLegacyFallback = false;
@@ -860,6 +906,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         ChannelSwitchStatus? finalStatus = null;
         CancellationTokenSource? staleCts = null;
         Task? staleTask = null;
+        long connectStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
 
         try
         {
@@ -1012,6 +1059,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
         if (committed)
         {
+            RecordMediaConnectTiming("warm_switch", connectStartTs);
             RaiseStateChanged();
         }
 
@@ -1105,13 +1153,16 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
         if (_fallback is not null)
         {
+            long fallbackStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
             await ConnectFallbackAsync(_fallback, token, cancellationToken).ConfigureAwait(false);
+            RecordMediaConnectTiming("connect", fallbackStartTs);
             return;
         }
 
         CancellationTokenSource? previousCts = null;
         Task? previousTask = null;
         bool disconnectedPrevious = false;
+        long connectStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             await Task.Run(() =>
@@ -1188,6 +1239,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         }
 
         CancelAndDisposeWhenDone(previousCts, previousTask);
+        RecordMediaConnectTiming("connect", connectStartTs);
         RaiseStateChanged();
     }
 

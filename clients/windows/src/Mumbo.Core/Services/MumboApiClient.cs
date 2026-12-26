@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Net.Security;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Mumbo.Core.Models;
@@ -34,8 +36,11 @@ public sealed class MumboApiClient
         PropertyNameCaseInsensitive = true,
     };
 
+    private static readonly TimeSpan DefaultPrewarmTimeout = TimeSpan.FromSeconds(2);
+
     private readonly HttpClient _httpClient;
     private readonly Uri _baseUri;
+    private ServerTimingMetrics _lastJoinTokenServerTiming = ServerTimingMetrics.Empty;
 
     public MumboApiClient(string baseUrl, HttpClient? httpClient = null)
     {
@@ -50,6 +55,12 @@ public sealed class MumboApiClient
     }
 
     public Uri BaseUri => _baseUri;
+
+    /// <summary>
+    /// Parsed numeric <c>Server-Timing</c> durations from the most recent join-token request.
+    /// Contains millisecond floats only; never raw headers, tokens, or identities.
+    /// </summary>
+    public ServerTimingMetrics LastJoinTokenServerTiming => Volatile.Read(ref _lastJoinTokenServerTiming);
 
     public async Task<HealthResponse> GetHealthAsync(CancellationToken cancellationToken = default)
     {
@@ -292,6 +303,20 @@ public sealed class MumboApiClient
         JoinTokenRequest request,
         CancellationToken cancellationToken = default)
     {
+        (JoinTokenResponse token, _) = await RequestJoinTokenWithTimingAsync(
+            channelId, request, cancellationToken).ConfigureAwait(false);
+        return token;
+    }
+
+    /// <summary>
+    /// Requests a channel join token and returns both the decoded payload and privacy-safe
+    /// parsed <c>Server-Timing</c> durations (<c>acl</c>, <c>conflict</c>, <c>mint</c>).
+    /// </summary>
+    public async Task<(JoinTokenResponse Token, ServerTimingMetrics ServerTiming)> RequestJoinTokenWithTimingAsync(
+        string channelId,
+        JoinTokenRequest request,
+        CancellationToken cancellationToken = default)
+    {
         if (string.IsNullOrWhiteSpace(channelId))
         {
             throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
@@ -302,8 +327,173 @@ public sealed class MumboApiClient
         using HttpResponseMessage response = await _httpClient.PostAsJsonAsync(
             BuildUri($"api/v1/channels/{encodedId}/token"), request, JsonOptions, cancellationToken)
             .ConfigureAwait(false);
-        return await ReadJsonOrThrowAsync<JoinTokenResponse>(response, cancellationToken).ConfigureAwait(false);
+        ServerTimingMetrics timing = ParseServerTimingHeader(response);
+        Volatile.Write(ref _lastJoinTokenServerTiming, timing);
+        JoinTokenResponse token = await ReadJsonOrThrowAsync<JoinTokenResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
+        return (token, timing);
     }
+
+    /// <summary>
+    /// Performs a best-effort, bounded-timeout DNS resolve and optional TCP/TLS pre-connect
+    /// against the SFU endpoint announced by <c>GET /api/v1/server</c>.
+    /// Fails closed on embedded userinfo, backslashes, port 0, or non-ws(s)/non-http(s) schemes.
+    /// Never sends authentication tokens or HTTP/WebSocket application bytes, and never throws.
+    /// </summary>
+    public Task<bool> PrewarmLiveKitEndpointAsync(
+        string? liveKitUrl,
+        CancellationToken cancellationToken = default) =>
+        PrewarmLiveKitEndpointCoreAsync(
+            liveKitUrl,
+            DefaultPrewarmTimeout,
+            dnsResolver: null,
+            tcpTlsConnector: null,
+            cancellationToken);
+
+    /// <summary>
+    /// Validates a LiveKit endpoint URL for pre-warming without retaining query strings,
+    /// fragments, or credentials. Rejects non-ws(s)/non-http(s) schemes, backslashes,
+    /// control characters, embedded userinfo (<c>@</c>), missing host, or port 0.
+    /// </summary>
+    public static bool TryValidatePrewarmEndpoint(
+        string? liveKitUrl,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Uri? endpoint,
+        out bool useTls)
+    {
+        endpoint = null;
+        useTls = false;
+        if (string.IsNullOrWhiteSpace(liveKitUrl))
+        {
+            return false;
+        }
+
+        string trimmed = liveKitUrl.Trim();
+        if (trimmed.Contains('\\', StringComparison.Ordinal) || trimmed.Any(char.IsControl))
+        {
+            return false;
+        }
+
+        int schemeSep = trimmed.IndexOf("://", StringComparison.Ordinal);
+        if (schemeSep <= 0)
+        {
+            return false;
+        }
+
+        string rawScheme = trimmed[..schemeSep].ToLowerInvariant();
+        if (rawScheme is not ("ws" or "wss" or "http" or "https"))
+        {
+            return false;
+        }
+
+        // Fail closed if authority contains userinfo ('@') before the first path/query/fragment delimiter.
+        string afterScheme = trimmed[(schemeSep + 3)..];
+        int authorityEnd = afterScheme.IndexOfAny(['/', '?', '#']);
+        string authority = authorityEnd >= 0 ? afterScheme[..authorityEnd] : afterScheme;
+        if (string.IsNullOrWhiteSpace(authority) || authority.Contains('@', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Explicitly reject port 0 before Uri normalization can mask it.
+        int colonIdx = authority.LastIndexOf(':');
+        if (colonIdx >= 0 && !authority.EndsWith(']'))
+        {
+            string portText = authority[(colonIdx + 1)..];
+            if (portText.Length == 0
+                || !int.TryParse(portText, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int explicitPort)
+                || explicitPort is <= 0 or > 65535)
+            {
+                return false;
+            }
+        }
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? parsed))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(parsed.UserInfo) || string.IsNullOrWhiteSpace(parsed.Host))
+        {
+            return false;
+        }
+
+        bool tls = rawScheme is "wss" or "https";
+        int port = parsed.IsDefaultPort ? (tls ? 443 : 80) : parsed.Port;
+        if (port is <= 0 or > 65535)
+        {
+            return false;
+        }
+
+        var builder = new UriBuilder(rawScheme, parsed.Host, port);
+        endpoint = builder.Uri;
+        useTls = tls;
+        return true;
+    }
+
+    internal static async Task<bool> PrewarmLiveKitEndpointCoreAsync(
+        string? liveKitUrl,
+        TimeSpan timeout,
+        Func<string, CancellationToken, Task<IPAddress[]>>? dnsResolver,
+        Func<string, int, bool, IPAddress[], CancellationToken, Task>? tcpTlsConnector,
+        CancellationToken cancellationToken)
+    {
+        if (!TryValidatePrewarmEndpoint(liveKitUrl, out Uri? endpoint, out bool useTls))
+        {
+            return false;
+        }
+
+        if (timeout <= TimeSpan.Zero)
+        {
+            return false;
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
+        CancellationToken ct = timeoutCts.Token;
+
+        try
+        {
+            IPAddress[] addresses = dnsResolver is not null
+                ? await dnsResolver(endpoint.DnsSafeHost, ct).ConfigureAwait(false)
+                : await Dns.GetHostAddressesAsync(endpoint.DnsSafeHost, ct).ConfigureAwait(false);
+            if (addresses.Length == 0)
+            {
+                return false;
+            }
+
+            if (tcpTlsConnector is not null)
+            {
+                await tcpTlsConnector(endpoint.DnsSafeHost, endpoint.Port, useTls, addresses, ct)
+                    .ConfigureAwait(false);
+                return true;
+            }
+
+            if (useTls)
+            {
+                using var tcp = new TcpClient();
+                await tcp.ConnectAsync(addresses[0], endpoint.Port, ct).ConfigureAwait(false);
+                await using var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
+                await ssl.AuthenticateAsClientAsync(
+                    new SslClientAuthenticationOptions
+                    {
+                        TargetHost = endpoint.DnsSafeHost,
+                    },
+                    ct).ConfigureAwait(false);
+            }
+
+            return true;
+        }
+        catch
+        {
+            // Pre-warm is strictly best-effort and must never throw or leak endpoints/credentials.
+            return false;
+        }
+    }
+
+    private static ServerTimingMetrics ParseServerTimingHeader(HttpResponseMessage response) =>
+        response.Headers.TryGetValues("Server-Timing", out IEnumerable<string>? values)
+            ? ServerTimingMetrics.Parse(values)
+            : ServerTimingMetrics.Empty;
 
     /// <summary>Creates an ephemeral private server audio loopback session.</summary>
     public async Task<LoopbackSessionResponse> CreateLoopbackSessionAsync(
