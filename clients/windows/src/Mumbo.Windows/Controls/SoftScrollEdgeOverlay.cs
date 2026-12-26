@@ -34,8 +34,10 @@ public sealed class SoftScrollEdgeOverlay : Grid
     private readonly GradientStop _endStopEnd;
 
     private ScrollViewer? _attachedScrollViewer;
+    private FrameworkElement? _attachedContent;
     private ScrollViewer? _explicitTarget;
     private long _visibilityCallbackToken;
+    private long _contentCallbackToken;
     private SoftScrollEdgeAxis _axis = SoftScrollEdgeAxis.Vertical;
     private double _edgeSize = SoftScrollEdgeMath.DefaultEdgeSize;
     private double _fadeDistance = SoftScrollEdgeMath.DefaultFadeDistance;
@@ -345,8 +347,15 @@ public sealed class SoftScrollEdgeOverlay : Grid
                 previous.UnregisterPropertyChangedCallback(UIElement.VisibilityProperty, _visibilityCallbackToken);
                 _visibilityCallbackToken = 0;
             }
+
+            if (_contentCallbackToken != 0)
+            {
+                previous.UnregisterPropertyChangedCallback(ContentControl.ContentProperty, _contentCallbackToken);
+                _contentCallbackToken = 0;
+            }
         }
 
+        AttachToContent(null);
         _attachedScrollViewer = next;
 
         if (_attachedScrollViewer is { } current)
@@ -356,12 +365,42 @@ public sealed class SoftScrollEdgeOverlay : Grid
             _visibilityCallbackToken = current.RegisterPropertyChangedCallback(
                 UIElement.VisibilityProperty,
                 (_, _) => Refresh());
+            _contentCallbackToken = current.RegisterPropertyChangedCallback(
+                ContentControl.ContentProperty,
+                (_, _) =>
+                {
+                    AttachToContent(current.Content as FrameworkElement);
+                    Refresh();
+                });
+            AttachToContent(current.Content as FrameworkElement);
         }
 
         Refresh();
     }
 
+    private void AttachToContent(FrameworkElement? nextContent)
+    {
+        if (ReferenceEquals(_attachedContent, nextContent))
+        {
+            return;
+        }
+
+        if (_attachedContent is { } previousContent)
+        {
+            previousContent.SizeChanged -= ScrollContent_SizeChanged;
+        }
+
+        _attachedContent = nextContent;
+
+        if (_attachedContent is { } currentContent)
+        {
+            currentContent.SizeChanged += ScrollContent_SizeChanged;
+        }
+    }
+
     private void ScrollViewer_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e) => Refresh();
 
     private void ScrollViewer_SizeChanged(object sender, SizeChangedEventArgs e) => Refresh();
+
+    private void ScrollContent_SizeChanged(object sender, SizeChangedEventArgs e) => Refresh();
 }

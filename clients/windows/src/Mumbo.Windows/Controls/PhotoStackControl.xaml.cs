@@ -572,7 +572,7 @@ public sealed partial class PhotoStackControl : UserControl
             global::Windows.Graphics.Imaging.PixelDataProvider pixelProvider =
                 await decoder.GetPixelDataAsync(
                     global::Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8,
-                    global::Windows.Graphics.Imaging.BitmapAlphaMode.Premultiplied,
+                    global::Windows.Graphics.Imaging.BitmapAlphaMode.Straight,
                     new global::Windows.Graphics.Imaging.BitmapTransform(),
                     global::Windows.Graphics.Imaging.ExifOrientationMode.RespectExifOrientation,
                     global::Windows.Graphics.Imaging.ColorManagementMode.DoNotColorManage);
@@ -1495,10 +1495,12 @@ public sealed partial class PhotoStackControl : UserControl
             return;
         }
 
-        StackModeRoot.ReleasePointerCapture(e.Pointer);
+        // Complete the drag and clear flags BEFORE ReleasePointerCapture because WinUI 3
+        // synchronously fires PointerCaptureLost during ReleasePointerCapture.
         _isPointerDragging = false;
         _capturedPointerId = null;
         CompleteCardDrag(out bool handled);
+        StackModeRoot.ReleasePointerCapture(e.Pointer);
         if (handled)
         {
             e.Handled = true;
@@ -1507,7 +1509,15 @@ public sealed partial class PhotoStackControl : UserControl
 
     private void StackModeRoot_PointerCanceled(object sender, PointerRoutedEventArgs e) => ResetPointerDragState();
 
-    private void StackModeRoot_PointerCaptureLost(object sender, PointerRoutedEventArgs e) => ResetPointerDragState();
+    private void StackModeRoot_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_isPointerDragging)
+        {
+            return;
+        }
+
+        ResetPointerDragState();
+    }
 
     private void ResetPointerDragState()
     {

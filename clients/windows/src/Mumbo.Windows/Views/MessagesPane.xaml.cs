@@ -2302,11 +2302,33 @@ public sealed partial class MessagesPane : UserControl
         ResetTimelineSwipePeek();
     }
 
+    private static DependencyObject? SafeGetVisualParent(DependencyObject? node)
+    {
+        if (node is not UIElement)
+        {
+            return null;
+        }
+
+        try
+        {
+            return VisualTreeHelper.GetParent(node);
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
     private static bool IsElementInsideSelectableText(DependencyObject? source)
     {
         DependencyObject? current = source;
         while (current is not null)
         {
+            if (current is TextElement)
+            {
+                return true;
+            }
+
             if (current is RichTextBlock rtb && (rtb.IsTextSelectionEnabled || !string.IsNullOrEmpty(rtb.SelectedText)))
             {
                 return true;
@@ -2317,7 +2339,7 @@ public sealed partial class MessagesPane : UserControl
                 return true;
             }
 
-            current = VisualTreeHelper.GetParent(current);
+            current = SafeGetVisualParent(current);
         }
 
         return false;
@@ -2352,7 +2374,7 @@ public sealed partial class MessagesPane : UserControl
                 return true;
             }
 
-            current = VisualTreeHelper.GetParent(current);
+            current = SafeGetVisualParent(current);
         }
 
         return false;
@@ -2390,6 +2412,12 @@ public sealed partial class MessagesPane : UserControl
                 break;
             }
 
+            if (current is TextElement)
+            {
+                insideInteractive = true;
+                break;
+            }
+
             if (current is RichTextBlock rtb && (rtb.IsTextSelectionEnabled || !string.IsNullOrEmpty(rtb.SelectedText)))
             {
                 insideInteractive = true;
@@ -2404,7 +2432,7 @@ public sealed partial class MessagesPane : UserControl
                 break;
             }
 
-            current = VisualTreeHelper.GetParent(current);
+            current = SafeGetVisualParent(current);
         }
 
         if (QuickLookKeyboardGuard.ShouldClearFocusOnBlankPointer(insideInput, insideInteractive, hasSelection))
