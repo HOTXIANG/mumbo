@@ -7,7 +7,8 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
 using Mumbo.Core.Models;
-using global::Windows.Storage.Streams;
+using Mumbo.Core.Services;
+using Mumbo.Windows.Services;
 
 namespace Mumbo.Windows.Controls;
 
@@ -151,6 +152,7 @@ public static class ReaderAvatarStackHelper
             _ = LoadAndApplyAvatarAsync(
                 userId,
                 avatarETag,
+                size,
                 imageBrush,
                 imageEllipse,
                 initialText,
@@ -180,6 +182,7 @@ public static class ReaderAvatarStackHelper
     private static async Task LoadAndApplyAvatarAsync(
         string userId,
         string? avatarETag,
+        double logicalSize,
         ImageBrush targetBrush,
         Ellipse imageEllipse,
         TextBlock initialText,
@@ -194,27 +197,51 @@ public static class ReaderAvatarStackHelper
                 return;
             }
 
+            int decodePx = Math.Clamp((int)Math.Ceiling(logicalSize * 2.0), 32, 128);
+            string? etagKey = !string.IsNullOrWhiteSpace(avatarETag)
+                ? DecodedImageBudget.BuildAvatarKey(userId, avatarETag, decodePx, 0)
+                : null;
+            if (etagKey is not null && DecodedImageCache.Avatars.TryGet(etagKey, out BitmapImage? cachedByEtag))
+            {
+                targetBrush.ImageSource = cachedByEtag;
+                imageEllipse.Opacity = 1.0;
+                initialText.Opacity = 0.0;
+                return;
+            }
+
+            long cacheGen = DecodedImageCache.Avatars.CurrentGeneration;
             byte[]? bytes = await loader(userId, avatarETag, cancellationToken);
             if (cancellationToken.IsCancellationRequested || bytes is not { Length: > 0 })
             {
                 return;
             }
 
-            using var stream = new InMemoryRandomAccessStream();
-            using (var writer = new DataWriter(stream.GetOutputStreamAt(0)))
+            string cacheKey = etagKey ?? DecodedImageBudget.BuildContentKey($"av:{userId}", bytes, decodePx, 0);
+            if (DecodedImageCache.Avatars.TryGet(cacheKey, out BitmapImage? cachedByContent))
             {
-                writer.WriteBytes(bytes);
-                await writer.StoreAsync();
-                writer.DetachStream();
+                targetBrush.ImageSource = cachedByContent;
+                imageEllipse.Opacity = 1.0;
+                initialText.Opacity = 0.0;
+                return;
             }
 
-            stream.Seek(0);
-            var bitmap = new BitmapImage();
-            await bitmap.SetSourceAsync(stream);
+            BitmapImage bitmap = await WindowsImageCompressor.DecodeBitmapImageAsync(
+                bytes,
+                decodePixelWidth: decodePx,
+                decodePixelHeight: decodePx,
+                cancellationToken: cancellationToken);
             if (cancellationToken.IsCancellationRequested)
             {
                 return;
             }
+
+            int width = bitmap.PixelWidth > 0 ? bitmap.PixelWidth : decodePx;
+            int height = bitmap.PixelHeight > 0 ? bitmap.PixelHeight : decodePx;
+            DecodedImageCache.Avatars.Set(
+                cacheKey,
+                bitmap,
+                DecodedImageBudget.EstimateDecodedBytes(width, height),
+                cacheGen);
 
             targetBrush.ImageSource = bitmap;
             imageEllipse.Opacity = 1.0;

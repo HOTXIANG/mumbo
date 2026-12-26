@@ -56,19 +56,71 @@ public static class WindowsImageCompressor
     /// Decodes a <see cref="Microsoft.UI.Xaml.Media.Imaging.BitmapImage"/> from raw image bytes.
     /// Must be called on the UI thread (WinUI 3 <c>BitmapImage</c> affinity).
     /// </summary>
+    public static Task<Microsoft.UI.Xaml.Media.Imaging.BitmapImage> DecodeBitmapImageAsync(
+        byte[] data,
+        CancellationToken cancellationToken = default) =>
+        DecodeBitmapImageAsync(data, decodePixelWidth: 0, decodePixelHeight: 0, cancellationToken);
+
+    /// <summary>
+    /// Decodes a <see cref="Microsoft.UI.Xaml.Media.Imaging.BitmapImage"/> from raw image bytes
+    /// with optional logical downsampling dimensions (<paramref name="decodePixelWidth"/> /
+    /// <paramref name="decodePixelHeight"/>). Prepares the WinRT stream off the UI thread while
+    /// preserving UI-thread affinity for <see cref="Microsoft.UI.Xaml.Media.Imaging.BitmapImage"/>.
+    /// </summary>
     public static async Task<Microsoft.UI.Xaml.Media.Imaging.BitmapImage> DecodeBitmapImageAsync(
         byte[] data,
+        int decodePixelWidth,
+        int decodePixelHeight,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(data);
+        cancellationToken.ThrowIfCancellationRequested();
         if (data.Length == 0)
         {
             throw new InvalidDataException("Image data is empty.");
         }
 
-        using var memoryStream = new MemoryStream(data, writable: false);
-        using IRandomAccessStream randomAccessStream = memoryStream.AsRandomAccessStream();
+        // Prepare the agile WinRT random-access stream off the UI thread so copying large payloads
+        // never blocks layout/input frames. BitmapImage creation stays strictly on the caller UI thread.
+        using IRandomAccessStream randomAccessStream = await Task.Run(async () =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var stream = new InMemoryRandomAccessStream();
+            try
+            {
+                using (var writer = new DataWriter(stream.GetOutputStreamAt(0)))
+                {
+                    writer.WriteBytes(data);
+                    await writer.StoreAsync().AsTask(cancellationToken).ConfigureAwait(false);
+                    writer.DetachStream();
+                }
+
+                stream.Seek(0);
+                return (IRandomAccessStream)stream;
+            }
+            catch
+            {
+                stream.Dispose();
+                throw;
+            }
+        }, cancellationToken);
+
+        cancellationToken.ThrowIfCancellationRequested();
         var bitmap = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage();
+        if (decodePixelWidth > 0 || decodePixelHeight > 0)
+        {
+            bitmap.DecodePixelType = Microsoft.UI.Xaml.Media.Imaging.DecodePixelType.Logical;
+            if (decodePixelWidth > 0)
+            {
+                bitmap.DecodePixelWidth = decodePixelWidth;
+            }
+
+            if (decodePixelHeight > 0)
+            {
+                bitmap.DecodePixelHeight = decodePixelHeight;
+            }
+        }
+
         await bitmap.SetSourceAsync(randomAccessStream).AsTask(cancellationToken);
         return bitmap;
     }

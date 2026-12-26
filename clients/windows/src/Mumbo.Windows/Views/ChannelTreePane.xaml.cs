@@ -11,6 +11,7 @@ using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
 using Mumbo.Core.Models;
+using Mumbo.Core.Services;
 using Mumbo.Windows.Services;
 using global::Windows.ApplicationModel.DataTransfer;
 using global::Windows.Foundation;
@@ -130,7 +131,13 @@ public sealed partial class ChannelTreePane : UserControl
 
     private readonly HashSet<string> _collapsedChannelIds = new(StringComparer.Ordinal);
     private readonly Dictionary<(string ChannelId, string Identity), ParticipantRowVisual> _participantVisuals = new();
+    private readonly Dictionary<string, CachedTreeRow> _rowCacheByKey = new(StringComparer.Ordinal);
     private readonly SidebarSearchState _searchState = new();
+
+    private sealed record CachedTreeRow(
+        string Signature,
+        UIElement Element,
+        (string ChannelId, string Identity)? ParticipantKey);
 
     private IReadOnlyList<ChannelNode> _channelTree = [];
     private List<Channel> _flatChannels = [];
@@ -772,6 +779,26 @@ public sealed partial class ChannelTreePane : UserControl
         }
     }
 
+    /// <summary>
+    /// Updates speaking ring / glow halo / name foreground strictly in place for existing participant rows
+    /// without touching the structural signature or rebuilding channel/avatar containers.
+    /// </summary>
+    public void UpdateSpeakingVisualsInPlace(IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>> participantsByChannel)
+    {
+        ArgumentNullException.ThrowIfNull(participantsByChannel);
+        _participantsByChannel = participantsByChannel;
+        UpdateSpeakingVisualsInPlace();
+    }
+
+    /// <summary>Cancels all in-flight participant avatar decodes (called on disconnect or session reset).</summary>
+    public void ClearAvatarLoads()
+    {
+        foreach (ParticipantRowVisual visual in _participantVisuals.Values)
+        {
+            visual.CancelAvatarLoad();
+        }
+    }
+
     private void UpdateSpeakingVisualsInPlace()
     {
         foreach (((string channelId, string identity), ParticipantRowVisual visual) in _participantVisuals)
@@ -796,19 +823,104 @@ public sealed partial class ChannelTreePane : UserControl
 
     private void RebuildTreeVisuals()
     {
-        _participantVisuals.Clear();
-        TreeItemsPanel.Children.Clear();
-
         string query = _searchQuery.Trim();
         bool isFiltering = query.Length > 0;
         int visibleChannelCount = 0;
 
-        foreach (ChannelNode root in _channelTree)
+        var desiredRows = new List<(string Key, string Signature, UIElement Element, (string ChannelId, string Identity)? ParticipantKey)>();
+        var nextKeys = new HashSet<string>(StringComparer.Ordinal);
+        var reusedParticipantKeys = new HashSet<(string ChannelId, string Identity)>();
+
+        void AddOrReuseRow(
+            string key,
+            string signature,
+            Func<UIElement> factory,
+            (string ChannelId, string Identity)? participantKey = null)
         {
-            AppendFilteredNode(root, depth: 0, query, isFiltering, ref visibleChannelCount);
+            nextKeys.Add(key);
+            if (_rowCacheByKey.TryGetValue(key, out CachedTreeRow? existing)
+                && string.Equals(existing.Signature, signature, StringComparison.Ordinal))
+            {
+                if (participantKey is { } pk)
+                {
+                    reusedParticipantKeys.Add(pk);
+                }
+
+                desiredRows.Add((key, signature, existing.Element, existing.ParticipantKey));
+                return;
+            }
+
+            if (existing?.ParticipantKey is { } oldPk
+                && _participantVisuals.TryGetValue(oldPk, out ParticipantRowVisual? oldVisual))
+            {
+                oldVisual.CancelAvatarLoad();
+                _participantVisuals.Remove(oldPk);
+            }
+
+            UIElement created = factory();
+            desiredRows.Add((key, signature, created, participantKey));
         }
 
-        AppendDirectMessagesSection(query);
+        foreach (ChannelNode root in _channelTree)
+        {
+            CollectFilteredNodeRows(root, depth: 0, query, isFiltering, ref visibleChannelCount, AddOrReuseRow);
+        }
+
+        CollectDirectMessagesRows(query, AddOrReuseRow);
+
+        // Cancel avatar loads and evict any row keys no longer visible.
+        List<string>? staleKeys = null;
+        foreach ((string existingKey, CachedTreeRow cached) in _rowCacheByKey)
+        {
+            if (!nextKeys.Contains(existingKey))
+            {
+                staleKeys ??= [];
+                staleKeys.Add(existingKey);
+                if (cached.ParticipantKey is { } stalePk
+                    && !reusedParticipantKeys.Contains(stalePk)
+                    && _participantVisuals.TryGetValue(stalePk, out ParticipantRowVisual? staleVisual))
+                {
+                    staleVisual.CancelAvatarLoad();
+                    _participantVisuals.Remove(stalePk);
+                }
+            }
+        }
+
+        if (staleKeys is not null)
+        {
+            foreach (string key in staleKeys)
+            {
+                _rowCacheByKey.Remove(key);
+            }
+        }
+
+        // Reconcile TreeItemsPanel.Children minimally so unchanged rows keep focus, hover, and decoded avatars.
+        for (int i = 0; i < desiredRows.Count; i++)
+        {
+            var item = desiredRows[i];
+            _rowCacheByKey[item.Key] = new CachedTreeRow(item.Signature, item.Element, item.ParticipantKey);
+
+            if (i < TreeItemsPanel.Children.Count && ReferenceEquals(TreeItemsPanel.Children[i], item.Element))
+            {
+                continue;
+            }
+
+            int existingIndex = TreeItemsPanel.Children.IndexOf(item.Element);
+            if (existingIndex >= 0)
+            {
+                TreeItemsPanel.Children.RemoveAt(existingIndex);
+            }
+
+            TreeItemsPanel.Children.Insert(i, item.Element);
+        }
+
+        while (TreeItemsPanel.Children.Count > desiredRows.Count)
+        {
+            TreeItemsPanel.Children.RemoveAt(TreeItemsPanel.Children.Count - 1);
+        }
+
+        // Refresh speaking rings on reused participant rows without rebuilding them.
+        UpdateSpeakingVisualsInPlace();
 
         AutomationProperties.SetName(TreeScrollViewer, $"Channels ({visibleChannelCount})");
         UpdateEmptyState(visibleChannelCount);
@@ -847,7 +959,9 @@ public sealed partial class ChannelTreePane : UserControl
     private int GetMentionUnreadCount(string channelId) =>
         _mentionCountsByChannel.TryGetValue(channelId, out int count) && count > 0 ? count : 0;
 
-    private void AppendDirectMessagesSection(string query)
+    private void CollectDirectMessagesRows(
+        string query,
+        Action<string, string, Func<UIElement>, (string ChannelId, string Identity)?> addOrReuseRow)
     {
         int totalUnread = 0;
         foreach (DirectConversation conv in _directConversations)
@@ -858,6 +972,53 @@ public sealed partial class ChannelTreePane : UserControl
             }
         }
 
+        string headerSig = $"dmh:{(_isDirectSectionExpanded ? 1 : 0)}:{totalUnread}:{(ActualTheme == ElementTheme.Light ? 'L' : 'D')}";
+        addOrReuseRow("DM:header", headerSig, BuildDirectMessagesHeaderRow(totalUnread), null);
+
+        if (!_isDirectSectionExpanded)
+        {
+            return;
+        }
+
+        List<DirectConversation> visible = string.IsNullOrWhiteSpace(query)
+            ? _directConversations.ToList()
+            : _directConversations
+                .Where(c =>
+                    c.PeerIdentity.Contains(query, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(c.PeerDisplayName)
+                        && c.PeerDisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+
+        if (visible.Count == 0)
+        {
+            string emptyText = string.IsNullOrWhiteSpace(query) ? "No direct messages yet" : "No matching people";
+            string emptySig = $"dme:{emptyText}:{(ActualTheme == ElementTheme.Light ? 'L' : 'D')}";
+            addOrReuseRow("DM:empty", emptySig, () => new TextBlock
+            {
+                Text = emptyText,
+                FontSize = 11,
+                Foreground = BrushMuted,
+                Margin = new Thickness(10, 4, 10, 4),
+            }, null);
+            return;
+        }
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        foreach (DirectConversation conv in visible)
+        {
+            bool isSelected = !string.IsNullOrEmpty(_focusedDirectPeerIdentity)
+                && string.Equals(conv.PeerIdentity, _focusedDirectPeerIdentity, StringComparison.Ordinal);
+            bool isOnline = _onlineIdentities.Contains(conv.PeerIdentity);
+            bool isIgnored = _ignoredIdentities.Contains(conv.PeerIdentity);
+            string timeText = DirectMessageFormatter.FormatRelativeTimestamp(conv.LastMessageAt, now);
+            string dmSig = $"dm:{conv.PeerIdentity}:{conv.PeerDisplayName}:{conv.LastMessageSeq}:{timeText}:{conv.LastMessagePreview}:{conv.LastMessageSenderIdentity}:{conv.UnreadCount}:{(isSelected ? 1 : 0)}{(isOnline ? 1 : 0)}{(isIgnored ? 1 : 0)}:{(ActualTheme == ElementTheme.Light ? 'L' : 'D')}:{_localIdentity}";
+            DirectConversation captured = conv;
+            addOrReuseRow($"DM:{conv.PeerIdentity}", dmSig, () => BuildDirectConversationRow(captured, now), null);
+        }
+    }
+
+    private Func<UIElement> BuildDirectMessagesHeaderRow(int totalUnread) => () =>
+    {
         var headerRow = new Grid
         {
             MinHeight = DirectMessageUiTokens.SectionHeaderHeight,
@@ -963,40 +1124,8 @@ public sealed partial class ChannelTreePane : UserControl
         Grid.SetColumn(addBtn, 3);
         headerRow.Children.Add(addBtn);
 
-        TreeItemsPanel.Children.Add(headerRow);
-
-        if (!_isDirectSectionExpanded)
-        {
-            return;
-        }
-
-        List<DirectConversation> visible = string.IsNullOrWhiteSpace(query)
-            ? _directConversations.ToList()
-            : _directConversations
-                .Where(c =>
-                    c.PeerIdentity.Contains(query, StringComparison.OrdinalIgnoreCase)
-                    || (!string.IsNullOrWhiteSpace(c.PeerDisplayName)
-                        && c.PeerDisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)))
-                .ToList();
-
-        if (visible.Count == 0)
-        {
-            TreeItemsPanel.Children.Add(new TextBlock
-            {
-                Text = string.IsNullOrWhiteSpace(query) ? "No direct messages yet" : "No matching people",
-                FontSize = 11,
-                Foreground = BrushMuted,
-                Margin = new Thickness(10, 4, 10, 4),
-            });
-            return;
-        }
-
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        foreach (DirectConversation conv in visible)
-        {
-            TreeItemsPanel.Children.Add(BuildDirectConversationRow(conv, now));
-        }
-    }
+        return headerRow;
+    };
 
     private Border BuildDirectConversationRow(DirectConversation conv, DateTimeOffset now)
     {
@@ -1346,15 +1475,21 @@ public sealed partial class ChannelTreePane : UserControl
         EmptyStateText.Visibility = Visibility.Visible;
     }
 
-    private bool AppendFilteredNode(
+    private bool CollectFilteredNodeRows(
         ChannelNode node,
         int depth,
         string query,
         bool isFiltering,
-        ref int visibleChannelCount)
+        ref int visibleChannelCount,
+        Action<string, string, Func<UIElement>, (string ChannelId, string Identity)?> addOrReuseRow)
     {
         Channel channel = node.Channel;
         bool isActive = string.Equals(channel.Id, ActiveChannelId, StringComparison.Ordinal);
+        bool isSelected = string.Equals(channel.Id, SelectedChannelId, StringComparison.Ordinal);
+        bool isSwitching = !string.IsNullOrEmpty(SwitchingChannelId)
+            && string.Equals(channel.Id, SwitchingChannelId, StringComparison.Ordinal)
+            && SwitchPhase is { } sp
+            && sp.IsInFlight();
 
         IReadOnlyList<ParticipantState> allParticipants = GetParticipants(channel.Id);
 
@@ -1383,20 +1518,43 @@ public sealed partial class ChannelTreePane : UserControl
 
         visibleChannelCount++;
         bool isCollapsed = !isFiltering && _collapsedChannelIds.Contains(channel.Id);
+        int liveCount = GetLiveStreamCount(channel.Id);
+        int unreadCount = GetUnreadCount(channel.Id);
+        int mentionCount = GetMentionUnreadCount(channel.Id);
+        bool canDelete = _canDeleteChannel?.Invoke(channel.Id) ?? (channel.ParentId is not null);
+        string channelRowSig = $"C:{depth}:{channel.Id}:{channel.Name}:{channel.Description}:{channel.MaxUsers}:{allParticipants.Count}:{liveCount}:{unreadCount}:{mentionCount}:{(isActive ? 1 : 0)}{(isSelected ? 1 : 0)}{(isSwitching ? 1 : 0)}:{SwitchPhase?.ToWireName() ?? string.Empty}:{(channel.E2eeEnabled ? 1 : 0)}{(channel.AllowScreenShare ? 1 : 0)}{(channel.AllowVideo ? 1 : 0)}{(channel.MyPermissions?.Move == true ? 1 : 0)}{(canDelete ? 1 : 0)}{(isCollapsed ? 1 : 0)}:{node.Children.Count}:{(_animationsEnabled ? 1 : 0)}:{(ActualTheme == ElementTheme.Light ? 'L' : 'D')}";
 
-        Border channelRow = BuildChannelRow(node, depth, allParticipants.Count, isCollapsed);
-        TreeItemsPanel.Children.Add(channelRow);
+        ChannelNode capturedNode = node;
+        int capturedDepth = depth;
+        int capturedParticipantCount = allParticipants.Count;
+        bool capturedCollapsed = isCollapsed;
+        addOrReuseRow(
+            $"C:{channel.Id}",
+            channelRowSig,
+            () => BuildChannelRow(capturedNode, capturedDepth, capturedParticipantCount, capturedCollapsed),
+            null);
 
         foreach (ParticipantState participant in visibleParticipants)
         {
-            TreeItemsPanel.Children.Add(BuildParticipantRow(channel.Id, participant, depth));
+            SocialEntry? social = !participant.IsLocal ? _socialLists?.GetEntry(participant.Identity) : null;
+            bool canDrag = ParticipantMoveResolver.CanDragParticipant(
+                participant.IsLocal, channel.Id, _flatChannels, _canModerateParticipants);
+            // Speaking state is intentionally omitted so speaking flips patch strictly in place.
+            string pRowSig = $"P:{channel.Id}:{depth}:{participant.Identity}:{participant.DisplayName}:{(participant.IsLocal ? 1 : 0)}{(participant.IsMuted ? 1 : 0)}{(participant.IsDeafened ? 1 : 0)}{(participant.IsServerMuted ? 1 : 0)}{(participant.IsServerDeafened ? 1 : 0)}{(participant.IsLocalMuted ? 1 : 0)}{(canDrag ? 1 : 0)}:{(social?.IsFriend == true ? 'F' : '-')}{(social?.IsIgnored == true ? 'I' : '-')}{(social?.IgnoreVoiceUnmuteOverride == true ? 'U' : '-')}:{social?.Alias ?? string.Empty}:{social?.Note ?? string.Empty}:{participant.AvatarUrl ?? string.Empty}:{participant.AvatarBytes?.Length ?? 0}:{(int)Math.Round(participant.LocalVolume * 100.0)}:{(_animationsEnabled ? 1 : 0)}:{(ActualTheme == ElementTheme.Light ? 'L' : 'D')}";
+            ParticipantState capturedParticipant = participant;
+            string capturedChannelId = channel.Id;
+            addOrReuseRow(
+                $"P:{channel.Id}\0{participant.Identity}",
+                pRowSig,
+                () => BuildParticipantRow(capturedChannelId, capturedParticipant, capturedDepth),
+                (channel.Id, participant.Identity));
         }
 
         if (!isCollapsed)
         {
             foreach (ChannelNode child in node.Children)
             {
-                AppendFilteredNode(child, depth + 1, query, isFiltering, ref visibleChannelCount);
+                CollectFilteredNodeRows(child, depth + 1, query, isFiltering, ref visibleChannelCount, addOrReuseRow);
             }
         }
 
@@ -2107,7 +2265,27 @@ public sealed partial class ChannelTreePane : UserControl
             {
                 try
                 {
-                    avatarImageBrush.ImageSource = new BitmapImage(avatarUri);
+                    int decodePx = DecodedImageBudget.DefaultChannelAvatarDecodePixelWidth;
+                    string urlKey = DecodedImageBudget.BuildSizedKey($"url:{avatarUri.AbsoluteUri}", decodePx, 0);
+                    if (DecodedImageCache.Avatars.TryGet(urlKey, out BitmapImage? cachedUrlBitmap))
+                    {
+                        avatarImageBrush.ImageSource = cachedUrlBitmap;
+                    }
+                    else
+                    {
+                        long cacheGen = DecodedImageCache.Avatars.CurrentGeneration;
+                        var uriBitmap = new BitmapImage(avatarUri)
+                        {
+                            DecodePixelType = DecodePixelType.Logical,
+                            DecodePixelWidth = decodePx,
+                        };
+                        DecodedImageCache.Avatars.Set(
+                            urlKey,
+                            uriBitmap,
+                            DecodedImageBudget.EstimateDecodedBytes(decodePx, decodePx),
+                            cacheGen);
+                        avatarImageBrush.ImageSource = uriBitmap;
+                    }
                 }
                 catch
                 {
@@ -2500,17 +2678,54 @@ public sealed partial class ChannelTreePane : UserControl
         byte[] bytes,
         int expectedGeneration)
     {
-        try
+        int decodePx = DecodedImageBudget.DefaultChannelAvatarDecodePixelWidth;
+        string cacheKey = DecodedImageBudget.BuildContentKey("chav", bytes, decodePx, decodePx);
+        if (DecodedImageCache.Avatars.TryGet(cacheKey, out BitmapImage? cached))
         {
-            BitmapImage bitmap = await WindowsImageCompressor.DecodeBitmapImageAsync(bytes);
             if (visual.AvatarLoadGeneration == expectedGeneration)
             {
-                brush.ImageSource = bitmap;
+                brush.ImageSource = cached;
             }
+
+            return;
+        }
+
+        long cacheGen = DecodedImageCache.Avatars.CurrentGeneration;
+        var cts = new CancellationTokenSource();
+        visual.AttachAvatarCts(cts);
+        try
+        {
+            BitmapImage bitmap = await WindowsImageCompressor.DecodeBitmapImageAsync(
+                bytes,
+                decodePixelWidth: decodePx,
+                decodePixelHeight: decodePx,
+                cancellationToken: cts.Token);
+            if (!cts.IsCancellationRequested)
+            {
+                int width = bitmap.PixelWidth > 0 ? bitmap.PixelWidth : decodePx;
+                int height = bitmap.PixelHeight > 0 ? bitmap.PixelHeight : decodePx;
+                DecodedImageCache.Avatars.Set(
+                    cacheKey,
+                    bitmap,
+                    DecodedImageBudget.EstimateDecodedBytes(width, height),
+                    cacheGen);
+                if (visual.AvatarLoadGeneration == expectedGeneration)
+                {
+                    brush.ImageSource = bitmap;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch
         {
             // Ignore malformed avatar payloads gracefully.
+        }
+        finally
+        {
+            visual.ClearAvatarCtsIfMatch(cts);
+            cts.Dispose();
         }
     }
 
@@ -2583,6 +2798,8 @@ public sealed partial class ChannelTreePane : UserControl
         TextBlock nameText,
         bool hasAvatarImage)
     {
+        private CancellationTokenSource? _avatarCts;
+
         public Border RowBorder { get; } = rowBorder;
         public Ellipse GlowHalo { get; } = glowHalo;
         public Ellipse? AvatarCircle { get; } = avatarCircle;
@@ -2591,5 +2808,39 @@ public sealed partial class ChannelTreePane : UserControl
         public bool HasAvatarImage { get; } = hasAvatarImage;
         public bool LastSpeaking { get; set; }
         public int AvatarLoadGeneration { get; set; }
+
+        public void AttachAvatarCts(CancellationTokenSource next)
+        {
+            CancellationTokenSource? previous = Interlocked.Exchange(ref _avatarCts, next);
+            if (previous is not null)
+            {
+                try
+                {
+                    previous.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+
+        public void ClearAvatarCtsIfMatch(CancellationTokenSource cts) =>
+            Interlocked.CompareExchange(ref _avatarCts, null, cts);
+
+        public void CancelAvatarLoad()
+        {
+            AvatarLoadGeneration++;
+            CancellationTokenSource? cts = Interlocked.Exchange(ref _avatarCts, null);
+            if (cts is not null)
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
     }
 }

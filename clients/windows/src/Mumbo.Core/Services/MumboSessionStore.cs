@@ -310,6 +310,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private float _lastReportedLocalInputMonitorLevel;
     private float _lastReportedLocalInputMonitorDbfs = MumboVoiceNative.MinMonitorDbfs;
     private IReadOnlyList<ParticipantState> _lastParticipantsSnapshot = [];
+    private int _participantsStructuralRevision;
+    private int _participantsByChannelStructuralRevision;
     private LoopbackMode _lastReportedLoopbackMode = LoopbackMode.Off;
     private double _lastReportedLoopbackGain = LoopbackDefaults.DefaultGain;
     private bool _lastReportedLoopbackUplinkPaused;
@@ -1577,6 +1579,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
         }
     }
+
+    /// <summary>
+    /// Monotonically incremented only when <see cref="Participants"/> changes structurally
+    /// (join/leave/mute/deafen/volume/rename/avatar). Speaking-only flips leave this unchanged.
+    /// </summary>
+    public int ParticipantsStructuralRevision => Volatile.Read(ref _participantsStructuralRevision);
+
+    /// <summary>
+    /// Monotonically incremented only when <see cref="ParticipantsByChannel"/> changes structurally
+    /// (join/leave/mute/deafen/volume/rename/avatar/social-list metadata). Speaking-only flips leave this unchanged.
+    /// </summary>
+    public int ParticipantsByChannelStructuralRevision => Volatile.Read(ref _participantsByChannelStructuralRevision);
 
     public IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>> ParticipantsByChannel
     {
@@ -3967,6 +3981,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             // Keep in-memory state responsive if disk persistence fails transiently.
         }
 
+        Interlocked.Increment(ref _participantsByChannelStructuralRevision);
         OnPropertyChanged(nameof(SocialLists));
         OnPropertyChanged(nameof(ParticipantsByChannel));
     }
@@ -7079,6 +7094,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         if (!ParticipantListsEqual(_lastParticipantsSnapshot, participants))
         {
+            if (!SessionPropertyRouter.ParticipantListsStructurallyEqual(_lastParticipantsSnapshot, participants))
+            {
+                Interlocked.Increment(ref _participantsStructuralRevision);
+            }
+
             _lastParticipantsSnapshot = participants.ToArray();
             OnPropertyChanged(nameof(Participants));
         }
@@ -7573,6 +7593,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             localCaptureVadOpen: Volatile.Read(ref _localCaptureVadOpen));
 
         bool changed;
+        bool structuralChanged = false;
         lock (_stateSync)
         {
             if (_disposed)
@@ -7583,12 +7604,20 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             changed = !ParticipantDictionariesEqual(_participantsByChannel, merged);
             if (changed)
             {
+                structuralChanged = !SessionPropertyRouter.ParticipantDictionariesStructurallyEqual(
+                    _participantsByChannel,
+                    merged);
                 _participantsByChannel = merged;
             }
         }
 
         if (changed)
         {
+            if (structuralChanged)
+            {
+                Interlocked.Increment(ref _participantsByChannelStructuralRevision);
+            }
+
             OnPropertyChanged(nameof(ParticipantsByChannel));
         }
     }
