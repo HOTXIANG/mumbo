@@ -4688,8 +4688,7 @@ mod tests {
             let (mut stream, _) = listener.accept().expect("accept");
             let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
             let mut buf = [0u8; 16];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            n
+            stream.read(&mut buf).unwrap_or(0)
         });
         let url = format!("ws://{addr}/rtc?access_token=should-never-be-sent");
         let elapsed = prewarm_livekit_endpoint_with_timeout(&url, Duration::from_millis(500))
