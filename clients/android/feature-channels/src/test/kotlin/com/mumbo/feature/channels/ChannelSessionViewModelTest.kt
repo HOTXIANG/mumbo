@@ -16,6 +16,7 @@ import com.mumbo.core.network.CreateTokenRequest
 import com.mumbo.core.network.EffectivePermissions
 import com.mumbo.core.network.HealthResponse
 import com.mumbo.core.network.JoinTokenResponse
+import com.mumbo.core.network.JoinTokenResult
 import com.mumbo.core.network.MessageDto
 import com.mumbo.core.network.MessageMutationResponse
 import com.mumbo.core.network.MoveChannelParticipantRequest
@@ -26,6 +27,7 @@ import com.mumbo.core.network.PresenceParticipant
 import com.mumbo.core.network.PublicEvent
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerInfo
+import com.mumbo.core.network.TokenServerTiming
 import com.mumbo.core.voice.AudioDeviceKind
 import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.E2EEConfig
@@ -70,6 +72,7 @@ class ChannelSessionViewModelTest {
         viewModel = ChannelSessionViewModel(
             voiceTransport = fakeVoice,
             apiClientFactory = { fakeApi },
+            ioDispatcher = testDispatcher,
         )
     }
 
@@ -376,6 +379,99 @@ class ChannelSessionViewModelTest {
         assertNull(freshVm.uiState.value.activeBookmark)
         assertNull(freshVm.uiState.value.activeChannelId)
         assertFalse(freshVm.uiState.value.isPttPressed)
+    }
+
+    @Test
+    fun `connectToServer fans out control-plane calls concurrently and prewarms SFU`() = runTest {
+        val hStart = CompletableDeferred<Unit>()
+        val iStart = CompletableDeferred<Unit>()
+        val cStart = CompletableDeferred<Unit>()
+        val pStart = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        fakeApi.healthzStarted = hStart
+        fakeApi.serverInfoStarted = iStart
+        fakeApi.listChannelsStarted = cStart
+        fakeApi.listPresenceStarted = pStart
+        fakeApi.healthzGate = release
+        fakeApi.serverInfoGate = release
+        fakeApi.listChannelsGate = release
+        fakeApi.listPresenceGate = release
+
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        testScheduler.runCurrent()
+
+        assertTrue(hStart.isCompleted)
+        assertTrue(iStart.isCompleted)
+        assertTrue(cStart.isCompleted)
+        assertTrue(pStart.isCompleted)
+        assertEquals(0, fakeVoice.connectCallCount)
+        assertEquals(0, fakeApi.tokenCallCount)
+
+        release.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(listOf("ws://10.0.2.2:7880"), fakeApi.prewarmCalls)
+        assertEquals("Mumbo", viewModel.uiState.value.serverInfo?.name)
+        assertEquals(0, fakeVoice.connectCallCount)
+        assertNull(viewModel.uiState.value.activeChannelId)
+    }
+
+    @Test
+    fun `connectToServer tolerates SFU prewarm failure without failing connect`() = runTest {
+        fakeApi.failPrewarm = true
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+
+        assertEquals(listOf("ws://10.0.2.2:7880"), fakeApi.prewarmCalls)
+        assertEquals("Mumbo", viewModel.uiState.value.serverInfo?.name)
+        assertFalse(viewModel.uiState.value.feedback?.type == FeedbackType.Error)
+    }
+
+    @Test
+    fun `speculative auto-join token is consumed once and stays mic-free until join`() = runTest {
+        fakeApi.serverTimingOverride = TokenServerTiming(aclMs = 0.2, conflictMs = 0.4, mintMs = 1.1)
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT, autoJoinChannelId = "general")
+        advanceUntilIdle()
+
+        // Connect itself must never touch voice transport or microphone.
+        assertEquals(1, fakeApi.tokenCallCount)
+        assertEquals(0, fakeVoice.connectCallCount)
+        assertNull(viewModel.uiState.value.activeChannelId)
+
+        val general = viewModel.uiState.value.channels.first { it.id == "general" }
+        viewModel.joinChannel(general)
+        advanceUntilIdle()
+
+        // Speculative token reused without issuing a second token RPC.
+        assertEquals(1, fakeApi.tokenCallCount)
+        assertEquals("general", viewModel.uiState.value.activeChannelId)
+        val timing = viewModel.uiState.value.switchStatus.timing
+        assertEquals(0.2, timing?.serverAclMs ?: -1.0, 0.0001)
+        assertEquals(0.4, timing?.serverConflictMs ?: -1.0, 0.0001)
+        assertEquals(1.1, timing?.serverMintMs ?: -1.0, 0.0001)
+        assertEquals(4.2, timing?.tokenMintMs ?: -1.0, 0.0001)
+        assertTrue((timing?.serverConnectMs ?: -1.0) >= 0.0)
+        assertTrue((timing?.timeToEnterMs ?: -1.0) >= 0.0)
+    }
+
+    @Test
+    fun `speculative auto-join token failure falls back gracefully without error toast`() = runTest {
+        fakeApi.failTokenForChannel = "general"
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT, autoJoinChannelId = "general")
+        advanceUntilIdle()
+
+        assertEquals("Mumbo", viewModel.uiState.value.serverInfo?.name)
+        assertEquals(0, fakeVoice.connectCallCount)
+        assertFalse(viewModel.uiState.value.feedback?.type == FeedbackType.Error)
+
+        // Subsequent explicit join fetches a fresh token normally.
+        fakeApi.failTokenForChannel = null
+        val general = viewModel.uiState.value.channels.first { it.id == "general" }
+        viewModel.joinChannel(general)
+        advanceUntilIdle()
+
+        assertEquals(2, fakeApi.tokenCallCount)
+        assertEquals("general", viewModel.uiState.value.activeChannelId)
     }
 
     @Test
@@ -834,7 +930,19 @@ class ChannelSessionViewModelTest {
         var failNextUpload: Boolean = false
         var lastSentMessage: CreateMessageRequest? = null
         var lastIfNoneMatch: String? = null
+        var healthzGate: CompletableDeferred<Unit>? = null
+        var serverInfoGate: CompletableDeferred<Unit>? = null
         var listChannelsGate: CompletableDeferred<Unit>? = null
+        var listPresenceGate: CompletableDeferred<Unit>? = null
+        var prewarmCalls: MutableList<String> = mutableListOf()
+        var failPrewarm: Boolean = false
+        var tokenCallCount: Int = 0
+        var failTokenForChannel: String? = null
+        var serverTimingOverride: TokenServerTiming? = null
+        var healthzStarted: CompletableDeferred<Unit>? = null
+        var serverInfoStarted: CompletableDeferred<Unit>? = null
+        var listChannelsStarted: CompletableDeferred<Unit>? = null
+        var listPresenceStarted: CompletableDeferred<Unit>? = null
         var moveGate: CompletableDeferred<Unit>? = null
         var moveError: Throwable? = null
         var moveCallCount: Int = 0
@@ -865,20 +973,35 @@ class ChannelSessionViewModelTest {
             ),
         )
 
-        override suspend fun healthz(): HealthResponse = HealthResponse("ok")
+        override suspend fun healthz(): HealthResponse {
+            healthzStarted?.complete(Unit)
+            healthzGate?.await()
+            return HealthResponse("ok")
+        }
 
-        override suspend fun getServerInfo(): ServerInfo = ServerInfo(
-            name = "Mumbo",
-            version = "0.1.0",
-            protocolVersion = "1",
-            livekitUrl = "ws://10.0.2.2:7880",
-            rootChannelId = "root",
-            channelCount = channels.size,
-        )
+        override suspend fun getServerInfo(): ServerInfo {
+            serverInfoStarted?.complete(Unit)
+            serverInfoGate?.await()
+            return ServerInfo(
+                name = "Mumbo",
+                version = "0.1.0",
+                protocolVersion = "1",
+                livekitUrl = "ws://10.0.2.2:7880",
+                rootChannelId = "root",
+                channelCount = channels.size,
+            )
+        }
 
         override suspend fun listChannels(): List<Channel> {
+            listChannelsStarted?.complete(Unit)
             listChannelsGate?.await()
             return channels.toList()
+        }
+
+        override suspend fun prewarmSfuHost(livekitUrl: String): Boolean {
+            prewarmCalls.add(livekitUrl)
+            if (failPrewarm) throw RuntimeException("prewarm failed")
+            return true
         }
 
         override suspend fun createChannel(request: CreateChannelRequest): Channel {
@@ -904,6 +1027,10 @@ class ChannelSessionViewModelTest {
             channelId: String,
             request: CreateTokenRequest,
         ): JoinTokenResponse {
+            tokenCallCount += 1
+            if (failTokenForChannel == channelId) {
+                throw MumboApiException.HttpError(403, "channel_password_required", "Password required")
+            }
             tokenGates.remove(channelId)?.await()
             val channel = channels.first { it.id == channelId }
             return JoinTokenResponse(
@@ -917,16 +1044,32 @@ class ChannelSessionViewModelTest {
             )
         }
 
-        override suspend fun listPresence(): List<PresenceParticipant> = listOf(
-            PresenceParticipant(
-                identity = "alice",
-                displayName = "Alice",
-                channelId = "general",
-                roomName = "mumbo-general",
-                isMuted = false,
-                joinedAt = "2026-12-24T12:02:00Z",
-            ),
-        )
+        override suspend fun createChannelTokenWithTiming(
+            channelId: String,
+            request: CreateTokenRequest,
+        ): JoinTokenResult {
+            val token = createChannelToken(channelId, request)
+            return JoinTokenResult(
+                token = token,
+                serverTiming = serverTimingOverride,
+                tokenMintMs = 4.2,
+            )
+        }
+
+        override suspend fun listPresence(): List<PresenceParticipant> {
+            listPresenceStarted?.complete(Unit)
+            listPresenceGate?.await()
+            return listOf(
+                PresenceParticipant(
+                    identity = "alice",
+                    displayName = "Alice",
+                    channelId = "general",
+                    roomName = "mumbo-general",
+                    isMuted = false,
+                    joinedAt = "2026-12-24T12:02:00Z",
+                ),
+            )
+        }
 
         override fun streamEvents(
             lastEventId: String?,
