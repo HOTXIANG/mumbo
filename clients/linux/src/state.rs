@@ -2293,13 +2293,22 @@ impl MumboSessionState {
             identity: peer.to_string(),
             display_name: resolved_name,
         });
-        self.direct_unread_counts.remove(peer);
+        let had_unread = self.direct_unread_counts.remove(peer).is_some();
+        let mut cleared_conv_unread = false;
         if let Some(conv) = self
             .direct_conversations
             .iter_mut()
             .find(|c| c.peer_identity == peer)
         {
-            conv.unread_count = 0;
+            if conv.unread_count > 0 {
+                conv.unread_count = 0;
+                cleared_conv_unread = true;
+            }
+        }
+        if had_unread || cleared_conv_unread {
+            self.direct_conversations_mutation_generation = self
+                .direct_conversations_mutation_generation
+                .wrapping_add(1);
         }
         true
     }

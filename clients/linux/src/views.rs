@@ -4148,7 +4148,8 @@ fn wire_signals(
                     match client.send_direct_message(&token, &peer_id, &req) {
                         Ok(resp) => {
                             if let Ok(mut guard) = session.lock() {
-                                if guard.connection_epoch() != epoch
+                                if !guard.is_connected()
+                                    || guard.connection_epoch() != epoch
                                     || guard.session_scope_generation() != scope_gen
                                     || guard.server_key() != server_key
                                     || guard.local_identity().map(str::to_string) != identity
@@ -4168,7 +4169,8 @@ fn wire_signals(
                         Err(_) => {
                             // Never leak DM bodies, peer identities, or tokens in error toasts/logs.
                             if let Ok(guard) = session.lock() {
-                                if guard.connection_epoch() != epoch
+                                if !guard.is_connected()
+                                    || guard.connection_epoch() != epoch
                                     || guard.session_scope_generation() != scope_gen
                                     || guard.server_key() != server_key
                                     || guard.local_identity().map(str::to_string) != identity
@@ -8036,7 +8038,6 @@ fn build_message_bubble_row(
     bubble.set_wrap(true);
     bubble.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     bubble.set_selectable(true);
-    bubble.set_track_visited_links(false);
     bubble.set_xalign(0.0);
 
     let has_structured_mentions =
@@ -10968,9 +10969,14 @@ fn rebuild_dm_inbox_section(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
 
         let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let from_self = !local_id.is_empty() && conv.last_message_sender_identity == local_id;
+        let is_image_only = conv.last_message_preview == "[Image]";
         let preview = format_dm_preview(
-            &conv.last_message_preview,
-            conv.last_message_preview == "[Image]",
+            if is_image_only {
+                ""
+            } else {
+                &conv.last_message_preview
+            },
+            is_image_only,
             from_self,
             locale,
         );
@@ -11141,7 +11147,10 @@ fn close_direct_message_view(ctx: &Rc<UiContext>) {
 }
 
 fn close_profile_popover(ctx: &Rc<UiContext>) {
-    if let Some(pop) = ctx.profile_popover.borrow_mut().take() {
+    // Drop the `RefMut` guard before calling `popdown()`/`unparent()` so a
+    // synchronous `connect_closed` handler never triggers `BorrowMutError`.
+    let existing = ctx.profile_popover.borrow_mut().take();
+    if let Some(pop) = existing {
         pop.popdown();
         if pop.parent().is_some() {
             pop.unparent();
