@@ -2,9 +2,12 @@ package com.mumbo.feature.channels
 
 import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.core.network.PeerReadReceipt
+import com.mumbo.core.network.PresenceParticipant
 import com.mumbo.core.network.ReadCursorDto
 import com.mumbo.core.network.ReadCursorUpdatedPayload
+import com.mumbo.core.voice.VoiceParticipant
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.abs
 
 /**
@@ -18,14 +21,71 @@ enum class PhotoStackGestureAxis {
 }
 
 /**
+ * Resolved reader entry for watermark mini-avatar stacks, inline reader summaries,
+ * and the Reader Inspector sheet (`docs/ui-reference/read-receipts-who-read/README.md`).
+ */
+data class MessageReader(
+    val identity: String,
+    val displayName: String,
+    val hasAvatar: Boolean? = null,
+    val avatarEtag: String? = null,
+    val readAt: String? = null,
+    val lastReadMessageId: String = "",
+    val lastReadSeq: Long? = null,
+) {
+    val readAtEpochMs: Long
+        get() = readAt?.let { ReadReceiptPolicy.parseIsoTimestampMillis(it) } ?: 0L
+}
+
+/**
+ * Present channel participant who has not yet read a message.
+ */
+data class UnreadMember(
+    val identity: String,
+    val displayName: String,
+)
+
+/**
+ * Pure, offline-testable data model for the Reader Inspector bottom sheet.
+ */
+data class ReaderInspectorModel(
+    val readers: List<MessageReader> = emptyList(),
+    val unreadParticipants: List<UnreadMember> = emptyList(),
+    val isDirectMessage: Boolean = false,
+) {
+    val isEmpty: Boolean
+        get() = readers.isEmpty()
+}
+
+/**
+ * Non-regressively merged optional profile metadata from read-cursor payloads.
+ */
+data class ReaderMetadata(
+    val displayName: String?,
+    val hasAvatar: Boolean?,
+    val avatarEtag: String?,
+)
+
+/**
+ * Bounded avatar-stack slice (`visible` capped at `maxVisible` + `overflowCount` for `+N`).
+ */
+data class AvatarStackSlice(
+    val visible: List<MessageReader>,
+    val overflowCount: Int,
+)
+
+/**
  * Pure Kotlin read-receipt, unread-badge, DM privacy isolation, composer, and gesture-lock
- * helpers aligned with `docs/ui-reference/imessage-chat-v2/README.md` and `protocol/openapi.yaml`.
+ * helpers aligned with `docs/ui-reference/imessage-chat-v2/README.md`,
+ * `docs/ui-reference/read-receipts-who-read/README.md`, and `protocol/openapi.yaml`.
  *
  * Kept strictly free of Android framework classes so JVM unit tests run fast and offline.
  */
 object ReadReceiptPolicy {
     const val MAX_UNREAD_BADGE_DISPLAY: Int = 99
     const val READ_CURSOR_DEBOUNCE_MS: Long = 350L
+    const val MAX_VISIBLE_MINI_AVATARS: Int = 5
+    const val INITIAL_FALLBACK_PALETTE_SIZE: Int = 6
 
     private val SUPPORTED_IMAGE_EXTENSIONS: Set<String> = setOf("jpg", "jpeg", "png", "gif", "webp")
 
@@ -149,6 +209,524 @@ object ReadReceiptPolicy {
             !isDirect && readerCount > 0 -> "Read by $readerCount"
             else -> "Delivered"
         }
+    }
+
+    /** Returns trimmed [raw] when non-empty, or `null` otherwise. */
+    fun nonEmptyTrimmed(raw: String?): String? {
+        val cleaned = raw?.trim() ?: return null
+        return if (cleaned.isEmpty()) null else cleaned
+    }
+
+    /** Returns whether [locale] is Simplified/Traditional Chinese (`zh*`). */
+    fun isChineseLocale(locale: Locale = Locale.getDefault()): Boolean =
+        locale.language.lowercase(Locale.US).startsWith("zh")
+
+    /**
+     * Non-regressively merges optional reader profile metadata.
+     * - Preserves existing non-blank `displayName` and `hasAvatar` when omitted by partial payloads.
+     * - Explicitly clears `avatarEtag` when `incomingHasAvatar == false`.
+     */
+    fun mergedMetadata(
+        existingDisplayName: String?,
+        existingHasAvatar: Boolean?,
+        existingAvatarEtag: String?,
+        incomingDisplayName: String?,
+        incomingHasAvatar: Boolean?,
+        incomingAvatarEtag: String?,
+    ): ReaderMetadata {
+        val displayName = nonEmptyTrimmed(incomingDisplayName) ?: nonEmptyTrimmed(existingDisplayName)
+        val hasAvatar = incomingHasAvatar ?: existingHasAvatar
+        val avatarEtag = if (incomingHasAvatar == false) {
+            null
+        } else {
+            nonEmptyTrimmed(incomingAvatarEtag) ?: nonEmptyTrimmed(existingAvatarEtag)
+        }
+        return ReaderMetadata(
+            displayName = displayName,
+            hasAvatar = hasAvatar,
+            avatarEtag = avatarEtag,
+        )
+    }
+
+    /** Returns `true` when [candidate] ISO-8601 timestamp is strictly newer than [than]. */
+    fun isNewerTimestamp(candidate: String?, than: String?): Boolean {
+        val candRaw = nonEmptyTrimmed(candidate) ?: return false
+        val currRaw = nonEmptyTrimmed(than) ?: return true
+        val candMs = parseIsoTimestampMillis(candRaw)
+        val currMs = parseIsoTimestampMillis(currRaw)
+        return if (candMs > 0L && currMs > 0L) {
+            candMs > currMs
+        } else {
+            candRaw > currRaw
+        }
+    }
+
+    /** Returns whether a read cursor covers `(messageId, messageSeq)`. */
+    fun cursorCoversMessage(
+        cursorMessageId: String,
+        cursorSeq: Long?,
+        messageId: String,
+        messageSeq: Long?,
+    ): Boolean {
+        val cleanCursorId = nonEmptyTrimmed(cursorMessageId) ?: return false
+        val cleanMsgId = nonEmptyTrimmed(messageId) ?: return false
+        val cSeq = cursorSeq?.takeIf { it > 0L }
+        val mSeq = messageSeq?.takeIf { it > 0L }
+        return if (cSeq != null && mSeq != null) {
+            cSeq >= mSeq
+        } else {
+            cleanCursorId == cleanMsgId
+        }
+    }
+
+    /** Builds a lookup of latest non-system sender display names keyed by trimmed identity. */
+    fun historySenderNames(messages: List<ChannelChatMessage>): Map<String, String> {
+        val result = LinkedHashMap<String, String>()
+        for (message in messages) {
+            if (message.isSystem) continue
+            val id = nonEmptyTrimmed(message.senderId) ?: continue
+            val name = nonEmptyTrimmed(message.senderName) ?: continue
+            result[id] = name
+        }
+        return result
+    }
+
+    /**
+     * Resolves a reader's display name using the exact 5-step fallback chain:
+     * 1. Local social alias/note (`socialAliases`)
+     * 2. `cursorDisplayName`
+     * 3. Live presence participant display name (`presenceParticipants` then `channelParticipants`)
+     * 4. History message sender display name (`historySenderNames`)
+     * 5. Raw trimmed `identity`
+     */
+    fun resolveReaderDisplayName(
+        identity: String,
+        cursorDisplayName: String? = null,
+        socialAliases: Map<String, String> = emptyMap(),
+        presenceParticipants: List<PresenceParticipant> = emptyList(),
+        channelParticipants: List<VoiceParticipant> = emptyList(),
+        historySenderNames: Map<String, String> = emptyMap(),
+    ): String {
+        val trimmedId = identity.trim()
+        nonEmptyTrimmed(socialAliases[trimmedId])?.let { return it }
+        nonEmptyTrimmed(cursorDisplayName)?.let { return it }
+        presenceParticipants
+            .firstOrNull { it.identity.trim() == trimmedId }
+            ?.let { nonEmptyTrimmed(it.displayName) }
+            ?.let { return it }
+        channelParticipants
+            .firstOrNull { it.id.trim() == trimmedId }
+            ?.let { nonEmptyTrimmed(it.displayName) }
+            ?.let { return it }
+        nonEmptyTrimmed(historySenderNames[trimmedId])?.let { return it }
+        return trimmedId
+    }
+
+    /**
+     * Deterministic reader ordering matching Apple `#562`:
+     * `updatedAt` DESC -> `displayName` ASC (case-insensitive, then exact) -> `identity` ASC.
+     */
+    fun compareReaders(lhs: MessageReader, rhs: MessageReader): Int {
+        val lMs = lhs.readAtEpochMs
+        val rMs = rhs.readAtEpochMs
+        if (lMs > 0L && rMs > 0L && lMs != rMs) {
+            return rMs.compareTo(lMs)
+        }
+        if ((lMs > 0L) != (rMs > 0L)) {
+            return if (lMs > 0L) -1 else 1
+        }
+        val lRaw = lhs.readAt.orEmpty()
+        val rRaw = rhs.readAt.orEmpty()
+        if (lRaw != rRaw) {
+            return rRaw.compareTo(lRaw)
+        }
+        val ciOrder = lhs.displayName.lowercase(Locale.ROOT).compareTo(rhs.displayName.lowercase(Locale.ROOT))
+        if (ciOrder != 0) return ciOrder
+        val exactOrder = lhs.displayName.compareTo(rhs.displayName)
+        if (exactOrder != 0) return exactOrder
+        return lhs.identity.compareTo(rhs.identity)
+    }
+
+    /**
+     * Returns distinct readers whose cursor covers `(messageId, messageSeq)`, sorted
+     * deterministically via [compareReaders].
+     */
+    fun readersForMessage(
+        cursors: List<ReadCursorDto>,
+        messageId: String,
+        messageSeq: Long?,
+        excludingIdentity: String? = null,
+        socialAliases: Map<String, String> = emptyMap(),
+        presenceParticipants: List<PresenceParticipant> = emptyList(),
+        channelParticipants: List<VoiceParticipant> = emptyList(),
+        historySenderNames: Map<String, String> = emptyMap(),
+    ): List<MessageReader> {
+        if (cursors.isEmpty() || messageId.isBlank()) return emptyList()
+        val excluded = nonEmptyTrimmed(excludingIdentity)
+        val byIdentity = LinkedHashMap<String, MessageReader>()
+        for (cursor in cursors) {
+            val readerId = nonEmptyTrimmed(cursor.identity) ?: continue
+            if (readerId == excluded) continue
+            if (!cursorCoversMessage(cursor.lastReadMessageId, cursor.lastReadSeq, messageId, messageSeq)) {
+                continue
+            }
+            val displayName = resolveReaderDisplayName(
+                identity = readerId,
+                cursorDisplayName = cursor.displayName,
+                socialAliases = socialAliases,
+                presenceParticipants = presenceParticipants,
+                channelParticipants = channelParticipants,
+                historySenderNames = historySenderNames,
+            )
+            val entry = MessageReader(
+                identity = readerId,
+                displayName = displayName,
+                hasAvatar = cursor.hasAvatar,
+                avatarEtag = if (cursor.hasAvatar == false) null else nonEmptyTrimmed(cursor.avatarEtag),
+                readAt = nonEmptyTrimmed(cursor.updatedAt),
+                lastReadMessageId = cursor.lastReadMessageId,
+                lastReadSeq = cursor.lastReadSeq,
+            )
+            val existing = byIdentity[readerId]
+            if (existing == null) {
+                byIdentity[readerId] = entry
+            } else {
+                val isFresher = shouldAdvance(
+                    currentMessageId = existing.lastReadMessageId,
+                    currentSeq = existing.lastReadSeq,
+                    candidateMessageId = entry.lastReadMessageId,
+                    candidateSeq = entry.lastReadSeq,
+                ) || (
+                    entry.lastReadMessageId == existing.lastReadMessageId &&
+                        isNewerTimestamp(entry.readAt, existing.readAt)
+                    )
+                val mergedMeta = mergedMetadata(
+                    existingDisplayName = existing.displayName,
+                    existingHasAvatar = existing.hasAvatar,
+                    existingAvatarEtag = existing.avatarEtag,
+                    incomingDisplayName = entry.displayName,
+                    incomingHasAvatar = entry.hasAvatar,
+                    incomingAvatarEtag = entry.avatarEtag,
+                )
+                val base = if (isFresher) entry else existing
+                byIdentity[readerId] = base.copy(
+                    displayName = mergedMeta.displayName ?: base.displayName,
+                    hasAvatar = mergedMeta.hasAvatar,
+                    avatarEtag = mergedMeta.avatarEtag,
+                )
+            }
+        }
+        return byIdentity.values.sortedWith(Comparator(::compareReaders))
+    }
+
+    /**
+     * Maps each non-excluded reader to the latest visible non-system sent message they did not
+     * author whose `(id, seq)` is covered by their cursor, keyed by `message.id`.
+     */
+    fun watermarkReadersByMessage(
+        messages: List<ChannelChatMessage>,
+        cursors: List<ReadCursorDto>,
+        excludingIdentity: String? = null,
+        socialAliases: Map<String, String> = emptyMap(),
+        presenceParticipants: List<PresenceParticipant> = emptyList(),
+        channelParticipants: List<VoiceParticipant> = emptyList(),
+        historySenderNames: Map<String, String>? = null,
+    ): Map<String, List<MessageReader>> {
+        if (messages.isEmpty() || cursors.isEmpty()) return emptyMap()
+        val excluded = nonEmptyTrimmed(excludingIdentity)
+        val candidateMessages = messages.filter { msg ->
+            !msg.isSystem &&
+                msg.deliveryState == MessageDeliveryState.SENT &&
+                nonEmptyTrimmed(msg.id) != null
+        }
+        if (candidateMessages.isEmpty()) return emptyMap()
+        val resolvedHistory = historySenderNames ?: historySenderNames(messages)
+
+        val latestCursorByReader = LinkedHashMap<String, ReadCursorDto>()
+        for (cursor in cursors) {
+            val readerId = nonEmptyTrimmed(cursor.identity) ?: continue
+            if (readerId == excluded || nonEmptyTrimmed(cursor.lastReadMessageId) == null) continue
+            val existing = latestCursorByReader[readerId]
+            if (existing == null) {
+                latestCursorByReader[readerId] = cursor
+            } else {
+                val shouldReplace = shouldAdvance(
+                    currentMessageId = existing.lastReadMessageId,
+                    currentSeq = existing.lastReadSeq,
+                    candidateMessageId = cursor.lastReadMessageId,
+                    candidateSeq = cursor.lastReadSeq,
+                ) || (
+                    cursor.lastReadMessageId == existing.lastReadMessageId &&
+                        isNewerTimestamp(cursor.updatedAt, existing.updatedAt)
+                    )
+                val meta = mergedMetadata(
+                    existingDisplayName = existing.displayName,
+                    existingHasAvatar = existing.hasAvatar,
+                    existingAvatarEtag = existing.avatarEtag,
+                    incomingDisplayName = cursor.displayName,
+                    incomingHasAvatar = cursor.hasAvatar,
+                    incomingAvatarEtag = cursor.avatarEtag,
+                )
+                val winner = if (shouldReplace) cursor else existing
+                latestCursorByReader[readerId] = winner.copy(
+                    displayName = meta.displayName,
+                    hasAvatar = meta.hasAvatar,
+                    avatarEtag = meta.avatarEtag,
+                )
+            }
+        }
+
+        val buckets = LinkedHashMap<String, MutableList<MessageReader>>()
+        for ((readerId, cursor) in latestCursorByReader) {
+            val landingMessage = candidateMessages.lastOrNull { msg ->
+                if (msg.senderId.trim() == readerId) return@lastOrNull false
+                cursorCoversMessage(
+                    cursorMessageId = cursor.lastReadMessageId,
+                    cursorSeq = cursor.lastReadSeq,
+                    messageId = msg.id,
+                    messageSeq = msg.seq,
+                )
+            } ?: continue
+            val displayName = resolveReaderDisplayName(
+                identity = readerId,
+                cursorDisplayName = cursor.displayName,
+                socialAliases = socialAliases,
+                presenceParticipants = presenceParticipants,
+                channelParticipants = channelParticipants,
+                historySenderNames = resolvedHistory,
+            )
+            val reader = MessageReader(
+                identity = readerId,
+                displayName = displayName,
+                hasAvatar = cursor.hasAvatar,
+                avatarEtag = if (cursor.hasAvatar == false) null else nonEmptyTrimmed(cursor.avatarEtag),
+                readAt = nonEmptyTrimmed(cursor.updatedAt),
+                lastReadMessageId = cursor.lastReadMessageId,
+                lastReadSeq = cursor.lastReadSeq,
+            )
+            buckets.getOrPut(landingMessage.id) { mutableListOf() }.add(reader)
+        }
+
+        return buckets.mapValues { (_, list) ->
+            list.sortedWith(Comparator(::compareReaders))
+        }
+    }
+
+    /**
+     * Builds a pure [ReaderInspectorModel] for a channel or DM message.
+     * Strictly omits `unreadParticipants` for direct messages (fail-closed DM privacy).
+     */
+    fun buildReaderInspectorModel(
+        message: ChannelChatMessage,
+        channelReadCursors: List<ReadCursorDto> = emptyList(),
+        directPeerReceipt: PeerReadReceipt? = null,
+        directPeerDisplayName: String? = null,
+        channelParticipants: List<VoiceParticipant> = emptyList(),
+        presenceParticipants: List<PresenceParticipant> = emptyList(),
+        localIdentity: String? = null,
+        socialAliases: Map<String, String> = emptyMap(),
+        historySenderNames: Map<String, String> = emptyMap(),
+        isDirectMessage: Boolean = false,
+    ): ReaderInspectorModel {
+        val senderId = message.senderId.trim()
+        val localId = nonEmptyTrimmed(localIdentity)
+        val msgId = nonEmptyTrimmed(message.id).orEmpty()
+
+        if (isDirectMessage) {
+            if (msgId.isEmpty() ||
+                directPeerReceipt == null ||
+                !isDirectMessageReadByPeer(directPeerReceipt, msgId, message.seq)
+            ) {
+                return ReaderInspectorModel(
+                    readers = emptyList(),
+                    unreadParticipants = emptyList(),
+                    isDirectMessage = true,
+                )
+            }
+            val peerName = resolveReaderDisplayName(
+                identity = directPeerReceipt.identity,
+                cursorDisplayName = directPeerReceipt.displayName ?: directPeerDisplayName,
+                socialAliases = socialAliases,
+                presenceParticipants = presenceParticipants,
+                channelParticipants = channelParticipants,
+                historySenderNames = historySenderNames,
+            )
+            val peerReader = MessageReader(
+                identity = directPeerReceipt.identity.trim(),
+                displayName = peerName,
+                hasAvatar = directPeerReceipt.hasAvatar,
+                avatarEtag = if (directPeerReceipt.hasAvatar == false) {
+                    null
+                } else {
+                    nonEmptyTrimmed(directPeerReceipt.avatarEtag)
+                },
+                readAt = nonEmptyTrimmed(directPeerReceipt.updatedAt),
+                lastReadMessageId = directPeerReceipt.lastReadMessageId,
+                lastReadSeq = directPeerReceipt.lastReadSeq,
+            )
+            return ReaderInspectorModel(
+                readers = listOf(peerReader),
+                unreadParticipants = emptyList(),
+                isDirectMessage = true,
+            )
+        }
+
+        val readers = if (msgId.isEmpty()) {
+            emptyList()
+        } else {
+            readersForMessage(
+                cursors = channelReadCursors,
+                messageId = msgId,
+                messageSeq = message.seq,
+                excludingIdentity = senderId,
+                socialAliases = socialAliases,
+                presenceParticipants = presenceParticipants,
+                channelParticipants = channelParticipants,
+                historySenderNames = historySenderNames,
+            )
+        }
+
+        val readerIds = readers.mapTo(HashSet()) { it.identity }
+        val seenUnread = HashSet<String>()
+        val unread = mutableListOf<UnreadMember>()
+        for (participant in channelParticipants) {
+            val pid = nonEmptyTrimmed(participant.id) ?: continue
+            if (pid == senderId) continue
+            if (senderId == localId && pid == localId) continue
+            if (pid in readerIds || !seenUnread.add(pid)) continue
+            val resolvedName = resolveReaderDisplayName(
+                identity = pid,
+                cursorDisplayName = null,
+                socialAliases = socialAliases,
+                presenceParticipants = presenceParticipants,
+                channelParticipants = channelParticipants,
+                historySenderNames = historySenderNames,
+            )
+            unread.add(UnreadMember(identity = pid, displayName = resolvedName))
+        }
+        unread.sortWith(
+            compareBy<UnreadMember>(
+                { it.displayName.lowercase(Locale.ROOT) },
+                { it.displayName },
+                { it.identity },
+            ),
+        )
+
+        return ReaderInspectorModel(
+            readers = readers,
+            unreadParticipants = unread,
+            isDirectMessage = false,
+        )
+    }
+
+    /** Caps visible mini-avatars to [maxVisible] and computes the `+N` overflow count. */
+    fun sliceAvatarStack(
+        readers: List<MessageReader>,
+        maxVisible: Int = MAX_VISIBLE_MINI_AVATARS,
+    ): AvatarStackSlice {
+        val cap = maxVisible.coerceAtLeast(1)
+        return if (readers.size <= cap) {
+            AvatarStackSlice(visible = readers, overflowCount = 0)
+        } else {
+            AvatarStackSlice(
+                visible = readers.take(cap),
+                overflowCount = readers.size - cap,
+            )
+        }
+    }
+
+    /**
+     * Compact localized inline reader summary matching Apple `#562`:
+     * - EN: `"Read by Alice"`, `"Read by Alice, Bob"`, `"Read by Alice, Bob +2"`
+     * - zh-Hans: `"Alice 已读"`, `"Alice、Bob 已读"`, `"Alice、Bob 等 4 人已读"`
+     */
+    fun formatReaderSummary(
+        readers: List<MessageReader>,
+        locale: Locale = Locale.getDefault(),
+    ): String {
+        if (readers.isEmpty()) return ""
+        val chinese = isChineseLocale(locale)
+        return when (readers.size) {
+            1 -> {
+                val first = readers[0].displayName
+                if (chinese) "$first 已读" else "Read by $first"
+            }
+            2 -> {
+                val first = readers[0].displayName
+                val second = readers[1].displayName
+                if (chinese) "$first、$second 已读" else "Read by $first, $second"
+            }
+            else -> {
+                val first = readers[0].displayName
+                val second = readers[1].displayName
+                if (chinese) {
+                    "$first、$second 等 ${readers.size} 人已读"
+                } else {
+                    "Read by $first, $second +${readers.size - 2}"
+                }
+            }
+        }
+    }
+
+    /**
+     * Formats an ISO-8601 UTC read timestamp as `HH:mm` in [timeZone].
+     * Returns `null` when absent or unparseable (no stray separator dot in UI).
+     */
+    fun formatReadTimestamp(
+        raw: String?,
+        timeZone: TimeZone = TimeZone.getDefault(),
+    ): String? {
+        val cleaned = nonEmptyTrimmed(raw) ?: return null
+        val epochMs = parseIsoTimestampMillis(cleaned)
+        if (epochMs <= 0L) return null
+        return runCatching {
+            java.text.SimpleDateFormat("HH:mm", Locale.US).apply {
+                this.timeZone = timeZone
+            }.format(java.util.Date(epochMs))
+        }.getOrNull()
+    }
+
+    /**
+     * Formats DM receipt label: `"Read · HH:mm"` / `"已读 · HH:mm"`, or plain `"Read"` / `"已读"`
+     * when timestamp is absent or unparseable.
+     */
+    fun formatDirectReadCaption(
+        readAt: String?,
+        locale: Locale = Locale.getDefault(),
+        timeZone: TimeZone = TimeZone.getDefault(),
+    ): String {
+        val word = if (isChineseLocale(locale)) "已读" else "Read"
+        val timeText = formatReadTimestamp(readAt, timeZone)
+        return if (timeText != null) "$word · $timeText" else word
+    }
+
+    /** Extracts the uppercase initial character matching Apple's `MumboAvatarView.initialCharacter`. */
+    fun initialCharacter(displayName: String, fallback: String = ""): String {
+        val trimmed = displayName.trim()
+        if (trimmed.isNotEmpty()) {
+            val firstCodePoint = trimmed.codePointAt(0)
+            return String(Character.toChars(firstCodePoint)).uppercase(Locale.ROOT)
+        }
+        val trimmedFallback = fallback.trim()
+        if (trimmedFallback.isNotEmpty()) {
+            val firstCodePoint = trimmedFallback.codePointAt(0)
+            return String(Character.toChars(firstCodePoint)).uppercase(Locale.ROOT)
+        }
+        return "?"
+    }
+
+    /**
+     * Deterministic FNV-1a 64-bit hash bucket (`0 until INITIAL_FALLBACK_PALETTE_SIZE`)
+     * matching Apple `MumboAvatarView.initialFallbackColor`.
+     */
+    fun initialFallbackColorIndex(seed: String): Int {
+        var hash: ULong = 1469598103934665603uL
+        val prime: ULong = 1099511628211uL
+        for (byte in seed.toByteArray(Charsets.UTF_8)) {
+            hash = hash xor byte.toUByte().toULong()
+            hash *= prime
+        }
+        return (hash % INITIAL_FALLBACK_PALETTE_SIZE.toULong()).toInt()
     }
 
     /**

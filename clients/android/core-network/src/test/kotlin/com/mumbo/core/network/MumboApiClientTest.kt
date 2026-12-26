@@ -356,6 +356,46 @@ class MumboApiClientTest {
     }
 
     @Test
+    fun `read cursor DTOs decode optional profile metadata and stay backward compatible`() {
+        val json = MumboApiClient.defaultJson()
+
+        val legacyCursor = json.decodeFromString(
+            ReadCursorDto.serializer(),
+            """{"identity":"alex","channel_id":"lobby","last_read_message_id":"msg_1","last_read_seq":1,"unread_count":0,"updated_at":""}""",
+        )
+        assertEquals(null, legacyCursor.displayName)
+        assertEquals(null, legacyCursor.hasAvatar)
+        assertEquals(null, legacyCursor.avatarEtag)
+
+        val enrichedCursor = json.decodeFromString(
+            ReadCursorDto.serializer(),
+            """{"identity":"alex","channel_id":"lobby","last_read_message_id":"msg_2","last_read_seq":2,"unread_count":0,"updated_at":"","display_name":"Alex Chen","has_avatar":true,"avatar_etag":"abc123"}""",
+        )
+        assertEquals("Alex Chen", enrichedCursor.displayName)
+        assertEquals(true, enrichedCursor.hasAvatar)
+        assertEquals("abc123", enrichedCursor.avatarEtag)
+
+        val enrichedPeer = json.decodeFromString(
+            PeerReadReceipt.serializer(),
+            """{"identity":"alex","last_read_message_id":"dm_2","last_read_seq":2,"display_name":"Alex Chen","has_avatar":true,"avatar_etag":"def456"}""",
+        )
+        assertEquals("Alex Chen", enrichedPeer.displayName)
+        assertEquals(true, enrichedPeer.hasAvatar)
+        assertEquals("def456", enrichedPeer.avatarEtag)
+        assertEquals("PeerReadReceipt(<redacted>)", enrichedPeer.toString())
+
+        val enrichedDmEvent = json.decodeFromString(
+            ReadCursorUpdatedPayload.serializer(),
+            """{"scope":"direct","identity":"alex","peer_identity":"maya","last_read_message_id":"dm_2","last_read_seq":2,"updated_at":"","display_name":"Alex Chen","has_avatar":false,"avatar_etag":"should-be-ignored"}""",
+        )
+        assertEquals("Alex Chen", enrichedDmEvent.displayName)
+        assertEquals(false, enrichedDmEvent.hasAvatar)
+        assertEquals("ReadCursorUpdatedPayload(scope=direct, <redacted>)", enrichedDmEvent.toString())
+        assertFalse(PeerReadReceipt.serializer().descriptor.elementNames.contains("unread_count"))
+        assertFalse(ReadCursorUpdatedPayload.serializer().descriptor.elementNames.contains("unread_count"))
+    }
+
+    @Test
     fun `EffectivePermissions move defaults to false when omitted`() = runTest {
         server.enqueue(
             MockResponse().setResponseCode(200).setBody(

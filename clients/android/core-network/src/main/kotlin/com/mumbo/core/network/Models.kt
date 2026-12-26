@@ -678,6 +678,12 @@ data class ReadCursorDto(
     val unreadCount: Int = 0,
     @SerialName("updated_at")
     val updatedAt: String = "",
+    @SerialName("display_name")
+    val displayName: String? = null,
+    @SerialName("has_avatar")
+    val hasAvatar: Boolean? = null,
+    @SerialName("avatar_etag")
+    val avatarEtag: String? = null,
 )
 
 /** Alias matching `protocol/openapi.yaml` schema name `ReadCursor`. */
@@ -730,6 +736,12 @@ data class PeerReadReceipt(
     val lastReadSeq: Long? = null,
     @SerialName("updated_at")
     val updatedAt: String? = null,
+    @SerialName("display_name")
+    val displayName: String? = null,
+    @SerialName("has_avatar")
+    val hasAvatar: Boolean? = null,
+    @SerialName("avatar_etag")
+    val avatarEtag: String? = null,
 ) {
     /** Redacts DM peer receipt details from accidental log formatting. */
     override fun toString(): String = "PeerReadReceipt(<redacted>)"
@@ -764,6 +776,12 @@ data class ReadCursorUpdatedPayload(
     val lastReadSeq: Long? = null,
     @SerialName("updated_at")
     val updatedAt: String = "",
+    @SerialName("display_name")
+    val displayName: String? = null,
+    @SerialName("has_avatar")
+    val hasAvatar: Boolean? = null,
+    @SerialName("avatar_etag")
+    val avatarEtag: String? = null,
 ) {
     override fun toString(): String =
         if (scope == "direct") {

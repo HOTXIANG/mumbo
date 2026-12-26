@@ -569,6 +569,9 @@ class ChannelSessionViewModel(
         if (channelId != previous || _uiState.value.chatMessagesByChannel[channelId].orEmpty().none { !it.isSystem }) {
             loadChannelHistory(channelId)
         }
+        if (!activeJoinToken.isNullOrBlank()) {
+            refreshChannelReadCursors(channelId)
+        }
     }
 
     fun updateSearchQuery(query: String) {
@@ -1007,6 +1010,8 @@ class ChannelSessionViewModel(
                 // Restart SSE with rotated join token via Authorization: Bearer header only.
                 startEventSync(client)
                 loadChannelHistory(channel.id)
+                refreshChannelReadCursors(channel.id)
+                reportLatestChannelReadIfVisible(channel.id)
                 refreshChannels()
                 refreshChannelLive(channel.id)
                 showFeedback(FeedbackType.Success, "Joined ${channel.name}.")
@@ -1552,6 +1557,11 @@ class ChannelSessionViewModel(
                     if (latestServerMsg != null && _uiState.value.currentChatChannelId == channelId) {
                         scheduleChannelReadCursor(channelId, latestServerMsg.id, latestServerMsg.seq)
                     }
+                } else if (!scope.joinToken.isNullOrBlank() && _uiState.value.currentChatChannelId == channelId) {
+                    val latestServerMsg = response.messages.maxByOrNull { it.seq }
+                    if (latestServerMsg != null) {
+                        scheduleChannelReadCursor(channelId, latestServerMsg.id, latestServerMsg.seq)
+                    }
                 }
             }.onFailure { err ->
                 if (err is CancellationException) throw err
@@ -1563,6 +1573,23 @@ class ChannelSessionViewModel(
         }
     }
 
+    /**
+     * Reports the latest visible sent server message in [channelId] as read when joined.
+     * Safe to call on `isJoined` `false -> true` transitions or re-joining an already-selected
+     * channel (idempotent via monotonic [ReadReceiptPolicy.shouldAdvance]).
+     */
+    fun reportLatestChannelReadIfVisible(channelId: String? = _uiState.value.currentChatChannelId) {
+        val targetId = channelId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val scope = captureScope() ?: return
+        if (scope.joinToken.isNullOrBlank()) return
+        val latestSent = _uiState.value.chatMessagesByChannel[targetId]
+            .orEmpty()
+            .filter { !it.isSystem && it.deliveryState == MessageDeliveryState.SENT && it.id.isNotBlank() }
+            .maxWithOrNull(compareBy<ChannelChatMessage>({ if (it.seq > 0L) it.seq else 0L }, { it.timestampEpochMs }))
+            ?: return
+        scheduleChannelReadCursor(targetId, latestSent.id, latestSent.seq.takeIf { it > 0L })
+    }
+
     fun refreshChannelReadCursors(channelId: String) {
         if (channelId.isBlank()) return
         val client = apiClient ?: return
@@ -1572,7 +1599,7 @@ class ChannelSessionViewModel(
             runCatching {
                 client.getChannelReadCursors(channelId = channelId, bearerToken = token)
             }.onSuccess { response ->
-                if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@onSuccess
                 recordReportedChannelCursor(channelId, response.readCursors, scope.identity)
                 _uiState.update { current ->
                     current.copy(
@@ -1585,6 +1612,7 @@ class ChannelSessionViewModel(
                 }
             }.onFailure { err ->
                 if (err is CancellationException) throw err
+                if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@onFailure
             }
         }
     }
@@ -2895,22 +2923,60 @@ class ChannelSessionViewModel(
             val reader = cursor.identity.trim()
             if (reader.isEmpty() || cursor.lastReadMessageId.isBlank()) continue
             val current = byReader[reader]
-            if (current == null ||
-                ReadReceiptPolicy.shouldAdvance(
-                    currentMessageId = current.lastReadMessageId,
-                    currentSeq = current.lastReadSeq,
-                    candidateMessageId = cursor.lastReadMessageId,
-                    candidateSeq = cursor.lastReadSeq,
-                ) ||
-                (cursor.lastReadMessageId == current.lastReadMessageId && cursor.unreadCount != current.unreadCount)
-            ) {
-                byReader[reader] = cursor
+            if (current == null) {
+                val cleanedEtag = if (cursor.hasAvatar == false) null else ReadReceiptPolicy.nonEmptyTrimmed(cursor.avatarEtag)
+                byReader[reader] = cursor.copy(
+                    identity = reader,
+                    displayName = ReadReceiptPolicy.nonEmptyTrimmed(cursor.displayName),
+                    avatarEtag = cleanedEtag,
+                )
+                changed = true
+                continue
+            }
+            val meta = ReadReceiptPolicy.mergedMetadata(
+                existingDisplayName = current.displayName,
+                existingHasAvatar = current.hasAvatar,
+                existingAvatarEtag = current.avatarEtag,
+                incomingDisplayName = cursor.displayName,
+                incomingHasAvatar = cursor.hasAvatar,
+                incomingAvatarEtag = cursor.avatarEtag,
+            )
+            val advances = ReadReceiptPolicy.shouldAdvance(
+                currentMessageId = current.lastReadMessageId,
+                currentSeq = current.lastReadSeq,
+                candidateMessageId = cursor.lastReadMessageId,
+                candidateSeq = cursor.lastReadSeq,
+            )
+            val sameMessage = cursor.lastReadMessageId == current.lastReadMessageId
+            val fresherTimestamp = ReadReceiptPolicy.isNewerTimestamp(cursor.updatedAt, current.updatedAt)
+            val metadataChanged = meta.displayName != current.displayName ||
+                meta.hasAvatar != current.hasAvatar ||
+                meta.avatarEtag != current.avatarEtag
+            val unreadChanged = sameMessage && cursor.unreadCount != current.unreadCount
+            if (advances) {
+                byReader[reader] = cursor.copy(
+                    identity = reader,
+                    displayName = meta.displayName,
+                    hasAvatar = meta.hasAvatar,
+                    avatarEtag = meta.avatarEtag,
+                )
+                changed = true
+            } else if (metadataChanged || unreadChanged || (sameMessage && fresherTimestamp)) {
+                byReader[reader] = current.copy(
+                    unreadCount = if (sameMessage) cursor.unreadCount else current.unreadCount,
+                    updatedAt = if (sameMessage && fresherTimestamp) cursor.updatedAt else current.updatedAt,
+                    displayName = meta.displayName,
+                    hasAvatar = meta.hasAvatar,
+                    avatarEtag = meta.avatarEtag,
+                )
                 changed = true
             }
         }
         if (!changed) return existing
         val sorted = byReader.values.sortedWith(
-            compareByDescending<ReadCursorDto> { it.updatedAt }
+            compareByDescending<ReadCursorDto> { ReadReceiptPolicy.parseIsoTimestampMillis(it.updatedAt) }
+                .thenByDescending { it.updatedAt }
+                .thenBy { (it.displayName ?: it.identity).lowercase(Locale.ROOT) }
                 .thenBy { it.identity },
         )
         return existing + (channelId to sorted)
@@ -2966,14 +3032,56 @@ class ChannelSessionViewModel(
 
             if (peerCursor != null && peerCursor.lastReadMessageId.isNotBlank()) {
                 val existingPeer = current.directPeerReceiptsByPeer[peerIdentity]
-                if (existingPeer == null || ReadReceiptPolicy.shouldAdvance(
+                if (existingPeer == null) {
+                    val cleanedEtag = if (peerCursor.hasAvatar == false) {
+                        null
+                    } else {
+                        ReadReceiptPolicy.nonEmptyTrimmed(peerCursor.avatarEtag)
+                    }
+                    nextPeerMap = current.directPeerReceiptsByPeer + (
+                        peerIdentity to peerCursor.copy(
+                            displayName = ReadReceiptPolicy.nonEmptyTrimmed(peerCursor.displayName),
+                            avatarEtag = cleanedEtag,
+                        )
+                        )
+                } else {
+                    val meta = ReadReceiptPolicy.mergedMetadata(
+                        existingDisplayName = existingPeer.displayName,
+                        existingHasAvatar = existingPeer.hasAvatar,
+                        existingAvatarEtag = existingPeer.avatarEtag,
+                        incomingDisplayName = peerCursor.displayName,
+                        incomingHasAvatar = peerCursor.hasAvatar,
+                        incomingAvatarEtag = peerCursor.avatarEtag,
+                    )
+                    val advances = ReadReceiptPolicy.shouldAdvance(
                         currentMessageId = existingPeer.lastReadMessageId,
                         currentSeq = existingPeer.lastReadSeq,
                         candidateMessageId = peerCursor.lastReadMessageId,
                         candidateSeq = peerCursor.lastReadSeq,
                     )
-                ) {
-                    nextPeerMap = current.directPeerReceiptsByPeer + (peerIdentity to peerCursor)
+                    val sameMessage = peerCursor.lastReadMessageId == existingPeer.lastReadMessageId
+                    val fresherTimestamp = ReadReceiptPolicy.isNewerTimestamp(peerCursor.updatedAt, existingPeer.updatedAt)
+                    val metadataChanged = meta.displayName != existingPeer.displayName ||
+                        meta.hasAvatar != existingPeer.hasAvatar ||
+                        meta.avatarEtag != existingPeer.avatarEtag
+                    if (advances) {
+                        nextPeerMap = current.directPeerReceiptsByPeer + (
+                            peerIdentity to peerCursor.copy(
+                                displayName = meta.displayName,
+                                hasAvatar = meta.hasAvatar,
+                                avatarEtag = meta.avatarEtag,
+                            )
+                            )
+                    } else if (metadataChanged || (sameMessage && fresherTimestamp)) {
+                        nextPeerMap = current.directPeerReceiptsByPeer + (
+                            peerIdentity to existingPeer.copy(
+                                updatedAt = if (sameMessage && fresherTimestamp) peerCursor.updatedAt else existingPeer.updatedAt,
+                                displayName = meta.displayName,
+                                hasAvatar = meta.hasAvatar,
+                                avatarEtag = meta.avatarEtag,
+                            )
+                            )
+                    }
                 }
             }
 
@@ -3001,6 +3109,9 @@ class ChannelSessionViewModel(
                     lastReadSeq = payload.lastReadSeq,
                     unreadCount = existingUnread,
                     updatedAt = payload.updatedAt,
+                    displayName = payload.displayName,
+                    hasAvatar = payload.hasAvatar,
+                    avatarEtag = payload.avatarEtag,
                 )
                 recordReportedChannelCursor(channelId, listOf(cursor), _uiState.value.activeBookmark?.identity)
                 _uiState.update { current ->
@@ -3042,6 +3153,9 @@ class ChannelSessionViewModel(
                         lastReadMessageId = payload.lastReadMessageId,
                         lastReadSeq = payload.lastReadSeq,
                         updatedAt = payload.updatedAt,
+                        displayName = payload.displayName,
+                        hasAvatar = payload.hasAvatar,
+                        avatarEtag = payload.avatarEtag,
                     )
                     applyDirectCursorState(
                         peerIdentity = payload.identity,

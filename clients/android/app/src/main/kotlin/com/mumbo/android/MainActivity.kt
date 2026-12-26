@@ -280,6 +280,7 @@ class MainActivity : ComponentActivity() {
                         onEnqueueOriginal = viewModel::enqueueOriginalDownload,
                         onRetryOriginal = viewModel::retryOriginalDownload,
                         onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
+                        onReportLatestRead = { viewModel.reportLatestChannelReadIfVisible() },
                         onPasteImage = { uri ->
                             lifecycleScope.launch {
                                 val mimeType = withContext(Dispatchers.IO) {
