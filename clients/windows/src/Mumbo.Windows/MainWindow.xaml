@@ -224,6 +224,13 @@
                                             <FontIcon Glyph="&#xE72E;" />
                                         </MenuFlyoutItem.Icon>
                                     </MenuFlyoutItem>
+                                    <MenuFlyoutItem x:Name="MoreModerationConsoleMenuItem"
+                                                    Text="Moderation Console…"
+                                                    Click="ModerationConsoleButton_Click">
+                                        <MenuFlyoutItem.Icon>
+                                            <FontIcon Glyph="&#xEA18;" />
+                                        </MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
                                     <MenuFlyoutSeparator />
                                     <MenuFlyoutItem x:Name="MoreNewChannelMenuItem"
                                                     Text="Create Channel"
