@@ -34,14 +34,17 @@ import {
   amplitudeToNormalizedDbfs,
   applyPublicEvent,
   applyReadCursorUpdatedEvent,
+  applyTypingUpdatedEvent,
   audioDevicePickerSelection,
   buildFilteredChannelTree,
   buildHistorySenderNames,
+  buildLegacyTypingNamesByChannel,
   buildParticipantMapByChannel,
   buildReaderInspectorModel,
   canMoveParticipant,
   canSendComposerDraft,
   classifyLatencyTone,
+  clearTypingForMessage,
   collectChannelGalleryAttachmentIds,
   compareReaders,
   computeImagePreviewSize,
@@ -71,12 +74,15 @@ import {
   loadAudioPreferences,
   mergeChannelReadCursors,
   mergeReadReceiptMetadata,
+  nextTypingExpiryMs,
   normalizedToDbfs,
+  pruneExpiredTyping,
   readersForMessage,
   reduceSidebarSearchState,
   resolveParticipantDragMove,
   resolveReaderDisplayName,
   resolveSelectedDeviceId,
+  resolveTypingDisplayName,
   sanitizeAvatarUrl,
   sanitizeIdentity,
   sanitizeSwitchErrorMessage,
@@ -2673,4 +2679,269 @@ test("Issue #617: pull-up-to-hide sidebar search cooldown, toolbar pill order, r
   assert.ok(contrastVsWhite("#d70015") >= 4.5);
   assert.ok(contrastVsWhite("#d93025") >= 4.5);
   assert.ok(contrastVsWhite("#0070b8") >= 4.5);
+});
+
+test("Issue #631 typing state: self/ignored filter, fail-closed DM guard, TTL clamping & expiry, message auto-clear, and display name fallback", () => {
+  const nowMs = Date.parse("2026-12-26T12:00:00Z");
+
+  // Display name fallback chain: local alias -> payload display_name -> presence -> history -> identity.
+  assert.equal(
+    resolveTypingDisplayName({
+      identity: "bob",
+      payloadDisplayName: "Bob Payload",
+      socialAliases: { bob: "Bobby Alias" },
+      presenceParticipants: [{ identity: "bob", display_name: "Bob Presence", channel_id: "c1", room_name: "r1", is_muted: false, joined_at: "" }],
+      historySenderNames: { bob: "Bob History" },
+    }),
+    "Bobby Alias",
+  );
+  assert.equal(
+    resolveTypingDisplayName({
+      identity: "bob",
+      payloadDisplayName: "Bob Payload",
+      presenceParticipants: [{ identity: "bob", display_name: "Bob Presence", channel_id: "c1", room_name: "r1", is_muted: false, joined_at: "" }],
+      historySenderNames: { bob: "Bob History" },
+    }),
+    "Bob Payload",
+  );
+  assert.equal(
+    resolveTypingDisplayName({
+      identity: "bob",
+      presenceParticipants: [{ identity: "bob", display_name: "Bob Presence", channel_id: "c1", room_name: "r1", is_muted: false, joined_at: "" }],
+      historySenderNames: { bob: "Bob History" },
+    }),
+    "Bob Presence",
+  );
+  assert.equal(
+    resolveTypingDisplayName({
+      identity: "bob",
+      historySenderNames: { bob: "Bob History" },
+    }),
+    "Bob History",
+  );
+  assert.equal(resolveTypingDisplayName({ identity: "bob" }), "bob");
+
+  // Ignores self and ignored identities.
+  let res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "channel",
+      identity: "alice",
+      channel_id: "lobby",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+    localIdentity: "alice",
+    ignoredIdentities: ["mallory"],
+    typingByChannel: {},
+    typingByDirectPeer: {},
+    nowMs,
+  });
+  assert.equal(res.applied, false);
+  assert.deepEqual(res.typingByChannel, {});
+
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "channel",
+      identity: "mallory",
+      channel_id: "lobby",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+    localIdentity: "alice",
+    ignoredIdentities: ["mallory"],
+    typingByChannel: res.typingByChannel,
+    typingByDirectPeer: res.typingByDirectPeer,
+    nowMs,
+  });
+  assert.equal(res.applied, false);
+
+  // Fail-closed bidirectional DM guard rejects unrelated pairs and empty localIdentity.
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "direct",
+      identity: "carol",
+      peer_identity: "dave",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+    localIdentity: "alice",
+    typingByChannel: {},
+    typingByDirectPeer: {},
+    nowMs,
+  });
+  assert.equal(res.applied, false);
+  assert.deepEqual(res.typingByDirectPeer, {});
+
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "direct",
+      identity: "bob",
+      peer_identity: "alice",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+    localIdentity: "",
+    typingByChannel: {},
+    typingByDirectPeer: {},
+    nowMs,
+  });
+  assert.equal(res.applied, false);
+  assert.deepEqual(res.typingByDirectPeer, {});
+
+  // Accepts valid DM typing and clamps TTL to [2000, 10000] ms.
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "direct",
+      identity: "bob",
+      peer_identity: "alice",
+      is_typing: true,
+      expires_at: "2026-12-26T12:00:00.500Z",
+      updated_at: "2026-12-26T12:00:00Z",
+      display_name: "Bob",
+      has_avatar: false,
+      avatar_etag: "drop-me",
+    },
+    localIdentity: "alice",
+    typingByChannel: {},
+    typingByDirectPeer: {},
+    nowMs,
+  });
+  assert.equal(res.applied, true);
+  assert.equal(res.typingByDirectPeer.bob?.length, 1);
+  assert.equal(res.typingByDirectPeer.bob[0].expiresAtMs, nowMs + 2000);
+  assert.equal(res.typingByDirectPeer.bob[0].avatarETag, undefined);
+
+  // Excess TTL clamps to 10000ms.
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "channel",
+      identity: "carol",
+      channel_id: "lobby",
+      is_typing: true,
+      expires_at: "2026-12-26T12:01:00Z",
+      updated_at: "2026-12-26T12:00:01Z",
+      display_name: "Carol",
+    },
+    localIdentity: "alice",
+    typingByChannel: res.typingByChannel,
+    typingByDirectPeer: res.typingByDirectPeer,
+    nowMs,
+  });
+  assert.equal(res.typingByChannel.lobby?.[0].expiresAtMs, nowMs + 10000);
+  assert.equal(nextTypingExpiryMs(res.typingByChannel, res.typingByDirectPeer), nowMs + 2000);
+  assert.deepEqual(buildLegacyTypingNamesByChannel(res.typingByChannel), { lobby: ["Carol"] });
+
+  // Deterministic sort: updatedAt DESC, displayName ASC, identity ASC.
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "channel",
+      identity: "zoe",
+      channel_id: "lobby",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:02Z",
+      display_name: "Zoe",
+    },
+    localIdentity: "alice",
+    typingByChannel: res.typingByChannel,
+    typingByDirectPeer: res.typingByDirectPeer,
+    nowMs,
+  });
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "channel",
+      identity: "amy",
+      channel_id: "lobby",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:02Z",
+      display_name: "Amy",
+    },
+    localIdentity: "alice",
+    typingByChannel: res.typingByChannel,
+    typingByDirectPeer: res.typingByDirectPeer,
+    nowMs,
+  });
+  assert.deepEqual(
+    res.typingByChannel.lobby?.map((e) => e.identity),
+    ["amy", "zoe", "carol"],
+  );
+
+  // Expired expires_at <= nowMs rejects and removes existing entry instead of extending.
+  res = applyTypingUpdatedEvent({
+    payload: {
+      scope: "direct",
+      identity: "bob",
+      peer_identity: "alice",
+      is_typing: true,
+      expires_at: "2026-12-26T12:00:00Z",
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+    localIdentity: "alice",
+    typingByChannel: res.typingByChannel,
+    typingByDirectPeer: res.typingByDirectPeer,
+    nowMs,
+  });
+  assert.equal(res.applied, true);
+  assert.equal(res.typingByDirectPeer.bob, undefined);
+
+  // Auto-clear on incoming channel and DM messages.
+  const cleared = clearTypingForMessage({
+    scope: "channel",
+    channelId: "lobby",
+    senderIdentity: "carol",
+    typingByChannel: res.typingByChannel,
+    typingByDirectPeer: res.typingByDirectPeer,
+  });
+  assert.equal(cleared.changed, true);
+  assert.deepEqual(
+    cleared.typingByChannel.lobby?.map((e) => e.identity),
+    ["amy", "zoe"],
+  );
+
+  const dmActive = applyTypingUpdatedEvent({
+    payload: {
+      scope: "direct",
+      identity: "bob",
+      peer_identity: "alice",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+    localIdentity: "alice",
+    typingByChannel: {},
+    typingByDirectPeer: {},
+    nowMs,
+  });
+  const dmCleared = clearTypingForMessage({
+    scope: "direct",
+    peerIdentity: "bob",
+    senderIdentity: "bob",
+    typingByChannel: dmActive.typingByChannel,
+    typingByDirectPeer: dmActive.typingByDirectPeer,
+  });
+  assert.equal(dmCleared.changed, true);
+  assert.equal(dmCleared.typingByDirectPeer.bob, undefined);
+
+  // Deterministic pruning clears expired entries.
+  const pruned = pruneExpiredTyping(
+    cleared.typingByChannel,
+    dmActive.typingByDirectPeer,
+    nowMs + 10000,
+  );
+  assert.equal(pruned.changed, true);
+  assert.deepEqual(pruned.typingByChannel, {});
+  assert.deepEqual(pruned.typingByDirectPeer, {});
+
+  // applyPublicEvent passes typing_updated through cleanly.
+  const pub = applyPublicEvent([], [], {
+    id: 0,
+    timestamp: "2026-12-26T12:00:00Z",
+    type: "typing_updated",
+    typing: {
+      scope: "channel",
+      identity: "bob",
+      channel_id: "lobby",
+      is_typing: true,
+      updated_at: "2026-12-26T12:00:00Z",
+    },
+  });
+  assert.equal(pub.typingUpdated?.identity, "bob");
 });

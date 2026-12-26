@@ -71,8 +71,12 @@ import {
   TOAST_SYSTEM_DURATION_MS,
   applyPublicEvent,
   applyReadCursorUpdatedEvent,
+  applyTypingUpdatedEvent,
+  buildHistorySenderNames,
+  buildLegacyTypingNamesByChannel,
   clampSilenceHoldMs,
   clampVadThresholds,
+  clearTypingForMessage,
   dedupeAndMergeMessages,
   describeMoveError,
   dtoToChatMessageEntry,
@@ -85,6 +89,8 @@ import {
   loadAudioPreferences,
   mergeChannelReadCursors,
   mergeReadReceiptMetadata,
+  nextTypingExpiryMs,
+  pruneExpiredTyping,
   resolveSelectedDeviceId,
   sanitizeIdentity,
   sanitizeSwitchErrorMessage,
@@ -101,6 +107,8 @@ import {
   upsertDirectConversationFromMessage,
 } from "./state.ts";
 import { sanitizeMentionIdentities } from "../attachments.ts";
+import { TypingComposerEmitter } from "./imessage.ts";
+import type { TypingStopReason, TypingTarget } from "./imessage.ts";
 import type {
   AudioPreferencesState,
   ChannelSwitchState,
@@ -252,6 +260,9 @@ export class MumboWebClientController {
     directSectionCollapsed: false,
     ignoredIdentities: [],
     notifyChatMention: true,
+    typingParticipantsByChannel: {},
+    typingByChannel: {},
+    typingByDirectPeer: {},
     attachmentsById: {},
     originalDownloadStatesById: {},
     attachmentCacheEpoch: 0,
@@ -279,8 +290,15 @@ export class MumboWebClientController {
   private liveRefreshGen = 0;
   private joinTiming: JoinTimingDiagnostics | null = null;
   private speculativeToken: SpeculativeTokenEntry | null = null;
+  private typingExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly typingEmitter: TypingComposerEmitter;
 
   constructor(options: MumboWebClientControllerOptions) {
+    this.typingEmitter = new TypingComposerEmitter({
+      onEmit: (target, isTyping) => {
+        this.dispatchComposerTyping(target, isTyping);
+      },
+    });
     this.transport = options.transport;
     this.session = new MumboWebSessionController(this.transport, {
       onMediaPublishError: (safeMessage) => {
@@ -795,6 +813,9 @@ export class MumboWebClientController {
     const trimmedPeer = peerIdentity.trim();
     if (!trimmedPeer) return;
     if (this.state.identity && trimmedPeer === this.state.identity) return;
+    if (this.state.activeDirectPeer !== trimmedPeer) {
+      this.typingEmitter.stop("switch");
+    }
     const resolvedName =
       displayName?.trim() ||
       this.state.directConversations.find((c) => c.peer_identity === trimmedPeer)
@@ -831,6 +852,7 @@ export class MumboWebClientController {
   }
 
   closeDirectMessage(): void {
+    this.typingEmitter.stop("switch");
     if (this.state.activeDirectPeer === null && this.state.activeDirectPeerDisplayName === null) {
       return;
     }
@@ -843,6 +865,9 @@ export class MumboWebClientController {
   selectChannel(channelId: string): void {
     const prevChannelId = this.state.selectedChannelId;
     const channelChanged = prevChannelId !== channelId;
+    if (channelChanged || this.state.activeDirectPeer !== null) {
+      this.typingEmitter.stop("switch");
+    }
     if (
       channelChanged &&
       this.state.ephemeralWhipSession &&
@@ -1434,6 +1459,7 @@ export class MumboWebClientController {
     this.stopEventStream();
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
     this.clearStreamHandlers();
+    this.clearAllTyping(true);
     this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
     try {
@@ -3161,6 +3187,7 @@ export class MumboWebClientController {
 
     if (!body && attachmentIds.length === 0) return false;
 
+    this.typingEmitter.stop("send");
     const mentionIdentities = sanitizeMentionIdentities(explicitMentionIdentities);
     const msgId = retryMessageId ?? generateClientMessageUuid();
     const sentAtIso = new Date().toISOString();
@@ -3643,6 +3670,7 @@ export class MumboWebClientController {
 
     if (!body && attachmentIds.length === 0) return;
 
+    this.typingEmitter.stop("send");
     const retryEntry = retryMessageId
       ? this.state.messagesByChannel[channelId]?.find((m) => m.id === retryMessageId)
       : undefined;
@@ -4282,6 +4310,7 @@ export class MumboWebClientController {
     this.stopEventStream();
     this.wipeEphemeralWhipSession();
     this.clearStreamHandlers();
+    this.clearAllTyping(false);
     this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
     this.unsubOriginalDownloads();
@@ -4387,6 +4416,9 @@ export class MumboWebClientController {
     let nextUnreadByChannel = this.state.unreadCountByChannel;
     let nextMentionUnreadByChannel = this.state.mentionUnreadCountByChannel;
     let nextUnreadByPeer = this.state.unreadCountByPeer;
+    let nextTypingByChannel = this.state.typingByChannel ?? {};
+    let nextTypingByDirectPeer = this.state.typingByDirectPeer ?? {};
+    let typingChanged = false;
 
     if (event.type === "live_stream_ended" || event.type === "channel_deleted") {
       const survivingStreamIds = new Set<string>();
@@ -4418,6 +4450,19 @@ export class MumboWebClientController {
       };
       this.clearPendingChatTimer(entry.id);
       if (entry.clientMsgId) this.clearPendingChatTimer(entry.clientMsgId);
+
+      const clearedTyping = clearTypingForMessage({
+        scope: "channel",
+        channelId,
+        senderIdentity: entry.senderId,
+        typingByChannel: nextTypingByChannel,
+        typingByDirectPeer: nextTypingByDirectPeer,
+      });
+      if (clearedTyping.changed) {
+        nextTypingByChannel = clearedTyping.typingByChannel;
+        nextTypingByDirectPeer = clearedTyping.typingByDirectPeer;
+        typingChanged = true;
+      }
 
       const isSelf = Boolean(this.state.identity) && entry.senderId === this.state.identity;
       const isFocused =
@@ -4468,6 +4513,18 @@ export class MumboWebClientController {
             : m.clientMsgId === entry.id),
       );
       if (!isIgnored) {
+        const clearedDmTyping = clearTypingForMessage({
+          scope: "direct",
+          peerIdentity,
+          senderIdentity: entry.senderId,
+          typingByChannel: nextTypingByChannel,
+          typingByDirectPeer: nextTypingByDirectPeer,
+        });
+        if (clearedDmTyping.changed) {
+          nextTypingByChannel = clearedDmTyping.typingByChannel;
+          nextTypingByDirectPeer = clearedDmTyping.typingByDirectPeer;
+          typingChanged = true;
+        }
         this.directConversationsMutationGeneration += 1;
         nextDirectMessagesByPeer = {
           ...nextDirectMessagesByPeer,
@@ -4533,6 +4590,30 @@ export class MumboWebClientController {
       }
     }
 
+    if (next.typingUpdated) {
+      const tp = next.typingUpdated;
+      const historyEntries =
+        tp.scope === "direct"
+          ? (nextDirectMessagesByPeer[tp.identity.trim()] ?? [])
+          : (tp.channel_id ? (nextMessagesByChannel[tp.channel_id.trim()] ?? []) : []);
+      const appliedTyping = applyTypingUpdatedEvent({
+        payload: tp,
+        localIdentity: this.state.identity,
+        ignoredIdentities: this.state.ignoredIdentities,
+        typingByChannel: nextTypingByChannel,
+        typingByDirectPeer: nextTypingByDirectPeer,
+        nowMs: Date.now(),
+        socialAliases: this.state.socialAliasesByIdentity,
+        presenceParticipants: next.participants,
+        historySenderNames: buildHistorySenderNames(historyEntries),
+      });
+      if (appliedTyping.applied) {
+        nextTypingByChannel = appliedTyping.typingByChannel;
+        nextTypingByDirectPeer = appliedTyping.typingByDirectPeer;
+        typingChanged = true;
+      }
+    }
+
     this.patch({
       channels: next.channels,
       participants: next.participants,
@@ -4546,12 +4627,23 @@ export class MumboWebClientController {
       unreadCountByChannel: nextUnreadByChannel,
       mentionUnreadCountByChannel: nextMentionUnreadByChannel,
       unreadCountByPeer: nextUnreadByPeer,
+      ...(typingChanged
+        ? {
+            typingByChannel: nextTypingByChannel,
+            typingByDirectPeer: nextTypingByDirectPeer,
+            typingParticipantsByChannel: buildLegacyTypingNamesByChannel(nextTypingByChannel),
+          }
+        : {}),
       subscribedStreamIds: nextSubscribed,
       watchedStreamId: nextWatched,
       selectedChannelId: activeChannelStillExists
         ? this.state.selectedChannelId
         : (next.channels[0]?.id ?? null),
     });
+
+    if (typingChanged) {
+      this.scheduleNextTypingExpiry();
+    }
 
     if (
       next.directMessageCreated &&
@@ -5043,6 +5135,106 @@ export class MumboWebClientController {
       delete nextMap[channelId];
     }
     this.patch({ pendingAttachmentsByChannel: nextMap });
+  }
+
+  /**
+   * Notifies the controller of composer text edits for throttled typing emission.
+   */
+  notifyComposerTypingChanged(
+    text: string,
+    isDirect: boolean,
+    targetId: string | null,
+  ): void {
+    const trimmedTarget = targetId?.trim() ?? "";
+    if (
+      this.disposed ||
+      !this.state.serverConnected ||
+      !this.activeJoinToken ||
+      !trimmedTarget
+    ) {
+      this.typingEmitter.stop("switch");
+      return;
+    }
+    if (isDirect && this.state.identity && trimmedTarget === this.state.identity) {
+      this.typingEmitter.stop("switch");
+      return;
+    }
+    this.typingEmitter.notifyChanged(text, {
+      scope: isDirect ? "direct" : "channel",
+      id: trimmedTarget,
+    });
+  }
+
+  /**
+   * Immediately stops outbound composer typing emission if active.
+   */
+  notifyComposerTypingStopped(reason: TypingStopReason = "empty"): void {
+    this.typingEmitter.stop(reason);
+  }
+
+  private dispatchComposerTyping(target: TypingTarget, isTyping: boolean): void {
+    const api = this.api;
+    const token = this.activeJoinToken;
+    const selfId = this.state.identity;
+    if (this.disposed || !api || !token || !this.state.serverConnected) {
+      return;
+    }
+    if (target.scope === "direct") {
+      if (selfId && target.id === selfId) return;
+      // Best-effort; swallow offline/429 and never log DM typing failures or peer identity.
+      void api.setDirectTyping(target.id, isTyping, token, selfId || undefined).catch(() => {});
+      return;
+    }
+    // Best-effort; swallow offline/429 without breaking chat UX.
+    void api.setChannelTyping(target.id, isTyping, token).catch(() => {});
+  }
+
+  private scheduleNextTypingExpiry(): void {
+    if (this.typingExpiryTimer !== null) {
+      clearTimeout(this.typingExpiryTimer);
+      this.typingExpiryTimer = null;
+    }
+    if (this.disposed) return;
+    const nextMs = nextTypingExpiryMs(
+      this.state.typingByChannel ?? {},
+      this.state.typingByDirectPeer ?? {},
+    );
+    if (nextMs === null) return;
+    const delayMs = Math.max(0, nextMs - Date.now());
+    this.typingExpiryTimer = setTimeout(() => {
+      this.typingExpiryTimer = null;
+      if (this.disposed) return;
+      const pruned = pruneExpiredTyping(
+        this.state.typingByChannel ?? {},
+        this.state.typingByDirectPeer ?? {},
+        Date.now(),
+      );
+      if (pruned.changed) {
+        this.patch({
+          typingByChannel: pruned.typingByChannel,
+          typingByDirectPeer: pruned.typingByDirectPeer,
+          typingParticipantsByChannel: buildLegacyTypingNamesByChannel(pruned.typingByChannel),
+        });
+      }
+      this.scheduleNextTypingExpiry();
+    }, delayMs);
+  }
+
+  private clearAllTyping(emitStop: boolean): void {
+    if (this.typingExpiryTimer !== null) {
+      clearTimeout(this.typingExpiryTimer);
+      this.typingExpiryTimer = null;
+    }
+    if (emitStop) {
+      this.typingEmitter.stop("disconnect");
+    } else {
+      this.typingEmitter.dispose();
+    }
+    this.patch({
+      typingByChannel: {},
+      typingByDirectPeer: {},
+      typingParticipantsByChannel: {},
+    });
   }
 
   private clearReadReceiptAndSyncState(clearMessages: boolean): void {

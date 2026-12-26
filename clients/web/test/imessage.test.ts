@@ -12,6 +12,8 @@ import {
   IMESSAGE_PHOTO_STACK_METRICS,
   INITIAL_WHEEL_FLIP_STATE,
   QUICK_LOOK_METRICS,
+  TYPING_UI_TOKENS,
+  TypingComposerEmitter,
   bubbleShowsTail,
   clampContextMenuPosition,
   clampStackIndex,
@@ -24,6 +26,7 @@ import {
   computeScrollEdgeOpacities,
   cycleStackIndex,
   formatTimeSeparatorLabel,
+  formatTypingSummary,
   formatUnreadBadgeCount,
   getBubbleCornerRadii,
   getPhotoStackLayerTransform,
@@ -40,8 +43,10 @@ import {
   shouldInsertTimeSeparator,
   shouldShowInlineSendButton,
   shouldTrackTimestampSwipe,
+  sliceTypingAvatarStack,
   validateSendFileSelection,
 } from "../src/app/imessage.ts";
+import type { TypingTarget } from "../src/app/imessage.ts";
 import { groupChatMessages } from "../src/app/state.ts";
 import type { ChatMessageEntry } from "../src/app/state.ts";
 
@@ -709,4 +714,138 @@ test("Issue #617 static parity invariants: scroll-edge overlays, photo stack men
   assert.ok(cssSrc.includes("transition-delay: 80ms"));
   assert.ok(cssSrc.includes("max-width: 90%"));
   assert.ok(cssSrc.includes("scrollbar-width: none"));
+});
+
+test("Issue #631 TypingComposerEmitter, formatTypingSummary, sliceTypingAvatarStack, and UI parity", () => {
+  assert.deepEqual(TYPING_UI_TOKENS, {
+    miniAvatarSizePx: 18,
+    miniAvatarOverlapPx: -4,
+    miniAvatarRingWidthPx: 1.5,
+    maxVisibleMiniAvatars: 3,
+    heartbeatIntervalMs: 3000,
+    idleTimeoutMs: 4000,
+    defaultTtlMs: 6000,
+    minTtlMs: 2000,
+    maxTtlMs: 10000,
+  });
+
+  // Localized summary captions (ZH & EN for 1, 2, 4+ typers).
+  assert.equal(formatTypingSummary([], "en"), "");
+  assert.equal(formatTypingSummary(["Alice"], "zh-Hans"), "Alice 正在输入…");
+  assert.equal(formatTypingSummary(["Alice", "Bob"], "zh-Hans"), "Alice、Bob 正在输入…");
+  assert.equal(
+    formatTypingSummary(["Alice", "Bob", "Carol", "Dave"], "zh-Hans"),
+    "Alice、Bob 等 4 人正在输入…",
+  );
+  assert.equal(formatTypingSummary(["Alice"], "en"), "Alice is typing…");
+  assert.equal(formatTypingSummary(["Alice", "Bob"], "en"), "Alice and Bob are typing…");
+  assert.equal(
+    formatTypingSummary(["Alice", "Bob", "Carol", "Dave"], "en"),
+    "Alice, Bob, and 2 more are typing…",
+  );
+
+  // Avatar slicing bounds visible avatars to max 3.
+  const sliced = sliceTypingAvatarStack(["a", "b", "c", "d", "e"]);
+  assert.deepEqual(sliced.visible, ["a", "b", "c"]);
+  assert.equal(sliced.overflowCount, 2);
+
+  // Fake clock & timer scheduler for TypingComposerEmitter.
+  let now = 1000;
+  let nextHandle = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const emitted: Array<{ target: TypingTarget; isTyping: boolean; at: number }> = [];
+
+  const advanceTo = (targetMs: number) => {
+    while (true) {
+      let earliestId: number | null = null;
+      let earliestAt = Infinity;
+      for (const [id, t] of timers.entries()) {
+        if (t.at <= targetMs && t.at < earliestAt) {
+          earliestAt = t.at;
+          earliestId = id;
+        }
+      }
+      if (earliestId === null) break;
+      const item = timers.get(earliestId)!;
+      timers.delete(earliestId);
+      now = item.at;
+      item.fn();
+    }
+    now = targetMs;
+  };
+
+  const emitter = new TypingComposerEmitter({
+    nowMs: () => now,
+    setTimeoutFn: (fn, delayMs) => {
+      const id = nextHandle++;
+      timers.set(id, { at: now + delayMs, fn });
+      return id;
+    },
+    clearTimeoutFn: (handle) => {
+      timers.delete(handle as number);
+    },
+    onEmit: (target, isTyping) => {
+      emitted.push({ target: { ...target }, isTyping, at: now });
+    },
+  });
+
+  // Immediate true on first non-empty edit.
+  emitter.notifyChanged("h", { scope: "channel", id: "lobby" });
+  assert.deepEqual(emitted, [{ target: { scope: "channel", id: "lobby" }, isTyping: true, at: 1000 }]);
+
+  // Subsequent edit within 3s resets idle without spamming start.
+  advanceTo(2500);
+  emitter.notifyChanged("he", { scope: "channel", id: "lobby" });
+  assert.equal(emitted.length, 1);
+
+  // 3.0s heartbeat fires at t=4000.
+  advanceTo(4000);
+  assert.equal(emitted.length, 2);
+  assert.equal(emitted[1].isTyping, true);
+  assert.equal(emitted[1].at, 4000);
+
+  // 4.0s idle after t=2500 edit fires stop at t=6500.
+  advanceTo(6500);
+  assert.equal(emitted.length, 3);
+  assert.deepEqual(emitted[2], { target: { scope: "channel", id: "lobby" }, isTyping: false, at: 6500 });
+
+  // Duplicate stop calls are suppressed.
+  emitter.stop("blur");
+  emitter.stop("send");
+  assert.equal(emitted.length, 3);
+
+  // Switching targets stops previous target immediately and starts new target.
+  emitter.notifyChanged("hi", { scope: "channel", id: "lobby" });
+  emitter.notifyChanged("yo", { scope: "direct", id: "bob" });
+  assert.deepEqual(emitted.slice(3), [
+    { target: { scope: "channel", id: "lobby" }, isTyping: true, at: 6500 },
+    { target: { scope: "channel", id: "lobby" }, isTyping: false, at: 6500 },
+    { target: { scope: "direct", id: "bob" }, isTyping: true, at: 6500 },
+  ]);
+
+  // Clearing to empty stops immediately.
+  emitter.notifyChanged("   ", { scope: "direct", id: "bob" });
+  assert.deepEqual(emitted[6], { target: { scope: "direct", id: "bob" }, isTyping: false, at: 6500 });
+
+  // Send / blur stops immediately.
+  emitter.notifyChanged("ping", { scope: "direct", id: "bob" });
+  emitter.stop("send");
+  assert.equal(emitted[7].isTyping, true);
+  assert.equal(emitted[8].isTyping, false);
+
+  emitter.notifyChanged("draft", { scope: "direct", id: "bob" });
+  emitter.stop("blur");
+  assert.equal(emitted[9].isTyping, true);
+  assert.equal(emitted[10].isTyping, false);
+  emitter.dispose();
+  assert.equal(timers.size, 0);
+
+  // Static UI invariants.
+  const chatSrc = readFileSync(join(WEB_ROOT, "src/app/ChatPane.tsx"), "utf8");
+  assert.ok(chatSrc.includes("chat-typing-avatar-stack"));
+  assert.ok(chatSrc.includes("chat-typing-caption"));
+  assert.ok(chatSrc.includes("formatTypingSummary"));
+  assert.ok(chatSrc.includes("onComposerTypingActivity"));
+  assert.ok(chatSrc.includes("onComposerTypingStop"));
+  assert.ok(chatSrc.includes('onBlur={() => {'));
 });

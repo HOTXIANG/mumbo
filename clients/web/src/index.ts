@@ -323,6 +323,46 @@ export interface ReadCursorUpdatedPayload {
   avatar_etag?: string;
 }
 
+/** Mirrors `SetTypingRequest` in `protocol/openapi.yaml` 1:1. */
+export interface SetTypingRequest {
+  is_typing?: boolean;
+}
+
+/** Mirrors `TypingStatusResponse` in `protocol/openapi.yaml` 1:1. */
+export interface TypingStatusResponse {
+  scope: "channel" | "direct";
+  channel_id?: string;
+  peer_identity?: string;
+  identity: string;
+  is_typing: boolean;
+  expires_at?: string;
+}
+
+/** Mirrors `TypingUpdatedPayload` in `protocol/openapi.yaml` 1:1. */
+export interface TypingUpdatedPayload {
+  scope: "channel" | "direct";
+  identity: string;
+  channel_id?: string;
+  peer_identity?: string;
+  is_typing: boolean;
+  expires_at?: string;
+  updated_at: string;
+  display_name?: string;
+  has_avatar?: boolean;
+  avatar_etag?: string;
+}
+
+/** Mirrors `TypingUpdatedEvent` in `protocol/openapi.yaml` 1:1. */
+export interface TypingUpdatedEvent {
+  id: 0;
+  timestamp: string;
+  type: "typing_updated";
+  channel_id?: string;
+  room_name?: string;
+  identity?: string;
+  typing: TypingUpdatedPayload;
+}
+
 /** Mirrors `ReadCursorUpdatedEvent` in `protocol/openapi.yaml` 1:1. */
 export interface ReadCursorUpdatedEvent {
   id: number;
@@ -595,6 +635,23 @@ export function flattenChannelTree(nodes: ChannelNode[], startDepth = 0): FlatCh
   };
   visit(nodes, startDepth);
   return rows;
+}
+
+function decodeJwtSubjectClaim(token: string): string | null {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3 || !parts[1]) return null;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+    if (typeof atob !== "function") return null;
+    const json = atob(padded);
+    const parsed = JSON.parse(json) as { sub?: unknown };
+    return typeof parsed.sub === "string" && parsed.sub.trim().length > 0
+      ? parsed.sub.trim()
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export class MumboAPIClient {
@@ -1094,6 +1151,87 @@ export class MumboAPIClient {
       self_cursor: raw.self_cursor,
       ...(peer_cursor ? { peer_cursor } : {}),
     };
+  }
+
+  /**
+   * Broadcasts an ephemeral typing indicator in a channel.
+   * Mirrors `POST /api/v1/channels/{id}/typing`.
+   */
+  async setChannelTyping(
+    channelId: string,
+    isTyping: boolean,
+    bearerToken: string,
+  ): Promise<TypingStatusResponse> {
+    const trimmedChannel = channelId.trim();
+    if (!trimmedChannel) {
+      throw new MumboAPIError(400, "invalid_request", "Channel ID is required.");
+    }
+    const trimmedToken = bearerToken.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const payload: SetTypingRequest = { is_typing: Boolean(isTyping) };
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannel)}/typing`,
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as TypingStatusResponse;
+  }
+
+  /**
+   * Sends a strictly private ephemeral typing indicator to a direct-message peer.
+   * Mirrors `POST /api/v1/direct-messages/{identity}/typing` with `Cache-Control: no-store`,
+   * blank/self validation, and zero logging of peer identity or typing state.
+   */
+  async setDirectTyping(
+    peerIdentity: string,
+    isTyping: boolean,
+    bearerToken: string,
+    selfIdentity?: string,
+  ): Promise<TypingStatusResponse> {
+    const trimmedPeer = peerIdentity.trim();
+    if (!trimmedPeer) {
+      throw new MumboAPIError(400, "invalid_identity", "Peer identity is required.");
+    }
+    const trimmedToken = bearerToken.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const resolvedSelf = (selfIdentity?.trim() || decodeJwtSubjectClaim(trimmedToken) || "");
+    if (resolvedSelf && trimmedPeer === resolvedSelf) {
+      throw new MumboAPIError(400, "invalid_identity", "Cannot send typing indicator to yourself.");
+    }
+    const payload: SetTypingRequest = { is_typing: Boolean(isTyping) };
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/direct-messages/${encodeURIComponent(trimmedPeer)}/typing`,
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+          "Cache-Control": "no-store",
+        },
+        cache: "no-store",
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken, trimmedPeer]);
+    }
+    return (await res.json()) as TypingStatusResponse;
   }
 
   async getChannel(id: string): Promise<Channel> {
@@ -1894,6 +2032,8 @@ export {
   buildEventsStreamUrl,
   sanitizeLiveStream,
   sanitizeReadCursorPayload,
+  sanitizeTypingUpdatedPayload,
+  shouldAdvancePublicEventID,
 } from "./events.ts";
 export type {
   EventSourceFactory,

@@ -24,6 +24,7 @@ import type {
   LiveStream,
   PresenceParticipant,
   ReadCursorUpdatedPayload,
+  TypingUpdatedPayload,
 } from "./index.ts";
 import {
   DEFAULT_RECONNECT_POLICY,
@@ -39,6 +40,7 @@ export type PublicEventType =
   | "message_created"
   | "direct_message_created"
   | "read_cursor_updated"
+  | "typing_updated"
   | "live_stream_started"
   | "live_stream_updated"
   | "live_stream_ended";
@@ -51,6 +53,7 @@ export const PUBLIC_EVENT_TYPES: readonly PublicEventType[] = Object.freeze([
   "message_created",
   "direct_message_created",
   "read_cursor_updated",
+  "typing_updated",
   "live_stream_started",
   "live_stream_updated",
   "live_stream_ended",
@@ -141,6 +144,73 @@ export function sanitizeReadCursorPayload(raw: unknown): ReadCursorUpdatedPayloa
     obj.last_read_seq >= 0
   ) {
     sanitized.last_read_seq = Math.floor(obj.last_read_seq);
+  }
+  if (typeof obj.display_name === "string") {
+    const trimmedName = obj.display_name.trim();
+    if (trimmedName.length > 0) {
+      sanitized.display_name = trimmedName;
+    }
+  }
+  if (typeof obj.has_avatar === "boolean") {
+    sanitized.has_avatar = obj.has_avatar;
+  }
+  if (sanitized.has_avatar !== false && typeof obj.avatar_etag === "string") {
+    const trimmedEtag = obj.avatar_etag.trim();
+    if (trimmedEtag.length > 0) {
+      sanitized.avatar_etag = trimmedEtag;
+    }
+  }
+  if (scope === "channel" && !sanitized.channel_id) {
+    return null;
+  }
+  if (scope === "direct" && !sanitized.peer_identity) {
+    return null;
+  }
+  return sanitized;
+}
+
+/**
+ * Validates and sanitizes an ephemeral `typing_updated` event payload.
+ * - Rejects objects carrying forbidden secret keys.
+ * - Enforces `scope: "channel" | "direct"`, non-empty `identity`, boolean
+ *   `is_typing`, `channel_id` for channel scope, and `peer_identity` for direct scope.
+ */
+export function sanitizeTypingUpdatedPayload(raw: unknown): TypingUpdatedPayload | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of READ_CURSOR_FORBIDDEN_KEYS) {
+    if (key in obj && obj[key] !== undefined) {
+      throw new Error(`forbidden key in typing_updated payload: ${key}`);
+    }
+  }
+  const scope =
+    typeof obj.scope === "string" && VALID_READ_CURSOR_SCOPES.has(obj.scope)
+      ? (obj.scope as TypingUpdatedPayload["scope"])
+      : null;
+  const identity = typeof obj.identity === "string" ? obj.identity.trim() : "";
+  const is_typing = typeof obj.is_typing === "boolean" ? obj.is_typing : null;
+  const updated_at = typeof obj.updated_at === "string" ? obj.updated_at : "";
+
+  if (!scope || !identity || is_typing === null) {
+    return null;
+  }
+
+  const sanitized: TypingUpdatedPayload = {
+    scope,
+    identity,
+    is_typing,
+    updated_at,
+  };
+  if (typeof obj.channel_id === "string" && obj.channel_id.trim().length > 0) {
+    sanitized.channel_id = obj.channel_id.trim();
+  }
+  if (typeof obj.peer_identity === "string" && obj.peer_identity.trim().length > 0) {
+    sanitized.peer_identity = obj.peer_identity.trim();
+  }
+  if (typeof obj.expires_at === "string" && obj.expires_at.trim().length > 0) {
+    sanitized.expires_at = obj.expires_at.trim();
   }
   if (typeof obj.display_name === "string") {
     const trimmedName = obj.display_name.trim();
@@ -326,6 +396,7 @@ export interface PublicEvent {
   live_stream?: LiveStream;
   message?: ChannelMessageDTO;
   read_cursor?: ReadCursorUpdatedPayload;
+  typing?: TypingUpdatedPayload;
 }
 
 export interface LagEventPayload {
@@ -564,7 +635,7 @@ export function shouldAdvancePublicEventID(
   event: Pick<PublicEvent, "id" | "type" | "read_cursor">,
   sseId?: string | null,
 ): boolean {
-  if (event.type === "direct_message_created") {
+  if (event.type === "direct_message_created" || event.type === "typing_updated") {
     return false;
   }
   if (event.type === "read_cursor_updated" && event.read_cursor?.scope === "direct") {
@@ -642,6 +713,20 @@ function parsePublicEvent(raw: string, fallbackType?: string): PublicEvent {
     event.read_cursor = sanitizedCursor;
     if (!event.channel_id && sanitizedCursor.channel_id) {
       event.channel_id = sanitizedCursor.channel_id;
+    }
+  }
+  if (event.type === "typing_updated") {
+    const sanitizedTyping = sanitizeTypingUpdatedPayload(parsed.typing);
+    if (!sanitizedTyping) {
+      throw new Error("invalid typing_updated event payload");
+    }
+    event.id = 0;
+    event.typing = sanitizedTyping;
+    if (sanitizedTyping.scope === "direct") {
+      delete event.channel_id;
+      delete event.room_name;
+    } else if (!event.channel_id && sanitizedTyping.channel_id) {
+      event.channel_id = sanitizedTyping.channel_id;
     }
   }
   return event;
@@ -764,6 +849,14 @@ export class MumboEventStreamClient {
   subscribeReadCursorEvents(listener: (event: PublicEvent) => void): () => void {
     return this.subscribe((event) => {
       if (event.type === "read_cursor_updated") {
+        listener(event);
+      }
+    });
+  }
+
+  subscribeTypingEvents(listener: (event: PublicEvent) => void): () => void {
+    return this.subscribe((event) => {
+      if (event.type === "typing_updated") {
         listener(event);
       }
     });

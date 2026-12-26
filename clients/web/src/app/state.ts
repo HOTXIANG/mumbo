@@ -25,6 +25,7 @@ import type {
   ReadCursorUpdatedPayload,
   ScreenSharePreset,
   ServerInfo,
+  TypingUpdatedPayload,
   VideoQoSSnapshot,
   WebConnectionState,
 } from "../index.ts";
@@ -37,6 +38,7 @@ import {
   clampBitrateBps,
 } from "../livekit-transport.ts";
 import {
+  TYPING_UI_TOKENS,
   bubbleShowsTail,
   computeBubblePosition,
   computeEffectiveShowsTail,
@@ -362,6 +364,8 @@ export interface WebAppViewState {
   notifyChatMention: boolean;
   socialAliasesByIdentity?: Record<string, string>;
   typingParticipantsByChannel?: Record<string, string[]>;
+  typingByChannel?: Record<string, TypingParticipantEntry[]>;
+  typingByDirectPeer?: Record<string, TypingParticipantEntry[]>;
   attachmentsById: Record<string, Attachment>;
   originalDownloadStatesById: Record<string, OriginalDownloadState>;
   attachmentCacheEpoch: number;
@@ -760,6 +764,8 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   unreadCountByPeer: {},
   ignoredIdentities: [],
   notifyChatMention: true,
+  typingByChannel: {},
+  typingByDirectPeer: {},
   attachmentsById: {},
   originalDownloadStatesById: {},
   attachmentCacheEpoch: 0,
@@ -1899,6 +1905,337 @@ export function mergeChannelReadCursors(
  * Enforces fail-closed DM privacy isolation: `localIdentity` must be non-empty
  * and match either `payload.identity` or `payload.peer_identity`.
  */
+export interface TypingParticipantEntry {
+  identity: string;
+  displayName: string;
+  hasAvatar?: boolean;
+  avatarETag?: string;
+  updatedAt: string;
+  expiresAtMs: number;
+}
+
+/**
+ * Resolves a typer's display name using the exact 5-step fallback chain:
+ * 1. Local social alias/note
+ * 2. Payload `display_name`
+ * 3. Live presence participant display name
+ * 4. History message sender display name
+ * 5. Raw `identity`
+ */
+export function resolveTypingDisplayName(params: {
+  identity: string;
+  payloadDisplayName?: string | null;
+  socialAliases?: Readonly<Record<string, string>>;
+  presenceParticipants?: readonly PresenceParticipant[];
+  historySenderNames?: Readonly<Record<string, string>>;
+}): string {
+  return resolveReaderDisplayName({
+    identity: params.identity,
+    cursorDisplayName: params.payloadDisplayName,
+    socialAliases: params.socialAliases,
+    presenceParticipants: params.presenceParticipants,
+    historySenderNames: params.historySenderNames,
+  });
+}
+
+function resolveTypingExpiryMs(
+  expiresAt: string | undefined,
+  nowMs: number,
+): number | null {
+  if (typeof expiresAt === "string" && expiresAt.trim().length > 0) {
+    const parsed = Date.parse(expiresAt.trim());
+    if (Number.isFinite(parsed)) {
+      if (parsed <= nowMs) {
+        return null;
+      }
+      const remaining = Math.min(
+        TYPING_UI_TOKENS.maxTtlMs,
+        Math.max(TYPING_UI_TOKENS.minTtlMs, parsed - nowMs),
+      );
+      return nowMs + remaining;
+    }
+  }
+  return nowMs + TYPING_UI_TOKENS.defaultTtlMs;
+}
+
+function compareTypingEntries(a: TypingParticipantEntry, b: TypingParticipantEntry): number {
+  const aMs = Date.parse(a.updatedAt);
+  const bMs = Date.parse(b.updatedAt);
+  if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
+    return bMs - aMs;
+  }
+  if (a.updatedAt !== b.updatedAt) {
+    return a.updatedAt < b.updatedAt ? 1 : -1;
+  }
+  const aName = a.displayName.trim() || a.identity;
+  const bName = b.displayName.trim() || b.identity;
+  const aLower = aName.toLowerCase();
+  const bLower = bName.toLowerCase();
+  if (aLower !== bLower) {
+    return aLower < bLower ? -1 : 1;
+  }
+  if (aName !== bName) {
+    return aName < bName ? -1 : 1;
+  }
+  if (a.identity !== b.identity) {
+    return a.identity < b.identity ? -1 : 1;
+  }
+  return 0;
+}
+
+function pruneTypingBucketMap(
+  source: Readonly<Record<string, TypingParticipantEntry[]>>,
+  nowMs: number,
+): { map: Record<string, TypingParticipantEntry[]>; changed: boolean } {
+  const next: Record<string, TypingParticipantEntry[]> = {};
+  let changed = false;
+  for (const [key, list] of Object.entries(source)) {
+    const surviving = list.filter((entry) => entry.expiresAtMs > nowMs);
+    if (surviving.length !== list.length) {
+      changed = true;
+    }
+    if (surviving.length > 0) {
+      next[key] = surviving;
+    } else if (list.length > 0) {
+      changed = true;
+    }
+  }
+  return { map: changed ? next : { ...source }, changed };
+}
+
+function removeTypingIdentityFromMap(
+  map: Record<string, TypingParticipantEntry[]>,
+  bucketKey: string,
+  identity: string,
+): boolean {
+  const existing = map[bucketKey];
+  if (!existing || existing.length === 0) return false;
+  const filtered = existing.filter((entry) => entry.identity !== identity);
+  if (filtered.length === existing.length) return false;
+  if (filtered.length === 0) {
+    delete map[bucketKey];
+  } else {
+    map[bucketKey] = filtered;
+  }
+  return true;
+}
+
+/**
+ * Pure helper applying an ephemeral `typing_updated` payload to channel and DM
+ * typing maps with:
+ * - Self and ignored-user suppression
+ * - Fail-closed bidirectional DM guard
+ * - TTL clamping to `[2000, 10000]` ms (rejecting/removing already-expired `expires_at <= nowMs`)
+ * - Deterministic sorting (`updatedAt DESC`, display name `ASC`, `identity ASC`)
+ */
+export function applyTypingUpdatedEvent(params: {
+  payload: TypingUpdatedPayload;
+  localIdentity: string;
+  ignoredIdentities?: readonly string[];
+  typingByChannel: Readonly<Record<string, TypingParticipantEntry[]>>;
+  typingByDirectPeer: Readonly<Record<string, TypingParticipantEntry[]>>;
+  nowMs: number;
+  socialAliases?: Readonly<Record<string, string>>;
+  presenceParticipants?: readonly PresenceParticipant[];
+  historySenderNames?: Readonly<Record<string, string>>;
+}): {
+  applied: boolean;
+  typingByChannel: Record<string, TypingParticipantEntry[]>;
+  typingByDirectPeer: Record<string, TypingParticipantEntry[]>;
+} {
+  const { payload, nowMs } = params;
+  const trimmedSelf = params.localIdentity.trim();
+  const senderId = payload.identity.trim();
+  const ignoredSet = new Set(
+    (params.ignoredIdentities ?? []).map((id) => id.trim()).filter(Boolean),
+  );
+  const isSelfOrIgnored =
+    !senderId ||
+    (trimmedSelf.length > 0 && senderId === trimmedSelf) ||
+    ignoredSet.has(senderId);
+
+  const channelPruned = pruneTypingBucketMap(params.typingByChannel, nowMs);
+  const directPruned = pruneTypingBucketMap(params.typingByDirectPeer, nowMs);
+  const typingByChannel = channelPruned.map;
+  const typingByDirectPeer = directPruned.map;
+  let changed = channelPruned.changed || directPruned.changed;
+
+  const buildEntry = (expiresAtMs: number): TypingParticipantEntry => {
+    const displayName = resolveTypingDisplayName({
+      identity: senderId,
+      payloadDisplayName: payload.display_name,
+      socialAliases: params.socialAliases,
+      presenceParticipants: params.presenceParticipants,
+      historySenderNames: params.historySenderNames,
+    });
+    const entry: TypingParticipantEntry = {
+      identity: senderId,
+      displayName,
+      updatedAt: payload.updated_at || new Date(nowMs).toISOString(),
+      expiresAtMs,
+    };
+    if (typeof payload.has_avatar === "boolean") {
+      entry.hasAvatar = payload.has_avatar;
+    }
+    if (payload.has_avatar !== false && typeof payload.avatar_etag === "string") {
+      const etag = payload.avatar_etag.trim();
+      if (etag.length > 0) {
+        entry.avatarETag = etag;
+      }
+    }
+    return entry;
+  };
+
+  if (payload.scope === "channel") {
+    const channelId = payload.channel_id?.trim() ?? "";
+    if (!channelId || isSelfOrIgnored) {
+      return { applied: changed, typingByChannel, typingByDirectPeer };
+    }
+    if (!payload.is_typing) {
+      const removed = removeTypingIdentityFromMap(typingByChannel, channelId, senderId);
+      return { applied: changed || removed, typingByChannel, typingByDirectPeer };
+    }
+    const expiresAtMs = resolveTypingExpiryMs(payload.expires_at, nowMs);
+    if (expiresAtMs === null) {
+      const removed = removeTypingIdentityFromMap(typingByChannel, channelId, senderId);
+      return { applied: changed || removed, typingByChannel, typingByDirectPeer };
+    }
+    const existing = (typingByChannel[channelId] ?? []).filter((e) => e.identity !== senderId);
+    existing.push(buildEntry(expiresAtMs));
+    existing.sort(compareTypingEntries);
+    typingByChannel[channelId] = existing;
+    return { applied: true, typingByChannel, typingByDirectPeer };
+  }
+
+  if (payload.scope === "direct") {
+    const peerField = payload.peer_identity?.trim() ?? "";
+    // Fail-closed bidirectional DM guard.
+    if (
+      !trimmedSelf ||
+      !peerField ||
+      (senderId !== trimmedSelf && peerField !== trimmedSelf)
+    ) {
+      return { applied: changed, typingByChannel, typingByDirectPeer };
+    }
+    if (isSelfOrIgnored) {
+      return { applied: changed, typingByChannel, typingByDirectPeer };
+    }
+    if (!payload.is_typing) {
+      const removed = removeTypingIdentityFromMap(typingByDirectPeer, senderId, senderId);
+      return { applied: changed || removed, typingByChannel, typingByDirectPeer };
+    }
+    const expiresAtMs = resolveTypingExpiryMs(payload.expires_at, nowMs);
+    if (expiresAtMs === null) {
+      const removed = removeTypingIdentityFromMap(typingByDirectPeer, senderId, senderId);
+      return { applied: changed || removed, typingByChannel, typingByDirectPeer };
+    }
+    const existing = (typingByDirectPeer[senderId] ?? []).filter((e) => e.identity !== senderId);
+    existing.push(buildEntry(expiresAtMs));
+    existing.sort(compareTypingEntries);
+    typingByDirectPeer[senderId] = existing;
+    return { applied: true, typingByChannel, typingByDirectPeer };
+  }
+
+  return { applied: changed, typingByChannel, typingByDirectPeer };
+}
+
+/**
+ * Auto-clears the sender's typing indicator when an incoming message arrives.
+ */
+export function clearTypingForMessage(params: {
+  scope: "channel" | "direct";
+  channelId?: string;
+  peerIdentity?: string;
+  senderIdentity: string;
+  typingByChannel: Readonly<Record<string, TypingParticipantEntry[]>>;
+  typingByDirectPeer: Readonly<Record<string, TypingParticipantEntry[]>>;
+}): {
+  changed: boolean;
+  typingByChannel: Record<string, TypingParticipantEntry[]>;
+  typingByDirectPeer: Record<string, TypingParticipantEntry[]>;
+} {
+  const senderId = params.senderIdentity.trim();
+  const typingByChannel = { ...params.typingByChannel };
+  const typingByDirectPeer = { ...params.typingByDirectPeer };
+  if (!senderId) {
+    return { changed: false, typingByChannel, typingByDirectPeer };
+  }
+  if (params.scope === "channel") {
+    const channelId = params.channelId?.trim() ?? "";
+    if (!channelId) {
+      return { changed: false, typingByChannel, typingByDirectPeer };
+    }
+    const changed = removeTypingIdentityFromMap(typingByChannel, channelId, senderId);
+    return { changed, typingByChannel, typingByDirectPeer };
+  }
+  const peerKey = params.peerIdentity?.trim() || senderId;
+  const changed = removeTypingIdentityFromMap(typingByDirectPeer, peerKey, senderId);
+  return { changed, typingByChannel, typingByDirectPeer };
+}
+
+/**
+ * Prunes all expired typing entries from both channel and DM maps.
+ */
+export function pruneExpiredTyping(
+  typingByChannel: Readonly<Record<string, TypingParticipantEntry[]>>,
+  typingByDirectPeer: Readonly<Record<string, TypingParticipantEntry[]>>,
+  nowMs: number,
+): {
+  changed: boolean;
+  typingByChannel: Record<string, TypingParticipantEntry[]>;
+  typingByDirectPeer: Record<string, TypingParticipantEntry[]>;
+} {
+  const ch = pruneTypingBucketMap(typingByChannel, nowMs);
+  const dm = pruneTypingBucketMap(typingByDirectPeer, nowMs);
+  return {
+    changed: ch.changed || dm.changed,
+    typingByChannel: ch.map,
+    typingByDirectPeer: dm.map,
+  };
+}
+
+/**
+ * Returns the earliest expiry timestamp (ms) across all active typing entries,
+ * or `null` when no active typers remain.
+ */
+export function nextTypingExpiryMs(
+  typingByChannel: Readonly<Record<string, TypingParticipantEntry[]>>,
+  typingByDirectPeer: Readonly<Record<string, TypingParticipantEntry[]>>,
+): number | null {
+  let earliest: number | null = null;
+  for (const list of Object.values(typingByChannel)) {
+    for (const entry of list) {
+      if (earliest === null || entry.expiresAtMs < earliest) {
+        earliest = entry.expiresAtMs;
+      }
+    }
+  }
+  for (const list of Object.values(typingByDirectPeer)) {
+    for (const entry of list) {
+      if (earliest === null || entry.expiresAtMs < earliest) {
+        earliest = entry.expiresAtMs;
+      }
+    }
+  }
+  return earliest;
+}
+
+/**
+ * Mirrors typed channel typing entries into legacy `typingParticipantsByChannel`
+ * name arrays for backward compatibility.
+ */
+export function buildLegacyTypingNamesByChannel(
+  typingByChannel: Readonly<Record<string, TypingParticipantEntry[]>>,
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const [channelId, list] of Object.entries(typingByChannel)) {
+    if (list.length > 0) {
+      out[channelId] = list.map((e) => e.displayName);
+    }
+  }
+  return out;
+}
+
 export function applyReadCursorUpdatedEvent(params: {
   payload: ReadCursorUpdatedPayload;
   localIdentity: string;
@@ -2149,6 +2486,7 @@ export function applyPublicEvent(
   messageCreated?: { channelId: string; entry: ChatMessageEntry };
   directMessageCreated?: { peerIdentity: string; entry: ChatMessageEntry };
   readCursorUpdated?: ReadCursorUpdatedPayload;
+  typingUpdated?: TypingUpdatedPayload;
   systemNotice?: string;
 } {
   switch (event.type) {
@@ -2271,6 +2609,14 @@ export function applyPublicEvent(
         participants: [...participants],
         ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
         ...(event.read_cursor ? { readCursorUpdated: event.read_cursor } : {}),
+      };
+    }
+    case "typing_updated": {
+      return {
+        channels: [...channels],
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        ...(event.typing ? { typingUpdated: event.typing } : {}),
       };
     }
     default:
