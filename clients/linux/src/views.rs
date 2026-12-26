@@ -11286,12 +11286,7 @@ fn build_reader_avatar_widget(
                     cache.insert_not_found(cache_key, wanted_etag);
                     return None;
                 }
-                Ok(AvatarDownloadResult::NotModified) => {
-                    let Some((bytes, mime_type, eff)) = cached_bytes_for_304 else {
-                        return None;
-                    };
-                    (bytes, mime_type, eff)
-                }
+                Ok(AvatarDownloadResult::NotModified) => cached_bytes_for_304?,
                 Err(_) => return None,
             };
             let tex = crate::image_gallery::texture_from_bytes(&bytes, Some(&mime))?;
