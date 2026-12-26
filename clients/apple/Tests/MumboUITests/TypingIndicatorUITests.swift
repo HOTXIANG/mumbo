@@ -10,7 +10,7 @@ final class TypingIndicatorUITests: XCTestCase {
         name: String,
         offsetSeconds: TimeInterval = 0
     ) -> TypingParticipant {
-        let now = Date(timeIntervalSince1970: 1_766_707_200)
+        let now = Date(timeIntervalSince1970: 1_798_243_200) // 2026-12-26T00:00:00Z
         return TypingParticipant(
             identity: id,
             displayName: name,

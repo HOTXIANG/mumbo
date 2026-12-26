@@ -317,7 +317,7 @@ struct TypingIndicatorTests {
 
     @Test("MumboTypingPolicy enforces fail-closed DM guard, TTL clamping, sort, and display-name chain")
     func typingPolicyRules() {
-        let now = Date(timeIntervalSince1970: 1_766_707_200) // 2026-12-26T00:00:00Z
+        let now = Date(timeIntervalSince1970: 1_798_243_200) // 2026-12-26T00:00:00Z
         let directFromAliceToMe = TypingUpdatedPayload(
             scope: "direct",
             identity: "alice",
@@ -390,7 +390,7 @@ struct TypingIndicatorTests {
                 userProfilesByID: profiles,
                 presenceParticipants: presence,
                 historySenderNames: history
-            ) == "AliasName"
+            ) == "PayloadName (AliasName)"
         )
         #expect(
             MumboTypingPolicy.resolveDisplayName(
@@ -449,7 +449,7 @@ struct TypingIndicatorTests {
             return (resp, Data(json.utf8))
         }
 
-        let start = Date(timeIntervalSince1970: 1_766_707_200)
+        let start = Date(timeIntervalSince1970: 1_798_243_200) // 2026-12-26T00:00:00Z
         let clock = MutableClock(start)
         let streamBox = TypingEventStreamBox()
         let suite = "TypingIndicatorTests.reactive.\(UUID().uuidString)"
@@ -607,6 +607,24 @@ struct TypingIndicatorTests {
             store.typingParticipants(forDirectPeer: "alice").count == 1
         })
         clock.advance(by: 6.0)
+        #expect(store.typingParticipants(forDirectPeer: "alice").isEmpty)
+
+        // Already-expired payload (expires_at <= now) is rejected/removed, matching #627.
+        streamBox.yield(
+            MumboServerEvent(
+                id: 0,
+                type: "typing_updated",
+                typing: TypingUpdatedPayload(
+                    scope: "direct",
+                    identity: "alice",
+                    peerIdentity: "me",
+                    isTyping: true,
+                    expiresAt: "2026-12-26T00:00:05Z",
+                    updatedAt: "2026-12-26T00:00:00Z",
+                    displayName: "Alice DM"
+                )
+            )
+        )
         #expect(store.typingParticipants(forDirectPeer: "alice").isEmpty)
 
         // Re-add channel typer, then verify disconnect wipes all typing state.

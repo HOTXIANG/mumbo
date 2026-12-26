@@ -7155,6 +7155,12 @@ public final class MumboSessionStore: ObservableObject {
                 clearTypingParticipant(channelID: channelID, identity: senderID)
                 return
             }
+            if let rawExpiry = MumboReadReceiptPolicy.nonEmptyTrimmed(payload.expiresAt),
+               let parsedExpiry = MumboChatMessage.parseISO8601Date(rawExpiry),
+               parsedExpiry <= now {
+                clearTypingParticipant(channelID: channelID, identity: senderID)
+                return
+            }
             guard !shouldSuppressMessage(from: senderID) else { return }
 
             let ttl = MumboTypingPolicy.clampedTTL(expiresAt: payload.expiresAt, now: now)
@@ -7200,6 +7206,12 @@ public final class MumboSessionStore: ObservableObject {
                 return
             }
             if !payload.isTyping {
+                clearDirectTypingParticipant(peerIdentity: senderID, identity: senderID)
+                return
+            }
+            if let rawExpiry = MumboReadReceiptPolicy.nonEmptyTrimmed(payload.expiresAt),
+               let parsedExpiry = MumboChatMessage.parseISO8601Date(rawExpiry),
+               parsedExpiry <= now {
                 clearDirectTypingParticipant(peerIdentity: senderID, identity: senderID)
                 return
             }
