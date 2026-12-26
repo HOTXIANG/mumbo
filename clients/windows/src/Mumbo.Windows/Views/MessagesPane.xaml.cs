@@ -175,6 +175,8 @@ public sealed partial class MessagesPane : UserControl
     private bool _sendButtonShown;
     private bool _animationsEnabled = true;
     private int _scrollAnchorGeneration;
+    private bool _pendingScrollToBottom;
+    private bool _pendingScrollDisableAnimation = true;
     private TextBlock? _latestDeliveryCaptionTextBlock;
     private ChatMessage? _latestDeliveryCaptionMessage;
     private ContentControl? _latestDeliveryReceiptContainer;
@@ -183,10 +185,24 @@ public sealed partial class MessagesPane : UserControl
     private readonly Dictionary<string, ContentControl> _watermarkContainersByMessageId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _watermarkSignatureByMessageId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ChatMessage> _messageById = new(StringComparer.Ordinal);
+    private readonly List<RenderedMessageEntry> _renderedEntries = new();
+    private IReadOnlyList<TimelineRowSnapshot> _lastRenderedSnapshots = [];
+    private TimelineRenderContext _lastRenderedContext;
     private string? _latestDeliverySignature;
     private string? _inspectedMessageId;
     private Flyout? _openInspectorFlyout;
     private MessageReaderInspectorFlyout? _openInspectorControl;
+
+    private sealed class RenderedMessageEntry
+    {
+        public required TimelineRowSnapshot Snapshot { get; set; }
+        public List<UIElement> Elements { get; } = new(3);
+        public PhotoStackControl? PhotoStack { get; set; }
+        public TranslateTransform? SwipeTimestampTransform { get; set; }
+        public ContentControl? WatermarkHost { get; set; }
+        public ContentControl? ReceiptHost { get; set; }
+        public TextBlock? DeliveryCaptionTextBlock { get; set; }
+    }
 
     /// <summary>Raised when the user submits a non-empty text message (legacy text-only event).</summary>
     public event EventHandler<string>? MessageSubmitted;
@@ -312,6 +328,7 @@ public sealed partial class MessagesPane : UserControl
         _animationsEnabled = ReadOsAnimationsEnabled();
         ApplyThemeBrushes();
         ActualThemeChanged += MessagesPane_ActualThemeChanged;
+        MessagesListPanel.SizeChanged += MessagesListPanel_SizeChanged;
 
         UpdateEmptyStateVisuals();
         UpdateComposerState();
@@ -340,7 +357,7 @@ public sealed partial class MessagesPane : UserControl
 
         ApplyThemeBrushes();
         _typingAvatarSignature = null;
-        RebuildMessageList();
+        RebuildMessageList(forceFullReset: true);
         RebuildPendingAttachmentsStrip();
         UpdateSendButtonEnabled();
         UpdateTypingIndicatorVisual();
@@ -576,7 +593,7 @@ public sealed partial class MessagesPane : UserControl
             _deliveryOverrides[messageId] = (state, errorReason);
         }
 
-        RebuildMessageList();
+        SyncMessageListIncremental(animateLastMessage: false);
     }
 
     /// <summary>Updates the active channel name for empty-state and composer placeholder text (header bar removed in v2).</summary>
@@ -689,7 +706,7 @@ public sealed partial class MessagesPane : UserControl
         _unreadCount = 0;
         _isAtBottom = true;
         CancelPendingHoverTimestamp();
-        RebuildMessageList();
+        SyncMessageListIncremental(animateLastMessage: false);
         UpdateEmptyStateVisuals();
         UpdateJumpToLatestVisual();
 
@@ -719,8 +736,8 @@ public sealed partial class MessagesPane : UserControl
         }
 
         _messages.Add(message);
-        // Re-render cleanly so the previous message updates its group position/tail/delivered caption.
-        RebuildMessageList(animateLastMessage: true);
+        // Incremental diff appends only the new tail message and rebuilds affected neighbor(s) only.
+        SyncMessageListIncremental(animateLastMessage: true);
         UpdateEmptyStateVisuals();
 
         if (_isConnected && message.AttachmentIds is { Count: > 0 })
@@ -752,7 +769,7 @@ public sealed partial class MessagesPane : UserControl
         UpdateEmptyStateVisuals();
         if (connectionChanged && _messages.Count > 0)
         {
-            RebuildMessageList();
+            SyncMessageListIncremental(animateLastMessage: false);
             if (isConnected)
             {
                 RaiseEagerOriginalDownloadsNewestFirst(_messages);
@@ -977,79 +994,406 @@ public sealed partial class MessagesPane : UserControl
         _hoveredPhotoStacks.Clear();
         _draggingPhotoStacks.Clear();
         _swipeTimestampTransforms.Clear();
+        _renderedEntries.Clear();
+        _lastRenderedSnapshots = [];
         _timelineSwipeOffsetX = 0.0;
+        MessagesListPanel.Children.Clear();
         if (hadFocus)
         {
             MediaFocusChanged?.Invoke(this, false);
         }
     }
 
-    private void RebuildMessageList(bool animateLastMessage = false)
-    {
-        DisposePhotoStacks();
-        MessagesListPanel.Children.Clear();
+    private TimelineRenderContext CaptureRenderContext() =>
+        new(
+            LocalIdentity: _localIdentity,
+            IsConnected: _isConnected,
+            IsRightToLeft: FlowDirection == FlowDirection.RightToLeft,
+            IsDirectConversation: IsDirectConversation);
 
-        if (_messages.Count == 0)
+    private IReadOnlyDictionary<string, MessageDeliveryOverride> CaptureDeliveryOverrides()
+    {
+        if (_deliveryOverrides.Count == 0)
         {
+            return new Dictionary<string, MessageDeliveryOverride>(StringComparer.Ordinal);
+        }
+
+        var map = new Dictionary<string, MessageDeliveryOverride>(_deliveryOverrides.Count, StringComparer.Ordinal);
+        foreach ((string id, (ChatMessageDeliveryState state, string? errorReason)) in _deliveryOverrides)
+        {
+            map[id] = new MessageDeliveryOverride(state, errorReason);
+        }
+
+        return map;
+    }
+
+    private IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> BuildWatermarkMap() =>
+        IsDirectConversation
+            ? new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal)
+            : (WatermarkReadersMapProvider?.Invoke(_messages)
+                ?? new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal));
+
+    private void SyncMessageListIncremental(bool animateLastMessage)
+    {
+        TimelineRenderContext nextContext = CaptureRenderContext();
+        IReadOnlyList<TimelineRowSnapshot> nextSnapshots =
+            TimelineDiffPlanner.BuildSnapshots(_messages, nextContext, CaptureDeliveryOverrides());
+
+        if (_renderedEntries.Count != _lastRenderedSnapshots.Count)
+        {
+            RebuildMessageList(animateLastMessage: animateLastMessage, forceFullReset: true);
             return;
         }
 
-        bool isRtl = FlowDirection == FlowDirection.RightToLeft;
-        DateTimeOffset now = DateTimeOffset.Now;
-        IReadOnlyList<BubbleGroupPosition> positions = BubbleGroupingHelper.ComputeGroupPositions(_messages);
-        IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap =
-            IsDirectConversation
-                ? new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal)
-                : (WatermarkReadersMapProvider?.Invoke(_messages)
-                    ?? new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal));
-        AvatarLoadScope loadScope = ResetReadReceiptLoadScope();
+        TimelineDiffPlan plan = TimelineDiffPlanner.Plan(
+            _lastRenderedSnapshots,
+            _lastRenderedContext,
+            nextSnapshots,
+            nextContext);
 
-        for (int i = 0; i < _messages.Count; i++)
+        switch (plan.Kind)
         {
-            ChatMessage message = _messages[i];
-            if (!message.IsSystem && !string.IsNullOrEmpty(message.Id))
+            case TimelineDiffKind.NoOp:
+                SyncOpenInspectorIfPresent();
+                return;
+
+            case TimelineDiffKind.Reset:
+                RebuildMessageList(animateLastMessage: animateLastMessage, forceFullReset: true);
+                return;
+
+            case TimelineDiffKind.PatchInPlace:
             {
-                _messageById[message.Id] = message;
+                DateTimeOffset now = DateTimeOffset.Now;
+                IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap = BuildWatermarkMap();
+                AvatarLoadScope loadScope = _readReceiptLoadScope ?? ResetReadReceiptLoadScope();
+                ApplyIndexRebuilds(plan.RebuildIndices, nextSnapshots, nextContext.IsRightToLeft, now, watermarkMap, loadScope);
+                ApplyDeliveryPatches(plan.PatchDeliveryIndices, nextSnapshots, nextContext.IsRightToLeft, now, watermarkMap, loadScope);
+                _lastRenderedSnapshots = nextSnapshots;
+                _lastRenderedContext = nextContext;
+                SyncOpenInspectorIfPresent();
+                return;
             }
 
-            ChatMessage? prev = i > 0 ? _messages[i - 1] : null;
-            BubbleGroupPosition position = positions[i];
-            bool isLocal = IsLocalMessage(message);
-
-            if (message.IsSystem)
+            case TimelineDiffKind.AppendTail:
             {
-                string sysTime = WorkspaceFormatting.FormatChatTimestamp(message.SentAt);
-                Border sysCapsule = CreateSystemCapsule(message, sysTime);
-                MessagesListPanel.Children.Add(sysCapsule);
+                DateTimeOffset now = DateTimeOffset.Now;
+                IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap = BuildWatermarkMap();
+                AvatarLoadScope loadScope = _readReceiptLoadScope ?? ResetReadReceiptLoadScope();
+                ApplyIndexRebuilds(plan.RebuildIndices, nextSnapshots, nextContext.IsRightToLeft, now, watermarkMap, loadScope);
+                ApplyDeliveryPatches(plan.PatchDeliveryIndices, nextSnapshots, nextContext.IsRightToLeft, now, watermarkMap, loadScope);
+
+                for (int i = plan.AppendStartIndex; i < nextSnapshots.Count; i++)
+                {
+                    RenderedMessageEntry entry = BuildRenderedEntry(nextSnapshots[i], nextSnapshots, i, nextContext.IsRightToLeft, now, watermarkMap, loadScope);
+                    InsertEntryVisuals(i, entry);
+                    if (animateLastMessage && i == nextSnapshots.Count - 1 && entry.Elements.Count > 0)
+                    {
+                        PlayEntranceAnimation(entry.Elements[^1], nextSnapshots[i].IsLocal);
+                    }
+                }
+
+                _lastRenderedSnapshots = nextSnapshots;
+                _lastRenderedContext = nextContext;
+                SyncOpenInspectorIfPresent();
+                return;
+            }
+
+            case TimelineDiffKind.TargetedSplice:
+            {
+                DateTimeOffset now = DateTimeOffset.Now;
+                IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap = BuildWatermarkMap();
+                AvatarLoadScope loadScope = _readReceiptLoadScope ?? ResetReadReceiptLoadScope();
+
+                if (plan.SpliceIsInsert)
+                {
+                    RenderedMessageEntry entry = BuildRenderedEntry(nextSnapshots[plan.SpliceIndex], nextSnapshots, plan.SpliceIndex, nextContext.IsRightToLeft, now, watermarkMap, loadScope);
+                    InsertEntryVisuals(plan.SpliceIndex, entry);
+                }
+                else if (plan.SpliceIndex >= 0 && plan.SpliceIndex < _renderedEntries.Count)
+                {
+                    RemoveEntryVisuals(plan.SpliceIndex);
+                }
+
+                ApplyIndexRebuilds(plan.RebuildIndices, nextSnapshots, nextContext.IsRightToLeft, now, watermarkMap, loadScope);
+                ApplyDeliveryPatches(plan.PatchDeliveryIndices, nextSnapshots, nextContext.IsRightToLeft, now, watermarkMap, loadScope);
+                _lastRenderedSnapshots = nextSnapshots;
+                _lastRenderedContext = nextContext;
+                SyncOpenInspectorIfPresent();
+                return;
+            }
+        }
+    }
+
+    private void ApplyIndexRebuilds(
+        IReadOnlyList<int> indices,
+        IReadOnlyList<TimelineRowSnapshot> snapshots,
+        bool isRtl,
+        DateTimeOffset now,
+        IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap,
+        AvatarLoadScope loadScope)
+    {
+        foreach (int idx in indices)
+        {
+            if (idx < 0 || idx >= snapshots.Count || idx >= _renderedEntries.Count)
+            {
                 continue;
             }
 
-            if (BubbleGroupingHelper.ShouldShowTimeSeparator(prev, message))
+            RenderedMessageEntry nextEntry = BuildRenderedEntry(snapshots[idx], snapshots, idx, isRtl, now, watermarkMap, loadScope);
+            ReplaceEntryVisuals(idx, nextEntry);
+        }
+    }
+
+    private void ApplyDeliveryPatches(
+        IReadOnlyList<int> indices,
+        IReadOnlyList<TimelineRowSnapshot> snapshots,
+        bool isRtl,
+        DateTimeOffset now,
+        IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap,
+        AvatarLoadScope loadScope)
+    {
+        foreach (int idx in indices)
+        {
+            if (idx < 0 || idx >= snapshots.Count || idx >= _renderedEntries.Count)
             {
-                string sepLabel = BubbleGroupingHelper.FormatTimeSeparator(message.SentAt, now);
-                MessagesListPanel.Children.Add(CreateTimeSeparator(sepLabel));
+                continue;
             }
 
-            bool isGroupStart = position is BubbleGroupPosition.Single or BubbleGroupPosition.First;
-            if (isGroupStart && !isLocal)
+            TimelineRowSnapshot next = snapshots[idx];
+            RenderedMessageEntry existing = _renderedEntries[idx];
+            bool deliveryModeChanged = existing.Snapshot.DeliveryState != next.DeliveryState
+                || !string.Equals(existing.Snapshot.DeliveryErrorReason, next.DeliveryErrorReason, StringComparison.Ordinal)
+                || existing.Snapshot.ShowDeliveredCaption != next.ShowDeliveredCaption;
+
+            if (deliveryModeChanged)
             {
-                MessagesListPanel.Children.Add(CreateSenderHeader(message, isLocal: false));
+                // Rebuild only this single row to swap Sending/Failed/Delivered/Watermark chrome safely.
+                RenderedMessageEntry rebuilt = BuildRenderedEntry(next, snapshots, idx, isRtl, now, watermarkMap, loadScope);
+                ReplaceEntryVisuals(idx, rebuilt);
             }
-
-            IReadOnlyList<MessageReader> watermarkReaders =
-                !string.IsNullOrEmpty(message.Id) && watermarkMap.TryGetValue(message.Id, out var list)
-                    ? list
-                    : [];
-            UIElement rowElement = BuildMessageRow(message, position, isLocal, isRtl, i, watermarkReaders, loadScope);
-            MessagesListPanel.Children.Add(rowElement);
-
-            if (animateLastMessage && i == _messages.Count - 1)
+            else if (next.ShowDeliveredCaption && existing.ReceiptHost is not null)
             {
-                PlayEntranceAnimation(rowElement, isLocal);
+                existing.Snapshot = next;
+                ApplyOutgoingReceiptContent(existing.ReceiptHost, next.Message, loadScope);
+            }
+        }
+    }
+
+    private int GetVisualStartIndex(int entryIndex)
+    {
+        int offset = 0;
+        int limit = Math.Min(entryIndex, _renderedEntries.Count);
+        for (int i = 0; i < limit; i++)
+        {
+            offset += _renderedEntries[i].Elements.Count;
+        }
+
+        return offset;
+    }
+
+    private void InsertEntryVisuals(int entryIndex, RenderedMessageEntry entry)
+    {
+        int visualIndex = GetVisualStartIndex(entryIndex);
+        for (int i = 0; i < entry.Elements.Count; i++)
+        {
+            MessagesListPanel.Children.Insert(visualIndex + i, entry.Elements[i]);
+        }
+
+        _renderedEntries.Insert(entryIndex, entry);
+        RegisterEntryTracking(entry);
+    }
+
+    private void ReplaceEntryVisuals(int entryIndex, RenderedMessageEntry nextEntry)
+    {
+        RenderedMessageEntry oldEntry = _renderedEntries[entryIndex];
+        int visualIndex = GetVisualStartIndex(entryIndex);
+        DetachEntryTracking(oldEntry);
+
+        for (int i = oldEntry.Elements.Count - 1; i >= 0; i--)
+        {
+            MessagesListPanel.Children.RemoveAt(visualIndex + i);
+        }
+
+        for (int i = 0; i < nextEntry.Elements.Count; i++)
+        {
+            MessagesListPanel.Children.Insert(visualIndex + i, nextEntry.Elements[i]);
+        }
+
+        _renderedEntries[entryIndex] = nextEntry;
+        RegisterEntryTracking(nextEntry);
+    }
+
+    private void RemoveEntryVisuals(int entryIndex)
+    {
+        RenderedMessageEntry oldEntry = _renderedEntries[entryIndex];
+        int visualIndex = GetVisualStartIndex(entryIndex);
+        DetachEntryTracking(oldEntry);
+
+        for (int i = oldEntry.Elements.Count - 1; i >= 0; i--)
+        {
+            MessagesListPanel.Children.RemoveAt(visualIndex + i);
+        }
+
+        _renderedEntries.RemoveAt(entryIndex);
+    }
+
+    private void RegisterEntryTracking(RenderedMessageEntry entry)
+    {
+        ChatMessage message = entry.Snapshot.Message;
+        if (!message.IsSystem && !string.IsNullOrEmpty(message.Id))
+        {
+            _messageById[message.Id] = message;
+        }
+
+        if (entry.PhotoStack is not null)
+        {
+            _activePhotoStacks.Add(entry.PhotoStack);
+        }
+
+        if (entry.SwipeTimestampTransform is not null)
+        {
+            _swipeTimestampTransforms.Add(entry.SwipeTimestampTransform);
+        }
+
+        if (entry.WatermarkHost is not null && !string.IsNullOrEmpty(message.Id))
+        {
+            _watermarkContainersByMessageId[message.Id] = entry.WatermarkHost;
+        }
+
+        if (entry.ReceiptHost is not null)
+        {
+            _latestDeliveryReceiptContainer = entry.ReceiptHost;
+            _latestDeliveryCaptionMessage = message;
+            _latestDeliveryCaptionTextBlock = entry.DeliveryCaptionTextBlock;
+        }
+    }
+
+    private void DetachEntryTracking(RenderedMessageEntry entry)
+    {
+        ChatMessage message = entry.Snapshot.Message;
+        if (!message.IsSystem && !string.IsNullOrEmpty(message.Id))
+        {
+            _messageById.Remove(message.Id);
+            _watermarkContainersByMessageId.Remove(message.Id);
+            _watermarkSignatureByMessageId.Remove(message.Id);
+        }
+
+        if (entry.ReceiptHost is not null && ReferenceEquals(_latestDeliveryReceiptContainer, entry.ReceiptHost))
+        {
+            _latestDeliveryReceiptContainer = null;
+            _latestDeliveryCaptionMessage = null;
+            _latestDeliveryCaptionTextBlock = null;
+            _latestDeliverySignature = null;
+        }
+
+        if (entry.SwipeTimestampTransform is not null)
+        {
+            _swipeTimestampTransforms.Remove(entry.SwipeTimestampTransform);
+        }
+
+        if (entry.PhotoStack is PhotoStackControl stack)
+        {
+            bool hadFocus = _focusedPhotoStacks.Count > 0;
+            stack.GalleryRequested -= PhotoStack_GalleryRequested;
+            stack.MediaFocusChanged -= PhotoStack_MediaFocusChanged;
+            stack.DragActiveChanged -= PhotoStack_DragActiveChanged;
+            stack.InteractionLockChanged -= PhotoStack_InteractionLockChanged;
+            stack.PrefetchRequested -= PhotoStack_PrefetchRequested;
+            stack.RetryOriginalRequested -= PhotoStack_RetryOriginalRequested;
+            stack.EnqueueOriginalRequested -= PhotoStack_EnqueueOriginalRequested;
+            stack.CancelPendingLoads();
+            _activePhotoStacks.Remove(stack);
+            _focusedPhotoStacks.Remove(stack);
+            _hoveredPhotoStacks.Remove(stack);
+            _draggingPhotoStacks.Remove(stack);
+            if (hadFocus && _focusedPhotoStacks.Count == 0)
+            {
+                MediaFocusChanged?.Invoke(this, false);
+            }
+        }
+    }
+
+    private void RebuildMessageList(bool animateLastMessage = false, bool forceFullReset = false)
+    {
+        _ = forceFullReset;
+        DisposePhotoStacks();
+        MessagesListPanel.Children.Clear();
+
+        TimelineRenderContext context = CaptureRenderContext();
+        _lastRenderedContext = context;
+        if (_messages.Count == 0)
+        {
+            _lastRenderedSnapshots = [];
+            return;
+        }
+
+        DateTimeOffset now = DateTimeOffset.Now;
+        IReadOnlyList<TimelineRowSnapshot> snapshots =
+            TimelineDiffPlanner.BuildSnapshots(_messages, context, CaptureDeliveryOverrides());
+        IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap = BuildWatermarkMap();
+        AvatarLoadScope loadScope = ResetReadReceiptLoadScope();
+
+        for (int i = 0; i < snapshots.Count; i++)
+        {
+            RenderedMessageEntry entry = BuildRenderedEntry(snapshots[i], snapshots, i, context.IsRightToLeft, now, watermarkMap, loadScope);
+            InsertEntryVisuals(i, entry);
+            if (animateLastMessage && i == snapshots.Count - 1 && entry.Elements.Count > 0)
+            {
+                PlayEntranceAnimation(entry.Elements[^1], snapshots[i].IsLocal);
             }
         }
 
+        _lastRenderedSnapshots = snapshots;
         SyncOpenInspectorIfPresent();
+    }
+
+    private RenderedMessageEntry BuildRenderedEntry(
+        TimelineRowSnapshot snapshot,
+        IReadOnlyList<TimelineRowSnapshot> allSnapshots,
+        int index,
+        bool isRtl,
+        DateTimeOffset now,
+        IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap,
+        AvatarLoadScope loadScope)
+    {
+        _ = allSnapshots;
+        _ = index;
+        var entry = new RenderedMessageEntry { Snapshot = snapshot };
+        ChatMessage message = snapshot.Message;
+
+        if (message.IsSystem)
+        {
+            string sysTime = WorkspaceFormatting.FormatChatTimestamp(message.SentAt);
+            entry.Elements.Add(CreateSystemCapsule(message, sysTime));
+            return entry;
+        }
+
+        if (snapshot.ShowTimeSeparator)
+        {
+            string sepLabel = BubbleGroupingHelper.FormatTimeSeparator(message.SentAt, now);
+            entry.Elements.Add(CreateTimeSeparator(sepLabel));
+        }
+
+        if (snapshot.ShowSenderHeader)
+        {
+            entry.Elements.Add(CreateSenderHeader(message, isLocal: false));
+        }
+
+        IReadOnlyList<MessageReader> watermarkReaders =
+            !string.IsNullOrEmpty(message.Id) && watermarkMap.TryGetValue(message.Id, out var list)
+                ? list
+                : [];
+        UIElement rowElement = BuildMessageRow(
+            message,
+            snapshot.Position,
+            snapshot.IsLocal,
+            isRtl,
+            snapshot.ShowDeliveredCaption,
+            watermarkReaders,
+            loadScope,
+            entry);
+        entry.Elements.Add(rowElement);
+        return entry;
     }
 
     private Border CreateUnjoinedAttachmentPlaceholder(int attachmentCount)
@@ -1118,9 +1462,10 @@ public sealed partial class MessagesPane : UserControl
         BubbleGroupPosition position,
         bool isLocal,
         bool isRtl,
-        int index,
+        bool isLatestOutgoingDelivered,
         IReadOnlyList<MessageReader> watermarkReaders,
-        AvatarLoadScope loadScope)
+        AvatarLoadScope loadScope,
+        RenderedMessageEntry entry)
     {
         bool hasText = !string.IsNullOrEmpty(message.Body);
         IReadOnlyList<string>? attachmentIds = message.AttachmentIds;
@@ -1212,7 +1557,7 @@ public sealed partial class MessagesPane : UserControl
                 photoStack.PrefetchRequested += PhotoStack_PrefetchRequested;
                 photoStack.RetryOriginalRequested += PhotoStack_RetryOriginalRequested;
                 photoStack.EnqueueOriginalRequested += PhotoStack_EnqueueOriginalRequested;
-                _activePhotoStacks.Add(photoStack);
+                entry.PhotoStack = photoStack;
                 contentStack.Children.Add(photoStack);
             }
             else
@@ -1227,10 +1572,6 @@ public sealed partial class MessagesPane : UserControl
         }
 
         // Delivery caption / who-read mini-avatar stack beneath sent messages.
-        bool isLatestOutgoingDelivered = isLocal
-            && deliveryState == ChatMessageDeliveryState.Sent
-            && BubbleGroupingHelper.ShouldShowDeliveredCaption(_messages, index, _localIdentity);
-
         if (isLocal && deliveryState == ChatMessageDeliveryState.Sending)
         {
             contentStack.Children.Add(CreateSendingCaption());
@@ -1248,9 +1589,12 @@ public sealed partial class MessagesPane : UserControl
                 IsTabStop = false,
                 Margin = new Thickness(0, 1, IMessageBubbleMetrics.TailWidth + 2, 0),
             };
+            entry.ReceiptHost = receiptHost;
             _latestDeliveryReceiptContainer = receiptHost;
             _latestDeliveryCaptionMessage = message;
+            _latestDeliverySignature = null;
             ApplyOutgoingReceiptContent(receiptHost, message, loadScope);
+            entry.DeliveryCaptionTextBlock = _latestDeliveryCaptionTextBlock;
             contentStack.Children.Add(receiptHost);
         }
         else if (isSent && !IsDirectConversation && !string.IsNullOrEmpty(message.Id))
@@ -1264,6 +1608,7 @@ public sealed partial class MessagesPane : UserControl
                     ? new Thickness(0, 1, IMessageBubbleMetrics.TailWidth + 2, 0)
                     : new Thickness(IMessageBubbleMetrics.TailWidth + 2, 1, 0, 0),
             };
+            entry.WatermarkHost = watermarkHost;
             _watermarkContainersByMessageId[message.Id] = watermarkHost;
             ApplyWatermarkStackContent(watermarkHost, message, watermarkReaders, loadScope);
             contentStack.Children.Add(watermarkHost);
@@ -1271,7 +1616,7 @@ public sealed partial class MessagesPane : UserControl
 
         // Hover-reveal / swipe-peek short monospaced timestamp beside the bubble row.
         var timestampTransform = new TranslateTransform();
-        _swipeTimestampTransforms.Add(timestampTransform);
+        entry.SwipeTimestampTransform = timestampTransform;
         var hoverTimestamp = new TextBlock
         {
             Text = WorkspaceFormatting.FormatChatTimestamp(message.SentAt),
@@ -3152,65 +3497,67 @@ public sealed partial class MessagesPane : UserControl
         }
     }
 
+    private void MessagesListPanel_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_pendingScrollToBottom)
+        {
+            ApplyPendingScrollToBottom(_scrollAnchorGeneration);
+        }
+    }
+
     private void ScrollToBottomInitial()
     {
         int gen = ++_scrollAnchorGeneration;
+        _pendingScrollToBottom = true;
+        _pendingScrollDisableAnimation = true;
         MessagesListPanel.Opacity = 0.0;
         if (DispatcherQueue is { } queue)
         {
-            queue.TryEnqueue(() =>
-            {
-                if (_scrollAnchorGeneration != gen)
-                {
-                    return;
-                }
-
-                MessagesScrollViewer.UpdateLayout();
-                MessagesScrollViewer.ChangeView(null, MessagesScrollViewer.ScrollableHeight, null, disableAnimation: true);
-                MessagesListPanel.Opacity = 1.0;
-                _isAtBottom = true;
-                _unreadCount = 0;
-                UpdateJumpToLatestVisual();
-                MessagesEdgeOverlay.Refresh();
-            });
+            queue.TryEnqueue(
+                Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+                () => ApplyPendingScrollToBottom(gen));
         }
         else
         {
-            MessagesScrollViewer.UpdateLayout();
-            MessagesScrollViewer.ChangeView(null, MessagesScrollViewer.ScrollableHeight, null, disableAnimation: true);
-            MessagesListPanel.Opacity = 1.0;
-            _isAtBottom = true;
-            _unreadCount = 0;
-            UpdateJumpToLatestVisual();
-            MessagesEdgeOverlay.Refresh();
+            ApplyPendingScrollToBottom(gen);
         }
     }
 
     private void ScrollToBottom(bool disableAnimation)
     {
-        if (DispatcherQueue is not null)
+        int gen = ++_scrollAnchorGeneration;
+        _pendingScrollToBottom = true;
+        _pendingScrollDisableAnimation = disableAnimation;
+        if (DispatcherQueue is { } queue)
         {
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                MessagesScrollViewer.UpdateLayout();
-                MessagesScrollViewer.ChangeView(null, MessagesScrollViewer.ScrollableHeight, null, disableAnimation);
-                MessagesListPanel.Opacity = 1.0;
-                _isAtBottom = true;
-                _unreadCount = 0;
-                UpdateJumpToLatestVisual();
-                MessagesEdgeOverlay.Refresh();
-            });
+            queue.TryEnqueue(
+                Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+                () => ApplyPendingScrollToBottom(gen));
         }
         else
         {
-            MessagesScrollViewer.UpdateLayout();
-            MessagesScrollViewer.ChangeView(null, MessagesScrollViewer.ScrollableHeight, null, disableAnimation);
-            MessagesListPanel.Opacity = 1.0;
-            _isAtBottom = true;
-            _unreadCount = 0;
-            UpdateJumpToLatestVisual();
-            MessagesEdgeOverlay.Refresh();
+            ApplyPendingScrollToBottom(gen);
         }
+    }
+
+    private void ApplyPendingScrollToBottom(int expectedGeneration)
+    {
+        if (_scrollAnchorGeneration != expectedGeneration)
+        {
+            return;
+        }
+
+        _pendingScrollToBottom = false;
+        MessagesScrollViewer.ChangeView(
+            null,
+            MessagesScrollViewer.ScrollableHeight,
+            null,
+            disableAnimation: _pendingScrollDisableAnimation);
+        MessagesListPanel.Opacity = 1.0;
+        _isAtBottom = true;
+        _unreadCount = 0;
+        UpdateJumpToLatestVisual();
+        MessagesEdgeOverlay.Refresh();
     }
 
     private void TrySubmitComposer()
@@ -3899,6 +4246,10 @@ public sealed partial class MessagesPane : UserControl
         if (_isAtBottom)
         {
             _unreadCount = 0;
+        }
+        else if (e.IsIntermediate && MessagesListPanel.Opacity >= 1.0)
+        {
+            _pendingScrollToBottom = false;
         }
 
         UpdateJumpToLatestVisual();

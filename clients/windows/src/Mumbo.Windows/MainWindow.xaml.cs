@@ -57,9 +57,15 @@ public sealed partial class MainWindow : Window
 
     private int _uiUpdatePending;
     private int _needsFullUiUpdate;
+    private int _needsMeterLeafUpdate;
+    private int _needsSpeakingLeafUpdate;
     private int _needsChatUpdate;
+    private int _needsReadReceiptUpdate;
     private int _needsTypingUpdate;
     private int _needsAudioDeviceSync;
+    private int _isUpdatingAudioMeter;
+    private int _lastParticipantsStructuralRevision = -1;
+    private int _lastParticipantsByChannelStructuralRevision = -1;
 
     private bool _isCompactLayout;
     private bool _compactShowingMessages;
@@ -617,39 +623,71 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (e.PropertyName is nameof(MumboSessionStore.LocalAudioLevel)
-            or nameof(MumboSessionStore.LocalInputMonitorLevel)
-            or nameof(MumboSessionStore.LocalInputMonitorDbfs)
-            or nameof(MumboSessionStore.VadLowerThreshold)
-            or nameof(MumboSessionStore.VadUpperThreshold))
+        SessionPropertyRoute route = SessionPropertyRouter.Classify(e.PropertyName);
+        switch (route)
         {
-            // Fast-path meter update only; coalesced below.
-        }
-        else if (e.PropertyName == "ChatMessages")
-        {
-            Interlocked.Exchange(ref _needsChatUpdate, 1);
-        }
-        else if (e.PropertyName == "TypingIndicators")
-        {
-            Interlocked.Exchange(ref _needsTypingUpdate, 1);
-        }
-        else if (e.PropertyName is nameof(MumboSessionStore.InputDevices)
-            or nameof(MumboSessionStore.OutputDevices)
-            or nameof(MumboSessionStore.SelectedInputDeviceId)
-            or nameof(MumboSessionStore.SelectedOutputDeviceId)
-            or nameof(MumboSessionStore.AudioDeviceStatusMessage)
-            or nameof(MumboSessionStore.LastAudioDeviceError)
-            or nameof(MumboSessionStore.IsRefreshingAudioDevices)
-            or nameof(MumboSessionStore.AudioQualityProfile)
-            or nameof(MumboSessionStore.AudioBitrateBps)
-            or nameof(MumboSessionStore.HiResAudioEnabled)
-            or nameof(MumboSessionStore.AutoGainControlEnabled))
-        {
-            Interlocked.Exchange(ref _needsAudioDeviceSync, 1);
-        }
-        else
-        {
-            Interlocked.Exchange(ref _needsFullUiUpdate, 1);
+            case SessionPropertyRoute.MeterLeafOnly:
+                // Fast-path leaf meter update only; never triggers UpdateUi() or UpdateMessagesPane().
+                Interlocked.Exchange(ref _needsMeterLeafUpdate, 1);
+                break;
+
+            case SessionPropertyRoute.SpeakingLeafOnly:
+                // Speaking-only transitions update leaf speaking rings only.
+                Interlocked.Exchange(ref _needsSpeakingLeafUpdate, 1);
+                break;
+
+            case SessionPropertyRoute.ParticipantsDelta:
+            {
+                int currentRev = _session.ParticipantsStructuralRevision;
+                int prevRev = Interlocked.Exchange(ref _lastParticipantsStructuralRevision, currentRev);
+                if (prevRev == currentRev)
+                {
+                    Interlocked.Exchange(ref _needsSpeakingLeafUpdate, 1);
+                }
+                else
+                {
+                    Interlocked.Exchange(ref _needsFullUiUpdate, 1);
+                }
+
+                break;
+            }
+
+            case SessionPropertyRoute.ParticipantsByChannelDelta:
+            {
+                int currentRev = _session.ParticipantsByChannelStructuralRevision;
+                int prevRev = Interlocked.Exchange(ref _lastParticipantsByChannelStructuralRevision, currentRev);
+                if (prevRev == currentRev)
+                {
+                    Interlocked.Exchange(ref _needsSpeakingLeafUpdate, 1);
+                }
+                else
+                {
+                    Interlocked.Exchange(ref _needsFullUiUpdate, 1);
+                }
+
+                break;
+            }
+
+            case SessionPropertyRoute.ChatMessages:
+                Interlocked.Exchange(ref _needsChatUpdate, 1);
+                break;
+
+            case SessionPropertyRoute.ReadReceipts:
+                Interlocked.Exchange(ref _needsReadReceiptUpdate, 1);
+                break;
+
+            case SessionPropertyRoute.TypingIndicators:
+                Interlocked.Exchange(ref _needsTypingUpdate, 1);
+                break;
+
+            case SessionPropertyRoute.AudioDeviceSync:
+                Interlocked.Exchange(ref _needsAudioDeviceSync, 1);
+                break;
+
+            case SessionPropertyRoute.FullUi:
+            default:
+                Interlocked.Exchange(ref _needsFullUiUpdate, 1);
+                break;
         }
 
         if (Interlocked.Exchange(ref _uiUpdatePending, 1) != 0)
@@ -667,7 +705,10 @@ public sealed partial class MainWindow : Window
             }
 
             bool fullUpdate = Interlocked.Exchange(ref _needsFullUiUpdate, 0) != 0;
+            bool meterUpdate = Interlocked.Exchange(ref _needsMeterLeafUpdate, 0) != 0;
+            bool speakingUpdate = Interlocked.Exchange(ref _needsSpeakingLeafUpdate, 0) != 0;
             bool chatUpdate = Interlocked.Exchange(ref _needsChatUpdate, 0) != 0;
+            bool readReceiptUpdate = Interlocked.Exchange(ref _needsReadReceiptUpdate, 0) != 0;
             bool typingUpdate = Interlocked.Exchange(ref _needsTypingUpdate, 0) != 0;
             bool deviceSync = Interlocked.Exchange(ref _needsAudioDeviceSync, 0) != 0;
 
@@ -677,12 +718,26 @@ public sealed partial class MainWindow : Window
             }
             else
             {
-                UpdateAudioMeter();
+                if (meterUpdate)
+                {
+                    UpdateAudioMeter();
+                }
+
+                if (speakingUpdate)
+                {
+                    ChannelTreePane.UpdateSpeakingVisualsInPlace(_session.ParticipantsByChannel);
+                }
+
                 if (chatUpdate)
                 {
                     UpdateMessagesPane();
                 }
-                else if (typingUpdate)
+                else if (readReceiptUpdate)
+                {
+                    MessagesPane.RefreshReadReceiptCaption();
+                }
+
+                if (typingUpdate)
                 {
                     UpdateTypingIndicators();
                 }
@@ -701,6 +756,8 @@ public sealed partial class MainWindow : Window
     private void UpdateUi()
     {
         bool connected = _session.IsConnected;
+        Interlocked.Exchange(ref _lastParticipantsStructuralRevision, _session.ParticipantsStructuralRevision);
+        Interlocked.Exchange(ref _lastParticipantsByChannelStructuralRevision, _session.ParticipantsByChannelStructuralRevision);
 
         WorkspaceToolbar.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
         WelcomeView.Visibility = !connected ? Visibility.Visible : Visibility.Collapsed;
@@ -731,6 +788,8 @@ public sealed partial class MainWindow : Window
         {
             _hydratedDirectInboxScopeKey = null;
             _lastDirectPeerId = null;
+            ChannelTreePane.ClearAvatarLoads();
+            DecodedImageCache.ClearAll();
             SyncWelcomeServers();
             FloatingPtt.ForceRelease();
             FloatingPtt.Visibility = Visibility.Collapsed;
@@ -1146,6 +1205,7 @@ public sealed partial class MainWindow : Window
                 if (peerChanged || _lastMessagesChannelId is not null)
                 {
                     MessagesPane.ResetForChannelSwitch();
+                    DecodedImageCache.ClearThumbnails();
                 }
 
                 _lastDirectPeerId = peerId;
@@ -1167,6 +1227,7 @@ public sealed partial class MainWindow : Window
         {
             _lastDirectPeerId = null;
             MessagesPane.ResetForChannelSwitch();
+            DecodedImageCache.ClearThumbnails();
         }
 
         MessagesPane.SetDirectConversationHeader(isDirect: false);
@@ -1223,6 +1284,7 @@ public sealed partial class MainWindow : Window
             if (channelChanged)
             {
                 MessagesPane.ResetForChannelSwitch();
+                DecodedImageCache.ClearThumbnails();
             }
 
             bool canIncrementalAppend =
@@ -1423,6 +1485,23 @@ public sealed partial class MainWindow : Window
     }
 
     private void UpdateAudioMeter()
+    {
+        if (Interlocked.CompareExchange(ref _isUpdatingAudioMeter, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            UpdateAudioMeterCore();
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _isUpdatingAudioMeter, 0);
+        }
+    }
+
+    private void UpdateAudioMeterCore()
     {
         long nowMs = _meterClock.ElapsedMilliseconds;
         double deltaMs = Math.Clamp(nowMs - _lastMeterTickMs, 0.0, 250.0);

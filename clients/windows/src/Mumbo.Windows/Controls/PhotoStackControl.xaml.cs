@@ -48,7 +48,6 @@ public sealed partial class PhotoStackControl : UserControl
         int Total);
 
     private readonly List<string> _attachmentIds = new();
-    private readonly Dictionary<string, BitmapImage> _bitmapCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, byte[]> _thumbBytesCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (global::Windows.UI.Color Top, global::Windows.UI.Color Bottom)> _cornerColorCache =
         new(StringComparer.Ordinal);
@@ -410,7 +409,6 @@ public sealed partial class PhotoStackControl : UserControl
         PhotoGridContainer.RowDefinitions.Clear();
         _gridTileOverlays.Clear();
         _originalStates.Clear();
-        _bitmapCache.Clear();
         _thumbBytesCache.Clear();
         _cornerColorCache.Clear();
         _failedIds.Clear();
@@ -554,7 +552,7 @@ public sealed partial class PhotoStackControl : UserControl
         SingleExpiredPanel.Visibility = Visibility.Collapsed;
         SingleImageButton.IsEnabled = true;
 
-        if (_bitmapCache.TryGetValue(attachmentId, out BitmapImage? cached))
+        if (DecodedImageCache.Thumbnails.TryGet(GetThumbnailCacheKey(attachmentId), out BitmapImage? cached))
         {
             SingleImageView.Source = cached;
             SingleImageView.Visibility = Visibility.Visible;
@@ -1001,7 +999,7 @@ public sealed partial class PhotoStackControl : UserControl
                 _expiredIds.Add(attachmentId);
                 expiredPanel.Visibility = Visibility.Visible;
             }
-            else if (_bitmapCache.TryGetValue(attachmentId, out BitmapImage? cached))
+            else if (DecodedImageCache.Thumbnails.TryGet(GetThumbnailCacheKey(attachmentId), out BitmapImage? cached))
             {
                 img.Source = cached;
                 img.Visibility = Visibility.Visible;
@@ -1386,7 +1384,7 @@ public sealed partial class PhotoStackControl : UserControl
                 _expiredIds.Add(attachmentId);
                 ApplyGridTileExpiredVisual(tileRefs);
             }
-            else if (_bitmapCache.TryGetValue(attachmentId, out BitmapImage? cached))
+            else if (DecodedImageCache.Thumbnails.TryGet(GetThumbnailCacheKey(attachmentId), out BitmapImage? cached))
             {
                 img.Source = cached;
                 img.Visibility = Visibility.Visible;
@@ -1422,6 +1420,12 @@ public sealed partial class PhotoStackControl : UserControl
         }
     }
 
+    private static string GetThumbnailCacheKey(string attachmentId) =>
+        DecodedImageBudget.BuildSizedKey(
+            $"thumb:{attachmentId}",
+            DecodedImageBudget.DefaultPhotoStackDecodePixelWidth,
+            0);
+
     private async Task LoadThumbnailAsync(
         string attachmentId,
         Action<BitmapImage> onSuccess,
@@ -1439,6 +1443,14 @@ public sealed partial class PhotoStackControl : UserControl
             return;
         }
 
+        string cacheKey = GetThumbnailCacheKey(attachmentId);
+        if (DecodedImageCache.Thumbnails.TryGet(cacheKey, out BitmapImage? cached))
+        {
+            onSuccess(cached);
+            return;
+        }
+
+        long cacheGen = DecodedImageCache.Thumbnails.CurrentGeneration;
         var cts = new CancellationTokenSource();
         _activeLoads.Add(cts);
         try
@@ -1449,14 +1461,20 @@ public sealed partial class PhotoStackControl : UserControl
                 return;
             }
 
-            BitmapImage bitmap = await WindowsImageCompressor.DecodeBitmapImageAsync(bytes, cts.Token);
+            BitmapImage bitmap = await WindowsImageCompressor.DecodeBitmapImageAsync(
+                bytes,
+                decodePixelWidth: DecodedImageBudget.DefaultPhotoStackDecodePixelWidth,
+                decodePixelHeight: 0,
+                cancellationToken: cts.Token);
             if (cts.IsCancellationRequested || _isDisposed)
             {
                 return;
             }
 
             _thumbBytesCache[attachmentId] = bytes;
-            _bitmapCache[attachmentId] = bitmap;
+            int w = bitmap.PixelWidth > 0 ? bitmap.PixelWidth : DecodedImageBudget.DefaultPhotoStackDecodePixelWidth;
+            int h = bitmap.PixelHeight > 0 ? bitmap.PixelHeight : (int)PhotoStackMetrics.SingleImageMaxHeight;
+            DecodedImageCache.Thumbnails.Set(cacheKey, bitmap, DecodedImageBudget.EstimateDecodedBytes(w, h), cacheGen);
             onSuccess(bitmap);
         }
         catch (OperationCanceledException)
